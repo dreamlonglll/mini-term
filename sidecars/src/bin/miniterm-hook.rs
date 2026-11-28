@@ -282,6 +282,13 @@ fn normalize_agy_fields(body: &mut serde_json::Value, env_conversation: Option<&
 /// Claude 的最新对话上（串台，与 AGENTS.md 对 opencode/pi 的警告同源）。
 /// agy 同理（见 [`classify_source`]）。
 fn detect_agent(body: &serde_json::Value, source: Source) -> &'static str {
+    // 由 TS 插件显式上报的 agent 优先（opencode 的 payload 与 Claude 同构，
+    // 但插件会带 agent 字段；不认就会被标成 claude-code 串台）。
+    if let Some(agent) = body.get("agent").and_then(|v| v.as_str()) {
+        if agent == "opencode" {
+            return "opencode";
+        }
+    }
     match source {
         Source::Agy => return "agy",
         Source::Grok => return "grok",

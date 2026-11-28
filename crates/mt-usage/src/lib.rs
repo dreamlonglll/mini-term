@@ -66,6 +66,11 @@ enum SessionJob {
         main: PathBuf,
         subagents: Vec<PathBuf>,
     },
+    /// OpenCode 一个会话 = SQLite 库里的一行（db_path 是库，session_id 定位行）
+    OpenCode {
+        db_path: PathBuf,
+        session_id: String,
+    },
 }
 
 impl SessionJob {
@@ -85,6 +90,7 @@ impl SessionJob {
                 .iter()
                 .map(|p| turns::mtime_ms(p))
                 .fold(turns::mtime_ms(main), i64::max),
+            SessionJob::OpenCode { db_path, .. } => turns::mtime_ms(db_path),
         }
     }
 }
@@ -170,6 +176,35 @@ fn collect_codebuddy_jobs(home: &Path, jobs: &mut Vec<SessionJob>) {
                 subagents,
             });
         }
+    }
+}
+
+/// 枚举 OpenCode SQLite 库里的全部会话（账本要全量历史）。
+/// 一个会话一条 job；指纹用合成路径区分同一库里的不同 session。
+fn collect_opencode_jobs(jobs: &mut Vec<SessionJob>) {
+    let Some(db_path) = mt_ai::sessions::opencode_db_path() else {
+        return;
+    };
+    if !db_path.is_file() {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return;
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT id FROM session") else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return;
+    };
+    for id in rows.flatten() {
+        jobs.push(SessionJob::OpenCode {
+            db_path: db_path.clone(),
+            session_id: id,
+        });
     }
 }
 
@@ -349,6 +384,7 @@ pub enum AgentFilter {
     Grok,
     Agy,
     CodeBuddy,
+    OpenCode,
 }
 
 /// 账本里存的 agent 字符串 → `ParsedSession` 要的 `&'static str`。
@@ -365,6 +401,7 @@ pub(crate) fn agent_from_db(agent: &str) -> &'static str {
                     | AgentKind::Grok
                     | AgentKind::Agy
                     | AgentKind::CodeBuddy
+                    | AgentKind::OpenCode
             )
         })
         .unwrap_or(AgentKind::Claude)
@@ -398,7 +435,8 @@ mod tests {
         assert_eq!(agent_from_db("grok"), "grok");
         assert_eq!(agent_from_db("agy"), "agy");
         assert_eq!(agent_from_db("codebuddy"), "codebuddy");
-        for other in ["", "omp", "pi", "opencode", "什么鬼"] {
+        assert_eq!(agent_from_db("opencode"), "opencode");
+        for other in ["", "omp", "pi", "什么鬼"] {
             assert_eq!(agent_from_db(other), "claude", "{other:?}");
         }
     }
@@ -410,6 +448,8 @@ mod tests {
         assert!(f == AgentFilter::Agy);
         let f: AgentFilter = serde_json::from_str(r#""codebuddy""#).unwrap();
         assert!(f == AgentFilter::CodeBuddy);
+        let f: AgentFilter = serde_json::from_str(r#""opencode""#).unwrap();
+        assert!(f == AgentFilter::OpenCode);
         assert!(serde_json::from_str::<AgentFilter>(r#""gemini""#).is_err());
     }
 

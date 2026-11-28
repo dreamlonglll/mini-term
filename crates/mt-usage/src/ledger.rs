@@ -27,7 +27,7 @@ use super::pricing::{ModelPrice, PricingTable};
 use super::turns::{self, ParsedSession, Turn, UsageTotals};
 use super::{
     AgentFilter, ProviderResolver, SessionJob, collect_agy_jobs, collect_claude_jobs,
-    collect_codebuddy_jobs, collect_codex_jobs, collect_grok_jobs,
+    collect_codebuddy_jobs, collect_codex_jobs, collect_grok_jobs, collect_opencode_jobs,
 };
 
 /// 账本 schema 版本：结构变更时 +1。open 时版本不匹配即删表重建（账本可从
@@ -405,6 +405,9 @@ impl Ledger {
             SessionJob::CodeBuddy { main, subagents } => {
                 turns::parse_codebuddy_session(main, subagents)
             }
+            SessionJob::OpenCode { db_path, session_id } => {
+                turns::parse_opencode_session(db_path, session_id)
+            }
         };
         // 解析失败（文件消失/无读权限）：不记指纹，下轮枚举到再试
         let Some(s) = parsed else { return Ok(false) };
@@ -526,6 +529,7 @@ impl Ledger {
             AgentFilter::Grok => Some("grok"),
             AgentFilter::Agy => Some("agy"),
             AgentFilter::CodeBuddy => Some("codebuddy"),
+            AgentFilter::OpenCode => Some("opencode"),
         };
         let mut stmt = self.conn.prepare_cached(TURNS_IN_WINDOW_SQL)?;
         let mut sessions: Vec<ParsedSession> = Vec::new();
@@ -684,6 +688,11 @@ fn job_fingerprint(job: &SessionJob) -> (PathBuf, i64, i64) {
             let size = subagents.iter().map(|p| size_of(p)).sum::<i64>() + size_of(main);
             (main.clone(), mtime, size)
         }
+        // 同一库里多个 session 用合成路径区分 sync_state 指纹；正文仍按 session_id 读库
+        SessionJob::OpenCode { db_path, session_id } => {
+            let key = db_path.with_extension(format!("opencode-{}", session_id));
+            (key, job.mtime_ms(), size_of(db_path))
+        }
     }
 }
 
@@ -794,6 +803,7 @@ fn sync_round(db_path: &Path, sink: &SyncSink) {
     collect_claude_jobs(&home, &mut jobs);
     collect_codex_jobs(&home, &mut jobs);
     collect_codebuddy_jobs(&home, &mut jobs);
+    collect_opencode_jobs(&mut jobs);
     if let Some(grok_home) = mt_ai::hook_registry::grok_home() {
         collect_grok_jobs(&grok_home.join("sessions"), &mut jobs);
     }
@@ -1021,6 +1031,9 @@ mod tests {
                 SessionJob::Agy { conv, transcript } => turns::parse_agy_session(conv, transcript),
                 SessionJob::CodeBuddy { main, subagents } => {
                     turns::parse_codebuddy_session(main, subagents)
+                }
+                SessionJob::OpenCode { db_path, session_id } => {
+                    turns::parse_opencode_session(db_path, session_id)
                 }
             })
             .collect();

@@ -2836,7 +2836,7 @@ mod tests {
         assert!(agent_sends_session_end(Some("pi")));
         assert!(agent_sends_session_end(Some("some-wrapper-x")));
         assert!(!agent_sends_session_end(Some("agy")));
-        assert!(!agent_sends_session_end(Some("opencode")));
+        assert!(agent_sends_session_end(Some("opencode")));
     }
 
     /// agy 的 pane 同样走得到 Esc 打断收敛(agy 打断不发任何 hook,实测)。

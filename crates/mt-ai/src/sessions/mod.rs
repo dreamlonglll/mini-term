@@ -17,6 +17,7 @@ mod delete;
 mod grok;
 mod lineage;
 mod omp;
+mod opencode;
 mod pi_history;
 mod tool_activity;
 mod tool_path;
@@ -54,6 +55,11 @@ pub use lineage::{
     BookkeptLineageEdge, LineageEdge, branch_title_from_texts, claude_branch_title_from_lines,
     claude_fork_edge_from_lines, codex_fork_edge_from_meta_line, latest_model_from_lines,
     scan_session_lineage,
+};
+pub use opencode::{
+    find_opencode_session_file, get_opencode_sessions, lookup_opencode_session_cwd,
+    newest_opencode_session_file, opencode_db_path, opencode_message_from_line,
+    read_opencode_session_content,
 };
 pub use omp::{
     OmpSessionMeta, find_omp_session_file, find_pi_session_file, newest_omp_session_file,
@@ -240,7 +246,7 @@ pub fn lookup_ai_session_cwd(session_id: String) -> Option<String> {
             }
         }
     }
-    lookup_codebuddy_session_cwd(&session_id)
+    lookup_codebuddy_session_cwd(&session_id).or_else(|| lookup_opencode_session_cwd(&session_id))
 }
 
 /// cwd 比较用的路径语义。Claude/Codex 的会话文件里记录的是运行时 cwd,
@@ -1145,6 +1151,7 @@ pub fn get_ai_session_content(
         // 会话 id 全局唯一(transcript 在 `brain/<id>/` 下),不按项目定位
         Some(AgentKind::Agy) => read_agy_session_content(&session_id),
         Some(AgentKind::CodeBuddy) => read_codebuddy_session_content(&session_id, &project_path),
+        Some(AgentKind::OpenCode) => read_opencode_session_content(&session_id, &project_path),
         _ => Err(format!("不支持的会话类型: {}", session_type)),
     }
 }
@@ -1181,6 +1188,7 @@ pub fn get_ai_sessions(project_path: String) -> Result<Vec<AiSession>, String> {
     sessions.extend(get_pi_family_sessions(PiFlavor::Omp, &project_path));
     sessions.extend(get_agy_sessions(&project_path));
     sessions.extend(get_codebuddy_sessions(&project_path));
+    sessions.extend(get_opencode_sessions(&project_path));
 
     // 按时间戳降序(最新在前)
     sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
@@ -1309,7 +1317,7 @@ mod tests {
         ] {
             assert!(agent_has_session_log(agent), "{agent} 应有会话记录");
         }
-        for agent in ["opencode", "", "gemini", "pip"] {
+        for agent in ["", "gemini", "pip"] {
             assert!(
                 !agent_has_session_log(agent),
                 "{agent} 不应被认为有会话记录"

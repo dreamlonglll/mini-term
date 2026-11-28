@@ -196,12 +196,14 @@ mod claude;
 mod codebuddy;
 mod codex;
 mod grok;
+mod opencode;
 mod ts_ext;
 
 pub use agy::sync_agy_hooks_if_registered;
 pub use claude::sync_claude_hooks_if_registered;
 pub use codex::sync_codex_hooks_feature_if_registered;
 pub use grok::sync_grok_hooks_if_registered;
+pub use opencode::sync_opencode_hooks_if_registered;
 pub use ts_ext::{
     OMP_REPORTED_EVENTS, PI_REPORTED_EVENTS, omp_agent_dir, pi_agent_dir,
     sync_omp_hooks_if_registered, sync_pi_hooks_if_registered,
@@ -235,6 +237,8 @@ pub enum HookAgent {
     Agy,
     /// CodeBuddy Code：写 `~/.codebuddy/settings.json` 的 hooks 段（Claude 同构）
     CodeBuddy,
+    /// OpenCode：写 `~/.config/opencode/plugins/miniterm.ts`（自动发现）
+    OpenCode,
 }
 
 impl HookAgent {
@@ -246,6 +250,7 @@ impl HookAgent {
         HookAgent::Pi,
         HookAgent::Agy,
         HookAgent::CodeBuddy,
+        HookAgent::OpenCode,
     ];
 
     /// 注册目标对应的 agent。标识与展示名都查 [`crate::agent`] 那张表,
@@ -259,6 +264,7 @@ impl HookAgent {
             HookAgent::Pi => AgentKind::Pi,
             HookAgent::Agy => AgentKind::Agy,
             HookAgent::CodeBuddy => AgentKind::CodeBuddy,
+            HookAgent::OpenCode => AgentKind::OpenCode,
         }
     }
 
@@ -286,6 +292,7 @@ impl HookAgent {
             HookAgent::Pi => PI_EXTENSION.events,
             HookAgent::Agy => AGY_HOOK_EVENTS,
             HookAgent::CodeBuddy => codebuddy::CODEBUDDY_HOOK_EVENTS,
+            HookAgent::OpenCode => opencode::OPENCODE_HOOK_EVENTS,
         }
     }
 
@@ -298,6 +305,7 @@ impl HookAgent {
             HookAgent::Pi => PI_EXTENSION.registered_events(),
             HookAgent::Agy => registered_agy_events(),
             HookAgent::CodeBuddy => codebuddy::registered_codebuddy_events(),
+            HookAgent::OpenCode => opencode::registered_opencode_events(),
         }
     }
 
@@ -311,6 +319,7 @@ impl HookAgent {
             HookAgent::Pi => PI_EXTENSION.path(),
             HookAgent::Agy => agy_hooks_path(),
             HookAgent::CodeBuddy => codebuddy::codebuddy_settings_path(),
+            HookAgent::OpenCode => opencode::opencode_plugin_path(),
         };
         let Some(raw) = raw else {
             return String::new();
@@ -337,6 +346,7 @@ impl HookAgent {
             HookAgent::Pi => PI_EXTENSION.register(),
             HookAgent::Agy => register_agy_hooks(hook_path),
             HookAgent::CodeBuddy => codebuddy::register_codebuddy_hooks(hook_path),
+            HookAgent::OpenCode => opencode::register_opencode_hooks(),
         }
     }
 
@@ -349,6 +359,7 @@ impl HookAgent {
             HookAgent::Pi => PI_EXTENSION.unregister(),
             HookAgent::Agy => unregister_agy_hooks(),
             HookAgent::CodeBuddy => codebuddy::unregister_codebuddy_hooks(),
+            HookAgent::OpenCode => opencode::unregister_opencode_hooks(),
         }
     }
 
@@ -369,6 +380,8 @@ impl HookAgent {
             HookAgent::Agy => agy_hooks_path().map_or(Ok(0), |path| remove_agy_entries_at(&path)),
             HookAgent::CodeBuddy => codebuddy::codebuddy_settings_path()
                 .map_or(Ok(0), |path| codebuddy::remove_codebuddy_entries_at(&path)),
+            HookAgent::OpenCode => opencode::opencode_plugin_path()
+                .map_or(Ok(0), |path| opencode::remove_opencode_entries_at(&path)),
         }
     }
 }

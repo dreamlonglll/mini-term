@@ -128,16 +128,18 @@ enum Scope {
     Grok,
     Agy,
     CodeBuddy,
+    OpenCode,
 }
 
 impl Scope {
-    const ALL: [Scope; 6] = [
+    const ALL: [Scope; 7] = [
         Self::All,
         Self::Claude,
         Self::Codex,
         Self::Grok,
         Self::Agy,
         Self::CodeBuddy,
+        Self::OpenCode,
     ];
 
     /// 稳定标识(元素 id 用;也是落盘的 `usage_scope` 取值,与账本 agent 串同名)。
@@ -150,6 +152,7 @@ impl Scope {
             Self::Grok => "grok",
             Self::Agy => "agy",
             Self::CodeBuddy => "codebuddy",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -171,6 +174,7 @@ impl Scope {
             // 产品名同样不翻译,取 agent 表的展示名(与历史面板等处同一来源)
             Self::Agy => mt_ai::AgentKind::Agy.spec().label,
             Self::CodeBuddy => mt_ai::AgentKind::CodeBuddy.spec().label,
+            Self::OpenCode => mt_ai::AgentKind::OpenCode.spec().label,
         }
     }
 
@@ -182,6 +186,7 @@ impl Scope {
             Self::Grok => AgentFilter::Grok,
             Self::Agy => AgentFilter::Agy,
             Self::CodeBuddy => AgentFilter::CodeBuddy,
+            Self::OpenCode => AgentFilter::OpenCode,
         }
     }
 }
@@ -3624,6 +3629,7 @@ mod tests {
         assert_eq!(Scope::from_key("grok"), Scope::Grok);
         assert_eq!(Scope::from_key("agy"), Scope::Agy);
         assert_eq!(Scope::from_key("codebuddy"), Scope::CodeBuddy);
+        assert_eq!(Scope::from_key("opencode"), Scope::OpenCode);
         assert_eq!(Scope::from_key("gemini"), Scope::All, "认不出回落 all");
         // scope key 即账本 agent 串:筛选项与 mt-usage 的 serde 口径一一对上
         for s in Scope::ALL {

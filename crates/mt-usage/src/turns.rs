@@ -1031,6 +1031,143 @@ pub(crate) fn parse_codebuddy_session(
     })
 }
 
+
+/// OpenCode 的 `message.data.tokens` 口径：input 含 cache.read/write，
+/// output 含 reasoning；拆成互斥桶后与 total 对齐。
+fn usage_from_opencode(t: &serde_json::Value) -> UsageTotals {
+    let num = |key: &str| t.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let input = num("input");
+    let output = num("output");
+    let reasoning = num("reasoning");
+    let cache_read = t.get("cache").map_or(0, |c| u64_at(c, "read"));
+    let cache_write = t.get("cache").map_or(0, |c| u64_at(c, "write"));
+    UsageTotals {
+        input: input.saturating_sub(cache_read).saturating_sub(cache_write),
+        output: output.saturating_sub(reasoning),
+        reasoning,
+        cache_read,
+        cache_write,
+        cache_write_1h: 0,
+    }
+}
+
+/// 解析 OpenCode SQLite 库里的一个会话（session / message / part 三张表）。
+pub(crate) fn parse_opencode_session(db_path: &Path, session_id: &str) -> Option<ParsedSession> {
+    use rusqlite::{Connection, OpenFlags};
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+
+    let (title, cwd, mtime_ms): (Option<String>, Option<String>, i64) = conn
+        .query_row(
+            "SELECT title, directory, time_updated FROM session WHERE id = ?1",
+            [session_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .ok()?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id,
+                    json_extract(m.data, '$.time.created'),
+                    json_extract(m.data, '$.time.completed'),
+                    json_extract(m.data, '$.modelID'),
+                    json_extract(m.data, '$.tokens')
+             FROM message m
+             WHERE m.session_id = ?1 AND json_extract(m.data, '$.role') = 'assistant'",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .ok()?;
+    let mut turns = Vec::new();
+    for row in rows.flatten() {
+        let (id, created, completed, model, tokens_json) = row;
+        let Some(tokens_json) = tokens_json else { continue };
+        let Ok(tokens) = serde_json::from_str::<serde_json::Value>(&tokens_json) else {
+            continue;
+        };
+        let usage = usage_from_opencode(&tokens);
+        if usage.total() == 0 {
+            continue;
+        }
+        let duration_ms = completed
+            .map(|end| end.saturating_sub(created))
+            .and_then(clamp_estimated_duration_ms);
+        turns.push(Turn {
+            message_id: Some(id),
+            model,
+            timestamp_ms: Some(created),
+            usage,
+            duration_ms,
+        });
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT json_extract(data, '$.tool'),
+                    json_extract(data, '$.state.input.command'),
+                    time_created
+             FROM part
+             WHERE session_id = ?1 AND json_extract(data, '$.type') = 'tool'",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .ok()?;
+    let mut tool_uses = Vec::new();
+    for row in rows.flatten() {
+        let (tool, command, created) = row;
+        if let Some(name) = tool {
+            tool_uses.push(ToolUse {
+                kind: "tool",
+                name,
+                timestamp_ms: Some(created),
+                dedup_key: None,
+            });
+        }
+        if let Some(cmd) = command {
+            if let Some(shell) = shell_main_command(&cmd) {
+                tool_uses.push(ToolUse {
+                    kind: "shell",
+                    name: shell,
+                    timestamp_ms: Some(created),
+                    dedup_key: None,
+                });
+            }
+        }
+    }
+
+    Some(ParsedSession {
+        agent: "opencode",
+        session_id: session_id.to_string(),
+        cwd,
+        title,
+        provider: None,
+        mtime_ms,
+        turns,
+        tool_uses,
+    })
+}
+
 pub(crate) fn parse_grok_session(session_dir: &Path) -> Option<ParsedSession> {
     let session_id = session_dir.file_name()?.to_str()?.to_string();
     let updates = session_dir.join("updates.jsonl");

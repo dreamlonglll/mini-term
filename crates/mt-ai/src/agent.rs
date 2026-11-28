@@ -24,7 +24,7 @@
 pub enum AgentKind {
     Claude,
     Codex,
-    /// opencode:只靠输入检测识别,没有 hook、没有可解析的会话记录
+    /// opencode(sst/opencode):会话在 SQLite,插件导出 JSONL 供镜像
     OpenCode,
     /// pi(pi.dev,earendil-works/pi):hook 走进程内 TS 扩展,会话记录与 omp 同形
     Pi,
@@ -162,15 +162,17 @@ const OPENCODE: AgentSpec = AgentSpec {
     aliases: &[],
     loose_match: false,
     label: "OpenCode",
-    // 拿不到会话身份(没有 hook、没有可解析记录),既续不了也 fork 不了
-    resume: None,
+    // `--session <id>` 按 id 续接(全局会话注册表,不按目录分桶)
+    resume: Some("opencode --session {id}"),
     fork: None,
-    cwd_bucket: CwdBucket::Unknown,
-    session_log: false,
-    history: false,
+    cwd_bucket: CwdBucket::Global,
+    // 插件把会话导出成 JSONL,历史/正文直接读 SQLite
+    session_log: true,
+    history: true,
     pastes_clipboard_image: false,
     permission_request_keeps_working: false,
-    session_end_hook: false,
+    // 插件在 dispose / 会话结束时上报 SessionEnd
+    session_end_hook: true,
     double_ctrl_d_exit: false,
     print_flags: &[],
     subcommands: &[],
@@ -640,12 +642,17 @@ mod tests {
             Some(format!("codebuddy --resume {ID}"))
         );
         assert_eq!(fork_command(Some("codebuddy"), ID), None, "无 CLI 级 fork");
+        assert_eq!(
+            resume_command(Some("opencode"), ID),
+            Some(format!("opencode --session {ID}"))
+        );
+        assert_eq!(fork_command(Some("opencode"), ID), None, "无 CLI 级 fork");
     }
 
     /// 不支持续接的 / 认不出的:一律不产出命令,**不再落到 claude**。
     #[test]
     fn 不支持续接的不产出命令() {
-        for agent in ["opencode", "gemini", "什么鬼"] {
+        for agent in ["gemini", "什么鬼"] {
             assert_eq!(resume_command(Some(agent), ID), None, "{agent}");
             assert_eq!(fork_command(Some(agent), ID), None, "{agent}");
         }
@@ -712,6 +719,7 @@ mod tests {
             [
                 AgentKind::Claude,
                 AgentKind::Codex,
+                AgentKind::OpenCode,
                 AgentKind::Pi,
                 AgentKind::Grok,
                 AgentKind::Omp,
@@ -728,6 +736,7 @@ mod tests {
             [
                 AgentKind::Claude,
                 AgentKind::Codex,
+                AgentKind::OpenCode,
                 AgentKind::Pi,
                 AgentKind::Grok,
                 AgentKind::Omp,
@@ -745,6 +754,7 @@ mod tests {
             [
                 AgentKind::Claude,
                 AgentKind::Codex,
+                AgentKind::OpenCode,
                 AgentKind::Pi,
                 AgentKind::Grok,
                 AgentKind::Omp,
