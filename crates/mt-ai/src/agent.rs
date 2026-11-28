@@ -24,7 +24,7 @@
 pub enum AgentKind {
     Claude,
     Codex,
-    /// opencode:只靠输入检测识别,没有 hook、没有可解析的会话记录
+    /// opencode(sst/opencode):会话在 SQLite,插件导出 JSONL 供镜像
     OpenCode,
     /// pi(pi.dev,earendil-works/pi):hook 走进程内 TS 扩展,会话记录与 omp 同形
     Pi,
@@ -35,6 +35,10 @@ pub enum AgentKind {
     /// Antigravity CLI(Google,命令名 `agy`):shell 命令 hook(`~/.gemini/config/hooks.json`),
     /// 会话索引是 SQLite、正文是 transcript JSONL(见 `sessions/agy.rs`)
     Agy,
+    /// CodeBuddy Code(命令名 `codebuddy`):hook 与 Claude Code 同构,写进
+    /// `~/.codebuddy/settings.json`;会话记录是 `~/.codebuddy/projects/` 下自有的
+    /// JSONL 形态(见 `sessions/codebuddy.rs`)。
+    CodeBuddy,
 }
 
 /// 会话记录怎么按目录分桶 —— 决定续接 / fork 前要不要先找回会话的启动目录。
@@ -158,15 +162,17 @@ const OPENCODE: AgentSpec = AgentSpec {
     aliases: &[],
     loose_match: false,
     label: "OpenCode",
-    // 拿不到会话身份(没有 hook、没有可解析记录),既续不了也 fork 不了
-    resume: None,
+    // `--session <id>` 按 id 续接(全局会话注册表,不按目录分桶)
+    resume: Some("opencode --session {id}"),
     fork: None,
-    cwd_bucket: CwdBucket::Unknown,
-    session_log: false,
-    history: false,
+    cwd_bucket: CwdBucket::Global,
+    // 插件把会话导出成 JSONL,历史/正文直接读 SQLite
+    session_log: true,
+    history: true,
     pastes_clipboard_image: false,
     permission_request_keeps_working: false,
-    session_end_hook: false,
+    // 插件在 dispose / 会话结束时上报 SessionEnd
+    session_end_hook: true,
     double_ctrl_d_exit: false,
     print_flags: &[],
     subcommands: &[],
@@ -303,9 +309,33 @@ const AGY: AgentSpec = AgentSpec {
     ],
 };
 
+const CODEBUDDY: AgentSpec = AgentSpec {
+    kind: AgentKind::CodeBuddy,
+    key: "codebuddy",
+    // hook sidecar 可能把它识别成 codebuddy-cli,留个别名兜底
+    aliases: &["codebuddy-cli"],
+    // 名字长,包含匹配不会误伤别的家
+    loose_match: true,
+    label: "CodeBuddy",
+    resume: Some("codebuddy --resume {id}"),
+    // CLI 没有 fork 参数
+    fork: None,
+    // 与 Claude 一样按启动目录分桶,且记录里带 cwd 可反查
+    cwd_bucket: CwdBucket::PerCwdLookup,
+    session_log: true,
+    history: true,
+    pastes_clipboard_image: false,
+    permission_request_keeps_working: false,
+    session_end_hook: true,
+    double_ctrl_d_exit: false,
+    print_flags: &[],
+    subcommands: &[],
+    value_flags: &[],
+};
+
 impl AgentKind {
     /// 全部 agent,顺序即输入检测 [`crate::AI_COMMANDS`] 的顺序。
-    pub const ALL: [AgentKind; 7] = [
+    pub const ALL: [AgentKind; 8] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::OpenCode,
@@ -313,6 +343,7 @@ impl AgentKind {
         AgentKind::Grok,
         AgentKind::Omp,
         AgentKind::Agy,
+        AgentKind::CodeBuddy,
     ];
 
     /// 这一家的知识表。
@@ -325,6 +356,7 @@ impl AgentKind {
             AgentKind::Grok => &GROK,
             AgentKind::Omp => &OMP,
             AgentKind::Agy => &AGY,
+            AgentKind::CodeBuddy => &CODEBUDDY,
         }
     }
 
@@ -465,12 +497,21 @@ mod tests {
         }
     }
 
-    /// 输入检测的命令名表与改造前逐字相同(顺序也不变)。
+    /// 输入检测的命令名表:在原有七家后面追加 codebuddy。
     #[test]
     fn 命令名表不变() {
         assert_eq!(
             AGENT_COMMANDS,
-            ["claude", "codex", "opencode", "pi", "grok", "omp", "agy"]
+            [
+                "claude",
+                "codex",
+                "opencode",
+                "pi",
+                "grok",
+                "omp",
+                "agy",
+                "codebuddy"
+            ]
         );
     }
 
@@ -495,6 +536,10 @@ mod tests {
             ("AGY", AgentKind::Agy),
             ("antigravity", AgentKind::Agy),
             ("Antigravity", AgentKind::Agy),
+            ("codebuddy", AgentKind::CodeBuddy),
+            ("CodeBuddy", AgentKind::CodeBuddy),
+            ("codebuddy-cli", AgentKind::CodeBuddy),
+            (" CODEBUDDY ", AgentKind::CodeBuddy),
         ] {
             assert_eq!(AgentKind::parse(raw), Some(kind), "{raw:?}");
         }
@@ -592,12 +637,22 @@ mod tests {
             Some(format!("agy --conversation {ID}"))
         );
         assert_eq!(fork_command(Some("agy"), ID), None, "agy 无 CLI 级 fork");
+        assert_eq!(
+            resume_command(Some("codebuddy"), ID),
+            Some(format!("codebuddy --resume {ID}"))
+        );
+        assert_eq!(fork_command(Some("codebuddy"), ID), None, "无 CLI 级 fork");
+        assert_eq!(
+            resume_command(Some("opencode"), ID),
+            Some(format!("opencode --session {ID}"))
+        );
+        assert_eq!(fork_command(Some("opencode"), ID), None, "无 CLI 级 fork");
     }
 
     /// 不支持续接的 / 认不出的:一律不产出命令,**不再落到 claude**。
     #[test]
     fn 不支持续接的不产出命令() {
-        for agent in ["opencode", "gemini", "什么鬼"] {
+        for agent in ["gemini", "什么鬼"] {
             assert_eq!(resume_command(Some(agent), ID), None, "{agent}");
             assert_eq!(fork_command(Some(agent), ID), None, "{agent}");
         }
@@ -640,13 +695,13 @@ mod tests {
         assert!(session_id_ok(&"a".repeat(128)));
     }
 
-    /// 反查启动目录只对 claude 系开(`~/.claude/projects` 里只有 claude 的桶)。
+    /// 反查启动目录只对记录里带 cwd 的两家开(claude / codebuddy)。
     #[test]
     fn 只有_claude_反查启动目录() {
         for kind in AgentKind::ALL {
             assert_eq!(
                 kind.looks_up_session_cwd(),
-                kind == AgentKind::Claude,
+                kind == AgentKind::Claude || kind == AgentKind::CodeBuddy,
                 "{kind:?}"
             );
         }
@@ -664,10 +719,12 @@ mod tests {
             [
                 AgentKind::Claude,
                 AgentKind::Codex,
+                AgentKind::OpenCode,
                 AgentKind::Pi,
                 AgentKind::Grok,
                 AgentKind::Omp,
-                AgentKind::Agy
+                AgentKind::Agy,
+                AgentKind::CodeBuddy
             ]
         );
         let with_history: Vec<_> = AgentKind::ALL
@@ -679,13 +736,15 @@ mod tests {
             [
                 AgentKind::Claude,
                 AgentKind::Codex,
+                AgentKind::OpenCode,
                 AgentKind::Pi,
                 AgentKind::Grok,
                 AgentKind::Omp,
-                AgentKind::Agy
+                AgentKind::Agy,
+                AgentKind::CodeBuddy
             ]
         );
-        // 退出时发 SessionEnd 的:有 hook 的五家;agy 退出不发任何 hook,opencode 没有 hook
+        // 退出时发 SessionEnd 的:有 hook 的几家;agy 退出不发任何 hook,opencode 没有 hook
         let with_session_end: Vec<_> = AgentKind::ALL
             .into_iter()
             .filter(|k| k.spec().session_end_hook)
@@ -695,9 +754,11 @@ mod tests {
             [
                 AgentKind::Claude,
                 AgentKind::Codex,
+                AgentKind::OpenCode,
                 AgentKind::Pi,
                 AgentKind::Grok,
-                AgentKind::Omp
+                AgentKind::Omp,
+                AgentKind::CodeBuddy
             ]
         );
         // Ctrl+D 要连按两次才退出的只有 agy

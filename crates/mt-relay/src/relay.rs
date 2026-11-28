@@ -3740,32 +3740,19 @@ mod tests {
         ));
     }
 
-    /// 没有会话记录的 agent(opencode):定位输入是 NoLog,生产定位函数
-    /// 对它不做任何 IO;输入不变就连这一问都省掉,运行态始终是空的。
+    /// opencode 已接入会话记录：无 hook 身份时走 Heuristic，导出文件不存在就不绑。
     #[test]
-    fn nolog_agent_never_binds() {
+    fn opencode_without_export_file_never_binds() {
         let fx = MirrorFixture::new("nolog");
         *fx.host.agent.lock() = Some("opencode".into());
         assert!(matches!(
             fx.manager.mirror_locate_key("pane-1"),
-            LocateKey::NoLog { .. }
+            LocateKey::Heuristic { .. }
         ));
         assert_eq!(
             locate_session_file(r"D:\proj", &fx.manager.mirror_locate_key("pane-1")),
             None
         );
-        let calls = Cell::new(0);
-        let locate = |_: &str, key: &LocateKey| {
-            calls.set(calls.get() + 1);
-            locate_session_file(r"D:\proj", key)
-        };
-        let t0 = Instant::now();
-        let mut loc = MirrorLocator::default();
-        for s in 0..20 {
-            fx.round(&mut loc, t0 + Duration::from_secs(s), locate);
-        }
-        assert_eq!(calls.get(), 1);
-        assert_eq!(fx.bound(), None);
     }
 
     // ── 长连保活 / 探活 ──
@@ -4203,7 +4190,7 @@ mod tests {
             );
         }
 
-        // 正文请求:非法 id / 无历史记录的 opencode 同步拒绝
+        // 正文请求:非法 id / 不认识的 agent 同步拒绝
         handle_request_session_content(
             &manager,
             "c1".into(),
@@ -4228,7 +4215,7 @@ mod tests {
             &manager,
             "c2".into(),
             "local".into(),
-            "opencode".into(),
+            "gemini".into(),
             "abc123".into(),
             None,
         );

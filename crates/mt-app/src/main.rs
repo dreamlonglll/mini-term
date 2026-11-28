@@ -401,6 +401,7 @@ fn main() {
                 mt_ai::hook_registry::sync_omp_hooks_if_registered();
                 mt_ai::hook_registry::sync_pi_hooks_if_registered();
                 mt_ai::hook_registry::sync_agy_hooks_if_registered();
+                mt_ai::hook_registry::sync_opencode_hooks_if_registered();
             })
             .detach();
         // 真正的主题在 store 装好之后按 config 装配(`apply_theme_from_config`):
