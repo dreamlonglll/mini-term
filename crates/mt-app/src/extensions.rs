@@ -629,17 +629,12 @@ pub fn component_name(id: ComponentId) -> String {
     }
 }
 
-/// 扩展的用途说明。
+/// 扩展的用途说明。四个平台的 Git helper 在设置页合成一张卡片,说明不随平台变。
 pub fn component_description(id: ComponentId) -> String {
-    match (id.kind(), id.helper_target()) {
-        (ComponentKind::GitHelper, Some(target)) => tr!(
-            "settings",
-            "extensions.gitHelperDesc",
-            platform = platform_label(target)
-        ),
-        (ComponentKind::SshTools, _) => t("settings", "extensions.sshToolsDesc").to_string(),
-        (ComponentKind::SyntaxPack, _) => t("settings", "extensions.syntaxPackDesc").to_string(),
-        (ComponentKind::GitHelper, None) => String::new(),
+    match id.kind() {
+        ComponentKind::GitHelper => t("settings", "extensions.gitHelperDesc").to_string(),
+        ComponentKind::SshTools => t("settings", "extensions.sshToolsDesc").to_string(),
+        ComponentKind::SyntaxPack => t("settings", "extensions.syntaxPackDesc").to_string(),
     }
 }
 

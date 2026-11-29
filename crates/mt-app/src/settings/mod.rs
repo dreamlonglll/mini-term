@@ -518,6 +518,11 @@ pub struct SettingsView {
     ext_busy: bool,
     /// 这次打开设置后扩展页的状态重 stat 过没有。
     ext_refreshed: bool,
+    /// 远程 Git helper 合并卡片上用户选定的平台(下拉选过 / 点过下载或删除)。`None` =
+    /// 还没选过,按 `pages_extensions::pick_helper` 的规则自动挑。
+    ext_helper_pick: Option<mt_extensions::ComponentId>,
+    /// 平台下拉框的左下角(窗口坐标,每帧量一次):菜单贴着它弹,首帧没量到时退回点击点。
+    ext_helper_anchor: Option<gpui::Point<gpui::Pixels>>,
     _ext_job: Option<Task<()>>,
 
     // ── system 页:本地下载目录 ──
@@ -840,6 +845,8 @@ impl SettingsView {
             ext_notice: None,
             ext_busy: false,
             ext_refreshed: false,
+            ext_helper_pick: None,
+            ext_helper_anchor: None,
             _ext_job: None,
             download_dir_busy: false,
             download_dir_error: None,

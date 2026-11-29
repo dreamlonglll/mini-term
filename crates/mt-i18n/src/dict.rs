@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2070;
+pub const ZH_ENTRY_COUNT: usize = 2073;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2070;
+pub const EN_ENTRY_COUNT: usize = 2073;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -3095,7 +3095,9 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("extensions.errStalled", "下载中断（{secs} 秒没有收到数据）"),
     ("extensions.errTemplate", "下载地址模板无效"),
     ("extensions.errTooLarge", "下载内容超过清单声明的大小"),
-    ("extensions.gitHelperDesc", "SSH 远程项目的托管 Git 要用：部署到 {platform} 服务器上执行仓库读写。按服务器平台选，与本机系统无关。"),
+    ("extensions.gitHelperDesc", "SSH 远程项目的托管 Git 要用：部署到服务器上执行仓库读写。按 SSH 服务器的平台选，与本机系统无关。"),
+    ("extensions.gitHelperGroupName", "远程 Git helper"),
+    ("extensions.gitHelperInstalled", "已安装的平台：{platforms}"),
     ("extensions.gitHelperName", "远程 Git helper · {platform}"),
     ("extensions.importDialogTitle", "选择离线扩展包或单个扩展 zip"),
     ("extensions.importDone", "已导入 {count} 个扩展。"),
@@ -3125,6 +3127,7 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("extensions.statusBundled", "随程序提供"),
     ("extensions.statusDownloading", "下载中 {percent}%"),
     ("extensions.statusFailed", "失败：{reason}"),
+    ("extensions.statusFailedShort", "下载失败"),
     ("extensions.statusInstalled", "已安装"),
     ("extensions.statusMissing", "未安装"),
     ("extensions.statusVerifying", "校验安装中…"),
@@ -3475,7 +3478,9 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("extensions.errStalled", "the download stalled (no data for {secs} seconds)"),
     ("extensions.errTemplate", "the download URL template is invalid"),
     ("extensions.errTooLarge", "the download is larger than the manifest declares"),
-    ("extensions.gitHelperDesc", "Used by managed Git in SSH remote projects: deployed to {platform} servers to run repository operations. Chosen by the server platform, not by this computer."),
+    ("extensions.gitHelperDesc", "Used by managed Git in SSH remote projects: deployed to the server to run repository operations. Pick the SSH server's platform, not this computer's."),
+    ("extensions.gitHelperGroupName", "Remote Git helper"),
+    ("extensions.gitHelperInstalled", "Installed for: {platforms}"),
     ("extensions.gitHelperName", "Remote Git helper · {platform}"),
     ("extensions.importDialogTitle", "Choose an offline extension bundle or a single extension zip"),
     ("extensions.importDone", "Imported {count} extensions."),
@@ -3505,6 +3510,7 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("extensions.statusBundled", "Bundled with the app"),
     ("extensions.statusDownloading", "Downloading {percent}%"),
     ("extensions.statusFailed", "Failed: {reason}"),
+    ("extensions.statusFailedShort", "Download failed"),
     ("extensions.statusInstalled", "Installed"),
     ("extensions.statusMissing", "Not installed"),
     ("extensions.statusVerifying", "Verifying and installing…"),

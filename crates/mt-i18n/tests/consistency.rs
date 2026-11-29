@@ -330,8 +330,11 @@ use mt_i18n::{
 /// （`fileViewer.{copyCode,codeCopied}`）。
 /// 2063 → 2070：设置页新分页「会话记录」（按 AI CLI 停用会话扫描）——
 /// `settings.menu.aiSessions` + `settings.aiSessions.*` 6 条。
+/// 2070 → 2073：扩展页四个平台的远程 Git helper 合成一张带平台下拉的卡片 ——
+/// `settings.extensions.{gitHelperGroupName,gitHelperInstalled,statusFailedShort}`
+/// （`gitHelperDesc` 同时去掉 `{platform}` 占位，改成不随平台变的说明）。
 const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2070;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2073;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
