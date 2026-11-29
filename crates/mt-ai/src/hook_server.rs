@@ -2629,7 +2629,11 @@ mod tests {
             map_event("PermissionRequest", Some("opencode"), None),
             Some("ai-idle")
         );
-        assert!(is_attention_cause(event_cause("PermissionRequest", None, None)));
+        assert!(is_attention_cause(event_cause(
+            "PermissionRequest",
+            None,
+            None
+        )));
         for resolved in ["PreToolUse", "PermissionDenied", "ElicitationResult"] {
             assert_eq!(
                 map_event(resolved, Some("opencode"), None),

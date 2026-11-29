@@ -309,7 +309,12 @@ fn ts_templates_report_only_declared_event_names() {
         );
     }
     // opencode 插件不逐个上报工具调用,也没有重试 / 压缩类通知
-    for absent in ["PostToolUse", "PostToolUseFailure", "Notification", "PreCompact"] {
+    for absent in [
+        "PostToolUse",
+        "PostToolUseFailure",
+        "Notification",
+        "PreCompact",
+    ] {
         assert!(
             !OPENCODE_PLUGIN_SOURCE.contains(&format!("\"{}\"", absent)),
             "{absent} 出现在 opencode 模板里却不在 OPENCODE_REPORTED_EVENTS"
@@ -446,12 +451,21 @@ fn opencode_template_keeps_its_contract_strings() {
         "reason: \"exit\"",
         "return send(\"SessionEnd\"",
     ] {
-        assert!(OPENCODE_PLUGIN_SOURCE.contains(needle), "模板缺少 {needle:?}");
+        assert!(
+            OPENCODE_PLUGIN_SOURCE.contains(needle),
+            "模板缺少 {needle:?}"
+        );
     }
     assert!(!OPENCODE_PLUGIN_SOURCE.contains("https://"));
     // 不 import 任何 npm 包:插件目录里没有 node_modules,装上就得能跑
-    for line in OPENCODE_PLUGIN_SOURCE.lines().filter(|l| l.starts_with("import ")) {
-        assert!(line.contains("\"node:"), "只许 import node 内置模块: {line}");
+    for line in OPENCODE_PLUGIN_SOURCE
+        .lines()
+        .filter(|l| l.starts_with("import "))
+    {
+        assert!(
+            line.contains("\"node:"),
+            "只许 import node 内置模块: {line}"
+        );
     }
     assert_eq!(template_agent(OPENCODE_PLUGIN_SOURCE), Some("opencode"));
 }
@@ -483,7 +497,10 @@ fn opencode_config_dir_follows_opencode_env_precedence() {
 /// 叫 `tui` 才会被当成 TUI 部件加载。
 #[test]
 fn opencode_plugin_lives_in_its_own_plugin_dir() {
-    assert_eq!(OPENCODE_EXTENSION.rel_path, ["plugins", "miniterm", "tui.ts"]);
+    assert_eq!(
+        OPENCODE_EXTENSION.rel_path,
+        ["plugins", "miniterm", "tui.ts"]
+    );
     // 只有 opencode 的目录是 mini-term 独占的;omp / pi 的 extensions/ 是大家共用的
     for ext in TS_EXTENSIONS {
         assert_eq!(ext.own_dir, ext.tag == "opencode", "{}", ext.tag);
@@ -499,7 +516,8 @@ fn opencode_plugin_lives_in_its_own_plugin_dir() {
 #[test]
 fn opencode_source_without_marker_is_not_ours() {
     let ext = &OPENCODE_EXTENSION;
-    let foreign = "export default { id: \"x\", setup(ctx) { switch (t) { case \"session.created\": } } }";
+    let foreign =
+        "export default { id: \"x\", setup(ctx) { switch (t) { case \"session.created\": } } }";
     assert!(ext.events_in_source(foreign, false).is_empty());
     let stale = format!(
         "// {HOOK_MARKER}\nconst AGENT = \"opencode\";\ncase \"session.created\": case \"permission.asked\":"

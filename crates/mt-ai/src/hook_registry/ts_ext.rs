@@ -170,8 +170,7 @@ pub fn pi_agent_dir() -> Option<PathBuf> {
 }
 
 /// opencode 插件源码（2.x 插件的 TUI 部件；同 [`OMP_EXTENSION_SOURCE`]，不含机器相关信息）
-pub(super) const OPENCODE_PLUGIN_SOURCE: &str =
-    include_str!("../../assets/miniterm-opencode.ts");
+pub(super) const OPENCODE_PLUGIN_SOURCE: &str = include_str!("../../assets/miniterm-opencode.ts");
 
 /// opencode 插件处理的 opencode 服务端事件，与 `OPENCODE_PLUGIN_SOURCE` 里的
 /// `case "<event>":` 逐条对应（单测钉住两边一致）。事件形状按 opencode 2.4.2 实测

@@ -7,8 +7,8 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, point, px,
+    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, div, point,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::input::Input;
 use mt_extensions::{ComponentId, ComponentKind, ComponentStatus, ManifestState};
@@ -603,8 +603,7 @@ fn helper_rank(row: &ComponentRow) -> u8 {
 /// 否则取优先级最高的([`helper_rank`]),同级里 Linux x86_64 优先,再按列表顺序 ——
 /// 打开设置先看到有动静 / 装了的那个,一个都没装时落在最常见的服务器平台上。
 fn pick_helper(ranked: &[(ComponentId, u8)], chosen: Option<ComponentId>) -> usize {
-    if let Some(index) = chosen.and_then(|chosen| ranked.iter().position(|(id, _)| *id == chosen))
-    {
+    if let Some(index) = chosen.and_then(|chosen| ranked.iter().position(|(id, _)| *id == chosen)) {
         return index;
     }
     ranked
@@ -745,7 +744,11 @@ mod tests {
     #[test]
     fn 已安装平台那一行() {
         assert_eq!(installed_summary(&[], X64), None, "一个没装不出");
-        assert_eq!(installed_summary(&[X64], X64), None, "只装了所选的,状态行已说明");
+        assert_eq!(
+            installed_summary(&[X64], X64),
+            None,
+            "只装了所选的,状态行已说明"
+        );
         let other = installed_summary(&[MAC], X64).expect("装了别的平台要列出来");
         assert!(other.contains(helper_label(MAC)));
         let both = installed_summary(&[X64, MAC], X64).expect("所选之外还有别的");
