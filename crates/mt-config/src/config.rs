@@ -291,6 +291,12 @@ pub struct AppConfig {
     /// 缺字段会被保存路径的强类型反序列化静默丢弃，default 必须齐。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_lineage: Vec<SavedLineageEdge>,
+    /// 停用了会话扫描的 AI CLI(agent key,如 `"codex"`;设置 →「会话记录」)。历史面板、
+    /// 分支树、用量统计、手机端会话列表不再读它们的会话记录;状态灯、hook、续接不受影响
+    /// (口径见 `mt_ai::scan_scope`)。记**停用**名单:以后新接的 agent 默认在扫描范围内,
+    /// 认不出的条目原样留着(新版本写的名字)。空表不写进库。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_scan_disabled: Vec<String>,
     // === 用量面板偏好 ===
     //
     // 旧版存 localStorage 六个键（`UsageStatsModal.tsx:15-20`）；GPUI 壳里没有
@@ -1017,6 +1023,7 @@ impl Default for AppConfig {
             custom_theme_id: None,
             session_list_view: None,
             session_lineage: vec![],
+            session_scan_disabled: vec![],
             usage_scope: None,
             usage_range: None,
             usage_project: None,
@@ -2588,6 +2595,42 @@ mod tests {
         assert_eq!(config.usage_scope.as_deref(), Some("gemini"));
         assert_eq!(config.usage_range.as_deref(), Some("all"));
         assert_eq!(config.usage_auto_refresh, Some(7));
+    }
+
+    /// 会话扫描停用名单是纯增量字段:老配置读得进来(= 全扫)、空表不写盘、
+    /// 认不出的名字(新版本写的)原样往返。
+    #[test]
+    fn 会话扫描停用名单是纯增量字段() {
+        let legacy = r#"{
+            "projects": [],
+            "defaultShell": "cmd",
+            "availableShells": [],
+            "uiFontSize": 13,
+            "terminalFontSize": 14
+        }"#;
+        let config: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(config.session_scan_disabled.is_empty());
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            !json.contains("sessionScanDisabled"),
+            "没停用过就不该往磁盘上写这个键: {json}"
+        );
+
+        let with_list = r#"{
+            "projects": [],
+            "defaultShell": "cmd",
+            "availableShells": [],
+            "uiFontSize": 13,
+            "terminalFontSize": 14,
+            "sessionScanDisabled": ["codex", "grok", "未来的某家"]
+        }"#;
+        let config: AppConfig = serde_json::from_str(with_list).unwrap();
+        let reparsed: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            reparsed.session_scan_disabled,
+            ["codex", "grok", "未来的某家"]
+        );
     }
 
     #[test]

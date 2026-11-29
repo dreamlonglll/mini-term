@@ -99,6 +99,7 @@ mod pages_appearance;
 mod pages_env_vars;
 mod pages_extensions;
 mod pages_remote_notify;
+mod pages_sessions;
 mod pages_shortcuts;
 mod pages_system;
 mod pages_terminal;
@@ -128,6 +129,8 @@ pub enum SettingsPage {
     /// 远程通知(issue #87)。GPUI 版新增,原版没有这一页。
     RemoteNotify,
     AiHook,
+    /// 会话记录的扫描范围(停用不用的 AI CLI,历史 / 用量不再扫它)。GPUI 版新增。
+    AiSessions,
     System,
     Editor,
     /// 按需扩展(远程 Git helper 等)。GPUI 版新增,原版没有这一页。
@@ -148,6 +151,7 @@ impl SettingsPage {
             Self::AiNotification => "ai-notification",
             Self::RemoteNotify => "remote-notify",
             Self::AiHook => "ai-hook",
+            Self::AiSessions => "ai-sessions",
             Self::System => "system",
             Self::Editor => "editor",
             Self::Extensions => "extensions",
@@ -167,6 +171,7 @@ impl SettingsPage {
             Self::AiNotification => "menu.aiNotification",
             Self::RemoteNotify => "menu.remoteNotify",
             Self::AiHook => "menu.aiHook",
+            Self::AiSessions => "menu.aiSessions",
             Self::System => "menu.general",
             Self::Editor => "menu.editor",
             Self::Extensions => "menu.extensions",
@@ -203,6 +208,7 @@ const MENU_GROUPS: &[(&str, &[SettingsPage])] = &[
             SettingsPage::AiNotification,
             SettingsPage::RemoteNotify,
             SettingsPage::AiHook,
+            SettingsPage::AiSessions,
         ],
     ),
     (
@@ -227,6 +233,7 @@ pub const ALL_PAGES: &[SettingsPage] = &[
     SettingsPage::AiNotification,
     SettingsPage::RemoteNotify,
     SettingsPage::AiHook,
+    SettingsPage::AiSessions,
     SettingsPage::System,
     SettingsPage::Editor,
     SettingsPage::Extensions,
@@ -1396,6 +1403,7 @@ impl SettingsView {
             SettingsPage::AiNotification => self.render_notification_page(cx),
             SettingsPage::RemoteNotify => self.render_remote_notify_page(cx),
             SettingsPage::AiHook => self.render_hook_page(cx),
+            SettingsPage::AiSessions => self.render_sessions_page(cx),
             SettingsPage::System => self.render_system_page(cx),
             SettingsPage::Editor => self.render_editor_page(cx),
             SettingsPage::Extensions => self.render_extensions_page(cx),
@@ -1476,6 +1484,7 @@ mod tests {
                 "ai-notification",
                 "remote-notify",
                 "ai-hook",
+                "ai-sessions",
                 "system",
                 "editor",
                 "extensions",

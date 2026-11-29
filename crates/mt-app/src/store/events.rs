@@ -159,6 +159,9 @@ pub enum ConfigSection {
     View,
     /// 通用配置补丁(`patch_config`,设置页那一大片开关;托盘开关与上限也在这里)。
     Settings,
+    /// 会话记录的扫描范围(设置 →「会话记录」里停用 / 启用某家 AI CLI)。历史面板与
+    /// 用量面板据此重扫(`touches_session_scan`)。
+    SessionScan,
 }
 
 impl EventEmitter<StoreEvent> for AppStore {}
@@ -447,6 +450,14 @@ impl StoreEvent {
         )
     }
 
+    /// 会话记录的扫描范围变了(设置里停用 / 启用了某家):历史面板要重拉会话列表,
+    /// 用量面板要补一轮同步再重查(`SessionPanel` / `UsagePanel` 订阅它)。
+    ///
+    /// 依赖:`config.session_scan_disabled`(经 `AppStore::set_session_scan_enabled`)。
+    pub fn touches_session_scan(self) -> bool {
+        matches!(self, Self::Config(ConfigSection::SessionScan))
+    }
+
     /// 右侧会话抽屉(`SessionPanel`)渲染依赖的状态是否可能变了。
     ///
     /// 依赖:活动项目、项目名、远程连接名、树模式在跑会话实时状态(`find_live_session_pane`)、
@@ -530,6 +541,7 @@ mod tests {
             ConfigSection::CommandLibrary,
             ConfigSection::View,
             ConfigSection::Settings,
+            ConfigSection::SessionScan,
         ];
         for s in sections {
             match s {
@@ -541,7 +553,8 @@ mod tests {
                 | ConfigSection::MobileRelay
                 | ConfigSection::CommandLibrary
                 | ConfigSection::View
-                | ConfigSection::Settings => {}
+                | ConfigSection::Settings
+                | ConfigSection::SessionScan => {}
             }
         }
         let mut out = vec![
@@ -699,6 +712,20 @@ mod tests {
             accepted(StoreEvent::touches_ssh_connections),
             vec![StoreEvent::Config(ConfigSection::SshConnections)]
         );
+    }
+
+    /// 历史 / 用量面板的重扫只认扫描范围这一段;它不叫醒托盘、中转等非渲染观察者。
+    #[test]
+    fn 重扫会话只认扫描范围() {
+        assert_eq!(
+            accepted(StoreEvent::touches_session_scan),
+            vec![StoreEvent::Config(ConfigSection::SessionScan)]
+        );
+        let e = StoreEvent::Config(ConfigSection::SessionScan);
+        assert!(!e.touches_active_project());
+        assert!(!e.touches_tray());
+        assert!(!e.touches_relay_sync());
+        assert!(!e.touches_workspace());
     }
 
     /// 高频 OSC 标题变化只应唤醒真正展示标题的终端区与切换弹窗,不惊动侧栏与抽屉。

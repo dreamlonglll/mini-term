@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::agent::AgentKind;
+use crate::scan_scope::ScanScope;
 
 use super::codex::{
     codex_meta_from_line, codex_user_title_from_line, collect_codex_session_paths,
@@ -259,7 +260,7 @@ fn find_claude_session_file(project_dirs: &[PathBuf], session_id: &str) -> Optio
         .find(|p| p.is_file())
 }
 
-fn scan_claude_lineage(project_path: &str) -> Vec<LineageEdge> {
+pub(super) fn scan_claude_lineage(project_path: &str) -> Vec<LineageEdge> {
     let Some(home) = home_dir() else {
         return vec![];
     };
@@ -309,7 +310,7 @@ fn scan_claude_lineage(project_path: &str) -> Vec<LineageEdge> {
     edges
 }
 
-fn scan_codex_lineage(project_path: &str) -> Vec<LineageEdge> {
+pub(super) fn scan_codex_lineage(project_path: &str) -> Vec<LineageEdge> {
     let Some(home) = home_dir() else {
         return vec![];
     };
@@ -358,16 +359,37 @@ fn scan_codex_lineage(project_path: &str) -> Vec<LineageEdge> {
 /// 不写任何磁盘指针（forkedFrom 只有 /branch 路径写），这些边只存在于自记账，
 /// 标题必须在这里补：按 agent 找到父子文件做同一套前缀比对后并入返回；
 /// 已有磁盘边的 child 不重复。
+///
+/// 用户停用了扫描的 agent(见 [`crate::scan_scope`])既不扫磁盘边,自记账边也一并
+/// 跳过 —— 它的会话不在列表里,边挂不上任何节点,补标题还得去扫它的会话目录。
 pub fn scan_session_lineage(
     project_path: String,
     bookkept: Option<Vec<BookkeptLineageEdge>>,
 ) -> Vec<LineageEdge> {
-    let mut edges = scan_claude_lineage(&project_path);
-    edges.extend(scan_codex_lineage(&project_path));
-    if let Some(extra) = bookkept {
-        enrich_bookkept_edges(&project_path, extra, &mut edges);
+    scan_session_lineage_in(&project_path, bookkept, ScanScope::current())
+}
+
+fn scan_session_lineage_in(
+    project_path: &str,
+    bookkept: Option<Vec<BookkeptLineageEdge>>,
+    scope: ScanScope,
+) -> Vec<LineageEdge> {
+    let mut edges = super::sources::scan_lineage(project_path, scope);
+    let extra: Vec<BookkeptLineageEdge> = bookkept
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| bookkept_in_scope(e, scope))
+        .collect();
+    if !extra.is_empty() {
+        enrich_bookkept_edges(project_path, extra, &mut edges);
     }
     edges
+}
+
+/// 自记账边归哪家,口径同补标题时的分派(agent 缺省按 Claude)。认不出的留着 ——
+/// 扫描范围只认得出才停得掉。
+fn bookkept_in_scope(edge: &BookkeptLineageEdge, scope: ScanScope) -> bool {
+    AgentKind::from_session_agent(Some(&edge.agent)).is_none_or(|kind| scope.scans(kind))
 }
 
 fn enrich_bookkept_edges(
@@ -378,8 +400,14 @@ fn enrich_bookkept_edges(
     let have: std::collections::HashSet<String> =
         edges.iter().map(|e| e.session_id.clone()).collect();
     let home = home_dir();
+    // 找 Claude 桶目录要扫 `~/.claude/projects`:没有 claude 系的边就不扫(停用了
+    // claude 扫描、只剩别家自记账边时,这里是整条链路唯一还会碰 claude 目录的地方)
+    let needs_claude = extra
+        .iter()
+        .any(|e| AgentKind::from_session_agent(Some(&e.agent)) == Some(AgentKind::Claude));
     let claude_dirs: Vec<PathBuf> = home
         .as_ref()
+        .filter(|_| needs_claude)
         .map(|h| {
             let pd = h.join(".claude").join("projects");
             if pd.exists() {
@@ -602,6 +630,42 @@ mod tests {
         assert_eq!(
             claude_branch_title_from_lines(injected.iter().copied()),
             None
+        );
+    }
+
+    /// 停用了扫描的 agent:磁盘边不扫,自记账边也丢掉(缺省 agent 按 Claude 归);
+    /// 范围内的与认不出的照常并入。
+    #[test]
+    fn 停用的_agent_不出分支边() {
+        let bookkept = |agent: &str, child: &str| BookkeptLineageEdge {
+            agent: agent.into(),
+            session_id: child.into(),
+            parent_session_id: "parent-1".into(),
+            fork_point_uuid: None,
+        };
+        // 只留 agy:claude / codex 两个磁盘来源都不扫,测试不碰真实会话目录
+        let scope = ScanScope::without(AgentKind::ALL.into_iter().filter(|k| *k != AgentKind::Agy));
+        let edges = scan_session_lineage_in(
+            "/no/such/project",
+            Some(vec![
+                bookkept("codex", "codex-child"),
+                bookkept("", "claude-child"),
+                bookkept("claude", "claude-child-2"),
+                bookkept("agy", "agy-child"),
+                bookkept("gemini", "gemini-child"),
+            ]),
+            scope,
+        );
+        let children: Vec<&str> = edges.iter().map(|e| e.session_id.as_str()).collect();
+        assert_eq!(children, ["agy-child", "gemini-child"]);
+        // 一条自记账边都不剩时不去补标题(不碰任何目录)
+        assert!(
+            scan_session_lineage_in(
+                "/no/such/project",
+                Some(vec![bookkept("codex", "c")]),
+                scope
+            )
+            .is_empty()
         );
     }
 }

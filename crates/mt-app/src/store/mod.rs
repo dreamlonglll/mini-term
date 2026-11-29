@@ -667,6 +667,9 @@ impl AppStore {
         };
         config.clear_invalid_remote_git_permissions();
         crate::git::backend::sync_remote_git_permissions(&config);
+        // 会话记录的扫描范围要赶在任何扫描之前就位(历史面板、用量同步、中转的会话
+        // 列表请求都在这之后才起);只读模式下 config 是默认值 = 全扫
+        mt_ai::scan_scope::set_scan_scope(prefs::scan_scope_of(&config));
 
         // 布局库:开库 →(首次)从 config.json 灌一次 → 把库里的值覆盖回
         // `config` 的对应字段。**覆盖这一步是整个改造的支点** —— 各处 getter

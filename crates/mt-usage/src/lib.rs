@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mt_ai::AgentKind;
+use mt_ai::{AgentKind, ScanScope};
 use mt_core::path_key::windows_eq_key;
 
 /// 一个待解析的会话任务。
@@ -204,6 +204,67 @@ fn collect_agy_jobs(app_data_dir: &Path, jobs: &mut Vec<SessionJob>) {
     }
 }
 
+/// 用量账本的一家会话来源:从 home 出发枚举它的全部会话任务。
+struct UsageSource {
+    kind: AgentKind,
+    collect: fn(home: &Path, jobs: &mut Vec<SessionJob>),
+}
+
+/// 已接入用量统计的各家(一家一行,次序即同步次序)。**这张表就是「哪几家有用量」
+/// 的唯一来源**:账本同步按它遍历、[`agent_from_db`] 按它认账本里的 agent 串,
+/// 用户停用了扫描的整个跳过(`mt_ai::scan_scope`)。新接一家:写好 `collect_*_jobs`
+/// 与解析,在这里挂一行,再给 [`AgentFilter`] 加一档。
+const USAGE_SOURCES: &[UsageSource] = &[
+    UsageSource {
+        kind: AgentKind::Claude,
+        collect: collect_claude_jobs,
+    },
+    UsageSource {
+        kind: AgentKind::Codex,
+        collect: collect_codex_jobs,
+    },
+    UsageSource {
+        kind: AgentKind::Grok,
+        collect: collect_grok_jobs_at_home,
+    },
+    UsageSource {
+        kind: AgentKind::Agy,
+        collect: collect_agy_jobs_at_home,
+    },
+];
+
+/// 这一家接没接用量统计(设置页的「会话记录」据此标注停用它会影响到什么)。
+pub fn has_usage_stats(kind: AgentKind) -> bool {
+    USAGE_SOURCES.iter().any(|s| s.kind == kind)
+}
+
+/// grok 的会话根不一定在 home 下(`GROK_HOME`),由 hook_registry 的同一套口径定位。
+fn collect_grok_jobs_at_home(_home: &Path, jobs: &mut Vec<SessionJob>) {
+    if let Some(grok_home) = mt_ai::hook_registry::grok_home() {
+        collect_grok_jobs(&grok_home.join("sessions"), jobs);
+    }
+}
+
+/// agy 的数据目录由 mt-ai 定位(`~/.gemini/antigravity-cli`)。
+fn collect_agy_jobs_at_home(_home: &Path, jobs: &mut Vec<SessionJob>) {
+    if let Some(agy_dir) = mt_ai::sessions::agy_app_data_dir() {
+        collect_agy_jobs(&agy_dir, jobs);
+    }
+}
+
+/// 范围内各家的全部会话任务(账本同步一轮要过的文件)。
+fn collect_jobs(home: &Path, scope: ScanScope) -> Vec<SessionJob> {
+    collect_jobs_in(USAGE_SOURCES, home, scope)
+}
+
+fn collect_jobs_in(table: &[UsageSource], home: &Path, scope: ScanScope) -> Vec<SessionJob> {
+    let mut jobs = Vec::new();
+    for source in table.iter().filter(|s| scope.scans(s.kind)) {
+        (source.collect)(home, &mut jobs);
+    }
+    jobs
+}
+
 /// baseurl → 展示 host（保留端口，中转站常以端口区分）。
 fn url_host(url: &str) -> Option<String> {
     let s = url.trim();
@@ -309,17 +370,12 @@ pub enum AgentFilter {
 }
 
 /// 账本里存的 agent 字符串 → `ParsedSession` 要的 `&'static str`。
-/// 只认已接入用量统计的四家(与 [`AgentFilter`] 同集);未知值一律按 claude
-/// （账本只会写入这四种，兜底只为不 panic）。不借 agent 表的 `history` 位:
-/// pi 接了历史面板却没接用量统计,两件事不再同进同出。
+/// 只认已接入用量统计的几家([`USAGE_SOURCES`],与 [`AgentFilter`] 同集);未知值
+/// 一律按 claude(账本只会写入这几种,兜底只为不 panic)。不借 agent 表的 `history`
+/// 位:pi 接了历史面板却没接用量统计,两件事不再同进同出。
 pub(crate) fn agent_from_db(agent: &str) -> &'static str {
     AgentKind::parse(agent)
-        .filter(|k| {
-            matches!(
-                k,
-                AgentKind::Claude | AgentKind::Codex | AgentKind::Grok | AgentKind::Agy
-            )
-        })
+        .filter(|k| has_usage_stats(*k))
         .unwrap_or(AgentKind::Claude)
         .key()
 }
@@ -353,6 +409,57 @@ mod tests {
         for other in ["", "omp", "pi", "opencode", "什么鬼"] {
             assert_eq!(agent_from_db(other), "claude", "{other:?}");
         }
+    }
+
+    /// 用量来源表与改造前 `sync_round` 里的四次调用逐一对应(次序也不变),
+    /// 且与 [`AgentFilter`] 的四档同集。
+    #[test]
+    fn usage_sources_cover_the_four_agents() {
+        let kinds: Vec<AgentKind> = USAGE_SOURCES.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                AgentKind::Claude,
+                AgentKind::Codex,
+                AgentKind::Grok,
+                AgentKind::Agy
+            ]
+        );
+        for kind in kinds {
+            let f: AgentFilter = serde_json::from_str(&format!("\"{}\"", kind.key())).unwrap();
+            assert!(f != AgentFilter::All, "{kind:?}");
+        }
+    }
+
+    fn fake_claude(_: &Path, jobs: &mut Vec<SessionJob>) {
+        jobs.push(SessionJob::Codex {
+            path: PathBuf::from("claude.jsonl"),
+        });
+    }
+    fn fake_codex(_: &Path, _: &mut Vec<SessionJob>) {
+        panic!("停用的 codex 不该被扫")
+    }
+
+    /// 停用的那家**不枚举**(不是枚举完再丢),账本同步一轮里碰都不碰它的目录。
+    #[test]
+    fn disabled_usage_sources_are_not_collected() {
+        let table = [
+            UsageSource {
+                kind: AgentKind::Claude,
+                collect: fake_claude,
+            },
+            UsageSource {
+                kind: AgentKind::Codex,
+                collect: fake_codex,
+            },
+        ];
+        let scope = ScanScope::without([AgentKind::Codex]);
+        assert_eq!(collect_jobs_in(&table, Path::new("/h"), scope).len(), 1);
+        let none = ScanScope::without([AgentKind::Claude, AgentKind::Codex]);
+        assert!(collect_jobs_in(&table, Path::new("/h"), none).is_empty());
+        // 真表全部停用:一个目录都不碰
+        let all_off = ScanScope::without(AgentKind::ALL);
+        assert!(collect_jobs(Path::new("/no/such/home"), all_off).is_empty());
     }
 
     /// 筛选项的 serde 口径:面板传 `"agy"`,认得出;未知值仍被拒收。
