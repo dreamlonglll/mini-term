@@ -2608,6 +2608,42 @@ mod tests {
         assert!(is_attention_cause(event_cause("StopFailure", None, None)));
     }
 
+    // ---- opencode 特有语义 ----
+
+    /// opencode 插件的上报表同样必须全有状态映射。它同样沿用 omp / pi 的口径:打断与
+    /// 拒绝权限 = Stop+aborted(不算完成),权限框 = PermissionRequest 黄灯(Claude 语义,
+    /// 不是 Codex 那条「保持工作中」的特例:opencode 的权限框弹出时工具确实停着等),
+    /// 批准 / 拒绝后 PreToolUse / PermissionDenied 回到工作中、熄灯。
+    #[test]
+    fn opencode_reported_event_set_is_fully_mapped() {
+        for event in crate::hook_registry::OPENCODE_REPORTED_EVENTS {
+            if *event == "SessionEnd" {
+                continue;
+            }
+            assert!(
+                map_event(event, Some("opencode"), None).is_some(),
+                "{event} 无状态映射"
+            );
+        }
+        assert_eq!(
+            map_event("PermissionRequest", Some("opencode"), None),
+            Some("ai-idle")
+        );
+        assert!(is_attention_cause(event_cause("PermissionRequest", None, None)));
+        for resolved in ["PreToolUse", "PermissionDenied", "ElicitationResult"] {
+            assert_eq!(
+                map_event(resolved, Some("opencode"), None),
+                Some("ai-working"),
+                "{resolved}"
+            );
+        }
+        assert_eq!(
+            map_event_to_status("Stop", Some("opencode"), None, None, Some("aborted")),
+            Some("ai-idle")
+        );
+        assert!(is_user_abort_stop("Stop", Some("aborted")));
+    }
+
     // ---- Antigravity CLI(agy)特有语义 ----
 
     fn payload(value: serde_json::Value) -> HookPayload {
@@ -2836,7 +2872,8 @@ mod tests {
         assert!(agent_sends_session_end(Some("pi")));
         assert!(agent_sends_session_end(Some("some-wrapper-x")));
         assert!(!agent_sends_session_end(Some("agy")));
-        assert!(!agent_sends_session_end(Some("opencode")));
+        // opencode 插件在 TUI 退出时的清理函数里发 SessionEnd
+        assert!(agent_sends_session_end(Some("opencode")));
     }
 
     /// agy 的 pane 同样走得到 Esc 打断收敛(agy 打断不发任何 hook,实测)。

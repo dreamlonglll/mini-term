@@ -473,7 +473,7 @@ fn same_env_key(a: &str, b: &str) -> bool {
 /// - `resume_pending`:布局恢复置位、写一次即清,防重复写;
 /// - `remote`:远程 pane 的 PTY 是 ssh 启动器,启动初期可能停在口令交互上,
 ///   预写的命令会被当口令消费;
-/// - agent 不支持续接(opencode / pi / 认不出)或 id 非法:命令与白名单都在
+/// - agent 不支持续接(认不出的)或 id 非法:命令与白名单都在
 ///   [`mt_ai::agent::resume_command`](与 AI 历史面板共用一套)。
 ///
 /// **`enabled == false` 时调用方不该清 `resume_pending`** —— 标记的语义是
@@ -1300,6 +1300,12 @@ mod tests {
             resolve_auto_resume_command(true, true, Some(&s), false).as_deref(),
             Some("agy --conversation 7e54f704-1278-4123-8ad4-11e8f6922c82")
         );
+        // opencode 的会话身份只来自 hook(插件上报的当前根会话)
+        let s = session(Some("opencode"), "ses_dd90b895ffferq4eFbf1HlpwE3");
+        assert_eq!(
+            resolve_auto_resume_command(true, true, Some(&s), false).as_deref(),
+            Some("opencode -s ses_dd90b895ffferq4eFbf1HlpwE3")
+        );
         for agent in [None, Some(""), Some("claude-code")] {
             let s = session(agent, "abc-123");
             assert_eq!(
@@ -1314,7 +1320,7 @@ mod tests {
     /// `claude --resume <别家的 id>`。
     #[test]
     fn 自动续接认不出的_agent_不续() {
-        for agent in ["opencode", "gemini"] {
+        for agent in ["gemini", "open-code"] {
             let s = session(Some(agent), "abc-123");
             assert!(
                 resolve_auto_resume_command(true, true, Some(&s), false).is_none(),

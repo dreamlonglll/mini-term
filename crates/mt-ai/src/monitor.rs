@@ -214,7 +214,7 @@ impl StatusEmitter {
 /// 误差放大成 pane 整个会话期永久显示 idle。
 ///
 /// 判定**不看 hook server 是否在运行**：`hook_enabled` 默认关闭，且 WSL / SSH /
-/// opencode / pi 这些 pane 即便 server 开着也从来没有 hook 上报，它们的徽章全
+/// 没注册 hook 的 agent 这些 pane 即便 server 开着也从来没有 hook 上报，它们的徽章全
 /// 依赖这里的降级轮询（AGENTS.md 「只靠输入检测识别的 agent 拿得到状态徽章」）。
 /// 曾短暂加过一条 `if !server_running { return "idle" }` 的「AI 感知总开关」，
 /// 在默认配置下等于把全部 AI 徽章、完成通知、托盘灯静默关掉，且没解决它声称
@@ -396,7 +396,7 @@ fn settle_stalled_ai(
     if target == "idle" && pane_agent_lacks_session_end(hook_state, pty_id) {
         // 判定为已退出,而这家(agy)永远等不来 SessionEnd:直接按 SessionEnd 收尾,
         // 清掉 hook 状态回落轮询(同 `settle_exited_ai`)。只落一个 "idle" 的话这条
-        // hook 记录会一直留着,同 pane 之后跑没有 hook 的 agent(opencode 等)时
+        // hook 记录会一直留着,同 pane 之后跑没有 hook 上报的 agent 时
         // `resolve_status` 仍认它为权威,徽章卡在 idle
         hook_state.remove(pty_id);
     } else {
@@ -604,7 +604,7 @@ mod tests {
     /// 回归测试（PR #43 评审）：hook server 未运行**不得**让 AI 感知整体归零。
     /// `hook_enabled` 默认是 false，曾经的 `if !server_running { return "idle" }`
     /// 让全新安装与从没进过设置页的存量用户一次性失去全部 AI 徽章、完成通知与
-    /// 托盘灯；WSL/SSH/opencode/pi 这些永远拿不到 hook 上报的 pane 更是彻底没
+    /// 托盘灯；WSL/SSH 与没注册 hook 的 agent 这些拿不到 hook 上报的 pane 更是彻底没
     /// 出路。判定只看 pane 自己有没有 hook（is_hook_enabled），与 server 无关。
     #[test]
     fn no_hook_server_still_falls_back_to_polling() {

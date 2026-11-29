@@ -1,7 +1,7 @@
 //! Hook 注册/卸载模块
 //!
-//! 一键把 Claude Code / Codex / Grok / oh-my-pi / pi / Antigravity CLI 各家的 hook 配置写进
-//! 各自的配置文件，并提供配置片段供用户手动粘贴。原本是一组 Tauri command，迁移后是普通函数。
+//! 一键把 Claude Code / Codex / Grok / oh-my-pi / pi / Antigravity CLI / OpenCode 各家的 hook
+//! 配置写进各自的配置文件，并提供配置片段供用户手动粘贴。原本是一组 Tauri command，迁移后是普通函数。
 //!
 //! # Antigravity CLI（agy）
 //!
@@ -17,6 +17,13 @@
 //! [`PI_EXTENSION_SOURCE`]）整份写进该目录；扩展在 CLI 进程内直接 `fetch` 本地 hook
 //! 服务器，事件名翻译成与 Claude 同名的 PascalCase 后 POST，hook server 不用为它们
 //! 改一行。详见 [`TsExtension`]。
+//!
+//! # OpenCode 同样不走 sidecar，且只认 2.x
+//!
+//! 写的是 2.x 插件的 **TUI 部件**（`{config_dir}/plugins/miniterm/tui.ts`，模板
+//! [`OPENCODE_PLUGIN_SOURCE`]），与 omp / pi 共用 [`TsExtension`] 那套注册 / 自愈 / 卸载。
+//! 不用 server 部件：2.x 默认所有终端共用一个后台服务，server 部件拿到的环境变量是
+//! 第一个拉起服务的终端那份，分不清 pane。1.x 的插件写法 2.x 加载器直接拒收，不做兼容。
 //!
 //! # Grok 的两处结构性差异（改动前先读 [`register_grok_hooks`] 与
 //! [`GROK_HOOK_FILE`] 的注释）
@@ -202,8 +209,9 @@ pub use claude::sync_claude_hooks_if_registered;
 pub use codex::sync_codex_hooks_feature_if_registered;
 pub use grok::sync_grok_hooks_if_registered;
 pub use ts_ext::{
-    OMP_REPORTED_EVENTS, PI_REPORTED_EVENTS, omp_agent_dir, pi_agent_dir,
-    sync_omp_hooks_if_registered, sync_pi_hooks_if_registered,
+    OMP_REPORTED_EVENTS, OPENCODE_REPORTED_EVENTS, PI_REPORTED_EVENTS, omp_agent_dir,
+    opencode_config_dir, pi_agent_dir, sync_omp_hooks_if_registered,
+    sync_opencode_hooks_if_registered, sync_pi_hooks_if_registered,
 };
 
 use agy::*;
@@ -232,6 +240,9 @@ pub enum HookAgent {
     Pi,
     /// Antigravity CLI（agy）：写 `~/.gemini/config/hooks.json` 里我们自己的组
     Agy,
+    /// OpenCode（2.x）：同 omp / pi 写进程内 TS 插件（TUI 部件），见模块注释
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl HookAgent {
@@ -242,6 +253,7 @@ impl HookAgent {
         HookAgent::Omp,
         HookAgent::Pi,
         HookAgent::Agy,
+        HookAgent::OpenCode,
     ];
 
     /// 注册目标对应的 agent。标识与展示名都查 [`crate::agent`] 那张表,
@@ -254,6 +266,7 @@ impl HookAgent {
             HookAgent::Omp => AgentKind::Omp,
             HookAgent::Pi => AgentKind::Pi,
             HookAgent::Agy => AgentKind::Agy,
+            HookAgent::OpenCode => AgentKind::OpenCode,
         }
     }
 
@@ -280,6 +293,7 @@ impl HookAgent {
             HookAgent::Omp => OMP_EXTENSION.events,
             HookAgent::Pi => PI_EXTENSION.events,
             HookAgent::Agy => AGY_HOOK_EVENTS,
+            HookAgent::OpenCode => OPENCODE_EXTENSION.events,
         }
     }
 
@@ -291,6 +305,7 @@ impl HookAgent {
             HookAgent::Omp => OMP_EXTENSION.registered_events(),
             HookAgent::Pi => PI_EXTENSION.registered_events(),
             HookAgent::Agy => registered_agy_events(),
+            HookAgent::OpenCode => OPENCODE_EXTENSION.registered_events(),
         }
     }
 
@@ -303,6 +318,7 @@ impl HookAgent {
             HookAgent::Omp => OMP_EXTENSION.path(),
             HookAgent::Pi => PI_EXTENSION.path(),
             HookAgent::Agy => agy_hooks_path(),
+            HookAgent::OpenCode => OPENCODE_EXTENSION.path(),
         };
         let Some(raw) = raw else {
             return String::new();
@@ -324,10 +340,11 @@ impl HookAgent {
             HookAgent::Claude => register_claude_hooks(hook_path),
             HookAgent::Codex => register_codex_hooks(hook_path),
             HookAgent::Grok => register_grok_hooks(hook_path),
-            // omp / pi 走的是进程内 TS 扩展，用不着 hook 二进制的路径
+            // omp / pi / opencode 走的是进程内 TS 扩展，用不着 hook 二进制的路径
             HookAgent::Omp => OMP_EXTENSION.register(),
             HookAgent::Pi => PI_EXTENSION.register(),
             HookAgent::Agy => register_agy_hooks(hook_path),
+            HookAgent::OpenCode => OPENCODE_EXTENSION.register(),
         }
     }
 
@@ -339,10 +356,11 @@ impl HookAgent {
             HookAgent::Omp => OMP_EXTENSION.unregister(),
             HookAgent::Pi => PI_EXTENSION.unregister(),
             HookAgent::Agy => unregister_agy_hooks(),
+            HookAgent::OpenCode => OPENCODE_EXTENSION.unregister(),
         }
     }
 
-    /// 与 [`Self::unregister`] 同一套摘除逻辑,结果是摘掉的条目数(omp / pi 是文件数)。
+    /// 与 [`Self::unregister`] 同一套摘除逻辑,结果是摘掉的条目数(omp / pi / opencode 是文件数)。
     /// 拿不到 home / 配置目录时按「没有可摘的」返回 0。
     fn remove_entries(self) -> Result<usize, String> {
         match self {
@@ -357,6 +375,7 @@ impl HookAgent {
             HookAgent::Omp => OMP_EXTENSION.remove_entries(),
             HookAgent::Pi => PI_EXTENSION.remove_entries(),
             HookAgent::Agy => agy_hooks_path().map_or(Ok(0), |path| remove_agy_entries_at(&path)),
+            HookAgent::OpenCode => OPENCODE_EXTENSION.remove_entries(),
         }
     }
 }
@@ -455,12 +474,12 @@ pub fn get_ai_hook_registrations() -> Vec<HookRegistrationInfo> {
         .collect()
 }
 
-/// TS 扩展片段的落盘位置:与面板那一行同一个路径(跟着 `PI_CODING_AGENT_DIR` 走),
-/// 拿不到 home 时退回缺省目录的写法。
-fn ts_snippet_file(agent: HookAgent, default_agent_dir: &str) -> String {
+/// TS 扩展片段的落盘位置:与面板那一行同一个路径(跟着 `PI_CODING_AGENT_DIR` /
+/// `OPENCODE_CONFIG_DIR` 走),拿不到 home 时退回缺省位置的写法。
+fn ts_snippet_file(agent: HookAgent, default_file: &str) -> String {
     let shown = agent.display_path();
     if shown.is_empty() {
-        format!("{default_agent_dir}/extensions/{EXTENSION_FILE}")
+        default_file.to_string()
     } else {
         shown
     }
@@ -551,7 +570,7 @@ pub fn get_hook_config_snippet() -> Result<Value, String> {
                 {
                     // 扩展文件不含机器相关信息，整份照抄即可；omp 只在启动时扫描
                     // 扩展目录，保存后要重启或 /reload-plugins
-                    "file": ts_snippet_file(HookAgent::Omp, "~/.omp/agent"),
+                    "file": ts_snippet_file(HookAgent::Omp, "~/.omp/agent/extensions/miniterm.ts"),
                     "note": "整份保存；omp 需重启或执行 /reload-plugins",
                     "content": OMP_EXTENSION_SOURCE
                 }
@@ -561,9 +580,22 @@ pub fn get_hook_config_snippet() -> Result<Value, String> {
             "files": [
                 {
                     // 与 omp 同理;pi 的模板另一份,两家不能互抄
-                    "file": ts_snippet_file(HookAgent::Pi, "~/.pi/agent"),
+                    "file": ts_snippet_file(HookAgent::Pi, "~/.pi/agent/extensions/miniterm.ts"),
                     "note": "整份保存；pi 需重启或执行 /reload",
                     "content": PI_EXTENSION_SOURCE
+                }
+            ]
+        },
+        "opencode": {
+            "files": [
+                {
+                    // 目录插件 plugins/miniterm/ 里只放这一个 TUI 部件;只认 opencode 2.x
+                    "file": ts_snippet_file(
+                        HookAgent::OpenCode,
+                        "~/.config/opencode/plugins/miniterm/tui.ts"
+                    ),
+                    "note": "整份保存（需 opencode 2.x）；正在运行的 opencode 需退出重开",
+                    "content": OPENCODE_PLUGIN_SOURCE
                 }
             ]
         },

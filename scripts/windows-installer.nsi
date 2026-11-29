@@ -25,8 +25,8 @@
 ; (mt-ssh-cli 的 daemon 跑在那里);升级不删、也不去清场扩展目录 —— 旧版本 daemon 留在原来的
 ; 内容寻址目录里接着跑,新版本 CLI 靠版本握手换代(只换代更旧的),闲 10 分钟自己退出。
 ;
-; 真卸载时顺带摘掉 mini-term 写进六家 AI 工具(Claude / Codex / Grok / oh-my-pi / pi /
-; Antigravity CLI)配置里的 hook 注册(`mini-term.exe --unregister-hooks`),升级时不摘 ——
+; 真卸载时顺带摘掉 mini-term 写进七家 AI 工具(Claude / Codex / Grok / oh-my-pi / pi /
+; Antigravity CLI / OpenCode)配置里的 hook 注册(`mini-term.exe --unregister-hooks`),升级时不摘 ——
 ; 新安装器调旧卸载器带 /UPGRADE 区分,详见 UNINSTALL_OLD 宏与 Section "Uninstall" 的注释。
 ;
 ; 桌面快捷方式是组件页上的可选项(SecDesktop):全新安装默认勾上;升级时沿用

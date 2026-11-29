@@ -38,6 +38,11 @@
 //!   [`hook_registry`] 把自带的扩展整份写进 `~/.omp/agent/extensions/` /
 //!   `~/.pi/agent/extensions/`,扩展在 CLI 进程内 `fetch` 本地 hook 服务器,事件名
 //!   翻译成与 Claude 同名的 PascalCase。两家扩展 API 已分叉,模板各一份。
+//! - **OpenCode 同样走进程内 TS 插件,只认 2.x**:写的是插件的 **TUI 部件**
+//!   (`~/.config/opencode/plugins/miniterm/tui.ts`)而不是 server 部件 —— 2.x 默认所有
+//!   终端共用一个后台服务,server 部件拿到的环境变量是第一个拉起服务的终端那份,分不清
+//!   pane。只报当前看着的那个根会话;父会话撞上还在跑的子代理时完成延后(子代理总在
+//!   后台跑)。opencode 仍没有可解析的会话记录,会话身份只来自 hook。
 //! - **Antigravity CLI(agy)走 sidecar,但口径与别家不同**:只注册 `PreInvocation` /
 //!   `Stop`(绝不注册 `PreToolUse` —— sidecar 对 agy 输出的 `{}` 在那上面等于拒绝工具);
 //!   子代理事件(`lastUserInput` 为空)整条丢弃;退出不发任何 hook,由 monitor 的

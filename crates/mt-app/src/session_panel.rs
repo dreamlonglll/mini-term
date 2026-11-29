@@ -2145,7 +2145,7 @@ mod tests {
     /// 历史面板的「恢复」「复制恢复命令」会给出一条对不上号的命令)。
     #[test]
     fn 不支持续接的_agent_不出命令() {
-        for session_type in ["opencode", "whatever"] {
+        for session_type in ["gemini", "whatever"] {
             assert_eq!(
                 session_resume_command(&ai_session(session_type, "id1")),
                 None,

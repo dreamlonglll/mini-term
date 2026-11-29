@@ -1,20 +1,26 @@
 use super::*;
 
-// ─── 进程内 TS 扩展（oh-my-pi / pi）注册/卸载 ───
+// ─── 进程内 TS 扩展（oh-my-pi / pi / opencode）注册/卸载 ───
 //
-// 两家同一套做法（[`TsExtension`]）：整份模板写进 `{agent_dir}/extensions/miniterm.ts`。
-// 「注册现状」的判据是扩展文件在场且带 `miniterm-hook` 标识；事件计数按文件里
-// `pi.on("<event>"` 的出现与否对账，老版本模板缺的事件就显示成「旧版本 N/M」。
-// 启动期自愈（`sync_*_hooks_if_registered`）在文件内容与当前模板不同时整份重写
-// ——模板修了 bug / 加了事件，老用户下次启动即拿到，不必再点一次「注册」。
+// 三家同一套做法（[`TsExtension`]）：整份模板写进 CLI 自己的扩展目录——omp / pi 是
+// `{agent_dir}/extensions/miniterm.ts`，opencode 2.x 是 `{config_dir}/plugins/miniterm/tui.ts`。
+// 「注册现状」的判据是文件在场且带 `miniterm-hook` 标识；事件计数按文件里订阅写法
+// （omp / pi 是 `pi.on("<event>"`、opencode 是 `case "<event>":`）的出现与否对账，老版本
+// 模板缺的事件就显示成「旧版本 N/M」。启动期自愈（`sync_*_hooks_if_registered`）在文件
+// 内容与当前模板不同时整份重写——模板修了 bug / 加了事件，老用户下次启动即拿到，不必再
+// 点一次「注册」。
 //
-// 两家的扩展 API 已经分叉（pi 有 `agent_settled`、换会话走 shutdown + start；omp
+// omp 与 pi 的扩展 API 已经分叉（pi 有 `agent_settled`、换会话走 shutdown + start；omp
 // 有 `session_switch` / 工具审批事件），模板各写一份、不能互换。文件名相同是有意的：
 // 有人把 omp 的模板手抄进 pi 的扩展目录（issue #85 就是这么试的），它带着标识，
 // pi 的自愈会认出「旧版本」并换成 pi 的模板。设了 `PI_CODING_AGENT_DIR` 时两家落在
 // 同一个文件上，归属改按模板自报的 `const AGENT` 认（见 [`TsExtension::owns`]）。
+//
+// opencode 只认 2.x 的插件 API（1.x 的写法 2.x 加载器直接拒收，用户拍板只适配 2.x）。
+// 它装的是插件的 **TUI 部件**而不是 server 部件：2.x 默认所有终端共用一个后台服务，
+// server 部件跑在那里、环境变量是第一个拉起它的终端那份，认不出 pane（模板头注释有实测细节）。
 
-/// 写进扩展目录的文件名（omp 与 pi 相同，各在各的 agent 目录下）
+/// omp / pi 写进扩展目录的文件名（两家相同，各在各的 agent 目录下）
 pub(super) const EXTENSION_FILE: &str = "miniterm.ts";
 
 /// omp 扩展源码（随主程序编译进来，注册时整份落盘）。文件本身不含任何机器相关
@@ -163,16 +169,107 @@ pub fn pi_agent_dir() -> Option<PathBuf> {
     ))
 }
 
-/// 一家「hook 是进程内 TS 扩展」的 CLI：整份模板写进 `{agent_dir}/extensions/miniterm.ts`。
+/// opencode 插件源码（2.x 插件的 TUI 部件；同 [`OMP_EXTENSION_SOURCE`]，不含机器相关信息）
+pub(super) const OPENCODE_PLUGIN_SOURCE: &str =
+    include_str!("../../assets/miniterm-opencode.ts");
+
+/// opencode 插件处理的 opencode 服务端事件，与 `OPENCODE_PLUGIN_SOURCE` 里的
+/// `case "<event>":` 逐条对应（单测钉住两边一致）。事件形状按 opencode 2.4.2 实测
+/// （`ctx.data.listen` 收到的 `{ details: { type, data } }`）。
+pub(super) const OPENCODE_HOOK_EVENTS: &[&str] = &[
+    "session.created",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "permission.asked",
+    "permission.replied",
+    "form.created",
+    "form.replied",
+    "form.cancelled",
+    "session.deleted",
+];
+
+/// opencode 插件会上报给 hook 服务器的事件名，口径同 [`OMP_REPORTED_EVENTS`]。
+/// `PreToolUse` 只在批准权限后发一次（工具接着跑、黄灯熄灭），插件不逐个上报工具调用。
+pub const OPENCODE_REPORTED_EVENTS: &[&str] = &[
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "Stop",
+    "StopFailure",
+    "PermissionRequest",
+    "PermissionDenied",
+    "PreToolUse",
+    "Elicitation",
+    "ElicitationResult",
+];
+
+/// opencode 2.x 的全局配置目录（纯函数，环境取值由 [`opencode_config_dir`] 负责）：
+/// `OPENCODE_CONFIG_DIR` 整个**替换**它（不是追加）；否则 `{XDG_CONFIG_HOME 或 ~/.config}/opencode`
+/// ——Windows 也是 `%USERPROFILE%\.config\opencode`，不走 `%APPDATA%`。口径照 2.4.2 的
+/// `process.env.OPENCODE_CONFIG_DIR ?? xdg.config`。空串一律按没设（opencode 对
+/// `OPENCODE_CONFIG_DIR=""` 的行为未定义，不值得跟）。
+pub(super) fn opencode_config_dir_from(
+    home: &std::path::Path,
+    config_dir: Option<&str>,
+    xdg_config_home: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = config_dir.filter(|d| !d.trim().is_empty()) {
+        return PathBuf::from(dir);
+    }
+    xdg_config_home
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("opencode")
+}
+
+/// opencode 2.x 的全局配置目录（缺省 `~/.config/opencode`）。
+///
+/// ⚠️ 取的是 **mini-term 自己的**环境变量。opencode 的后台服务读的是它被拉起时那份，
+/// 两边设得不一样（只在某个终端里 export 了 `OPENCODE_CONFIG_DIR`）就会写错地方——
+/// 与 pi 的 `PI_CODING_AGENT_DIR` 同一个局限，罕见，不额外处理。
+pub fn opencode_config_dir() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let env = |k: &str| std::env::var(k).ok();
+    Some(opencode_config_dir_from(
+        &home,
+        env("OPENCODE_CONFIG_DIR").as_deref(),
+        env("XDG_CONFIG_HOME").as_deref(),
+    ))
+}
+
+/// omp / pi 模板里订阅一个事件的写法
+fn pi_on_token(event: &str) -> String {
+    format!("pi.on(\"{}\"", event)
+}
+
+/// opencode 模板里处理一个事件的写法（模板里的 `case "…":` 只留给事件）
+fn case_token(event: &str) -> String {
+    format!("case \"{}\":", event)
+}
+
+/// 一家「hook 是进程内 TS 扩展」的 CLI：整份模板写进 `{root_dir}/{rel_path}`。
 pub(super) struct TsExtension {
     /// 结果文案里的展示名（与 agent 表的 label 一致）
     pub(super) label: &'static str,
-    /// 日志里的短名
+    /// 日志里的短名；也是模板自报的 `const AGENT`
     pub(super) tag: &'static str,
     pub(super) source: &'static str,
     /// 模板订阅的事件（面板「N/M」的分母）
     pub(super) events: &'static [&'static str],
-    pub(super) agent_dir: fn() -> Option<PathBuf>,
+    /// CLI 的配置根目录（omp / pi 的 agent 目录、opencode 的配置目录）
+    pub(super) root_dir: fn() -> Option<PathBuf>,
+    /// 扩展文件相对根目录的路径
+    pub(super) rel_path: &'static [&'static str],
+    /// 模板里订阅一个事件的写法（注册现状按它数事件）
+    pub(super) event_token: fn(&str) -> String,
+    /// 所在目录是 mini-term 独占的（opencode 的 `plugins/miniterm/`）：卸载时空目录一并删掉。
+    /// omp / pi 的 `extensions/` 是大家共用的，不碰
+    pub(super) own_dir: bool,
+    /// 结果文案里怎么称呼它（omp / pi 叫扩展、opencode 叫插件，与各家文档一致）
+    pub(super) noun: &'static str,
     /// 正在运行的实例怎么装上新扩展：它们都只在启动时扫描扩展目录，结果文案里
     /// 必须把这句带给用户，否则他会以为注册没生效。
     pub(super) reload_hint: &'static str,
@@ -183,7 +280,11 @@ pub(super) const OMP_EXTENSION: TsExtension = TsExtension {
     tag: "omp",
     source: OMP_EXTENSION_SOURCE,
     events: OMP_HOOK_EVENTS,
-    agent_dir: omp_agent_dir,
+    root_dir: omp_agent_dir,
+    rel_path: &["extensions", EXTENSION_FILE],
+    event_token: pi_on_token,
+    own_dir: false,
+    noun: "扩展",
     reload_hint: "正在运行的 omp 需重启或执行 /reload-plugins 才生效",
 };
 
@@ -192,8 +293,28 @@ pub(super) const PI_EXTENSION: TsExtension = TsExtension {
     tag: "pi",
     source: PI_EXTENSION_SOURCE,
     events: PI_HOOK_EVENTS,
-    agent_dir: pi_agent_dir,
+    root_dir: pi_agent_dir,
+    rel_path: &["extensions", EXTENSION_FILE],
+    event_token: pi_on_token,
+    own_dir: false,
+    noun: "扩展",
     reload_hint: "正在运行的 pi 需重启或执行 /reload 才生效",
+};
+
+/// opencode 2.x：目录插件 `plugins/miniterm/`，只放一个 `tui.ts`（实测不需要 server
+/// 部件、不需要 package.json，按根目录文件名认部件）。新开的 TUI 直接加载，后台服务
+/// 不用重启（2.4.2 实测）；已经开着的 TUI 只在启动时加载插件。
+pub(super) const OPENCODE_EXTENSION: TsExtension = TsExtension {
+    label: "OpenCode",
+    tag: "opencode",
+    source: OPENCODE_PLUGIN_SOURCE,
+    events: OPENCODE_HOOK_EVENTS,
+    root_dir: opencode_config_dir,
+    rel_path: &["plugins", "miniterm", "tui.ts"],
+    event_token: case_token,
+    own_dir: true,
+    noun: "插件",
+    reload_hint: "正在运行的 opencode 需退出重开才生效（需 opencode 2.x）",
 };
 
 /// 模板自报的身份(`const AGENT = "omp";` 里的那个串);没有这一行返回 `None`。
@@ -203,23 +324,24 @@ pub(super) fn template_agent(source: &str) -> Option<&str> {
 }
 
 impl TsExtension {
-    /// mini-term 写入的扩展文件路径：`{agent_dir}/extensions/miniterm.ts`
+    /// mini-term 写入的扩展文件路径：`{root_dir}/{rel_path}`
     pub(super) fn path(&self) -> Option<PathBuf> {
-        (self.agent_dir)().map(|d| d.join("extensions").join(EXTENSION_FILE))
+        (self.root_dir)().map(|d| self.rel_path.iter().fold(d, |p, seg| p.join(seg)))
     }
 
-    /// 同一类的另一家(omp ↔ pi)
-    pub(super) fn other(&self) -> &'static TsExtension {
-        if self.tag == OMP_EXTENSION.tag {
-            &PI_EXTENSION
-        } else {
-            &OMP_EXTENSION
+    /// 可能与本家共用同一个文件的另一家(omp ↔ pi,见 [`pi_agent_dir_from`]);opencode 没有
+    pub(super) fn other(&self) -> Option<&'static TsExtension> {
+        match self.tag {
+            "omp" => Some(&PI_EXTENSION),
+            "pi" => Some(&OMP_EXTENSION),
+            _ => None,
         }
     }
 
     /// 两家是否落在同一个文件上(设了 `PI_CODING_AGENT_DIR`,见 [`pi_agent_dir_from`])
     fn shares_file_with_other(&self) -> bool {
-        self.path().is_some_and(|p| Some(p) == self.other().path())
+        self.other()
+            .is_some_and(|other| self.path().is_some_and(|p| Some(p) == other.path()))
     }
 
     /// 这份文件算不算本家的(含旧版)。不带 miniterm-hook 标识的不是我们写的,一律不算
@@ -239,8 +361,8 @@ impl TsExtension {
             }
     }
 
-    /// 某段扩展源码里订阅了本家的哪些事件（`pi.on("<event>"`）;不是本家的文件
-    /// ([`Self::owns`])一律按「没注册」。
+    /// 某段扩展源码里订阅了本家的哪些事件（按 [`Self::event_token`] 的写法认）;
+    /// 不是本家的文件([`Self::owns`])一律按「没注册」。
     pub(super) fn events_in_source(
         &self,
         source: &str,
@@ -251,7 +373,7 @@ impl TsExtension {
         }
         self.events
             .iter()
-            .filter(|e| source.contains(&format!("pi.on(\"{}\"", e)))
+            .filter(|e| source.contains(&(self.event_token)(e)))
             .map(|e| e.to_string())
             .collect()
     }
@@ -286,42 +408,43 @@ impl TsExtension {
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建 extensions 目录失败: {}", e))?;
+                .map_err(|e| format!("创建 {} 失败: {}", parent.display(), e))?;
         }
         crate::util::atomic_write(&path, self.source.as_bytes())
-            .map_err(|e| format!("写入 {} 失败: {}", EXTENSION_FILE, e))?;
+            .map_err(|e| format!("写入 {} 失败: {}", path.display(), e))?;
         Ok(true)
     }
 
     pub(super) fn register(&self) -> Result<String, String> {
         // 两家共用一个文件时,注册本家只能顶掉另一家:结果行里说清楚,别让人以为两家都装着
-        let replaces_other = self.shares_file_with_other()
-            && self
-                .path()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .is_some_and(|c| self.other().owns(&c, true));
+        let replaced_other = self.other().filter(|other| {
+            self.shares_file_with_other()
+                && self
+                    .path()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .is_some_and(|c| other.owns(&c, true))
+        });
         let written = self.write()?;
         Ok(if written {
-            let replaced = if replaces_other {
+            let replaced = replaced_other.map_or(String::new(), |other| {
                 format!(
-                    "；{} 与它共用 PI_CODING_AGENT_DIR 指向的目录，原来的 {} 扩展已被替换",
-                    self.other().label,
-                    self.other().label
+                    "；{} 与它共用 PI_CODING_AGENT_DIR 指向的目录，原来的 {} {}已被替换",
+                    other.label, other.label, other.noun
                 )
-            } else {
-                String::new()
-            };
+            });
             format!(
-                "{}: 扩展已写入 (共 {} 个事件)；{}{}",
+                "{}: {}已写入 (共 {} 个事件)；{}{}",
                 self.label,
+                self.noun,
                 self.events.len(),
                 self.reload_hint,
                 replaced
             )
         } else {
             format!(
-                "{}: 扩展已是最新 (共 {} 个事件)",
+                "{}: {}已是最新 (共 {} 个事件)",
                 self.label,
+                self.noun,
                 self.events.len()
             )
         })
@@ -333,19 +456,24 @@ impl TsExtension {
         let removed = self.remove_entries()?;
         Ok(if removed == 0 {
             format!(
-                "{}: 未发现 mini-term 写入的 {}，无需卸载",
-                self.label, EXTENSION_FILE
+                "{}: 未发现 mini-term 写入的{}文件，无需卸载",
+                self.label, self.noun
             )
         } else {
-            format!("{}: 已移除扩展文件", self.label)
+            format!("{}: 已移除{}文件", self.label, self.noun)
         })
     }
 
     pub(super) fn remove_entries(&self) -> Result<usize, String> {
         let shared = self.shares_file_with_other();
-        self.path().map_or(Ok(0), |path| {
-            remove_extension_at(&path, |source| self.owns(source, shared))
-        })
+        let Some(path) = self.path() else {
+            return Ok(0);
+        };
+        let removed = remove_extension_at(&path, |source| self.owns(source, shared))?;
+        if removed > 0 && self.own_dir {
+            remove_own_dir_if_empty(&path);
+        }
+        Ok(removed)
     }
 
     /// 已注册用户的启动期自愈：扩展文件与当前模板不同就整份重写。
@@ -374,12 +502,21 @@ pub(super) fn remove_extension_at(
         return Ok(0);
     }
     let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取 {} 失败: {}", EXTENSION_FILE, e))?;
+        .map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
     if !owns(&content) {
         return Ok(0);
     }
-    std::fs::remove_file(path).map_err(|e| format!("删除 {} 失败: {}", EXTENSION_FILE, e))?;
+    std::fs::remove_file(path).map_err(|e| format!("删除 {} 失败: {}", path.display(), e))?;
     Ok(1)
+}
+
+/// mini-term 独占的插件目录(opencode 的 `plugins/miniterm/`)删空了就一并删掉。
+/// 只删**空**目录(`remove_dir` 遇到非空直接失败):用户往里放了别的文件就留着;
+/// 失败一律忽略——文件已经删掉,目录残留不影响任何行为。
+pub(super) fn remove_own_dir_if_empty(file: &std::path::Path) {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// omp 的启动期自愈，见 [`TsExtension::sync_if_registered`]
@@ -390,4 +527,9 @@ pub fn sync_omp_hooks_if_registered() {
 /// pi 的启动期自愈，见 [`TsExtension::sync_if_registered`]
 pub fn sync_pi_hooks_if_registered() {
     PI_EXTENSION.sync_if_registered();
+}
+
+/// opencode 的启动期自愈，见 [`TsExtension::sync_if_registered`]
+pub fn sync_opencode_hooks_if_registered() {
+    OPENCODE_EXTENSION.sync_if_registered();
 }

@@ -174,7 +174,9 @@ fn unknown_agent_is_rejected_at_deserialization() {
     assert!(serde_json::from_str::<HookAgent>("\"omp\"").is_ok());
     assert!(serde_json::from_str::<HookAgent>("\"pi\"").is_ok());
     assert!(serde_json::from_str::<HookAgent>("\"agy\"").is_ok());
+    assert!(serde_json::from_str::<HookAgent>("\"opencode\"").is_ok());
     assert!(serde_json::from_str::<HookAgent>("\"gemini\"").is_err());
+    assert!(serde_json::from_str::<HookAgent>("\"open_code\"").is_err());
     assert!(serde_json::from_str::<HookAgent>("\"antigravity\"").is_err());
     assert!(serde_json::from_str::<HookAgent>("\"Claude\"").is_err());
 }
@@ -189,7 +191,7 @@ fn every_agent_exposes_complete_metadata() {
         assert!(!agent.label().is_empty());
         assert!(!agent.events().is_empty(), "{} 的事件集为空", agent.key());
     }
-    assert_eq!(keys.len(), 6);
+    assert_eq!(keys.len(), 7);
 }
 
 /// key / 展示名改由 agent 表供给后,与改造前逐字相同,且与 serde 名对齐
@@ -203,6 +205,7 @@ fn key_label_come_from_agent_table_unchanged() {
         (HookAgent::Omp, "omp", "oh-my-pi"),
         (HookAgent::Pi, "pi", "pi"),
         (HookAgent::Agy, "agy", "Antigravity CLI"),
+        (HookAgent::OpenCode, "opencode", "OpenCode"),
     ];
     assert_eq!(expected.len(), HookAgent::ALL.len());
     for (agent, key, label) in expected {
@@ -217,15 +220,18 @@ fn key_label_come_from_agent_table_unchanged() {
     // 反查只认 key 原文(不走 agent 表的别名/宽松口径):勾选值只可能是 key
     assert_eq!(HookAgent::from_key("claude-code"), None);
     assert_eq!(HookAgent::from_key("Claude"), None);
-    assert_eq!(HookAgent::from_key("opencode"), None);
+    assert_eq!(HookAgent::from_key("OpenCode"), None);
 }
 
-// ---- 进程内 TS 扩展（omp / pi） ----
+// ---- 进程内 TS 扩展（omp / pi / opencode） ----
 
-/// 从扩展源码里抠出所有 `pi.on("<event>"` 的事件名。
-fn subscribed_events(source: &str) -> std::collections::BTreeSet<String> {
+/// 三家 TS 扩展
+const TS_EXTENSIONS: [&TsExtension; 3] = [&OMP_EXTENSION, &PI_EXTENSION, &OPENCODE_EXTENSION];
+
+/// 从源码里抠出所有 `<prefix><event>"` 的事件名。
+fn events_after(source: &str, prefix: &str) -> std::collections::BTreeSet<String> {
     source
-        .match_indices("pi.on(\"")
+        .match_indices(prefix)
         .filter_map(|(idx, needle)| {
             let rest = &source[idx + needle.len()..];
             rest.find('"').map(|end| rest[..end].to_string())
@@ -233,14 +239,28 @@ fn subscribed_events(source: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// 从扩展源码里抠出所有 `pi.on("<event>"` 的事件名(omp / pi)。
+fn subscribed_events(source: &str) -> std::collections::BTreeSet<String> {
+    events_after(source, "pi.on(\"")
+}
+
+/// 某家模板实际订阅的事件:omp / pi 数 `pi.on("…"`,opencode 数 `case "…":`。
+fn template_events(ext: &TsExtension) -> std::collections::BTreeSet<String> {
+    if ext.tag == OPENCODE_EXTENSION.tag {
+        events_after(ext.source, "case \"")
+    } else {
+        subscribed_events(ext.source)
+    }
+}
+
 /// 模板订阅的事件与声明的事件集必须逐条相等：面板的「N/M」与启动期
 /// 对账都按后者算，两边一漂移，要么永远显示「旧版本」，要么漏掉新事件。
 #[test]
 fn ts_templates_subscribe_exactly_the_declared_events() {
-    for ext in [&OMP_EXTENSION, &PI_EXTENSION] {
+    for ext in TS_EXTENSIONS {
         let declared: std::collections::BTreeSet<String> =
             ext.events.iter().map(|e| e.to_string()).collect();
-        assert_eq!(subscribed_events(ext.source), declared, "{}", ext.tag);
+        assert_eq!(template_events(ext), declared, "{}", ext.tag);
         for shared in [false, true] {
             assert_eq!(
                 ext.events_in_source(ext.source, shared).len(),
@@ -265,6 +285,7 @@ fn ts_templates_report_only_declared_event_names() {
     for (source, reported) in [
         (OMP_EXTENSION_SOURCE, OMP_REPORTED_EVENTS),
         (PI_EXTENSION_SOURCE, PI_REPORTED_EVENTS),
+        (OPENCODE_PLUGIN_SOURCE, OPENCODE_REPORTED_EVENTS),
     ] {
         for event in reported {
             assert!(
@@ -285,6 +306,13 @@ fn ts_templates_report_only_declared_event_names() {
         assert!(
             !PI_EXTENSION_SOURCE.contains(&format!("\"{}\"", absent)),
             "{absent} 出现在 pi 模板里却不在 PI_REPORTED_EVENTS"
+        );
+    }
+    // opencode 插件不逐个上报工具调用,也没有重试 / 压缩类通知
+    for absent in ["PostToolUse", "PostToolUseFailure", "Notification", "PreCompact"] {
+        assert!(
+            !OPENCODE_PLUGIN_SOURCE.contains(&format!("\"{}\"", absent)),
+            "{absent} 出现在 opencode 模板里却不在 OPENCODE_REPORTED_EVENTS"
         );
     }
 }
@@ -337,9 +365,11 @@ fn shared_file_is_owned_by_the_template_identity() {
         // 没有身份行的(不是哪一版模板写的,但带标识)按目录认
         let anonymous = format!("// {HOOK_MARKER}\npi.on(\"session_start\", f);");
         assert!(ext.owns(&anonymous, true) && ext.owns(&anonymous, false));
-        assert_eq!(ext.other().tag, other.tag);
+        assert_eq!(ext.other().map(|o| o.tag), Some(other.tag));
     }
     assert_eq!(template_agent("export default () => {}"), None);
+    // opencode 不与谁共用文件
+    assert!(OPENCODE_EXTENSION.other().is_none());
 }
 
 /// 模板的几条硬约束：带标识（注册现状与卸载都按它认）、按 pane/端口环境变量
@@ -387,6 +417,129 @@ fn pi_template_keeps_its_contract_strings() {
         assert!(PI_EXTENSION_SOURCE.contains(needle), "模板缺少 {needle:?}");
     }
     assert!(!PI_EXTENSION_SOURCE.contains("https://"));
+}
+
+/// opencode 模板的硬约束(都是 2.4.2 实测出来的):标识 / 环境变量 / 回环地址同另两家;
+/// 2.x 插件的默认导出形状 `{ id, setup }`(1.x 的函数导出 2.x 直接拒收);订阅走
+/// `ctx.data.listen`、当前会话看 `ctx.ui.router.current()`;子代理归到根会话
+/// (`parentID`)且父会话的 succeeded 撞上在跑的子代理时延后;打断按 aborted、
+/// 被顶替(superseded)不报;退出时清理函数返回 SessionEnd 的 Promise(opencode 会等它)。
+#[test]
+fn opencode_template_keeps_its_contract_strings() {
+    for needle in [
+        HOOK_MARKER,
+        "MINITERM_PTY_ID",
+        "MINITERM_HOOK_PORT",
+        "hook-server.json",
+        "/hook",
+        "127.0.0.1",
+        "const AGENT = \"opencode\"",
+        "export default {",
+        "setup(ctx",
+        "data.listen(",
+        "router?.current?.()",
+        "parentID",
+        "busyChildren(root)",
+        "\"superseded\"",
+        "reason: \"aborted\"",
+        "reason: \"clear\"",
+        "reason: \"exit\"",
+        "return send(\"SessionEnd\"",
+    ] {
+        assert!(OPENCODE_PLUGIN_SOURCE.contains(needle), "模板缺少 {needle:?}");
+    }
+    assert!(!OPENCODE_PLUGIN_SOURCE.contains("https://"));
+    // 不 import 任何 npm 包:插件目录里没有 node_modules,装上就得能跑
+    for line in OPENCODE_PLUGIN_SOURCE.lines().filter(|l| l.starts_with("import ")) {
+        assert!(line.contains("\"node:"), "只许 import node 内置模块: {line}");
+    }
+    assert_eq!(template_agent(OPENCODE_PLUGIN_SOURCE), Some("opencode"));
+}
+
+/// opencode 2.x 的配置目录口径:`OPENCODE_CONFIG_DIR` 整个替换;否则
+/// `{XDG_CONFIG_HOME 或 ~/.config}/opencode`(Windows 同样是 `~/.config`)。
+#[test]
+fn opencode_config_dir_follows_opencode_env_precedence() {
+    let home = std::path::Path::new("/home/u");
+    assert_eq!(
+        opencode_config_dir_from(home, None, None),
+        PathBuf::from("/home/u/.config/opencode")
+    );
+    assert_eq!(
+        opencode_config_dir_from(home, None, Some("/xdg")),
+        PathBuf::from("/xdg/opencode")
+    );
+    assert_eq!(
+        opencode_config_dir_from(home, Some("/custom/oc"), Some("/xdg")),
+        PathBuf::from("/custom/oc")
+    );
+    assert_eq!(
+        opencode_config_dir_from(home, Some(" "), Some("")),
+        PathBuf::from("/home/u/.config/opencode")
+    );
+}
+
+/// 插件文件落在 `plugins/miniterm/tui.ts`:目录插件按根目录的文件名认部件,
+/// 叫 `tui` 才会被当成 TUI 部件加载。
+#[test]
+fn opencode_plugin_lives_in_its_own_plugin_dir() {
+    assert_eq!(OPENCODE_EXTENSION.rel_path, ["plugins", "miniterm", "tui.ts"]);
+    // 只有 opencode 的目录是 mini-term 独占的;omp / pi 的 extensions/ 是大家共用的
+    for ext in TS_EXTENSIONS {
+        assert_eq!(ext.own_dir, ext.tag == "opencode", "{}", ext.tag);
+    }
+    assert_eq!(
+        HookAgent::OpenCode.agent().spec().label,
+        OPENCODE_EXTENSION.label
+    );
+}
+
+/// opencode 的注册现状同样只认带标识、身份是本家的文件:用户自己的 `tui.ts` 不算;
+/// 带标识但事件不全的老模板显示成「旧版本 N/M」。
+#[test]
+fn opencode_source_without_marker_is_not_ours() {
+    let ext = &OPENCODE_EXTENSION;
+    let foreign = "export default { id: \"x\", setup(ctx) { switch (t) { case \"session.created\": } } }";
+    assert!(ext.events_in_source(foreign, false).is_empty());
+    let stale = format!(
+        "// {HOOK_MARKER}\nconst AGENT = \"opencode\";\ncase \"session.created\": case \"permission.asked\":"
+    );
+    let got = ext.events_in_source(&stale, false);
+    assert_eq!(got.len(), 2);
+    assert!(got.contains("session.created") && got.contains("permission.asked"));
+    assert_eq!(
+        ext.events_in_source(ext.source, false).len(),
+        ext.events.len()
+    );
+}
+
+/// opencode 卸载:删掉我们的 `tui.ts`,`miniterm/` 删空了一并删;用户往里放了别的
+/// 文件就留着目录;不是我们写的同名文件不动。
+#[test]
+fn opencode_removal_cleans_up_its_own_dir_only_when_empty() {
+    let root = unique_test_dir("opencode");
+    let dir = root.join("plugins").join("miniterm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("tui.ts");
+    let owns = |s: &str| OPENCODE_EXTENSION.owns(s, false);
+
+    std::fs::write(&file, "export default { id: \"mine\", setup() {} }").unwrap();
+    assert_eq!(remove_extension_at(&file, owns).unwrap(), 0);
+    assert!(file.exists(), "用户自己的同名文件不能删");
+
+    std::fs::write(&file, OPENCODE_PLUGIN_SOURCE).unwrap();
+    assert_eq!(remove_extension_at(&file, owns).unwrap(), 1);
+    remove_own_dir_if_empty(&file);
+    assert!(!dir.exists(), "删空的 miniterm 目录一并删掉");
+    assert!(root.join("plugins").exists(), "plugins 目录是大家的,不碰");
+
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&file, OPENCODE_PLUGIN_SOURCE).unwrap();
+    std::fs::write(dir.join("notes.md"), "mine").unwrap();
+    assert_eq!(remove_extension_at(&file, owns).unwrap(), 1);
+    remove_own_dir_if_empty(&file);
+    assert!(dir.join("notes.md").exists(), "目录里还有别的文件就留着");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 不带标识的同名文件是用户自己的扩展：既不算「已注册」，也绝不能被覆盖。

@@ -21,8 +21,8 @@
 //! 一家都没注册时,这个 pane 的状态**只可能**来自输入检测(没有 hook 能上报),所以这里不必
 //! 另外分辨「这次 AI 会话是哪条路径认出来的」;反过来,只要注册过任何一家,不管总开关此刻开
 //! 没开,用户都已经知道有这回事 —— 这两条合起来,`hookEnabled` 那个总开关就不进判据了。
-//! opencode 这类只靠输入检测的 agent 没有 hook 可注册,提示它们只会让人白跑一趟设置页,
-//! 不提示也不置位,等下一家支持 hook 的出现。
+//! 认不出的、没有 hook 可注册的 agent,提示它们只会让人白跑一趟设置页,不提示也不置位,
+//! 等下一家支持 hook 的出现。
 //!
 //! **一辈子一次**:判出结论就落 `AppConfig::hook_hint_shown`,之后启动直接跳过。
 //!
@@ -48,8 +48,7 @@ pub enum HintDecision {
     Show(&'static str),
 }
 
-/// 这家 agent 支持 hook 的话给出它的展示名(提示文案用);opencode 之类只靠输入检测的、
-/// 认不出的,返回 `None`。
+/// 这家 agent 支持 hook 的话给出它的展示名(提示文案用);认不出的、没有 hook 的返回 `None`。
 fn hook_capable_label(agent: &str) -> Option<&'static str> {
     let kind = mt_ai::AgentKind::parse(agent)?;
     HookAgent::ALL
@@ -188,7 +187,7 @@ mod tests {
         }
     }
 
-    /// 支持 hook 的六家给展示名;opencode 与认不出的不给。
+    /// 支持 hook 的七家给展示名;认不出的不给。
     #[test]
     fn 支持_hook_的_agent_才提示() {
         assert_eq!(hook_capable_label("claude"), Some("Claude Code"));
@@ -198,28 +197,32 @@ mod tests {
         assert_eq!(hook_capable_label("omp"), Some("oh-my-pi"));
         assert_eq!(hook_capable_label("pi"), Some("pi"));
         assert_eq!(hook_capable_label("agy"), Some("Antigravity CLI"));
-        assert_eq!(hook_capable_label("opencode"), None);
+        assert_eq!(hook_capable_label("opencode"), Some("OpenCode"));
         assert_eq!(hook_capable_label("bash"), None);
         assert_eq!(hook_capable_label(""), None);
     }
 
-    /// 只挑处于 AI 会话的 pane;不在 AI 会话 / 没认出 agent / 只靠输入检测的一律跳过。
+    /// 只挑处于 AI 会话的 pane;不在 AI 会话 / 没认出 agent / 没有 hook 的一律跳过。
     #[test]
     fn 挑出处于_ai_会话且支持_hook_的那家() {
         assert_eq!(
             pick_hint_agent([
                 (PaneStatus::Idle, Some("claude")),
                 (PaneStatus::AiWorking, None),
-                (PaneStatus::AiIdle, Some("opencode")),
+                (PaneStatus::AiIdle, Some("gemini")),
                 (PaneStatus::Error, Some("codex")),
                 (PaneStatus::AiWorking, Some("codex")),
             ]),
             Some("Codex")
         );
         assert_eq!(
-            pick_hint_agent([(PaneStatus::AiIdle, Some("opencode"))]),
+            pick_hint_agent([(PaneStatus::AiIdle, Some("gemini"))]),
             None,
-            "opencode 没有 hook 可注册"
+            "认不出的 agent 没有 hook 可注册"
+        );
+        assert_eq!(
+            pick_hint_agent([(PaneStatus::AiIdle, Some("opencode"))]),
+            Some("OpenCode")
         );
         assert_eq!(
             pick_hint_agent([(PaneStatus::Idle, Some("claude"))]),
