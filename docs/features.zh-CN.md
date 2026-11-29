@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.14.9-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-1.14.10-blue" alt="version">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4" alt="platform">
   <img src="https://img.shields.io/badge/macOS%20%7C%20Linux-experimental-lightgrey" alt="platform-experimental">
   <img src="https://img.shields.io/badge/GPUI-native-8A2BE2" alt="gpui">
@@ -130,7 +130,7 @@ Mini-Term 用一个轻量桌面应用解决以上所有问题。
 - **托盘状态灯** — 系统托盘常驻全局 AI 状态灯：黄=待确认、蓝=处理中、绿=完成未读、灰=安静，多状态并存且窗口失焦时轮播展示；右键托盘菜单列出**所有进入 AI 会话的项目**及各自状态（含 ⚪ AI 空闲待命的，不只列有动静的；排序 待确认 > 处理中 > 已完成 > 空闲，条数上限可配，空闲只进菜单不点灯）、点某项即定位到该项目内最该处理的那个 pane，左键唤起主窗口并跳到「下一个该我处理」的会话（待确认 / 异常优先，其次是**最先完成**的那个，最后才是还在跑的——与右键菜单的排序有意不同：右键回答「哪些项目还活着」，左键回答「下一件该做什么」；可在设置里关掉只唤起窗口，Linux 下仅右键菜单可用）；Notification 判定只认权限 / 确认类文案，API 错误与重试等待不点黄灯；可在设置中关闭
 - **会话自动续接** — 重启后每个分屏 pane 自动写入 `claude --resume` / `codex resume` / `grok --resume` / `agy --conversation` 等续接命令续回上次会话：会话身份由 hook 上报、随布局持久化，跨一次重启保留；写入终端前经白名单校验（仅字母数字与 `-_`、长度上限 128），远程 pane 不参与，识别不了的一律不写；可在「设置 → 系统 → 常规」关闭（关掉后终端照常恢复，只是不自动跑续接命令）
 - **会话进出检测** — 命令 echo 识别进入 AI；双击 `Ctrl+C` / `Ctrl+D` 或 `exit` / `quit` / `:quit` / `/logout` 识别退出
-- **会话历史** — 读取本地 Claude / Codex / Grok / pi / OMP / Antigravity CLI 历史会话记录，右键复制恢复命令快速续接；首屏仅渲染 20 条，底部「加载更多」按钮按需展开（不再滚动即触发）。支持删除的来源可右键「删除会话」，直接删除磁盘上的原始记录（不只是从列表移除，不进回收站），确认框列出要删的每条路径，能确认正在运行的会话会被拦下，hook 未开时只能提醒。Claude / Codex / Antigravity CLI 覆盖本机、WSL 与 SSH 远程，Grok / pi / OMP 只覆盖本机（OMP 与 Antigravity CLI 不支持删除）。平铺模式下左键单击即「查看」；头部过滤框按标题与 agent 过滤全部已加载的会话，树模式下命中节点的祖先链一并保留
+- **会话历史** — 读取本地 Claude / Codex / Grok / pi / OMP / Antigravity CLI 历史会话记录，右键复制恢复命令快速续接；首屏仅渲染 20 条，底部「加载更多」按钮按需展开（不再滚动即触发）。支持删除的来源可右键「删除会话」，直接删除磁盘上的原始记录（不只是从列表移除，不进回收站），确认框列出要删的每条路径，能确认正在运行的会话会被拦下，hook 未开时只能提醒。Claude / Codex / Antigravity CLI 覆盖本机、WSL 与 SSH 远程，Grok / pi / OMP 只覆盖本机（OMP 与 Antigravity CLI 不支持删除）。平铺模式下左键单击即「查看」；头部过滤框按标题与 agent 过滤全部已加载的会话，树模式下命中节点的祖先链一并保留。「设置 → AI → 会话记录」勾选要扫描哪几家 AI CLI 的会话记录（新接入的 agent 默认在范围内）：停用的那家在本机 / WSL / SSH 远程历史列表、分支树、用量账本同步与查询、手机端会话列表里整个跳过，不碰它的目录；状态灯、输入检测、Hook、对话镜像与续接不看这个设置。已入账的用量行保留、只在查询时滤掉，重新启用即恢复
 - **会话分支** — 把「在同一任务上并行试多条思路」做成一等公民（设计: `docs/plans/2026-08-14-session-branch-tree-design.md`）。**分支动作**：pane 右键「分支会话到新分屏」——原会话原地继续跑，右侧分出的新 pane 写入 fork 命令（Claude `--resume {id} --fork-session`，Codex `codex fork {id}`；命令模板走能力位表，sessionId 白名单校验，新接一家 AI 只需声明能力位；新 pane 是新进程，「本会话允许」的权限授权不迁移）。新 PTY 启动目录优先取会话记录 cwd（`claude --resume` 只认启动目录的会话桶）。**分支树**：历史面板「平铺|树」切换（持久化），fork 会话按缩进连线挂在父会话下——链路来自 CLI 亲写的磁盘指针（Claude：jsonl 复制行的 `forkedFrom.{sessionId,messageUuid}`，消息级；Codex：`session_meta.payload.forked_from_id`，会话级，按 `thread_source=="subagent"` 过滤掉子 agent 线程），mini-term 自己发起的 fork 另有**自记账**兜「会话文件未落盘的窗口期」（合并按 child 去重、磁盘优先）；悬空父落为根、环防御，树构建为纯逻辑、单测直测。**节点点击**：会话已有 pane 在跑 → 切项目激活聚焦；没开 → 新终端自动 resume（WSL/远程来源提示不可本机恢复）。pane 右键菜单的「查看会话分支」**悬停即展开**家族树面板——当前家族全貌 + 「← 当前」标记。树与面板的**厂商图标按会话最新使用的模型**显示（后端 64KB 尾窗反扫最新模型名过厂商推断规则，claude CLI 挂 GLM/DeepSeek 中转时亮真实厂商 icon，识别不出回落 CLI 图标；pane tab 的 CLI 图标刻意不变）。Grok 预留：无 CLI 级 fork，能力位缺席即菜单隐藏
 - **会话查看** — 右键「查看」展示完整对话内容，User 纯文本 / Assistant Markdown 渲染，支持 `Ctrl+F` 搜索高亮和 User 消息快速导航
 - **WSL 会话** — Windows 下直接读取 WSL 发行版内的 Claude / Codex / Antigravity CLI 历史会话（不 spawn `wsl.exe`，走 `\\wsl$` UNC + 注册表枚举发行版）：WSL 根项目自动推导发行版与路径零配置加载；Windows 路径项目右键「WSL 会话」子菜单选择发行版后按 `/mnt` 规则映射扫描，靠会话内 cwd / 工作区精确校验防串项目；WSL 会话与本机会话按时间混排并带 WSL 标识，加载中头部显示 spinner，查看正文同样支持
@@ -329,7 +329,7 @@ cargo build --release -p mt-app
 
 #### 按需扩展
 
-发布安装包不再随附远端 Git helper、SSH 工具（`mt-ssh-cli` + `mt-ssh-mcp`，`miniterm-hook` 仍随包）与大体积语法高亮包，改为在 exe 同目录（macOS 为 `Contents/MacOS/`，deb 为 `/usr/lib/mini-term/`）放一份扩展清单 `extensions.json`：列出本版本的扩展及其大小与 SHA-256，信任等级与 exe 相同。托管 Git 部署需要某个服务器平台的 helper 而本机还没有时，会先下载这一个扩展（在部署超时之外进行，进度显示在提示条与「设置 → 扩展」里），成功后自动重试一次部署。「设置 → 扩展」也可以逐个下载或删除扩展、全部下载、修改下载源、导入离线扩展包。
+发布安装包不再随附远端 Git helper、SSH 工具（`mt-ssh-cli` + `mt-ssh-mcp`，`miniterm-hook` 仍随包）与大体积语法高亮包，改为在 exe 同目录（macOS 为 `Contents/MacOS/`，deb 为 `/usr/lib/mini-term/`）放一份扩展清单 `extensions.json`：列出本版本的扩展及其大小与 SHA-256，信任等级与 exe 相同。托管 Git 部署需要某个服务器平台的 helper 而本机还没有时，会先下载这一个扩展（在部署超时之外进行，进度显示在提示条与「设置 → 扩展」里），成功后自动重试一次部署。「设置 → 扩展」也可以逐个下载或删除扩展、全部下载、修改下载源、导入离线扩展包。四个服务器平台的远端 Git helper 合成一张卡片，标题旁的平台下拉决定大小、状态与下载 / 删除按钮对应哪个平台，所选之外已装的平台列在卡片底部。
 
 - **SSH 工具**：「关联 SSH」保存时本机还没有 `mt-ssh-cli`，会先下载「SSH 工具」扩展（进度显示在提示条里），装好再生成 SKILL.md；首次启用时下载失败则整步不保存，弹窗留着可重试；更新已启用项目的范围时下载失败，范围照常保存、SKILL.md 暂不改动。任何情况下都不会写出指向不存在 CLI 的 SKILL.md。从随包 sidecar 的旧版本升级上来、已有项目启用了 SSH 工具时，启动后会在后台自动下载这个扩展（唯一不经用户点击的下载；失败只记日志并在「设置 → 扩展」显示原因），装好后把项目里的 SKILL.md 改指到新位置。旧版本在项目 `.mcp.json` 里留下的、指向安装目录 `mt-ssh-mcp` 的历史 MCP 注册不额外处理（启用 / 停用 SSH 工具时会摘除）。
 - **语法高亮扩展包**：主程序保留 26 种常用 / 小体积语法内置，将 C++ / C# / Swift / PHP / Ruby / Elixir / Scala / SQL / Zig / CMake / Proto / GraphQL / Kotlin / PowerShell / Dart / Groovy 等 16 种大体积 tree-sitter 语法拆进按平台分发的动态库扩展 `syntax-pack`（与主程序同版本绑定，运行时按清单校验整文件 SHA-256 与大小后再加载，仅按白名单注册这 16 种语言及其别名）。本机未装时，打开对应源码文件或 Markdown 代码围栏会按纯文本显示，文件预览顶部出现下载提示条（也可点「关闭」在本次会话内收起）；点击下载或从「设置 → 扩展」安装 / 导入后当场热加载并重新上色，无需重启。
