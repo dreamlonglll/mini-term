@@ -17,6 +17,7 @@ mod grok;
 mod lineage;
 mod omp;
 mod pi_history;
+mod sources;
 mod tool_activity;
 mod tool_path;
 
@@ -62,20 +63,15 @@ pub use tool_activity::{
 };
 pub use tool_path::ToolPathScope;
 
-use agy_history::{
-    get_agy_sessions, get_wsl_agy_sessions_in, read_agy_session_content,
-    read_wsl_agy_session_content,
-};
-use codex::{
-    get_codex_sessions, get_codex_sessions_in, read_codex_session_content,
-    read_wsl_codex_session_content,
-};
-use grok::{get_grok_sessions, read_grok_session_content};
+use agy_history::{read_agy_session_content, read_wsl_agy_session_content};
+use codex::{read_codex_session_content, read_wsl_codex_session_content};
+use grok::read_grok_session_content;
 use lineage::latest_model_from_file_tail;
 use omp::PiFlavor;
-use pi_history::{get_pi_family_sessions, read_pi_family_session_content};
+use pi_history::read_pi_family_session_content;
 
 use crate::agent::AgentKind;
+use crate::scan_scope::ScanScope;
 use mt_core::path_key::{posix_ci_eq_key, strip_verbatim_prefix, windows_eq_key};
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -1164,14 +1160,9 @@ pub fn get_ai_sessions(project_path: String) -> Result<Vec<AiSession>, String> {
     }
 
     let epoch = session_cache_epoch();
-    let mut sessions = Vec::new();
-
-    sessions.extend(get_claude_sessions(&project_path));
-    sessions.extend(get_codex_sessions(&project_path));
-    sessions.extend(get_grok_sessions(&project_path));
-    sessions.extend(get_pi_family_sessions(PiFlavor::Pi, &project_path));
-    sessions.extend(get_pi_family_sessions(PiFlavor::Omp, &project_path));
-    sessions.extend(get_agy_sessions(&project_path));
+    // 各家来源按表遍历,用户停用了扫描的整个跳过(`sources` / `crate::scan_scope`)。
+    // 范围变了会作废缓存并推进代号,所以缓存里的结果总是按当前范围扫出来的
+    let mut sessions = sources::list_local(&project_path, ScanScope::current());
 
     // 按时间戳降序(最新在前)
     sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
@@ -1233,23 +1224,14 @@ pub fn get_wsl_ai_sessions(
     }
 
     let epoch = session_cache_epoch();
+    let scope = ScanScope::current();
     let mut sessions = Vec::new();
-    for home in wsl_candidate_homes(&distro) {
-        sessions.extend(get_claude_sessions_in(
-            &home,
-            &unix_cwd,
-            PathStyle::Unix,
-            MAX_WSL_CLAUDE_SESSION_FILES_TO_SCAN,
-            Some(&distro),
-        ));
-        sessions.extend(get_codex_sessions_in(
-            &home,
-            &unix_cwd,
-            PathStyle::Unix,
-            MAX_WSL_CODEX_SESSION_FILES_TO_SCAN,
-            Some(&distro),
-        ));
-        sessions.extend(get_wsl_agy_sessions_in(&home, &unix_cwd, &distro));
+    // 范围内一家都不剩(全停了 / 剩下的几家没有 WSL 来源)就连候选 home 都不枚举 ——
+    // 列 `\\wsl$\<distro>\home` 本身就可能把整台 VM 冷启动起来
+    if sources::wsl_in_scope(scope) {
+        for home in wsl_candidate_homes(&distro) {
+            sessions.extend(sources::list_wsl(&home, &unix_cwd, &distro, scope));
+        }
     }
 
     sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));

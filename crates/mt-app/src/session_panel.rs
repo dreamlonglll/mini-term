@@ -629,6 +629,17 @@ impl SessionPanel {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 仅订阅本面板渲染真正依赖的 store 事件;抽屉收起时不触发空重绘,等展开再补刷
         cx.subscribe(&store, |this: &mut Self, _, event: &StoreEvent, cx| {
+            // 扫描范围变了(设置里停用 / 启用某家):列表要按新范围重拉。mt-ai 那边的
+            // 缓存已随范围作废,这里不必 force;收着的时候照旧只记一笔,打开时补拉
+            if event.touches_session_scan() {
+                if this.visible {
+                    this.refresh(false, cx);
+                    cx.notify();
+                } else {
+                    this.stale = true;
+                }
+                return;
+            }
             if !event.touches_session_panel() {
                 return;
             }

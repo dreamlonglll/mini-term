@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use mt_ai::AgentKind;
 use mt_ai::sessions::{
     AGY_INDEX_SNAPSHOT_MAX_BYTES, AgyConversation, AiSession, AiSessionMessage, CachedSessions,
     MAX_SESSIONS_PER_SOURCE, MAX_TOTAL_SESSIONS, agy_dialogue_step_from_line,
@@ -10,6 +9,7 @@ use mt_ai::sessions::{
     codex_user_title_from_line, encode_project_path, is_encoded_variant,
     read_agy_conversations_from_snapshot, session_cache, session_cache_epoch, session_id_path_safe,
 };
+use mt_ai::{AgentKind, ScanScope};
 use mt_config::SshConnection;
 use mt_core::path_key::posix_ci_eq_key;
 use mt_ssh::sftp::SftpBoundedFileRead;
@@ -161,19 +161,44 @@ pub fn ai_sessions(
     Ok(sessions)
 }
 
+/// 远程能扫的几家(次序即扫描次序)。用户停用了扫描的整个跳过(`mt_ai::scan_scope`);
+/// 一家都不剩时连 SFTP 都不开。
+const REMOTE_SOURCES: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
+
+pub(super) fn remote_sources_in(scope: ScanScope) -> impl Iterator<Item = AgentKind> {
+    REMOTE_SOURCES.into_iter().filter(move |k| scope.scans(*k))
+}
+
 fn scan_remote_sessions(
     conn: &SshConnection,
     project_path: &str,
 ) -> Result<Vec<AiSession>, String> {
+    let kinds: Vec<AgentKind> = remote_sources_in(ScanScope::current()).collect();
+    if kinds.is_empty() {
+        return Ok(Vec::new());
+    }
     let st = state();
     st.block_on(async move {
         let sftp = open_sftp(st, conn).await?;
         let result = async {
             let home = remote_home(st, &sftp, &conn.id).await?;
             let mut sessions = Vec::new();
-            sessions.extend(scan_remote_claude(st, &sftp, &home, &conn.id, project_path).await);
-            sessions.extend(scan_remote_codex(st, &sftp, &home, &conn.id, project_path).await);
-            sessions.extend(scan_remote_agy(st, &sftp, &home, &conn.id, project_path).await);
+            for kind in kinds {
+                let found = match kind {
+                    AgentKind::Claude => {
+                        scan_remote_claude(st, &sftp, &home, &conn.id, project_path).await
+                    }
+                    AgentKind::Codex => {
+                        scan_remote_codex(st, &sftp, &home, &conn.id, project_path).await
+                    }
+                    AgentKind::Agy => {
+                        scan_remote_agy(st, &sftp, &home, &conn.id, project_path).await
+                    }
+                    // REMOTE_SOURCES 之外的走不到这里
+                    _ => Vec::new(),
+                };
+                sessions.extend(found);
+            }
             sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
             sessions.truncate(MAX_TOTAL_SESSIONS);
             Ok(sessions)

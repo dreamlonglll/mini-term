@@ -994,3 +994,20 @@ fn run_on_shared_runtime_executes_and_aborts_on_drop() {
         "外层 future 被 drop 后底层共享运行时任务应被 abort 释放"
     );
 }
+
+/// 远程历史按扫描范围跳过停用的那几家;一家都不剩时 `scan_remote_sessions` 连 SFTP 都不开。
+#[test]
+fn remote_session_sources_follow_scan_scope() {
+    use mt_ai::{AgentKind, ScanScope};
+    assert_eq!(
+        remote_sources_in(ScanScope::ALL).collect::<Vec<_>>(),
+        [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy]
+    );
+    let only_claude_agy = ScanScope::without([AgentKind::Codex, AgentKind::Grok]);
+    assert_eq!(
+        remote_sources_in(only_claude_agy).collect::<Vec<_>>(),
+        [AgentKind::Claude, AgentKind::Agy]
+    );
+    let none = ScanScope::without([AgentKind::Claude, AgentKind::Codex, AgentKind::Agy]);
+    assert_eq!(remote_sources_in(none).count(), 0);
+}

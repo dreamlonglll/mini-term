@@ -25,10 +25,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::aggregate::{Aggregator, UsageStatsPayload};
 use super::pricing::{ModelPrice, PricingTable};
 use super::turns::{self, ParsedSession, Turn, UsageTotals};
-use super::{
-    AgentFilter, ProviderResolver, SessionJob, collect_agy_jobs, collect_claude_jobs,
-    collect_codex_jobs, collect_grok_jobs,
-};
+use super::{AgentFilter, ProviderResolver, SessionJob, collect_jobs};
+use mt_ai::{AgentKind, ScanScope};
 
 /// 账本 schema 版本：结构变更时 +1。open 时版本不匹配即删表重建（账本可从
 /// JSONL 再生，空 sync_state 自动触发 backfill，无需逐版本迁移脚本）。
@@ -510,9 +508,26 @@ impl Ledger {
     /// session.mtime_ms——写入时已算进 `eff_ts_ms`，窗口过滤走 (session_id, eff_ts_ms)
     /// 索引，只读窗口内的行（计划见 [`TURNS_IN_WINDOW_SQL`]）。
     /// 项目 scope 过滤在命令层（需要 normalize，SQL 不好做）。
+    #[cfg(test)]
     fn query_sessions(
         &self,
         agents: AgentFilter,
+        since_ms: i64,
+        until_ms: Option<i64>,
+    ) -> rusqlite::Result<Vec<ParsedSession>> {
+        self.query_sessions_in(agents, ScanScope::ALL, since_ms, until_ms)
+    }
+
+    /// 同 `query_sessions`,另按扫描范围滤掉用户停用了的 agent(`mt_ai::scan_scope`)。
+    ///
+    /// 已入账的行**不删**,只在这里跳过:重新启用时账本的文件指纹还在,只补同步变动过
+    /// 的文件。滤在 Rust 侧而不是 SQL 里 —— 两条窗口查询的参数形状与执行计划都有单测
+    /// 钉着(`query_plans_use_eff_ts_indexes` / 与旧查询逐行对照),外层按会话顺序扫,
+    /// 停用那几家的行在这里整会话跳过,不组 `ParsedSession`、不进聚合。
+    fn query_sessions_in(
+        &self,
+        agents: AgentFilter,
+        scope: ScanScope,
         since_ms: i64,
         until_ms: Option<i64>,
     ) -> rusqlite::Result<Vec<ParsedSession>> {
@@ -525,11 +540,20 @@ impl Ledger {
         };
         let mut stmt = self.conn.prepare_cached(TURNS_IN_WINDOW_SQL)?;
         let mut sessions: Vec<ParsedSession> = Vec::new();
+        // 正在整会话跳过的那一个(行按 session_id 成组到达)
+        let mut skipping: Option<String> = None;
         let mut rows = stmt.query(params![since_ms, until_ms.unwrap_or(i64::MAX), agent_str])?;
         while let Some(row) = rows.next()? {
             let session_id: String = row.get(0)?;
+            if skipping.as_deref() == Some(session_id.as_str()) {
+                continue;
+            }
             if sessions.last().map(|s| s.session_id.as_str()) != Some(session_id.as_str()) {
                 let agent: String = row.get(9)?;
+                if !scope.scans_agent(&agent) {
+                    skipping = Some(session_id);
+                    continue;
+                }
                 sessions.push(ParsedSession {
                     // &'static str 映射（账本只会存这两种值）
                     agent: super::agent_from_db(&agent),
@@ -580,6 +604,9 @@ impl Ledger {
                 Some(&i) => i,
                 None => {
                     let agent: String = row.get(5)?;
+                    if !scope.scans_agent(&agent) {
+                        continue;
+                    }
                     sessions.push(ParsedSession {
                         agent: super::agent_from_db(&agent),
                         session_id: session_id.clone(),
@@ -705,7 +732,11 @@ pub fn usage_ledger_query(
     pricing: HashMap<String, ModelPrice>,
 ) -> Result<UsageStatsPayload, String> {
     let cached = checkout_query_ledger(&ledger_db_path(app_data_dir)?)?;
-    let sessions = match cached.ledger.query_sessions(agents, since_ms, until_ms) {
+    let scope = ScanScope::current();
+    let sessions = match cached
+        .ledger
+        .query_sessions_in(agents, scope, since_ms, until_ms)
+    {
         Ok(sessions) => {
             checkin_query_ledger(cached);
             sessions
@@ -781,16 +812,16 @@ fn sync_round(db_path: &Path, sink: &SyncSink) {
     };
     let Some(home) = dirs::home_dir() else { return };
 
-    let mut jobs: Vec<SessionJob> = Vec::new();
-    collect_claude_jobs(&home, &mut jobs);
-    collect_codex_jobs(&home, &mut jobs);
-    if let Some(grok_home) = mt_ai::hook_registry::grok_home() {
-        collect_grok_jobs(&grok_home.join("sessions"), &mut jobs);
-    }
-    if let Some(agy_dir) = mt_ai::sessions::agy_app_data_dir() {
-        collect_agy_jobs(&agy_dir, &mut jobs);
-    }
-    let thread_names = mt_ai::sessions::load_codex_thread_names(&home.join(".codex"));
+    // 各家来源按表遍历(`USAGE_SOURCES`),用户停用了扫描的整个跳过:不枚举、不 stat。
+    // 账本里它们已入账的行原样留着(账本没有「文件不见了就删行」的步骤),查询时滤掉
+    let scope = ScanScope::current();
+    let jobs: Vec<SessionJob> = collect_jobs(&home, scope);
+    // codex 的会话标题索引只有 codex 的任务用得上
+    let thread_names = if scope.scans(AgentKind::Codex) {
+        mt_ai::sessions::load_codex_thread_names(&home.join(".codex"))
+    } else {
+        HashMap::new()
+    };
 
     let backfill = ledger.sync_state_empty().unwrap_or(false);
     let total = jobs.len();
@@ -1041,6 +1072,64 @@ mod tests {
         assert_eq!(only_codex.len(), 1);
         assert_eq!(only_codex[0].agent, "codex");
         assert_eq!(only_codex[0].provider.as_deref(), Some("openai"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 停用了扫描的 agent:已入账的行留在库里,查询时整会话滤掉(计费 turn 与工具事件
+    /// 两条查询都滤);重新启用后原样回来,不必重新同步。
+    #[test]
+    fn disabled_agents_are_hidden_from_queries_but_kept_in_ledger() {
+        let root = temp_root("scope");
+        let claude = root.join("sess-a.jsonl");
+        fs::write(
+            &claude,
+            format!("{}\n", claude_line("m1", "2026-08-01T10:00:00Z", 50)),
+        )
+        .unwrap();
+        let codex = root.join("rollout-b.jsonl");
+        fs::write(&codex, codex_lines("sess-b")).unwrap();
+        let mut ledger = Ledger::open(&root.join("usage.db")).unwrap();
+        let names = HashMap::new();
+        for job in [
+            SessionJob::Claude {
+                main: claude,
+                subagents: vec![],
+            },
+            SessionJob::Codex { path: codex },
+        ] {
+            ledger.sync_job(&job, &names).unwrap();
+        }
+        let agents = |sessions: &[ParsedSession]| -> Vec<&'static str> {
+            sessions.iter().map(|s| s.agent).collect()
+        };
+        // codex 会话同时有计费 turn 与工具事件,两条查询都得滤
+        let all = ledger.query_sessions(AgentFilter::All, 0, None).unwrap();
+        assert_eq!(agents(&all), ["claude", "codex"]);
+        assert!(
+            all.iter()
+                .any(|s| s.agent == "codex" && !s.tool_uses.is_empty())
+        );
+
+        let no_codex = ScanScope::without([AgentKind::Codex]);
+        let hidden = ledger
+            .query_sessions_in(AgentFilter::All, no_codex, 0, None)
+            .unwrap();
+        assert_eq!(agents(&hidden), ["claude"]);
+        // 选中的恰好是停用那家:空结果,不报错
+        let picked = ledger
+            .query_sessions_in(AgentFilter::Codex, no_codex, 0, None)
+            .unwrap();
+        assert!(picked.is_empty());
+        // 行还在库里:重新启用即回来
+        assert_eq!(
+            turn_count(&ledger),
+            all.iter().map(|s| s.turns.len() as i64).sum::<i64>()
+        );
+        let back = ledger
+            .query_sessions_in(AgentFilter::All, ScanScope::ALL, 0, None)
+            .unwrap();
+        assert_eq!(agents(&back), ["claude", "codex"]);
+        drop(ledger);
         fs::remove_dir_all(&root).ok();
     }
 

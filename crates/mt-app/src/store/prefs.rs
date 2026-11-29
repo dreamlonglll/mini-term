@@ -5,6 +5,7 @@
 //! 从 `store.rs` 原样搬来的一串段落,段注释随代码走,逻辑一行未改。
 
 use gpui::{App, Context, Entity, Window};
+use mt_ai::{AgentKind, ScanScope};
 use mt_config::{AiLauncher, AppConfig, MobileRelayConfig, ProjectEnvVar, RemoteNotifyConfig};
 use mt_relay::MobileRelayStatusPayload;
 use mt_ui::theme_bridge::BackgroundArt;
@@ -19,6 +20,30 @@ use super::pure::{
     zoomed_terminal_font_size,
 };
 use super::{AppStore, ConfigSection, StoreEvent, UsagePrefs};
+
+/// 配置 → 扫描范围。停用名单里认不出的名字(新版本写的)忽略,但原样留在配置里。
+/// 启动时(`AppStore::assemble`)与设置变更时各推一次给 mt-ai。
+pub(crate) fn scan_scope_of(config: &AppConfig) -> ScanScope {
+    ScanScope::from_disabled_keys(config.session_scan_disabled.iter().map(String::as_str))
+}
+
+/// 停用名单的增删(纯函数):先摘掉这一家的全部写法(大小写 / 别名都按 agent 表认),
+/// 停用时再补一条规范 key。认不出的条目原样保留、次序不动。
+pub(crate) fn toggled_scan_disabled(
+    list: &[String],
+    kind: AgentKind,
+    enabled: bool,
+) -> Vec<String> {
+    let mut next: Vec<String> = list
+        .iter()
+        .filter(|entry| AgentKind::parse(entry) != Some(kind))
+        .cloned()
+        .collect();
+    if !enabled {
+        next.push(kind.key().to_string());
+    }
+    next
+}
 
 impl AppStore {
     // === AI 历史面板视图偏好 ===
@@ -39,6 +64,31 @@ impl AppStore {
         self.config.session_list_view = Some(view.to_string());
         self.save_config_soon(cx);
         cx.changed(StoreEvent::Config(ConfigSection::View));
+    }
+
+    // === 会话记录扫描范围 ===
+
+    /// 当前配置下的扫描范围(停用名单见 `AppConfig::session_scan_disabled`)。
+    pub fn session_scan_scope(&self) -> ScanScope {
+        scan_scope_of(&self.config)
+    }
+
+    /// 设置 →「会话记录」勾选 / 取消一家。改配置 → 推给 mt-ai(各扫描入口当场生效,
+    /// 会话列表缓存随之作废)→ 去抖落盘 → 发 `Config(SessionScan)` 让历史 / 用量面板重扫。
+    pub fn set_session_scan_enabled(
+        &mut self,
+        kind: AgentKind,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next = toggled_scan_disabled(&self.config.session_scan_disabled, kind, enabled);
+        if next == self.config.session_scan_disabled {
+            return;
+        }
+        self.config.session_scan_disabled = next;
+        mt_ai::scan_scope::set_scan_scope(self.session_scan_scope());
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::SessionScan));
     }
 
     // === 用量面板偏好 ===
@@ -834,4 +884,52 @@ fn generate_desktop_id() -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn 停用名单增删() {
+        // 停用:补规范 key
+        assert_eq!(
+            toggled_scan_disabled(&[], AgentKind::Codex, false),
+            keys(&["codex"])
+        );
+        // 重复停用不重复记
+        assert_eq!(
+            toggled_scan_disabled(&keys(&["codex"]), AgentKind::Codex, false),
+            keys(&["codex"])
+        );
+        // 启用:这一家的各种写法都摘掉,认不出的条目原样留着、次序不动
+        assert_eq!(
+            toggled_scan_disabled(
+                &keys(&["未来的某家", "CODEX", "grok", "codex"]),
+                AgentKind::Codex,
+                true
+            ),
+            keys(&["未来的某家", "grok"])
+        );
+        // 别名按 agent 表认
+        assert_eq!(
+            toggled_scan_disabled(&keys(&["antigravity"]), AgentKind::Agy, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn 配置到扫描范围() {
+        let mut config = AppConfig::default();
+        assert_eq!(scan_scope_of(&config), ScanScope::ALL);
+        config.session_scan_disabled = keys(&["codex", "未来的某家"]);
+        let scope = scan_scope_of(&config);
+        assert!(!scope.scans(AgentKind::Codex));
+        assert!(scope.scans(AgentKind::Claude));
+        assert!(scope.scans(AgentKind::Agy));
+    }
 }

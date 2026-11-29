@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2063;
+pub const ZH_ENTRY_COUNT: usize = 2070;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2063;
+pub const EN_ENTRY_COUNT: usize = 2070;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -3021,6 +3021,12 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("aiNotification.taskbarFlash", "任务栏闪烁"),
     ("aiNotification.taskbarFlashDesc", "窗口失焦时请求用户注意（Windows 闪烁任务栏，macOS 跳动 Dock）"),
     ("aiNotification.wavOnly", "当前仅支持 .wav 自定义提示音，其它格式会回落到系统提示音"),
+    ("aiSessions.coversHistory", "会话历史"),
+    ("aiSessions.coversHistoryUsage", "会话历史 · 用量统计"),
+    ("aiSessions.footer", "取消勾选后不再读取该 CLI 的会话记录：AI 历史面板（含 WSL / SSH 远程项目）、分支树、用量统计和手机端会话列表里都不出现它 · 状态灯、Hook 和会话续接不受影响 · 已统计的用量保留，重新勾选后立即恢复"),
+    ("aiSessions.noneSelected", "一家都没勾：AI 历史面板与用量统计将是空的"),
+    ("aiSessions.targetsLabel", "读取这些 AI CLI 的会话记录（只勾你在用的几家，打开历史和用量统计会更快）"),
+    ("aiSessions.title", "会话记录"),
     ("appearance.language", "语言"),
     ("appearance.languageLabel", "界面语言"),
     ("appearance.terminalFollowTheme", "终端跟随主题"),
@@ -3150,6 +3156,7 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("menu.about", "关于"),
     ("menu.aiHook", "Hook 事件"),
     ("menu.aiNotification", "通知提醒"),
+    ("menu.aiSessions", "会话记录"),
     ("menu.appearance", "主题与语言"),
     ("menu.clipboard", "复制粘贴"),
     ("menu.editor", "外部编辑器"),
@@ -3394,6 +3401,12 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("aiNotification.taskbarFlash", "Taskbar flash"),
     ("aiNotification.taskbarFlashDesc", "Request attention when the window is unfocused (flash taskbar on Windows, bounce Dock on macOS)"),
     ("aiNotification.wavOnly", "Only .wav custom sounds are supported for now; other formats fall back to the system beep"),
+    ("aiSessions.coversHistory", "Session history"),
+    ("aiSessions.coversHistoryUsage", "Session history · Usage stats"),
+    ("aiSessions.footer", "Unticked CLIs are no longer read: they disappear from AI history (including WSL / SSH remote projects), the branch tree, usage stats and the mobile session list · Status lights, hooks and session resume are unaffected · Usage already counted is kept and comes back as soon as you tick the CLI again"),
+    ("aiSessions.noneSelected", "Nothing ticked: AI history and usage stats will be empty"),
+    ("aiSessions.targetsLabel", "Read session records from these AI CLIs (tick only the ones you use; history and usage stats load faster)"),
+    ("aiSessions.title", "Session records"),
     ("appearance.language", "Language"),
     ("appearance.languageLabel", "Interface language"),
     ("appearance.terminalFollowTheme", "Terminal follows theme"),
@@ -3523,6 +3536,7 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("menu.about", "About"),
     ("menu.aiHook", "Hook events"),
     ("menu.aiNotification", "Notifications"),
+    ("menu.aiSessions", "Session records"),
     ("menu.appearance", "Theme & language"),
     ("menu.clipboard", "Copy & paste"),
     ("menu.editor", "Editors"),

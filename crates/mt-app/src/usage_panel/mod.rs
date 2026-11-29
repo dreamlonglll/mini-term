@@ -64,7 +64,7 @@ use mt_usage::{
 use crate::i18n::{t, tr};
 use crate::menu;
 use crate::pricing;
-use crate::store::{AppStore, UsagePrefs};
+use crate::store::{AppStore, StoreEvent, UsagePrefs};
 use crate::ui;
 
 mod model;
@@ -171,6 +171,34 @@ impl Scope {
             Self::Codex => AgentFilter::Codex,
             Self::Grok => AgentFilter::Grok,
             Self::Agy => AgentFilter::Agy,
+        }
+    }
+
+    /// 这一档对应哪家 agent;`All` 不对应任何一家。
+    const fn kind(self) -> Option<mt_ai::AgentKind> {
+        match self {
+            Self::All => None,
+            Self::Claude => Some(mt_ai::AgentKind::Claude),
+            Self::Codex => Some(mt_ai::AgentKind::Codex),
+            Self::Grok => Some(mt_ai::AgentKind::Grok),
+            Self::Agy => Some(mt_ai::AgentKind::Agy),
+        }
+    }
+
+    /// 扫描范围内的几档(设置里停用了的那家不出段控件)。`All` 恒在。
+    fn visible_in(scan: mt_ai::ScanScope) -> Vec<Scope> {
+        Self::ALL
+            .into_iter()
+            .filter(|s| s.kind().is_none_or(|k| scan.scans(k)))
+            .collect()
+    }
+
+    /// 落盘的这一档在当前扫描范围下实际按哪档查:选中的那家被停用了就按 `All`。
+    /// **不改写偏好** —— 重新启用后回到用户原来选的那一档。
+    fn effective_in(self, scan: mt_ai::ScanScope) -> Scope {
+        match self.kind() {
+            Some(kind) if !scan.scans(kind) => Self::All,
+            _ => self,
         }
     }
 }
@@ -393,6 +421,18 @@ impl UsagePanel {
                 }
             }),
         );
+        // 设置里停用 / 启用了某家:重查(停用的那家立刻从统计里消失),再补一轮同步
+        // (刚启用的那家把停用期间变动过的文件补进账本,有新增由 Synced 事件驱动重查)。
+        // 收着的时候不动 —— 打开面板本来就会同步 + 查询
+        subs.push(
+            cx.subscribe(&store, |this: &mut Self, _, event: &StoreEvent, cx| {
+                if event.touches_session_scan() && this.visible {
+                    this.query(cx);
+                    this.start_sync(cx);
+                    cx.notify();
+                }
+            }),
+        );
 
         let mut panel = Self {
             store,
@@ -496,6 +536,13 @@ impl UsagePanel {
             .then(|| path.to_string())
     }
 
+    /// agent 档位的**有效值**:选中的那家在设置里停用了扫描就按「全部」(见
+    /// [`Scope::effective_in`])。与 [`Self::effective_project`] 同理,每次现算。
+    fn effective_scope(&self, cx: &App) -> Scope {
+        self.scope
+            .effective_in(self.store.read(cx).session_scan_scope())
+    }
+
     // ── 价格 ──────────────────────────────────────────────
 
     /// 取一份价格表。`blocking_sync = true` 时顺带把「先同步跑完再查」那条路
@@ -559,7 +606,7 @@ impl UsagePanel {
         let seq = self.query_seq;
 
         let dir = self.app_data_dir.clone();
-        let agents = self.scope.filter();
+        let agents = self.effective_scope(cx).filter();
         let project = self.effective_project(cx);
         let pricing = self.pricing.clone();
         let now = chrono::Local::now();
@@ -1359,7 +1406,11 @@ impl Render for UsagePanel {
                     div()
                         .text_size(ui::font_px(12.0))
                         .text_color(ui::text_secondary())
-                        .child(format!("{} · {}", self.scope.label(), self.range.label())),
+                        .child(format!(
+                            "{} · {}",
+                            self.effective_scope(cx).label(),
+                            self.range.label()
+                        )),
                 )
                 .when_some(self.progress, |el, (processed, total)| {
                     el.child(
@@ -1488,7 +1539,10 @@ fn render_skeleton() -> Div {
 
 impl UsagePanel {
     fn render_header(&mut self, cx: &mut Context<Self>) -> Div {
-        let scope = self.scope;
+        // 设置里停用了扫描的那家不出段控件;选中的恰好是它时按「全部」显示与查询
+        let scan = self.store.read(cx).session_scan_scope();
+        let scope = self.scope.effective_in(scan);
+        let scopes = Scope::visible_in(scan);
         let range = self.range;
         let effective = self.effective_project(cx);
         let project_label = effective
@@ -1506,10 +1560,10 @@ impl UsagePanel {
 
         // 两组段控件的选中底色是滑动的实底块(见 `segment_slider`):各段宽度随文字变,
         // 先同步目标再量再滑,保证关动画模式下当帧反白不滞后一拍
-        let scope_ix = Scope::ALL.iter().position(|s| *s == scope).unwrap_or(0);
+        let scope_ix = scopes.iter().position(|s| *s == scope).unwrap_or(0);
         self.scope_slider.sync(scope_ix);
         let mut scope_bar = segmented().child(slider_block(&self.scope_slider, scope_ix));
-        for (ix, s) in Scope::ALL.into_iter().enumerate() {
+        for (ix, s) in scopes.into_iter().enumerate() {
             scope_bar = scope_bar.child(
                 segment(
                     SharedString::from(format!("usage-scope-{}", s.key())),
@@ -3625,6 +3679,32 @@ mod tests {
             UsageRange::ALL.map(|r| r.key()),
             ["today", "days7", "days30", "month", "months3", "months6", "custom"]
         );
+    }
+
+    /// 停用了扫描的那家不出段控件;落盘选中的恰好是它时按「全部」查,偏好本身不动。
+    #[test]
+    fn agent_档位跟随扫描范围() {
+        use mt_ai::{AgentKind, ScanScope};
+        assert_eq!(Scope::visible_in(ScanScope::ALL), Scope::ALL);
+        let scan = ScanScope::without([AgentKind::Codex, AgentKind::Grok, AgentKind::Pi]);
+        assert_eq!(
+            Scope::visible_in(scan),
+            [Scope::All, Scope::Claude, Scope::Agy]
+        );
+        assert_eq!(Scope::Codex.effective_in(scan), Scope::All);
+        assert_eq!(Scope::Claude.effective_in(scan), Scope::Claude);
+        assert_eq!(Scope::All.effective_in(scan), Scope::All);
+        // 全停了也至少有「全部」
+        assert_eq!(
+            Scope::visible_in(ScanScope::without(AgentKind::ALL)),
+            [Scope::All]
+        );
+        // 每档的 key 与它对应 agent 的 key 一致(账本 agent 串同名)
+        for s in Scope::ALL {
+            if let Some(kind) = s.kind() {
+                assert_eq!(s.key(), kind.key());
+            }
+        }
     }
 
     /// 相位互斥且优先级正确 —— 价格未就绪且无旧数据时**绝不渲染 KPI**。

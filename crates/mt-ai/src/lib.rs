@@ -47,6 +47,8 @@
 //!   payload 形状一个字都没改 —— 各家已注册在用户机器上的 hook 命令还得打得进来。
 //! - **各家 CLI 的知识(识别口径、续接/fork 命令、会话怎么分桶、有无记录……)只住在
 //!   [`agent`] 那张表里**,别处按 [`AgentKind`] 查表,不再写 agent 名字面量的 `match`。
+//! - **会话记录的扫描入口按「会话来源」表遍历**(`sessions::sources`),用户停用了的
+//!   agent 由 [`scan_scope`] 统一跳过;它只管扫描,状态 / hook / 镜像 / 续接不看它。
 //!
 //! # 与原实现的接口差异
 //!
@@ -66,6 +68,7 @@ pub mod hook_registry;
 pub mod hook_server;
 pub mod monitor;
 pub mod perception;
+pub mod scan_scope;
 pub mod sessions;
 pub mod ssh_registry;
 pub mod tracker;
@@ -78,5 +81,6 @@ pub use hook_server::{
 };
 pub use monitor::{SessionIdentity, StatusChange, StatusEmitter, StatusSink};
 pub use perception::AiPerception;
+pub use scan_scope::ScanScope;
 pub use sessions::{AiSession, AiSessionMessage, LineageEdge, agent_has_session_log};
 pub use tracker::{SessionTracker, UserSubmit};
