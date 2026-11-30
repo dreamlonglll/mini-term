@@ -277,3 +277,30 @@ fn 百分比与尺寸文案() {
     assert_eq!(format_zoom(0.04), "4.0%");
     assert_eq!(format_dimensions(size(1920.0, 1080.0)), "1920 × 1080");
 }
+
+/// 像素格的门槛与可见区域:放大不到 3 倍不做;做的时候可见那片按 flex 居中 + pan 算。
+#[test]
+fn 像素格_门槛与可见区域() {
+    let view = size(1340.0, 950.0);
+    // 64×64 放到 200%:不到门槛
+    assert!(pixel_geom((64, 64), size(128.0, 128.0), point(0.0, 0.0), view, 1.0).is_none());
+    // 放到 3200%(2048 逻辑像素),居中:左上角在视口 (-354, -549)
+    let g = pixel_geom((64, 64), size(2048.0, 2048.0), point(0.0, 0.0), view, 1.25).unwrap();
+    assert!(close(g.k, 32.0) && close(g.scale, 1.25));
+    assert!(close(g.visible[0], 354.0 / 32.0) && close(g.visible[2], 1694.0 / 32.0));
+    assert!(close(g.visible[1], 549.0 / 32.0) && close(g.visible[3], 1499.0 / 32.0));
+    // 往右拖 100:看到的那片往左挪 100/32 个原图像素
+    let moved = pixel_geom(
+        (64, 64),
+        size(2048.0, 2048.0),
+        point(100.0, 0.0),
+        view,
+        1.25,
+    )
+    .unwrap();
+    assert!(close(moved.visible[0], g.visible[0] - 100.0 / 32.0));
+    // 正好 300% 算到门槛(工具栏档位里有 3.0)
+    assert!(pixel_geom((10, 10), size(30.0, 30.0), point(0.0, 0.0), view, 1.0).is_some());
+    // 空图不做
+    assert!(pixel_geom((0, 10), size(30.0, 30.0), point(0.0, 0.0), view, 1.0).is_none());
+}

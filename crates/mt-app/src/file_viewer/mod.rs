@@ -78,6 +78,7 @@
 //! | [`mermaid`] | Mermaid 图表后台渲染与资源释放 |
 //! | [`images`] | 查看器图片资源、进程级持有账本、看图页签换代去抖 |
 //! | [`image_view`] | 看图页签的缩放与平移:默认原始尺寸、滚轮 / 捏合缩放、拖动平移、工具栏缩放控件 |
+//! | [`image_pixels`] | 看图页签放大 ≥ 3 倍后按像素格画(后台最近邻放大可见区域,GPU 不插值) |
 //! | [`http`] | 预览用的进程级 HTTP 客户端 [`PreviewHttpClient`] |
 //! | [`git_gutter`] | 源码态的 Git 变更标记(gutter 竖条)、变更小窗、上一处 / 下一处变更 |
 //! | [`git_blame`] | 源码态的 Git 注解列(blame):作者 · 日期、按新旧着色、悬停详情 |
@@ -119,6 +120,7 @@ mod git_blame;
 mod git_gutter;
 mod html_urls;
 mod http;
+mod image_pixels;
 mod image_view;
 mod images;
 mod indent_guides;
@@ -492,6 +494,9 @@ pub struct FileViewer {
     /// 看图页签的倍率 / 位移 / 视口(见 [`image_view`])。`RefCell` 的理由同
     /// [`Self::md_cache`]:取到图那一帧要在 `&self` 的渲染途中同步原始尺寸。
     image_view: RefCell<ImageView>,
+    /// 看图页签放大后的像素格贴图(见 [`image_pixels`])。`RefCell` 的理由同上;
+    /// 画过的贴图纹理在换下时与页签关闭时(`on_release`)放。
+    pixel_tiles: RefCell<image_pixels::PixelTiles>,
     /// 点开的 mermaid 图表放大浮层(见 [`crate::image_lightbox`])。整窗遮罩由
     /// 它自己 `deferred` 画,这里只持有实体、在根上 `child` 出来;关闭 = 丢实体。
     lightbox: Option<Entity<ImageLightbox>>,
@@ -622,6 +627,7 @@ impl FileViewer {
             image_reload: ReloadDebounce::default(),
             _image_reload_task: None,
             image_view: RefCell::new(ImageView::default()),
+            pixel_tiles: RefCell::default(),
             lightbox: None,
             _lightbox_sub: None,
             preview_scroll: ScrollHandle::new(),
@@ -655,6 +661,9 @@ impl FileViewer {
             release_mermaid_assets(&keys, cx, None);
             let images: Vec<Resource> = this.images_requested.get_mut().drain().collect();
             release_viewer_images(images, cx, None);
+            if let Some(tile) = this.pixel_tiles.get_mut().release_all() {
+                cx.drop_image(tile, None);
+            }
         })
         .detach();
         this.reload(window, cx);
@@ -2440,9 +2449,11 @@ impl FileViewer {
                 .into_any_element()
             }
             Some(Ok(data)) => {
-                let natural =
-                    preview::image_natural_size(&data, preview::is_svg_target(&self.path_str()));
-                self.render_image_view(data, natural, cx)
+                let is_svg = preview::is_svg_target(&self.path_str());
+                let natural = preview::image_natural_size(&data, is_svg);
+                // 像素格只给单帧位图(svg 是栅格出来的、动图要逐帧,见 `image_pixels`)
+                let pixelate = !is_svg && data.frame_count() == 1;
+                self.render_image_view(data, natural, pixelate, window, cx)
             }
         }
     }

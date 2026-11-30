@@ -18,7 +18,9 @@
 //! | 工具栏 | 尺寸 · − 百分比 + · 适应窗口 · 原始大小 |
 //!
 //! 鼠标滚轮与触控板靠 [`gpui::ScrollDelta::precise`] 分开:Windows 上滚轮报 `Lines`
-//! (Shift 已由平台层换成横向),精确触控板经 DirectManipulation 报 `Pixels`。
+//! (Shift 已由平台层换成横向),精确触控板经 DirectManipulation 报 `Pixels`。滚轮缩放
+//! 按「格」算(一格一档 [`ZOOM_STEP`]),不跟系统「每格滚几行」变,见
+//! [`crate::image_lightbox::zoom_scroll_px`]。
 //!
 //! # 坐标模型
 //!
@@ -32,9 +34,10 @@
 //! (「适应窗口」要重算倍率、pan 要重夹)时排下一帧重画 —— 绘制阶段里的 `notify` 与
 //! `window.refresh()` 都不会再触发一帧,只能走 `on_next_frame`。
 //!
-//! 位图不为缩放重新解码:放大是 GPU 双线性采样,svg 用的是 2× 栅格那一份(同放大浮层);
-//! 画图时位置吸附到设备像素(`Window::paint_image` 的 `snap_bounds`),100% 不会因为半像素
-//! 居中而发糊。
+//! 位图不为缩放重新解码:放大 3 倍以内是 GPU 双线性采样,再往上按像素格画(后台最近邻放大
+//! 可见那一片,见 [`super::image_pixels`]);svg 用的是 2× 栅格那一份(同放大浮层),一律
+//! 双线性。画图时位置吸附到设备像素(`Window::paint_image` 的 `snap_bounds`),100% 不会
+//! 因为半像素居中而发糊。
 
 use std::sync::Arc;
 
@@ -46,9 +49,10 @@ use gpui::{
 };
 use mt_ui::tooltip::TooltipExt as _;
 
+use super::image_pixels::{FrameGeom, PIXELATE_FROM, paint_with_tile, visible_src};
 use super::{FileViewer, toolbar_outline_button};
 use crate::i18n::t;
-use crate::image_lightbox::{ZOOM_STEP, fit_zoom, wheel_zoom_factor, zoom_about};
+use crate::image_lightbox::{ZOOM_STEP, fit_zoom, wheel_zoom_factor, zoom_about, zoom_scroll_px};
 use crate::ui;
 
 /// 「适应窗口」时图片四周至少留这么多空(逻辑像素),与旧版内容区的 `p(24)` 一致。
@@ -460,6 +464,37 @@ pub(super) fn format_zoom(zoom: f32) -> String {
     }
 }
 
+/// 这一帧要不要按像素格画、可见的是原图哪一片(见 [`super::image_pixels`])。`image`:
+/// 原图像素尺寸;`display`:显示尺寸;`pan`、`view`:同 [`ImageView`](图在视口里 flex
+/// 居中再挪 `pan`)。放大不到 [`PIXELATE_FROM`] 倍、或整张图都在视口外时 `None`。
+pub(super) fn pixel_geom(
+    image: (u32, u32),
+    display: Size<f32>,
+    pan: Point<f32>,
+    view: Size<f32>,
+    scale: f32,
+) -> Option<FrameGeom> {
+    if image.0 == 0 || image.1 == 0 {
+        return None;
+    }
+    let k = display.width / image.0 as f32;
+    if k.is_nan() || k < PIXELATE_FROM {
+        return None;
+    }
+    let origin = point(
+        (view.width - display.width) / 2.0 + pan.x,
+        (view.height - display.height) / 2.0 + pan.y,
+    );
+    let visible = visible_src(image, k, origin, view)?;
+    Some(FrameGeom {
+        image,
+        k,
+        scale,
+        visible,
+        view,
+    })
+}
+
 /// 工具栏上的原始尺寸「宽 × 高」。
 pub(super) fn format_dimensions(natural: Size<f32>) -> String {
     format!(
@@ -472,14 +507,17 @@ pub(super) fn format_dimensions(natural: Size<f32>) -> String {
 // ─── 绘制与事件(`impl FileViewer` 的这一半) ─────────────────────
 
 impl FileViewer {
-    /// 看图页签的内容区:图按 [`ImageView`] 的倍率与位移画在内容区里。
+    /// 看图页签的内容区:图按 [`ImageView`] 的倍率与位移画在内容区里。`pixelate`:这张图
+    /// 能不能在放大后按像素格画(单帧位图;见 [`super::image_pixels`])。
     pub(super) fn render_image_view(
         &self,
         data: Arc<gpui::RenderImage>,
         natural: Size<f32>,
+        pixelate: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (display, pan, pannable, dragging) = {
+        let (display, pan, pannable, dragging, view_size) = {
             let mut view = self.image_view.borrow_mut();
             view.sync_image(natural);
             (
@@ -487,7 +525,45 @@ impl FileViewer {
                 view.pan(),
                 view.pannable(),
                 view.dragging(),
+                view.view_size(),
             )
+        };
+        let src = data.size(0);
+        let image_px = (src.width.0.max(0) as u32, src.height.0.max(0) as u32);
+        let geom = pixelate
+            .then_some(view_size)
+            .flatten()
+            .and_then(|view| pixel_geom(image_px, display, pan, view, window.scale_factor()));
+        let tile = self.pixel_tile_for_frame(&data, geom, window, cx);
+        // 图是 flex 居中的子元素,再按 pan 相对挪(模块注释「坐标模型」);有像素格贴图时
+        // 换成同一个盒子里的 canvas 自己画(贴图 + 原图补边,见 `image_pixels::paint_with_tile`)
+        let picture = match tile {
+            None => img(data)
+                .flex_none()
+                .relative()
+                .left(px(pan.x))
+                .top(px(pan.y))
+                .w(px(display.width))
+                .h(px(display.height))
+                .object_fit(gpui::ObjectFit::Fill)
+                .into_any_element(),
+            Some(draw) => div()
+                .flex_none()
+                .relative()
+                .left(px(pan.x))
+                .top(px(pan.y))
+                .w(px(display.width))
+                .h(px(display.height))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            paint_with_tile(bounds, &data, image_px, &draw, window);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
         };
         div()
             .id("file-viewer-image")
@@ -504,16 +580,7 @@ impl FileViewer {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_image_mouse_down))
             .on_scroll(cx.listener(Self::on_image_scroll))
             .on_pinch(cx.listener(Self::on_image_pinch))
-            .child(
-                img(data)
-                    .flex_none()
-                    .relative()
-                    .left(px(pan.x))
-                    .top(px(pan.y))
-                    .w(px(display.width))
-                    .h(px(display.height))
-                    .object_fit(gpui::ObjectFit::Fill),
-            )
+            .child(picture)
             .child(image_view_probe(cx.entity()))
             .into_any_element()
     }
@@ -551,9 +618,11 @@ impl FileViewer {
     ) {
         // 内容区里没有别的可滚,吃掉免得往外冒
         cx.stop_propagation();
+        // 竖向:滚轮(`Lines`)只用来缩放,按格折算(一格恒为一档,见 `zoom_scroll_px`);
+        // 触控板(`Pixels`)两种口径相同。横向(Shift + 滚轮、横滚轮)仍按行折像素平移
         let delta = event.delta.pixel_delta(px(20.0));
         let intent = scroll_intent(
-            point(f32::from(delta.x), f32::from(delta.y)),
+            point(f32::from(delta.x), zoom_scroll_px(&event.delta)),
             event.delta.precise(),
             event.modifiers.control || event.modifiers.platform,
         );

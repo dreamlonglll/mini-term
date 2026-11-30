@@ -37,9 +37,9 @@ use std::time::Instant;
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, Size, StatefulInteractiveElement, Styled,
-    StyledImage as _, Window, anchored, deferred, div, img, point, prelude::FluentBuilder, px,
-    size,
+    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement,
+    Styled, StyledImage as _, Window, anchored, deferred, div, img, point, prelude::FluentBuilder,
+    px, size,
 };
 use mt_ui::motion::{OVERLAY_IN, OVERLAY_OUT};
 use mt_ui::tooltip::TooltipExt as _;
@@ -58,7 +58,8 @@ const HINT_H: f32 = 36.0;
 /// 滚轮一格 / 按钮一下的倍率。1.25 三格约 2×,与浏览器 Ctrl+滚轮同一手感;
 /// 1.1 太磨叽,1.5 一格就跳过头。看图页签(`file_viewer::image_view`)沿用同一档。
 pub(crate) const ZOOM_STEP: f32 = 1.25;
-/// 一格滚轮折算成多少像素(gpui 的 `Lines` 按 20px/行、Windows 默认 3 行/格)。
+/// 一格滚轮折算成多少像素:[`wheel_zoom_factor`] 吃到这么多正好一档 [`ZOOM_STEP`]。
+/// 滚轮报的「行」先按平台的每格行数折回格数再乘它(见 [`zoom_scroll_px`])。
 const WHEEL_NOTCH_PX: f32 = 60.0;
 /// 首次打开的「适应窗口」最多放到原始尺寸的几倍:小图撑满整窗只是一团模糊的大字,
 /// 2× 正好用尽 2× 栅格的像素;用户要更大可以自己滚。
@@ -320,8 +321,7 @@ impl ImageLightbox {
     ) {
         // 遮罩盖住整窗,滚轮不能再漏给底下的文档
         cx.stop_propagation();
-        let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
-        let factor = wheel_zoom_factor(dy);
+        let factor = wheel_zoom_factor(zoom_scroll_px(&event.delta));
         let cursor = point(f32::from(event.position.x), f32::from(event.position.y));
         self.zoom_to(self.zoom * factor, cursor, cx);
     }
@@ -681,6 +681,63 @@ pub(crate) fn wheel_zoom_factor(dy_px: f32) -> f32 {
     ZOOM_STEP.powf(dy_px / WHEEL_NOTCH_PX)
 }
 
+/// 缩放用的竖向滚动量(像素口径,向上为正),喂给 [`wheel_zoom_factor`]。
+///
+/// 鼠标滚轮报的 `Lines` 是「格数 × 平台每格滚动行数」:Windows 跟用户设置走
+/// (`SPI_GETWHEELSCROLLLINES`,默认 3,可改成 1~100 或「一次滚一屏」),Linux 固定 3,
+/// macOS 普通滚轮约 1。直接按行折像素的话,同一格滚轮在不同机器上放大的倍数不一样
+/// (每格 5 行时一格 ×1.45、跳过档位),所以先折回格数:一格恒为一档。触控板这类连续
+/// 设备报 `Pixels`,原样用。
+pub(crate) fn zoom_scroll_px(delta: &ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Pixels(p) => f32::from(p.y),
+        ScrollDelta::Lines(l) => lines_to_zoom_px(l.y, wheel_lines_per_notch()),
+    }
+}
+
+/// `lines` 行滚动 → 缩放像素量:按每格 `per_notch` 行折回格数(见 [`zoom_scroll_px`])。
+fn lines_to_zoom_px(lines: f32, per_notch: f32) -> f32 {
+    lines / per_notch.max(1.0) * WHEEL_NOTCH_PX
+}
+
+/// 平台层报一格滚轮时给多少「行」(gpui-fast 各平台后端的口径)。
+fn wheel_lines_per_notch() -> f32 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        };
+
+        // gpui-fast-windows 按同一个系统值乘(`events.rs` 的 `handle_mouse_wheel_msg`):
+        // 「一次滚一屏」是 WHEEL_PAGESCROLL = u32::MAX,两边同样乘除,照样约掉。设成 0 时
+        // 平台层报 0 行、根本不缩放,返回什么都一样,只防除零
+        let mut lines: u32 = 3;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWHEELSCROLLLINES,
+                0,
+                Some(&mut lines as *mut u32 as *mut core::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        if ok.is_err() || lines == 0 {
+            3.0
+        } else {
+            lines as f32
+        }
+    }
+    // AppKit 普通滚轮的 `scrollingDeltaY` 每格约 1 行(快速连滚有加速)
+    #[cfg(target_os = "macos")]
+    {
+        1.0
+    }
+    // gpui-fast-linux 的 X11 / Wayland 都按 `SCROLL_LINES = 3` 乘
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        3.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +842,37 @@ mod tests {
             wheel_zoom_factor(WHEEL_NOTCH_PX / 2.0),
             ZOOM_STEP.sqrt()
         ));
+    }
+
+    /// 一格滚轮恒为一档,与系统「每格滚几行」无关(用户机器设 5 行时原先一格 ×1.45)。
+    #[test]
+    fn 滚轮一格一档不随每格行数变() {
+        for per_notch in [1.0, 3.0, 5.0, 10.0, 100.0] {
+            let one = lines_to_zoom_px(per_notch, per_notch);
+            assert!(
+                close(wheel_zoom_factor(one), ZOOM_STEP),
+                "每格 {per_notch} 行"
+            );
+            let back = lines_to_zoom_px(-2.0 * per_notch, per_notch);
+            assert!(close(
+                wheel_zoom_factor(back),
+                1.0 / (ZOOM_STEP * ZOOM_STEP)
+            ));
+        }
+        // 「一次滚一屏」(WHEEL_PAGESCROLL = u32::MAX):平台层同样乘过,照样约掉
+        let page = u32::MAX as f32;
+        assert!(close(
+            wheel_zoom_factor(lines_to_zoom_px(page, page)),
+            ZOOM_STEP
+        ));
+        // 系统值异常(0)时不除零
+        assert!(lines_to_zoom_px(0.0, 0.0).is_finite());
+    }
+
+    /// 触控板(`Pixels`)原样用,不按格折。
+    #[test]
+    fn 触控板像素量不折算() {
+        let delta = ScrollDelta::Pixels(point(px(0.0), px(30.0)));
+        assert!(close(zoom_scroll_px(&delta), 30.0));
     }
 }
