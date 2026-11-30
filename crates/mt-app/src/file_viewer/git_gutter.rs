@@ -836,12 +836,18 @@ impl FileViewer {
     /// 点了某块的标记。`was_open` 取的是**按下之前**那一帧的状态:浮层自己的
     /// 「点外部关闭」在捕获阶段已经先把它关掉了,这里不能再看实体上的现状,否则点同一块
     /// 标记只会「关掉又打开」。
+    ///
+    /// 打开时焦点若不在本页签里(刚从文件树单击打开、还没点过正文),把它收到页签容器上:
+    /// 标记的按下被吃掉了(不让编辑器挪光标),焦点原本会留在文件树,Esc 走不到页签上的
+    /// 关闭处理(容器的 `on_key_down` / 编辑器的 `Escape` 捕获),小窗就关不掉。焦点已在
+    /// 编辑器里时不动 —— 光标位置与编辑器的 Esc 截获照旧。
     fn toggle_change_popup(
         &mut self,
         hunk: usize,
         was_open: bool,
         anchor: Point<Pixels>,
         width: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if was_open {
@@ -853,6 +859,9 @@ impl FileViewer {
                 width,
                 copied: false,
             });
+            if !self.focus.contains_focused(window, cx) {
+                self.focus.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -1455,7 +1464,7 @@ fn paint_overlay(
             let (anchor, width) = width_for(&seg);
             let was_open = active == Some(seg.hunk);
             let _ = view.update(cx, |view, cx| {
-                view.toggle_change_popup(seg.hunk, was_open, anchor, width, cx)
+                view.toggle_change_popup(seg.hunk, was_open, anchor, width, window, cx)
             });
         });
     }
