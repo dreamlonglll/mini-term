@@ -198,6 +198,9 @@ gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 gpui-kit.workspace = true
 gpui-webview.workspace = true
 wry.workspace = true
+# 从 gpui 的 Window 取父窗口句柄(建 WebView 时用,`file_viewer::webview` 的 Windows 与 macOS
+# 两支都要;此前只挂在 Windows 段,macOS 发版构建报 unresolved import)。另有托盘等处取 HWND。
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # 任务栏闪烁(FlashWindowEx)、提示音(MessageBeep / PlaySoundW)与系统托盘。
@@ -250,8 +253,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
-# 从 gpui 的 Window 取 HWND。
-raw-window-handle = "0.6"
 # PDF 页签藏掉 Edge 阅读器的保存按钮要直接调 WebView2 的 COM 接口
 # (ICoreWebView2Settings7,见 file_viewer::webview)。两个都是 wry 已经带进依赖树的
 # 那一份,不新增编译量;windows-core 钉 0.61 是因为 webview2-com 的接口挂在它上面
