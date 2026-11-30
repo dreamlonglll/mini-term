@@ -71,6 +71,7 @@
 //! | [`webview`] | 本地 HTML / PDF 的系统 WebView 预览:资源服务、导航处置 |
 //! | [`mermaid`] | Mermaid 图表后台渲染与资源释放 |
 //! | [`images`] | 查看器图片资源、进程级持有账本、看图页签换代去抖 |
+//! | [`image_view`] | 看图页签的缩放与平移:默认原始尺寸、滚轮 / 捏合缩放、拖动平移、工具栏缩放控件 |
 //! | [`http`] | 预览用的进程级 HTTP 客户端 [`PreviewHttpClient`] |
 //! | [`git_gutter`] | 源码态的 Git 变更标记(gutter 竖条)、变更小窗、上一处 / 下一处变更 |
 //! | [`git_blame`] | 源码态的 Git 注解列(blame):作者 · 日期、按新旧着色、悬停详情 |
@@ -90,7 +91,7 @@ use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement, Pixels,
     Render, Resource, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    canvas, div, img, prelude::FluentBuilder as _, px,
+    canvas, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{EditorState, Escape, InputEvent, Search, TabSize};
 use mt_project::encoding::{EncodeError, TextEncoding};
@@ -112,6 +113,7 @@ mod git_blame;
 mod git_gutter;
 mod html_urls;
 mod http;
+mod image_view;
 mod images;
 mod markdown;
 mod mermaid;
@@ -143,6 +145,7 @@ use file_kind::{
 };
 use git_blame::Annotations;
 use git_gutter::{GitGutter, GitNextChange, GitPrevChange};
+use image_view::ImageView;
 use images::{
     IMAGE_RELOAD_DEBOUNCE, ReloadDebounce, ViewerImage, ViewerImageHolds, evict_viewer_image,
     local_image_resource, release_viewer_images,
@@ -437,6 +440,9 @@ pub struct FileViewer {
     /// 看图页签「磁盘上的图变了」的去抖(见 [`Self::schedule_image_reload`])。
     image_reload: ReloadDebounce,
     _image_reload_task: Option<Task<()>>,
+    /// 看图页签的倍率 / 位移 / 视口(见 [`image_view`])。`RefCell` 的理由同
+    /// [`Self::md_cache`]:取到图那一帧要在 `&self` 的渲染途中同步原始尺寸。
+    image_view: RefCell<ImageView>,
     /// 点开的 mermaid 图表放大浮层(见 [`crate::image_lightbox`])。整窗遮罩由
     /// 它自己 `deferred` 画,这里只持有实体、在根上 `child` 出来;关闭 = 丢实体。
     lightbox: Option<Entity<ImageLightbox>>,
@@ -561,6 +567,7 @@ impl FileViewer {
             images_requested: RefCell::new(HashSet::new()),
             image_reload: ReloadDebounce::default(),
             _image_reload_task: None,
+            image_view: RefCell::new(ImageView::default()),
             lightbox: None,
             _lightbox_sub: None,
             preview_scroll: ScrollHandle::new(),
@@ -1605,6 +1612,8 @@ impl FileViewer {
                     .items_center()
                     .gap(px(8.0))
                     .flex_none()
+                    // 看图页签的缩放控件(见 `image_view`;图还没画出来时不出)
+                    .children(self.render_image_controls(cx))
                     // 保存按钮只在能编辑时画。脏时实心 accent、干净时描边灰
                     .when(can_edit, |el| {
                         let label = if saving {
@@ -2248,28 +2257,29 @@ impl FileViewer {
     ///
     /// 解不出来的格式(`image` crate 默认 feature 不含 avif 解码)不留白屏:
     /// 走 [`Self::render_fallback`] 给一个「使用默认工具打开」。
+    ///
+    /// 取到了按原始尺寸画、可缩放平移(见 [`image_view`]);不再是原版的
+    /// `object-contain` 撑满内容区。
     fn render_image(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let resource = local_image_resource(&self.current_path);
         match self.use_viewer_image(&resource, window, cx) {
             None => self
                 .render_center(t("fileViewer", "loading").to_string(), ui::text_muted())
                 .into_any_element(),
-            Some(Err(_)) => self
-                .render_fallback(
+            Some(Err(_)) => {
+                self.image_view_unavailable();
+                self.render_fallback(
                     "file-viewer-image-fallback",
                     t("fileViewer", "binaryNotSupported").to_string(),
                     cx,
                 )
-                .into_any_element(),
-            Some(Ok(data)) => div()
-                .size_full()
-                .p(px(24.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                // Img 的 object_fit 默认就是 Contain,与原版 `object-contain` 同义
-                .child(img(data).size_full())
-                .into_any_element(),
+                .into_any_element()
+            }
+            Some(Ok(data)) => {
+                let natural =
+                    preview::image_natural_size(&data, preview::is_svg_target(&self.path_str()));
+                self.render_image_view(data, natural, cx)
+            }
         }
     }
 
@@ -2460,6 +2470,11 @@ impl Render for FileViewer {
                 if ks.key == "s" && mods.secondary(cx) && !mods.shift && !mods.alt {
                     cx.stop_propagation();
                     this.save(cx);
+                    return;
+                }
+                // 看图页签:+ / - / 0 缩放(见 `image_view`)
+                if this.on_image_key(ks, cx) {
+                    cx.stop_propagation();
                     return;
                 }
                 // 焦点不在编辑器里(点过注解列 / 工具栏)时的 Esc:关 Git 变更小窗

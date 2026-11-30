@@ -56,8 +56,8 @@ const TOOLBAR_H: f32 = 44.0;
 /// 底部提示行占的高度(同上)。
 const HINT_H: f32 = 36.0;
 /// 滚轮一格 / 按钮一下的倍率。1.25 三格约 2×,与浏览器 Ctrl+滚轮同一手感;
-/// 1.1 太磨叽,1.5 一格就跳过头。
-const ZOOM_STEP: f32 = 1.25;
+/// 1.1 太磨叽,1.5 一格就跳过头。看图页签(`file_viewer::image_view`)沿用同一档。
+pub(crate) const ZOOM_STEP: f32 = 1.25;
 /// 一格滚轮折算成多少像素(gpui 的 `Lines` 按 20px/行、Windows 默认 3 行/格)。
 const WHEEL_NOTCH_PX: f32 = 60.0;
 /// 首次打开的「适应窗口」最多放到原始尺寸的几倍:小图撑满整窗只是一团模糊的大字,
@@ -628,10 +628,13 @@ fn zoom_rect(progress: f32, origin: Point<f32>, target: gpui::Bounds<f32>) -> gp
 }
 
 // ─── 纯函数(单测靶子) ─────────────────────────────────────────
+//
+// `fit_zoom` / `zoom_about` / `wheel_zoom_factor` 与看图页签(`file_viewer::image_view`)
+// 共用:那边的坐标原点换成了视口中心,公式不变。
 
 /// 「适应窗口」倍率:宽高各自够放的最大倍率取小。不封顶 —— 封顶是
 /// [`ImageLightbox::fit`] 的事,这里给缩放下限也要用原值。
-fn fit_zoom(natural: Size<f32>, avail: Size<f32>) -> f32 {
+pub(crate) fn fit_zoom(natural: Size<f32>, avail: Size<f32>) -> f32 {
     let w = natural.width.max(1.0);
     let h = natural.height.max(1.0);
     (avail.width / w)
@@ -662,8 +665,9 @@ fn clamp_offset(offset: Point<f32>, image: Size<f32>, view: Size<f32>) -> Point<
 }
 
 /// 围绕 `cursor` 缩放后的新偏移:光标下的那个图上点缩放前后都在光标下。
-/// 不夹 —— 调用方随后按新尺寸 [`clamp_offset`]。
-fn zoom_about(cursor: Point<f32>, offset: Point<f32>, from: f32, to: f32) -> Point<f32> {
+/// 不夹 —— 调用方随后按新尺寸 [`clamp_offset`]。`cursor` 与 `offset` 只要在同一个
+/// 坐标系里就成立(看图页签用的是「相对视口中心」)。
+pub(crate) fn zoom_about(cursor: Point<f32>, offset: Point<f32>, from: f32, to: f32) -> Point<f32> {
     let ratio = to / from;
     point(
         cursor.x - (cursor.x - offset.x) * ratio,
@@ -673,7 +677,7 @@ fn zoom_about(cursor: Point<f32>, offset: Point<f32>, from: f32, to: f32) -> Poi
 
 /// 滚轮位移(像素,向上为正)→ 倍率因子:一格 [`ZOOM_STEP`],连续量按指数插值,
 /// 触控板的细碎位移因此也是平滑的。
-fn wheel_zoom_factor(dy_px: f32) -> f32 {
+pub(crate) fn wheel_zoom_factor(dy_px: f32) -> f32 {
     ZOOM_STEP.powf(dy_px / WHEEL_NOTCH_PX)
 }
 

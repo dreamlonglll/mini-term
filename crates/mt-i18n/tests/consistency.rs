@@ -333,8 +333,11 @@ use mt_i18n::{
 /// 2070 → 2073：扩展页四个平台的远程 Git helper 合成一张带平台下拉的卡片 ——
 /// `settings.extensions.{gitHelperGroupName,gitHelperInstalled,statusFailedShort}`
 /// （`gitHelperDesc` 同时去掉 `{platform}` 占位，改成不随平台变的说明）。
+/// 2073 → 2075：看图页签默认原始尺寸、可缩放平移 —— 工具栏「原始大小」按钮与百分比上的
+/// 操作提示（`fileViewer.{imageActualSize,imageViewHint}`；放大 / 缩小 / 适应窗口复用
+/// `fileViewer.lightbox*`）。
 const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2073;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2075;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

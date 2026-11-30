@@ -194,7 +194,7 @@ fn render_md_table(
 
 /// 目标是不是 svg。远程 URL 只看路径末尾 —— 查询串(`?style=flat`)不算扩展名,
 /// 徽章那类 URL 常带。
-fn is_svg_target(url: &str) -> bool {
+pub(super) fn is_svg_target(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     file_name_of(path)
         .rsplit_once('.')
@@ -239,8 +239,8 @@ fn image_display_width(data: &gpui::RenderImage, is_svg: bool, avail_w: f32) -> 
 }
 
 /// 图片的原始**逻辑**尺寸(svg 那条路已把栅格倍率除回去,口径同上)。放大浮层
-/// 按它算「适应窗口」与 100%。
-fn image_natural_size(data: &gpui::RenderImage, is_svg: bool) -> gpui::Size<f32> {
+/// 与看图页签(`image_view`)按它算「适应窗口」与 100%。
+pub(super) fn image_natural_size(data: &gpui::RenderImage, is_svg: bool) -> gpui::Size<f32> {
     let scale = if is_svg {
         gpui::SMOOTH_SVG_SCALE_FACTOR
     } else {

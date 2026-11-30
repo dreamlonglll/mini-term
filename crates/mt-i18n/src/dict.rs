@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2073;
+pub const ZH_ENTRY_COUNT: usize = 2075;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2073;
+pub const EN_ENTRY_COUNT: usize = 2075;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -584,6 +584,8 @@ static FILE_VIEWER_ZH: &[(&str, &str)] = &[
     ("externallyChanged", "文件已被外部修改"),
     ("forceSave", "仍然覆盖"),
     ("htmlPreviewNote", "简版渲染：不跑 CSS 与脚本，需要真实效果请用浏览器打开"),
+    ("imageActualSize", "原始大小"),
+    ("imageViewHint", "滚轮 / 捏合缩放 · 拖动或双指滑动平移 · 双击切换原始大小与适应窗口 · 键盘 + - 0"),
     ("keepMine", "保留我的"),
     ("keepMineTip", "收起提示，继续编辑；下次保存将覆盖磁盘上的版本"),
     ("lightboxClose", "关闭（Esc）"),
@@ -661,6 +663,8 @@ static FILE_VIEWER_EN: &[(&str, &str)] = &[
     ("externallyChanged", "File was modified externally"),
     ("forceSave", "Overwrite Anyway"),
     ("htmlPreviewNote", "Simplified rendering: no CSS or scripts — open in a browser for the real thing"),
+    ("imageActualSize", "Actual size"),
+    ("imageViewHint", "Scroll or pinch to zoom · Drag or two-finger swipe to pan · Double-click toggles actual size / fit · Keys + - 0"),
     ("keepMine", "Keep mine"),
     ("keepMineTip", "Dismiss and keep editing; the next save overwrites the version on disk"),
     ("lightboxClose", "Close (Esc)"),
