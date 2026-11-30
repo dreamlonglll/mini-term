@@ -434,7 +434,7 @@ impl CommitFileDiffPane {
 
     /// 正文(加载中 / 出错 / 二进制 / 过大 / 正常 五选一)。纯重命名与提交 diff 页签
     /// 同一句说明,别留一片空白。
-    pub(crate) fn body(&self, cx: &mut App) -> AnyElement {
+    pub(crate) fn body(&self, window: &Window, cx: &mut App) -> AnyElement {
         let rename_only = self.renamed.get().then(|| t("gitCommit", "renameOnly"));
         render_body(
             &self.state,
@@ -443,6 +443,7 @@ impl CommitFileDiffPane {
             commit_diff_too_large_text,
             rename_only,
             None,
+            window,
             cx,
         )
     }

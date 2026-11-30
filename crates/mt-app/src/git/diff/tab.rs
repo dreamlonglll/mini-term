@@ -506,16 +506,16 @@ impl DiffTab {
 }
 
 impl Render for DiffTab {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let refresh = refresh_button("diff-tab-refresh", move |cx| {
             let _ = this.update(cx, |tab, cx| tab.refresh(cx));
         });
         let page = match &self.page {
-            Page::File(page) => page.render(&self.focus, refresh, cx),
-            Page::Files(page) => page.render(&self.focus, refresh, cx),
-            Page::Text(page) => page.render(&self.focus, refresh, cx),
-            Page::History(page) => page.render(&self.focus, refresh, cx),
+            Page::File(page) => page.render(&self.focus, refresh, window, cx),
+            Page::Files(page) => page.render(&self.focus, refresh, window, cx),
+            Page::Text(page) => page.render(&self.focus, refresh, window, cx),
+            Page::History(page) => page.render(&self.focus, refresh, window, cx),
         };
         page.size_full()
             .bg(ui::bg_document())

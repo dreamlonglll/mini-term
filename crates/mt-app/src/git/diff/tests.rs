@@ -987,3 +987,65 @@ fn 静默重取没变就不动() {
     assert!(!refresh_unchanged(None, Some("文件不存在"), &Ok(a.clone())));
     assert!(!refresh_unchanged(None, None, &Ok(a)), "还在加载:照常落地");
 }
+
+/// gpui-fast 预布局对显式长度的吸附:乘缩放、按中点向零舍到整设备像素(`taffy.rs` 的
+/// pixel snapping,`util::round_to_device_pixel`)。uniform_list 量一行拿到的就是它除回缩放。
+fn device_snapped(logical: f32, scale: f32) -> f32 {
+    let dp = logical * scale;
+    (dp.abs() - 0.5).ceil().copysign(dp) / scale
+}
+
+/// 行高吸附前后不变 —— uniform_list 量出来的行高与中间栏、选区命中用的行高是同一个数,
+/// 往下多少行都不会累积出错位(分数缩放下原先每行差 0.4 逻辑像素)。
+#[test]
+fn 行高对齐设备像素_吸附前后不变() {
+    for scale in [1.0_f32, 1.1, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+        for font in 8..=36 {
+            let lh = snap_line_height(font as f32, scale);
+            let measured = device_snapped(lh, scale);
+            // 两万行(1MB 上限下的量级)累积下来也差不出半个设备像素
+            let drift = (measured - lh).abs() * 20_000.0 * scale;
+            assert!(
+                drift < 0.5,
+                "字号 {font} 缩放 {scale}:行高 {lh} 吸附成 {measured},两万行差 {drift}dp"
+            );
+        }
+    }
+}
+
+/// 截图那一档:默认字号 14、缩放 125%。原先行高 22 = 27.5dp,被舍成 27dp(21.6),中间栏却按
+/// 22 摆,往下 47 行差出约 25 物理像素。
+#[test]
+fn 行高对齐设备像素_125pct下不再按22摆() {
+    let lh = snap_line_height(14.0, 1.25);
+    assert_eq!(device_snapped(22.0, 1.25), 21.6, "原先的行高在 125% 下被舍短");
+    assert!((lh * 1.25 - 28.0).abs() < 1e-4, "对齐到整 28dp:{lh}");
+    assert!((device_snapped(lh, 1.25) - lh).abs() < 1e-5);
+}
+
+/// 整数缩放、或原行高 × 缩放本来就是整数时,行高与原先(`round(字号 × 1.6)`)一字不差。
+#[test]
+fn 行高对齐设备像素_原本就对齐时不变() {
+    for font in 8..=36 {
+        let old = (font as f32 * 1.6).round();
+        for scale in [1.0, 2.0, 3.0] {
+            assert_eq!(snap_line_height(font as f32, scale), old);
+        }
+        if (old * 1.5).fract() == 0.0 {
+            assert_eq!(snap_line_height(font as f32, 1.5), old);
+        }
+    }
+    // 缩放没取到 / 异常时退回原行高,不出 NaN / 无穷
+    assert_eq!(snap_line_height(14.0, 0.0), 22.0);
+    assert_eq!(snap_line_height(14.0, f32::NAN), 22.0);
+}
+
+/// 状态里记的缩放会进行高:并排视图的摆位、滚动映射、选区命中都从 `line_height()` 取。
+#[test]
+fn 行高随窗口缩放() {
+    let mut s = DiffState::new(14.0);
+    assert_eq!(s.line_height(), 22.0, "还没画过(缩放按 1)");
+    s.scale = 1.25;
+    assert_eq!(s.line_height(), snap_line_height(14.0, 1.25));
+    assert_ne!(s.line_height(), 22.0);
+}

@@ -12,7 +12,8 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Div, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, WeakEntity, div, prelude::FluentBuilder as _, px, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use mt_remote::GitContext;
 use mt_ui::tooltip::TooltipExt as _;
@@ -157,7 +158,13 @@ impl FilePage {
         load_file(&self.state, &self.ctl, Fetch::Refresh, cx);
     }
 
-    pub(super) fn render(&self, focus: &FocusHandle, refresh: AnyElement, cx: &mut App) -> Div {
+    pub(super) fn render(
+        &self,
+        focus: &FocusHandle,
+        refresh: AnyElement,
+        window: &Window,
+        cx: &mut App,
+    ) -> Div {
         let (state, ctl) = (&self.state, &self.ctl);
         let (file, current, total, busy, op_error, stale) = {
             let c = ctl.read(cx);
@@ -190,6 +197,7 @@ impl FilePage {
             diff_too_large_text,
             Some(empty_text(&file)),
             hunk_ui,
+            window,
             cx,
         );
         let toolbar = toolbar_row().child(title_block(&file, state, cx)).child(
@@ -338,7 +346,13 @@ impl FilesPage {
         }
     }
 
-    pub(super) fn render(&self, focus: &FocusHandle, refresh: AnyElement, cx: &mut App) -> Div {
+    pub(super) fn render(
+        &self,
+        focus: &FocusHandle,
+        refresh: AnyElement,
+        window: &Window,
+        cx: &mut App,
+    ) -> Div {
         let (selected, tree) = {
             let p = self.pick.read(cx);
             (p.selected, p.tree)
@@ -486,6 +500,7 @@ impl FilesPage {
                 commit_diff_too_large_text,
                 rename_only,
                 None,
+                window,
                 cx,
             )
         };
@@ -616,7 +631,13 @@ impl TextPage {
         });
     }
 
-    pub(super) fn render(&self, focus: &FocusHandle, refresh: AnyElement, cx: &mut App) -> Div {
+    pub(super) fn render(
+        &self,
+        focus: &FocusHandle,
+        refresh: AnyElement,
+        window: &Window,
+        cx: &mut App,
+    ) -> Div {
         let state = &self.state;
         let body = render_body(
             state,
@@ -625,6 +646,7 @@ impl TextPage {
             diff_too_large_text,
             Some(t("fileViewer", "compareIdentical")),
             None,
+            window,
             cx,
         );
         let sides = format!(

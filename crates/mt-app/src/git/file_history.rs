@@ -201,7 +201,13 @@ impl HistoryPage {
         .detach();
     }
 
-    pub(crate) fn render(&self, focus: &FocusHandle, refresh: AnyElement, cx: &mut App) -> Div {
+    pub(crate) fn render(
+        &self,
+        focus: &FocusHandle,
+        refresh: AnyElement,
+        window: &Window,
+        cx: &mut App,
+    ) -> Div {
         let state = &self.state;
         let (prev, next) = (state.clone(), state.clone());
         let (diff, file_name) = {
@@ -217,7 +223,7 @@ impl HistoryPage {
             .flex()
             .overflow_hidden()
             .child(render_list_column(state, &file_name, cx))
-            .child(render_diff_column(state, refresh, cx))
+            .child(render_diff_column(state, refresh, window, cx))
     }
 }
 
@@ -683,6 +689,7 @@ fn render_row(state: &Entity<FileHistory>, index: usize, cx: &mut App) -> AnyEle
 fn render_diff_column(
     state: &Entity<FileHistory>,
     refresh: AnyElement,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
     let (picked, diff) = {
@@ -744,7 +751,7 @@ fn render_diff_column(
                         open_in_commit_diff(&state, index, window, cx);
                     }),
                 );
-            diff.body(cx)
+            diff.body(window, cx)
         }
         None => {
             head = head.child(div().flex_1());

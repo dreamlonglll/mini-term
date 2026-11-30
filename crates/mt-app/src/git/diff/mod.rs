@@ -18,7 +18,8 @@
 //!
 //! 1. **行渲染走 [`gpui::uniform_list`](gpui::uniform_list) 虚拟化**。原版 `rows.map` 全量建 DOM ——
 //!    1MB 上限(`MAX_DIFF_BYTES`)挡住了最坏情况,但一个 900KB 的文本文件仍能出
-//!    ~20k 行,gpui 全量建元素会明显卡。行高恒定 = `round(fontSize*1.6)`,
+//!    ~20k 行,gpui 全量建元素会明显卡。行高恒定 = `round(fontSize*1.6)` 再对齐到整设备
+//!    像素([`snap_line_height`],分数缩放下不对齐会让并排视图中间栏逐行错位),
 //!    天然适配 uniform_list。这是**改进**而非偏差(规格 §6.6 明写)。
 //! 2. **`staged` 依赖漏项顺修**。原版 effect 的依赖数组是 `[open, projectPath, status.path]`
 //!    (`DiffModal.tsx:179`),**漏了 `staged`** —— 同一路径先点 staged 行再点 unstaged 行
@@ -247,6 +248,25 @@ fn refresh_unchanged(
 
 // ─── diff 内容的状态实体 ───────────────────────────────────────
 
+/// diff 的行高:`round(字号 × 1.6)` 逻辑像素,再对齐到 `scale` 下的整设备像素。
+///
+/// ⚠️ 不对齐的话,分数缩放下并排视图的中间栏(行号、带子)会与两侧正文**逐行累积错位**:
+/// gpui-fast 预布局时把显式长度乘上缩放、按中点向零舍到整设备像素(`taffy.rs` 的
+/// pixel snapping 注释),125% 下 `h(22px)` = 27.5dp → 27dp = 21.6 逻辑像素;uniform_list
+/// 量一行拿到的是 21.6,第 i 行摆在 `21.6 × i`,中间栏与插入线却按 `22 × i` 绝对定位,
+/// 每行差 0.4,往下几十行就差出将近一行(选区命中、两栏摆位同样跟着歪)。行高本身就是
+/// 整设备像素时,吸附前后一致,各处按它算的位置就与 uniform_list 的排法逐行对得上。
+///
+/// 整数缩放(100% / 200%)、或 `round(字号 × 1.6) × 缩放` 本来就是整数(如 150% 下 22px)
+/// 时结果与原先完全一样。
+fn snap_line_height(font_size: f32, scale: f32) -> f32 {
+    let logical = (font_size * 1.6).round();
+    if !(scale.is_finite() && scale > 0.0) {
+        return logical;
+    }
+    (logical * scale).round().max(1.0) / scale
+}
+
 /// 各种 diff 页签(与贮藏弹窗里嵌的 diff)共用的 diff 内容状态。
 struct DiffState {
     loading: bool,
@@ -261,6 +281,9 @@ struct DiffState {
     /// 「并排 / 内联」段控件的滑动选中块(见 `segment_slider`)。
     view_slider: crate::segment_slider::IndicatorSlider,
     font_size: f32,
+    /// 所在窗口的缩放(物理像素 / 逻辑像素)。行高要按它对齐设备像素(见
+    /// [`snap_line_height`]),每帧画正文前由 [`render_body`] 写入
+    scale: f32,
     /// 请求令牌:换文件时旧响应不许覆盖。
     request: u64,
     /// 静默重取([`Fetch::Refresh`])在途:页签切回来、仓库变了、点刷新会凑到一起,在途时
@@ -303,6 +326,7 @@ impl DiffState {
             view: ViewMode::SideBySide,
             view_slider: crate::segment_slider::IndicatorSlider::new(),
             font_size,
+            scale: 1.0,
             request: 0,
             refreshing: false,
             inline_scroll: UniformListScrollHandle::new(),
@@ -319,8 +343,9 @@ impl DiffState {
         }
     }
 
+    /// 行高(逻辑像素,已对齐设备像素)。正文、中间栏、滚动映射、选区命中全按它算。
     fn line_height(&self) -> f32 {
-        (self.font_size * 1.6).round()
+        snap_line_height(self.font_size, self.scale)
     }
 
     /// 换一份 diff(换文件 / 首次打开):勾选与展开都不带过去。原地重取不调它 —— 那时两样
@@ -722,6 +747,10 @@ fn diff_size_limit_for(context: &GitContext, path: &str, cx: &App) -> usize {
 }
 
 /// `too_large` 按这一趟实际生效的上限([`DiffState::size_limit`])出文案。
+///
+/// `window` 只为取缩放:行高要对齐设备像素(见 [`snap_line_height`]),这一帧画正文之前先把
+/// 缩放记进状态(换到别的显示器 / 改了系统缩放下一帧就跟上)。
+#[allow(clippy::too_many_arguments)]
 fn render_body(
     state: &Entity<DiffState>,
     loading: &'static str,
@@ -729,8 +758,13 @@ fn render_body(
     too_large: fn(usize) -> String,
     empty: Option<&'static str>,
     hunks: Option<HunkUi>,
+    window: &Window,
     cx: &mut App,
 ) -> AnyElement {
+    let scale = window.scale_factor();
+    if state.read(cx).scale != scale {
+        state.update(cx, |s, _| s.scale = scale);
+    }
     let s = state.read(cx);
     if s.loading {
         return git_ui::loading_state(loading)

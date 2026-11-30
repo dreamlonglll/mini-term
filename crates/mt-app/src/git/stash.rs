@@ -915,7 +915,7 @@ fn show_list_dialog(state: Entity<StashDialog>, window: &mut Window, cx: &mut Ap
                 .on_action(move |_: &GitStashNext, _window, cx| move_selection(&next, 1, cx))
                 .on_action(move |_: &GitStashDrop, window, cx| confirm_drop(&drop, window, cx))
                 .child(render_list_column(&state, cx))
-                .child(render_detail_column(&state, cx)),
+                .child(render_detail_column(&state, window, cx)),
         )
     });
     // 方向键要落在弹窗里:等弹窗抢完焦点再交给列表(同 `prompt::autofocus`)
@@ -1231,7 +1231,7 @@ fn render_row(state: &Entity<StashDialog>, index: usize, now: i64, cx: &mut App)
     .into_any_element()
 }
 
-fn render_detail_column(state: &Entity<StashDialog>, cx: &mut App) -> AnyElement {
+fn render_detail_column(state: &Entity<StashDialog>, window: &Window, cx: &mut App) -> AnyElement {
     let diff = state.read(cx).diff.clone();
     let toolbar = diff.toolbar(
         "git-stash-diff",
@@ -1239,7 +1239,7 @@ fn render_detail_column(state: &Entity<StashDialog>, cx: &mut App) -> AnyElement
         cx,
     );
     let has_file = state.read(cx).selected_file.is_some();
-    let diff_body = has_file.then(|| diff.body(cx));
+    let diff_body = has_file.then(|| diff.body(window, cx));
     let s = state.read(cx);
     let stash = s.selected_stash().cloned();
     let busy = s.busy;
