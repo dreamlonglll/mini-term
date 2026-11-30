@@ -28,6 +28,20 @@ pub(super) fn is_pdf_file(path: &str) -> bool {
     has_ext(path, &["pdf"])
 }
 
+/// Office 文档:Windows 上交给系统为该扩展名注册的预览处理器(见 [`super::shell_preview`]),
+/// 原版没有这一支。名单是 Office 注册了预览处理器的那些(Word / Excel / PowerPoint /
+/// Visio,外加它们能打开的 OpenDocument)。含宏的 `docm` / `xlsm` / `pptm` 等 Office
+/// 刻意不给预览,不在名单里,照旧是「二进制文件」那一页。`rtf` 是文本,留给编辑器。
+pub(super) fn is_office_file(path: &str) -> bool {
+    has_ext(
+        path,
+        &[
+            "doc", "docx", "dot", "dotx", "xls", "xlsx", "xlsb", "xlt", "xltx", "ppt", "pptx",
+            "pps", "ppsx", "pot", "potx", "vsd", "vsdx", "vsdm", "odt", "ods", "odp",
+        ],
+    )
+}
+
 /// 散文类文件折行,代码不折(`CodeEditor.tsx:203-206` 的 `shouldWrap`)。
 pub(super) fn should_wrap(path: &str) -> bool {
     has_ext(path, &["md", "markdown", "mkd", "mdx", "txt"])

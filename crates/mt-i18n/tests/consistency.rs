@@ -336,8 +336,10 @@ use mt_i18n::{
 /// 2073 → 2075：看图页签默认原始尺寸、可缩放平移 —— 工具栏「原始大小」按钮与百分比上的
 /// 操作提示（`fileViewer.{imageActualSize,imageViewHint}`；放大 / 缩小 / 适应窗口复用
 /// `fileViewer.lightbox*`）。
+/// 2075 → 2077：Office 文档走系统预览处理器做只读预览，没有处理器 / 加载失败时的回落提示
+/// （`fileViewer.{officePreviewUnavailable,officePreviewFailed}`）。
 const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2075;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2077;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

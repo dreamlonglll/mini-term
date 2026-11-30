@@ -240,6 +240,15 @@ windows = { version = "0.62", features = [
     # GetDriveTypeW:本地删除前判这个盘有没有回收站(见 file_tree::recycle)。
     # gpui 的 windows 0.62 已经开着这一项,不多编东西。
     "Win32_Storage_FileSystem",
+    # Office 文档预览(file_viewer::shell_preview):预览线程的 OleInitialize、
+    # CoCreateInstance 拉起预览处理器、IInitializeWithStream / IInitializeWithFile、
+    # 内存流 CreateStreamOnHGlobal、「加载中」按 DPI 取字号。gpui 的 windows 0.62
+    # 已经开着这五项,不多编东西。
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 # 从 gpui 的 Window 取 HWND。
 raw-window-handle = "0.6"

@@ -1,4 +1,9 @@
-//! 原生子视图(系统 WebView)与 GPUI 画面的合成:**挖洞 / 裁区域** + **逐帧对账**。
+//! 原生子视图(系统 WebView,以及 Windows 上 Office 预览的宿主窗口)与 GPUI 画面的合成:
+//! **挖洞 / 裁区域** + **逐帧对账**。
+//!
+//! 子视图是什么由 [`NativeChild`] 抽象:本模块只管摆位置、显隐、禁用与裁区域、焦点归还,
+//! 不关心里面装的是 WebView2 还是预览处理器(见 `file_viewer::shell_preview`)。下文
+//! 说「WebView」的地方,对另一种子视图同样成立。
 //!
 //! # 合成层级（gpui-fast 现状）
 //!
@@ -397,6 +402,9 @@ fn finish_frame(window: &mut Window, cx: &mut App) {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use hosted::{Hosted, Slot};
+// 只有 Windows 上有 WebView 之外的子视图(Office 预览的宿主窗口)
+#[cfg(windows)]
+pub use hosted::NativeChild;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod hosted {
@@ -413,12 +421,75 @@ mod hosted {
     /// 容器内物理像素矩形 `(左, 上, 右, 下)`。
     type PxRect = (i32, i32, i32, i32);
 
-    /// 一个挂在 GPUI 窗口上的系统 WebView,以及它在合成里的记账。
+    /// 挂进合成的一个原生子视图。[`Hosted`] 只通过这几样操作它。
+    pub trait NativeChild {
+        /// 摆到父窗口客户区里的这块物理像素矩形。
+        fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32);
+        fn set_visible(&self, visible: bool);
+        /// 键盘焦点还给宿主窗口。
+        fn focus_parent(&self);
+        /// 禁用与裁区域作用的那个容器窗口(`HWND`,0 = 没有)。子窗口的命中测试与显示
+        /// 都受父窗口约束,容器里面的几层窗口(哪怕跨进程)不必一一去碰。
+        #[cfg(windows)]
+        fn container(&self) -> isize;
+        /// 系统 WebView 本体(HTML / PDF 预览要直接调它)。别的子视图返回 `None`。
+        fn webview(&self) -> Option<&wry::WebView> {
+            None
+        }
+    }
+
+    /// 系统 WebView 作为子视图。
+    struct WebChild {
+        view: gpui_webview::WebView,
+        /// wry 包在 WebView2 外面的那层容器子窗口(`WRY_WEBVIEW`)。
+        #[cfg(windows)]
+        container: isize,
+    }
+
+    impl NativeChild for WebChild {
+        fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32) {
+            let _ = self.view.raw().set_bounds(wry::Rect {
+                position: wry::dpi::PhysicalPosition::new(x, y).into(),
+                size: wry::dpi::PhysicalSize::new(width, height).into(),
+            });
+        }
+
+        fn set_visible(&self, visible: bool) {
+            let raw = self.view.raw();
+            #[cfg(windows)]
+            {
+                use wry::WebViewExtWindows as _;
+                // 藏起来时把内存档位降下去,露面之前再升回来
+                if visible {
+                    let _ = raw.set_memory_usage_level(wry::MemoryUsageLevel::Normal);
+                }
+                let _ = raw.set_visible(visible);
+                if !visible {
+                    let _ = raw.set_memory_usage_level(wry::MemoryUsageLevel::Low);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = raw.set_visible(visible);
+        }
+
+        fn focus_parent(&self) {
+            let _ = self.view.raw().focus_parent();
+        }
+
+        #[cfg(windows)]
+        fn container(&self) -> isize {
+            self.container
+        }
+
+        fn webview(&self) -> Option<&wry::WebView> {
+            Some(self.view.raw())
+        }
+    }
+
+    /// 一个挂在 GPUI 窗口上的原生子视图,以及它在合成里的记账。
     pub struct Hosted {
-        webview: gpui_webview::WebView,
-        /// wry 包在 WebView2 外面的那层容器子窗口(`WRY_WEBVIEW`)。禁用与裁区域都
-        /// 作用在它身上 —— 子窗口的命中测试与显示都受父窗口约束,里面 Chromium 的
-        /// 几层窗口不必一一去碰。
+        child: Box<dyn NativeChild>,
+        /// 禁用与裁区域作用的容器窗口(见 [`NativeChild::container`])。
         #[cfg(windows)]
         container: isize,
         /// 最近一次被 [`Slot`] 摆放的帧序号。
@@ -438,12 +509,24 @@ mod hosted {
         pub fn register(webview: wry::WebView, window: &mut Window, cx: &mut App) -> Rc<Self> {
             #[cfg(windows)]
             let container = win::container_of(&webview);
+            let mut view = gpui_webview::WebView::new(webview, window, cx);
+            view.hide();
+            Self::register_child(Box::new(WebChild {
+                view,
+                #[cfg(windows)]
+                container,
+            }))
+        }
+
+        /// 接管任意一个原生子视图并登记进逐帧对账。调用方交进来时它应当是藏着的,
+        /// 等第一次被 [`Slot`] 摆放才现身。
+        pub fn register_child(child: Box<dyn NativeChild>) -> Rc<Self> {
+            #[cfg(windows)]
+            let container = child.container();
             #[cfg(windows)]
             win::guard_key_menu(container);
-            let mut webview = gpui_webview::WebView::new(webview, window, cx);
-            webview.hide();
             let hosted = Rc::new(Self {
-                webview,
+                child,
                 #[cfg(windows)]
                 container,
                 stamped: Cell::new(0),
@@ -462,7 +545,7 @@ mod hosted {
         pub(super) fn sync_input(&self, enabled: bool, occluders: &[Bounds<Pixels>], scale: f32) {
             if self.input.replace(enabled) != enabled {
                 if !enabled {
-                    let _ = self.webview.raw().focus_parent();
+                    self.child.focus_parent();
                 }
                 #[cfg(windows)]
                 win::enable(self.container, enabled);
@@ -492,8 +575,9 @@ mod hosted {
             *self.clip.borrow_mut() = next;
         }
 
-        pub fn webview(&self) -> &wry::WebView {
-            self.webview.raw()
+        /// 系统 WebView 本体;别的子视图是 `None`(见 [`NativeChild::webview`])。
+        pub fn webview(&self) -> Option<&wry::WebView> {
+            self.child.webview()
         }
 
         pub(super) fn stamped(&self) -> u64 {
@@ -508,28 +592,16 @@ mod hosted {
             if !self.shown.replace(false) {
                 return;
             }
-            let raw = self.webview.raw();
             // 键盘焦点还给宿主窗口,否则藏起来的 WebView 还在吃按键
-            let _ = raw.focus_parent();
-            let _ = raw.set_visible(false);
-            #[cfg(windows)]
-            {
-                use wry::WebViewExtWindows as _;
-                let _ = raw.set_memory_usage_level(wry::MemoryUsageLevel::Low);
-            }
+            self.child.focus_parent();
+            self.child.set_visible(false);
         }
 
         fn show(&self) {
             if self.shown.replace(true) {
                 return;
             }
-            let raw = self.webview.raw();
-            #[cfg(windows)]
-            {
-                use wry::WebViewExtWindows as _;
-                let _ = raw.set_memory_usage_level(wry::MemoryUsageLevel::Normal);
-            }
-            let _ = raw.set_visible(true);
+            self.child.set_visible(true);
         }
 
         /// 摆到 `bounds`(窗口逻辑坐标),返回该挖的洞。
@@ -549,10 +621,7 @@ mod hosted {
             );
             if self.placed.get() != Some(outer) {
                 self.placed.set(Some(outer));
-                let _ = self.webview.raw().set_bounds(wry::Rect {
-                    position: wry::dpi::PhysicalPosition::new(outer.0, outer.1).into(),
-                    size: wry::dpi::PhysicalSize::new(outer.2, outer.3).into(),
-                });
+                self.child.set_bounds(outer.0, outer.1, outer.2, outer.3);
             }
             let (l, t) = (left.ceil() / scale, top.ceil() / scale);
             let (r, b) = (right.floor() / scale, bottom.floor() / scale);
@@ -794,7 +863,7 @@ mod hosted {
                 if !bounds.contains(&event.position)
                     && let Some(hosted) = hosted.upgrade()
                 {
-                    let _ = hosted.webview.raw().focus_parent();
+                    hosted.child.focus_parent();
                 }
             });
         }

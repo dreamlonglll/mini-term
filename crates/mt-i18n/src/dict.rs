@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2075;
+pub const ZH_ENTRY_COUNT: usize = 2077;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2075;
+pub const EN_ENTRY_COUNT: usize = 2077;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -601,6 +601,8 @@ static FILE_VIEWER_ZH: &[(&str, &str)] = &[
     ("mermaidEmptyDiagram", "图表为空或语法不受支持"),
     ("mermaidRenderFailed", "Mermaid 图表渲染失败，已按代码显示"),
     ("mermaidRendering", "Mermaid 图表渲染中…"),
+    ("officePreviewFailed", "Office 预览加载失败，请用默认工具打开"),
+    ("officePreviewUnavailable", "没有可用的预览组件（需要安装 Microsoft Office），请用默认工具打开"),
     ("openContainingFolder", "打开文件所在文件夹"),
     ("openInBrowser", "用浏览器打开"),
     ("openWithDefaultApp", "使用默认工具打开"),
@@ -680,6 +682,8 @@ static FILE_VIEWER_EN: &[(&str, &str)] = &[
     ("mermaidEmptyDiagram", "The diagram is empty or uses unsupported syntax"),
     ("mermaidRenderFailed", "Mermaid diagram could not be rendered; showing the source instead"),
     ("mermaidRendering", "Rendering Mermaid diagram…"),
+    ("officePreviewFailed", "Couldn't load the Office preview — open it with the default app"),
+    ("officePreviewUnavailable", "No preview handler is available for this file (Microsoft Office is required) — open it with the default app"),
     ("openContainingFolder", "Open containing folder"),
     ("openInBrowser", "Open in browser"),
     ("openWithDefaultApp", "Open with default app"),
