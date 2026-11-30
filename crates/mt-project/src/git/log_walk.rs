@@ -569,6 +569,23 @@ pub fn get_commit_file_diff(
     file_path: &str,
     old_file_path: Option<&str>,
 ) -> Result<GitDiffResult> {
+    get_commit_file_diff_within(
+        repo_path,
+        commit_hash,
+        file_path,
+        old_file_path,
+        MAX_DIFF_BYTES,
+    )
+}
+
+/// 同 [`get_commit_file_diff`],两侧的大小上限由调用方给(见 [`MAX_DIFF_BYTES`])。
+pub fn get_commit_file_diff_within(
+    repo_path: &Path,
+    commit_hash: &str,
+    file_path: &str,
+    old_file_path: Option<&str>,
+    max_bytes: usize,
+) -> Result<GitDiffResult> {
     let repo = Repository::open(repo_path)?;
     let oid = git2::Oid::from_str(commit_hash)?;
     let commit = repo.find_commit(oid)?;
@@ -585,6 +602,7 @@ pub fn get_commit_file_diff(
         &repo,
         parent_tree.as_ref().map(|t| (t, old_lookup_path)),
         Some((&tree, file_path)),
+        max_bytes,
     )
 }
 
@@ -597,18 +615,19 @@ pub(super) enum TreeText {
 
 /// 读 `tree` 里 `path` 这个文件的文本。树里没有这个路径(新增 / 删除的那一侧)当空文本;
 /// 不是 blob 报错。非 UTF-8 的按 [`decode_side`] 解(GBK 源码也看得了提交 diff),解不出来
-/// 当二进制。超过 [`MAX_DIFF_BYTES`] 的整份不做 diff —— 先从对象头取大小再决定读不读,
+/// 当二进制。超过 `max_bytes` 的整份不做 diff —— 先从对象头取大小再决定读不读,
 /// 不把几百 MB 的 blob 整份读进内存。
 pub(super) fn read_tree_text(
     repo: &Repository,
     tree: &git2::Tree<'_>,
     path: &str,
+    max_bytes: usize,
 ) -> Result<TreeText> {
     let entry = match tree.get_path(Path::new(path)) {
         Ok(entry) => entry,
         Err(_) => return Ok(TreeText::Text(String::new(), None)),
     };
-    if blob_too_large(repo, entry.id())? {
+    if blob_too_large(repo, entry.id(), max_bytes)? {
         return Ok(TreeText::TooLarge);
     }
     let obj = entry.to_object(repo)?;
@@ -654,18 +673,19 @@ pub(super) fn diff_encoding(
 /// 两棵树里各一个文件 → diff。`None` 的一侧当空文本(文件新增 / 删除)。
 ///
 /// 判定顺序:先读新的一侧(二进制 / 过大当场返回),再读旧的一侧(同样)。两侧套同一条
-/// [`MAX_DIFF_BYTES`]:旧实现旧侧不限,删掉一个 200 MB 的文本文件再点开它,峰值内存是文件
-/// 的三四倍、还要算上好几秒。大小在读内容之前判,所以超限的文件一律报「过大」(是不是
-/// 二进制要读了内容才知道)。
+/// 上限 `max_bytes`(缺省 [`MAX_DIFF_BYTES`]):旧实现旧侧不限,删掉一个 200 MB 的文本文件
+/// 再点开它,峰值内存是文件的三四倍、还要算上好几秒。大小在读内容之前判,所以超限的文件
+/// 一律报「过大」(是不是二进制要读了内容才知道)。
 /// 单提交 diff([`get_commit_file_diff`])与合并查看的两版本 diff
 /// ([`get_revision_file_diff`])共用这一份,口径不分叉。
 pub(crate) fn diff_tree_texts(
     repo: &Repository,
     old: Option<(&git2::Tree<'_>, &str)>,
     new: Option<(&git2::Tree<'_>, &str)>,
+    max_bytes: usize,
 ) -> Result<GitDiffResult> {
     let (new_content, new_encoding) = match new {
-        Some((tree, path)) => match read_tree_text(repo, tree, path)? {
+        Some((tree, path)) => match read_tree_text(repo, tree, path, max_bytes)? {
             TreeText::Text(text, encoding) => (text, encoding),
             TreeText::Binary => return Ok(binary_diff_result()),
             TreeText::TooLarge => return Ok(too_large_diff_result()),
@@ -673,7 +693,7 @@ pub(crate) fn diff_tree_texts(
         None => (String::new(), None),
     };
     let (old_content, old_encoding) = match old {
-        Some((tree, path)) => match read_tree_text(repo, tree, path)? {
+        Some((tree, path)) => match read_tree_text(repo, tree, path, max_bytes)? {
             TreeText::Text(text, encoding) => (text, encoding),
             TreeText::Binary => return Ok(binary_diff_result()),
             TreeText::TooLarge => return Ok(too_large_diff_result()),

@@ -265,6 +265,12 @@ pub struct AppConfig {
     /// 页签共用一份)。`None` = UI 层默认开启;标题不足两条的文档本来就不出目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_outline_visible: Option<bool>,
+    /// HTML / Markdown 文件页能打开的最大尺寸(MB,设置 →「编辑器」→「文件预览」)。
+    /// 只管这两类(它们的预览要整份读进来);其它文件仍是 `mt_project::fs::MAX_FILE_VIEW_SIZE`
+    /// 的固定 1 MB。`None` = [`DEFAULT_PREVIEW_FILE_MAX_MB`];手改坏的值由
+    /// [`AppConfig::preview_file_max_bytes`] 钳回合法区间,不让整份 config 反序列化失败。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_file_max_mb: Option<u32>,
     #[serde(default)]
     pub ssh_connections: Vec<SshConnection>,
     /// 显式创建的 SSH 分组名（允许空分组存在）。连接上的 group 字段仍是归属的
@@ -861,6 +867,12 @@ fn default_true() -> bool {
     true
 }
 
+/// HTML / Markdown 文件页大小上限的缺省值(MB),见 [`AppConfig::preview_file_max_mb`]。
+pub const DEFAULT_PREVIEW_FILE_MAX_MB: u32 = 10;
+/// 上限的合法区间(MB)。下界 1 = 与其它文件同一把尺子;上界防手改出一个能把进程读爆的值
+/// (整份内容要进编辑器、预览要整篇分块)。设置页的数字行按它钳。
+pub const PREVIEW_FILE_MAX_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
+
 static DOWNLOAD_DIR_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn resolve_download_dir_with(
@@ -904,6 +916,22 @@ impl AppConfig {
                 project.remote_git_permission = None;
             }
         }
+    }
+
+    /// HTML / Markdown 文件页上限的生效值(MB):缺省 [`DEFAULT_PREVIEW_FILE_MAX_MB`],
+    /// 越界钳回 [`PREVIEW_FILE_MAX_MB_RANGE`]。
+    pub fn preview_file_max_mb(&self) -> u32 {
+        self.preview_file_max_mb
+            .unwrap_or(DEFAULT_PREVIEW_FILE_MAX_MB)
+            .clamp(
+                *PREVIEW_FILE_MAX_MB_RANGE.start(),
+                *PREVIEW_FILE_MAX_MB_RANGE.end(),
+            )
+    }
+
+    /// [`Self::preview_file_max_mb`] 换算成字节(1 MB = 1024 × 1024)。
+    pub fn preview_file_max_bytes(&self) -> u64 {
+        u64::from(self.preview_file_max_mb()) * 1024 * 1024
     }
 
     /// 解析系统默认下载目录，不读取用户覆盖值。
@@ -1016,6 +1044,7 @@ impl Default for AppConfig {
             terminal_fps_foreground: None,
             terminal_fps_background: None,
             md_outline_visible: None,
+            preview_file_max_mb: None,
             ssh_connections: vec![],
             ssh_groups: vec![],
             ssh_menu_collapsed_groups: vec![],
@@ -2321,6 +2350,33 @@ mod tests {
         assert!(json.contains(r#""mdOutlineVisible":false"#));
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.md_outline_visible, Some(false));
+    }
+
+    /// HTML / Markdown 文件页上限:纯增量字段(没设过不写进 JSON,键名 camelCase),
+    /// 缺省 10 MB,手改出的越界值钳回 1..=100,换算按 1024 × 1024。
+    #[test]
+    fn preview_file_max_mb_是纯增量字段且钳在区间内() {
+        let mut config = AppConfig::default();
+        assert!(config.preview_file_max_mb.is_none());
+        assert!(
+            !serde_json::to_string(&config)
+                .unwrap()
+                .contains("previewFileMaxMb")
+        );
+        assert_eq!(config.preview_file_max_mb(), DEFAULT_PREVIEW_FILE_MAX_MB);
+        assert_eq!(config.preview_file_max_bytes(), 10 * 1024 * 1024);
+
+        config.preview_file_max_mb = Some(25);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""previewFileMaxMb":25"#), "{json}");
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.preview_file_max_mb, Some(25));
+        assert_eq!(parsed.preview_file_max_bytes(), 25 * 1024 * 1024);
+
+        config.preview_file_max_mb = Some(0);
+        assert_eq!(config.preview_file_max_mb(), 1);
+        config.preview_file_max_mb = Some(100_000);
+        assert_eq!(config.preview_file_max_mb(), 100);
     }
 
     /// SSH 快速连接面板的折叠分组:纯增量字段,空表不写进 JSON,设过能往返

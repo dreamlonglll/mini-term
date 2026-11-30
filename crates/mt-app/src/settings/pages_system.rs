@@ -1,4 +1,4 @@
-//! 设置面板的 system(托盘 / 启动)、editor(外部编辑器)与 about(版本)三页。
+//! 设置面板的 system(托盘 / 启动)、editor(外部编辑器 / 文件预览上限)与 about(版本)三页。
 //! shortcuts(快捷键)页在 `pages_shortcuts`。
 //!
 //! about 页的版本比较与 GitHub 查询在 [`crate::update_check`],这里只有那颗
@@ -494,6 +494,13 @@ impl SettingsView {
                     )
                     .child(ui::hint(t("settings", "editor.editorDefaultHint"))),
             )
+            // 内置文件页:HTML / Markdown 的大小上限(其它类型固定 1 MB)
+            .child(section("editor.previewGroup").child(number_row(
+                "editor.previewMaxSizeTitle",
+                "editor.previewMaxSizeDesc",
+                &self.num_preview_max,
+                false,
+            )))
             .into_any_element()
     }
 

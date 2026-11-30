@@ -4,14 +4,18 @@ use super::*;
 // diff
 // ---------------------------------------------------------------------------
 
-/// 内置 diff 视图的上限,与 fs 侧的文件查看上限同为 1MB。
-pub(super) const MAX_DIFF_BYTES: usize = 1_048_576;
+/// 内置 diff 视图的**缺省**上限,与 fs 侧的文件查看上限同为 1MB。
+///
+/// 本地仓库里 HTML / Markdown / 纯文本文件的上限可在设置里调大,由调用方经
+/// `*_within` 系列的 `max_bytes` 传进来(与文件页打开这份文件时同一个值);不带
+/// `_within` 的入口(远端 Git helper 走的就是它们)一律按这个值。
+pub const MAX_DIFF_BYTES: usize = 1_048_576;
 
-/// `oid` 是个超过 [`MAX_DIFF_BYTES`] 的 blob。只读对象头(打包对象不解压正文),
+/// `oid` 是个超过 `max_bytes` 的 blob。只读对象头(打包对象不解压正文),
 /// 不把内容读进内存;不是 blob 的(目录、子模块的提交)交给调用方按原口径处理。
-pub(super) fn blob_too_large(repo: &Repository, oid: Oid) -> Result<bool> {
+pub(super) fn blob_too_large(repo: &Repository, oid: Oid, max_bytes: usize) -> Result<bool> {
     let (size, kind) = repo.odb()?.read_header(oid)?;
-    Ok(kind == git2::ObjectType::Blob && size > MAX_DIFF_BYTES)
+    Ok(kind == git2::ObjectType::Blob && size > max_bytes)
 }
 
 /// LCS 的 O(m·n) DP 表在超大文件上会吃爆内存,越过这条线就不跑 LCS(先跑的 Myers 也
@@ -64,8 +68,12 @@ pub fn diff_two_texts(old_content: String, new_content: String) -> GitDiffResult
 }
 
 /// HEAD 里这个文件的内容。`None` = 空仓库;HEAD 里没有这个文件是空文本。
-/// 超过 [`MAX_DIFF_BYTES`] 的不读内容(先看对象头),报 [`SideText::TooLarge`]。
-pub(super) fn head_text(repo: &Repository, rel_path: &str) -> Result<Option<SideText>> {
+/// 超过 `max_bytes` 的不读内容(先看对象头),报 [`SideText::TooLarge`]。
+pub(super) fn head_text(
+    repo: &Repository,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Option<SideText>> {
     let head = match repo.head() {
         Ok(h) => h,
         Err(_) => return Ok(None), // 空仓库
@@ -75,7 +83,7 @@ pub(super) fn head_text(repo: &Repository, rel_path: &str) -> Result<Option<Side
         Ok(e) => e,
         Err(_) => return Ok(Some(SideText::Text(String::new(), None))), // 文件还没进 HEAD
     };
-    if blob_too_large(repo, entry.id())? {
+    if blob_too_large(repo, entry.id(), max_bytes)? {
         return Ok(Some(SideText::TooLarge));
     }
     let obj = entry.to_object(repo)?;
@@ -86,10 +94,14 @@ pub(super) fn head_text(repo: &Repository, rel_path: &str) -> Result<Option<Side
     }))
 }
 
-/// HEAD 版本的文本(按块操作用:要拿它拼回暂存区)。二进制 / 过大 / 非 UTF-8 都是
-/// 错误 —— 块操作按 UTF-8 文本拼接再写回字节,非 UTF-8 的拼回去就写坏了。
-pub(super) fn get_head_content(repo: &Repository, rel_path: &str) -> Result<Option<String>> {
-    match head_text(repo, rel_path)? {
+/// HEAD 版本的文本(按块操作用:要拿它拼回暂存区)。二进制 / 超过 `max_bytes` / 非 UTF-8
+/// 都是错误 —— 块操作按 UTF-8 文本拼接再写回字节,非 UTF-8 的拼回去就写坏了。
+pub(super) fn get_head_content(
+    repo: &Repository,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    match head_text(repo, rel_path, max_bytes)? {
         None => Ok(None),
         Some(SideText::Text(s, None)) => Ok(Some(s)),
         Some(SideText::Text(_, Some(_))) => bail!("not utf-8"),
@@ -394,6 +406,18 @@ pub fn get_git_diff_from(
     old_path: Option<&str>,
     side: DiffSide,
 ) -> Result<GitDiffResult> {
+    get_git_diff_from_within(project_path, file_path, old_path, side, MAX_DIFF_BYTES)
+}
+
+/// 同 [`get_git_diff_from`],两侧的大小上限由调用方给(`max_bytes`,两侧同一条;
+/// 超限报 `too_large`)。
+pub fn get_git_diff_from_within(
+    project_path: &Path,
+    file_path: &str,
+    old_path: Option<&str>,
+    side: DiffSide,
+    max_bytes: usize,
+) -> Result<GitDiffResult> {
     let abs_file = project_path.join(file_path);
 
     let repo = discover_repo_for(project_path, &abs_file).ok_or_else(|| {
@@ -417,7 +441,7 @@ pub fn get_git_diff_from(
 
     // 新侧:暂存区取 index,否则取工作区(已删除的文件 = 空)
     let (new_content, new_encoding) = match side {
-        DiffSide::Staged => match index_text(&repo, &rel_str)? {
+        DiffSide::Staged => match index_text(&repo, &rel_str, max_bytes)? {
             Some(SideText::Text(s, encoding)) => (s, encoding),
             Some(SideText::Binary) => return Ok(binary_diff_result()),
             Some(SideText::TooLarge) => return Ok(too_large_diff_result()),
@@ -427,13 +451,13 @@ pub fn get_git_diff_from(
             // 不存在(工作区里已删除)= 空
             Err(_) => (String::new(), None),
             // 先看大小再读:超限的文件不整份读进内存
-            Ok(meta) if meta.len() > MAX_DIFF_BYTES as u64 => {
+            Ok(meta) if meta.len() > max_bytes as u64 => {
                 return Ok(too_large_diff_result());
             }
             Ok(_) => {
                 let new_bytes = std::fs::read(&abs_file)?;
                 // 量完大小到读完之间文件又长大了:照样按上限算
-                if new_bytes.len() > MAX_DIFF_BYTES {
+                if new_bytes.len() > max_bytes {
                     return Ok(too_large_diff_result());
                 }
                 // UTF-8 照旧原样收下(不复制);不是的才交给编码识别
@@ -450,21 +474,23 @@ pub fn get_git_diff_from(
 
     // 旧侧:未暂存比暂存区,其余比 HEAD。两侧同一条大小上限(旧侧超限同样报「过大」)
     let (old_content, old_encoding) = match side {
-        DiffSide::Unstaged => match index_text(&repo, &rel_str)? {
+        DiffSide::Unstaged => match index_text(&repo, &rel_str, max_bytes)? {
             Some(SideText::Text(s, encoding)) => (s, encoding),
             Some(SideText::Binary) => return Ok(binary_diff_result()),
             Some(SideText::TooLarge) => return Ok(too_large_diff_result()),
             // 冲突中的文件没有 stage 0 条目 —— 退回 HEAD(ours),不能当成新增
-            None if is_conflicted(&repo, &rel_str)? => match head_text(&repo, &rel_str)? {
-                Some(SideText::Text(text, encoding)) => (text, encoding),
-                Some(SideText::Binary) => return Ok(binary_diff_result()),
-                Some(SideText::TooLarge) => return Ok(too_large_diff_result()),
-                None => (String::new(), None),
-            },
+            None if is_conflicted(&repo, &rel_str)? => {
+                match head_text(&repo, &rel_str, max_bytes)? {
+                    Some(SideText::Text(text, encoding)) => (text, encoding),
+                    Some(SideText::Binary) => return Ok(binary_diff_result()),
+                    Some(SideText::TooLarge) => return Ok(too_large_diff_result()),
+                    None => (String::new(), None),
+                }
+            }
             // 不在暂存区 = 未跟踪 / 已暂存删除,全部算新增
             None => (String::new(), None),
         },
-        DiffSide::Staged | DiffSide::Working => match head_text(&repo, &head_rel)? {
+        DiffSide::Staged | DiffSide::Working => match head_text(&repo, &head_rel, max_bytes)? {
             Some(SideText::Text(text, encoding)) => (text, encoding),
             Some(SideText::Binary) => return Ok(binary_diff_result()),
             Some(SideText::TooLarge) => return Ok(too_large_diff_result()),
@@ -486,13 +512,17 @@ pub(super) enum SideText {
 }
 
 /// 暂存区 stage 0 条目的内容。`None` = 该路径不在暂存区(未跟踪 / 已暂存删除 / 冲突中)。
-pub(super) fn index_text(repo: &Repository, rel_path: &str) -> Result<Option<SideText>> {
+pub(super) fn index_text(
+    repo: &Repository,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Option<SideText>> {
     let index = repo.index()?;
     let Some(entry) = index.get_path(Path::new(rel_path), 0) else {
         return Ok(None);
     };
     // 大小先从对象头取:超限的不读内容
-    if blob_too_large(repo, entry.id)? {
+    if blob_too_large(repo, entry.id, max_bytes)? {
         return Ok(Some(SideText::TooLarge));
     }
     let blob = repo.find_blob(entry.id)?;

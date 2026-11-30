@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2075;
+pub const ZH_ENTRY_COUNT: usize = 2081;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2075;
+pub const EN_ENTRY_COUNT: usize = 2081;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -233,7 +233,7 @@ static COMMIT_DIFF_ZH: &[(&str, &str)] = &[
     ("prevChange", "上一处改动"),
     ("sideBySide", "并排"),
     ("tabTitle", "提交 {hash} {subject}"),
-    ("tooLarge", "文件过大（>1MB），不支持 diff 预览"),
+    ("tooLarge", "文件过大（>{limit}），不支持 diff 预览"),
 ];
 #[rustfmt::skip]
 static COMMIT_DIFF_EN: &[(&str, &str)] = &[
@@ -248,7 +248,7 @@ static COMMIT_DIFF_EN: &[(&str, &str)] = &[
     ("prevChange", "Previous change"),
     ("sideBySide", "Side by side"),
     ("tabTitle", "Commit {hash} {subject}"),
-    ("tooLarge", "File too large (>1MB), diff preview not supported"),
+    ("tooLarge", "File too large (>{limit}), diff preview not supported"),
 ];
 
 #[rustfmt::skip]
@@ -263,7 +263,7 @@ static DIFF_MODAL_ZH: &[(&str, &str)] = &[
     ("tabTitle", "{name}（{side}）"),
     ("tabUnstaged", "未暂存"),
     ("tabWorking", "工作区"),
-    ("tooLarge", "文件过大（>1MB），不支持 diff 预览"),
+    ("tooLarge", "文件过大（>{limit}），不支持 diff 预览"),
 ];
 #[rustfmt::skip]
 static DIFF_MODAL_EN: &[(&str, &str)] = &[
@@ -277,7 +277,7 @@ static DIFF_MODAL_EN: &[(&str, &str)] = &[
     ("tabTitle", "{name} ({side})"),
     ("tabUnstaged", "Unstaged"),
     ("tabWorking", "Working tree"),
-    ("tooLarge", "File too large (>1MB), diff preview not supported"),
+    ("tooLarge", "File too large (>{limit}), diff preview not supported"),
 ];
 
 #[rustfmt::skip]
@@ -631,7 +631,10 @@ static FILE_VIEWER_ZH: &[(&str, &str)] = &[
     ("syntaxPackDownload", "下载"),
     ("syntaxPackDownloading", "下载中…"),
     ("syntaxPackHint", "{lang} 的语法高亮需要下载语法高亮扩展包（约 {size}）"),
-    ("tooLarge", "文件过大（>1MB），不支持预览"),
+    ("tooLarge", "文件过大（>{limit}），不支持预览"),
+    ("tooLargeAdjust", "调整上限"),
+    ("tooLargeAdjustHint", "HTML / Markdown / 纯文本文件的大小上限可在「设置 → 编辑器 → 文件预览」中调整，调整后重新加载即可打开"),
+    ("tooLargeReload", "重新加载"),
     ("unencodable", "第 {line} 行的「{ch}」无法用 {encoding} 编码保存，文件未改动"),
     ("unsaved", "未保存"),
     ("unsavedBatchMessage", "将要关闭的页签中有 {count} 个文件包含未保存的修改，关闭前要保存吗？"),
@@ -710,7 +713,10 @@ static FILE_VIEWER_EN: &[(&str, &str)] = &[
     ("syntaxPackDownload", "Download"),
     ("syntaxPackDownloading", "Downloading…"),
     ("syntaxPackHint", "Syntax highlighting for {lang} needs the syntax highlighting extension (about {size})"),
-    ("tooLarge", "File too large (>1MB), preview not supported"),
+    ("tooLarge", "File too large (>{limit}), preview not supported"),
+    ("tooLargeAdjust", "Adjust limit"),
+    ("tooLargeAdjustHint", "The size limit for HTML / Markdown / plain-text files can be changed in Settings → Editor → File preview; reload afterwards to open it"),
+    ("tooLargeReload", "Reload"),
     ("unencodable", "\"{ch}\" on line {line} cannot be saved as {encoding}; the file was not changed"),
     ("unsaved", "Unsaved"),
     ("unsavedBatchMessage", "{count} of the tabs about to close have unsaved changes. Save before closing?"),
@@ -3079,6 +3085,9 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("editor.externalEditor", "外部编辑器（● = 默认）"),
     ("editor.newEditorCommandPlaceholder", "可执行文件路径"),
     ("editor.newEditorNamePlaceholder", "名称（如 VS Code）"),
+    ("editor.previewGroup", "文件预览"),
+    ("editor.previewMaxSizeDesc", "超过这个大小的 .html / .md 与纯文本文件（.txt / .log / .csv / .tsv 及 app.log.1 这类轮转日志）不在内置预览与编辑器中打开（1~100），默认 10；本地仓库里这些文件的 Git diff 与变更标记同一上限。文件越大，打开与预览越慢；其它类型的文件与远程仓库的 diff 固定为 1 MB"),
+    ("editor.previewMaxSizeTitle", "HTML / Markdown / 纯文本文件大小上限（MB）"),
     ("editorRow.execPathPlaceholder", "可执行文件路径"),
     ("envVars.addVar", "+ 添加环境变量"),
     ("envVars.hasErrors", "有校验错误时整张表都不保存，改正后自动保存"),
@@ -3462,6 +3471,9 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("editor.externalEditor", "External editor (● = default)"),
     ("editor.newEditorCommandPlaceholder", "Executable path"),
     ("editor.newEditorNamePlaceholder", "Name (e.g. VS Code)"),
+    ("editor.previewGroup", "File preview"),
+    ("editor.previewMaxSizeDesc", "Larger .html / .md and plain-text files (.txt / .log / .csv / .tsv and rotated logs like app.log.1) are not opened in the built-in preview and editor (1–100, default 10); Git diffs and change markers for these files in local repositories use the same limit. Bigger files open and render more slowly; other file types and remote-repository diffs stay at 1 MB"),
+    ("editor.previewMaxSizeTitle", "HTML / Markdown / plain-text size limit (MB)"),
     ("editorRow.execPathPlaceholder", "Executable path"),
     ("envVars.addVar", "+ Add variable"),
     ("envVars.hasErrors", "Nothing in the table is saved while any row has an error; it saves automatically once fixed"),

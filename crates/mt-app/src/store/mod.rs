@@ -831,6 +831,11 @@ impl AppStore {
         cx.global::<GlobalStore>().0.clone()
     }
 
+    /// 同 [`Self::global`],还没装上(只在不建整个应用的视图单测里)时 `None`,不 panic。
+    pub fn try_global(cx: &App) -> Option<Entity<AppStore>> {
+        cx.try_global::<GlobalStore>().map(|store| store.0.clone())
+    }
+
     // === 只读访问 ===
 
     pub fn config(&self) -> &AppConfig {

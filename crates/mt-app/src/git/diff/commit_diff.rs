@@ -323,8 +323,9 @@ pub(super) fn load_modal_file(
         }
         ModalFileSource::Revisions { base, head } => {
             let (repo, base, head) = (repo_path.clone(), base.clone(), head.clone());
-            load_diff_with(state, Some(repo_path), fetch, cx, move || {
-                repo.get_revision_file_diff(base.as_ref(), head.as_ref())
+            let limit = diff_size_limit_for(repo_path, &file.path, cx);
+            load_diff_with(state, Some(repo_path), fetch, limit, cx, move || {
+                repo.get_revision_file_diff_within(base.as_ref(), head.as_ref(), limit)
             });
         }
     }
@@ -341,17 +342,20 @@ pub(super) fn load_commit_file_at(
     cx: &mut App,
 ) {
     let (repo, hash, path) = (repo_path.clone(), commit_hash.to_string(), path.to_string());
-    load_diff_with(state, Some(repo_path), fetch, cx, move || {
-        repo.get_commit_file_diff(&hash, &path, old_path.as_deref())
+    let limit = diff_size_limit_for(repo_path, &path, cx);
+    load_diff_with(state, Some(repo_path), fetch, limit, cx, move || {
+        repo.get_commit_file_diff_within(&hash, &path, old_path.as_deref(), limit)
     });
 }
 
 /// 取一份 diff:按 [`Fetch`] 复位、令牌 +1,`load` 丢后台跑,回来时令牌对得上才落地
-/// (见 [`DiffState::begin_fetch`] / [`DiffState::land_fetch`])。
+/// (见 [`DiffState::begin_fetch`] / [`DiffState::land_fetch`])。`size_limit` 是 `load`
+/// 这一趟实际按的大小上限,「文件过大」的提示按它写。
 pub(super) fn load_diff_with(
     state: &Entity<DiffState>,
     context: Option<&GitContext>,
     fetch: Fetch,
+    size_limit: usize,
     cx: &mut App,
     load: impl FnOnce() -> anyhow::Result<GitDiffResult> + Send + 'static,
 ) {
@@ -359,6 +363,7 @@ pub(super) fn load_diff_with(
         if !s.begin_fetch(fetch) {
             return None;
         }
+        s.size_limit = size_limit;
         cx.notify();
         Some(s.request)
     });
@@ -435,7 +440,7 @@ impl CommitFileDiffPane {
             &self.state,
             t("commitDiff", "loading"),
             t("commitDiff", "binaryFile"),
-            t("commitDiff", "tooLarge"),
+            commit_diff_too_large_text,
             rename_only,
             None,
             cx,

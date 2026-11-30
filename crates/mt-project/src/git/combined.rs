@@ -234,6 +234,16 @@ pub fn get_revision_file_diff(
     base: Option<&FileRevision>,
     head: Option<&FileRevision>,
 ) -> Result<GitDiffResult> {
+    get_revision_file_diff_within(repo_path, base, head, super::MAX_DIFF_BYTES)
+}
+
+/// 同 [`get_revision_file_diff`],两侧的大小上限由调用方给(见 [`super::MAX_DIFF_BYTES`])。
+pub fn get_revision_file_diff_within(
+    repo_path: &Path,
+    base: Option<&FileRevision>,
+    head: Option<&FileRevision>,
+    max_bytes: usize,
+) -> Result<GitDiffResult> {
     let repo = Repository::open(repo_path)?;
     let base_tree = base.map(|rev| tree_at(&repo, &rev.commit)).transpose()?;
     let head_tree = head.map(|rev| tree_at(&repo, &rev.commit)).transpose()?;
@@ -247,6 +257,7 @@ pub fn get_revision_file_diff(
             .as_ref()
             .zip(head)
             .map(|(t, rev)| (t, rev.path.as_str())),
+        max_bytes,
     )
 }
 

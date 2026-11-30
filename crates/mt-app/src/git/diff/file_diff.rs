@@ -522,10 +522,13 @@ pub(super) fn load_file(
         let c = ctl.read(cx);
         (c.context.clone(), c.file().clone())
     };
+    // 与文件页打开这个文件时同一个上限(本地仓库;远程固定 1MB)
+    let limit = diff_size_limit_for(&repo, &file.path, cx);
     let req = state.update(cx, |s, cx| {
         if !s.begin_fetch(fetch) {
             return None;
         }
+        s.size_limit = limit;
         // 按行勾选与块操作同一口径(见 `DiffFile::hunk_actions`):换了文件跟着换
         s.pickable = file.hunk_actions && file.side != DiffSide::Working;
         cx.notify();
@@ -538,7 +541,7 @@ pub(super) fn load_file(
     cx.spawn(async move |cx| {
         let executor = repo.clone();
         let result = mt_remote::run_git_on(&executor, move || {
-            repo.get_git_diff_from(&file.path, file.old_path.as_deref(), file.side)
+            repo.get_git_diff_from_within(&file.path, file.old_path.as_deref(), file.side, limit)
         })
         .await;
         state.update(cx, |s: &mut DiffState, cx| {

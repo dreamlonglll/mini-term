@@ -22,10 +22,10 @@ use super::{
     FILE_DIFF_CONTEXT, Fetch, FileDiff, FileDiffHooks, GitCommitDiffNextFile,
     GitCommitDiffPrevFile, GitDiffClearPicks, GitDiffNextChange, GitDiffNextFile,
     GitDiffPrevChange, GitDiffPrevFile, HunkUi, ModalFile, ModalHeading, SIDE_PAD, TOOLBAR_H,
-    ToolbarLabels, ToolbarTail, choose_modal_file, empty_text, error_bar, file_heading, file_nav,
-    file_row_of, load_diff_with, load_file, load_modal_file, modal_row, non_utf8_hunk_reason,
-    picks_toolbar, refresh_unchanged, render_body, selection, step_modal_file, switch_file,
-    title_block, view_toggle,
+    ToolbarLabels, ToolbarTail, choose_modal_file, commit_diff_too_large_text, diff_too_large_text,
+    empty_text, error_bar, file_heading, file_nav, file_row_of, load_diff_with, load_file,
+    load_modal_file, modal_row, non_utf8_hunk_reason, picks_toolbar, refresh_unchanged,
+    render_body, selection, step_modal_file, switch_file, title_block, view_toggle,
 };
 use crate::file_viewer::{FileViewer, read_compare_disk};
 use crate::git::ui::{self as git_ui, ChangeTreeRow, ICON_CLEAN, mono};
@@ -187,7 +187,7 @@ impl FilePage {
             state,
             t("diffModal", "loading"),
             t("diffModal", "binaryNotSupported"),
-            t("diffModal", "tooLarge"),
+            diff_too_large_text,
             Some(empty_text(&file)),
             hunk_ui,
             cx,
@@ -483,7 +483,7 @@ impl FilesPage {
                 &self.state,
                 t("commitDiff", "loading"),
                 t("commitDiff", "binaryFile"),
-                t("commitDiff", "tooLarge"),
+                commit_diff_too_large_text,
                 rename_only,
                 None,
                 cx,
@@ -607,9 +607,11 @@ impl TextPage {
         let Some(input) = viewer.read(cx).disk_compare_input(cx) else {
             return;
         };
-        load_diff_with(&self.state, None, Fetch::Refresh, cx, move || {
-            let disk =
-                read_compare_disk(&input.project_root, &input.path).map_err(anyhow::Error::msg)?;
+        // 两段文本直接比,没有 diff 侧的大小上限(读盘那侧按文件页的上限,见 `read_compare_disk`)
+        let limit = usize::try_from(input.max_bytes).unwrap_or(usize::MAX);
+        load_diff_with(&self.state, None, Fetch::Refresh, limit, cx, move || {
+            let disk = read_compare_disk(&input.project_root, &input.path, input.max_bytes)
+                .map_err(anyhow::Error::msg)?;
             Ok(mt_project::git::diff_two_texts(disk, input.mine))
         });
     }
@@ -620,7 +622,7 @@ impl TextPage {
             state,
             t("diffModal", "loading"),
             t("diffModal", "binaryNotSupported"),
-            t("diffModal", "tooLarge"),
+            diff_too_large_text,
             Some(t("fileViewer", "compareIdentical")),
             None,
             cx,

@@ -559,6 +559,8 @@ impl FileViewer {
             return;
         };
         let (root, path) = (project_root.clone(), path.clone());
+        // HEAD 版本按编辑器里这份同一个上限取:编辑器读得进来的,对照的版本也读得进来
+        let max_bytes = usize::try_from(self.size_limit).unwrap_or(usize::MAX);
         self.gutter.head_request = self.gutter.head_request.wrapping_add(1);
         let req = self.gutter.head_request;
         if matches!(self.gutter.head, HeadState::Idle) {
@@ -568,7 +570,9 @@ impl FileViewer {
             let probe = path.clone();
             let outcome = cx
                 .background_executor()
-                .spawn(async move { mt_project::git::head_file(&root, &probe).map(prepare_head) })
+                .spawn(async move {
+                    mt_project::git::head_file_within(&root, &probe, max_bytes).map(prepare_head)
+                })
                 .await;
             let _ = this.update(cx, |view: &mut FileViewer, cx| {
                 if view.gutter.head_request != req || view.current_path != path {

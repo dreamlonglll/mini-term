@@ -143,3 +143,34 @@ fn 映射出来的语言名注册表全都认得() {
         );
     }
 }
+
+/// 纯文本(走可调大小上限的那一类):显式清单 + 轮转日志;有语法高亮的、二进制的不算。
+#[test]
+fn 纯文本判定只认清单与轮转日志() {
+    for path in [
+        "notes.txt",
+        "D:\\logs\\APP.LOG",
+        "data.csv",
+        "data.TSV",
+        "readme.text",
+        "build.out",
+        "/var/log/app.log.1",
+        "app.log.2025-01-01",
+        "app.log.20250101_3",
+    ] {
+        assert!(is_plain_text_file(path), "{path}");
+    }
+    for path in [
+        "data.json",
+        "pom.xml",
+        "main.rs",
+        "archive.zip",
+        "app.log.gz",
+        "app.log.",
+        ".log.1",
+        "catalog",
+        "LICENSE",
+    ] {
+        assert!(!is_plain_text_file(path), "{path}");
+    }
+}

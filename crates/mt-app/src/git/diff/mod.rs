@@ -252,6 +252,9 @@ struct DiffState {
     loading: bool,
     error: Option<String>,
     result: Option<GitDiffResult>,
+    /// 最近一趟取数用的大小上限(实际生效的那个:本地仓库里 HTML / Markdown / 纯文本按设置,
+    /// 远程仓库固定 1MB,见 `GitContext::diff_size_limit`)。「文件过大」的提示按它写。
+    size_limit: usize,
     /// 结果一到就算好的派生数据,不在每帧的 uniform_list 回调里重算。
     flat: Flat,
     view: ViewMode,
@@ -295,6 +298,7 @@ impl DiffState {
             loading: true,
             error: None,
             result: None,
+            size_limit: mt_project::git::MAX_DIFF_BYTES,
             flat: Flat::default(),
             view: ViewMode::SideBySide,
             view_slider: crate::segment_slider::IndicatorSlider::new(),
@@ -691,11 +695,38 @@ fn centered(text: impl Into<SharedString>, color: gpui::Hsla) -> AnyElement {
 /// `None` 时照旧画一张空列表(提交 diff 的口径不变)。`hunks` 是块操作按钮的上下文,
 /// 只有单文件 diff 且该文件支持按块操作时才给。
 #[allow(clippy::too_many_arguments)]
+/// 单文件 diff / 磁盘对比的「文件过大」,带上实际生效的上限([`render_body`] 的 `too_large`)。
+fn diff_too_large_text(limit: usize) -> String {
+    tr!(
+        "diffModal",
+        "tooLarge",
+        limit = mt_project::fs::format_view_limit(limit as u64)
+    )
+}
+
+/// 提交 diff 的「文件过大」,同 [`diff_too_large_text`]。
+fn commit_diff_too_large_text(limit: usize) -> String {
+    tr!(
+        "commitDiff",
+        "tooLarge",
+        limit = mt_project::fs::format_view_limit(limit as u64)
+    )
+}
+
+/// 页签里的 diff 要按多大的上限取:路径按文件页同一条判定([`crate::file_viewer::view_size_limit`]),
+/// 再按后端收口(远程仓库固定 1MB,见 `GitContext::diff_size_limit`)。
+fn diff_size_limit_for(context: &GitContext, path: &str, cx: &App) -> usize {
+    let requested =
+        usize::try_from(crate::file_viewer::view_size_limit(path, cx)).unwrap_or(usize::MAX);
+    context.diff_size_limit(requested)
+}
+
+/// `too_large` 按这一趟实际生效的上限([`DiffState::size_limit`])出文案。
 fn render_body(
     state: &Entity<DiffState>,
     loading: &'static str,
     binary: &'static str,
-    too_large: &'static str,
+    too_large: fn(usize) -> String,
     empty: Option<&'static str>,
     hunks: Option<HunkUi>,
     cx: &mut App,
@@ -723,7 +754,7 @@ fn render_body(
         return centered(binary, ui::text_muted());
     }
     if result.too_large {
-        return centered(too_large, ui::text_muted());
+        return centered(too_large(s.size_limit), ui::text_muted());
     }
     if let Some(empty) = empty.filter(|_| result.hunks.is_empty()) {
         return git_ui::empty_state(ICON_CLEAN, empty, None)

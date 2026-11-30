@@ -336,8 +336,12 @@ use mt_i18n::{
 /// 2073 → 2075：看图页签默认原始尺寸、可缩放平移 —— 工具栏「原始大小」按钮与百分比上的
 /// 操作提示（`fileViewer.{imageActualSize,imageViewHint}`；放大 / 缩小 / 适应窗口复用
 /// `fileViewer.lightbox*`）。
+/// 2075 → 2081：HTML / Markdown 文件页的大小上限做成设置项 —— 设置「编辑器」页的
+/// `settings.editor.{previewGroup,previewMaxSizeTitle,previewMaxSizeDesc}` 与「文件过大」页
+/// 的 `fileViewer.{tooLargeAdjustHint,tooLargeAdjust,tooLargeReload}`（`fileViewer.tooLarge`、
+/// `diffModal.tooLarge`、`commitDiff.tooLarge` 改为带 `{limit}` 占位，条数不变）。
 const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2075;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2081;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

@@ -405,6 +405,71 @@ impl GitContext {
     pub fn get_git_diff(&self, file_path: &str, side: git::DiffSide) -> Result<GitDiffResult> {
         self.get_git_diff_from(file_path, None, side)
     }
+
+    /// 这个后端实际按多大的上限取 diff:本地仓库照调用方要的(HTML / Markdown / 纯文本
+    /// 文件按设置调大的那个),远程仓库固定 [`git::MAX_DIFF_BYTES`] —— 远端 Git helper
+    /// 的上限编在它自己的二进制里,协议不带这个参数。界面上「文件过大」写的就是它。
+    pub fn diff_size_limit(&self, requested: usize) -> usize {
+        match &self.backend {
+            Backend::Local => requested,
+            _ => git::MAX_DIFF_BYTES,
+        }
+    }
+
+    /// 同 `get_git_diff_from`,本地仓库按 `max_bytes` 取(见 [`Self::diff_size_limit`])。
+    pub fn get_git_diff_from_within(
+        &self,
+        file_path: &str,
+        old_path: Option<&str>,
+        side: git::DiffSide,
+        max_bytes: usize,
+    ) -> Result<GitDiffResult> {
+        match &self.backend {
+            Backend::Local => git::get_git_diff_from_within(
+                Path::new(&self.path),
+                file_path,
+                old_path,
+                side,
+                max_bytes,
+            ),
+            _ => self.get_git_diff_from(file_path, old_path, side),
+        }
+    }
+
+    /// 同 `get_commit_file_diff`,本地仓库按 `max_bytes` 取(见 [`Self::diff_size_limit`])。
+    pub fn get_commit_file_diff_within(
+        &self,
+        commit_hash: &str,
+        file_path: &str,
+        old_file_path: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<GitDiffResult> {
+        match &self.backend {
+            Backend::Local => git::get_commit_file_diff_within(
+                Path::new(&self.path),
+                commit_hash,
+                file_path,
+                old_file_path,
+                max_bytes,
+            ),
+            _ => self.get_commit_file_diff(commit_hash, file_path, old_file_path),
+        }
+    }
+
+    /// 同 `get_revision_file_diff`,本地仓库按 `max_bytes` 取(见 [`Self::diff_size_limit`])。
+    pub fn get_revision_file_diff_within(
+        &self,
+        base: Option<&FileRevision>,
+        head: Option<&FileRevision>,
+        max_bytes: usize,
+    ) -> Result<GitDiffResult> {
+        match &self.backend {
+            Backend::Local => {
+                git::get_revision_file_diff_within(Path::new(&self.path), base, head, max_bytes)
+            }
+            _ => self.get_revision_file_diff(base, head),
+        }
+    }
     pub fn get_changes_status(&self) -> Result<Vec<ChangeFileStatus>> {
         if let Backend::Local = &self.backend {
             return git::get_changes_status(Path::new(&self.path));

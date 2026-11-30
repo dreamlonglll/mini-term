@@ -380,6 +380,76 @@ fn diff_上限以内照常比() {
     cleanup(&[&root]);
 }
 
+/// 调大的上限(本地仓库里的 HTML / Markdown / 纯文本)四条 diff 入口与 gutter 都认:缺省
+/// 1MB 下过大的文件,按更大的上限照常出 diff;按块取消暂存也不再被 HEAD 那一侧的 1MB 挡住
+/// (它按 diff 里那份 HEAD 文本的长度取)。
+#[test]
+fn diff_调大上限后超过_1mb_的文件照常比() {
+    let raised = 4 * MAX_DIFF_BYTES;
+    let big = big_text();
+    assert!(big.len() > MAX_DIFF_BYTES && big.len() < raised);
+    let root = init_repo_with_file("big-raised", "small.txt", "s\n");
+    std::fs::write(root.join("big.log"), &big).unwrap();
+    git(&root, &["add", "big.log"]);
+    git(&root, &["commit", "-q", "-m", "big"]);
+    let changed = big.replacen("line number 7\n", "LINE SEVEN\n", 1);
+    std::fs::write(root.join("big.log"), &changed).unwrap();
+
+    // 工作区 / 未暂存:缺省过大,调大后正常一块
+    for side in [DiffSide::Unstaged, DiffSide::Working] {
+        assert!(get_git_diff(&root, "big.log", side).unwrap().too_large);
+        let diff = get_git_diff_from_within(&root, "big.log", None, side, raised).unwrap();
+        assert!(!diff.too_large && diff.hunks.len() == 1, "{side:?}");
+    }
+    // 暂存后:已暂存那一侧同样;按块取消暂存走得通
+    git(&root, &["add", "big.log"]);
+    assert!(
+        get_git_diff(&root, "big.log", DiffSide::Staged)
+            .unwrap()
+            .too_large
+    );
+    let staged =
+        get_git_diff_from_within(&root, "big.log", None, DiffSide::Staged, raised).unwrap();
+    assert_eq!(staged.hunks.len(), 1);
+    unstage_hunk(&root, "big.log", &staged, 0).unwrap();
+    let after = get_git_diff_from_within(&root, "big.log", None, DiffSide::Staged, raised).unwrap();
+    assert!(after.hunks.is_empty(), "取消暂存后暂存区回到 HEAD");
+
+    // 提交 diff / 两个版本之间 / gutter 的 HEAD 版本
+    git(&root, &["add", "big.log"]);
+    git(&root, &["commit", "-q", "-m", "edit"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    assert!(
+        get_commit_file_diff(&root, &head, "big.log", None)
+            .unwrap()
+            .too_large
+    );
+    let commit = get_commit_file_diff_within(&root, &head, "big.log", None, raised).unwrap();
+    assert!(!commit.too_large && commit.hunks.len() == 1);
+    let parent = git(&root, &["rev-parse", "HEAD~1"]);
+    let rev = |commit: &str| FileRevision {
+        commit: commit.to_string(),
+        path: "big.log".into(),
+    };
+    let (base, tip) = (rev(&parent), rev(&head));
+    assert!(
+        get_revision_file_diff(&root, Some(&base), Some(&tip))
+            .unwrap()
+            .too_large
+    );
+    let between = get_revision_file_diff_within(&root, Some(&base), Some(&tip), raised).unwrap();
+    assert!(!between.too_large && between.hunks.len() == 1);
+    assert!(matches!(
+        head_file(&root, &root.join("big.log")).unwrap(),
+        HeadFile::TooLarge(_)
+    ));
+    assert!(matches!(
+        head_file_within(&root, &root.join("big.log"), raised).unwrap(),
+        HeadFile::Text { .. }
+    ));
+    cleanup(&[&root]);
+}
+
 // ── diff 块与 git diff 对账 ──────────────────────────────────
 
 /// 编辑序列 → git `-U0` 的块头 `(旧起点, 旧行数, 新起点, 新行数)`(行数为 0 时起点是

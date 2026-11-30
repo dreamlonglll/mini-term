@@ -260,6 +260,8 @@ pub enum NumField {
     FpsForeground,
     /// 后台帧率(`terminalFpsBackground`)
     FpsBackground,
+    /// HTML / Markdown 文件页大小上限,单位 MB(`previewFileMaxMb`,编辑器页)
+    PreviewMaxSize,
 }
 
 impl NumField {
@@ -273,11 +275,12 @@ impl NumField {
             Self::TrayMax => (1.0, 20.0),
             Self::FpsForeground => fps_bounds(&crate::redraw::FOREGROUND_FPS),
             Self::FpsBackground => fps_bounds(&crate::redraw::BACKGROUND_FPS),
+            Self::PreviewMaxSize => fps_bounds(&mt_config::PREVIEW_FILE_MAX_MB_RANGE),
         }
     }
 }
 
-/// 帧率两行的区间直接取节拍器那边的常量,两处不各写一份。
+/// 帧率两行(与预览大小上限)的区间直接取定义方的常量,两处不各写一份。
 fn fps_bounds(range: &std::ops::RangeInclusive<u32>) -> (f64, f64) {
     (f64::from(*range.start()), f64::from(*range.end()))
 }
@@ -471,6 +474,7 @@ pub struct SettingsView {
     num_tray_max: Entity<InputState>,
     num_fps_foreground: Entity<InputState>,
     num_fps_background: Entity<InputState>,
+    num_preview_max: Entity<InputState>,
 
     // ── 文本行(草稿态)──
     txt_remote_paste_dir: Entity<InputState>,
@@ -756,6 +760,12 @@ impl SettingsView {
             NumField::FpsBackground,
             f64::from(background_fps),
         );
+        let num_preview_max = num(
+            cx,
+            window,
+            NumField::PreviewMaxSize,
+            f64::from(config.preview_file_max_mb()),
+        );
 
         let txt_remote_paste_dir = cx.new(|cx| {
             InputState::new(window, cx)
@@ -821,6 +831,7 @@ impl SettingsView {
             num_tray_max,
             num_fps_foreground,
             num_fps_background,
+            num_preview_max,
             txt_remote_paste_dir,
             txt_ui_font,
             txt_terminal_font,
@@ -929,7 +940,7 @@ impl SettingsView {
     }
 
     /// 数字草稿行。失焦 / 回车的订阅与关面板兜底共用这张表,新增一行两边都有。
-    fn number_inputs(&self) -> [(Entity<InputState>, NumField); 7] {
+    fn number_inputs(&self) -> [(Entity<InputState>, NumField); 8] {
         [
             (self.num_scrollback.clone(), NumField::Scrollback),
             (self.num_dwell.clone(), NumField::Dwell),
@@ -938,6 +949,7 @@ impl SettingsView {
             (self.num_tray_max.clone(), NumField::TrayMax),
             (self.num_fps_foreground.clone(), NumField::FpsForeground),
             (self.num_fps_background.clone(), NumField::FpsBackground),
+            (self.num_preview_max.clone(), NumField::PreviewMaxSize),
         ]
     }
 
@@ -1010,6 +1022,11 @@ impl SettingsView {
             NumField::TrayMax => store.patch_config(|c| c.tray_max_projects = Some(next as u32), cx),
             NumField::FpsForeground => store.set_foreground_fps(next as u32, cx),
             NumField::FpsBackground => store.set_background_fps(next as u32, cx),
+            // 只影响之后打开 / 重新加载的文档:已打开的按读进来时的上限读写(见
+            // `file_viewer` 的 `size_limit`)
+            NumField::PreviewMaxSize => {
+                store.patch_config(|c| c.preview_file_max_mb = Some(next as u32), cx)
+            }
         });
         text
     }
@@ -1025,6 +1042,7 @@ impl SettingsView {
             NumField::TrayMax => config.tray_max_projects.unwrap_or(5) as f64,
             NumField::FpsForeground => f64::from(store.foreground_fps()),
             NumField::FpsBackground => f64::from(store.background_fps()),
+            NumField::PreviewMaxSize => f64::from(config.preview_file_max_mb()),
         }
     }
 
@@ -1554,6 +1572,19 @@ mod tests {
             Some(MAX_SCROLLBACK as f64)
         );
         assert_eq!(normalize_number(NumField::Scrollback, "nan"), None);
+    }
+
+    /// 预览大小上限(MB):区间取自 `mt_config::PREVIEW_FILE_MAX_MB_RANGE`(1..=100)。
+    #[test]
+    fn 预览大小上限行归一() {
+        assert_eq!(normalize_number(NumField::PreviewMaxSize, "0"), None);
+        assert_eq!(normalize_number(NumField::PreviewMaxSize, "1"), Some(1.0));
+        assert_eq!(normalize_number(NumField::PreviewMaxSize, "20"), Some(20.0));
+        assert_eq!(normalize_number(NumField::PreviewMaxSize, "2.7"), Some(2.0));
+        assert_eq!(
+            normalize_number(NumField::PreviewMaxSize, "5000"),
+            Some(100.0)
+        );
     }
 
     /// 帧率两行:区间取自节拍器那边的常量,低于下限回落已保存值,高于上限钳住。

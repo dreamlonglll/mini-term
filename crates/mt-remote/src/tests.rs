@@ -22,6 +22,9 @@ fn conn(id: &str) -> SshConnection {
     }
 }
 
+/// 文档读写的缺省上限(1 MB)。
+const DOC_LIMIT: usize = mt_project::fs::MAX_FILE_VIEW_SIZE as usize;
+
 fn remote_baseline(conn: &SshConnection, bytes: &[u8]) -> RemoteFileBaseline {
     RemoteFileBaseline {
         connection_id: conn.id.clone(),
@@ -30,6 +33,7 @@ fn remote_baseline(conn: &SshConnection, bytes: &[u8]) -> RemoteFileBaseline {
         canonical_path: "/srv/project/src/main.rs".into(),
         bytes: Arc::from(bytes),
         encoding: TextEncoding::Utf8,
+        max_bytes: DOC_LIMIT,
     }
 }
 
@@ -87,6 +91,7 @@ fn remote_document_read_classifies_text_binary_and_oversize() {
         "/srv/project".into(),
         "/srv/project/notes.md".into(),
         SftpBoundedFileRead::Complete(b"# title\n".to_vec()),
+        DOC_LIMIT,
     );
     assert_eq!(text.content.content, "# title\n");
     assert!(!text.content.is_binary);
@@ -102,6 +107,7 @@ fn remote_document_read_classifies_text_binary_and_oversize() {
         "/srv/project".into(),
         "/srv/project/image.bin".into(),
         SftpBoundedFileRead::Complete(vec![0x89, b'P', b'N', b'G', 0x00, 0xff, 0xfe]),
+        DOC_LIMIT,
     );
     assert!(binary.content.is_binary);
     assert!(!binary.content.too_large);
@@ -112,6 +118,7 @@ fn remote_document_read_classifies_text_binary_and_oversize() {
         "/srv/project".into(),
         "/srv/project/large.txt".into(),
         SftpBoundedFileRead::TooLarge,
+        DOC_LIMIT,
     );
     assert!(oversize.content.too_large);
     assert!(!oversize.content.is_binary);
@@ -132,6 +139,7 @@ fn remote_document_read_decodes_non_utf8_text() {
         "/srv/project".into(),
         "/srv/project/main.c".into(),
         SftpBoundedFileRead::Complete(bytes.clone()),
+        DOC_LIMIT,
     );
     assert!(!read.content.is_binary && !read.content.read_only());
     assert!(read.content.content.contains("你好"));
@@ -145,6 +153,7 @@ fn remote_document_read_decodes_non_utf8_text() {
         "/srv/project".into(),
         "/srv/project/empty.txt".into(),
         SftpBoundedFileRead::Complete(vec![0xff, 0xfe]),
+        DOC_LIMIT,
     );
     assert_eq!(utf16.content.content, "");
     assert_eq!(utf16.content.encoding, TextEncoding::Utf16Le);
@@ -159,6 +168,7 @@ fn remote_document_read_decodes_non_utf8_text() {
         "/srv/project".into(),
         "/srv/project/broken.txt".into(),
         SftpBoundedFileRead::Complete(broken),
+        DOC_LIMIT,
     );
     assert!(lossy.content.read_only());
     assert!(lossy.baseline.is_none());
@@ -181,6 +191,35 @@ fn remote_save_refuses_unmappable_characters_before_connecting() {
     )
     .unwrap_err();
     assert!(err.contains('😀') && err.contains("Shift_JIS"), "{err}");
+}
+
+/// 读的时候用了多大的上限,基线就记多大(调大的 HTML / Markdown 上限也一样),保存按它卡:
+/// 超过它的内容在连远端之前就拒绝,文案带上这个上限(不是缺省的 1 MB)。
+#[test]
+fn remote_save_is_bounded_by_the_limit_recorded_at_read_time() {
+    let connection = conn("a");
+    let raised = 2 * DOC_LIMIT;
+    let read = build_remote_file_read_result(
+        &connection,
+        "/srv/project".into(),
+        "/srv/project/notes.md".into(),
+        SftpBoundedFileRead::Complete(vec![b'a'; DOC_LIMIT + 10]),
+        raised,
+    );
+    assert!(!read.content.too_large);
+    let baseline = read.baseline.expect("文本要有基线");
+    assert_eq!(baseline.max_bytes, raised);
+
+    let err = save_file_content(
+        &connection,
+        "/srv/project",
+        "/srv/project/notes.md",
+        &"a".repeat(raised + 1),
+        &baseline,
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("过大") && err.contains("2MB"), "{err}");
 }
 
 #[test]

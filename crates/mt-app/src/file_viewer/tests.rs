@@ -15,6 +15,33 @@ fn 远程_html_只走源码而本地_html_保留预览() {
     assert!(supports_rich_preview(true, "README.md"));
 }
 
+/// 大小上限:HTML / Markdown / 纯文本跟设置走(且不低于缺省的 1 MB),其余固定 1 MB。
+#[test]
+fn html_markdown_与纯文本的大小上限跟设置走() {
+    let default = mt_project::fs::MAX_FILE_VIEW_SIZE;
+    let raised = 10 * default;
+    for path in [
+        "README.md",
+        "notes.MARKDOWN",
+        "docs/x.mdx",
+        "index.html",
+        "a.HTM",
+        "notes.txt",
+        "logs/app.log",
+        "logs/app.log.3",
+        "data.csv",
+    ] {
+        assert!(has_adjustable_size_limit(path), "{path}");
+        assert_eq!(document_size_limit(path, raised), raised, "{path}");
+        // 设置里的值再小也不比其它文件更严
+        assert_eq!(document_size_limit(path, 1024), default, "{path}");
+    }
+    for path in ["main.rs", "data.json", "pom.xml", "page.xhtml", "a.zip"] {
+        assert!(!has_adjustable_size_limit(path), "{path}");
+        assert_eq!(document_size_limit(path, raised), default, "{path}");
+    }
+}
+
 #[test]
 fn 命中行定位拒绝越界行号() {
     let text = "a\nb\nc\n";

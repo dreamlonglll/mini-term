@@ -34,8 +34,8 @@ use git2::{ObjectType, Repository};
 
 use super::slide::compact_ops;
 use super::{
-    MAX_LCS_CELLS, blob_too_large, common_affix, decode_side, discover_repo_for, edit_script,
-    lcs_workload, repo_relative_path,
+    MAX_DIFF_BYTES, MAX_LCS_CELLS, blob_too_large, common_affix, decode_side, discover_repo_for,
+    edit_script, lcs_workload, repo_relative_path,
 };
 
 /// Myers 允许的最大编辑距离。超过它说明改动面已经大到「整段重写」的量级,
@@ -356,6 +356,16 @@ impl HeadFile {
 ///
 /// 阻塞(git2 读对象库),调用方丢后台执行器。
 pub fn head_file(project_path: &Path, abs_file: &Path) -> Result<HeadFile> {
+    head_file_within(project_path, abs_file, MAX_DIFF_BYTES)
+}
+
+/// 同 [`head_file`],HEAD 版本的大小上限由调用方给(文件页传打开这份文件时的上限,
+/// 编辑器里那份能读进来,对照的 HEAD 版本也就能读进来)。
+pub fn head_file_within(
+    project_path: &Path,
+    abs_file: &Path,
+    max_bytes: usize,
+) -> Result<HeadFile> {
     let Some(repo) = discover_repo_for(project_path, abs_file) else {
         return Ok(HeadFile::NotInRepo);
     };
@@ -378,7 +388,7 @@ pub fn head_file(project_path: &Path, abs_file: &Path) -> Result<HeadFile> {
     };
     let oid = git2::Oid::from_str(&blob_id)?;
     // 先从对象头取大小:超限的不整份读进内存(是不是二进制要读了内容才知道,超限一律算过大)
-    if blob_too_large(&repo, oid)? {
+    if blob_too_large(&repo, oid, max_bytes)? {
         return Ok(HeadFile::TooLarge(repo_file));
     }
     let blob = repo.find_blob(oid)?;

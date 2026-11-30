@@ -140,8 +140,8 @@ use document::{
     RemoteSave, SaveStart,
 };
 use file_kind::{
-    file_name_of, is_html_file, is_image_file, is_markdown_file, is_pdf_file, same_path,
-    should_wrap,
+    file_name_of, is_html_file, is_image_file, is_markdown_file, is_pdf_file, is_plain_text_file,
+    same_path, should_wrap,
 };
 use git_blame::Annotations;
 use git_gutter::{GitGutter, GitNextChange, GitPrevChange};
@@ -209,12 +209,18 @@ pub struct DiskCompareInput {
     pub path: PathBuf,
     /// 编辑器里的内容:`\n` 行尾、Tab 按落盘形态还原
     pub mine: String,
+    /// 读磁盘那侧的大小上限:与文件页打开这份文档时同一个(见 [`document_size_limit`])
+    pub max_bytes: u64,
 }
 
 /// 「对比」左侧:读磁盘上的版本(阻塞,丢后台调),折成 `\n` 行尾。盘上已经不是可对比的
-/// 文本(二进制 / 过大)或读失败,给一句能直接显示的原因。
-pub fn read_compare_disk(project_root: &Path, path: &Path) -> Result<String, String> {
-    match mt_project::fs::read_file_content(project_root, path) {
+/// 文本(二进制 / 超过 `max_bytes`)或读失败,给一句能直接显示的原因。
+pub fn read_compare_disk(
+    project_root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, String> {
+    match mt_project::fs::read_file_content_within(project_root, path, max_bytes) {
         Ok(disk) if !disk.is_binary && !disk.too_large => Ok(normalize_to_lf(&disk.content)),
         Ok(_) => Err(t("fileViewer", "compareUnavailable").to_string()),
         Err(err) => Err(format!("{err:#}")),
@@ -277,6 +283,35 @@ pub fn can_edit(is_img: bool, result: Option<&FileContentResult>) -> bool {
 
 fn supports_rich_preview(is_remote: bool, path: &str) -> bool {
     is_markdown_file(path) || (!is_remote && is_html_file(path))
+}
+
+/// 上限可调的文件类型:HTML / Markdown(预览要整份读进来)与不做语法高亮的纯文本
+/// ([`file_kind::is_plain_text_file`]),见 [`mt_config::AppConfig::preview_file_max_mb`]。
+/// 远程 HTML 只走源码,同样按它。文件页与 Git diff(本地仓库)共用这一条判定。
+fn has_adjustable_size_limit(path: &str) -> bool {
+    is_markdown_file(path) || is_html_file(path) || is_plain_text_file(path)
+}
+
+/// 这份文件读写用的大小上限:可调类型按设置里的值(不低于缺省的 1 MB),
+/// 其余文件固定 [`mt_project::fs::MAX_FILE_VIEW_SIZE`]。
+fn document_size_limit(path: &str, preview_max_bytes: u64) -> u64 {
+    let default = mt_project::fs::MAX_FILE_VIEW_SIZE;
+    if has_adjustable_size_limit(path) {
+        preview_max_bytes.max(default)
+    } else {
+        default
+    }
+}
+
+/// [`document_size_limit`] 按当前设置取值。文件页读盘、Git diff / 变更标记取 HEAD
+/// 版本都按它,同一个文件打开、看改动全程一个上限。全局 store 还没装上(只在不建整个
+/// 应用的视图单测里)时按设置的缺省值。
+pub(crate) fn view_size_limit(path: &str, cx: &App) -> u64 {
+    let preview_max = crate::store::AppStore::try_global(cx).map_or(
+        u64::from(mt_config::DEFAULT_PREVIEW_FILE_MAX_MB) * 1024 * 1024,
+        |store| store.read(cx).config().preview_file_max_bytes(),
+    );
+    document_size_limit(path, preview_max)
 }
 
 // ─── 视图 ─────────────────────────────────────────────────────
@@ -398,6 +433,10 @@ pub struct FileViewer {
     /// 文档的读写状态:载入代次、基线投影、脏态、保存、外部改动、远程基线与
     /// 冲突。状态位怎么翻全在 [`DocumentSession`] 里,视图只发起 IO、喂结果。
     doc: DocumentSession,
+    /// 最近一次读这份文档时用的大小上限(见 [`document_size_limit`])。本地保存按它卡
+    /// (远程的记在基线里),所以打开之后再把设置调小,已经打开的文档照样存得回去;
+    /// 「文件过大」页的文案也按它写。
+    size_limit: u64,
     /// 编辑器实体。**换文件 / 显式重载才重建** —— `set_value` 会清撤销栈,
     /// 「预览 ↔ 源码」来回切只是不画它,草稿与撤销栈都留着
     /// (原版 `className={preview ? 'hidden' : 'h-full'}`,只隐藏不卸载)。
@@ -551,6 +590,7 @@ impl FileViewer {
             pending_reveal: None,
             reveal_scheduled: false,
             doc: DocumentSession::new(),
+            size_limit: mt_project::fs::MAX_FILE_VIEW_SIZE,
             editor: None,
             preview_draft: None,
             md_cache: RefCell::new(None),
@@ -625,6 +665,17 @@ impl FileViewer {
         is_image_file(&self.path_str())
     }
 
+    /// 按当前设置算出的大小上限(读之前取一次记进 [`Self::size_limit`])。
+    fn configured_size_limit(&self, cx: &App) -> u64 {
+        view_size_limit(&self.path_str(), cx)
+    }
+
+    /// 「文件过大」停着,而设置里的上限已经调到比读的那次大:值得按新上限重读一次。
+    fn too_large_under_stale_limit(&self, cx: &App) -> bool {
+        self.doc.result().is_some_and(|result| result.too_large)
+            && self.configured_size_limit(cx) > self.size_limit
+    }
+
     fn is_pdf(&self) -> bool {
         is_pdf_file(&self.path_str())
     }
@@ -673,6 +724,9 @@ impl FileViewer {
         let LoadStart::Read { generation } = start else {
             return;
         };
+        // 上限在发起读的这一刻定下,保存沿用它(见字段注释)
+        self.size_limit = self.configured_size_limit(cx);
+        let max_bytes = self.size_limit;
 
         let path = self.current_path.clone();
         match self.source.clone() {
@@ -688,7 +742,7 @@ impl FileViewer {
                             if let Some(ready) = watch_ready {
                                 ready.wait(WATCH_READY_BUDGET);
                             }
-                            mt_project::fs::read_file_content(&probe.0, &probe.1)
+                            mt_project::fs::read_file_content_within(&probe.0, &probe.1, max_bytes)
                         })
                         .await;
                     let _ = this.update_in(cx, |view: &mut FileViewer, window, cx| {
@@ -716,7 +770,12 @@ impl FileViewer {
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
-                            mt_remote::read_file_content(&connection, &project_root, &remote_path)
+                            mt_remote::read_file_content(
+                                &connection,
+                                &project_root,
+                                &remote_path,
+                                max_bytes,
+                            )
                         })
                         .await;
                     let _ = this.update_in(cx, |view: &mut FileViewer, window, cx| {
@@ -779,6 +838,9 @@ impl FileViewer {
             return;
         };
         let generation = self.doc.begin_remote_refresh();
+        // 只在干净时刷新(`should_refresh_on_activation`),按当前设置换上限不会卡住草稿
+        self.size_limit = self.configured_size_limit(cx);
+        let max_bytes = self.size_limit;
         let path = self.current_path.clone();
         let remote_path = path.to_string_lossy().into_owned();
         cx.notify();
@@ -787,7 +849,12 @@ impl FileViewer {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    mt_remote::read_file_content(&connection, &project_root, &remote_path)
+                    mt_remote::read_file_content(
+                        &connection,
+                        &project_root,
+                        &remote_path,
+                        max_bytes,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |view: &mut FileViewer, window, cx| {
@@ -1080,6 +1147,12 @@ impl FileViewer {
         self.validate_remote_source(cx);
         // 本地文档:切回来时查一次 HEAD 指纹(别处提交 / 切过分支,标记与注解要跟上)
         self.git_on_activated(cx);
+        // 停在「文件过大」而设置里已调大了上限:按新上限重读(远程的激活刷新本来就会按
+        // 当前设置重读,交给下面那支)
+        if !self.source.is_remote() && self.too_large_under_stale_limit(cx) {
+            self.reload(window, cx);
+            return;
+        }
         if self
             .doc
             .should_refresh_on_activation(self.source.is_remote(), self.is_media())
@@ -1271,6 +1344,8 @@ impl FileViewer {
         let path = self.current_path.clone();
         match self.source.clone() {
             DocumentSource::Local { project_root, .. } => {
+                // 与读这份文档时同一个上限(打开之后设置再调小,已打开的照样存得回去)
+                let max_bytes = self.size_limit;
                 cx.spawn(async move |this, cx| {
                     let probe = (project_root, path.clone(), on_disk);
                     // 按读进来时的编码写回;表示不了的字符在碰盘之前就被拒绝(原文件不动)
@@ -1278,12 +1353,12 @@ impl FileViewer {
                         .background_executor()
                         .spawn(async move {
                             if recreate {
-                                mt_project::fs::recreate_file_content_as(
-                                    &probe.0, &probe.1, &probe.2, encoding,
+                                mt_project::fs::recreate_file_content_within(
+                                    &probe.0, &probe.1, &probe.2, encoding, max_bytes,
                                 )
                             } else {
-                                mt_project::fs::write_file_content_as(
-                                    &probe.0, &probe.1, &probe.2, encoding,
+                                mt_project::fs::write_file_content_within(
+                                    &probe.0, &probe.1, &probe.2, encoding, max_bytes,
                                 )
                             }
                         })
@@ -2111,6 +2186,7 @@ impl FileViewer {
             project_root: project_root.clone(),
             path: self.current_path.clone(),
             mine: normalize_to_lf(&self.doc.to_disk_form(&draft)),
+            max_bytes: self.size_limit,
         })
     }
 
@@ -2126,10 +2202,14 @@ impl FileViewer {
         let source = self.source.clone();
         let viewer = cx.entity().downgrade();
         cx.spawn_in(window, async move |this, cx| {
-            let (root, path) = (input.project_root.clone(), input.path.clone());
+            let (root, path, max_bytes) = (
+                input.project_root.clone(),
+                input.path.clone(),
+                input.max_bytes,
+            );
             let outcome = cx
                 .background_executor()
-                .spawn(async move { read_compare_disk(&root, &path) })
+                .spawn(async move { read_compare_disk(&root, &path, max_bytes) })
                 .await;
             let _ = this.update_in(cx, |view: &mut FileViewer, window, cx| {
                 if view.current_path != input.path {
@@ -2156,12 +2236,60 @@ impl FileViewer {
         .detach();
     }
 
+    /// 「文件过大」页上 HTML / Markdown 多出来的一块:上限可调的说明 +「调整上限」(打开
+    /// 设置的「编辑器」页)+「重新加载」(按设置里的新上限重读)。设置是模态面板,关掉时
+    /// 不会再激活这个页签,所以重读要给一个显式的按钮。
+    fn render_size_limit_note(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(ui::font_px(12.0))
+                    .child(t("fileViewer", "tooLargeAdjustHint")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.0))
+                    .child(
+                        ui::ghost_button(
+                            "file-viewer-size-limit-settings",
+                            t("fileViewer", "tooLargeAdjust"),
+                        )
+                        .on_click(cx.listener(
+                            |_this, _: &ClickEvent, window, cx| {
+                                crate::settings::open_settings(
+                                    crate::store::AppStore::global(cx),
+                                    Some(crate::settings::SettingsPage::Editor),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        ui::ghost_button(
+                            "file-viewer-size-limit-reload",
+                            t("fileViewer", "tooLargeReload"),
+                        )
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.reload(window, cx)),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// 居中一行字 +「使用默认工具打开」「打开文件所在文件夹」两个按钮
-    /// (二进制 / 过大 / 图片解不出来)。
+    /// (二进制 / 过大 / 图片解不出来)。`note` 是插在那行字下面的附加说明。
     fn render_fallback(
         &self,
         id: &'static str,
         message: String,
+        note: Option<gpui::AnyElement>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let remote = self.source.is_remote();
@@ -2175,6 +2303,7 @@ impl FileViewer {
             .text_size(ui::font_px(13.0))
             .text_color(ui::text_muted())
             .child(message)
+            .children(note)
             .when(!remote, |el| {
                 // 行内不设 items_center:子项按默认 stretch 拉成同高,
                 // 带边框的 ghost 与无边框的 primary 才不会差 2px
@@ -2271,6 +2400,7 @@ impl FileViewer {
                 self.render_fallback(
                     "file-viewer-image-fallback",
                     t("fileViewer", "binaryNotSupported").to_string(),
+                    None,
                     cx,
                 )
                 .into_any_element()
@@ -2297,7 +2427,7 @@ impl FileViewer {
         } else {
             t("fileViewer", "pdfPreviewUnavailable")
         };
-        self.render_fallback("file-viewer-pdf-fallback", message.to_string(), cx)
+        self.render_fallback("file-viewer-pdf-fallback", message.to_string(), None, cx)
             .into_any_element()
     }
 
@@ -2316,6 +2446,7 @@ impl FileViewer {
                 .render_fallback(
                     "file-viewer-remote-image",
                     t("fileViewer", "binaryNotSupported").to_string(),
+                    None,
                     cx,
                 )
                 .into_any_element(),
@@ -2333,16 +2464,21 @@ impl FileViewer {
                 .render_fallback(
                     "file-viewer-binary",
                     t("fileViewer", "binaryNotSupported").to_string(),
+                    None,
                     cx,
                 )
                 .into_any_element(),
-            Branch::TooLarge => self
-                .render_fallback(
-                    "file-viewer-too-large",
-                    t("fileViewer", "tooLarge").to_string(),
-                    cx,
-                )
-                .into_any_element(),
+            Branch::TooLarge => {
+                let message = tr!(
+                    "fileViewer",
+                    "tooLarge",
+                    limit = mt_project::fs::format_view_limit(self.size_limit)
+                );
+                let note = has_adjustable_size_limit(&self.path_str())
+                    .then(|| self.render_size_limit_note(cx));
+                self.render_fallback("file-viewer-too-large", message, note, cx)
+                    .into_any_element()
+            }
             Branch::Editor => {
                 let is_md = is_markdown_file(&self.path_str());
                 // 「预览 ↔ 源码」在推(只有 Markdown 会推,见 [`Self::set_preview`]):

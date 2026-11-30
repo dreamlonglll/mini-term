@@ -405,16 +405,39 @@ impl FileContentResult {
     }
 }
 
-/// 内置查看器/编辑器能打开的最大文件尺寸,读写两侧共用。
+/// 内置查看器/编辑器能打开的最大文件尺寸的**缺省值**,读写两侧共用。
+///
+/// HTML / Markdown 文件页的上限可在设置里调大(`AppConfig::preview_file_max_bytes`),
+/// 由调用方经 `*_within` 系列的 `max_bytes` 传进来;其余入口一律按这个值。
 pub const MAX_FILE_VIEW_SIZE: u64 = 1_048_576; // 1MB
 
+/// 上限的显示写法:整 MB 写成 `"10MB"`,否则按 KB(向上取整)。错误文案与界面提示共用。
+pub fn format_view_limit(max_bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if max_bytes >= MB && max_bytes.is_multiple_of(MB) {
+        format!("{}MB", max_bytes / MB)
+    } else {
+        format!("{}KB", max_bytes.div_ceil(1024))
+    }
+}
+
+/// 按缺省上限 [`MAX_FILE_VIEW_SIZE`] 读,即 `read_file_content_within(.., MAX_FILE_VIEW_SIZE)`。
 pub fn read_file_content(project_root: &Path, path: &Path) -> Result<FileContentResult> {
+    read_file_content_within(project_root, path, MAX_FILE_VIEW_SIZE)
+}
+
+/// 读一份文档,超过 `max_bytes` 的报 [`FileContentResult::too_large`](不读内容)。
+pub fn read_file_content_within(
+    project_root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<FileContentResult> {
     let p = verify_followed_under_project_root(project_root, path)?;
     if !p.is_file() {
         bail!("不是文件: {}", path.display());
     }
     let metadata = fs::metadata(&p)?;
-    if metadata.len() > MAX_FILE_VIEW_SIZE {
+    if metadata.len() > max_bytes {
         return Ok(FileContentResult::too_large());
     }
     Ok(FileContentResult::from_bytes(fs::read(&p)?))
@@ -426,28 +449,47 @@ pub fn write_file_content(project_root: &Path, path: &Path, content: &str) -> Re
     write_file_content_as(project_root, path, content, TextEncoding::Utf8)
 }
 
-/// 按文件读进来时的编码写回(UTF-16 带回 BOM;UTF-8 的 BOM 本来就在 `content` 里)。
-///
-/// 编码表示不了 `content` 里的字符、或文件是只读打开的([`TextEncoding::Lossy`]),
-/// 在**碰盘之前**报 [`crate::encoding::EncodeError`](界面 `downcast_ref` 出来换成
-/// 本地化文案),原文件一字不动 —— 绝不静默写出一个与编辑器里不一样的文件。
+/// 按缺省上限 [`MAX_FILE_VIEW_SIZE`] 写回,即
+/// `write_file_content_within(.., MAX_FILE_VIEW_SIZE)`。
 pub fn write_file_content_as(
     project_root: &Path,
     path: &Path,
     content: &str,
     encoding: TextEncoding,
 ) -> Result<()> {
-    // 与读侧同一上限:编辑器根本打不开 >1MB 的文件,超限内容只可能来自
-    // 绕过编辑器直接调本函数的路径,这一层不依赖调用方的约束
-    if content.len() as u64 > MAX_FILE_VIEW_SIZE {
-        bail!("内容过大(>1MB),拒绝写入");
+    write_file_content_within(project_root, path, content, encoding, MAX_FILE_VIEW_SIZE)
+}
+
+/// 按编码编成落盘字节,并卡住与读侧同一个上限 `max_bytes`。
+///
+/// 两道闸都在碰盘之前:编辑器根本打不开超限的文件,超限内容只可能来自绕过编辑器直接调
+/// 写入函数的路径,这一层不依赖调用方的约束;UTF-16 一个 ASCII 字符占两字节,编出来的
+/// 字节同样不能越过读侧的上限,否则存完就再也打不开了。
+fn encode_within(content: &str, encoding: TextEncoding, max_bytes: u64) -> Result<Vec<u8>> {
+    if content.len() as u64 > max_bytes {
+        bail!("内容过大(>{}),拒绝写入", format_view_limit(max_bytes));
     }
     let bytes = encoding.encode(content)?;
-    // UTF-16 一个 ASCII 字符占两字节:编出来的字节同样不能越过读侧的上限,否则存完
-    // 就再也打不开了
-    if bytes.len() as u64 > MAX_FILE_VIEW_SIZE {
-        bail!("内容过大(>1MB),拒绝写入");
+    if bytes.len() as u64 > max_bytes {
+        bail!("内容过大(>{}),拒绝写入", format_view_limit(max_bytes));
     }
+    Ok(bytes)
+}
+
+/// 按文件读进来时的编码写回(UTF-16 带回 BOM;UTF-8 的 BOM 本来就在 `content` 里)。
+/// `max_bytes` 与读这份文件时的上限一致([`read_file_content_within`])。
+///
+/// 编码表示不了 `content` 里的字符、或文件是只读打开的([`TextEncoding::Lossy`]),
+/// 在**碰盘之前**报 [`crate::encoding::EncodeError`](界面 `downcast_ref` 出来换成
+/// 本地化文案),原文件一字不动 —— 绝不静默写出一个与编辑器里不一样的文件。
+pub fn write_file_content_within(
+    project_root: &Path,
+    path: &Path,
+    content: &str,
+    encoding: TextEncoding,
+    max_bytes: u64,
+) -> Result<()> {
+    let bytes = encode_within(content, encoding, max_bytes)?;
     let p = verify_followed_under_project_root(project_root, path)?;
     if !p.is_file() {
         bail!("不是文件: {}", path.display());
@@ -1081,26 +1123,32 @@ pub fn delete_entry(project_root: &Path, path: &Path) -> Result<()> {
     remove_path_no_follow(&target)
 }
 
-/// 文件页签「文件已被删除」之后的保存:按原路径把文件重新建出来,再按编码写入 —— 这是
-/// 用户明确选了保存的结果。
-///
-/// 父目录也一起被删了的,在项目根内逐级补建:最近一级还在的祖先跟随链接后必须仍在根内、
-/// 是目录,它下面缺的每一段都只能是普通名字(没有 `..`、根、盘符)。文件已经在了(别处
-/// 先建了回来)就是普通的覆盖写。编码表示不了 / 超限的拒绝都在碰盘之前,与
-/// [`write_file_content_as`] 同一口径;最后那一下写入也走它(跟随链接后再校验一次)。
+/// 按缺省上限 [`MAX_FILE_VIEW_SIZE`] 重建,即
+/// `recreate_file_content_within(.., MAX_FILE_VIEW_SIZE)`。
 pub fn recreate_file_content_as(
     project_root: &Path,
     path: &Path,
     content: &str,
     encoding: TextEncoding,
 ) -> Result<()> {
-    if content.len() as u64 > MAX_FILE_VIEW_SIZE {
-        bail!("内容过大(>1MB),拒绝写入");
-    }
-    let bytes = encoding.encode(content)?;
-    if bytes.len() as u64 > MAX_FILE_VIEW_SIZE {
-        bail!("内容过大(>1MB),拒绝写入");
-    }
+    recreate_file_content_within(project_root, path, content, encoding, MAX_FILE_VIEW_SIZE)
+}
+
+/// 文件页签「文件已被删除」之后的保存:按原路径把文件重新建出来,再按编码写入 —— 这是
+/// 用户明确选了保存的结果。
+///
+/// 父目录也一起被删了的,在项目根内逐级补建:最近一级还在的祖先跟随链接后必须仍在根内、
+/// 是目录,它下面缺的每一段都只能是普通名字(没有 `..`、根、盘符)。文件已经在了(别处
+/// 先建了回来)就是普通的覆盖写。编码表示不了 / 超限的拒绝都在碰盘之前,与
+/// [`write_file_content_within`] 同一口径;最后那一下写入也走它(跟随链接后再校验一次)。
+pub fn recreate_file_content_within(
+    project_root: &Path,
+    path: &Path,
+    content: &str,
+    encoding: TextEncoding,
+    max_bytes: u64,
+) -> Result<()> {
+    encode_within(content, encoding, max_bytes)?;
     if !path_entry_exists(path)? {
         let parent = path
             .parent()
@@ -1152,7 +1200,7 @@ pub fn recreate_file_content_as(
             }
         }
     }
-    write_file_content_as(project_root, path, content, encoding)
+    write_file_content_within(project_root, path, content, encoding, max_bytes)
 }
 
 #[cfg(test)]
@@ -1377,10 +1425,54 @@ mod tests {
         let err = write_file_content(&root, &file, &"a".repeat((MAX_FILE_VIEW_SIZE + 1) as usize))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("过大"));
+        assert!(err.contains("过大") && err.contains("1MB"), "{err}");
         // 拒绝发生在写入之前,原文件必须一字未动
         assert_eq!(fs::read(&file).unwrap(), before);
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// 调大的上限(HTML / Markdown 文件页)读写两侧同一把尺子:缺省上限下 too_large 的
+    /// 文件,按更大的上限能读进来、原样写回;超过这个上限的照样拒绝,报的是这个上限。
+    #[test]
+    fn within_variants_honor_a_raised_limit() {
+        let (root, file) = make_test_project();
+        let big = "a".repeat((MAX_FILE_VIEW_SIZE + 10) as usize);
+        fs::write(&file, &big).unwrap();
+        let raised = 2 * MAX_FILE_VIEW_SIZE;
+
+        assert!(read_file_content(&root, &file).unwrap().too_large);
+        let res = read_file_content_within(&root, &file, raised).unwrap();
+        assert!(!res.too_large && !res.is_binary);
+        assert_eq!(res.content.len(), big.len());
+
+        // 缺省上限的写入拒绝它;按读进来时的上限写回成功
+        assert!(write_file_content_as(&root, &file, &res.content, res.encoding).is_err());
+        let edited = format!("{}b", res.content);
+        write_file_content_within(&root, &file, &edited, res.encoding, raised).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+
+        // 越过调大的上限:碰盘之前拒绝,文案带上这个上限
+        let before = fs::read(&file).unwrap();
+        let err = write_file_content_within(
+            &root,
+            &file,
+            &"a".repeat((raised + 1) as usize),
+            TextEncoding::Utf8,
+            raised,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("2MB"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn format_view_limit_prefers_whole_megabytes() {
+        assert_eq!(format_view_limit(MAX_FILE_VIEW_SIZE), "1MB");
+        assert_eq!(format_view_limit(10 * MAX_FILE_VIEW_SIZE), "10MB");
+        assert_eq!(format_view_limit(512 * 1024), "512KB");
+        assert_eq!(format_view_limit(1500), "2KB");
     }
 
     /// 非 UTF-8 文件读 → 改 → 按原编码写回:GBK(记作 GB18030)、GB18030 四字节字符、

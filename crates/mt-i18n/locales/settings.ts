@@ -112,6 +112,9 @@ export const settings = {
       editorExistsAlert: "已存在名为「{name}」的编辑器，请使用其他名称",
       browseDialogTitle: "选择编辑器可执行文件",
       executableFilter: "可执行文件",
+      previewGroup: "文件预览",
+      previewMaxSizeTitle: "HTML / Markdown / 纯文本文件大小上限（MB）",
+      previewMaxSizeDesc: "超过这个大小的 .html / .md 与纯文本文件（.txt / .log / .csv / .tsv 及 app.log.1 这类轮转日志）不在内置预览与编辑器中打开（1~100），默认 10；本地仓库里这些文件的 Git diff 与变更标记同一上限。文件越大，打开与预览越慢；其它类型的文件与远程仓库的 diff 固定为 1 MB",
     },
     themes: {
       customSection: "外置皮肤",
@@ -548,6 +551,9 @@ export const settings = {
       editorExistsAlert: "An editor named \"{name}\" already exists, please use a different name",
       browseDialogTitle: "Select editor executable",
       executableFilter: "Executable",
+      previewGroup: "File preview",
+      previewMaxSizeTitle: "HTML / Markdown / plain-text size limit (MB)",
+      previewMaxSizeDesc: "Larger .html / .md and plain-text files (.txt / .log / .csv / .tsv and rotated logs like app.log.1) are not opened in the built-in preview and editor (1–100, default 10); Git diffs and change markers for these files in local repositories use the same limit. Bigger files open and render more slowly; other file types and remote-repository diffs stay at 1 MB",
     },
     themes: {
       customSection: "External skins",

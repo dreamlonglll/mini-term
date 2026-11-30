@@ -655,7 +655,10 @@ pub fn unstage_hunks(
     let mut index = loc.repo.index()?;
     let entry = regular_entry(&index, &loc.rel)?;
     let staged = blob_text(&loc.repo, entry.id)?;
-    let head = get_head_content(&loc.repo, &loc.rel)
+    // 上限取 diff 里那份 HEAD 文本的长度:块操作只认 UTF-8(上面 `pick_hunks` 已拒掉别的),
+    // 原样解出来的文本与 blob 字节等长,HEAD 比它大就一定是陈旧了。不用缺省的 1MB:
+    // 调大上限后显示出来的大文件 diff 也要能按块取消暂存
+    let head = get_head_content(&loc.repo, &loc.rel, diff.old_content.len())
         .map_err(|_| anyhow::Error::from(StaleDiff))?
         .unwrap_or_default();
     ensure_fresh(diff, &head, &staged)?;

@@ -159,7 +159,10 @@ mod worktree;
 use cli::*;
 pub use cli::{git_pull, git_push};
 use diff_engine::*;
-pub use diff_engine::{DiffSide, diff_two_texts, get_git_diff, get_git_diff_from};
+pub use diff_engine::{
+    DiffSide, MAX_DIFF_BYTES, diff_two_texts, get_git_diff, get_git_diff_from,
+    get_git_diff_from_within,
+};
 use discover::*;
 pub use discover::{discover_git_repos, enclosing_repo, invalidate_repo_cache};
 use index_ops::*;
@@ -168,8 +171,8 @@ pub use index_ops::{
 };
 use log_walk::*;
 pub use log_walk::{
-    GitLogCursor, get_commit_file_diff, get_commit_files, get_git_log, get_repo_branches,
-    merge_log_page,
+    GitLogCursor, get_commit_file_diff, get_commit_file_diff_within, get_commit_files, get_git_log,
+    get_repo_branches, merge_log_page,
 };
 use status::*;
 pub use status::{get_changes_status, get_git_status};

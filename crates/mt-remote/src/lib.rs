@@ -92,7 +92,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use mt_config::SshConnection;
-use mt_project::fs::{MAX_FILE_VIEW_SIZE, TextGitignore};
+use mt_project::fs::TextGitignore;
 use mt_ssh::{CachedSession, SftpHandle, SshPool};
 
 mod conn_test;
@@ -134,9 +134,13 @@ pub use transfer::*;
 /// 默认仅 10s 且逐请求计时(见 spec/backend/russh-sftp-file-transfer.md 坑 1),
 /// 这里放宽到 20s 覆盖慢链路;整体不设长窗口——只读操作单包粒度小。
 const SFTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-const REMOTE_DOCUMENT_MAX_BYTES: usize = MAX_FILE_VIEW_SIZE as usize;
-const REMOTE_DOCUMENT_TOO_LARGE_SAVE_ERROR: &str =
-    "远程文件已超过 1MB，请重新下载或使用外部工具处理";
+/// 远程文档「强制覆盖」时发现远端文件已超过打开它时的上限。
+fn remote_document_too_large_save_error(max_bytes: usize) -> String {
+    format!(
+        "远程文件已超过 {}，请重新下载或使用外部工具处理",
+        mt_project::fs::format_view_limit(max_bytes as u64)
+    )
+}
 const REMOTE_DELETE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_DELETE_EXEC_TIMEOUT: Duration = Duration::from_secs(70);
 const REMOTE_DELETE_SERVER_TIMEOUT_SECS: u64 = 60;

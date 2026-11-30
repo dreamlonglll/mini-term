@@ -28,6 +28,28 @@ pub(super) fn is_pdf_file(path: &str) -> bool {
     has_ext(path, &["pdf"])
 }
 
+/// 不做语法高亮的纯文本:`.txt` / `.text` / `.log` / `.csv` / `.tsv` / `.out`,外加按日志轮转
+/// 规矩起名的 `app.log.1`、`app.log.2025-01-01`(`.log.` 后面只有数字、`-`、`_`)。
+///
+/// 与 HTML / Markdown 一起走可调的大小上限(见 `file_viewer::has_adjustable_size_limit`):
+/// 大文件里最常要看的就是日志,而纯文本不上语法树,整份进编辑器的代价最小。`.json` /
+/// `.xml` 这类有高亮的刻意不算 —— 10MB 级的语法树解析会把打开拖得很慢。用显式清单
+/// 而不是「`language_for` 认不出的都算」:后者会把 `.zip` / `.exe` 也当文本按大上限读进来。
+pub(super) fn is_plain_text_file(path: &str) -> bool {
+    if has_ext(path, &["txt", "text", "log", "csv", "tsv", "out"]) {
+        return true;
+    }
+    // 轮转日志:最后一段是序号 / 日期,前一段是 `log`
+    let name = file_name_of(path).to_ascii_lowercase();
+    name.rsplit_once(".log.").is_some_and(|(stem, suffix)| {
+        !stem.is_empty()
+            && !suffix.is_empty()
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == '_')
+    })
+}
+
 /// 散文类文件折行,代码不折(`CodeEditor.tsx:203-206` 的 `shouldWrap`)。
 pub(super) fn should_wrap(path: &str) -> bool {
     has_ext(path, &["md", "markdown", "mkd", "mdx", "txt"])
