@@ -287,6 +287,7 @@ pub(super) enum WebPreview {
 
 #[cfg(any(windows, target_os = "macos"))]
 mod imp {
+    #[cfg(target_os = "macos")]
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
@@ -297,6 +298,11 @@ mod imp {
     use gpui::{
         AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
     };
+    #[cfg(windows)]
+    use gpui::{AsyncWindowContext, WeakEntity};
+    use raw_window_handle::HasWindowHandle;
+    #[cfg(windows)]
+    use raw_window_handle::{HandleError, RawWindowHandle, Win32WindowHandle, WindowHandle};
     use wry::RequestAsyncResponder;
     use wry::http::{Request, Response};
 
@@ -328,15 +334,38 @@ mod imp {
         _links: Task<()>,
     }
 
+    /// WebView2 的用户数据目录:数据目录下的 `webview/`。不设的话 WebView2 默认往 exe
+    /// 旁边建 `mini-term.exe.WebView2`,装在 Program Files 里时没有写权限,WebView 直接
+    /// 建不起来。
+    fn web_data_dir() -> Option<PathBuf> {
+        mt_config::active_data_dir()
+            .ok()
+            .map(|dir| dir.join("webview"))
+    }
+
+    #[cfg(target_os = "macos")]
     thread_local! {
-        /// 全进程一份 WebView 上下文:WebView2 的用户数据目录落在数据目录下的
-        /// `webview/`。不设的话 WebView2 默认往 exe 旁边建 `mini-term.exe.WebView2`,
-        /// 装在 Program Files 里时没有写权限,WebView 直接建不起来。
+        /// 全进程一份 WebView 上下文([`web_data_dir`])。macOS 上它还记着自定义协议,
+        /// 得一直留着。Windows 上 `WebContext` 只带一个目录、建环境时读一次,每次建立
+        /// 现造一个(见 `FileViewer::build_web_preview_unborrowed`)。
         static WEB_CONTEXT: RefCell<Option<wry::WebContext>> = const { RefCell::new(None) };
     }
 
-    impl PreviewWebView {
-        #[allow(clippy::too_many_arguments)]
+    /// 建一个 WebView 要的、又用不着 `App` 的那几样。先在宿主借用里备好,建立本身
+    /// (会跑一段嵌套消息循环)就可以放掉借用再做,见 Windows 上的
+    /// `FileViewer::build_web_preview_unborrowed`。
+    struct PendingWebView {
+        kind: PageKind,
+        /// 建给哪个文件(建完复核页签还是不是它)。
+        doc: PathBuf,
+        doc_rel: String,
+        doc_url: String,
+        serve: Arc<Mutex<ServeState>>,
+        links: UnboundedSender<String>,
+        links_task: Task<()>,
+    }
+
+    impl PendingWebView {
         fn new(
             kind: PageKind,
             root: &Path,
@@ -344,8 +373,6 @@ mod imp {
             body: &str,
             links: UnboundedSender<String>,
             links_task: Task<()>,
-            window: &mut Window,
-            cx: &mut gpui::App,
         ) -> Result<Self, String> {
             let doc_rel = super::rel_of(root, doc)
                 .ok_or_else(|| format!("{} 不在项目目录 {} 之内", doc.display(), root.display()))?;
@@ -357,59 +384,107 @@ mod imp {
                 doc_path: doc.to_path_buf(),
                 doc_body: Arc::from(body),
             }));
-            let doc_url = page_url(&doc_rel);
-            let navigation_doc = doc_rel;
+            Ok(Self {
+                kind,
+                doc: doc.to_path_buf(),
+                doc_url: page_url(&doc_rel),
+                doc_rel,
+                serve,
+                links,
+                links_task,
+            })
+        }
 
-            let webview = WEB_CONTEXT.with(|context| {
-                let mut context = context.borrow_mut();
-                let context = context.get_or_insert_with(|| {
-                    let dir = mt_config::active_data_dir()
-                        .ok()
-                        .map(|dir| dir.join("webview"));
-                    wry::WebContext::new(dir)
-                });
-                let protocol_state = serve.clone();
-                let navigation_links = links.clone();
-                let window_links = links;
-                wry::WebViewBuilder::new_with_web_context(context)
-                    .with_visible(false)
-                    .with_focused(false)
-                    .with_devtools(cfg!(debug_assertions))
-                    .with_url(&doc_url)
-                    .with_asynchronous_custom_protocol(
-                        SCHEME.to_string(),
-                        move |_id, request, responder| {
-                            handle_request(&protocol_state, request, responder)
-                        },
-                    )
-                    .with_navigation_handler(move |url| {
-                        if navigation_allowed(kind, &url, &navigation_doc) {
-                            return true;
-                        }
-                        let _ = navigation_links.unbounded_send(url);
-                        false
-                    })
-                    // Windows 上这个回调跑在别的线程上(wry 为防死锁),只转发不处置
-                    .with_new_window_req_handler(move |url, _features| {
-                        let _ = window_links.unbounded_send(url);
-                        wry::NewWindowResponse::Deny
-                    })
-                    .with_download_started_handler(|_, _| false)
-                    .build_as_child(window)
-                    .map_err(|err| err.to_string())
-            })?;
+        /// 建系统 WebView(藏着,还没接进合成)。WebView2 建环境与控制器时会跑嵌套
+        /// 消息循环(`webview2_com::wait_with_pump`)。
+        fn build(
+            &self,
+            context: &mut wry::WebContext,
+            parent: &impl HasWindowHandle,
+        ) -> Result<wry::WebView, String> {
+            let kind = self.kind;
+            let protocol_state = self.serve.clone();
+            let navigation_doc = self.doc_rel.clone();
+            let navigation_links = self.links.clone();
+            let window_links = self.links.clone();
+            let webview = wry::WebViewBuilder::new_with_web_context(context)
+                .with_visible(false)
+                .with_focused(false)
+                .with_devtools(cfg!(debug_assertions))
+                .with_url(&self.doc_url)
+                .with_asynchronous_custom_protocol(
+                    SCHEME.to_string(),
+                    move |_id, request, responder| {
+                        handle_request(&protocol_state, request, responder)
+                    },
+                )
+                .with_navigation_handler(move |url| {
+                    if navigation_allowed(kind, &url, &navigation_doc) {
+                        return true;
+                    }
+                    let _ = navigation_links.unbounded_send(url);
+                    false
+                })
+                // Windows 上这个回调跑在别的线程上(wry 为防死锁),只转发不处置
+                .with_new_window_req_handler(move |url, _features| {
+                    let _ = window_links.unbounded_send(url);
+                    wry::NewWindowResponse::Deny
+                })
+                .with_download_started_handler(|_, _| false)
+                .build_as_child(parent)
+                .map_err(|err| err.to_string())?;
             #[cfg(windows)]
             if kind == PageKind::Pdf {
                 hide_pdf_save_buttons(&webview);
             }
-            Ok(Self {
-                hosted: Hosted::register(webview, window, cx),
-                serve,
-                doc_url,
-                _links: links_task,
-            })
+            Ok(webview)
         }
 
+        /// 接进逐帧对账,成为页签的 WebView。链接通道的发送端只留在 WebView 的回调里
+        /// (WebView 销毁,链接任务随之收尾)。
+        fn finish(
+            self,
+            webview: wry::WebView,
+            window: &mut Window,
+            cx: &mut gpui::App,
+        ) -> PreviewWebView {
+            PreviewWebView {
+                hosted: Hosted::register(webview, window, cx),
+                serve: self.serve,
+                doc_url: self.doc_url,
+                _links: self.links_task,
+            }
+        }
+    }
+
+    /// 主窗口 HWND 的 `HasWindowHandle` 包装:建 WebView 时用它当父窗口,就不必拿着
+    /// gpui 的 `Window`(拿着它就是拿着 `App` 的借用)。
+    #[cfg(windows)]
+    struct ParentHwnd(std::num::NonZeroIsize);
+
+    #[cfg(windows)]
+    impl ParentHwnd {
+        /// **必须显式走 `HasWindowHandle` trait**(理由见 `tray::main_window_handle`)。
+        fn of(window: &Window) -> Option<Self> {
+            let handle = HasWindowHandle::window_handle(window).ok()?;
+            let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+                return None;
+            };
+            Some(Self(win32.hwnd))
+        }
+    }
+
+    #[cfg(windows)]
+    impl HasWindowHandle for ParentHwnd {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            let raw = RawWindowHandle::Win32(Win32WindowHandle::new(self.0));
+            // SAFETY: 句柄取自主窗口,只在建立期间同步用一次;窗口若在建立途中被销毁,
+            // 建子窗口 / 控制器的系统调用报错返回,不会解引用悬空句柄
+            Ok(unsafe { WindowHandle::borrow_raw(raw) })
+        }
+    }
+
+    impl PreviewWebView {
         /// 重新载入文档(PDF 在盘上被改写了)。
         pub(in crate::file_viewer) fn reload(&self) {
             if let Some(webview) = self.hosted.webview() {
@@ -590,6 +665,9 @@ mod imp {
             if idle {
                 *self.web_preview.borrow_mut() = WebPreview::Creating;
                 cx.spawn_in(window, async move |this, cx| {
+                    #[cfg(windows)]
+                    Self::build_web_preview_unborrowed(&this, kind, cx);
+                    #[cfg(not(windows))]
                     let _ = this.update_in(cx, |view: &mut FileViewer, window, cx| {
                         view.create_web_preview(kind, window, cx)
                     });
@@ -609,15 +687,116 @@ mod imp {
             }
         }
 
+        /// Windows:分三步建,**建 WebView 那一步不拿 `App` 的借用**。
+        ///
+        /// WebView2 建环境与控制器时会跑一段嵌套消息循环,期间派发到主窗口的 WM_PAINT
+        /// 会进 gpui 的帧回调,它要可变借用 `App`;若这时还在 `update_in` 里(借用没放),
+        /// 帧回调拿不到借用(日志里一对 `RefCell already borrowed`,撞上有需求的帧还会
+        /// 吞掉 next-frame 回调),而键盘布局 / 显示器 / 节电等平台回调直接 `borrow_mut`,
+        /// 送到就 panic。所以:
+        ///
+        /// 1. 短借用:确认还在 `Creating`,取主窗口 HWND,备好资源服务与链接通道;
+        /// 2. 放掉借用,同步建 WebView —— 循环里照常画帧、收输入(页签上是「加载中」);
+        /// 3. 再借用:页签还在、还在 `Creating`、文件与页种类都没变,才接进合成、置
+        ///    `Ready`;否则新建的 WebView 随闭包一起 drop(子窗口随之销毁),换了文件的
+        ///    复位成 `Idle`,下一帧按新文件重建。
+        ///
+        /// ⚠️ 不能挪进 render / `on_next_frame` / `cx.defer`:那时正在画帧,循环里会重入
+        /// 前台任务(别的任务里的 `borrow_mut` 会 panic)。spawn 出来的任务执行期间
+        /// 前台任务不会被重入(gpui 只在没有任务在跑时才投递任务消息)。
+        #[cfg(windows)]
+        fn build_web_preview_unborrowed(
+            this: &WeakEntity<FileViewer>,
+            kind: PageKind,
+            cx: &mut AsyncWindowContext,
+        ) {
+            let prepared = this.update_in(cx, |view: &mut FileViewer, window, cx| {
+                if !matches!(*view.web_preview.borrow(), WebPreview::Creating) {
+                    return None;
+                }
+                let Some(parent) = ParentHwnd::of(window) else {
+                    view.fail_web_preview(kind, "取不到主窗口句柄", cx);
+                    return None;
+                };
+                Some((view.prepare_web_preview(kind, window, cx)?, parent))
+            });
+            let Ok(Some((pending, parent))) = prepared else {
+                return;
+            };
+            // 每次现造一个指向同一目录的上下文:Windows 上它只带用户数据目录,不必共享,
+            // 也就不必在嵌套消息循环里一直借着一份全局的
+            let mut context = wry::WebContext::new(web_data_dir());
+            let built = pending.build(&mut context, &parent);
+            let _ = this.update_in(cx, move |view: &mut FileViewer, window, cx| {
+                let current = matches!(*view.web_preview.borrow(), WebPreview::Creating);
+                if !current {
+                    return;
+                }
+                if view.current_path != pending.doc || view.is_pdf() != (kind == PageKind::Pdf) {
+                    // 建到一半换了文件:这个作废(随闭包 drop),下一帧按新文件重建
+                    *view.web_preview.borrow_mut() = WebPreview::Idle;
+                    cx.notify();
+                    return;
+                }
+                let state = match built {
+                    Ok(webview) => WebPreview::Ready(Rc::new(pending.finish(webview, window, cx))),
+                    Err(err) => {
+                        tracing::warn!(
+                            "[web-preview] {kind:?} 的 WebView 建立失败,改走回落: {err}"
+                        );
+                        WebPreview::Failed
+                    }
+                };
+                *view.web_preview.borrow_mut() = state;
+                cx.notify();
+            });
+        }
+
+        /// macOS:整段在一次 `update_in` 里建(WKWebView 的建立不跑嵌套消息循环)。
+        #[cfg(not(windows))]
         fn create_web_preview(
             &mut self,
             kind: PageKind,
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
+            let Some(pending) = self.prepare_web_preview(kind, window, cx) else {
+                return;
+            };
+            let built = WEB_CONTEXT.with(|context| {
+                let mut context = context.borrow_mut();
+                let context = context.get_or_insert_with(|| wry::WebContext::new(web_data_dir()));
+                pending.build(context, window)
+            });
+            let state = match built {
+                Ok(webview) => WebPreview::Ready(Rc::new(pending.finish(webview, window, cx))),
+                Err(err) => {
+                    tracing::warn!("[web-preview] {kind:?} 的 WebView 建立失败,改走回落: {err}");
+                    WebPreview::Failed
+                }
+            };
+            *self.web_preview.borrow_mut() = state;
+            cx.notify();
+        }
+
+        /// 建不起来:记日志,本页签此后走回落。
+        fn fail_web_preview(&mut self, kind: PageKind, err: &str, cx: &mut Context<Self>) {
+            tracing::warn!("[web-preview] {kind:?} 的 WebView 建立失败,改走回落: {err}");
+            *self.web_preview.borrow_mut() = WebPreview::Failed;
+            cx.notify();
+        }
+
+        /// 建 WebView 之前、要用到页签状态与 `Context` 的那一半:资源服务的状态、
+        /// 链接通道与处置它的任务。失败时已置 `Failed`。
+        fn prepare_web_preview(
+            &mut self,
+            kind: PageKind,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Option<PendingWebView> {
             let DocumentSource::Local { project_root, .. } = &self.source else {
                 *self.web_preview.borrow_mut() = WebPreview::Failed;
-                return;
+                return None;
             };
             let (tx, mut rx) = unbounded::<String>();
             let links_task = cx.spawn_in(window, async move |this, cx| {
@@ -639,18 +818,13 @@ mod imp {
                 PageKind::Html => self.preview_source().to_string(),
                 PageKind::Pdf => String::new(),
             };
-            let state =
-                match PreviewWebView::new(kind, &root, &doc, &body, tx, links_task, window, cx) {
-                    Ok(view) => WebPreview::Ready(Rc::new(view)),
-                    Err(err) => {
-                        tracing::warn!(
-                            "[web-preview] {kind:?} 的 WebView 建立失败,改走回落: {err}"
-                        );
-                        WebPreview::Failed
-                    }
-                };
-            *self.web_preview.borrow_mut() = state;
-            cx.notify();
+            match PendingWebView::new(kind, &root, &doc, &body, tx, links_task) {
+                Ok(pending) => Some(pending),
+                Err(err) => {
+                    self.fail_web_preview(kind, &err, cx);
+                    None
+                }
+            }
         }
 
         /// WebView 里被拦下的导航 / 新窗口请求。同源的本地文件作为页签打开,
