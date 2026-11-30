@@ -21,6 +21,8 @@
 //! 里(`state.last_layout = …`),而本层是它的后一个兄弟、paint 在它之后 —— 读到的
 //! 就是这一帧的结果;放在 render / prepaint 里读会落后一帧,滚动时标记拖尾。
 //!
+//! 同一张 canvas 还画缩进参考线(VS Code 口径,口径与理由见 [`super::indent_guides`])。
+//!
 //! 竖条落在行号栏右侧那 10px 留白里(组件常量 `LINE_NUMBER_RIGHT_MARGIN`,折叠图标的
 //! 命中区止于正文左缘前 8px),离正文 3px,不盖行号也不盖折叠箭头。
 //!
@@ -61,6 +63,7 @@ use mt_ui::icons::{Geom, Ink, Shape, VectorIcon};
 use mt_ui::tooltip::TooltipExt as _;
 
 use super::git_blame::{AnnotationPaint, BlameDiffInput};
+use super::indent_guides::{IndentStyle, paint_indent_guides};
 use super::{DocumentSource, FileViewer, normalize_to_lf};
 use crate::i18n::{t, tr};
 use crate::popover_reveal::{Chrome, RevealState, ShadowMode, reveal_frame};
@@ -170,6 +173,8 @@ pub(super) struct EditorGeometry {
     pub input: Bounds<Pixels>,
     /// 正文左缘 = 行号栏右缘
     pub text_left: Pixels,
+    /// 第 0 列的左缘:带着横向滚动(滚过去后在 `text_left` 左边),缩进参考线按它定位
+    pub line_left: Pixels,
     pub line_height: Pixels,
     /// 可见行,按行号升序,不含折叠藏起来的行
     pub rows: Vec<RowSpan>,
@@ -183,6 +188,7 @@ pub(super) fn editor_geometry(state: &EditorState) -> Option<EditorGeometry> {
     let input = state.input_bounds();
     let rope = state.text();
     let mut gutter_width = None;
+    let mut line_left = None;
     let mut raw = Vec::with_capacity(range.len());
     for line in range {
         let start = rope.line_start_offset(line);
@@ -193,6 +199,7 @@ pub(super) fn editor_geometry(state: &EditorState) -> Option<EditorGeometry> {
         // 行首字符的 x = 文字区原点 + 行号栏宽(左对齐、首个视觉行没有悬挂缩进);
         // 文字区原点带着横向滚动,相减正好消掉
         gutter_width.get_or_insert(bounds.origin.x - text_bounds.origin.x);
+        line_left.get_or_insert(bounds.origin.x);
         raw.push(RowSpan {
             line,
             top: bounds.origin.y,
@@ -202,6 +209,7 @@ pub(super) fn editor_geometry(state: &EditorState) -> Option<EditorGeometry> {
     Some(EditorGeometry {
         input,
         text_left: input.origin.x + gutter_width?,
+        line_left: line_left?,
         line_height,
         rows: dedupe_hidden_rows(raw),
     })
@@ -1008,6 +1016,7 @@ impl FileViewer {
             active: popup.map(|p| p.hunk),
             active_anchor: popup.and_then(|p| p.anchor),
             annotations,
+            indent: self.indent_style,
         };
         div()
             .size_full()
@@ -1346,6 +1355,8 @@ struct OverlaySnapshot {
     active: Option<usize>,
     active_anchor: Option<Point<Pixels>>,
     annotations: Option<AnnotationPaint>,
+    /// 缩进参考线的口径(见 [`super::indent_guides`])
+    indent: IndentStyle,
 }
 
 /// 盖在编辑器(连同注解列)上的整幅 canvas:paint 阶段读编辑器这一帧的排版来画
@@ -1373,6 +1384,11 @@ fn paint_overlay(
     let Some(geom) = editor_geometry(snap.editor.read(cx)) else {
         return;
     };
+    // 缩进参考线最先画:它只在正文区,标记与注解都不在正文区,互不遮挡。本层在编辑器
+    // 之后 paint,所以线压在选区底色之上 —— 线只落在行首空白里,看不出来
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        paint_indent_guides(snap.editor.read(cx), &geom, snap.indent, window);
+    });
     let strip = Bounds::new(
         point(geom.text_left - px(STRIP_WIDTH), bounds.origin.y),
         size(px(STRIP_WIDTH), bounds.size.height),

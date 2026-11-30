@@ -9,7 +9,8 @@
 //! # 编辑器是 gpui-component 的 code editor,不是自绘
 //!
 //! `InputState::code_editor(lang)` 自带语法高亮 / 自动缩进 / 行号 / 缩进参考线 /
-//! Ctrl+F 面板(`searchable` 在 code_editor 模式下自动置真)。语言包由
+//! Ctrl+F 面板(`searchable` 在 code_editor 模式下自动置真)。缩进参考线例外:
+//! 自带的关掉,由 Git 标记层按 VS Code 口径自己画(见 [`indent_guides`])。语言包由
 //! `tree-sitter-languages` feature 提供(见 `crates/mt-app/Cargo.toml` 里那段注释):
 //! 不开只有 JSON,开了 30 种。扩展名 → 语言名的映射是 [`language_for`],
 //! 对照原版 `LanguageDescription.matchFilename` 覆盖的常见类型。
@@ -120,6 +121,7 @@ mod html_urls;
 mod http;
 mod image_view;
 mod images;
+mod indent_guides;
 mod markdown;
 mod mermaid;
 mod preview;
@@ -447,6 +449,8 @@ pub struct FileViewer {
     /// 「预览 ↔ 源码」来回切只是不画它,草稿与撤销栈都留着
     /// (原版 `className={preview ? 'hidden' : 'h-full'}`,只隐藏不卸载)。
     editor: Option<Entity<EditorState>>,
+    /// 缩进参考线的口径(缩进单位等),随编辑器一起在 [`Self::install_editor`] 里定。
+    indent_style: indent_guides::IndentStyle,
     /// 切到预览那一刻的草稿快照;`None` = 干净,预览直接用
     /// [`DocumentSession::disk`]。
     preview_draft: Option<String>,
@@ -601,6 +605,7 @@ impl FileViewer {
             doc: DocumentSession::new(),
             size_limit: mt_project::fs::MAX_FILE_VIEW_SIZE,
             editor: None,
+            indent_style: indent_guides::IndentStyle::default(),
             preview_draft: None,
             md_cache: RefCell::new(None),
             // overdraw 600px:视口上下各多量这么多,滚轮一格(3 行 ≈ 60px)乃至
@@ -918,10 +923,14 @@ impl FileViewer {
             let lang = language_for(&name);
             let wrap = should_wrap(&name);
             let tab_indented = self.doc.indents_with_tabs();
+            self.indent_style = indent_guides::IndentStyle::detect(&text, tab_indented, lang);
             let editor = cx.new(|cx| {
                 let state = EditorState::new(window, cx)
                     .language(lang)
                     .line_number(true)
+                    // 组件自带的缩进参考线关掉,改由标记层按 VS Code 口径画
+                    // (自带的步长取 tab_size、空行只看上一行,见 `indent_guides`)
+                    .indent_guides(false)
                     .soft_wrap(wrap)
                     .default_value(text.clone());
                 // Tab 缩进的文件:Tab 键一次缩 `TAB_WIDTH` 个空格,写回时正好折成一个 `\t`
