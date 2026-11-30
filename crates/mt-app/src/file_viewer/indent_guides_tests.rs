@@ -289,7 +289,11 @@ fn 线段_当前块那一截单独成段并加亮() {
     segs.sort_by(|a, b| a.0.total_cmp(&b.0));
     assert_eq!(
         segs,
-        vec![(40.0, 80.0, false), (80.0, 200.0, true), (200.0, 220.0, false)]
+        vec![
+            (40.0, 80.0, false),
+            (80.0, 200.0, true),
+            (200.0, 220.0, false)
+        ]
     );
 }
 

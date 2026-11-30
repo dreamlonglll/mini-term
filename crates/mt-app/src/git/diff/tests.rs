@@ -1018,7 +1018,11 @@ fn 行高对齐设备像素_吸附前后不变() {
 #[test]
 fn 行高对齐设备像素_125pct下不再按22摆() {
     let lh = snap_line_height(14.0, 1.25);
-    assert_eq!(device_snapped(22.0, 1.25), 21.6, "原先的行高在 125% 下被舍短");
+    assert_eq!(
+        device_snapped(22.0, 1.25),
+        21.6,
+        "原先的行高在 125% 下被舍短"
+    );
     assert!((lh * 1.25 - 28.0).abs() < 1e-4, "对齐到整 28dp:{lh}");
     assert!((device_snapped(lh, 1.25) - lh).abs() < 1e-5);
 }

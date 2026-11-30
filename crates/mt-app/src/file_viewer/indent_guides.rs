@@ -262,7 +262,11 @@ pub(super) fn active_guide(
         }
         distance += 1;
     }
-    Some(ActiveGuide { start, end, level: indent })
+    Some(ActiveGuide {
+        start,
+        end,
+        level: indent,
+    })
 }
 
 /// 画出来的一段参考线(窗口坐标)。
