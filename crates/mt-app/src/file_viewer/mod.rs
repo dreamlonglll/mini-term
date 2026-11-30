@@ -52,6 +52,10 @@
 //! 4. **Markdown 预览左侧有目录栏**(原版没有,对照 PDF 阅读器的目录):顶层标题
 //!    不少于两条时出现,点一条滚到那一节、当前一节随滚动高亮,工具栏「目录」开合
 //!    (所有页签共用、跨启动记住)。见 [`preview`] 的 `render_md_outline`。
+//! 5. **本地 Office 文档只读预览**(Windows,原版没有这一支):交给系统为该扩展名注册的
+//!    预览处理器(资源管理器预览窗格那一套,装了 Office 就是 Office 自己的渲染),见
+//!    [`shell_preview`]。与 PDF 一样不读成文本、工具栏常驻「使用默认工具打开」;没有
+//!    处理器、加载失败、远程文档时落到「使用默认工具打开 / 下载」。
 //!
 //! # 模块结构
 //!
@@ -69,6 +73,7 @@
 //! | [`sanitize`] | 不可信 Markdown(远程文档 / AI 会话正文)清洗 |
 //! | [`html_urls`] | 本地 HTML 的资源 URL 改写(简版渲染用) |
 //! | [`webview`] | 本地 HTML / PDF 的系统 WebView 预览:资源服务、导航处置 |
+//! | [`shell_preview`] | 本地 Office 文档的只读预览(Windows 预览处理器):专用 STA 线程、宿主窗口、收场 |
 //! | [`mermaid`] | Mermaid 图表后台渲染与资源释放 |
 //! | [`images`] | 查看器图片资源、进程级持有账本、看图页签换代去抖 |
 //! | [`image_view`] | 看图页签的缩放与平移:默认原始尺寸、滚轮 / 捏合缩放、拖动平移、工具栏缩放控件 |
@@ -120,6 +125,7 @@ mod mermaid;
 mod preview;
 mod reveal;
 mod sanitize;
+mod shell_preview;
 mod view_motion;
 mod webview;
 
@@ -140,8 +146,8 @@ use document::{
     RemoteSave, SaveStart,
 };
 use file_kind::{
-    file_name_of, is_html_file, is_image_file, is_markdown_file, is_pdf_file, is_plain_text_file,
-    same_path, should_wrap,
+    file_name_of, is_html_file, is_image_file, is_markdown_file, is_office_file, is_pdf_file,
+    is_plain_text_file, same_path, should_wrap,
 };
 use git_blame::Annotations;
 use git_gutter::{GitGutter, GitNextChange, GitPrevChange};
@@ -503,6 +509,9 @@ pub struct FileViewer {
     /// `RefCell` 的理由同 [`Self::md_cache`]:在 `&self` 的渲染途中排上建立任务。
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     web_preview: RefCell<webview::WebPreview>,
+    /// 本地 Office 文档的预览(Windows,见 [`shell_preview`])。第一次画到时才建,
+    /// 页签关掉随实体一起收场;盘上改了 / 换了路径整份重建。`RefCell` 的理由同上。
+    shell_preview: RefCell<shell_preview::ShellPreview>,
 
     preview: bool,
     /// 「预览 ↔ 源码」内容那条带的位置(0 = 预览在台上,1 = 源码在台上;见
@@ -614,6 +623,7 @@ impl FileViewer {
             outline_scroll: ScrollHandle::new(),
             outline_active: Cell::new(None),
             web_preview: RefCell::new(webview::WebPreview::Idle),
+            shell_preview: RefCell::new(shell_preview::ShellPreview::Idle),
             // 文件树打开 Markdown / HTML 时默认看渲染稿；内容搜索带行号时切到
             // 源码，否则命中光标虽然已经定位，用户看到的仍是无法对应行号的预览。
             preview: highlight.is_none(),
@@ -680,10 +690,16 @@ impl FileViewer {
         is_pdf_file(&self.path_str())
     }
 
-    /// 图片与 PDF:不读成文本,各有各的渲染分支,盘上改了按 [`Self::schedule_image_reload`]
-    /// 去抖后换代 / 重载。
+    /// Office 文档(见 [`shell_preview`])。只在 Windows 上算 —— 别的平台没有预览处理器,
+    /// 设了排障开关时同样不算:两种情况都照旧读盘、落到「二进制文件」那一页。
+    fn is_office(&self) -> bool {
+        cfg!(windows) && !shell_preview::disabled() && is_office_file(&self.path_str())
+    }
+
+    /// 图片、PDF 与 Office 文档:不读成文本,各有各的渲染分支,盘上改了按
+    /// [`Self::schedule_image_reload`] 去抖后换代 / 重载。
     fn is_media(&self) -> bool {
-        self.is_img() || self.is_pdf()
+        self.is_img() || self.is_pdf() || self.is_office()
     }
 
     fn renders_local_image(&self) -> bool {
@@ -1037,10 +1053,12 @@ impl FileViewer {
         if matches!(*self.web_preview.borrow(), webview::WebPreview::Ready(_)) {
             *self.web_preview.borrow_mut() = webview::WebPreview::Idle;
         }
+        // Office 预览同理:处理器是按旧路径的内容初始化的
+        self.reset_shell_preview(true);
         // 目录监听挪到新的父目录(远程文档不挂监听)
         let _ = self.rewatch();
         if self.is_media() {
-            // 看图 / PDF 不读成文本:下一帧按新路径取图 / 建 WebView
+            // 看图 / PDF / Office 不读成文本:下一帧按新路径取图 / 建 WebView / 建预览
             cx.notify();
             return;
         }
@@ -1243,6 +1261,9 @@ impl FileViewer {
     ///
     /// PDF 页签(LaTeX / 导出工具反复重写同一个文件)同一套去抖,到点让 WebView
     /// 重新载入;读到半截时阅读器报一次错,写完那一下的事件同样再载一次。
+    ///
+    /// Office 页签(在 Word 里改完保存)同样去抖,到点整份重建预览;处理器读到半截报
+    /// 「加载失败」的话,写完那一下的事件会再建一次。
     fn schedule_image_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ticket = self.image_reload.bump();
         self._image_reload_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1251,7 +1272,10 @@ impl FileViewer {
                 if !view.image_reload.is_current(ticket) {
                     return;
                 }
-                if view.is_pdf() {
+                if view.is_office() {
+                    view.reset_shell_preview(false);
+                    cx.notify();
+                } else if view.is_pdf() {
                     #[cfg(any(windows, target_os = "macos"))]
                     view.reload_web_preview();
                 } else {
@@ -1616,7 +1640,8 @@ impl FileViewer {
         let name = self.file_name();
         let path = self.path_str();
         let is_html = !self.source.is_remote() && is_html_file(&path);
-        let is_local_pdf = !self.source.is_remote() && is_pdf_file(&path);
+        // PDF 与 Office 文档常驻「使用默认工具打开」(内嵌的都是只读预览)
+        let opens_externally = !self.source.is_remote() && (is_pdf_file(&path) || self.is_office());
         // 「目录」开关只在 markdown 预览态、且标题够数时出现
         let outline_toggle = self.has_preview_toggle()
             && self.preview
@@ -1729,9 +1754,9 @@ impl FileViewer {
                             )),
                         )
                     })
-                    // PDF 常驻「使用默认工具打开」:要批注、填表、打印排版时交给
-                    // 专门的阅读器
-                    .when(is_local_pdf, |el| {
+                    // PDF / Office 常驻「使用默认工具打开」:要批注、填表、编辑、
+                    // 打印排版时交给专门的程序
+                    .when(opens_externally, |el| {
                         el.child(
                             toolbar_outline_button(
                                 "file-viewer-open-default",
@@ -2432,9 +2457,12 @@ impl FileViewer {
     }
 
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        // 先于 `branch_of`:PDF 不读盘,`result` 永远是空的,落进去只会一直「加载中」
+        // 先于 `branch_of`:PDF / Office 不读盘,`result` 永远是空的,落进去只会一直「加载中」
         if self.is_pdf() {
             return self.render_pdf(window, cx);
+        }
+        if self.is_office() {
+            return self.render_office(window, cx);
         }
         match branch_of(
             self.is_img(),

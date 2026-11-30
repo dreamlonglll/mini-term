@@ -21,6 +21,19 @@ fn 文件类型三条判定与原版正则同口径() {
     assert!(is_pdf_file("D:\\docs\\手册.pdf") && is_pdf_file("/x/a.PDF"));
     assert!(!is_pdf_file("a.pdf.bak") && !is_pdf_file("pdf"));
 
+    assert!(is_office_file("D:\\docs\\周报.DOCX") && is_office_file("/x/a.xlsx"));
+    assert!(is_office_file("a.pptx") && is_office_file("a.doc") && is_office_file("a.vsdx"));
+    assert!(is_office_file("a.odt") && is_office_file("a.xlsb"));
+    assert!(
+        !is_office_file("a.docm") && !is_office_file("a.xlsm") && !is_office_file("a.pptm"),
+        "含宏的格式 Office 不给预览"
+    );
+    assert!(
+        !is_office_file("a.rtf") && !is_office_file("a.csv"),
+        "文本格式留给编辑器"
+    );
+    assert!(!is_office_file("a.docx.bak") && !is_office_file("docx"));
+
     // 折行只给散文类(CodeEditor.tsx:203-206)
     assert!(should_wrap("a.md") && should_wrap("a.txt"));
     assert!(!should_wrap("a.rs") && !should_wrap("a.json"));

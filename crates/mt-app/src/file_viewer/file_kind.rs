@@ -50,6 +50,21 @@ pub(super) fn is_plain_text_file(path: &str) -> bool {
     })
 }
 
+/// Office 文档的扩展名:Office 注册了预览处理器的那些(Word / Excel / PowerPoint / Visio,
+/// 外加它们能打开的 OpenDocument)。含宏的 `docm` / `xlsm` / `pptm` 等 Office 刻意不给预览,
+/// 不在名单里,照旧是「二进制文件」那一页。`rtf` 是文本,留给编辑器。名单里每一项在
+/// `shell_preview::header_matches` 里都要有文件头规则(有单测对账)。
+pub(super) const OFFICE_EXTENSIONS: &[&str] = &[
+    "doc", "docx", "dot", "dotx", "xls", "xlsx", "xlsb", "xlt", "xltx", "ppt", "pptx", "pps",
+    "ppsx", "pot", "potx", "vsd", "vsdx", "vsdm", "odt", "ods", "odp",
+];
+
+/// Office 文档:Windows 上交给系统为该扩展名注册的预览处理器(见 [`super::shell_preview`]),
+/// 原版没有这一支。
+pub(super) fn is_office_file(path: &str) -> bool {
+    has_ext(path, OFFICE_EXTENSIONS)
+}
+
 /// 散文类文件折行,代码不折(`CodeEditor.tsx:203-206` 的 `shouldWrap`)。
 pub(super) fn should_wrap(path: &str) -> bool {
     has_ext(path, &["md", "markdown", "mkd", "mdx", "txt"])

@@ -412,7 +412,9 @@ mod imp {
 
         /// 重新载入文档(PDF 在盘上被改写了)。
         pub(in crate::file_viewer) fn reload(&self) {
-            let _ = self.hosted.webview().load_url(&self.doc_url);
+            if let Some(webview) = self.hosted.webview() {
+                let _ = webview.load_url(&self.doc_url);
+            }
         }
 
         /// 预览源码变了(保存、外部改动、切预览时的草稿快照)就重新载入文档。
