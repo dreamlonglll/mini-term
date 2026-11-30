@@ -11,6 +11,8 @@ export const diffModal = {
     tabStaged: "已暂存",
     tabUnstaged: "未暂存",
     tabWorking: "工作区",
+    dockOpenInTab: "在页签中打开",
+    dockClose: "关闭（Esc）",
   },
   en: {
     sideBySide: "Side by side",
@@ -24,5 +26,7 @@ export const diffModal = {
     tabStaged: "Staged",
     tabUnstaged: "Unstaged",
     tabWorking: "Working tree",
+    dockOpenInTab: "Open in tab",
+    dockClose: "Close (Esc)",
   },
 } as const;

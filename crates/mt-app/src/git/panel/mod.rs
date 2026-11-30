@@ -794,6 +794,14 @@ impl GitPanel {
         shown.then(|| self.detail_pane.clone())
     }
 
+    /// 提交详情栏此刻对着的那个提交:栏在画(口径同 [`Self::detail_pane`])且是单选时才有。
+    /// Workspace 拿它判 Git diff 吸附栏里的提交文件该不该关 —— 详情栏没了或换了提交就关
+    /// (见 `git_diff::dock`)。
+    pub fn detail_commit(&self, cx: &App) -> Option<String> {
+        self.detail_pane(cx)?;
+        self.history.read(cx).detail_commit().map(str::to_string)
+    }
+
     /// pty-output 嗅探的节拍。100ms 一拍:抽干旁路 → 命中按 [`PtyRoute`] 分流(监听挂着就
     /// 只叫它比签名;否则通知两个子面板,**各自** 500ms 去抖,原版是两个独立定时器)。
     /// 同一拍顺带问一声 `.git` / 工作区监听有没有攒够一批安静下来的变化。
@@ -1241,6 +1249,9 @@ impl GitPanel {
         self.selected_repo = path;
         // 换仓库:分支清空、viewBranch 复位、元数据清掉
         self.reset_repo_state();
+        // Git diff 吸附栏里那份属于旧仓库(更改列表的文件,或旧仓库某个提交里的文件),
+        // 更改列表 / 详情栏都换成了新仓库的,留着它就对不上了
+        crate::git::diff::close_dock(cx);
         if let Some(project) = self.project_context.as_ref().map(GitContext::key) {
             REPO_CACHE.with(|c| {
                 c.borrow_mut()

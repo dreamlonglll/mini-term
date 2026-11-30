@@ -342,8 +342,12 @@ use mt_i18n::{
 /// `diffModal.tooLarge`、`commitDiff.tooLarge` 改为带 `{limit}` 占位，条数不变）。
 /// 2081 → 2083：Office 文档走系统预览处理器做只读预览，没有处理器 / 加载失败时的回落提示
 /// （`fileViewer.{officePreviewUnavailable,officePreviewFailed}`）。
+/// 2083 → 2084：快捷键表新增「开合 Git 变更面板」（Ctrl+Shift+G）的描述
+/// （`settings.shortcuts.toggleGit`）。
+/// 2084 → 2086：Git 抽屉最左边的 diff 吸附栏，标题栏两颗按钮的提示
+/// （`diffModal.{dockOpenInTab,dockClose}`）。
 const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2083;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2086;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

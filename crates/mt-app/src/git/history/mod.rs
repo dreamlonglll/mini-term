@@ -3,12 +3,16 @@
 //! 见 [`detail`])、键盘导航、过滤栏、标签胶囊、右键改写操作(见 [`actions`])、多选提交
 //! 合并查看改动(见下)。
 //!
+//! 单击、双击、Enter 都只选中并打开提交详情,**不开 diff**(用户定的口径:点提交历史只看
+//! 详情,点详情里的文件才看 diff,开在 Git diff 吸附栏里,见 `git_diff::dock`)。整个提交 /
+//! 一组提交的 diff 页签走右键「查看变更」或详情栏标题条的按钮。
+//!
 //! # 多选(issue #84)
 //!
 //! 选择模型见 [`selection`]:单击单选、Ctrl/Cmd 单击切换、Shift 单击连选、Ctrl/Cmd+Shift
 //! 单击并入一段,Shift+↑/↓ 从锚点扩展 / 收缩;键盘移动、滚动跟随、触底预取都按「当前行」。
-//! 选中两个及以上时:详情区换成「已选 N 个提交」+ 这些提交**合并后**的改动文件;Enter /
-//! 右键「查看变更」打开合并 diff(`git_diff::open_combined_diff_loading`);Ctrl/Cmd+C 与右键
+//! 选中两个及以上时:详情区换成「已选 N 个提交」+ 这些提交**合并后**的改动文件;右键
+//! 「查看变更」打开合并 diff(`git_diff::open_combined_diff_loading`);Ctrl/Cmd+C 与右键
 //! 复制全部选中提交的哈希(列表顺序、换行分隔)。右键点在多选之内保持选择、弹精简菜单
 //! (单提交专属的改写类操作不出现);点在选择之外先单选它,菜单照旧。
 //!
@@ -1276,16 +1280,11 @@ impl GitHistoryContent {
             cx.propagate();
             return;
         }
-        if self.selection.len() >= 2 {
-            self.view_selected_combined(None, window, cx);
-            return;
-        }
-        let index = self
-            .selection
-            .single()
-            .and_then(|hash| self.commits.iter().position(|c| c.hash == hash));
-        if let Some(index) = index {
-            self.view_commit(index, window, cx);
+        // 与单击同一口径:只打开(Esc 关过的就重新打开)提交详情,不开 diff 页签 —— 看 diff
+        // 点详情里的文件(双击处的注释)
+        if !self.selection.is_empty() {
+            self.detail.open = true;
+            self.selection_changed(cx);
         }
     }
 
@@ -1340,7 +1339,8 @@ impl GitHistoryContent {
 
     // ── 打开 diff ─────────────────────────────────────────
 
-    /// 双击行 / Enter / 右键「查看变更」:先取文件列表,再开提交 diff 页签(已开着就切过去)。
+    /// 合并查看只剩一个提交时(见 [`Self::view_selected_combined`]):先取文件列表,再开提交
+    /// diff 页签(已开着就切过去)。双击行 / Enter 不再走这里,只打开提交详情(见行的 on_click)。
     fn view_commit(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(commit) = self.commits.get(index) else {
             return;
@@ -2155,13 +2155,11 @@ impl GitHistoryContent {
                 toggle: modifiers.secondary(cx),
                 range: modifiers.shift,
             };
-            // ⚠️ 双击打开 diff(`GitHistoryContent.tsx:105`);单击 = 选中(带修饰键的单击
-            // 是切换 / 连选,双击也只按选择处理)
-            if mods == ClickMods::default() && event.click_count() >= 2 {
-                this.view_commit(index, window, cx);
-            } else {
-                this.click_commit(index, mods, cx);
-            }
+            // 单击 = 选中并打开提交详情(带修饰键的单击是切换 / 连选)。双击也只是这样 ——
+            // 原版双击开提交 diff(`GitHistoryContent.tsx:105`),用户要求点提交历史只看详情、
+            // 点详情里的文件才看 diff(开在 Git diff 吸附栏里)。要整个提交的 diff 页签走右键
+            // 「查看变更」或详情栏标题条的「在提交 diff 中查看」
+            this.click_commit(index, mods, cx);
         }))
         .on_mouse_down(
             MouseButton::Right,

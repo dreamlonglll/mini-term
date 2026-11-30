@@ -456,7 +456,7 @@ impl GitChanges {
         );
     }
 
-    /// diff 页签里能前后换的文件序列:某个分组的显示顺序(`order`,取自派生模型)。
+    /// diff 吸附栏 / 页签里能前后换的文件序列:某个分组的显示顺序(`order`,取自派生模型)。
     pub(super) fn diff_files(&self, order: &[usize], area: Area) -> Vec<git_diff::DiffFile> {
         order.iter().map(|&i| self.diff_file(i, area)).collect()
     }
@@ -488,9 +488,10 @@ impl GitChanges {
         }
     }
 
-    /// 打开某一行的 diff 页签(已开着就切过去),文件序列 = 它所在分组的显示顺序(页签里
-    /// Alt+←/→ 前后换)。焦点随之交给 diff 页签(口径见 `git_diff::tab` 模块注释「焦点」)。
-    /// 按块操作之后序列跟着重载过的列表走(取消暂存最后一块,文件就离开了「已暂存」)。
+    /// 在 Git 抽屉左侧的吸附栏里看某一行的 diff(栏已经开着就原地换内容,见 `git_diff::dock`),
+    /// 文件序列 = 它所在分组的显示顺序(栏里 Alt+←/→ 前后换)。焦点随之交给吸附栏(口径见
+    /// `git_diff::dock` 模块注释「焦点」)。按块操作之后序列跟着重载过的列表走(取消暂存最后
+    /// 一块,文件就离开了「已暂存」);栏上的「在页签中打开」带着同样的序列与回调开页签。
     pub(super) fn view_diff(
         &self,
         index: usize,
@@ -506,7 +507,7 @@ impl GitChanges {
         let order = model.order(area);
         let files = self.diff_files(order, area);
         let current = order.iter().position(|&i| i == index).unwrap_or(0);
-        git_diff::open_file_diff_with(self.store.clone(), repo, files, current, hooks, window, cx);
+        git_diff::dock_file_diff(self.store.clone(), repo, files, current, hooks, window, cx);
     }
 
     /// Both consumers stay attached to the captured backend, never its path alone.
@@ -548,7 +549,7 @@ impl GitChanges {
         }
     }
 
-    /// diff 页签里换了文件:列表的选中项跟过去(并滚进视野),回到列表时停在看到的那个。
+    /// diff 吸附栏 / 页签里换了文件:列表的选中项跟过去(并滚进视野),回到列表时停在看到的那个。
     pub(super) fn follow_diff(&mut self, area: Area, path: &str, cx: &mut Context<Self>) {
         let Some(index) = self
             .changes

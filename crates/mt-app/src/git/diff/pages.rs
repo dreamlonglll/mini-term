@@ -5,6 +5,9 @@
 //! (`modal_size`)、没有 ✕(关页签走页签条上的 × / 中键 / Ctrl+W),工具栏最右端换成「刷新」
 //! (见 [`ToolbarTail`])。焦点容器与 key context 挂在每页的根上(页签把焦点句柄交给它),
 //! F7 / Shift+F7 / Alt+←/→ / ↑/↓ / Ctrl+C/A 与弹窗时一样;Esc 只清行勾选,没有勾选就放行。
+//!
+//! [`FilePage`] 还原样装进 Git diff 吸附栏(更改列表那一形态,见 `dock`):宿主换了,焦点句柄与
+//! 「刷新」由吸附栏给,其余一字不改。
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -35,7 +38,8 @@ use crate::store::AppStore;
 use crate::ui;
 
 /// 页签顶部的工具栏行(高 [`TOOLBAR_H`]、左右 16、底边一条细线):左半抬头、右半控件。
-fn toolbar_row() -> Div {
+/// 吸附栏的提交文件形态也用它(见 `dock`)。
+pub(super) fn toolbar_row() -> Div {
     div()
         .flex()
         .items_center()
@@ -50,7 +54,7 @@ fn toolbar_row() -> Div {
 
 /// 正文外框:吃满剩下的高度;底色是不透明的 `bg_base` —— 钉在左缘的行号列靠同一种底色
 /// 盖住从它底下滚过去的字(见 `pinned`)。
-fn body_frame(body: AnyElement) -> Div {
+pub(super) fn body_frame(body: AnyElement) -> Div {
     div()
         .flex_1()
         .min_h(px(0.0))

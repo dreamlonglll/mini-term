@@ -415,6 +415,7 @@ const DYNAMIC_KEYS: &[&str] = &[
     "settings.shortcuts.tabsSplits",
     "settings.shortcuts.terminalOps",
     "settings.shortcuts.terminalSearch",
+    "settings.shortcuts.toggleGit",
     "settings.shortcuts.toggleGlobalSearch",
     "settings.shortcuts.toggleMaximize",
     "settings.shortcuts.toggleSessions",

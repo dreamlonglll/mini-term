@@ -258,6 +258,20 @@ impl Workspace {
         self.toggle_drawer(DrawerPanel::Sessions, cx);
     }
 
+    /// Ctrl+Shift+G:与边条 Git 按钮同一个开关 —— Git 页开着就收起,收着或开着会话页
+    /// 就换到 Git 页。
+    pub(super) fn on_toggle_git(
+        &mut self,
+        _: &ToggleGit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if yields_to_overlay(window, cx) {
+            return;
+        }
+        self.toggle_drawer(DrawerPanel::Git, cx);
+    }
+
     /// 边条两颗按钮用的开关:相同则收起,否则换过去
     /// (`store.ts:686` 的 `toggleRightDrawer`)。
     pub(super) fn toggle_drawer(&mut self, panel: DrawerPanel, cx: &mut Context<Self>) {
@@ -317,8 +331,13 @@ impl Workspace {
                 self.drawer_presence.hide(now);
                 self.drawer_drag = None;
                 self.detail_drag = None;
-                // 整层抽屉收起时把详情栏当前开合进度定格为刚体,随抽屉一并滑出视口右缘;
-                // 关动画模式立即卸载,零残留。
+                // Git diff 吸附栏不跨抽屉开合:整个抽屉收起就关(见 `git_diff::dock`),栏随抽屉
+                // 一起滑出视口右缘(下面那段定格),重新打开抽屉时不再回来
+                self.diff_dock.update(cx, |slot, cx| {
+                    slot.close(cx);
+                });
+                // 整层抽屉收起时把详情栏(连同吸附栏)当前开合进度定格为刚体,随抽屉一并滑出
+                // 视口右缘;关动画模式立即卸载,零残留。
                 if !self.drawer_presence.mounted_at(now) {
                     self.drawer_last_panel = None;
                     self.detail_last = None;
@@ -326,9 +345,20 @@ impl Workspace {
                         mt_ui::motion::OVERLAY_IN,
                         mt_ui::motion::OVERLAY_OUT,
                     );
-                } else if self.detail_last.is_some() {
-                    let frozen = self.detail_presence.value_at(now);
-                    self.detail_presence.retarget(frozen, now, false);
+                    self.dock_last = None;
+                    self.dock_presence = overlay_motion::Presence::hidden(
+                        mt_ui::motion::OVERLAY_IN,
+                        mt_ui::motion::OVERLAY_OUT,
+                    );
+                } else {
+                    if self.detail_last.is_some() {
+                        let frozen = self.detail_presence.value_at(now);
+                        self.detail_presence.retarget(frozen, now, false);
+                    }
+                    if self.dock_last.is_some() {
+                        let frozen = self.dock_presence.value_at(now);
+                        self.dock_presence.retarget(frozen, now, false);
+                    }
                 }
             }
             (None, None) => {}

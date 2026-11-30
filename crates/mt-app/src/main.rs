@@ -172,6 +172,8 @@ actions!(
         OpenTerminalSettings,
         /// 开合 AI 历史面板(Ctrl+Shift+A)
         ToggleSessions,
+        /// 开合 Git 变更面板(Ctrl+Shift+G)
+        ToggleGit,
         /// 开合用量统计面板(Ctrl+Shift+U)
         ToggleUsage,
         /// 跳到下一件待办(Ctrl+Shift+J)

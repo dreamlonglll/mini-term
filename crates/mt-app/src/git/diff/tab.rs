@@ -35,9 +35,9 @@
 //!
 //! 打开 / 切到 diff 页签时焦点交给页签([`DiffTab::on_activated`],与文件页签同一套判据:
 //! 是活动页、没有弹窗、覆盖物栈不挡)。F7、Alt+←/→、↑/↓、Ctrl/Cmd+C/A 的 key context 都挂在
-//! 页签的根上。从更改列表双击 / Enter 打开时焦点也过来 —— 与 IDEA 一样:打开之后在 diff 里
-//! 用 Alt+←/→ 逐个文件往下看、F7 跳改动,列表的选中项跟着走(`on_switch`);要回列表点一下
-//! 即可。
+//! 页签的根上。更改列表双击 / Enter 如今开的是 Git 抽屉左侧的吸附栏(见 `dock`),焦点照样
+//! 交过去 —— 与 IDEA 一样:打开之后在 diff 里用 Alt+←/→ 逐个文件往下看、F7 跳改动,列表的
+//! 选中项跟着走(`on_switch`);栏上的「在页签中打开」用同样的文件序列与回调开到这里。
 //!
 //! # 防陈旧
 //!
@@ -50,6 +50,7 @@
 //! - 提交 / 合并变更的内容不会变,只在点刷新时重取;
 //! - 眼前这一页还接更改列表的取数落地([`notify_repo_changed`]):在 Git 抽屉里暂存 / 丢弃 /
 //!   提交、终端里跑 git 命令之后,挤在旁边的那页 diff 当场跟上;不在眼前的页签等切回来再取。
+//!   吸附栏开着就一定在眼前,同一条通知也叫它跟上(见 `dock`)。
 
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -191,6 +192,24 @@ impl DiffKey {
     }
 }
 
+/// 单文件 diff(仓库 `context` 里的 `path`,侧别 `side`,属于项目 `project_id`)落不落在变了的
+/// 仓库 `repo` 里 —— 与 [`DiffKey::follows_repo`] 同一口径(后端、项目、路径前缀都对得上)。
+/// 吸附栏没有页签身份,拿它判要不要跟着重取(见 `dock`)。
+pub(super) fn file_follows_repo(
+    project_id: &str,
+    context: &GitContext,
+    path: &str,
+    side: DiffSide,
+    repo: &GitContext,
+) -> bool {
+    DiffKey {
+        project_id: project_id.to_string(),
+        backend: backend_key(context),
+        target: DiffTarget::file_on(context, path, side),
+    }
+    .follows_repo(repo)
+}
+
 fn backend_key(context: &GitContext) -> String {
     context.with_path("").key()
 }
@@ -302,7 +321,8 @@ fn file_tab_tip(repo: &str, path: &str, side: DiffSide) -> String {
     format!("{}\n{}", display_path(repo, path), side_label(side))
 }
 
-fn file_tab_tip_on(repo: &GitContext, path: &str, side: DiffSide) -> String {
+/// 同 [`file_tab_tip`],远程仓库按 POSIX 拼(吸附栏标题的悬停提示也用它,见 `dock`)。
+pub(super) fn file_tab_tip_on(repo: &GitContext, path: &str, side: DiffSide) -> String {
     if repo.is_remote() {
         format!(
             "{}/{}\n{}",
@@ -315,7 +335,8 @@ fn file_tab_tip_on(repo: &GitContext, path: &str, side: DiffSide) -> String {
     }
 }
 
-fn file_tab_title_on(repo: &GitContext, path: &str, side: DiffSide) -> String {
+/// 同 [`file_tab_title`],远程仓库按 POSIX 取文件名(吸附栏标题也用它,见 `dock`)。
+pub(super) fn file_tab_title_on(repo: &GitContext, path: &str, side: DiffSide) -> String {
     if repo.is_remote() {
         tr!(
             "diffModal",
@@ -328,8 +349,8 @@ fn file_tab_title_on(repo: &GitContext, path: &str, side: DiffSide) -> String {
     }
 }
 
-/// 提交 diff:「提交 abc1234 修复登录页」。
-fn commit_tab_title(hash: &str, message: &str) -> String {
+/// 提交 diff:「提交 abc1234 修复登录页」(吸附栏的提交文件形态同一个标题,见 `dock`)。
+pub(super) fn commit_tab_title(hash: &str, message: &str) -> String {
     tr!(
         "commitDiff",
         "tabTitle",
@@ -339,7 +360,7 @@ fn commit_tab_title(hash: &str, message: &str) -> String {
 }
 
 /// 提交 diff 的悬停提示:完整的提交信息 + 完整哈希。
-fn commit_tab_tip(hash: &str, message: &str) -> String {
+pub(super) fn commit_tab_tip(hash: &str, message: &str) -> String {
     format!("{}\n{hash}", message.trim_end())
 }
 
@@ -599,6 +620,8 @@ fn open_tab_in(
             },
         };
         if foreground {
+            // 吸附栏从活动栏一直盖到详情栏,页签切到它底下等于没开:先收起来(见 `dock`)
+            super::dock::close(cx);
             workbench_area::show_diff_tab(tab, window, cx);
         } else {
             workbench_area::add_diff_tab(tab, cx);
@@ -672,8 +695,10 @@ pub fn open_file_diff_with(
 /// 后台取某个提交的改动文件,回来再打开它的多文件 diff 页签(`initial` = 先选中哪个文件)。
 /// 这个提交已经开着就直接切过去(带着 `initial` 的在左栏选中它),不再取一遍。
 ///
-/// 历史区(双击 / 详情区点文件)、推送对话框的待推送提交、单文件历史「在完整提交 diff
-/// 中查看」、文件页注解列点提交,四处同一条路。取文件失败弹可选中复制的详情框
+/// 历史区(右键「查看变更」/ 详情栏标题条的「在提交 diff 中查看」/「还有 N 个文件」;双击 /
+/// Enter 只开提交详情;详情栏里点文件开的是吸附栏,见 `dock`,栏上的「在页签中打开」再走这里)、
+/// 推送对话框的待推送提交、单文件历史
+/// 「在完整提交 diff 中查看」、文件页注解列点提交,都是同一条路。取文件失败弹可选中复制的详情框
 /// ([`git_ui::show_git_error`]:多行原文,toast 装不下)。
 ///
 /// 返回的任务在页签开出来(或失败框弹出)之后结束,要「打开中」防连点的调用方可以等它,
@@ -892,6 +917,7 @@ fn begin_files_tab(
         tab.update(cx, |tab, cx| tab.select_path(path, cx));
     }
     if AppStore::global(cx).read(cx).active_project_id.as_deref() == Some(key.project_id()) {
+        super::dock::close(cx);
         workbench_area::show_diff_tab(tab, window, cx);
     }
     None
@@ -1017,7 +1043,8 @@ impl DiffTab {
 
 /// 仓库 `repo` 里有东西变了(更改列表的取数落地了:Git 抽屉里暂存 / 丢弃 / 提交、监听到
 /// 工作区或 `.git` 变化、终端里跑了 git 命令)。眼前那一页 diff 在这个仓库里就当场静默重取,
-/// 其余等切回来再取。调用方要保证此刻没借着任何 diff 页签(更改列表是延到更新之后调的)。
+/// 其余等切回来再取;开着的吸附栏同样跟上(见 `dock`)。调用方要保证此刻没借着任何 diff 页签
+/// 或吸附栏(更改列表是延到更新之后调的)。
 pub fn notify_repo_changed(repo: &GitContext, cx: &mut App) {
     if repo.path().is_empty() {
         return;
@@ -1025,6 +1052,7 @@ pub fn notify_repo_changed(repo: &GitContext, cx: &mut App) {
     for tab in workbench_area::diff_tabs(cx) {
         tab.update(cx, |tab, cx| tab.on_repo_changed(repo, cx));
     }
+    super::dock::notify_repo_changed(repo, cx);
 }
 
 #[cfg(test)]

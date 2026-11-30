@@ -162,8 +162,8 @@ pub(super) fn file_row_of(files: &[ModalFile], tree: bool, ix: usize) -> Option<
 /// 左栏 ↑ / ↓ 换到哪个文件:眼下**看得见**的行里,选中那一行的上一个 / 下一个文件行(目录
 /// 行跳过,收起的目录里的不算;到头停住、不绕回)。选中的文件藏在收起的目录里时 ↓ 落到
 /// 第一个、↑ 落到最后一个(与「更改」列表的 ↑↓ 同一口径)。返回 `(文件下标, 行号)`;
-/// 没得换(到头了、一个文件行都没有)是 `None`。
-pub(super) fn step_file(
+/// 没得换(到头了、一个文件行都没有)是 `None`。提交详情栏给吸附栏换文件也走它(见 `dock`)。
+pub(crate) fn step_file(
     rows: &[ChangeTreeRow],
     selected: usize,
     delta: isize,
@@ -387,10 +387,10 @@ pub(super) fn load_diff_with(
     .detach();
 }
 
-// ─── 嵌入式单文件提交 diff(单文件历史页签 / 贮藏弹窗用) ──────
+// ─── 嵌入式单文件提交 diff(单文件历史页签 / 贮藏弹窗 / 吸附栏用) ──────
 
 /// 「某个提交里的某一个文件」的 diff 面板,给别的视图嵌进去用(单文件历史页签的右栏、
-/// 贮藏弹窗的右栏)。
+/// 贮藏弹窗的右栏、Git diff 吸附栏的提交文件形态)。
 ///
 /// 只是把提交 diff 右栏那一套(状态 + 取数 + 正文 + 右上角工具组)包了一层,行为与那边
 /// 一致;文案沿用 `commitDiff` 命名空间。
@@ -428,6 +428,27 @@ impl CommitFileDiffPane {
             path,
             old_path,
             Fetch::Fresh,
+            cx,
+        );
+    }
+
+    /// 原地静默重取眼下这一份(见 [`Fetch::Refresh`]):提交的内容不会变,只为出错之后重试
+    /// 一次;拿回来的与屏幕上一样就什么都不动。参数同 [`Self::load`](必须是眼下这一份)。
+    pub(crate) fn refresh(
+        &self,
+        repo_path: &GitContext,
+        commit_hash: &str,
+        path: &str,
+        old_path: Option<String>,
+        cx: &mut App,
+    ) {
+        load_commit_file_at(
+            &self.state,
+            repo_path,
+            commit_hash,
+            path,
+            old_path,
+            Fetch::Refresh,
             cx,
         );
     }

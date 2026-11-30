@@ -397,16 +397,23 @@ impl Workspace {
             })
     }
 
-    /// 右侧悬浮抽屉(Sessions ⇄ Git)及其左侧的提交详情栏。
+    /// 右侧悬浮抽屉(Sessions ⇄ Git),连同它左侧的提交详情栏与 Git diff 吸附栏。
+    ///
+    /// 返回 `(抽屉层, 吸附栏层)`。详情栏是抽屉层的子节点;吸附栏单独一层,由 body 排在活动栏
+    /// **之前**画 —— 它从活动栏右缘一直铺到详情栏,排在活动栏后面的话会把活动栏按钮往右伸的
+    /// 标签盖住。它的 `right` 按抽屉这一帧的位移现算,与抽屉、详情栏一起滑进滑出。
     fn render_right_drawer(
         &mut self,
         drawer_panel: Option<DrawerPanel>,
         drawer_width: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    ) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>) {
         let drawer_swap = self.drawer_swap.frame(window);
-        let drawer_layer = drawer_panel.map(|panel| {
+        let Some(panel) = drawer_panel else {
+            return (None, None);
+        };
+        let (drawer_layer, dock_layer) = {
             let drawer_open = self.right_drawer.is_some();
             let leaving = !drawer_open;
             let width = drawer_width as f32;
@@ -447,9 +454,31 @@ impl Workspace {
                 )
                 .into_any_element()
             });
-            let right_offset = drawer_slide_right(width, detail_visible_w, drawer_progress);
+            // 再往左是 Git diff 吸附栏(开着或正在退场时):宽度按详情栏此刻露出来的左缘现算,
+            // 露出来的那截也要算进抽屉整层滑出的路程里。整个抽屉退场时同详情栏一样定格、禁交互
+            let mut dock_visible_w = 0.0f32;
+            let dock_frame = self.dock_last.clone().map(|dock| {
+                let dock_progress = self.dock_presence.drive(window);
+                let viewport_w = f32::from(window.viewport_size().width);
+                let dock_w = dock_layer_width(viewport_w, width, detail_visible_w);
+                dock_visible_w = dock_w * dock_progress.clamp(0.0, 1.0);
+                (dock, dock_w, dock_progress)
+            });
+            let right_offset =
+                drawer_slide_right(width, detail_visible_w, dock_visible_w, drawer_progress);
+            let dock_layer = dock_frame.map(|(dock, dock_w, dock_progress)| {
+                let dock_interactive = drawer_open && self.dock_presence.target_open();
+                self.render_diff_dock_layer(
+                    dock,
+                    right_offset + width + detail_visible_w,
+                    dock_w,
+                    dock_progress,
+                    dock_interactive,
+                )
+                .into_any_element()
+            });
 
-            div()
+            let drawer = div()
                 .absolute()
                 .top_0()
                 .right(px(right_offset))
@@ -511,10 +540,11 @@ impl Workspace {
                     // 退场途中盖住抽屉本体,阻止误点标题栏按钮 / 列表项 / 拖拽手柄
                     el.child(div().absolute().inset_0().occlude())
                 })
-                .children(detail_layer)
-        });
+                .children(detail_layer);
+            (drawer.into_any_element(), dock_layer)
+        };
 
-        drawer_layer.map(IntoElement::into_any_element)
+        (Some(drawer_layer), dock_layer)
     }
 
     /// 用量统计全屏 Modal 浮层。
@@ -751,11 +781,16 @@ impl Render for Workspace {
             .unwrap_or(drawer_width)
             .min(drawer_max_width(viewport_w));
         let now = std::time::Instant::now();
-        // 抽屉退场播完后回收旧面板与提交详情栏引用
+        // 抽屉退场播完后回收旧面板、提交详情栏与吸附栏引用
         if self.right_drawer.is_none() && !self.drawer_presence.mounted_at(now) {
             self.drawer_last_panel = None;
             self.detail_last = None;
             self.detail_presence = overlay_motion::Presence::hidden(
+                mt_ui::motion::OVERLAY_IN,
+                mt_ui::motion::OVERLAY_OUT,
+            );
+            self.dock_last = None;
+            self.dock_presence = overlay_motion::Presence::hidden(
                 mt_ui::motion::OVERLAY_IN,
                 mt_ui::motion::OVERLAY_OUT,
             );
@@ -792,12 +827,26 @@ impl Render for Workspace {
                     }
                 }
             }
+            // Git diff 吸附栏:同样只在抽屉开着时对去留、维护进出场(整层抽屉收起时 `set_drawer`
+            // 已经关槽、定格在场度,随抽屉整体滑走)。提交文件那一形态要看详情栏对着哪个提交
+            let detail_commit = match self.right_drawer {
+                Some(DrawerPanel::Git) => self.git_panel.read(cx).detail_commit(cx),
+                _ => None,
+            };
+            self.sync_diff_dock(detail_commit.as_deref(), now, cx);
+        } else if self.diff_dock.read(cx).current().is_some() {
+            // 抽屉收着时槽里冒出来的(收起之后才落地的迟到打开):吸附栏不跨抽屉开合,直接关,
+            // 免得下次打开抽屉时它跟着出来
+            self.diff_dock.update(cx, |slot, cx| {
+                slot.close(cx);
+            });
         }
         // 停在文件 / diff 页签上时,开着的抽屉(连同详情栏)挤窄页签区而不是盖在上面;
         // 终端页照旧悬浮(见 [`drawer_squeeze`])。只看 `right_drawer`:收起那一刻就把
         // 页签区放回原宽,退场动画里的抽屉照旧从页签区上方滑走。页签区所在那一栏的宽按
         // 视口减边条与中栏估(中栏宽是落盘的那份,拖分隔条时差几像素无妨 —— 只拿来兜
-        // 「至少留多宽」那条底)
+        // 「至少留多宽」那条底)。Git diff 吸附栏不算进挤占:它本来就从活动栏一直盖到详情栏,
+        // 挤不挤页签区都看不见,算进去反倒让页签区在吸附栏开合时白白重排一次
         let middle_target_w = middle_target_width(columns[0], viewport_w);
         let (middle_in_layout, middle_content, middle_track, occupied_middle_w) =
             self.render_middle_column(&middle, middle_target_w, middle_visible, window, cx);
@@ -891,7 +940,8 @@ impl Render for Workspace {
 
         let toggle_strip =
             self.render_activity_bar(middle_visible, global_status, unread, update_shown, cx);
-        let drawer_layer = self.render_right_drawer(drawer_panel, drawer_width, window, cx);
+        let (drawer_layer, dock_layer) =
+            self.render_right_drawer(drawer_panel, drawer_width, window, cx);
         let usage_layer = self.render_usage_layer(window, cx);
         // 三栏 + 悬浮抽屉的那一层。标题栏之下的**全部**内容都在这里 ——
         // 原版同款(`App.tsx:478` 的 `flex-1 overflow-hidden flex`),抽屉的
@@ -908,6 +958,9 @@ impl Render for Workspace {
             // 中栏开合途中的流内推拉轨道(与右侧 columns_host 实时联动让位/填满)
             .children(middle_track)
             .child(columns_host().child(columns_group))
+            // Git diff 吸附栏(见 `render_right_drawer`):盖住中栏与页签区,但排在活动栏之前 ——
+            // 活动栏按钮往右伸的标签照旧压在它上面
+            .children(dock_layer)
             .child(toggle_strip)
             .children(drawer_layer)
             // 自建 toast 层。挂在 `body`(它是 `relative`)里而不是根上 ——
@@ -984,6 +1037,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_rename_pane))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_sessions))
+            .on_action(cx.listener(Self::on_toggle_git))
             .on_action(cx.listener(Self::on_toggle_usage))
             .on_action(cx.listener(Self::on_jump_attention))
             .on_action(cx.listener(Self::on_focus_left))

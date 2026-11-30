@@ -40,7 +40,7 @@ impl GitChanges {
                             this.view_diff(index, area, window, cx);
                             return;
                         }
-                        git_diff::open_file_diff_with(
+                        git_diff::dock_file_diff(
                             this.store.clone(),
                             context,
                             captured_files.clone(),

@@ -1112,6 +1112,9 @@ impl WorkbenchArea {
         };
         // 换页后 render 那次激活也要静默(见 `quiet_page`);正常打开清掉上一趟留的
         self.quiet_page = (!take_focus).then(|| key.clone());
+        // 明确要看某个文件(快速打开、搜索结果、Git 更改列表的「打开文件」……):Git diff 吸附栏
+        // 盖着整个页签区,先收起,否则页签开在它底下(哪怕就是眼下这一页,也是要看它)
+        crate::git::diff::close_dock(cx);
         let project = self.projects.entry(project_id).or_default();
         project.note_recent(local_path.as_deref());
         if let Some(index) = project.index_of(&key) {
@@ -1292,10 +1295,18 @@ impl WorkbenchArea {
         };
         let project = self.projects.entry(project_id.clone()).or_default();
         // 从哪个页签离开的记下来,Ctrl+` 回得去(见 [`return_target`])
-        if let WorkbenchPage::Tab(key) = &project.active {
+        let leaving_tab = if let WorkbenchPage::Tab(key) = &project.active {
             project.last_tab = Some(key.clone());
-        }
+            true
+        } else {
+            false
+        };
         project.active = WorkbenchPage::Terminal;
+        // 真从页签换到终端页时收起 Git diff 吸附栏(它盖着整个页签区);本来就在终端页只是
+        // 还焦点(`refocus_current_page`,抽屉里的输入框按 Esc、吸附栏关栏后都走它)不收
+        if leaving_tab {
+            crate::git::diff::close_dock(cx);
+        }
         crate::redraw::flush_visible_hidden_panes(&self.store, cx);
         let pane_id = self.store.read(cx).active_pane_id(&project_id);
         if let Some(pane_id) = pane_id {
@@ -1323,7 +1334,13 @@ impl WorkbenchArea {
         // 点页签切过去也算「最近打开」(与 VS Code 的快速打开同口径;diff 页签不记)
         let local_path = project.tabs[index].local_path.clone();
         project.note_recent(local_path.as_deref());
-        project.active = WorkbenchPage::Tab(key.clone());
+        let next = WorkbenchPage::Tab(key.clone());
+        // 前台真换了一页(Ctrl+Tab、Ctrl+`、关页签后落到邻居……)才收起 Git diff 吸附栏
+        let switched = project.active != next;
+        project.active = next;
+        if switched {
+            crate::git::diff::close_dock(cx);
+        }
         content.activate_later(window, cx);
         cx.notify();
     }

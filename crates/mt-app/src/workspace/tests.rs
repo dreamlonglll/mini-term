@@ -24,12 +24,93 @@ fn 中栏与详情栏的位移端点精确() {
     assert_eq!(detail_slide_left(320.0, 0.0), 320.0);
     assert_eq!(detail_slide_left(320.0, 1.5), 0.0, "越界钳住");
     // 单抽屉滑出
-    assert_eq!(drawer_slide_right(360.0, 0.0, 1.0), 0.0);
-    assert_eq!(drawer_slide_right(360.0, 0.0, 0.0), -360.0);
+    assert_eq!(drawer_slide_right(360.0, 0.0, 0.0, 1.0), 0.0);
+    assert_eq!(drawer_slide_right(360.0, 0.0, 0.0, 0.0), -360.0);
     // 带着 420px 提交详情栏关闭抽屉:终点必须把 360 + 420 整块送出视口右缘
-    assert_eq!(drawer_slide_right(360.0, 420.0, 1.0), 0.0);
-    assert_eq!(drawer_slide_right(360.0, 420.0, 0.5), -390.0);
-    assert_eq!(drawer_slide_right(360.0, 420.0, 0.0), -780.0);
+    assert_eq!(drawer_slide_right(360.0, 420.0, 0.0, 1.0), 0.0);
+    assert_eq!(drawer_slide_right(360.0, 420.0, 0.0, 0.5), -390.0);
+    assert_eq!(drawer_slide_right(360.0, 420.0, 0.0, 0.0), -780.0);
+}
+
+/// 带着 Git diff 吸附栏关抽屉:吸附栏露出来的那截也算进滑出的路程 —— 全收时
+/// 「抽屉 + 详情栏 + 吸附栏」整块出视口右缘,全开贴右缘 0;只开着吸附栏(没选提交)时
+/// 就是「抽屉 + 吸附栏」。负数(不会出现)按 0 算,不会把整块往左拽。
+#[test]
+fn 抽屉滑出连吸附栏一起送出右缘() {
+    assert_eq!(drawer_slide_right(360.0, 420.0, 700.0, 1.0), 0.0);
+    assert_eq!(drawer_slide_right(360.0, 420.0, 700.0, 0.0), -1480.0);
+    assert_eq!(drawer_slide_right(360.0, 420.0, 700.0, 0.5), -740.0);
+    assert_eq!(drawer_slide_right(360.0, 0.0, 876.0, 0.0), -1236.0);
+    assert_eq!(drawer_slide_right(360.0, -5.0, -5.0, 0.0), -360.0);
+    // 吸附栏正半路进场(只露出一半)时关抽屉:只算露出来的那一半
+    let dock_w = dock_layer_width(1280.0, 360.0, 0.0);
+    assert_eq!(
+        drawer_slide_right(360.0, 0.0, dock_w * 0.5, 0.0),
+        -(360.0 + dock_w * 0.5)
+    );
+}
+
+/// 吸附栏的宽:左缘贴活动栏右缘、右缘贴详情栏(没有就是抽屉)露出来的左缘,填满中间;
+/// 跟着窗口、抽屉宽、详情栏露出来的宽(进出场 / 拖拽中)实时变;挤不下时钳到 0,不出负数。
+#[test]
+fn 吸附栏填满活动栏与详情栏之间且不为负() {
+    let left = activity_bar::WIDTH;
+    // 没有详情栏:贴着抽屉左缘
+    assert_eq!(dock_layer_width(1280.0, 360.0, 0.0), 1280.0 - left - 360.0);
+    // 有详情栏:贴着详情栏左缘
+    assert_eq!(
+        dock_layer_width(1920.0, 360.0, 480.0),
+        1920.0 - left - 360.0 - 480.0
+    );
+    // 详情栏正在滑进来(露出一半):右缘跟着它走
+    assert_eq!(
+        dock_layer_width(1920.0, 360.0, 240.0),
+        1920.0 - left - 360.0 - 240.0
+    );
+    // 抽屉拖宽 / 窗口变窄:跟着变窄;挤不下钳到 0
+    assert_eq!(dock_layer_width(1280.0, 1280.0 - left, 0.0), 0.0);
+    assert_eq!(dock_layer_width(600.0, 360.0, GIT_DETAIL_FLOOR_W), 0.0);
+    assert_eq!(
+        dock_layer_width(700.0, 360.0, GIT_DETAIL_FLOOR_W),
+        700.0 - left - 360.0 - GIT_DETAIL_FLOOR_W,
+        "详情栏触底时只剩一窄条,照样给"
+    );
+    assert_eq!(dock_layer_width(200.0, 360.0, 0.0), 0.0);
+    // 详情栏按自己的口径让出左侧 `GIT_DETAIL_TERMINAL_ROOM` 时,吸附栏拿到的就是那一截
+    // (连活动栏在内):详情栏想要 960 宽,窗口 1280、抽屉 360
+    let detail = detail_layer_width(960.0, 1280.0, 360.0);
+    assert_eq!(
+        dock_layer_width(1280.0, 360.0, detail),
+        GIT_DETAIL_TERMINAL_ROOM - left
+    );
+    // 负数的露出宽(不会出现)按 0 算
+    assert_eq!(
+        dock_layer_width(1280.0, 360.0, -10.0),
+        1280.0 - left - 360.0
+    );
+}
+
+/// 吸附栏留不留:换到会话页、切了项目一律关;提交里的文件要详情栏还对着同一个提交,
+/// 详情栏没了或换了提交就关;更改列表的文件不看详情栏(选中 / 取消选中提交都留着)。
+#[test]
+fn 吸附栏何时关() {
+    // 更改列表的文件
+    assert!(dock_keeps(true, true, None, None));
+    assert!(
+        dock_keeps(true, true, None, Some("abc")),
+        "选中提交只挪位置"
+    );
+    assert!(!dock_keeps(false, true, None, None), "抽屉换到会话页");
+    assert!(!dock_keeps(true, false, None, None), "切了项目");
+    // 提交里的文件
+    assert!(dock_keeps(true, true, Some("abc"), Some("abc")));
+    assert!(!dock_keeps(true, true, Some("abc"), None), "详情栏没了");
+    assert!(
+        !dock_keeps(true, true, Some("abc"), Some("def")),
+        "换了提交"
+    );
+    assert!(!dock_keeps(false, true, Some("abc"), Some("abc")));
+    assert!(!dock_keeps(true, false, Some("abc"), Some("abc")));
 }
 
 /// 中栏半路掉头不跳:收到一半又展开(或反过来),新一场从 `1 − 进度` 起步,

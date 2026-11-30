@@ -9,9 +9,14 @@
 //! 正文与文件列表都得滚着看。
 //!
 //! 栏里画什么仍由历史区的选择推出来,状态([`DetailState`])也仍是 [`GitHistoryContent`]
-//! 的字段 —— 渲染要读的提交列表、选择、引用,点父提交跳转、点文件开 diff 都在那边。
+//! 的字段 —— 渲染要读的提交列表、选择、引用,点父提交跳转、点文件看 diff 都在那边。
 //! [`CommitDetailPane`] 只是把它画进另一棵子树的视图壳:渲染时借历史区实体来画,历史区
 //! 一 notify 它就跟着重画。
+//!
+//! 单提交的文件行点下去,不开页签,在这一栏**左边**再吸一栏看这个文件的 diff(Git diff
+//! 吸附栏,见 `git_diff::dock`):吸附栏眼下显示的那个文件在这里高亮;栏里 ↑ / ↓ 按这里画出来
+//! 的行序换文件([`GitHistoryContent::step_docked_file`])。标题条的「在提交 diff 中查看」与
+//! 「还有 N 个文件」照旧开提交 diff 页签,多选态点文件照旧开合并 diff 页签。
 //!
 //! 开合:单击提交行就打开(关着也重新打开);标题条的 × 或焦点在历史列表时按 Esc 关上,
 //! 关上之后 ↑/↓ 换选中不再自己弹出来,直到再单击一行。没有选中(换了仓库)、「提交历史」
@@ -59,7 +64,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, point,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::Size;
@@ -71,6 +76,7 @@ use mt_ui::tooltip::TooltipExt as _;
 
 use super::selection::CommitSelection;
 use super::{GitHistoryContent, MULTI_LIMIT, commit_tip, format_detail_time, format_relative_time};
+use crate::git::diff as git_diff;
 use crate::git::ui::{
     self as git_ui, ChangeTreeRow, ICON_CLOSE, ICON_COMMIT, ICON_COPY, ICON_DIFF, RefKind, avatar,
     error_text, icon, icon_button, mono, more_pill, ref_pill,
@@ -141,6 +147,10 @@ pub(super) struct DetailState {
     /// 详情区的滚动位置。换了一个提交就回到顶上(标题与元信息在最上面),
     /// 不然上一个提交往下翻过,新提交一进来先看到的是文件列表的半截。
     scroll: ScrollHandle,
+    /// 吸附栏里 ↑ / ↓ 换到的那个文件(路径):它那一行下次画出来时滚进可视区
+    /// ([`reveal_probe`]),滚过一次就清掉 —— 之后用户自己往别处滚,不跟。点文件不设:
+    /// 点得到的行本来就在眼前。
+    reveal_docked: Rc<RefCell<Option<String>>>,
     /// 文件区派生出来的行(见模块注释「派生数据缓存」)。文件列表 / 行数统计 / 收起的
     /// 目录一变就作废([`Self::files_changed`])。
     file_rows: RefCell<Option<Rc<FileRows>>>,
@@ -190,6 +200,7 @@ impl DetailState {
             collapsed: HashSet::new(),
             chevrons: crate::fold_motion::FlipTweens::new(mt_ui::motion::CHEVRON_ROTATE),
             scroll: ScrollHandle::new(),
+            reveal_docked: Rc::new(RefCell::new(None)),
             file_rows: RefCell::new(None),
             containing_order: RefCell::new(None),
         }
@@ -443,6 +454,99 @@ impl GitHistoryContent {
             self.detail.open = false;
             cx.notify();
         }
+    }
+
+    /// 详情此刻对着的那个提交(单选时;多选 / 选择清空时为 `None`)。容器拿它连同「详情栏画
+    /// 没画」一起交给 Workspace,判吸附栏里的提交文件该不该关(换了提交就关,见 `git_diff::dock`)。
+    pub fn detail_commit(&self) -> Option<&str> {
+        match self.detail.target.as_ref()? {
+            DetailTarget::Single(hash) => Some(hash),
+            DetailTarget::Multi(_) => None,
+        }
+    }
+
+    /// 详情栏里点了文件(或吸附栏里 ↑ / ↓ 换到了它):在 Git 抽屉最左边的吸附栏里看这个文件在
+    /// 提交 `hash` 里的 diff(见 `git_diff::dock`;栏已经开着就原地换内容)。眼下画的已经不是这个
+    /// 提交、或找不到这个文件时什么都不做。
+    pub(super) fn dock_commit_file(
+        &mut self,
+        hash: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((repo, file, step)) = self.dock_request(hash, path, cx) else {
+            return;
+        };
+        git_diff::dock_commit_file(self.store.clone(), repo, file, Some(step), window, cx);
+    }
+
+    /// 把详情眼下画的这个提交(`hash`)里的 `path` 装进吸附栏要的东西:仓库、文件、栏里 ↑ / ↓
+    /// 换文件的钩子。画的已经不是这个提交、或找不到这个文件时为 `None`。
+    fn dock_request(
+        &self,
+        hash: &str,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(
+        mt_remote::GitContext,
+        git_diff::DockCommitFile,
+        git_diff::DockStep,
+    )> {
+        let repo = self.context.clone()?;
+        let d = self.detail.data.as_ref().filter(|d| d.hash == hash)?;
+        let f = d.files.iter().find(|f| f.path == path)?;
+        let file = git_diff::DockCommitFile {
+            hash: d.hash.clone(),
+            // 与提交 diff 页签同口径:标题只放得下第一行
+            message: split_message(&d.message).0,
+            path: f.path.clone(),
+            old_path: f.old_path.clone(),
+            status: f.status.clone(),
+        };
+        let view = cx.entity().downgrade();
+        let step_hash = file.hash.clone();
+        let step: git_diff::DockStep = Rc::new(move |current, delta, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.step_docked_file(&step_hash, current, delta, window, cx)
+            });
+        });
+        Some((repo, file, step))
+    }
+
+    /// 吸附栏里的 ↑ / ↓(与 Alt+← / Alt+→):按这一栏眼下画出来的行序(列表 / 树形、收起的目录
+    /// 不算)换到 `current` 的上一个 / 下一个文件,到头停住 —— 与提交 diff 页签左栏的 ↑ / ↓
+    /// 同一口径(`git_diff::step_file`)。详情已经换了提交(吸附栏这时也该关了)就什么都不做。
+    pub(super) fn step_docked_file(
+        &mut self,
+        hash: &str,
+        current: &str,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self.detail.data.as_ref().filter(|d| d.hash == hash) else {
+            return;
+        };
+        let tree = self.store.read(cx).git_commit_files_tree();
+        let model = self.detail.file_rows(false, tree);
+        // 找不到(不会出现)按「没有选中」走:↓ 落到第一个、↑ 落到最后一个
+        let selected = d
+            .files
+            .iter()
+            .position(|f| f.path == current)
+            .unwrap_or(usize::MAX);
+        let Some((index, _)) = git_diff::step_file(&model.rows, selected, delta) else {
+            return;
+        };
+        let Some(path) = d.files.get(index).map(|f| f.path.clone()) else {
+            return;
+        };
+        let hash = d.hash.clone();
+        // 换到的那一行可能在详情区可视范围外(文件多、往下翻过):画出来时滚进来
+        *self.detail.reveal_docked.borrow_mut() = Some(path.clone());
+        self.dock_commit_file(&hash, &path, window, cx);
+        cx.notify();
     }
 
     pub(super) fn load_detail(&mut self, hash: String, cx: &mut Context<Self>) {
@@ -983,9 +1087,14 @@ fn render_content(
         tr!("gitLog", "detail.files", count = count.to_string())
     };
     let hash = d.hash.clone();
-    let open: OpenFile = Rc::new(move |this, initial, window, cx| {
-        this.open_commit_diff(hash.clone(), title.clone(), initial, window, cx);
+    let open: OpenFile = Rc::new(move |this, initial, window, cx| match initial {
+        // 点文件:在抽屉最左边的吸附栏里看它(见 `git_diff::dock`)
+        Some(path) => this.dock_commit_file(&hash, &path, window, cx),
+        // 「还有 N 个文件」:照旧开提交 diff 页签,在那里看全
+        None => this.open_commit_diff(hash.clone(), title.clone(), None, window, cx),
     });
+    // 吸附栏眼下显示的是这个提交里的哪个文件:那一行高亮
+    let docked = git_diff::docked_commit_path(&d.hash, cx);
     body.child(render_files(
         &model,
         count,
@@ -994,10 +1103,16 @@ fn render_content(
             caption,
             caption_tip: None,
             totals: stats.map(|s| (s.additions, s.deletions)),
-            open_tip: t("gitLog", "detail.openFile"),
+            // 点文件开的是吸附栏,不再是「在提交 diff 中查看」
+            open_tip: t("gitChanges", "contextViewDiff"),
             more_key: "detail.moreFiles",
         },
         open,
+        docked.as_deref().map(|path| DockedRow {
+            path,
+            reveal: &this.detail.reveal_docked,
+            scroll: &this.detail.scroll,
+        }),
         &this.detail.chevrons,
         cx,
     ))
@@ -1293,6 +1408,7 @@ fn render_multi(
                     more_key: "multi.moreFiles",
                 },
                 open,
+                None,
                 &this.detail.chevrons,
                 cx,
             ))
@@ -1323,7 +1439,8 @@ struct FileEntry<'a> {
     stat: Option<&'a FileLineStat>,
 }
 
-/// 点文件 / 「还有 N 个文件」:`Some(路径)` = 打开并选中它,`None` = 打开、选第一个。
+/// 点文件 / 「还有 N 个文件」:`Some(路径)` = 看这个文件(单提交在吸附栏里看,多选开合并 diff
+/// 并选中它),`None` = 开 diff 页签、选第一个。
 type OpenFile = Rc<
     dyn Fn(&mut GitHistoryContent, Option<String>, &mut Window, &mut Context<GitHistoryContent>),
 >;
@@ -1342,9 +1459,66 @@ struct FileTexts {
     more_key: &'static str,
 }
 
+/// 文件区里吸附栏眼下显示的那一行(画成选中态),连同「换到它时滚进可视区」的待办与详情区
+/// 的滚动句柄(见 [`reveal_probe`])。
+struct DockedRow<'a> {
+    path: &'a str,
+    reveal: &'a Rc<RefCell<Option<String>>>,
+    scroll: &'a ScrollHandle,
+}
+
+/// 垫在吸附栏刚换到的那一行里的探针(不画任何东西,铺满那一行、不占排版):排版落定那一帧
+/// 拿到这一行的实际位置,按最少滚动把它滚进详情区的可视范围([`reveal_offset_y`]),然后把
+/// 待办清掉。行嵌在详情区几层子元素里,`ScrollHandle::scroll_to_item` 只认直接子元素,够不着。
+fn reveal_probe(pending: Rc<RefCell<Option<String>>>, scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        move |row, window, _cx| {
+            let view = scroll.bounds();
+            if view.size.height <= px(0.0) {
+                // 滚动区的几何还没有(头一帧):待办留着,下一帧再来
+                window.request_animation_frame();
+                return;
+            }
+            if pending.borrow_mut().take().is_none() {
+                return;
+            }
+            let offset = scroll.offset();
+            let next = reveal_offset_y(
+                f32::from(offset.y),
+                (f32::from(row.top()), f32::from(row.bottom())),
+                (f32::from(view.top()), f32::from(view.bottom())),
+                f32::from(scroll.max_offset().y),
+            );
+            if let Some(y) = next {
+                scroll.set_offset(point(offset.x, px(y)));
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// 把一行(`row` = 上下沿,窗口坐标,已含滚动)滚进可视区(`view` = 上下沿)要的新偏移 y,滚动量
+/// 取最少的那一边;整行已经在里面返回 `None`。偏移口径同 `ScrollHandle::set_offset`:往下滚
+/// 越来越负,钳在 `-max_y..=0`。行比可视区还高时对齐行顶。
+fn reveal_offset_y(offset_y: f32, row: (f32, f32), view: (f32, f32), max_y: f32) -> Option<f32> {
+    let ((row_top, row_bottom), (view_top, view_bottom)) = (row, view);
+    let delta = if row_top < view_top || row_bottom - row_top > view_bottom - view_top {
+        view_top - row_top
+    } else if row_bottom > view_bottom {
+        view_bottom - row_bottom
+    } else {
+        return None;
+    };
+    let next = (offset_y + delta).clamp(-max_y.max(0.0), 0.0);
+    (next != offset_y).then_some(next)
+}
+
 /// 文件区:标题行(文件数 + 合计行数 + 列表 / 树形切换)+ 文件行(最多 [`MAX_FILE_ROWS`]
 /// 行)+「还有 N 个文件」。行序取缓存的 [`FileRows`],`file(下标)` 给出那个文件,
-/// `count` 是文件总数。
+/// `count` 是文件总数。`docked` 是吸附栏眼下显示的那个文件(那一行画成选中态,见 [`DockedRow`])。
 /// `chevrons` 是目录行折叠箭头的补间表(见 `fold_motion`)。
 #[allow(clippy::too_many_arguments)]
 fn render_files<'a>(
@@ -1353,6 +1527,7 @@ fn render_files<'a>(
     file: &dyn Fn(usize) -> Option<FileEntry<'a>>,
     texts: FileTexts,
     open: OpenFile,
+    docked: Option<DockedRow<'_>>,
     chevrons: &crate::fold_motion::FlipTweens,
     cx: &mut Context<GitHistoryContent>,
 ) -> gpui::Div {
@@ -1446,17 +1621,23 @@ fn render_files<'a>(
                     Some(old) => format!("{old} → {}\n{}", file.path, texts.open_tip).into(),
                     None => texts.open_tip.into(),
                 };
+                let docked_here = docked.as_ref().filter(|row| row.path == file.path);
+                // 吸附栏里 ↑ / ↓ 刚换到这一行:垫一个探针,排版落定时把它滚进可视区
+                let probe = docked_here
+                    .filter(|row| row.reveal.borrow().as_deref() == Some(file.path))
+                    .map(|row| reveal_probe(row.reveal.clone(), row.scroll.clone()));
                 list = list.child(
                     git_ui::commit_file_row_with(
                         ("git-log-detail-file", index),
                         file.path,
                         file.status,
-                        false,
+                        docked_here.is_some(),
                         tree.then_some(depth),
                         file.stat.and_then(file_stat_label),
                     )
                     .tip(tip)
-                    .on_click(on_click),
+                    .on_click(on_click)
+                    .when_some(probe, |row, probe| row.relative().child(probe)),
                 );
             }
         }
@@ -1490,6 +1671,42 @@ mod tests {
     use super::super::selection::ClickMods;
     use super::*;
     use crate::git::graph::test_commit;
+
+    /// 吸附栏里 ↑ / ↓ 换到的行滚进详情区:已在可视区里不动;在上面就让行顶贴可视区顶,在
+    /// 下面就让行底贴可视区底(滚得最少);比可视区还高时对齐行顶;偏移钳在 `-max..=0`。
+    #[test]
+    fn 换到的文件行按最少滚动滚进详情区() {
+        let view = (100.0, 400.0);
+        // 整行在里面(含正好贴边)
+        assert_eq!(reveal_offset_y(-50.0, (120.0, 146.0), view, 1000.0), None);
+        assert_eq!(reveal_offset_y(-50.0, (100.0, 400.0), view, 1000.0), None);
+        // 在下面:往下滚行底超出的那 46
+        assert_eq!(
+            reveal_offset_y(-50.0, (420.0, 446.0), view, 1000.0),
+            Some(-96.0)
+        );
+        // 在上面:往上滚回行顶差的那截
+        assert_eq!(
+            reveal_offset_y(-300.0, (40.0, 66.0), view, 1000.0),
+            Some(-240.0)
+        );
+        // 比可视区还高:对齐行顶
+        assert_eq!(
+            reveal_offset_y(-50.0, (150.0, 600.0), view, 1000.0),
+            Some(-100.0)
+        );
+        // 钳住:不越过顶,不越过最大偏移
+        assert_eq!(
+            reveal_offset_y(-10.0, (40.0, 66.0), view, 1000.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            reveal_offset_y(-90.0, (500.0, 526.0), view, 100.0),
+            Some(-100.0)
+        );
+        // 已经钳在头上、再算也是同一个偏移 → 不动
+        assert_eq!(reveal_offset_y(0.0, (40.0, 66.0), view, 1000.0), None);
+    }
 
     /// 缓存的文件行与旧写法(每帧 `change_rows` 再 `take(300)`、藏起来的数按全量行算)一致;
     /// 行数统计的对应表与按路径建表查一致(重复路径取后一条)。

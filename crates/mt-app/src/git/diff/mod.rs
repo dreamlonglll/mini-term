@@ -8,6 +8,8 @@
 //!   两个版本之间的 diff)
 //! - [`open_text_diff`] —— 文件页「磁盘上的版本 ↔ 未保存的修改」
 //! - 单文件历史(`git_file_history`)的右栏同样是这里的正文
+//! - [`dock_file_diff`] / [`dock_commit_file`] —— Git 抽屉最左边的**吸附栏**:更改列表与提交
+//!   详情栏里点开的单个文件不开页签,吸在抽屉旁边看(见 [`dock`];栏上能一键转成页签)
 //!
 //! 两个视图(`InlineView` / `SideBySideView`)在原版是 `DiffModal.tsx` 导出、
 //! 由 `CommitDiffModal` 复用的;这里同样只有一份([`render_inline`] /
@@ -93,6 +95,7 @@
 //! `loading → error → isBinary → tooLarge → 正常`(`DiffModal.tsx:233-259`)。
 //! 二进制文件的 `hunks` 是空的,先判 `tooLarge` 会把它显示成「文件过大」。
 
+mod dock;
 mod pages;
 mod ribbon;
 mod selection;
@@ -132,6 +135,11 @@ use crate::prompt::Confirm;
 use crate::store::AppStore;
 use crate::tab_expansion::{TAB_WIDTH, expand_line};
 use crate::ui;
+pub(crate) use dock::close as close_dock;
+pub use dock::{
+    DOCK_CONTEXT, DiffDock, DockCommitFile, DockSlot, DockStep, GitDiffDockClose, dock_commit_file,
+    dock_file_diff, docked_commit_path, install_dock,
+};
 use selection::{Pane, RowText, SelectState};
 use split::{LEFT, RIGHT, SideRow, Split};
 pub(crate) use tab::open_file_history;
@@ -185,6 +193,7 @@ mod flat;
 mod rows;
 
 pub(crate) use commit_diff::CommitFileDiffPane;
+pub(crate) use commit_diff::step_file;
 use commit_diff::*;
 use file_diff::*;
 pub use file_diff::{DiffFile, FileDiffHooks, FilesDone, OnChanged, OnSwitch, ReloadFiles};

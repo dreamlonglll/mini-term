@@ -254,6 +254,12 @@ pub const ICON_TRASH: &[Shape] = &[
 ];
 /// 终端(`terminal`):Worktree 行里「在当前项目开终端」图标按钮。
 pub const ICON_TERMINAL: &[Shape] = &[path("m4 17 6-6-6-6"), path("M12 19h8")];
+/// 在页签中打开(`external-link`):Git diff 吸附栏标题栏上那颗。
+pub const ICON_OPEN_TAB: &[Shape] = &[
+    path("M15 3h6v6"),
+    path("M10 14 21 3"),
+    path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"),
+];
 
 // ─── 方向 ─────────────────────────────────────────────────────
 
@@ -301,6 +307,7 @@ const ALL_ICONS: &[&[Shape]] = &[
     ICON_DIFF,
     ICON_TRASH,
     ICON_TERMINAL,
+    ICON_OPEN_TAB,
     ICON_CHEVRON_DOWN,
     ICON_CHEVRON_RIGHT,
     ICON_CHEVRON_LEFT,

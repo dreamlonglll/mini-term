@@ -14,7 +14,7 @@ use mt_ui::tooltip::TooltipExt as _;
 
 use crate::file_tree::FileTree;
 use crate::focus_nav::Direction;
-use crate::git::{history as git_history, panel as git_panel};
+use crate::git::{diff as git_diff, history as git_history, panel as git_panel};
 use crate::i18n::{t, tr};
 use crate::project_list::ProjectList;
 use crate::session_panel::SessionPanel;
@@ -30,7 +30,7 @@ use crate::{
     JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewTerminal, NextPane,
     OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
     ResizeSplitDown, ResizeSplitLeft, ResizeSplitRight, ResizeSplitUp, SelectPane, SplitDown,
-    SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleMaximizePane,
+    SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleGit, ToggleMaximizePane,
     ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, activity_bar, ai,
     app_data_dir, dialog_host, file_tree, frost, hook_hint, menu, mobile_panel, mobile_relay,
     modal, motion, motion_kit, native_view, notify, overlay, overlay_motion, pane_actions,
@@ -161,15 +161,20 @@ fn drawer_tab_left(panel: DrawerPanel) -> f32 {
     }
 }
 
-/// 右抽屉(连同左侧展开着的提交详情栏)这一帧的 `right`(像素):
-/// 全开(`progress = 1.0`)严丝合缝贴在右缘 0;全收(`0.0`)把「抽屉 + 当前露出的详情栏」
-/// 整块送出视口右缘,不会在关闭时把详情栏卡在右缘外面。
-fn drawer_slide_right(drawer_width: f32, detail_visible_width: f32, progress: f32) -> f32 {
+/// 右抽屉(连同左侧展开着的提交详情栏与 Git diff 吸附栏)这一帧的 `right`(像素):
+/// 全开(`progress = 1.0`)严丝合缝贴在右缘 0;全收(`0.0`)把「抽屉 + 当前露出的详情栏 +
+/// 当前露出的吸附栏」整块送出视口右缘,不会在关闭时把详情栏 / 吸附栏卡在右缘外面。
+fn drawer_slide_right(
+    drawer_width: f32,
+    detail_visible_width: f32,
+    dock_visible_width: f32,
+    progress: f32,
+) -> f32 {
     let p = progress.clamp(0.0, 1.0);
     if p >= 1.0 {
         0.0
     } else {
-        -(drawer_width + detail_visible_width.max(0.0)) * (1.0 - p)
+        -(drawer_width + detail_visible_width.max(0.0) + dock_visible_width.max(0.0)) * (1.0 - p)
     }
 }
 
@@ -234,6 +239,38 @@ fn detail_layer_width(wanted: f32, viewport_w: f32, drawer_w: f32) -> f32 {
     wanted
         .min(viewport_w - drawer_w - GIT_DETAIL_TERMINAL_ROOM)
         .max(GIT_DETAIL_FLOOR_W)
+}
+
+/// Git diff 吸附栏的宽(见 `git_diff::dock`):左缘对齐活动栏右缘,右缘贴着提交详情栏此刻露出来
+/// 的左缘(没有详情栏就是抽屉左缘)—— 填满左侧剩下的地方。`drawer_w` 是抽屉此刻的宽(拖拽中按
+/// 拖的),`detail_visible_w` 是详情栏此刻露出来的宽(进出场 / 拖拽中跟着变,没有详情栏为 0)。
+/// 按抽屉**全开**的位置算:抽屉整层滑出时吸附栏跟着平移,宽度不变。
+///
+/// 下限的处理:**只钳到 0、不设硬下限**。往左不能盖住活动栏(开合抽屉、切面板的入口都在那里),
+/// 往右不能压住详情栏 / 抽屉,所以窗口很窄、或抽屉 / 详情栏拖得很宽时它只能跟着变窄;挤到 0 就
+/// 是暂时看不见(仍开着,窗口放宽 / 把抽屉或详情栏拖窄就回来)。标题栏的「在页签中打开」与 ✕
+/// 不随标题收缩,只剩几十像素时也点得着。开着详情栏时详情栏自己会让出左侧
+/// [`GIT_DETAIL_TERMINAL_ROOM`](连活动栏在内),窗口不是窄到详情栏触底,这一栏至少有一百五十来像素。
+fn dock_layer_width(viewport_w: f32, drawer_w: f32, detail_visible_w: f32) -> f32 {
+    (viewport_w - activity_bar::WIDTH - drawer_w - detail_visible_w.max(0.0)).max(0.0)
+}
+
+/// Git diff 吸附栏此刻还留不留(抽屉开着时每帧对一次,见 [`Workspace::sync_diff_dock`];整层
+/// 抽屉收起由 `set_drawer` 直接关)。
+///
+/// - 抽屉换到了别的面板(会话)→ 关:吸附栏挂在 Git 抽屉上;
+/// - 活动项目不是打开它的那个 → 关;
+/// - 显示的是**提交里的文件**(`dock_commit` = 那个提交):详情栏没了(取消选中 / 关上 /「提交
+///   历史」区收着)或换了一个提交(`detail_commit` 对不上)→ 关;
+/// - 显示的是**更改列表的文件**(`dock_commit` 为 `None`):不看详情栏 —— 选中 / 取消选中提交
+///   只让它跟着挪位置、变宽变窄。
+fn dock_keeps(
+    git_drawer: bool,
+    same_project: bool,
+    dock_commit: Option<&str>,
+    detail_commit: Option<&str>,
+) -> bool {
+    git_drawer && same_project && dock_commit.is_none_or(|hash| detail_commit == Some(hash))
 }
 
 /// 右抽屉(连同 Git 抽屉左侧的提交详情栏)从页签区右侧挤占多宽。
@@ -345,6 +382,13 @@ pub(crate) struct Workspace {
     detail_presence: overlay_motion::Presence,
     /// 当前或正在退场的提交详情栏(实体 + 栏宽),退场播完自动释放。
     detail_last: Option<(Entity<git_history::CommitDetailPane>, f32)>,
+    /// Git diff 吸附栏的槽(登记成全局,Git 面板里的入口经它开栏,见 `git_diff::dock`)。
+    /// 观察着它:开 / 关 / 换内容都要重画。
+    diff_dock: Entity<git_diff::DockSlot>,
+    /// 吸附栏的开合在场度(进出场统一,支持半路掉头与关动画即卸;口径同 [`Self::detail_presence`])。
+    dock_presence: overlay_motion::Presence,
+    /// 当前或正在退场的吸附栏(槽里关掉之后退场播完才释放)。
+    dock_last: Option<Entity<git_diff::DiffDock>>,
     /// 左侧边条上独立隔离的 8px 闪烁圆点视图(AI 状态角标 / 更新提示蓝点),
     /// 避免 `PulsePump` 每 100ms 标脏整棵 `Workspace`。
     ai_status_dot: Entity<activity_bar::CornerDotView>,
@@ -458,6 +502,10 @@ impl Workspace {
         let terminals_panel = cx.new(|cx| terminals_panel::TerminalsPanel::new(store.clone(), cx));
         let session_panel = cx.new(|cx| SessionPanel::new(store.clone(), window, cx));
         let git_panel = cx.new(|cx| git_panel::GitPanel::new(store.clone(), window, cx));
+        // Git diff 吸附栏的槽:登记成全局(更改列表 / 提交详情栏里的入口经它开栏),开关与换内容
+        // 都要重画这一层
+        let diff_dock = git_diff::install_dock(cx);
+        cx.observe(&diff_dock, |_, _, cx| cx.notify()).detach();
         let columns_state = cx.new(|_| ResizableState::default());
         let middle_state = cx.new(|_| ResizableState::default());
 
@@ -597,6 +645,12 @@ impl Workspace {
                 mt_ui::motion::OVERLAY_OUT,
             ),
             detail_last: None,
+            diff_dock,
+            dock_presence: overlay_motion::Presence::hidden(
+                mt_ui::motion::OVERLAY_IN,
+                mt_ui::motion::OVERLAY_OUT,
+            ),
+            dock_last: None,
             ai_status_dot,
             update_dot,
             middle_motion: None,
@@ -1039,6 +1093,101 @@ impl Workspace {
                                 ),
                         )
                     })
+                    .when(!interactive, |el| {
+                        // 退场中的内容不接悬停与点击
+                        el.child(div().absolute().inset_0().occlude())
+                    }),
+            )
+    }
+
+    /// Git diff 吸附栏的去留与进出场(抽屉开着时每帧对一次;整层抽屉收起时 `set_drawer` 已经
+    /// 关了槽、定格了在场度,随抽屉整体滑走)。去留的判据见 [`dock_keeps`];`detail_commit` 是
+    /// 提交详情栏此刻对着的提交(栏没在画时为 `None`)。
+    fn sync_diff_dock(
+        &mut self,
+        detail_commit: Option<&str>,
+        now: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let git_drawer = self.right_drawer == Some(DrawerPanel::Git);
+        let current = self.diff_dock.read(cx).current().cloned();
+        let keep = current.as_ref().is_some_and(|dock| {
+            let active = self.store.read(cx).active_project_id.as_deref();
+            let dock = dock.read(cx);
+            dock_keeps(
+                git_drawer,
+                dock.belongs_to(active),
+                dock.commit_hash(),
+                detail_commit,
+            )
+        });
+        if current.is_some() && !keep {
+            // 槽里关掉(栏里的焦点、详情栏里的高亮都看槽);退场照常播
+            self.diff_dock.update(cx, |slot, cx| {
+                slot.close(cx);
+            });
+        }
+        match current.filter(|_| keep) {
+            Some(dock) => {
+                self.dock_last = Some(dock);
+                if !self.dock_presence.target_open() {
+                    self.dock_presence.show(now);
+                }
+            }
+            None => {
+                if self.dock_presence.target_open() {
+                    self.dock_presence.hide(now);
+                }
+                if !self.dock_presence.mounted_at(now) {
+                    self.dock_last = None;
+                }
+            }
+        }
+    }
+
+    /// Git diff 吸附栏那一层(见 `git_diff::dock`),进出场照提交详情栏那一套:
+    ///
+    /// - 外层定在详情栏(没有就是抽屉)此刻露出来的左缘左边,`right` 由调用方按抽屉这一帧的
+    ///   位移算好 —— 抽屉整层滑出时跟着平移;宽度见 [`dock_layer_width`];
+    /// - 进场 / 退场靠里层 `left = detail_slide_left(width, progress)` 从详情栏(抽屉)左缘滑出 /
+    ///   收回,零尺寸变化;
+    /// - 底色用不透明的 `ui::bg_overlay()`,`native_view::occluder()` 挂在随 `left` 滑动的内层里
+    ///   (盖住 HTML 预览的 WebView 时只让出此刻真盖着的那块);
+    /// - **没有**拖拽手柄(宽度是算出来的);`interactive = false`(栏自己退场或整个抽屉退场)时
+    ///   在里层末尾盖透明 `.occlude()`,退场中的内容不接悬停与点击。
+    fn render_diff_dock_layer(
+        &self,
+        dock: Entity<git_diff::DiffDock>,
+        right: f32,
+        width: f32,
+        progress: f32,
+        interactive: bool,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id("git-diff-dock-layer")
+            .absolute()
+            .top_0()
+            .right(px(right))
+            .h_full()
+            .w(px(width))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("git-diff-dock-panel")
+                    .absolute()
+                    .top_0()
+                    .left(px(detail_slide_left(width, progress)))
+                    .h_full()
+                    .w(px(width))
+                    .when(interactive, |el| el.occlude())
+                    .flex()
+                    .flex_col()
+                    .bg(ui::bg_overlay())
+                    // 挂在滑动内层里:只把此刻真盖着 WebView2 的区域抠出来
+                    .child(native_view::occluder())
+                    .border_l_1()
+                    .border_color(ui::border_default())
+                    .child(dock)
                     .when(!interactive, |el| {
                         // 退场中的内容不接悬停与点击
                         el.child(div().absolute().inset_0().occlude())

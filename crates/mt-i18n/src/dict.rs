@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2083;
+pub const ZH_ENTRY_COUNT: usize = 2086;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2083;
+pub const EN_ENTRY_COUNT: usize = 2086;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -254,6 +254,8 @@ static COMMIT_DIFF_EN: &[(&str, &str)] = &[
 #[rustfmt::skip]
 static DIFF_MODAL_ZH: &[(&str, &str)] = &[
     ("binaryNotSupported", "二进制文件，不支持 diff 预览"),
+    ("dockClose", "关闭（Esc）"),
+    ("dockOpenInTab", "在页签中打开"),
     ("inline", "内联"),
     ("loading", "加载中..."),
     ("nextChange", "下一处改动"),
@@ -268,6 +270,8 @@ static DIFF_MODAL_ZH: &[(&str, &str)] = &[
 #[rustfmt::skip]
 static DIFF_MODAL_EN: &[(&str, &str)] = &[
     ("binaryNotSupported", "Binary file, diff preview not supported"),
+    ("dockClose", "Close (Esc)"),
+    ("dockOpenInTab", "Open in tab"),
     ("inline", "Inline"),
     ("loading", "Loading..."),
     ("nextChange", "Next change"),
@@ -3308,6 +3312,7 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("shortcuts.terminalOps", "终端操作"),
     ("shortcuts.terminalSearch", "在当前终端中查找"),
     ("shortcuts.terminalWarning", "这会让终端里的程序收不到 {keys}"),
+    ("shortcuts.toggleGit", "开合 Git 变更面板"),
     ("shortcuts.toggleGlobalSearch", "打开/关闭全局搜索"),
     ("shortcuts.toggleMaximize", "最大化 / 还原当前分屏区域"),
     ("shortcuts.toggleSessions", "开合 AI 会话面板"),
@@ -3694,6 +3699,7 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("shortcuts.terminalOps", "Terminal actions"),
     ("shortcuts.terminalSearch", "Find in current terminal"),
     ("shortcuts.terminalWarning", "Programs in the terminal will no longer receive {keys}"),
+    ("shortcuts.toggleGit", "Toggle the Git changes panel"),
     ("shortcuts.toggleGlobalSearch", "Toggle global search"),
     ("shortcuts.toggleMaximize", "Maximize / restore current pane"),
     ("shortcuts.toggleSessions", "Toggle the AI session panel"),

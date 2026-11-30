@@ -24,8 +24,8 @@
 //!
 //! # 与原版表的两处差异(都有意)
 //!
-//! 1. **多出 GPUI 独有的三条**(`ctrl-shift-a` / `u` / `j`):原版边栏没有这几个
-//!    面板,描述文案是 R 批往 TS 源头补的;
+//! 1. **多出 GPUI 独有的几条**(`ctrl-shift-a` / `g` / `u` / `j`):原版边栏没有这几个
+//!    面板或快捷键,描述文案是往 TS 源头补的;
 //! 2. 剪贴板那两条(`Ctrl+Shift+C/V`)在原版是「xterm 的 customKeyEventHandler 消费,
 //!    表里只为设置页展示」,GPUI 侧同样如此 —— 由 `mt_ui::TerminalView::on_key_down`
 //!    自己吃掉,这里是 [`Scope::Terminal`],**不绑 action**(绑了就轮不到终端)。
@@ -90,7 +90,7 @@ use crate::{
     JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewTerminal, NextPane,
     OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
     ResizeSplitDown, ResizeSplitLeft, ResizeSplitRight, ResizeSplitUp, SelectPane, SplitDown,
-    SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleMaximizePane,
+    SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleGit, ToggleMaximizePane,
     ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, command_library,
     project_switcher, quick_open, search_modal,
 };
@@ -450,7 +450,7 @@ pub const HOTKEYS: &[HotkeyDef] = &[
         G_GLOBAL,
         "shortcuts.toggleSidebar",
     ),
-    // GPUI 独有的三条(原版边栏没有这几个面板)
+    // GPUI 独有的四条(原版边栏没有这几个面板或快捷键)
     def(
         "toggleSessions",
         "ctrl-shift-a",
@@ -458,6 +458,17 @@ pub const HOTKEYS: &[HotkeyDef] = &[
         Cmd,
         G_GLOBAL,
         "shortcuts.toggleSessions",
+    ),
+    // 右抽屉的 Git 页(与边条 Git 按钮同一个开关)。G 取 VS Code 源代码管理的 Ctrl+Shift+G;
+    // 终端里 Ctrl+Shift+G 在传统编码下与 Ctrl+G 同字节,shell / TUI 要的那个 Ctrl+G
+    // (readline 的 abort、nano 的帮助)不受影响(与 Ctrl+Shift+O 同一条理由)
+    def(
+        "toggleGit",
+        "ctrl-shift-g",
+        Scope::Global,
+        Cmd,
+        G_GLOBAL,
+        "shortcuts.toggleGit",
     ),
     def(
         "toggleUsage",
@@ -1767,6 +1778,25 @@ fn internal_bindings() -> Vec<KeyBinding> {
         git_diff::GitCommitDiffPrevFile,
         Some(git_diff::COMMIT_DIFF_CONTEXT),
     ));
+    // Git diff 吸附栏(Git 抽屉最左边那一栏,见 `git_diff::dock`)。栏里的正文容器照旧是上面
+    // 两个 context,那几条原样生效;栏根上再补几条。Esc 关栏:单文件 diff 自己那条(清行勾选,
+    // 更深的谓词)先试,没有勾选时放行才落到这一条;提交文件形态没有清勾选,直接关。F7 /
+    // Shift+F7 / Alt+← / Alt+→ 让提交文件形态也能跳改动、换文件(单文件 diff 形态由更深的
+    // `GitFileDiff` 那几条先接住);不补的话 Alt+方向键会落到工作区那条,把焦点挪进终端分屏
+    let dock = Some(git_diff::DOCK_CONTEXT);
+    bindings.push(KeyBinding::new("escape", git_diff::GitDiffDockClose, dock));
+    bindings.push(KeyBinding::new("f7", git_diff::GitDiffNextChange, dock));
+    bindings.push(KeyBinding::new(
+        "shift-f7",
+        git_diff::GitDiffPrevChange,
+        dock,
+    ));
+    bindings.push(KeyBinding::new(
+        "alt-right",
+        git_diff::GitDiffNextFile,
+        dock,
+    ));
+    bindings.push(KeyBinding::new("alt-left", git_diff::GitDiffPrevFile, dock));
 
     // Git 提交历史(焦点在历史区时)。**不进快捷键表** —— 面板内部键位,同上。
     // `GitHistory` 比 `Workspace` 深,Ctrl+F 在历史区里归过滤框、出了历史区照旧是
@@ -1951,6 +1981,7 @@ fn binding_for_with(id: &str, keystroke: &str, cx: Option<&App>) -> Option<KeyBi
         "openSettings" => make_binding(keystroke, OpenTerminalSettings, Some(WORKSPACE), cx),
         "toggleSidebar" => make_binding(keystroke, ToggleMiddleColumn, Some(WORKSPACE), cx),
         "toggleSessions" => make_binding(keystroke, ToggleSessions, Some(WORKSPACE), cx),
+        "toggleGit" => make_binding(keystroke, ToggleGit, Some(WORKSPACE), cx),
         "toggleUsage" => make_binding(keystroke, ToggleUsage, Some(WORKSPACE), cx),
         "jumpAttention" => make_binding(keystroke, JumpAttention, Some(WORKSPACE), cx),
         "commandLibrary" => make_binding(keystroke, ToggleCommandLibrary, Some(WORKSPACE), cx),
@@ -2135,6 +2166,7 @@ mod tests {
             KeyBinding::new("ctrl-,", OpenTerminalSettings, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-b", ToggleMiddleColumn, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-a", ToggleSessions, Some(WORKSPACE)),
+            KeyBinding::new("ctrl-shift-g", ToggleGit, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-u", ToggleUsage, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-j", JumpAttention, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-k", ToggleCommandLibrary, Some(WORKSPACE)),
@@ -2206,6 +2238,7 @@ mod tests {
             ("openSettings", "cmd-,"),
             ("toggleSidebar", "cmd-shift-b"),
             ("toggleSessions", "cmd-shift-a"),
+            ("toggleGit", "cmd-shift-g"),
             ("toggleUsage", "cmd-shift-u"),
             ("jumpAttention", "cmd-shift-j"),
             ("commandLibrary", "cmd-shift-k"),
@@ -2487,6 +2520,56 @@ mod tests {
         }
         // 反面:终端之外(文件树 / 面板)照旧是组件库的焦点导航,别把 Tab 一并废掉
         assert_eq!(hits(&keymap, "tab", &contexts(&["Root"])).len(), 1);
+    }
+
+    /// Git diff 吸附栏(`git_diff::dock`):单文件 diff 形态里 Esc 先清行勾选、没有勾选才落到
+    /// 关栏;提交文件形态直接关栏。两种形态里 F7 / Alt+→ 都先落到栏里的动作上(排在工作区
+    /// Alt+方向键切 pane 焦点那条前面),页签里那几条绑定照旧在。
+    #[test]
+    fn 吸附栏里_esc_先清勾选再关栏() {
+        let keymap = full_keymap(Platform::Other);
+        let file = contexts(&[
+            "Root",
+            WORKSPACE,
+            git_diff::DOCK_CONTEXT,
+            git_diff::FILE_DIFF_CONTEXT,
+        ]);
+        let commit = contexts(&[
+            "Root",
+            WORKSPACE,
+            git_diff::DOCK_CONTEXT,
+            git_diff::COMMIT_DIFF_CONTEXT,
+        ]);
+        let clear = git_diff::GitDiffClearPicks.name();
+        let close = git_diff::GitDiffDockClose.name();
+        assert_eq!(hits(&keymap, "escape", &file), [clear, close]);
+        assert_eq!(hits(&keymap, "escape", &commit), [close]);
+        for stack in [&file, &commit] {
+            assert_eq!(
+                hits(&keymap, "f7", stack).first(),
+                Some(&git_diff::GitDiffNextChange.name())
+            );
+            assert_eq!(
+                hits(&keymap, "alt-right", stack).first(),
+                Some(&git_diff::GitDiffNextFile.name())
+            );
+            assert_eq!(
+                hits(&keymap, "alt-left", stack).first(),
+                Some(&git_diff::GitDiffPrevFile.name())
+            );
+        }
+        // 提交文件形态的 ↑ / ↓、两种形态的 Ctrl+C 照旧是页签那几条
+        assert_eq!(
+            hits(&keymap, "down", &commit),
+            [git_diff::GitCommitDiffNextFile.name()]
+        );
+        assert_eq!(
+            hits(&keymap, "ctrl-c", &file).first(),
+            Some(&git_diff::GitDiffCopy.name())
+        );
+        // 吸附栏之外(页签里)Esc 照旧只有清勾选那一条
+        let tab = contexts(&["Root", WORKSPACE, git_diff::FILE_DIFF_CONTEXT]);
+        assert_eq!(hits(&keymap, "escape", &tab), [clear]);
     }
 
     /// **解绑或改走之后,旧键位真正落回终端**:在终端里一条绑定都匹配不上(gpui 才会把这次
