@@ -31,6 +31,14 @@
 //! `SetWindowPos` 是同步发消息,预览线程卡在处理器里时 UI 跟着卡):容器收到 `WM_SIZE`
 //! 只给视图投一条消息,由预览线程自己量容器、挪视图、`SetRect`。
 //!
+//! **容器是分层子窗口**(`WS_EX_LAYERED` + 不透明的 `SetLayeredWindowAttributes`,要求清单声明
+//! Win8+,`resources/mini-term.manifest.xml` 声明的是 Win10)。GPUI 主窗口带
+//! `WS_EX_NOREDIRECTIONBITMAP`、整窗走 DirectComposition,没有重定向表面:WebView2 自己走
+//! DirectComposition 不受影响,但 PowerPoint 的幻灯片面是往重定向表面上画的,挂在普通子窗口
+//! 下面就画不出来 —— 那块透明,露出主窗口后面的东西(11-30 真机实测)。分层子窗口有自己的
+//! 重定向表面,整棵子树(视图、处理器跨进程的窗口)都画进它里面。PowerToys Peek 在同样没有
+//! 重定向表面的 WinUI 3 窗口里嵌预览处理器,也是这个做法。
+//!
 //! # 重入
 //!
 //! 预览线程上每次 COM 调用期间(`busy`),模态循环可能派发窗口消息(发来的消息一定派发,
@@ -143,7 +151,8 @@ mod imp {
         BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
         DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
         DrawTextW, EndPaint, FillRect, HDC, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-        SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+        RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT, UpdateWindow,
     };
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{
@@ -161,11 +170,12 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_DESTROY,
-        WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WNDCLASSW, WS_CHILD,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+        GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LWA_ALPHA, LoadCursorW, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT,
+        WM_PRINTCLIENT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
     };
     use windows::core::{GUID, HSTRING, Interface as _, PCWSTR, PWSTR, w};
 
@@ -267,7 +277,7 @@ mod imp {
             // SAFETY: 父窗口是 GPUI 的主窗口,在 UI 线程上
             let hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_NOPARENTNOTIFY,
+                    WS_EX_NOPARENTNOTIFY | WS_EX_LAYERED,
                     CONTAINER_CLASS,
                     PCWSTR::null(),
                     WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
@@ -284,6 +294,11 @@ mod imp {
             .map_err(|err| format!("建容器窗口失败: {err}"))?;
             // SAFETY: 窗口刚建好;这份引用计数在 WM_NCDESTROY 里还回去
             unsafe {
+                // 分层窗口要先定透明度才会显示;不透明 = 有自己的重定向表面(理由见模块注释
+                // 「窗口层级」)。失败只记日志:PowerPoint 那类会透明,Word / Excel 照常
+                if let Err(err) = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) {
+                    tracing::warn!("[office-preview] 容器设分层属性失败: {err}");
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(shared.clone()) as isize);
             }
             let container = Container {
@@ -864,6 +879,11 @@ mod imp {
             // SAFETY: 本线程上的 COM 调用;矩形是视图自己的坐标
             let _ = unsafe { handler.SetRect(&rect) };
             with_view(|v| v.busy = false);
+            // 处理器改完尺寸不一定自己重画(Word 的滚动条、两条滚动条交汇的角块会留着旧样子 /
+            // 发黑;PowerToys Peek 同样在 SetRect 后补一次重画):整棵子树连同跨进程的窗口标脏
+            // SAFETY: 本线程的窗口;子窗口跨进程时只是标脏,不同步等它画
+            let _ =
+                unsafe { RedrawWindow(Some(view), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN) };
         }
     }
 
