@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     AbsoluteLength, AnyElement, App, Bounds, ContentMask, DispatchPhase, Element, ElementId,
     Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    LayoutId, MouseMoveEvent, Pixels, Refineable as _, Style, Styled, Window, canvas, div, point,
-    px, size,
+    LayoutId, MouseExitEvent, MouseMoveEvent, Pixels, Refineable as _, ScrollEvent, Style, Styled,
+    Window, canvas, div, point, px, size,
 };
 use mt_ui::motion::{Easing, cubic_bezier_at, ease};
 
@@ -445,6 +445,18 @@ pub struct RevealFramePrepaint {
     hitbox: Option<Hitbox>,
 }
 
+/// 指针是否落在框体 hitbox 上(未被前方 `BlockMouse` 遮挡,且指针未离开窗口)。
+///
+/// 不用 [`Hitbox::is_hovered`]:gpui-fast 在滚轮 / 触控板滚动期间会进入 `hover_freeze`
+/// (100ms 内绘制帧里 `is_hovered` 返回 `false`,停滚后 `refresh` 恢复),用来防列表行
+/// 悬停乱闪;但 `RevealFrame` 是列表外静止的浮层壳,查它会导致滚动时背景一下淡底一下实底。
+/// 同时键盘输入也会抑制 `is_hovered`(而 SSH 悬浮框刻意不抢终端焦点)。
+/// `should_handle_scroll` 直接查 `window.mouse_hit_test.ids`:既避开 `hover_freeze` 与
+/// 键盘模态,又遵守 `BlockMouse` 遮挡、`content_mask` 与 `MouseExited`(`fast_pointer_outside`)。
+fn frame_hovered(hitbox: &Hitbox, window: &Window) -> bool {
+    hitbox.should_handle_scroll(window)
+}
+
 impl Element for RevealFrame {
     type RequestLayoutState = ();
     type PrepaintState = RevealFramePrepaint;
@@ -540,10 +552,39 @@ impl Element for RevealFrame {
             window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
             return;
         };
-        let hovered = prepaint
-            .hitbox
-            .as_ref()
-            .is_some_and(|hitbox| hitbox.is_hovered(window));
+        let hovered = chrome.hover_dependent()
+            && prepaint
+                .hitbox
+                .as_ref()
+                .is_some_and(|hitbox| frame_hovered(hitbox, window));
+        // 悬停态变了要重画(在子元素之前注册 Capture 监听,避免被子元素吞掉)
+        if chrome.hover_dependent()
+            && let Some(hitbox) = prepaint.hitbox.clone()
+        {
+            let view = window.current_view();
+            let move_hitbox = hitbox.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && frame_hovered(&move_hitbox, window) != hovered
+                {
+                    cx.notify(view);
+                }
+            });
+            let scroll_hitbox = hitbox.clone();
+            window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && frame_hovered(&scroll_hitbox, window) != hovered
+                {
+                    cx.notify(view);
+                }
+            });
+            if hovered {
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        cx.notify(view);
+                    }
+                });
+            }
+        }
         // 底色 + 阴影 → 内容(裁剪窗内)→ 边框压在最上面(`Style::paint` 的顺序);
         // 阴影随开合进度同步淡入淡出,避免 progress≈0 时一条细缝拖着满强度大阴影
         let mut style = chrome.style(hovered);
@@ -554,17 +595,6 @@ impl Element for RevealFrame {
         style.paint(prepaint.frame, window, cx, |window, cx| {
             window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
         });
-        // 悬停态变了要重画(与 gpui div 的 hover 样式同一手法)
-        if chrome.hover_dependent()
-            && let Some(hitbox) = prepaint.hitbox.clone()
-        {
-            let view = window.current_view();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture && hitbox.is_hovered(window) != hovered {
-                    cx.notify(view);
-                }
-            });
-        }
     }
 }
 
@@ -751,5 +781,137 @@ mod tests {
         assert!(!state.is_mounted() && !state.is_shown());
         assert!(!state.note_anchor(bounds(180.0)));
         assert_eq!(state.hide_remaining(), Duration::ZERO);
+    }
+
+    #[gpui::test]
+    fn 悬停底色在滚动与键盘输入时不闪回淡底(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            Context, InteractiveElement as _, ListAlignment, ListState, Modifiers, MouseExitEvent,
+            ParentElement as _, Render, ScrollDelta, ScrollEvent, Styled as _, TouchPhase,
+            VisualTestContext, hsla, list, prelude::FluentBuilder as _,
+        };
+
+        let idle_bg = hsla(0.6, 0.5, 0.2, 0.3);
+        let hover_bg = hsla(0.1, 0.8, 0.5, 1.0);
+        let border_color = hsla(0.0, 0.0, 0.5, 1.0);
+
+        struct Host {
+            list: ListState,
+            occluded: bool,
+            idle_bg: Hsla,
+            hover_bg: Hsla,
+            border_color: Hsla,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(40.0))
+                            .top(px(40.0))
+                            .child(reveal_frame(
+                                div().w(px(200.0)).h(px(160.0)).p(px(1.0)).child(
+                                    list(self.list.clone(), |ix, _, _| {
+                                        div()
+                                            .h(px(24.0))
+                                            .child(format!("row {ix}"))
+                                            .into_any_element()
+                                    })
+                                    .size_full(),
+                                ),
+                                RevealFrameState {
+                                    progress: 1.0,
+                                    origin_x: None,
+                                    open: true,
+                                    settled: true,
+                                },
+                                Some(Chrome {
+                                    bg: self.idle_bg,
+                                    hover_bg: Some(self.hover_bg),
+                                    border_color: self.border_color,
+                                    border_width: px(1.0),
+                                    radius: px(8.0).into(),
+                                    shadow: ShadowMode::OnHover,
+                                    occlude: true,
+                                }),
+                            )),
+                    )
+                    .when(self.occluded, |el| {
+                        el.child(div().absolute().top_0().left_0().size_full().occlude())
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Host {
+            list: ListState::new(40, ListAlignment::Top, px(100.0)),
+            occluded: false,
+            idle_bg,
+            hover_bg,
+            border_color,
+        });
+        cx.run_until_parked();
+
+        let has_bg = |cx: &mut VisualTestContext, color: Hsla| -> bool {
+            cx.update(|window, _| {
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .any(|quad| quad.background.as_solid() == Some(color))
+            })
+        };
+
+        assert!(has_bg(cx, idle_bg), "初始指针在框外，应画淡底");
+        assert!(!has_bg(cx, hover_bg));
+
+        let inside = point(px(100.0), px(100.0));
+        let outside = point(px(5.0), px(5.0));
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert!(has_bg(cx, hover_bg), "移入框内后应画实底");
+        assert!(!has_bg(cx, idle_bg));
+
+        for _ in 0..2 {
+            cx.simulate_event(ScrollEvent {
+                position: inside,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            });
+            assert!(has_bg(cx, hover_bg), "框内滚轮滚动期间悬停背景不能闪回淡底");
+            assert!(!has_bg(cx, idle_bg));
+        }
+
+        cx.simulate_keystrokes("a");
+        assert!(
+            has_bg(cx, hover_bg),
+            "鼠标停在框内时键盘输入不能让背景掉回淡底"
+        );
+        assert!(!has_bg(cx, idle_bg));
+
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        assert!(has_bg(cx, idle_bg), "移出框外后应切回淡底");
+        assert!(!has_bg(cx, hover_bg));
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert!(has_bg(cx, hover_bg), "再次移入后恢复实底");
+
+        cx.simulate_event(MouseExitEvent::default());
+        assert!(has_bg(cx, idle_bg), "鼠标离开窗口后应切回淡底");
+        assert!(!has_bg(cx, hover_bg));
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert!(has_bg(cx, hover_bg), "重回窗口内后恢复实底");
+
+        view.update(cx, |host, cx| {
+            host.occluded = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(has_bg(cx, idle_bg), "被 BlockMouse 遮挡后应切回淡底");
+        assert!(!has_bg(cx, hover_bg));
     }
 }
