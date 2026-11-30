@@ -33,10 +33,16 @@
 //!
 //! # 重入
 //!
-//! 预览线程上每次 COM 调用期间(`busy`),模态循环照样派发窗口消息。这期间到的「改尺寸」
-//! 「收场」只记下来,调用返回之后再补做([`imp`] 的 `drain`),不在处理器的调用里套调用。
+//! 预览线程上每次 COM 调用期间(`busy`),模态循环可能派发窗口消息(发来的消息一定派发,
+//! 投来的消息默认不派发)。这期间到的「收场」与「改尺寸」里调处理器的那一半(`SetRect`)
+//! 只记下来,调用返回之后再补做([`imp`] 的 `drain`),不在处理器的调用里套调用。也因为
+//! 投来的「改尺寸」在加载期间轮不到,视图要等容器被摆好才建(`wait_until_placed`),
+//! 否则加载中视图铺不开、「加载中」看不见。
 //!
 //! # 内容怎么交给处理器
+//!
+//! 交之前先认文件头([`header_matches`]):内容不是 Office 格式的(HTML 版 `.xls`、改了扩展名
+//! 的文本、坏文件)不交 —— Office 处理器碰上它们会弹模态的格式转换对话框,弹在用户桌面上。
 //!
 //! 优先 `IInitializeWithStream`,流是**内存里的一份拷贝**(`CreateStreamOnHGlobal`):
 //! 处理器不握着磁盘上的文件。处理器不认流(或流初始化失败)才退到 `IInitializeWithFile`
@@ -74,6 +80,35 @@ pub(super) fn colorref(color: Hsla) -> u32 {
     channel(rgba.r) | (channel(rgba.g) << 8) | (channel(rgba.b) << 16)
 }
 
+/// 判文件头要读的字节数(OLE 复合文档头最长,8 字节)。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const HEADER_LEN: usize = 8;
+
+/// 文件头与扩展名对不对得上。**对不上就不交给处理器**:内容不是 Office 格式的文件(网页系统
+/// 导出的 HTML「.xls」、改了扩展名的文本、坏文件)交给 Word / Excel,它们会弹「文件转换 /
+/// 请选择编码」「格式与扩展名不一致」这类模态对话框 —— 预览线程卡在 `Initialize` 里等它,
+/// 对话框还直接弹到用户桌面上(2026-11 E2E 实测:随机字节的 `.docx` 让 Word 弹出选编码框)。
+///
+/// - OOXML(含 `xlsb`、Visio 的 `vsdx` / `vsdm`)与 OpenDocument 都是 zip:`PK\x03\x04`;
+/// - 老格式 doc / xls / ppt / vsd 是 OLE 复合文档:`D0 CF 11 E0 A1 B1 1A E1`;`.doc` / `.dot`
+///   另外放行 RTF(老系统常把 RTF 存成 `.doc`,Word 直接认,不弹框)。
+///
+/// 加了密的 OOXML 文档外面是 OLE 复合文档,按这里的口径不交给处理器,落到「使用默认工具打开」
+/// (Word 打开时自己会问密码)。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn header_matches(ext: &str, head: &[u8]) -> bool {
+    const ZIP: &[u8] = b"PK\x03\x04";
+    const OLE: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    match ext.to_ascii_lowercase().as_str() {
+        "docx" | "dotx" | "xlsx" | "xltx" | "xlsb" | "pptx" | "ppsx" | "potx" | "vsdx" | "vsdm"
+        | "odt" | "ods" | "odp" => head.starts_with(ZIP),
+        "doc" | "dot" => head.starts_with(OLE) || head.starts_with(b"{\\rtf"),
+        "xls" | "xlt" | "ppt" | "pps" | "pot" | "vsd" => head.starts_with(OLE),
+        // 名单之外的扩展名走不到这里(见 `file_kind::OFFICE_EXTENSIONS`),不拦
+        _ => true,
+    }
+}
+
 /// 本页签的 Office 预览走到哪一步了。别的平台上只有 `Idle` 这一态(预览从不开始)。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) enum ShellPreview {
@@ -108,7 +143,7 @@ mod imp {
         BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
         DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
         DrawTextW, EndPaint, FillRect, HDC, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
     };
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{
@@ -129,8 +164,8 @@ mod imp {
         GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PostMessageW,
         PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_DESTROY,
-        WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+        WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WNDCLASSW, WS_CHILD,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
     };
     use windows::core::{GUID, HSTRING, Interface as _, PCWSTR, PWSTR, w};
 
@@ -154,6 +189,9 @@ mod imp {
 
     /// 「加载中」那行字的字号(逻辑像素),与 `render_center` 同一档。
     const PLACEHOLDER_FONT_PX: i32 = 13;
+
+    /// 建视图前等容器被摆好的上限(见 `wait_until_placed`)。
+    const PLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// 这个扩展名在本机注册的预览处理器。没有扩展名 / 没注册(没装 Office)返回 `None`。
     pub(in crate::file_viewer) fn handler_for(path: &Path) -> Option<GUID> {
@@ -485,6 +523,7 @@ mod imp {
         } = args;
         let container = HWND(container as *mut _);
         let instance = HINSTANCE(instance as *mut _);
+        wait_until_placed(container, &shared);
         // SAFETY: 本线程自己的 OLE 初始化与窗口;处理器只在本线程上用
         unsafe {
             match OleInitialize(None) {
@@ -519,6 +558,14 @@ mod imp {
                             });
                             // 先填视图、再看叫停(配对见 `Container::drop`)
                             shared.view.store(view.0 as isize, Ordering::SeqCst);
+                            // 先登记视图、再按容器现在的大小摆一次:容器在登记之前就被摆过的话,
+                            // 那次 WM_SIZE 找不到视图、投不过来,视图会一直是建它时的 0×0
+                            // (「加载中」看不见,处理器 SetWindow 拿到空矩形;E2E 实测)
+                            resize();
+                            // 进处理器之前先把「加载中」同步画出来:加载期间 COM 的模态循环
+                            // 连 WM_PAINT 都不派发,不先画,拉起 Word 的那一两秒这块是黑的
+                            // (容器的底色被视图挡着;E2E 实测)
+                            let _ = UpdateWindow(view);
                             if shared.cancel.load(Ordering::SeqCst) {
                                 drop(done);
                                 close();
@@ -605,6 +652,7 @@ mod imp {
         background: u32,
         text_color: u32,
     ) -> Result<(IPreviewHandler, &'static str), String> {
+        check_header(path)?;
         // SAFETY: 都是本线程上的 COM 调用;失败时把已经交给处理器的窗口收回来
         unsafe {
             let handler: IPreviewHandler = CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER)
@@ -625,6 +673,24 @@ mod imp {
                 return Err(format!("DoPreview: {err}"));
             }
             Ok((handler, how))
+        }
+    }
+
+    /// 文件头对不上扩展名就不交给处理器(理由见 [`super::header_matches`])。
+    fn check_header(path: &Path) -> Result<(), String> {
+        use std::io::Read as _;
+
+        let mut head = Vec::with_capacity(super::HEADER_LEN);
+        std::fs::File::open(path)
+            .and_then(|file| file.take(super::HEADER_LEN as u64).read_to_end(&mut head))
+            .map_err(|err| format!("读文件头: {err}"))?;
+        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if super::header_matches(ext, &head) {
+            Ok(())
+        } else {
+            Err(format!(
+                "文件头 {head:02X?} 不是 .{ext} 的格式,不交给处理器(Office 会弹格式转换对话框)"
+            ))
         }
     }
 
@@ -742,10 +808,36 @@ mod imp {
         }
     }
 
+    /// 等容器被摆好(有了非零大小)再建视图,最多等 [`PLACE_WAIT`],叫停了立刻不等。
+    ///
+    /// 容器建好时是 0×0,GPUI 下一帧才把它摆到位。按 0×0 建的视图在加载期间铺不开:加载时
+    /// 预览线程卡在同步 COM 调用里,COM 默认的模态循环**不派发投来的消息**(默认消息过滤器
+    /// 只放行激活类消息),容器发来的「改尺寸」要等加载完才轮得到 ——「加载中」看不见,处理器
+    /// `SetWindow` 拿到空矩形(E2E 实测)。页签一打开就被切走、一直没被摆的,等满就照常往下走,
+    /// 露面时的「改尺寸」在加载完之后补做。
+    fn wait_until_placed(container: HWND, shared: &Shared) {
+        let deadline = std::time::Instant::now() + PLACE_WAIT;
+        loop {
+            let mut rect = RECT::default();
+            // SAFETY: 跨线程读容器的客户区不发消息
+            let _ = unsafe { GetClientRect(container, &mut rect) };
+            if (rect.right > rect.left && rect.bottom > rect.top)
+                || shared.cancel.load(Ordering::SeqCst)
+                || std::time::Instant::now() >= deadline
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// 视图铺满容器现在的大小,处理器跟着改。
+    ///
+    /// 视图是本线程的普通窗口,有机会就当场跟上容器;只有 `SetRect` 是调处理器:正在调处理器
+    /// (`busy`)时记下来,调用返回后由 `drain` 补做。
     fn resize() {
-        let Some((view, container, handler)) =
-            with_view(|v| Some((v.hwnd, v.container, v.handler.clone())))
+        let Some((view, container, handler, busy)) =
+            with_view(|v| Some((v.hwnd, v.container, v.handler.clone(), v.busy)))
         else {
             return;
         };
@@ -762,6 +854,10 @@ mod imp {
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+        }
+        if busy {
+            with_view(|v| v.pending_resize = true);
+            return;
         }
         if let Some(handler) = handler {
             with_view(|v| v.busy = true);
@@ -805,7 +901,10 @@ mod imp {
     ) -> LRESULT {
         match msg {
             WM_MT_RESIZE => {
-                with_view(|v| v.pending_resize = true);
+                // 收场之后不再挪(视图可能已经在销毁途中)
+                if !with_view(|v| v.closed) {
+                    resize();
+                }
                 drain();
                 LRESULT(0)
             }
@@ -818,6 +917,11 @@ mod imp {
             WM_PAINT => {
                 // SAFETY: 正在处理本窗口的绘制消息
                 unsafe { paint(hwnd) };
+                LRESULT(0)
+            }
+            WM_PRINTCLIENT => {
+                // SAFETY: wparam 是请求方给的 DC
+                unsafe { paint_into(hwnd, HDC(wparam.0 as *mut _)) };
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -839,14 +943,24 @@ mod imp {
         }
     }
 
-    /// 铺底色;处理器还没画出来时正中写一行「加载中」。
+    /// WM_PAINT:在 BeginPaint 给的 DC 上画。
     unsafe fn paint(hwnd: HWND) {
-        let (background, text_color, mut text, ready) =
-            with_view(|v| (v.background, v.text_color, v.text.clone(), v.ready));
-        // SAFETY: BeginPaint / EndPaint 配对;字体与刷子用完即删、DC 原样还原
+        // SAFETY: BeginPaint / EndPaint 配对
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
+            paint_into(hwnd, hdc);
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    /// 铺底色;处理器还没画出来时正中写一行「加载中」。WM_PAINT 与 WM_PRINTCLIENT 共用 ——
+    /// 后者是 PrintWindow / 缩略图这类「往给定 DC 里画一遍」的请求,没有合成的桌面上截图只走它。
+    unsafe fn paint_into(hwnd: HWND, hdc: HDC) {
+        let (background, text_color, mut text, ready) =
+            with_view(|v| (v.background, v.text_color, v.text.clone(), v.ready));
+        // SAFETY: 调用方给的是本窗口可画的 DC;字体与刷子用完即删、DC 原样还原
+        unsafe {
             fill(hwnd, hdc, background);
             if !ready && !text.is_empty() {
                 let dpi = GetDpiForWindow(hwnd).max(96) as i32;
@@ -881,7 +995,6 @@ mod imp {
                 SelectObject(hdc, old);
                 let _ = DeleteObject(font.into());
             }
-            let _ = EndPaint(hwnd, &ps);
         }
     }
 
@@ -1071,6 +1184,11 @@ mod imp {
             let files = std::env::var("MT_OFFICE_PREVIEW_SMOKE")
                 .expect("设 MT_OFFICE_PREVIEW_SMOKE=<文件;文件…>");
             for file in files.split(';').filter(|f| !f.is_empty()) {
+                // `!` 开头 = 文件头对不上扩展名的坏文件:应当很快失败、不拉起处理器(不弹框)
+                let (expect_reject, file) = match file.strip_prefix('!') {
+                    Some(file) => (true, file),
+                    None => (false, file),
+                };
                 let path = PathBuf::from(file);
                 let clsid = handler_for(&path).expect("这个扩展名没有预览处理器");
                 // SAFETY: 本线程建、本线程销毁的隐藏顶层窗口
@@ -1121,6 +1239,28 @@ mod imp {
                     );
                 };
                 let loaded = started.elapsed();
+                if expect_reject {
+                    let err = result.expect_err("坏文件不该加载成功");
+                    println!("{file}: 拒绝 {loaded:?}: {err}");
+                    assert!(
+                        err.contains("文件头"),
+                        "{file}: 应当在认文件头时拒绝: {err}"
+                    );
+                    assert!(
+                        loaded < Duration::from_secs(5),
+                        "{file}: 拒绝得太慢 {loaded:?}"
+                    );
+                    drop(host);
+                    // SAFETY: 只查句柄是否还有效
+                    while unsafe { IsWindow(Some(container)) }.as_bool() {
+                        pump_for(Duration::from_millis(30));
+                    }
+                    // SAFETY: 本线程建的窗口
+                    unsafe {
+                        let _ = DestroyWindow(parent);
+                    }
+                    continue;
+                }
                 let how = result.unwrap_or_else(|err| panic!("{file}: 加载失败: {err}"));
                 // 处理器自己的窗口应当挂在视图下面
                 // SAFETY: 本线程只读窗口层级
@@ -1233,6 +1373,51 @@ mod tests {
         assert_eq!(colorref(gpui::rgb(0x112233).into()), 0x0033_2211);
         assert_eq!(colorref(gpui::rgb(0xFFFFFF).into()), 0x00FF_FFFF);
         assert_eq!(colorref(gpui::rgb(0x000000).into()), 0);
+    }
+
+    const ZIP: &[u8] = b"PK\x03\x04\x14\x00\x06\x00";
+    const OLE: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+    #[test]
+    fn 文件头按格式家族认() {
+        for ext in ["docx", "XLSX", "pptx", "xlsb", "vsdx", "odt", "ods", "odp"] {
+            assert!(header_matches(ext, ZIP), "{ext} 是 zip");
+            assert!(!header_matches(ext, OLE), "{ext} 不认 OLE(加密文档走回落)");
+        }
+        for ext in ["doc", "xls", "ppt", "vsd", "dot", "xlt", "pps", "pot"] {
+            assert!(header_matches(ext, OLE), "{ext} 是 OLE 复合文档");
+            assert!(!header_matches(ext, ZIP), "{ext} 不认 zip");
+        }
+        assert!(
+            header_matches("doc", b"{\\rtf1\\ansi"),
+            "RTF 存成 .doc 放行"
+        );
+        assert!(
+            !header_matches("xls", b"<html><bo"),
+            "网页导出的 HTML「.xls」不交给 Excel"
+        );
+        assert!(!header_matches("xls", b"<?xml ve"), "SpreadsheetML 同上");
+        assert!(
+            !header_matches("doc", b"hello wo"),
+            "改了扩展名的文本不交给 Word"
+        );
+    }
+
+    #[test]
+    fn 空文件与截断的文件头一律不认() {
+        assert!(!header_matches("docx", b""));
+        assert!(!header_matches("docx", b"PK"));
+        assert!(!header_matches("xls", &OLE[..4]));
+    }
+
+    #[test]
+    fn office_名单里的扩展名都有文件头规则() {
+        for ext in super::super::file_kind::OFFICE_EXTENSIONS {
+            assert!(
+                !header_matches(ext, b"garbage!"),
+                "{ext} 没有文件头规则,乱码文件会交给 Office 弹框"
+            );
+        }
     }
 
     #[cfg(windows)]
