@@ -2237,7 +2237,7 @@ impl FileViewer {
     }
 
     /// 「文件过大」页上 HTML / Markdown 多出来的一块:上限可调的说明 +「调整上限」(打开
-    /// 设置的「编辑器」页)+「重新加载」(按设置里的新上限重读)。设置是模态面板,关掉时
+    /// 设置的「外部编辑器」页)+「重新加载」(按设置里的新上限重读)。设置是模态面板,关掉时
     /// 不会再激活这个页签,所以重读要给一个显式的按钮。
     fn render_size_limit_note(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()

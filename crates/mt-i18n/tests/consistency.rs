@@ -336,7 +336,7 @@ use mt_i18n::{
 /// 2073 → 2075：看图页签默认原始尺寸、可缩放平移 —— 工具栏「原始大小」按钮与百分比上的
 /// 操作提示（`fileViewer.{imageActualSize,imageViewHint}`；放大 / 缩小 / 适应窗口复用
 /// `fileViewer.lightbox*`）。
-/// 2075 → 2081：HTML / Markdown 文件页的大小上限做成设置项 —— 设置「编辑器」页的
+/// 2075 → 2081：HTML / Markdown 文件页的大小上限做成设置项 —— 设置「外部编辑器」页的
 /// `settings.editor.{previewGroup,previewMaxSizeTitle,previewMaxSizeDesc}` 与「文件过大」页
 /// 的 `fileViewer.{tooLargeAdjustHint,tooLargeAdjust,tooLargeReload}`（`fileViewer.tooLarge`、
 /// `diffModal.tooLarge`、`commitDiff.tooLarge` 改为带 `{limit}` 占位，条数不变）。

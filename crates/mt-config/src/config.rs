@@ -265,7 +265,7 @@ pub struct AppConfig {
     /// 页签共用一份)。`None` = UI 层默认开启;标题不足两条的文档本来就不出目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_outline_visible: Option<bool>,
-    /// HTML / Markdown 文件页能打开的最大尺寸(MB,设置 →「编辑器」→「文件预览」)。
+    /// HTML / Markdown 文件页能打开的最大尺寸(MB,设置 →「外部编辑器」→「文件预览」)。
     /// 只管这两类(它们的预览要整份读进来);其它文件仍是 `mt_project::fs::MAX_FILE_VIEW_SIZE`
     /// 的固定 1 MB。`None` = [`DEFAULT_PREVIEW_FILE_MAX_MB`];手改坏的值由
     /// [`AppConfig::preview_file_max_bytes`] 钳回合法区间,不让整份 config 反序列化失败。
