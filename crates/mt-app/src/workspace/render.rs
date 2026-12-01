@@ -556,18 +556,11 @@ impl Workspace {
         // 原版 `w-[80vw] max-h-[85vh]` + 外壳默认 `pt-[10vh]`(`Modal.tsx:162`):
         // 左右各留 10vw,顶 10vh、底 5vh(10vh + 85vh = 95vh)
         let usage_viewport = window.viewport_size();
-        // 进出场与设置 / SSH / 移动端大面板同一套「从窗口顶边整块向下滑落 / 向上收回」:
+        // 进出场与弹窗宿主里的全部弹窗同一套「从窗口顶边整块向下滑落 / 向上收回」:
         // 遮罩压暗渐变,面板按最终尺寸排好完整滑入,退场反向收出视口顶边再卸。退场那几帧
         // 遮罩不再拦点击、面板不再接鼠标(`toggle_usage` 那一下面板已经被告知不可见,定时器照停)
         let usage_frame = self.usage_panel.as_ref().and_then(|_| {
-            dialog_host::shell_frame_with(
-                "usage-stats",
-                self.usage_open,
-                mt_ui::motion::SHEET_IN,
-                mt_ui::motion::SHEET_OUT,
-                window,
-                cx,
-            )
+            dialog_host::shell_frame("usage-stats", self.usage_open, window, cx)
         });
         let usage_layer = self
             .usage_panel
@@ -1019,13 +1012,30 @@ impl Render for Workspace {
             // `stop_active_drag` 自带一次 `window.refresh()` 就够了。资源管理器拖进来的
             // `ExternalPaths` 不经这里:OLE 拖拽期间 Esc 由拖源(Explorer)处理,
             // gpui 收到 `FileDropEvent::Exited` 时自己清 active_drag。
-            .capture_key_down(|event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key != "escape" || !cx.has_active_drag() {
+            //
+            // 同一处再管一件:**Esc 关用量统计**。它是自绘模态,不走弹窗宿主,没有
+            // `"Dialog"` 键位上下文,焦点多半还在背后的终端上 —— 不在捕获相截下来,
+            // Esc 就被 `TerminalView` 写进 PTY。只截不带修饰键的 Esc(与弹窗的 Esc → Cancel
+            // 同口径),且上面没压着别的覆盖物:面板里弹出的菜单 / 日期选择器、叠在它上面的
+            // 弹窗都进覆盖物栈,让它们自己先吃这次 Esc,关掉之后再按一次才收面板。
+            // 退场中(`usage_open` 已经是 false)不截,按键照常落到终端
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape" {
                     return;
                 }
-                cx.stop_active_drag(window);
-                cx.stop_propagation();
-            })
+                if cx.has_active_drag() {
+                    cx.stop_active_drag(window);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.usage_open
+                    && !event.keystroke.modifiers.modified()
+                    && overlay::allows(overlay::Yield::ToOverlay)
+                {
+                    this.toggle_usage(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_close_pane))
             .on_action(cx.listener(Self::on_split_right))

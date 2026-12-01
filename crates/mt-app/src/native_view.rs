@@ -336,7 +336,7 @@ fn finish_frame(window: &mut Window, cx: &mut App) {
         // `CreateTargetForHwnd(hwnd, false)`(子窗口叠在 GPUI 之上),所以全窗模态开着时
         // 除了禁用鼠标(`EnableWindow(false)`),还要把整窗压入 occluders 用 `SetWindowRgn`
         // 把子窗口裁空,防止 WebView2 压住设置/确认弹窗与毛玻璃背板;退场时交给
-        // `RevealBox::occlude_native` 按收起矩形逐帧裁剪。
+        // `SlideDownBox::occlude_native` 按收回途中的面板矩形逐帧裁剪。
         let dialog_open = crate::dialog_host::has_open(window, cx);
         let lightbox_open =
             crate::overlay::contains(crate::overlay::key(crate::overlay::kind::IMAGE_LIGHTBOX));

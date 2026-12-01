@@ -1,14 +1,17 @@
 //! 浮层开合的通用件:弹窗外壳、右键菜单、日期选择器、图片放大浮层共用。
 //!
 //! [`crate::popover_reveal`] 只会「水平某点、顶边往下长」,时长也是它自己那两档。这里补齐
-//! 另外几种浮层要的三样东西:
+//! 另外几种浮层要的四样东西:
 //!
 //! 1. [`Presence`]:可掉头的进出场进度(0 = 收起,1 = 全开),进 / 出各取一条
 //!    `mt_ui::motion` 规格。半路掉头从**当前显示值**起步、时长按剩余路程折算,不跳变 ——
 //!    与 `popover_reveal::Reveal` 同一套语义,只是规格可配;服从「启用动画」总开关;
-//! 2. [`reveal_box`]:任意原点、任意起点比例的裁剪窗展开。内容按最终尺寸排好,框体(底色 /
-//!    边框 / 阴影)按插值矩形画,内容只被同样大小的裁剪窗露出来 —— 全程不透明、不重排;
-//! 3. [`linger`]:离场托管。日期选择器 / 图片浮层的宿主收到关闭事件就 drop 实体,退场动画
+//! 2. [`reveal_box`]:任意原点、任意起点比例的裁剪窗展开(右键菜单、日期选择器这类从触发点
+//!    长出来的浮层)。内容按最终尺寸排好,框体(底色 / 边框 / 阴影)按插值矩形画,内容只被
+//!    同样大小的裁剪窗露出来 —— 全程不透明、不重排;
+//! 3. [`slide_down_box`]:页面中部的弹窗(弹窗宿主的全部弹窗 + 用量统计)整块从窗口顶边
+//!    滑落、向上收回。内容按最终尺寸排好,整块平移,不裁切;
+//! 4. [`linger`]:离场托管。日期选择器 / 图片浮层的宿主收到关闭事件就 drop 实体,退场动画
 //!    没处播;关闭那一刻把实体交给这里多活一个退场时长,由根视图挂着画完。
 //!
 //! # 口径(用户定稿)
@@ -235,7 +238,6 @@ pub struct RevealBox {
     chrome: Option<Style>,
     interactive: bool,
     occlude_native: bool,
-    measure: Option<Rc<Cell<Option<Size<Pixels>>>>>,
 }
 
 /// 把 `child` 包成带开合动画的浮层,`progress` 是 [`Presence`] 这一帧的值。默认:原点在顶边
@@ -249,7 +251,6 @@ pub fn reveal_box(child: impl IntoElement, progress: f32) -> RevealBox {
         chrome: None,
         interactive: true,
         occlude_native: false,
-        measure: None,
     }
 }
 
@@ -280,17 +281,10 @@ impl RevealBox {
     }
 
     /// `true` = 这一帧画出来的框体矩形登记成 HTML 预览 WebView 之上的不透明浮层
-    /// ([`crate::native_view::occlude_rect`]):这块从网页的点击区域里让出来。给退场中的
-    /// 模态外壳用 —— 它收起那一刻 WebView 就恢复收鼠标了,正在收的面板那块不能被网页抢走。
+    /// ([`crate::native_view::occlude_rect`]):这块从网页的点击区域里让出来。菜单 /
+    /// 日期选择器这类浮在网页上的浮层全程要它。
     pub fn occlude_native(mut self, occlude: bool) -> Self {
         self.occlude_native = occlude;
-        self
-    }
-
-    /// 每帧把内容的最终尺寸(布局盒)写进 `cell`。弹窗外壳拿它在退场时把面板钉在
-    /// 最后一帧开着时的尺寸上(见 `dialog_host::render_one`)。
-    pub fn measure_into(mut self, cell: Rc<Cell<Option<Size<Pixels>>>>) -> Self {
-        self.measure = Some(cell);
         self
     }
 }
@@ -334,9 +328,6 @@ impl Element for RevealBox {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        if let Some(cell) = self.measure.as_ref() {
-            cell.set(Some(bounds.size));
-        }
         let target = rect_of(bounds);
         let origin = match self.origin {
             RevealOrigin::Fraction(fx, fy) => (target.width * fx, target.height * fy),
@@ -421,11 +412,11 @@ impl Element for RevealBox {
     }
 }
 
-/// 大面板整块从顶边滑出时额外多退出的阴影余量(逻辑像素),防止 `progress = 0` 时
+/// 弹窗面板整块从顶边滑出时额外多退出的阴影余量(逻辑像素),防止 `progress = 0` 时
 /// 面板底缘投影在窗口顶边露出一道黑边。
 const SLIDE_SHADOW_CLEARANCE: f32 = 24.0;
 
-/// 整块大面板「从上往下滑入 / 从下往上收回」这一帧的纵向位移(逻辑像素,<= 0)。
+/// 弹窗面板「从上往下滑入 / 从下往上收回」这一帧的纵向位移(逻辑像素,<= 0)。
 ///
 /// - `progress = 0.0`:面板底边退到视口顶边之上(含阴影余量),画面里完全不可见;
 /// - `progress = 1.0`:严格归零,落位与未包动画逐像素一致。
@@ -438,7 +429,8 @@ pub fn slide_down_offset(progress: f32, target: FrameRect) -> f32 {
     -travel * (1.0 - p)
 }
 
-/// 整块面板「从上往下滑入 / 从下往上滑出」外壳。用 [`slide_down_box`] 构造。
+/// 整块面板「从上往下滑入 / 从下往上滑出」外壳。用 [`slide_down_box`] 构造。页面中部的
+/// 弹窗(弹窗宿主的全部弹窗、用量统计)都用它,配 `SHEET_IN` / `SHEET_OUT`。
 ///
 /// 布局按最终尺寸排好(零重排、内容全程不透明也不横向裁切);`prepaint` 经
 /// `window.with_element_offset` 将整块面板与内部全部交互坐标统一沿 Y 轴平移,

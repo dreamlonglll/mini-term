@@ -705,11 +705,12 @@ pub const OVERLAY_IN: TransitionSpec =
 /// `--motion-overlay-out` 0.14s(豁免)。
 pub const OVERLAY_OUT: TransitionSpec =
     TransitionSpec::exempt(Duration::from_millis(140), Easing::EaseOverlayOut);
-/// 活动栏大面板(用量统计 / 设置 / SSH / 移动端)从窗口顶边整块滑落入场(豁免)。
-/// 长程位移(700~1000px)配 320ms + [`Easing::SheetIn`],既清晰可见下落轨迹又稳稳刹停。
+/// 页面中部的弹窗(用量统计 / 设置 / SSH / 移动端,以及确认框、输入框、搜索、Git 各对话框
+/// 等全部弹窗)从窗口顶边整块滑落入场(豁免)。
+/// 长程位移(大面板 700~1000px)配 320ms + [`Easing::SheetIn`],既清晰可见下落轨迹又稳稳刹停。
 pub const SHEET_IN: TransitionSpec =
     TransitionSpec::exempt(Duration::from_millis(320), Easing::SheetIn);
-/// 活动栏大面板向上收回视口顶边退场(豁免):240ms + [`Easing::SheetOut`],即刻起步、顺滑加速收走。
+/// 页面中部的弹窗向上收回视口顶边退场(豁免):240ms + [`Easing::SheetOut`],即刻起步、顺滑加速收走。
 pub const SHEET_OUT: TransitionSpec =
     TransitionSpec::exempt(Duration::from_millis(240), Easing::SheetOut);
 /// `--motion-menu-in` 0.16s(豁免)。

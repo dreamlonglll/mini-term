@@ -20,9 +20,12 @@
 //! # 动画
 //!
 //! - **遮罩**压暗渐变进出(半透明黑底,不是内容闪现);
-//! - **面板**是与 SSH 浮层同一语言的裁剪窗展开([`crate::overlay_motion::reveal_box`]):
-//!   按最终尺寸排好,框体与裁剪窗从面板顶边水平中点的小框长到全尺寸,`OVERLAY_IN`;收起
-//!   反向 `OVERLAY_OUT`,播完才卸。面板内容全程不透明;
+//! - **面板**一律从窗口顶边整块向下滑落([`crate::overlay_motion::slide_down_box`]),与
+//!   用量统计(自绘模态,见 [`shell_frame`])同一套:按最终尺寸排好,整块从视口顶边之上
+//!   滑到位,`SHEET_IN`;收起反向收回视口顶边 `SHEET_OUT`,播完才卸。面板内容全程不透明、
+//!   不裁切。用户定稿(2026-12):页面中部的所有弹窗 —— 确认框 / 输入框 / 搜索 / 切换器 /
+//!   Git 各对话框 …… 不分大小 —— 都与设置 / SSH / 移动端 / 用量统计这几个大面板同一个
+//!   弹出效果,不再按种类分流;
 //! - 叠开的第二层同样播,关上层不影响下层;半路关掉从当前进度掉头;
 //! - 「启用动画」总开关关掉时直接开 / 直接关([`Presence`] 自带)。
 //!
@@ -39,10 +42,10 @@
 //!   HTML 预览的 WebView 随即恢复收鼠标,正在收的面板那块登记成 occluder 让出来;
 //! - 不吃键盘:焦点在退场开始那一刻就还给打开前的句柄;
 //! - **不重排**:builder 照样每帧调(它读到的已经是确定 / 取消执行之后的状态,比如刚移除的
-//!   项目那行「将结束 N 个终端」没了),面板钉在最后一帧开着时的尺寸上,裁剪窗不跟着跳;
+//!   项目那行「将结束 N 个终端」没了),面板钉在最后一帧开着时的尺寸上,不跟着跳;
 //! - **收尾不等卸载**:要在关窗时收尾的弹窗(设置面板的草稿兜底提交)登记 `on_dismiss`
 //!   ([`open_with_dismiss`]),退场**开始**那一刻调,不靠实体释放 —— 实体要等退场播完、
-//!   层出栈才放,比上游晚一个 `OVERLAY_OUT`;
+//!   层出栈才放,比上游晚一个 `SHEET_OUT`;
 //! - **不算「有弹窗」**([`has_open`]),但**仍算「挂着」**([`is_mounted`]):输入让位、
 //!   抢焦点类的判据看前者;毛玻璃快照的去留看后者(退场途中又开弹窗就沿用旧图,
 //!   这时重抓会把正在收起的那层抓进去)。
@@ -63,37 +66,9 @@ use gpui_base::{ElementExt as _, FocusTrapElement as _, TextSelection, TextSelec
 use gpui_component::dialog::{Cancel, Confirm, DialogTitle};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, StyledExt as _, TITLE_BAR_HEIGHT, v_flex, window_paddings};
-use mt_ui::motion::{
-    OVERLAY_IN, OVERLAY_OUT, SHEET_IN, SHEET_OUT, TransitionSpec, animations_enabled,
-};
+use mt_ui::motion::{OVERLAY_IN, OVERLAY_OUT, SHEET_IN, SHEET_OUT, animations_enabled};
 
-use crate::overlay_motion::{Presence, chrome_style, reveal_box, slide_down_box};
-
-/// 弹窗面板的进出场动画形态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DialogMotion {
-    /// 默认小弹窗 / 确认框 / 输入框:顶边水平中点裁剪窗展开。
-    Reveal,
-    /// 活动栏大型功能面板(设置 / SSH / 移动端):整块从窗口顶边向下滑落、关闭时向上收回。
-    SlideFromTop,
-}
-
-impl DialogMotion {
-    fn for_kind(kind: &str) -> Self {
-        use crate::overlay::kind as k;
-        match kind {
-            k::SETTINGS | k::SSH_PANEL | k::MOBILE_RELAY => Self::SlideFromTop,
-            _ => Self::Reveal,
-        }
-    }
-
-    fn specs(self) -> (TransitionSpec, TransitionSpec) {
-        match self {
-            Self::Reveal => (OVERLAY_IN, OVERLAY_OUT),
-            Self::SlideFromTop => (SHEET_IN, SHEET_OUT),
-        }
-    }
-}
+use crate::overlay_motion::{Presence, chrome_style, slide_down_box};
 
 type Decision = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool>;
 type Closed = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -244,7 +219,6 @@ struct Layer {
     id: u64,
     /// 覆盖物种类([`crate::overlay::kind`])。程序化关闭按它找层。
     kind: &'static str,
-    motion: DialogMotion,
     focus: FocusHandle,
     /// 打开前的焦点,关闭时还回去。
     prev_focus: Option<WeakFocusHandle>,
@@ -323,14 +297,12 @@ impl HostState {
             .retain(|layer| !(layer.closing && layer.kind == kind));
         self.next_id += 1;
         let slot = self.layers.iter().filter(|layer| !layer.closing).count();
-        let motion = DialogMotion::for_kind(kind);
-        let (enter, exit) = motion.specs();
-        let mut presence = Presence::hidden(enter, exit);
+        // 全部弹窗同一套顶边滑落规格(见模块注释「动画」)
+        let mut presence = Presence::hidden(SHEET_IN, SHEET_OUT);
         presence.retarget(1.0, now, animate);
         self.layers.push(Layer {
             id: self.next_id,
             kind,
-            motion,
             focus,
             prev_focus,
             builder,
@@ -420,7 +392,6 @@ impl HostState {
             .iter()
             .map(|layer| LayerView {
                 id: layer.id,
-                motion: layer.motion,
                 focus: layer.focus.clone(),
                 builder: layer.builder.clone(),
                 progress: layer.presence.value_at(now),
@@ -480,7 +451,7 @@ fn open(
 /// `on_dismiss` 是关窗收尾:**无论哪条路**关掉(确定 / 取消 / Esc / 点遮罩 / 程序化
 /// [`close`]),都在退场开始那一刻调一次(焦点已经还回去之后)。要在关窗时收尾的弹窗走它,
 /// 别挂在弹窗内容实体的 `on_release` / `Drop` 上:实体要等退场播完、层出栈才释放,比关窗
-/// 晚一个 `OVERLAY_OUT`,这期间重开同种类弹窗会先于收尾建好新内容。
+/// 晚一个 `SHEET_OUT`,这期间重开同种类弹窗会先于收尾建好新内容。
 pub fn open_with_dismiss(
     kind: &'static str,
     window: &mut Window,
@@ -678,7 +649,7 @@ fn step_frost(frost: &mut Presence, target: bool, has_image: bool, now: Instant,
 /// 自绘模态这一帧怎么画(见 [`shell_frame`])。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellFrame {
-    /// 在场度(已缓动)。遮罩暗度与面板裁剪窗都按它走。
+    /// 在场度(已缓动)。遮罩暗度与面板的纵向位移都按它走。
     pub progress: f32,
     /// 目标是开着(退场中是 `false`:不拦点击、不接鼠标)。
     pub open: bool,
@@ -686,22 +657,12 @@ pub struct ShellFrame {
 
 /// 不走 [`Dialog`] 的自绘模态(用量统计)用同一套外壳的进出场:`open` 是宿主的开关,
 /// 变了就起一场。完全收起后返回 `None`(不画)。只在动画进行中要帧。
-#[allow(dead_code)]
+///
+/// 规格与弹窗层同一份(`SHEET_IN` / `SHEET_OUT`),调用方配 [`slide_down_box`] 画面板 ——
+/// 页面中部的弹窗不论走不走 [`Dialog`],弹出效果都是同一个(见模块注释「动画」)。
 pub fn shell_frame(
     key: &'static str,
     open: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<ShellFrame> {
-    shell_frame_with(key, open, OVERLAY_IN, OVERLAY_OUT, window, cx)
-}
-
-/// 同 [`shell_frame`],允许调用方指定进出场规格(例如用量统计大面板用 [`SHEET_IN`] / [`SHEET_OUT`])。
-pub fn shell_frame_with(
-    key: &'static str,
-    open: bool,
-    enter: TransitionSpec,
-    exit: TransitionSpec,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<ShellFrame> {
@@ -710,12 +671,12 @@ pub fn shell_frame_with(
     let current = read_host(window, cx, |host| host.shells.get(key).copied()).flatten();
     let presence = match current {
         Some(presence) if open == presence.target_open() => presence,
-        None if !open => Presence::hidden(enter, exit),
+        None if !open => Presence::hidden(SHEET_IN, SHEET_OUT),
         _ => with_host(window, cx, |host| {
             let presence = host
                 .shells
                 .entry(key)
-                .or_insert_with(|| Presence::hidden(enter, exit));
+                .or_insert_with(|| Presence::hidden(SHEET_IN, SHEET_OUT));
             if open != presence.target_open() {
                 if open {
                     presence.show(now);
@@ -792,7 +753,6 @@ fn panel_shadows() -> Vec<BoxShadow> {
 /// 渲染时一层要的东西(从栈里拷出来,调 builder 时不借着全局)。
 struct LayerView {
     id: u64,
-    motion: DialogMotion,
     focus: FocusHandle,
     builder: Builder,
     progress: f32,
@@ -907,7 +867,7 @@ fn render_one(
     let y = margin_top.unwrap_or(view_size.height / 10.) + px(layer.slot as f32 * LAYER_STEP);
     // 退场中钉在最后一帧开着时的尺寸上:builder 这时读到的已经是确定 / 取消执行之后的状态
     // (刚移除的项目那行「将结束 N 个终端」没了、按钮行换成「执行中」…),照常排版的话面板
-    // 当帧矮一截、裁剪窗跟着跳。内容在钉住的框里照常画,多出来的空着、超出的裁掉
+    // 当帧矮一截、框体跟着跳。内容在钉住的框里照常画,多出来的空着、超出的裁掉
     let frozen = if interactive { None } else { layer.size.get() };
     let width = match frozen {
         Some(size) => size.width,
@@ -932,8 +892,8 @@ fn render_one(
         paddings.bottom = pb.to_pixels(base_size, rem_size);
     }
 
-    // 框体(底色 / 边框 / 圆角 / 阴影)由 reveal_box 按插值矩形画:取值与上游面板自己画的
-    // 完全相同(调用方 refine 的覆盖照样生效),面板本体只留版式(边框宽度照占位)
+    // 框体(底色 / 边框 / 圆角 / 阴影)由 slide_down_box 按平移后的矩形画:取值与上游面板
+    // 自己画的完全相同(调用方 refine 的覆盖照样生效),面板本体只留版式(边框宽度照占位)
     let chrome = chrome_style(|el| {
         el.bg(background)
             .border_1()
@@ -995,29 +955,14 @@ fn render_one(
         });
     // 开着时每帧量尺寸(退场时钉它);退场中这块登记成 WebView 之上的 occluder ——
     // 遮罩一开始收 WebView 就恢复收鼠标了,正在收的面板那块不能让网页抢走
-    let panel: AnyElement = match layer.motion {
-        DialogMotion::Reveal => {
-            let panel = reveal_box(popup, layer.progress)
-                .chrome(chrome)
-                .interactive(interactive)
-                .occlude_native(!interactive);
-            if interactive {
-                panel.measure_into(layer.size.clone()).into_any_element()
-            } else {
-                panel.into_any_element()
-            }
-        }
-        DialogMotion::SlideFromTop => {
-            let panel = slide_down_box(popup, layer.progress)
-                .chrome(chrome)
-                .interactive(interactive)
-                .occlude_native(!interactive);
-            if interactive {
-                panel.measure_into(layer.size.clone()).into_any_element()
-            } else {
-                panel.into_any_element()
-            }
-        }
+    let panel = slide_down_box(popup, layer.progress)
+        .chrome(chrome)
+        .interactive(interactive)
+        .occlude_native(!interactive);
+    let panel = if interactive {
+        panel.measure_into(layer.size.clone())
+    } else {
+        panel
     };
 
     // ── 遮罩:按下即关(左键 + overlay_closable + 最上面那层 + on_cancel 放行);
@@ -1183,7 +1128,7 @@ mod tests {
             vec![0, 1]
         );
         // 全开之后再关(刚开那一刻就关的话什么都还没露出来,直接出栈,见下一条用例)
-        let t1 = t0 + OVERLAY_IN.duration;
+        let t1 = t0 + SHEET_IN.duration;
         assert!(host.begin_close(b_id, t1, true, |_, _| false).is_some());
         assert!(host.has_open() && host.is_mounted(t1));
         host.push("c", c, None, builder(), None, t1, true);
@@ -1194,7 +1139,7 @@ mod tests {
             "退场中的 b 冻在 1,新开的 c 也在 1"
         );
         // 退场播完出栈
-        host.prune(t1 + OVERLAY_OUT.duration + Duration::from_millis(1));
+        host.prune(t1 + SHEET_OUT.duration + Duration::from_millis(1));
         assert_eq!(host.layers.len(), 2);
     }
 
@@ -1206,7 +1151,7 @@ mod tests {
         let t0 = Instant::now();
         let mut host = HostState::default();
         let id = host.push("k", a, None, builder(), None, t0, true);
-        let t1 = t0 + OVERLAY_IN.duration;
+        let t1 = t0 + SHEET_IN.duration;
         assert!(host.begin_close(id, t1, true, |_, _| false).is_some());
         assert!(host.begin_close(id, t1, true, |_, _| false).is_none());
         assert!(!host.has_open() && host.is_mounted(t1));
@@ -1253,7 +1198,7 @@ mod tests {
             true,
         );
         let plan = host
-            .begin_close(lower_id, t0 + OVERLAY_IN.duration, true, |own, focus| {
+            .begin_close(lower_id, t0 + SHEET_IN.duration, true, |own, focus| {
                 own == focus
             })
             .unwrap();
@@ -1545,7 +1490,7 @@ mod tests {
         cx.run_until_parked();
         let open_panel = cx.debug_bounds("mt-dialog-panel").expect("面板画出来了");
         // 等进场播完再关:退场按全程播,下一帧肯定还挂着
-        std::thread::sleep(OVERLAY_IN.duration + Duration::from_millis(20));
+        std::thread::sleep(SHEET_IN.duration + Duration::from_millis(20));
 
         tall.set(false);
         cx.dispatch_action(Cancel);
@@ -1560,7 +1505,8 @@ mod tests {
         );
         let closing_panel = cx.debug_bounds("mt-dialog-panel").expect("退场中照样画");
         assert_eq!(closing_panel.size, open_panel.size, "面板不跟着变矮");
-        assert_eq!(closing_panel.origin, open_panel.origin);
+        // 纵向随滑落 / 收回平移(两次取样的进度不同),横向不动
+        assert_eq!(closing_panel.origin.x, open_panel.origin.x);
     }
 
     /// 毛玻璃:快照到货随遮罩从零淡入;淡入途中不重播;全关当场撤(不淡出);
@@ -1656,10 +1602,10 @@ mod tests {
         host.push("a", a, None, builder(), None, t0, true);
         let b_id = host.push("b", b, None, builder(), None, t0, true);
         assert!(!host.needs_upkeep(t0), "push 时位置档已经排好");
-        let t1 = t0 + OVERLAY_IN.duration;
+        let t1 = t0 + SHEET_IN.duration;
         host.begin_close(b_id, t1, true, |_, _| false);
         assert!(!host.needs_upkeep(t1), "退场中还挂着");
-        let t2 = t1 + OVERLAY_OUT.duration + Duration::from_millis(1);
+        let t2 = t1 + SHEET_OUT.duration + Duration::from_millis(1);
         assert!(host.needs_upkeep(t2), "退场播完该出栈了");
         host.prune(t2);
         host.assign_slots();
@@ -1689,7 +1635,7 @@ mod tests {
                 self.renders.set(self.renders.get() + 1);
                 let open = has_open(window, cx);
                 let alpha = frost_alpha(open, false, window, cx);
-                let shell = shell_frame_with("probe", false, OVERLAY_IN, OVERLAY_OUT, window, cx);
+                let shell = shell_frame("probe", false, window, cx);
                 assert!(alpha == 0.0 && shell.is_none());
                 div()
                     .size_full()
@@ -1720,34 +1666,47 @@ mod tests {
         let t0 = Instant::now();
         let mut host = HostState::default();
         assert!(!host.anything_mounted(t0));
-        let mut shell = Presence::hidden(OVERLAY_IN, OVERLAY_OUT);
+        let mut shell = Presence::hidden(SHEET_IN, SHEET_OUT);
         shell.retarget(1.0, t0, true);
-        let t1 = t0 + OVERLAY_IN.duration;
+        let t1 = t0 + SHEET_IN.duration;
         shell.retarget(0.0, t1, true);
         host.shells.insert("usage-stats", shell);
         assert!(host.anything_mounted(t1) && !host.is_mounted(t1));
-        assert!(!host.anything_mounted(t1 + OVERLAY_OUT.duration));
+        assert!(!host.anything_mounted(t1 + SHEET_OUT.duration));
     }
 
-    /// 活动栏大型功能面板(设置 / SSH / 移动端)走顶边滑落规格,小确认框/输入框保持裁剪窗展开。
-    #[test]
-    fn 活动栏大面板走顶边滑落_其余弹窗走裁剪窗展开() {
+    /// 页面中部的所有弹窗不分种类,与设置 / SSH / 移动端 / 用量统计同一套顶边滑落规格:
+    /// 进场整整 `SHEET_IN` 才到位(按旧的 `OVERLAY_IN` 时长还在半路),退场整整 `SHEET_OUT`。
+    #[gpui::test]
+    fn 全部弹窗都走顶边滑落规格(cx: &mut TestAppContext) {
         use crate::overlay::kind as k;
-        for kind in [k::SETTINGS, k::SSH_PANEL, k::MOBILE_RELAY] {
-            let motion = DialogMotion::for_kind(kind);
-            assert_eq!(motion, DialogMotion::SlideFromTop, "{kind}");
-            assert_eq!(motion.specs(), (SHEET_IN, SHEET_OUT));
-        }
+        assert!(OVERLAY_IN.duration < SHEET_IN.duration, "下面靠这个区分两套规格");
         for kind in [
+            k::SETTINGS,
+            k::SSH_PANEL,
+            k::MOBILE_RELAY,
             k::CONFIRM,
             k::ALERT,
             k::PROMPT,
             k::ADD_PROJECT,
             k::RENAME_PANE,
+            k::GLOBAL_SEARCH,
+            k::QUICK_OPEN,
+            k::PROJECT_SWITCHER,
+            k::GIT_PUSH,
+            k::UPDATE_NOTES,
         ] {
-            let motion = DialogMotion::for_kind(kind);
-            assert_eq!(motion, DialogMotion::Reveal, "{kind}");
-            assert_eq!(motion.specs(), (OVERLAY_IN, OVERLAY_OUT));
+            let (focus, _) = handle_pair(cx);
+            let t0 = Instant::now();
+            let mut host = HostState::default();
+            let id = host.push(kind, focus, None, builder(), None, t0, true);
+            let presence = host.layers[0].presence;
+            assert!(presence.running_at(t0 + OVERLAY_IN.duration), "{kind}");
+            let t1 = t0 + SHEET_IN.duration;
+            assert!(!presence.running_at(t1) && presence.value_at(t1) == 1.0, "{kind}");
+            host.begin_close(id, t1, true, |_, _| false);
+            assert!(host.is_mounted(t1 + SHEET_OUT.duration - Duration::from_millis(1)), "{kind}");
+            assert!(!host.is_mounted(t1 + SHEET_OUT.duration), "{kind}");
         }
     }
 }
