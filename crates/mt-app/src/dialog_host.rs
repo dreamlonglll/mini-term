@@ -1680,7 +1680,10 @@ mod tests {
     #[gpui::test]
     fn 全部弹窗都走顶边滑落规格(cx: &mut TestAppContext) {
         use crate::overlay::kind as k;
-        assert!(OVERLAY_IN.duration < SHEET_IN.duration, "下面靠这个区分两套规格");
+        assert!(
+            OVERLAY_IN.duration < SHEET_IN.duration,
+            "下面靠这个区分两套规格"
+        );
         for kind in [
             k::SETTINGS,
             k::SSH_PANEL,
@@ -1703,9 +1706,15 @@ mod tests {
             let presence = host.layers[0].presence;
             assert!(presence.running_at(t0 + OVERLAY_IN.duration), "{kind}");
             let t1 = t0 + SHEET_IN.duration;
-            assert!(!presence.running_at(t1) && presence.value_at(t1) == 1.0, "{kind}");
+            assert!(
+                !presence.running_at(t1) && presence.value_at(t1) == 1.0,
+                "{kind}"
+            );
             host.begin_close(id, t1, true, |_, _| false);
-            assert!(host.is_mounted(t1 + SHEET_OUT.duration - Duration::from_millis(1)), "{kind}");
+            assert!(
+                host.is_mounted(t1 + SHEET_OUT.duration - Duration::from_millis(1)),
+                "{kind}"
+            );
             assert!(!host.is_mounted(t1 + SHEET_OUT.duration), "{kind}");
         }
     }

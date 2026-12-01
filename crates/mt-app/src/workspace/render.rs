@@ -559,9 +559,10 @@ impl Workspace {
         // 进出场与弹窗宿主里的全部弹窗同一套「从窗口顶边整块向下滑落 / 向上收回」:
         // 遮罩压暗渐变,面板按最终尺寸排好完整滑入,退场反向收出视口顶边再卸。退场那几帧
         // 遮罩不再拦点击、面板不再接鼠标(`toggle_usage` 那一下面板已经被告知不可见,定时器照停)
-        let usage_frame = self.usage_panel.as_ref().and_then(|_| {
-            dialog_host::shell_frame("usage-stats", self.usage_open, window, cx)
-        });
+        let usage_frame = self
+            .usage_panel
+            .as_ref()
+            .and_then(|_| dialog_host::shell_frame("usage-stats", self.usage_open, window, cx));
         let usage_layer = self
             .usage_panel
             .clone()
