@@ -1937,7 +1937,8 @@ impl FileViewer {
             )
     }
 
-    /// 「<语言> 的语法高亮需要下载语法高亮扩展包(约 X MB)[下载] [关闭]」。只在源码编辑器
+    /// 「<语言> 的语法高亮需要下载语法高亮扩展包(约 X MB,N 种语言一次装齐)[下载] [关闭]」
+    /// (点下载装的是整包,文案得说清,免得以为只装了这一种)。只在源码编辑器
     /// 在场、语言属于语法包、本机确实没有语法包、清单里有它(能下载)、本次会话没关过时出。
     fn render_syntax_pack_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         self.editor.as_ref()?;
@@ -1978,7 +1979,8 @@ impl FileViewer {
                     "fileViewer",
                     "syntaxPackHint",
                     lang = language.display_name,
-                    size = size
+                    size = size,
+                    count = crate::syntax_pack::language_count()
                 )))
                 .child(action)
                 .child(

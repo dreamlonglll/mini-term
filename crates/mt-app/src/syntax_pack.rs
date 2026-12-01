@@ -80,6 +80,24 @@ pub fn missing_language(lang: &str) -> Option<&'static PackLanguage> {
     (state() == PackState::Missing).then_some(language)
 }
 
+/// 语法包里的语言数。
+pub fn language_count() -> usize {
+    abi::LANGUAGES.len()
+}
+
+/// 语法包里全部语言的显示名(按字母序,中文用「、」、英文用「, 」连接)。设置页卡片列清单:
+/// 语法包是一个整包,从某种语言的提示条点「下载」装的也是全部语言 —— 不列出来,用户会以为
+/// 只装了那一种、而卡片又显示「已安装」没法再下别的。
+pub fn language_list() -> String {
+    let mut names: Vec<&str> = abi::LANGUAGES.iter().map(|lang| lang.display_name).collect();
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    let separator = match mt_i18n::locale() {
+        mt_i18n::Locale::Zh => "、",
+        mt_i18n::Locale::En => ", ",
+    };
+    names.join(separator)
+}
+
 /// 提示条「关闭」只管本次会话(进程级)。
 static BANNER_DISMISSED: AtomicBool = AtomicBool::new(false);
 /// 提示条点过「下载」、结果还没回来。
@@ -573,6 +591,24 @@ mod tests {
             tree.root_node().to_sexp()
         );
         tree_sitter::Query::new(&grammar, &ruby.config.highlights).expect("查询能编");
+    }
+
+    /// 设置页卡片把整包里的语言逐个列出来(从某种语言的提示条装完,不会误以为只装了那一种),
+    /// 占位符都填上了。不切语言(全局状态,并行单测会互相踩),两种分隔符都认。
+    #[test]
+    fn 卡片说明列出整包全部语言() {
+        let desc = crate::extensions::component_description(ComponentId::SyntaxPack);
+        assert!(!desc.contains('{'), "占位符没填:{desc}");
+        assert!(desc.contains(&language_count().to_string()), "{desc}");
+        for lang in abi::LANGUAGES {
+            assert!(desc.contains(lang.display_name), "缺 {}:{desc}", lang.display_name);
+        }
+        let list = language_list();
+        let parts: Vec<&str> = list.split(['、', ',']).map(str::trim).collect();
+        assert_eq!(parts.len(), language_count(), "{list}");
+        let mut sorted = parts.clone();
+        sorted.sort_by_key(|name| name.to_ascii_lowercase());
+        assert_eq!(parts, sorted, "按字母序");
     }
 
     #[test]

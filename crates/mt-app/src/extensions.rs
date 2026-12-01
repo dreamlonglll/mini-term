@@ -634,7 +634,13 @@ pub fn component_description(id: ComponentId) -> String {
     match id.kind() {
         ComponentKind::GitHelper => t("settings", "extensions.gitHelperDesc").to_string(),
         ComponentKind::SshTools => t("settings", "extensions.sshToolsDesc").to_string(),
-        ComponentKind::SyntaxPack => t("settings", "extensions.syntaxPackDesc").to_string(),
+        // 整包里的语言逐个列出来:不然从 C# 提示条装完,用户会以为只装了 C#
+        ComponentKind::SyntaxPack => tr!(
+            "settings",
+            "extensions.syntaxPackDesc",
+            count = crate::syntax_pack::language_count(),
+            languages = crate::syntax_pack::language_list()
+        ),
     }
 }
 
