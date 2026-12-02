@@ -12,6 +12,11 @@
  * 中转对不存在的路径也回 200 + index.html(SPA 兜底),所以存资源前要核对
  * Content-Type,不能把兜底页当 JS / CSS 存进缓存。
  *
+ * 缓存只是加速,**绝不能连累响应**:Cache Storage 的打开 / 读 / 写都可能抛错(配额、浏览器
+ * 实现问题 —— 实测 Chrome 偶发 `cache.put` 抛 InvalidAccessError「Entry already exists」),
+ * 任何一步失败都退回直接走网络。否则 respondWith 拿到 rejected promise,资源全部
+ * net::ERR_FAILED,页面白屏且每次打开都白屏。
+ *
  * 要整体作废(比如这份脚本本身出了问题):把 CACHE 改个名重新部署,activate 会删掉旧缓存。
  */
 const CACHE = 'mt-shell-v1';
@@ -97,39 +102,70 @@ async function doRefreshShell() {
   }
 }
 
+/** 打开本脚本的缓存;Cache Storage 不可用时返回 null(调用方退回直接走网络)。 */
+async function openCache() {
+  try {
+    return await caches.open(CACHE);
+  } catch {
+    return null;
+  }
+}
+
+/** 查缓存;任何失败都当未命中。 */
+async function cachedMatch(cache, key) {
+  if (!cache) return undefined;
+  try {
+    return await cache.match(key);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 写缓存;失败只是这次没缓存上,下次请求再试 —— 绝不让异常冒到 respondWith。 */
+async function cachePut(cache, key, res) {
+  if (!cache) return;
+  try {
+    await cache.put(key, res);
+  } catch {
+    /* 见文件头:缓存只是加速 */
+  }
+}
+
 async function serveShell(event) {
-  const cache = await caches.open(CACHE);
-  const cached = await cache.match(INDEX_KEY);
+  const cache = await openCache();
+  const cached = await cachedMatch(cache, INDEX_KEY);
   if (cached) {
     event.waitUntil(refreshShell().catch(() => {}));
     return cached;
   }
   // 缓存里还没有(首次、或被系统清过):等这一轮刷新,失败就直接走网络
-  try {
-    await refreshShell();
-    const fresh = await cache.match(INDEX_KEY);
-    if (fresh) return fresh;
-  } catch {
-    /* 落到下面直接请求 */
+  if (cache) {
+    try {
+      await refreshShell();
+      const fresh = await cachedMatch(cache, INDEX_KEY);
+      if (fresh) return fresh;
+    } catch {
+      /* 落到下面直接请求 */
+    }
   }
   return fetch(event.request);
 }
 
 async function cacheFirst(req) {
-  const cache = await caches.open(CACHE);
-  const hit = await cache.match(req);
+  const cache = await openCache();
+  const hit = await cachedMatch(cache, req);
   if (hit) return hit;
   const res = await fetch(req);
-  if (res.ok && !isHtml(res)) await cache.put(req, res.clone());
+  if (res.ok && !isHtml(res)) await cachePut(cache, req, res.clone());
   return res;
 }
 
 async function staleWhileRevalidate(event) {
-  const cache = await caches.open(CACHE);
-  const hit = await cache.match(event.request);
+  const cache = await openCache();
+  const hit = await cachedMatch(cache, event.request);
   const update = fetch(event.request)
     .then(async (res) => {
-      if (res.ok && !isHtml(res)) await cache.put(event.request, res.clone());
+      if (res.ok && !isHtml(res)) await cachePut(cache, event.request, res.clone());
       return res;
     })
     .catch(() => null);
