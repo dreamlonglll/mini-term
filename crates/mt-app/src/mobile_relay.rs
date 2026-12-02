@@ -20,7 +20,8 @@
 //! [`RelayHost`] / [`RelayEvents`] 的**十一个方法全部在 mt-relay 自持的 tokio 运行时
 //! 上被同步调用**(`host.rs:14-15`),而 gpui 的 `Entity` 只能在主线程碰。分工:
 //!
-//! - 四个 events + `write_pty` → channel 回主线程([`RelaySignal`]);
+//! - 四个 events + `write_pty` → channel 回主线程([`RelaySignal`]);移动端附件收齐
+//!   (`upload_received`)同样过 channel,主线程判定粘贴目标后经 `upload_landed` 回执;
 //! - 三个 AI 查询(`hook_session` / `ai_session_agent` / `ai_session_started_at`)
 //!   → **直接透传** [`AiBridge`](它内部全是 `Arc` + `Mutex`,本来就跨线程安全);
 //! - `launchers` / `project` → 主线程刷新的[镜像快照](HostMirror);
@@ -57,12 +58,14 @@ use mt_relay::host::{
 use mt_relay::{
     DesktopIdentity, MobileRelayManager, MobileRelayStatusPayload, RenamePanePayload,
     ResumeSessionPayload, StartSessionFailReason, StartSessionPayload, SyncPane, SyncProject,
+    UploadFailReason, UploadLandError, UploadLanding, UploadReceivedPayload,
 };
 use mt_terminal::TerminalEmulator;
 use mt_terminal::alacritty_terminal::term::TermMode;
 use parking_lot::Mutex;
 
 use crate::ai::AiBridge;
+use crate::clipboard;
 use crate::i18n::tr;
 use crate::store::{AppStore, StoreEvent};
 use crate::tree::{AiSessionRef, PaneStatus};
@@ -94,6 +97,9 @@ pub enum RelaySignal {
     ResumeSession(ResumeSessionPayload),
     /// 移动端指令的写穿请求(`RelayHost::write_pty` 的主线程落点)。
     WritePty { pty_id: u32, data: String },
+    /// 移动端附件收齐(`RelayEvents::upload_received` 的主线程落点):按 pane 的
+    /// 粘贴目标落到目标位置,做完调 `upload_landed` 回执(见 [`RelayBridge::land_upload`])。
+    UploadReceived(UploadReceivedPayload),
 }
 
 // ─── RelayHost 用的镜像快照 ───────────────────────────────────
@@ -353,7 +359,22 @@ impl RelayEvents for EventsImpl {
     fn resume_session(&self, payload: ResumeSessionPayload) {
         let _ = self.tx.unbounded_send(RelaySignal::ResumeSession(payload));
     }
+    /// 粘贴目标要读 store(主线程),落盘要移文件 / 跨网络上传:一律交主线程,稍后回执。
+    /// 泵已关(应用退出中)当场报失败,不让这份附件卡在「落盘中」。
+    fn upload_received(&self, payload: UploadReceivedPayload) -> UploadLanding {
+        match self
+            .tx
+            .unbounded_send(RelaySignal::UploadReceived(payload))
+        {
+            Ok(()) => UploadLanding::Deferred,
+            Err(_) => UploadLanding::Failed(UploadLandError {
+                reason: UploadFailReason::WriteFailed,
+                detail: None,
+            }),
+        }
+    }
 }
+
 
 // ─── 快照组装(纯数据,可测) ─────────────────────────────────
 
@@ -1109,7 +1130,43 @@ impl RelayBridge {
                     store.write_to_pane(&project_id, &pane_id, &data, cx);
                 });
             }
+            RelaySignal::UploadReceived(payload) => self.land_upload(payload, cx),
         }
+    }
+
+    /// 移动端附件收齐:把 mt-relay 暂存目录里的文件落到该 pane 的项目能读到的位置,
+    /// 回执插入文本(加好引号的路径)与落地后的本机文件。落点口径见 [`crate::mobile_attach`]:
+    /// 本机 / WSL 项目移进 `<项目根>/.mini-term/pasted/`,SSH 项目传到远程粘贴目录
+    /// (`remote_paste_dir`,与桌面远程粘贴同一条 [`mt_remote::upload_paste`])。
+    ///
+    /// 怎么落在主线程按 store 定([`mobile_attach::land_job`]);移文件(可能几十 MB)与
+    /// SSH 上传都在 gpui 的 background executor 上跑 —— 后者尤其**不能**进 mt-relay 的
+    /// tokio 任务:mt-remote 的阻塞 API 内部 `block_on`,与 mt-relay 共用 `mt-async-io`
+    /// 运行时,会嵌套 panic。
+    ///
+    /// 每条分支都恰好回执一次;回执走 `manager` 的克隆,不依赖桥实体还在。
+    ///
+    /// [`mobile_attach::land_job`]: crate::mobile_attach::land_job
+    fn land_upload(&mut self, payload: UploadReceivedPayload, cx: &mut Context<Self>) {
+        let manager = self.manager.clone();
+        let upload_id = payload.upload_id;
+        let staging = payload.local_path;
+        // pane 在收齐之前就没了 / SSH 断链:当场回执失败(mt-relay 删暂存文件)
+        let job = match crate::mobile_attach::land_job(self.store.read(cx), payload.pty_id) {
+            Ok(job) => job,
+            Err(err) => {
+                manager.upload_landed(&upload_id, Err(err));
+                return;
+            }
+        };
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { job.run(&staging) })
+                .await;
+            manager.upload_landed(&upload_id, result);
+        })
+        .detach();
     }
 
     /// 刷新 [`RelayHost`] 用的镜像快照(主线程写,tokio 线程读)。
@@ -1233,6 +1290,9 @@ pub fn install(store: Entity<AppStore>, window: &mut Window, cx: &mut App) -> En
     });
     let events: Arc<dyn RelayEvents> = Arc::new(EventsImpl { tx });
     let manager = build_relay_manager(host, events);
+    // 移动端附件的**暂存**目录与桌面剪贴板粘贴同一个临时目录(没收拾干净的由同一份 24h
+    // 清理兜底);收齐后的最终落点在项目内 / 远端,见 `mobile_attach`
+    manager.set_upload_dir(clipboard::temp_dir());
 
     let entity = cx.new(|cx: &mut Context<RelayBridge>| {
         // 只订阅快照真正读的那几类变化(见 `StoreEvent::touches_relay_sync`)。
@@ -1358,6 +1418,35 @@ mod tests {
         emulator.advance(b"\x1b[?2004l");
         assert!(!bracketed_paste_of(&mirror, 7));
         assert!(!bracketed_paste_of(&mirror, 8));
+    }
+
+    /// 宿主「附件收齐」一律交主线程延后回执;泵已关时当场报失败,不让附件卡在落盘中。
+    #[test]
+    fn 移动端附件收齐交主线程且泵关时当场失败() {
+        let (tx, mut rx) = mpsc::unbounded::<RelaySignal>();
+        let events = EventsImpl { tx };
+        let payload = UploadReceivedPayload {
+            upload_id: "u1".into(),
+            pane_id: "pane-1".into(),
+            pty_id: 7,
+            local_path: std::path::PathBuf::from(r"C:\Temp\a.png"),
+        };
+        assert_eq!(
+            events.upload_received(payload.clone()),
+            UploadLanding::Deferred
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RelaySignal::UploadReceived(p)) if p == payload
+        ));
+        drop(rx);
+        assert_eq!(
+            events.upload_received(payload),
+            UploadLanding::Failed(UploadLandError {
+                reason: UploadFailReason::WriteFailed,
+                detail: None,
+            })
+        );
     }
 
     #[test]

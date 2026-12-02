@@ -31,7 +31,7 @@ use axum::{Extension, Router};
 use mt_relay_protocol::{
     AssistFailReason, CommandFailReason, DesktopRejectReason, DesktopToRelay, HistoryFailReason,
     MobileRejectReason, MobileToRelay, RelayToDesktop, RelayToMobile, StartSessionFailReason,
-    PROTOCOL_VERSION,
+    UploadFailReason, PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Notify};
@@ -62,9 +62,14 @@ pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16 << 20;
 
 /// 移动端单条入站消息上限:1 MiB。
 ///
-/// 移动端上行只有握手、订阅 / 退订、翻页请求、点选作答、改名(桌面端截 64 字)、
-/// 发起会话与移动端指令 —— 唯一的自由文本是指令正文,手机上敲 / 粘贴的内容到 KB 级
-/// 已经很长。1 MiB 是千倍量级的余量。
+/// 移动端上行有两类会长大的载荷:
+/// - 移动端指令正文:手机上敲 / 粘贴的内容到 KB 级已经很长;
+/// - 附件分块(`uploadChunk`):单块原始字节 ≤
+///   [`UPLOAD_CHUNK_BYTES`](mt_relay_protocol::UPLOAD_CHUNK_BYTES)(256 KiB),
+///   base64 后约 342 KiB,加上 JSON 外壳仍不到上限的一半。
+///
+/// 其余(握手、订阅 / 退订、翻页请求、点选作答、改名、发起会话、上传开始 / 取消)都是
+/// 百字节级的元数据。附件不设总大小上限,大文件靠移动端切块,而不是靠放宽这道单条上限。
 pub const MOBILE_MAX_MESSAGE_BYTES: usize = 1 << 20;
 
 /// 缺省桌面端槽位 id:兼容未携带 `desktopId` 的旧版桌面端。
@@ -100,6 +105,9 @@ pub const DEFAULT_MAX_DESKTOPS: usize = 64;
 /// 正常流量是零星的结构增量、1s 一轮的镜像增量与回执,手机切回前台时的突发
 /// (ack + presence + 快照 + 若干镜像页)也就十来帧。积压到 256 帧 = 对端已经落后
 /// 很多轮,断开重连比继续攒更快恢复。
+///
+/// 附件分块靠应用层停等(移动端收到上一块的 `uploadAck` 才发下一块),按协议行事的
+/// 移动端任一时刻在桌面端出站队列里至多一块在途,传大文件不会冲满队列把桌面端断开。
 pub const DEFAULT_OUTBOUND_QUEUE: usize = 256;
 
 /// 连接相关的资源上限。默认值见各常量;`main.rs` 从环境变量覆盖。
@@ -877,6 +885,7 @@ fn handle_desktop_message(
             supports_history,
             supports_terminal_view,
             supports_input_assist,
+            supports_attachments,
         } => {
             if let Some(mobile) = inner
                 .rooms
@@ -889,6 +898,7 @@ fn handle_desktop_message(
                     supports_history,
                     supports_terminal_view,
                     supports_input_assist,
+                    supports_attachments,
                 });
             }
         }
@@ -1122,6 +1132,47 @@ fn handle_desktop_message(
                     prefix,
                     skills,
                     reason,
+                });
+            }
+        }
+        // 附件上传确认 / 结果:以 upload_id 关联,不依赖订阅状态,直接发给该房间的
+        // 在线移动端;移动端不在线就丢弃(断线时移动端把在传的上传判失败、整份重传,
+        // 中转不缓存)
+        DesktopToRelay::UploadAck {
+            upload_id,
+            ok,
+            next_seq,
+            reason,
+        } => {
+            if let Some(mobile) = inner
+                .rooms
+                .get(desktop_id)
+                .and_then(|room| room.mobile.as_ref())
+            {
+                mobile.send_json(&RelayToMobile::UploadAck {
+                    upload_id,
+                    ok,
+                    next_seq,
+                    reason,
+                });
+            }
+        }
+        DesktopToRelay::UploadResult {
+            upload_id,
+            ok,
+            reason,
+            detail,
+        } => {
+            if let Some(mobile) = inner
+                .rooms
+                .get(desktop_id)
+                .and_then(|room| room.mobile.as_ref())
+            {
+                mobile.send_json(&RelayToMobile::UploadResult {
+                    upload_id,
+                    ok,
+                    reason,
+                    detail,
                 });
             }
         }
@@ -1507,17 +1558,20 @@ fn handle_mobile_message(
                 before_seq,
             })
         }
-        // 移动端指令:桌面端离线即拒(路由层生成失败回执,不做存储转发)
+        // 移动端指令:桌面端离线即拒(路由层生成失败回执,不做存储转发)。
+        // 附件只是 upload_id 列表,原样透传,由桌面端校验归属与就绪
         MobileToRelay::MobileCommand {
             pane_id,
             command_id,
             text,
+            attachments,
         } => {
             if room.desktop.is_some() {
                 Some(RelayToDesktop::MobileCommand {
                     pane_id,
                     command_id,
                     text,
+                    attachments,
                 })
             } else {
                 reject_command_offline(room, "mobile command", pane_id, command_id);
@@ -1722,6 +1776,49 @@ fn handle_mobile_message(
                 None
             }
         }
+        // 附件上传开始 / 分块:原样转发,中转不解码、不缓存分块。桌面离线时路由层直接回
+        // 失败确认,移动端立刻停下,不必等无进展超时
+        MobileToRelay::UploadBegin {
+            upload_id,
+            pane_id,
+            file_name,
+            mime,
+            size,
+        } => {
+            if room.desktop.is_some() {
+                Some(RelayToDesktop::UploadBegin {
+                    upload_id,
+                    pane_id,
+                    file_name,
+                    mime,
+                    size,
+                })
+            } else {
+                reject_upload_offline(room, "upload begin", upload_id);
+                None
+            }
+        }
+        MobileToRelay::UploadChunk {
+            upload_id,
+            seq,
+            data,
+        } => {
+            if room.desktop.is_some() {
+                Some(RelayToDesktop::UploadChunk {
+                    upload_id,
+                    seq,
+                    data,
+                })
+            } else {
+                reject_upload_offline(room, "upload chunk", upload_id);
+                None
+            }
+        }
+        // 取消上传:无回执通道,桌面端离线就丢弃(桌面端断线时自己会丢掉接收中的上传)
+        MobileToRelay::UploadCancel { upload_id } => room
+            .desktop
+            .is_some()
+            .then_some(RelayToDesktop::UploadCancel { upload_id }),
     };
     if let (Some(msg), Some(desktop)) = (forward, room.desktop.as_ref()) {
         desktop.send_json(&msg);
@@ -1737,6 +1834,20 @@ fn reject_start_offline(room: &DesktopRoom, what: &str, request_id: String) {
             ok: false,
             pane_id: None,
             reason: Some(StartSessionFailReason::DesktopOffline),
+        });
+    }
+}
+
+/// 附件上传(开始 / 分块)在桌面端离线时的路由层拒绝:给移动端回失败的 `UploadAck`,
+/// 本次上传作废、由移动端整份重传。日志只记被拒的帧类型,绝不记分块内容(`data`)。
+fn reject_upload_offline(room: &DesktopRoom, what: &str, upload_id: String) {
+    tracing::warn!("[relay] {what} rejected: desktop offline");
+    if let Some(mobile) = room.mobile.as_ref() {
+        mobile.send_json(&RelayToMobile::UploadAck {
+            upload_id,
+            ok: false,
+            next_seq: 0,
+            reason: Some(UploadFailReason::DesktopOffline),
         });
     }
 }

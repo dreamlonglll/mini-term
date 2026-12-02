@@ -38,6 +38,7 @@ pub struct HostTerminalScreen {
 
 use crate::relay::{
     MobileRelayStatusPayload, RenamePanePayload, ResumeSessionPayload, StartSessionPayload,
+    UploadLanded, UploadLanding, UploadReceivedPayload,
 };
 
 /// 一条具名的"怎么起一个 AI 会话"。
@@ -158,6 +159,29 @@ pub trait RelayEvents: Send + Sync + 'static {
     /// 直接复用回执,否则建后台 pane、写回会话身份并写入续接命令,完成后调
     /// [`MobileRelayManager::start_session_result`] 回执。
     fn resume_session(&self, _payload: ResumeSessionPayload) {}
+
+    /// 移动端附件收齐(issue #111):字节已在**暂存目录**落成定名文件,交宿主落到最终
+    /// 位置并给出**插入文本**(加好引号的路径),发送指令时这段文本作为一次粘贴写进终端。
+    /// mt-app 的口径:本机 / WSL 项目把暂存文件移进 `<项目根>/.mini-term/pasted/`
+    /// (本机原路径 / `/mnt/<盘>/…` / WSL 发行版里的 Linux 路径),SSH 项目传到远程粘贴
+    /// 目录、插入远端路径。落地后的本机文件经 [`UploadLanded::local_path`] 交回,
+    /// 取消 / 回收时删的是它。
+    ///
+    /// 可当场答复,也可返回 [`UploadLanding::Deferred`],做完(移动文件 / SSH 上传)再调
+    /// [`MobileRelayManager::upload_landed`] 回执。文件 IO 与 SSH 上传**不能**在这个回调
+    /// 所在的 tokio 线程上同步做:前者会卡住连接循环,后者 mt-remote 的阻塞 API 内部
+    /// `block_on`,与本 crate 共用运行时时会嵌套 panic。
+    ///
+    /// 默认把暂存文件原地当最终位置、本机路径加引号当场就绪 —— 只适合测试与「尚未接线」
+    /// 的占位宿主。
+    ///
+    /// [`MobileRelayManager::upload_landed`]: crate::MobileRelayManager::upload_landed
+    fn upload_received(&self, payload: UploadReceivedPayload) -> UploadLanding {
+        UploadLanding::Ready(UploadLanded {
+            insert_text: format!("\"{}\"", payload.local_path.display()),
+            local_path: Some(payload.local_path),
+        })
+    }
 }
 
 /// 什么都不做的宿主实现。

@@ -77,7 +77,8 @@ pub use mirror::{
 };
 pub use relay::{
     DesktopIdentity, MobileRelayManager, MobileRelayStatusPayload, RenamePanePayload,
-    ResumeSessionPayload, StartSessionPayload, SyncPane, SyncProject, can_start_session,
+    ResumeSessionPayload, StartSessionPayload, SyncPane, SyncProject, UploadLandError,
+    UploadLanded, UploadLanding, UploadReceivedPayload, can_start_session,
     check_launcher_command, default_desktop_name, relay_url_needs_tls_warning,
 };
 
@@ -88,3 +89,7 @@ pub use relay::{
 /// 只有本 crate 认识 wire 协议)。所以在这里把它接出去,宿主不必反过来依赖
 /// 协议 crate。**闭集不带自由文本**,ADR 0002 的边界(命令文本不外泄)靠它守住。
 pub use mt_relay_protocol::StartSessionFailReason;
+
+/// 附件落盘失败的**闭集**原因(协议类型),接出去的理由同上:宿主回执
+/// [`MobileRelayManager::upload_landed`] 时要提到它([`UploadLandError::reason`])。
+pub use mt_relay_protocol::UploadFailReason;

@@ -82,7 +82,11 @@ pub fn long_paste_wanted(enabled: bool, ai_only: bool, status: Option<PaneStatus
 }
 
 /// 临时文件目录(`std::env::temp_dir()/mini-term-clipboard`)。
-fn temp_dir() -> PathBuf {
+///
+/// 移动端附件(issue #111)在这里**暂存**(`mobile_relay::install` 注入给 mt-relay):分块
+/// 收齐、改名都在这里,收齐后由 `mobile_attach` 移进项目内的 `.mini-term/pasted/`(SSH 项目
+/// 传到远端)。没收拾干净的半截 / 暂存文件由启动时的 24h 清理([`cleanup_old_files`])兜底。
+pub fn temp_dir() -> PathBuf {
     std::env::temp_dir().join(TEMP_DIR)
 }
 

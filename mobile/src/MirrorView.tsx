@@ -1,4 +1,5 @@
 import {
+  type ChangeEvent,
   memo,
   useCallback,
   useEffect,
@@ -8,6 +9,9 @@ import {
   useState,
 } from 'react';
 import {
+  type Attachment,
+  addAttachments,
+  attachmentSendGate,
   clearCommandReceipt,
   closeMirror,
   loadOlderMirror,
@@ -18,8 +22,10 @@ import {
   setMirrorViewMode,
   useAssistStore,
   useRelayStore,
+  useUploadStore,
 } from './relay';
 import { draftAfterReceipt } from './relay/commandSlot';
+import { AttachmentStrip, PaperclipIcon } from './ComposerAttachments';
 import { useT } from './i18n';
 import { RenameSheet } from './RenameSheet';
 import { isAtBottom, MirrorRowList, MirrorSkeleton } from './MirrorContent';
@@ -141,7 +147,12 @@ function filterSkills(skills: MobileSkillItem[], query: string): MobileSkillItem
   return scored.map((s) => s.item);
 }
 
-/** 镜像底部的指令输入区:支持 `@` 文件引用与 `/` 技能补全；桌面离线/会话结束置灰。 */
+const NO_ATTACHMENTS: Attachment[] = [];
+
+/**
+ * 镜像底部的指令输入区:支持 `@` 文件引用、`/` 技能补全与附件上传；桌面离线/会话结束置灰。
+ * 由 MirrorView 按 paneId 加 key 挂载:深链切 pane 时整个重建,草稿与附件不会串到别的 pane。
+ */
 const CommandComposer = memo(function CommandComposer() {
   const t = useT();
   // 细粒度订阅:只关心开关、paneId、输入辅助能力与发送回执,AI 推新消息时不打扰正在输入的输入框
@@ -151,23 +162,35 @@ const CommandComposer = memo(function CommandComposer() {
   const sending = useRelayStore((s) => s.mirror?.pendingCommandId != null);
   const desktopOnline = useRelayStore((s) => s.desktopOnline);
   const supportsInputAssist = useRelayStore((s) => s.supportsInputAssist);
+  const supportsAttachments = useRelayStore((s) => s.supportsAttachments);
   // 与中转的链路在重连:输入框照常可写(草稿不丢、键盘不收起),只是发不出去
   const linkDown = useRelayStore(selectLinkDown);
 
   const filesState = useAssistStore((s) => s.files);
   const skillsState = useAssistStore((s) => s.skills);
+  // 附件按 paneId 归档在独立 store:上传进度一块一更新,只重渲染输入区
+  const paneAttachments = useUploadStore((s) => s.byPane[paneId] ?? NO_ATTACHMENTS);
+  // 桌面端不支持附件(旧桌面端 / 旧中转)时整个忽略:不显示、不随指令发、不挡发送
+  const attachments = supportsAttachments ? paneAttachments : NO_ATTACHMENTS;
 
   const [text, setText] = useState('');
   const [caret, setCaret] = useState(0);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   /** 最近一次发出去、还没等到落定的指令:回执对上它才决定草稿去留 */
   const inflight = useRef<{ commandId: string; text: string } | null>(null);
 
   const disabled = !mirrorAvailable || desktopOnline === false;
   const sendBlocked = disabled || linkDown || sending;
   const assistEnabled = supportsInputAssist && !disabled && !linkDown;
+  // 重连中也能选文件:排队等链路恢复后再传
+  const attachEnabled = supportsAttachments && !disabled && paneId !== '';
+  const sendGate = attachmentSendGate(text, attachments);
+  // 链路不通(重连中 / 桌面端离线)时还有排队的附件(含断线时自动重排回来的):恢复后会自动继续
+  const attachWaitingForLink =
+    (linkDown || desktopOnline === false) && attachments.some((a) => a.state === 'queued');
 
   const rawTrigger = useMemo(
     () => (assistEnabled ? detectAssistTrigger(text, caret) : null),
@@ -290,11 +313,29 @@ const CommandComposer = memo(function CommandComposer() {
     [assistEnabled, text, applyReplacement],
   );
 
-  // 发出去之前不清空输入框:等回执说写进去了才清(见上面的落定 effect)
+  // 发出去之前不清空输入框:等回执说写进去了才清(见上面的落定 effect)。
+  // 附件全部就绪才能发,正文可空;附件的去留由 upload.ts 按回执处理
   const submit = () => {
-    if (sendBlocked) return;
-    const commandId = sendMobileCommand(text);
+    if (sendBlocked || sendGate !== 'ok') return;
+    const commandId = sendMobileCommand(
+      text,
+      attachments.map((a) => a.uploadId),
+    );
     if (commandId) inflight.current = { commandId, text };
+  };
+
+  /** 点回形针:在这次点击(用户手势)里同步打开系统文件选择器 */
+  const openFilePicker = () => {
+    if (!attachEnabled) return;
+    fileInputRef.current?.click();
+  };
+
+  const onFilesPicked = (e: ChangeEvent<HTMLInputElement>) => {
+    const input = e.currentTarget;
+    // 先拷出来再清空:清 value 会连带清空 FileList;清空是为了能再次选同一个文件
+    const files = input.files ? Array.from(input.files) : [];
+    input.value = '';
+    if (files.length > 0 && paneId) addAttachments(paneId, files);
   };
 
   let notice: { text: string; tone: 'ok' | 'fail' | 'unknown' } | null = null;
@@ -420,7 +461,31 @@ const CommandComposer = memo(function CommandComposer() {
       {!disabled && linkDown && (
         <div className="composer-hint">{t('mirror.linkDownCannotSend')}</div>
       )}
+      {attachWaitingForLink && (
+        <div className="composer-hint">{t('mirror.attach.resumeAfterReconnect')}</div>
+      )}
+      {!disabled && !attachWaitingForLink && sendGate === 'pending' && (
+        <div className="composer-hint">{t('mirror.attach.waitBeforeSend')}</div>
+      )}
+      {!disabled && sendGate === 'failed' && (
+        <div className="composer-hint is-warn">{t('mirror.attach.failedBeforeSend')}</div>
+      )}
+      <AttachmentStrip paneId={paneId} attachments={attachments} locked={sending} />
       <div className="composer-row">
+        {supportsAttachments && (
+          <button
+            type="button"
+            className="composer-assist-btn composer-attach-btn"
+            disabled={!attachEnabled}
+            title={t('mirror.attach.add')}
+            aria-label={t('mirror.attach.add')}
+            // 只防输入框失焦(键盘不收起);不影响随后的 click,文件选择器在 click 里打开
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={openFilePicker}
+          >
+            <PaperclipIcon />
+          </button>
+        )}
         {supportsInputAssist && (
           <div className="composer-assist-btns">
             <button
@@ -500,12 +565,25 @@ const CommandComposer = memo(function CommandComposer() {
         />
         <button
           className="composer-send"
-          disabled={sendBlocked || !text.trim()}
+          disabled={sendBlocked || sendGate !== 'ok'}
           onClick={submit}
         >
           {sending ? t('mirror.sending') : t('mirror.send')}
         </button>
       </div>
+      {supportsAttachments && (
+        // 视觉隐藏而不是 display:none:老 iOS Safari 对 display:none 的 file input 调 click() 不弹选择器。
+        // 不加 capture(系统选择器自带拍照 / 相册 / 文件三个来源)、不限 accept(图片与任意文件)
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="composer-file-input"
+          tabIndex={-1}
+          aria-hidden="true"
+          onChange={onFilesPicked}
+        />
+      )}
     </div>
   );
 });
@@ -741,7 +819,9 @@ export function MirrorView() {
         </div>
       )}
 
-      <CommandComposer />
+      {/* key = paneId:深链连调 closeMirror + openMirror 时 React 可能批处理成同一次渲染,
+          不加 key 输入框不卸载,草稿与附件会被带到另一个 pane */}
+      <CommandComposer key={paneId} />
     </div>
   );
 }

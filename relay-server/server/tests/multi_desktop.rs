@@ -188,6 +188,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
+            supports_attachments: true,
         },
     )
     .await;
@@ -207,21 +208,33 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
+            supports_attachments: false,
         },
     )
     .await;
 
+    // 能力位按房间各自透传:A 支持附件,B 不支持
     match recv_json::<RelayToMobile>(&mut mobile_a).await {
-        Some(RelayToMobile::SessionsSnapshot { projects, .. }) => {
+        Some(RelayToMobile::SessionsSnapshot {
+            projects,
+            supports_attachments,
+            ..
+        }) => {
             assert_eq!(projects.len(), 1);
             assert_eq!(projects[0].project_id, "proj-a");
+            assert!(supports_attachments);
         }
         other => panic!("mobile_a expected proj-a snapshot, got {other:?}"),
     }
     match recv_json::<RelayToMobile>(&mut mobile_b).await {
-        Some(RelayToMobile::SessionsSnapshot { projects, .. }) => {
+        Some(RelayToMobile::SessionsSnapshot {
+            projects,
+            supports_attachments,
+            ..
+        }) => {
             assert_eq!(projects.len(), 1);
             assert_eq!(projects[0].project_id, "proj-b");
+            assert!(!supports_attachments);
         }
         other => panic!("mobile_b expected proj-b snapshot, got {other:?}"),
     }
@@ -233,6 +246,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             pane_id: "pane-a".into(),
             command_id: "cmd-a".into(),
             text: "hi A".into(),
+            attachments: vec![],
         },
     )
     .await;
@@ -242,6 +256,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             pane_id: "pane-b".into(),
             command_id: "cmd-b".into(),
             text: "hi B".into(),
+            attachments: vec![],
         },
     )
     .await;
@@ -252,6 +267,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             pane_id: "pane-a".into(),
             command_id: "cmd-a".into(),
             text: "hi A".into(),
+            attachments: vec![],
         })
     );
     assert_eq!(
@@ -260,6 +276,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             pane_id: "pane-b".into(),
             command_id: "cmd-b".into(),
             text: "hi B".into(),
+            attachments: vec![],
         })
     );
 }

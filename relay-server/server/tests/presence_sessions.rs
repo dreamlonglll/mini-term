@@ -274,6 +274,7 @@ async fn snapshot_and_delta_are_routed_to_mobile() {
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
+            supports_attachments: true,
         },
     )
     .await;
@@ -285,6 +286,7 @@ async fn snapshot_and_delta_are_routed_to_mobile() {
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
+            supports_attachments: true,
         })
     );
 
@@ -320,6 +322,7 @@ async fn sessions_messages_without_mobile_are_dropped() {
             supports_history: false,
             supports_terminal_view: false,
             supports_input_assist: false,
+            supports_attachments: false,
         },
     )
     .await;

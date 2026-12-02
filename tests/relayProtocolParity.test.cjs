@@ -397,6 +397,7 @@ const SHARED_ENUMS = [
   'HistoryFailReason',
   'AssistFailReason',
   'TerminalKey',
+  'UploadFailReason',
 ];
 
 test('中转协议:PROTOCOL_VERSION 在 Rust 与 TS 两侧一致', () => {

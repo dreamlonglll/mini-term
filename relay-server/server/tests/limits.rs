@@ -2,11 +2,12 @@
 //!
 //! 进程内启动真实中转,从 WebSocket 边界驱动:连接数超限在升级前被 503 / 429 挡下、
 //! 名额随断开归还;按 IP 计数认配置的请求头与对端地址;超限消息断开发送方,
-//! 合法的大镜像照常转发;慢消费者的出站队列满了即断开、订阅随之清掉。
+//! 合法的大镜像与满额附件分块照常转发;慢消费者的出站队列满了即断开、订阅随之清掉。
 
 use futures_util::{SinkExt, StreamExt};
 use mt_relay_protocol::{
     DesktopToRelay, MirrorMessage, MobileToRelay, RelayToDesktop, RelayToMobile, PROTOCOL_VERSION,
+    UPLOAD_CHUNK_BYTES,
 };
 use mt_relay_server::{
     app, RelayLimits, RelayState, DESKTOP_MAX_MESSAGE_BYTES, MOBILE_MAX_MESSAGE_BYTES,
@@ -217,6 +218,26 @@ fn msg(seq: u64, content: String) -> MirrorMessage {
     }
 }
 
+/// 标准 base64(带 `=` 填充),只用来造与移动端同口径的附件分块。
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let n = group
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= group.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[tokio::test]
 async fn global_limit_rejects_upgrade_with_503_until_a_slot_frees() {
     let addr = spawn_relay(limits(2, 10, None)).await;
@@ -276,6 +297,7 @@ async fn oversized_mobile_message_disconnects_mobile() {
             pane_id: "pane-1".into(),
             command_id: "cmd-1".into(),
             text: "x".repeat(MOBILE_MAX_MESSAGE_BYTES + 1),
+            attachments: vec![],
         },
     )
     .await;
@@ -333,6 +355,69 @@ async fn large_but_legal_mirror_snapshot_is_forwarded_intact() {
             has_more: true,
         })
     );
+}
+
+/// 满额附件分块(原始 `UPLOAD_CHUNK_BYTES` 字节的 base64)不到移动端单条上限的一半,
+/// 按停等节奏连发几块都完整转发到桌面端,两头连接都不断。
+#[tokio::test]
+async fn full_size_upload_chunks_are_forwarded_intact() {
+    let addr = spawn_relay(RelayLimits::default()).await;
+    let (mut desktop, mut mobile) = paired_pair(addr).await;
+
+    let raw: Vec<u8> = (0..UPLOAD_CHUNK_BYTES).map(|i| (i % 251) as u8).collect();
+    let data = base64_encode(&raw);
+    assert_eq!(data.len(), UPLOAD_CHUNK_BYTES.div_ceil(3) * 4);
+    let frame_len = serde_json::to_string(&MobileToRelay::UploadChunk {
+        upload_id: "up-1".into(),
+        seq: 0,
+        data: data.clone(),
+    })
+    .unwrap()
+    .len();
+    assert!(
+        frame_len < MOBILE_MAX_MESSAGE_BYTES / 2,
+        "full chunk frame is {frame_len} bytes"
+    );
+
+    // 中转不跟踪上传状态,直接从分块开始;每块等桌面端确认再发下一块(与移动端同一节奏)
+    for seq in 0..3 {
+        send_json(
+            &mut mobile,
+            &MobileToRelay::UploadChunk {
+                upload_id: "up-1".into(),
+                seq,
+                data: data.clone(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_json::<RelayToDesktop>(&mut desktop).await,
+            Some(RelayToDesktop::UploadChunk {
+                upload_id: "up-1".into(),
+                seq,
+                data: data.clone(),
+            })
+        );
+        send_json(
+            &mut desktop,
+            &DesktopToRelay::UploadAck {
+                upload_id: "up-1".into(),
+                ok: true,
+                next_seq: seq + 1,
+                reason: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_json::<RelayToMobile>(&mut mobile).await,
+            Some(RelayToMobile::UploadAck {
+                upload_id: "up-1".into(),
+                ok: true,
+                next_seq: seq + 1,
+                reason: None,
+            })
+        );
+    }
 }
 
 #[tokio::test]

@@ -1,12 +1,14 @@
 //! Seam 1:消息体不落盘。
 //!
 //! 以真实子进程启动中转,把工作目录 / HOME / TMP 全部指向全新临时目录,
-//! 从两头驱动配对、结构快照、镜像与指令全套真实协议帧(均含"消息体"),
-//! 结束后检查临时目录树里没有产生任何文件。
+//! 从两头驱动配对、结构快照、镜像、指令与附件上传(开始 / 分块 / 确认 / 结果 / 取消,
+//! 含桌面端离线时的路由层拒绝)全套真实协议帧(均含"消息体"),
+//! 结束后检查临时目录树里没有产生任何文件,且中转日志里没有任何消息体。
 
 use futures_util::{SinkExt, StreamExt};
 use mt_relay_protocol::{
-    DesktopToRelay, MirrorMessage, MobileToRelay, RelayToDesktop, RelayToMobile, PROTOCOL_VERSION,
+    DesktopToRelay, MirrorMessage, MobileToRelay, RelayToDesktop, RelayToMobile, UploadFailReason,
+    PROTOCOL_VERSION,
 };
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -77,6 +79,8 @@ async fn relay_process_leaves_no_files_behind() {
         .env("TMP", &tmp)
         .env("TEMP", &tmp)
         .env("TMPDIR", &tmp)
+        // 用中转的缺省日志级别:既保证能从日志里解析端口,也让结尾的日志检查口径固定
+        .env_remove("RUST_LOG")
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -100,11 +104,15 @@ async fn relay_process_leaves_no_files_behind() {
         }
         port.expect("relay did not report listening port")
     };
-    std::thread::spawn(move || {
-        let mut sink = String::new();
-        while reader.read_line(&mut sink).unwrap_or(0) > 0 {
-            sink.clear();
+    // 排空的同时收下其余日志,结尾检查里面没有消息体(子进程退出时管道关闭,线程随之结束)
+    let log_drain = std::thread::spawn(move || {
+        let mut logs = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            logs.push_str(&line);
+            line.clear();
         }
+        logs
     });
 
     // ── 驱动带消息体的全套协议流量 ──
@@ -190,6 +198,7 @@ async fn relay_process_leaves_no_files_behind() {
             pane_id: "pane-1".into(),
             command_id: "cmd-1".into(),
             text: "SECRET-COMMAND-must-not-touch-disk".into(),
+            attachments: vec![],
         },
     )
     .await;
@@ -198,9 +207,135 @@ async fn relay_process_leaves_no_files_behind() {
         Some(RelayToDesktop::MobileCommand { .. })
     ));
 
+    // 附件上传:开始 → 确认 → 分块(文件字节)→ 确认 → 结果 → 带附件的指令 → 取消
+    // (分块内容取 base64 字母表里的字符,形同真实分块)
+    let secret_chunk = "SECRETUPLOADCHUNKmustNOTtouchDISKorLOGS0";
+    send_json(
+        &mut mobile,
+        &MobileToRelay::UploadBegin {
+            upload_id: "up-1".into(),
+            pane_id: "pane-1".into(),
+            file_name: "SECRET-FILE-NAME.png".into(),
+            mime: "image/png".into(),
+            size: 30,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::UploadBegin { .. })
+    ));
+    let ack = |next_seq| DesktopToRelay::UploadAck {
+        upload_id: "up-1".into(),
+        ok: true,
+        next_seq,
+        reason: None,
+    };
+    send_json(&mut desktop, &ack(0)).await;
+    assert!(matches!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::UploadAck { next_seq: 0, .. })
+    ));
+    send_json(
+        &mut mobile,
+        &MobileToRelay::UploadChunk {
+            upload_id: "up-1".into(),
+            seq: 0,
+            data: secret_chunk.into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::UploadChunk { .. })
+    ));
+    send_json(&mut desktop, &ack(1)).await;
+    assert!(matches!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::UploadAck { next_seq: 1, .. })
+    ));
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::UploadResult {
+            upload_id: "up-1".into(),
+            ok: false,
+            reason: Some(UploadFailReason::RemoteFailed),
+            detail: Some("SECRET-REMOTE-ERROR-DETAIL".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::UploadResult { .. })
+    ));
+    send_json(
+        &mut mobile,
+        &MobileToRelay::MobileCommand {
+            pane_id: "pane-1".into(),
+            command_id: "cmd-2".into(),
+            text: "SECRET-COMMAND-WITH-ATTACHMENT".into(),
+            attachments: vec!["up-1".into()],
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::MobileCommand { .. })
+    ));
+    send_json(
+        &mut mobile,
+        &MobileToRelay::UploadCancel {
+            upload_id: "up-1".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::UploadCancel { .. })
+    ));
+
+    // 桌面端离线后的上传走路由层拒绝:这条路径会打 warn 日志,同样不得带出消息体
+    desktop.close(None).await.ok();
+    assert!(matches!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::Presence {
+            desktop_online: false,
+            ..
+        })
+    ));
+    send_json(
+        &mut mobile,
+        &MobileToRelay::UploadBegin {
+            upload_id: "up-2".into(),
+            pane_id: "pane-1".into(),
+            file_name: "SECRET-FILE-NAME-OFFLINE.png".into(),
+            mime: "image/png".into(),
+            size: 30,
+        },
+    )
+    .await;
+    send_json(
+        &mut mobile,
+        &MobileToRelay::UploadChunk {
+            upload_id: "up-2".into(),
+            seq: 0,
+            data: secret_chunk.into(),
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        assert!(matches!(
+            recv_json::<RelayToMobile>(&mut mobile).await,
+            Some(RelayToMobile::UploadAck {
+                ok: false,
+                reason: Some(UploadFailReason::DesktopOffline),
+                ..
+            })
+        ));
+    }
+
     // 收尾:断开连接,结束进程,检查无残留文件
     mobile.close(None).await.ok();
-    desktop.close(None).await.ok();
     tokio::time::sleep(Duration::from_millis(200)).await;
     child.kill().ok();
     let _ = child.wait();
@@ -211,6 +346,14 @@ async fn relay_process_leaves_no_files_behind() {
         files.is_empty(),
         "中转不得写任何文件,发现残留: {files:?}"
     );
+
+    // 日志只记元数据:上面每条带消息体的帧都以 SECRET 开头标记,日志里一个都不能出现
+    let logs = log_drain.join().expect("log drain thread panicked");
+    assert!(
+        logs.contains("desktop connected"),
+        "未收集到中转日志,日志检查失去意义: {logs}"
+    );
+    assert!(!logs.contains("SECRET"), "中转日志不得包含消息体: {logs}");
 
     std::fs::remove_dir_all(&root).ok();
 }

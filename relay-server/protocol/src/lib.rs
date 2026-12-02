@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 /// v2:桌面端握手携带共享密钥 + 移动端可发起 AI 会话(docs/adr/0002)。
 pub const PROTOCOL_VERSION: u32 = 2;
 
+/// 移动端附件上传单块的原始字节上限(`UploadChunk.data` 解码后的长度)。
+///
+/// base64 膨胀 4/3 后约 342 KiB,加上 JSON 外壳仍远低于中转对移动端单条消息的 1 MiB 上限
+/// (`relay-server/server` 的 `MOBILE_MAX_MESSAGE_BYTES`)。不取更大:中转在全局锁内
+/// 重新序列化每条上行消息,块越大其它房间排队越久。移动端按它切块,桌面端拒收超过它的块。
+pub const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+
 /// 移动端可见的单个 pane(仅处于 AI 会话中的 pane 才会出现,裸 shell 不进快照)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +78,9 @@ pub enum CommandFailReason {
     /// 点选作答被拒:该提问已不在挂起状态(已作答/被打断/镜像已换绑),
     /// 或题序、选项下标不合法(含多选题——v1 不支持点选)
     QuestionNotPending,
+    /// 指令引用的附件不可用:上传标识未知 / 尚未就绪 / 属于别的 pane / 已取消。
+    /// 桌面端在写 PTY 之前整体校验,任一附件不可用则整条指令不写。
+    AttachmentNotReady,
 }
 
 /// 移动端发起新 AI 会话或恢复历史会话失败的原因。
@@ -144,6 +154,26 @@ pub enum AssistFailReason {
     NotSupported,
     /// 桌面端读取目录失败
     ReadFailed,
+}
+
+/// 移动端附件上传失败的原因(`UploadAck` / `UploadResult` 携带)。
+/// 任一失败都意味着本次上传作废,移动端可整份重传(不做断点续传)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UploadFailReason {
+    /// 桌面端离线:中转在路由层直接拒绝
+    DesktopOffline,
+    /// 目标 pane 已关闭或不在活跃 AI 会话集合内
+    PaneNotFound,
+    /// 上传标识未知或已失效(桌面端重启 / 已取消 / 闲置超时被回收)
+    UploadNotFound,
+    /// 分块不合法:序号不连续、base64 解不开、单块超过 `UPLOAD_CHUNK_BYTES`,
+    /// 或累计字节超过 `UploadBegin.size`
+    InvalidChunk,
+    /// 桌面端写本机文件失败
+    WriteFailed,
+    /// SSH 远程项目:连接不可用,或经 SFTP 传到远端失败(详情见 `UploadResult.detail`)
+    RemoteFailed,
 }
 
 /// 终端画面里的单个样式片段。默认色与常规样式省略，控制 JSON 体积。
@@ -335,6 +365,11 @@ pub enum DesktopToRelay {
         /// 桌面端是否支持「@ 文件引用与 / 技能补全」(旧桌面端 / 旧中转缺省 false)。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_input_assist: bool,
+        /// 桌面端是否支持「输入框附件上传」(旧桌面端 / 旧中转缺省 false)。
+        /// 旧中转转发快照时会丢掉这个字段,移动端看到 false 就不显示附件入口 ——
+        /// 能力位天然与中转版本取「与」,不必升协议版本。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_attachments: bool,
     },
     /// 活跃 AI 会话结构增量:整项目 upsert + 项目移除。
     SessionsDelta {
@@ -440,6 +475,29 @@ pub enum DesktopToRelay {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<AssistFailReason>,
     },
+    /// 附件上传进度确认:`UploadBegin` 的确认 `next_seq = 0`,第 n 块的确认 `next_seq = n + 1`。
+    /// 移动端收到确认才发下一块(停等):中转与桌面端的出站队列都按帧数计,
+    /// 连发会把桌面端那条连接的队列冲满而被断开。
+    /// `ok = false` 时本次上传作废(桌面端已删掉半截文件),`next_seq` 无意义。
+    UploadAck {
+        upload_id: String,
+        ok: bool,
+        #[serde(default)]
+        next_seq: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<UploadFailReason>,
+    },
+    /// 附件已就绪:字节收齐并落到目标位置(本机 / WSL 换算路径 / SSH 远端),
+    /// 此后可在 `MobileCommand.attachments` 里引用。路径只留在桌面端,不下发。
+    /// 失败时 `detail` 是可选的错误原文(如 SFTP 报错),只供展示。
+    UploadResult {
+        upload_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<UploadFailReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 /// 中转 → 桌面端
@@ -481,6 +539,10 @@ pub enum RelayToDesktop {
         pane_id: String,
         command_id: String,
         text: String,
+        /// 随指令送达的附件(`UploadBegin.upload_id`,按显示顺序)。桌面端先逐个把附件
+        /// 路径作为一次粘贴写进终端,再写正文与回车;空 = 普通指令。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     /// 移动端点选作答 agent 提问(转发自移动端):桌面端校验该提问仍挂起后
     /// 向 PTY 注入按键完成选择,回执复用 CommandReceipt。
@@ -547,6 +609,26 @@ pub enum RelayToDesktop {
     },
     /// 移动端输入框 `/` 补全：列出目标 pane 所属项目与当前 agent 的可用技能。
     RequestProjectSkills { request_id: String, pane_id: String },
+    /// 附件上传开始(转发自移动端):桌面端校验 pane 后回 `UploadAck { next_seq: 0 }`;
+    /// `size = 0` 的空文件确认后直接落盘并回 `UploadResult`。
+    UploadBegin {
+        upload_id: String,
+        pane_id: String,
+        /// 移动端的原始文件名,只作展示与扩展名参考:落盘名由桌面端生成并清洗
+        file_name: String,
+        #[serde(default)]
+        mime: String,
+        size: u64,
+    },
+    /// 附件分块(转发自移动端):`seq` 从 0 连续递增,`data` 为原始字节的标准 base64。
+    UploadChunk {
+        upload_id: String,
+        seq: u32,
+        data: String,
+    },
+    /// 取消上传(转发自移动端):无回执。未随指令发出过的附件连文件一并删掉;
+    /// 已发出过的只摘掉登记,文件留给 agent 继续读(由临时目录的 24h 清理收尾)。
+    UploadCancel { upload_id: String },
 }
 
 /// 移动端 → 中转
@@ -573,6 +655,10 @@ pub enum MobileToRelay {
         pane_id: String,
         command_id: String,
         text: String,
+        /// 随指令送达的已就绪附件(`UploadBegin.upload_id`,按显示顺序)。
+        /// 有附件时 `text` 可以为空;任一附件不可用回执 `AttachmentNotReady`。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     /// 点选作答 agent 的提问:按镜像消息 seq + 提问身份(question_id)定位提问卡片,
     /// 按题序+选项下标选择。桌面端向 PTY 注入 ↓×option_index + 回车完成选择;
@@ -639,6 +725,24 @@ pub enum MobileToRelay {
     },
     /// 输入框 `/` 技能补全请求。
     RequestProjectSkills { request_id: String, pane_id: String },
+    /// 附件上传开始:`upload_id` 由移动端生成,后续分块、取消与指令附件都用它引用。
+    /// 桌面端离线时中转直接回 `UploadAck { ok: false, reason: DesktopOffline }`。
+    UploadBegin {
+        upload_id: String,
+        pane_id: String,
+        file_name: String,
+        #[serde(default)]
+        mime: String,
+        size: u64,
+    },
+    /// 附件分块:原始字节 ≤ `UPLOAD_CHUNK_BYTES`,收到上一块的 `UploadAck` 才发下一块。
+    UploadChunk {
+        upload_id: String,
+        seq: u32,
+        data: String,
+    },
+    /// 取消上传(删除附件卡片时发送),无回执。
+    UploadCancel { upload_id: String },
 }
 
 /// 中转 → 移动端
@@ -682,6 +786,9 @@ pub enum RelayToMobile {
         /// 桌面端是否支持「@ 文件引用与 / 技能补全」(旧桌面端 / 旧中转缺省 false)。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_input_assist: bool,
+        /// 桌面端是否支持「输入框附件上传」(旧桌面端 / 旧中转缺省 false)。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_attachments: bool,
     },
     /// 活跃 AI 会话结构增量(转发自桌面端)。
     SessionsDelta {
@@ -782,6 +889,24 @@ pub enum RelayToMobile {
         skills: Vec<MobileSkillItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<AssistFailReason>,
+    },
+    /// 附件上传进度确认(转发自桌面端,或桌面离线时中转直接拒绝)。
+    UploadAck {
+        upload_id: String,
+        ok: bool,
+        #[serde(default)]
+        next_seq: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<UploadFailReason>,
+    },
+    /// 附件已就绪 / 落盘失败(转发自桌面端)。
+    UploadResult {
+        upload_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<UploadFailReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
 }
 
@@ -1044,8 +1169,13 @@ mod tests {
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
+            supports_attachments: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
+        assert!(
+            json.contains(r#""supportsAttachments":true"#),
+            "{json}"
+        );
         assert!(
             json.contains(r#""projectId":"p1""#)
                 && json.contains(r#""paneId":"pane-1""#)
@@ -1079,6 +1209,7 @@ mod tests {
             supports_history: false,
             supports_terminal_view: false,
             supports_input_assist: false,
+            supports_attachments: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""panes":[]"#) && json.contains(r#""canStartSession":false"#), "{json}");
@@ -1087,6 +1218,7 @@ mod tests {
         assert!(!json.contains("supportsHistory"), "{json}");
         assert!(!json.contains("supportsTerminalView"), "{json}");
         assert!(!json.contains("supportsInputAssist"), "{json}");
+        assert!(!json.contains("supportsAttachments"), "{json}");
         assert_eq!(serde_json::from_str::<RelayToMobile>(&json).unwrap(), msg);
 
         // 旧桌面端发来的不带新能力位的快照按 false 解析
@@ -1099,6 +1231,7 @@ mod tests {
                 supports_history: false,
                 supports_terminal_view: false,
                 supports_input_assist: false,
+                supports_attachments: false,
             }
         );
     }
@@ -1426,12 +1559,15 @@ mod tests {
             pane_id: "pane-1".into(),
             command_id: "cmd-1".into(),
             text: "继续".into(),
+            attachments: vec![],
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(
             json.contains(r#""type":"mobileCommand""#) && json.contains(r#""commandId":"cmd-1""#),
             "{json}"
         );
+        // 不带附件的指令与旧形状逐字一致:空 attachments 不上 wire
+        assert!(!json.contains("attachments"), "{json}");
         assert_eq!(serde_json::from_str::<MobileToRelay>(&json).unwrap(), cmd);
 
         let ok = RelayToMobile::CommandReceipt {
@@ -1772,5 +1908,134 @@ mod tests {
             serde_json::from_str::<DesktopToRelay>(&json).unwrap(),
             res_skills
         );
+    }
+
+    #[test]
+    fn upload_messages_round_trip_with_camel_case_wire_shape() {
+        let begin = MobileToRelay::UploadBegin {
+            upload_id: "u-1".into(),
+            pane_id: "pane-1".into(),
+            file_name: "截图 1.png".into(),
+            mime: "image/png".into(),
+            size: 300_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&begin).unwrap(),
+            r#"{"type":"uploadBegin","uploadId":"u-1","paneId":"pane-1","fileName":"截图 1.png","mime":"image/png","size":300000}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MobileToRelay>(&serde_json::to_string(&begin).unwrap()).unwrap(),
+            begin
+        );
+        // mime 缺省按空串收(浏览器给不出类型时移动端可以不发)
+        let no_mime = r#"{"type":"uploadBegin","uploadId":"u-2","paneId":"p","fileName":"a.bin","size":0}"#;
+        assert!(matches!(
+            serde_json::from_str::<RelayToDesktop>(no_mime).unwrap(),
+            RelayToDesktop::UploadBegin { mime, size: 0, .. } if mime.is_empty()
+        ));
+
+        let chunk = RelayToDesktop::UploadChunk {
+            upload_id: "u-1".into(),
+            seq: 3,
+            data: "aGVsbG8=".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&chunk).unwrap(),
+            r#"{"type":"uploadChunk","uploadId":"u-1","seq":3,"data":"aGVsbG8="}"#
+        );
+
+        let cancel = MobileToRelay::UploadCancel {
+            upload_id: "u-1".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&cancel).unwrap(),
+            r#"{"type":"uploadCancel","uploadId":"u-1"}"#
+        );
+
+        // 确认:nextSeq 总会写出,成功时不带 reason
+        let ack = DesktopToRelay::UploadAck {
+            upload_id: "u-1".into(),
+            ok: true,
+            next_seq: 4,
+            reason: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&ack).unwrap(),
+            r#"{"type":"uploadAck","uploadId":"u-1","ok":true,"nextSeq":4}"#
+        );
+        let offline = RelayToMobile::UploadAck {
+            upload_id: "u-1".into(),
+            ok: false,
+            next_seq: 0,
+            reason: Some(UploadFailReason::DesktopOffline),
+        };
+        let json = serde_json::to_string(&offline).unwrap();
+        assert!(json.contains(r#""reason":"desktopOffline""#), "{json}");
+        assert_eq!(serde_json::from_str::<RelayToMobile>(&json).unwrap(), offline);
+
+        let ready = RelayToMobile::UploadResult {
+            upload_id: "u-1".into(),
+            ok: true,
+            reason: None,
+            detail: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&ready).unwrap(),
+            r#"{"type":"uploadResult","uploadId":"u-1","ok":true}"#
+        );
+        let remote_fail = DesktopToRelay::UploadResult {
+            upload_id: "u-1".into(),
+            ok: false,
+            reason: Some(UploadFailReason::RemoteFailed),
+            detail: Some("Permission denied".into()),
+        };
+        let json = serde_json::to_string(&remote_fail).unwrap();
+        assert!(
+            json.contains(r#""reason":"remoteFailed""#) && json.contains(r#""detail":"Permission denied""#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<DesktopToRelay>(&json).unwrap(), remote_fail);
+    }
+
+    #[test]
+    fn mobile_command_carries_attachments_and_accepts_legacy_shape() {
+        let cmd = RelayToDesktop::MobileCommand {
+            pane_id: "pane-1".into(),
+            command_id: "cmd-1".into(),
+            text: String::new(),
+            attachments: vec!["u-1".into(), "u-2".into()],
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert!(json.contains(r#""attachments":["u-1","u-2"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<RelayToDesktop>(&json).unwrap(), cmd);
+
+        // 旧移动端 / 旧中转发来的指令不带 attachments:按空列表解析
+        let legacy = r#"{"type":"mobileCommand","paneId":"p","commandId":"c","text":"hi"}"#;
+        assert!(matches!(
+            serde_json::from_str::<MobileToRelay>(legacy).unwrap(),
+            MobileToRelay::MobileCommand { attachments, .. } if attachments.is_empty()
+        ));
+
+        let receipt = RelayToMobile::CommandReceipt {
+            pane_id: "pane-1".into(),
+            command_id: "cmd-1".into(),
+            ok: false,
+            reason: Some(CommandFailReason::AttachmentNotReady),
+        };
+        let json = serde_json::to_string(&receipt).unwrap();
+        assert!(json.contains(r#""reason":"attachmentNotReady""#), "{json}");
+    }
+
+    #[test]
+    fn upload_chunk_limit_fits_mobile_frame_budget() {
+        // 单块 base64 后加 JSON 外壳必须远低于中转对移动端单条消息的 1 MiB 上限
+        let data = "A".repeat(UPLOAD_CHUNK_BYTES.div_ceil(3) * 4);
+        let json = serde_json::to_string(&MobileToRelay::UploadChunk {
+            upload_id: "0123456789abcdef0123456789abcdef".into(),
+            seq: u32::MAX,
+            data,
+        })
+        .unwrap();
+        assert!(json.len() < 512 * 1024, "chunk frame too large: {}", json.len());
     }
 }

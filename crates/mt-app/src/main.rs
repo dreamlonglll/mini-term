@@ -77,6 +77,7 @@ mod image_lightbox;
 mod logfile;
 mod menu;
 mod mermaid_compat;
+mod mobile_attach;
 mod mobile_panel;
 mod mobile_relay;
 mod modal;

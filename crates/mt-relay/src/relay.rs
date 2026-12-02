@@ -31,6 +31,9 @@ use crate::mirror::{
 };
 use crate::util::is_wsl_unc_path;
 
+mod upload;
+pub use upload::{UploadLandError, UploadLanded, UploadLanding, UploadReceivedPayload};
+
 /// 握手 ack 等待超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -354,6 +357,11 @@ const MOBILE_ECHO_SLACK: Duration = Duration::from_secs(5);
 /// 一条已写入 PTY 的移动端指令原文(或点选作答的选中项),等会话记录回流时改标来源。
 struct MobileCmd {
     text: String,
+    /// 随这条指令粘进终端的附件插入文本(按写入顺序);空 = 普通指令
+    attachments: Vec<String>,
+    /// 带附件时的比对键([`upload::attachment_echo_key`]):回流文本里混着 `[Image #N]`
+    /// 占位符或附件路径,不能逐字比。None = 普通指令,照旧逐字比
+    echo_key: Option<String>,
     /// 登记时刻:回流消息的时间戳比它早(超出容差)就不可能是这条指令的回显
     recorded_at: SystemTime,
     /// 认领了这条登记的回流消息的时间戳;None = 回显还没到
@@ -374,7 +382,11 @@ enum RelabelScope {
 
 impl MobileCmd {
     fn accepts(&self, text: &str, ts: &str, at: Option<SystemTime>, scope: RelabelScope) -> bool {
-        if self.text != text {
+        let same = match &self.echo_key {
+            None => self.text == text,
+            Some(key) => upload::attachment_echo_key(text, &self.attachments) == *key,
+        };
+        if !same {
             return false;
         }
         match &self.claimed_ts {
@@ -455,6 +467,8 @@ pub struct MobileRelayManager {
     command_tail: Mutex<Option<oneshot::Receiver<()>>>,
     /// 指令正文与提交回车之间的间隔:生产恒为 [`MOBILE_SUBMIT_DELAY`],单测改短
     submit_delay: Duration,
+    /// 移动端附件登记表(分块接收 / 就绪 / 回收,见 [`upload`])
+    uploads: upload::UploadRegistry,
     /// 长连保活 / 探活参数:生产恒为 [`KEEPALIVE`],单测改短
     keepalive: Keepalive,
     /// 桌面侧状态查询(项目表 / 启动器 / PTY 写穿 / AI 会话身份)
@@ -485,6 +499,7 @@ impl MobileRelayManager {
             recent_mobile_cmds: Mutex::new(HashMap::new()),
             command_tail: Mutex::new(None),
             submit_delay: MOBILE_SUBMIT_DELAY,
+            uploads: upload::UploadRegistry::new(),
             keepalive: KEEPALIVE,
             host,
             events,
@@ -614,6 +629,8 @@ impl MobileRelayManager {
             self.unsubscribe_terminal(&pane_id);
             let _ = self.send(DesktopToRelay::PaneClosed { pane_id });
         }
+        // 离开活跃集合的 pane 的附件登记一并摘掉(未发出过的连文件删),就绪过期的顺手清
+        self.prune_uploads(&pane_paths, Instant::now());
         *self.pane_paths.lock() = pane_paths;
         *self.pane_is_ssh.lock() = pane_is_ssh;
 
@@ -739,10 +756,26 @@ impl MobileRelayManager {
     }
 
     fn record_mobile_cmd_at(&self, pane_id: &str, text: &str, recorded_at: SystemTime) {
+        self.record_mobile_cmd_with(pane_id, text, &[], recorded_at);
+    }
+
+    /// 同 [`Self::record_mobile_cmd_at`],另带这条指令随附粘进终端的附件插入文本
+    /// (回流比对时要从用户文本里剔掉,见 [`upload::attachment_echo_key`])。
+    fn record_mobile_cmd_with(
+        &self,
+        pane_id: &str,
+        text: &str,
+        attachments: &[String],
+        recorded_at: SystemTime,
+    ) {
+        let echo_key =
+            (!attachments.is_empty()).then(|| upload::attachment_echo_key(text, attachments));
         let mut map = self.recent_mobile_cmds.lock();
         let list = map.entry(pane_id.to_string()).or_default();
         list.push(MobileCmd {
             text: text.trim().to_string(),
+            attachments: attachments.to_vec(),
+            echo_key,
             recorded_at,
             claimed_ts: None,
         });
@@ -820,20 +853,42 @@ impl MobileRelayManager {
         });
     }
 
-    /// 把一条移动端指令写穿到 pane:正文 → 等 [`Self::submit_delay`] → 单独一个 `\r`
-    /// (为什么分两次写见 [`MOBILE_SUBMIT_DELAY`])。两次写同一个 PTY;回车写不进去
+    /// 把一条移动端指令写穿到 pane:附件 → 正文 → 等 [`Self::submit_delay`] → 单独一个
+    /// `\r`(为什么分开写见 [`MOBILE_SUBMIT_DELAY`])。全写同一个 PTY;回车写不进去
     /// 同样算失败 —— 正文停在输入框里没提交,回执不能报成功。
+    ///
+    /// 带附件时先整体校验([`Self::claim_attachments`]):任一附件不存在 / 未就绪 / 属于
+    /// 别的 pane 就回 `AttachmentNotReady`,**一个字节都不写**。通过后每个附件的插入文本
+    /// (加好引号的路径)作为**一次粘贴**单独写入(开着 bracketed paste 就包起来 —— 与桌面
+    /// 粘贴剪贴板图片同形:粘贴内容恰好是一个路径、不带尾随空白,agent 才有机会把图片路径
+    /// 认成附件),分隔用的空格写在粘贴结束标记**之外**,当作敲入的字符;各隔一拍。
+    /// 有附件时正文可以为空。Ok 带回写进去的附件插入文本(登记改标用)。
     ///
     /// 等待是 `tokio::time::sleep`,不占运行时线程,也不持任何锁。
     async fn write_mobile_command(
         &self,
         pane_id: &str,
         text: &str,
-    ) -> Result<(), CommandFailReason> {
+        attachments: &[String],
+    ) -> Result<Vec<String>, CommandFailReason> {
         let pty_id = self.pane_ptys.lock().get(pane_id).copied();
         let pty_id = pty_id.ok_or(CommandFailReason::PaneNotFound)?;
+        let inserts = if attachments.is_empty() {
+            Vec::new()
+        } else {
+            self.claim_attachments(pane_id, attachments)?
+        };
+        let bracketed = self.host.bracketed_paste(pty_id);
+        for insert in &inserts {
+            let mut body = mobile_command_body(insert, bracketed);
+            body.push(' ');
+            self.host
+                .write_pty(pty_id, body)
+                .map_err(|_| CommandFailReason::WriteFailed)?;
+            tokio::time::sleep(self.submit_delay).await;
+        }
         if !text.is_empty() {
-            let body = mobile_command_body(text, self.host.bracketed_paste(pty_id));
+            let body = mobile_command_body(text, bracketed);
             self.host
                 .write_pty(pty_id, body)
                 .map_err(|_| CommandFailReason::WriteFailed)?;
@@ -841,7 +896,8 @@ impl MobileRelayManager {
         }
         self.host
             .write_pty(pty_id, "\r".into())
-            .map_err(|_| CommandFailReason::WriteFailed)
+            .map_err(|_| CommandFailReason::WriteFailed)?;
+        Ok(inserts)
     }
 
     /// 增量泵一次镜像:读绑定文件的新字节喂解析器,新消息改标来源、并入缓存并
@@ -1103,6 +1159,7 @@ impl MobileRelayManager {
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
+            supports_attachments: true,
         });
     }
 
@@ -1423,6 +1480,8 @@ async fn connect_once(
     *manager.outbound.lock() = None;
     // 断线后镜像推送无处可去,撤销全部订阅;移动端重连会重新订阅
     manager.clear_mirror_subs();
+    // 正在传的附件手机那边已判失败(重连后整份重传),丢掉;就绪的留着,重连后还能发
+    manager.discard_inflight_uploads();
     outcome
 }
 
@@ -1440,12 +1499,29 @@ fn handle_relay_message(manager: &Arc<MobileRelayManager>, text: &str) {
             pane_id,
             before_seq,
         }) => manager.send_mirror_history(&pane_id, before_seq),
-        // 移动端指令:按到达顺序写穿目标 pane 的 PTY(正文与回车分两次写),写完回执
+        // 移动端指令:按到达顺序写穿目标 pane 的 PTY(附件、正文与回车分开写),写完回执
         Ok(RelayToDesktop::MobileCommand {
             pane_id,
             command_id,
             text,
-        }) => handle_mobile_command(manager, pane_id, command_id, text),
+            attachments,
+        }) => handle_mobile_command(manager, pane_id, command_id, text, attachments),
+        // 移动端附件上传:开始 / 分块 / 取消(见 upload 模块)
+        Ok(RelayToDesktop::UploadBegin {
+            upload_id,
+            pane_id,
+            file_name,
+            mime: _,
+            size,
+        }) => upload::handle_upload_begin(manager, upload_id, pane_id, file_name, size),
+        Ok(RelayToDesktop::UploadChunk {
+            upload_id,
+            seq,
+            data,
+        }) => upload::handle_upload_chunk(manager, upload_id, seq, data),
+        Ok(RelayToDesktop::UploadCancel { upload_id }) => {
+            upload::handle_upload_cancel(manager, upload_id);
+        }
         // 移动端点选作答 agent 提问:校验挂起后注入按键,回执复用 CommandReceipt
         Ok(RelayToDesktop::AnswerQuestion {
             pane_id,
@@ -1986,18 +2062,20 @@ fn resolve_launcher(
 
 /// 写穿移动端指令:等价本人在桌面对该终端粘贴同样内容、再按回车。走宿主的
 /// 写穿口(输入跟踪 / AI marker / SSH autofill 解除全语义);AI 工作中依赖 CLI
-/// 自身的输入缓冲。回执仅表示"已写入 PTY"(正文与回车都写进去了),AI 真正接收
-/// 以镜像回流为准。
+/// 自身的输入缓冲。回执仅表示"已写入 PTY"(附件、正文与回车都写进去了),AI 真正
+/// 接收以镜像回流为准。
 ///
 /// 正文与回车之间要隔一段([`MOBILE_SUBMIT_DELAY`]),不能在连接循环里干等:整条
 /// 丢进运行时异步写。多条指令**按到达顺序串行**——每条先等上一条连同回车写完
 /// 再动手,否则紧挨着到的两条会交错成「正文A 正文B \r \r」。接龙(换上自己的完成
 /// 信号、拿走上一条的)在这里同步做,连接循环又是逐条处理消息,队序即到达序。
+/// 附件的整体校验也在轮到这条时才做(见 [`MobileRelayManager::write_mobile_command`])。
 fn handle_mobile_command(
     manager: &Arc<MobileRelayManager>,
     pane_id: String,
     command_id: String,
     text: String,
+    attachments: Vec<String>,
 ) {
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let prev = manager.command_tail.lock().replace(done_rx);
@@ -2008,11 +2086,13 @@ fn handle_mobile_command(
         if let Some(prev) = prev {
             let _ = prev.await;
         }
-        let result = task_manager.write_mobile_command(&pane_id, &text).await;
-        if result.is_ok() {
-            task_manager.record_mobile_cmd(&pane_id, &text);
-            task_manager.kick_terminal(&pane_id);
-        }
+        let result = task_manager
+            .write_mobile_command(&pane_id, &text, &attachments)
+            .await
+            .map(|inserts| {
+                task_manager.record_mobile_cmd_with(&pane_id, &text, &inserts, SystemTime::now());
+                task_manager.kick_terminal(&pane_id);
+            });
         task_manager.send_command_receipt(pane_id, command_id, result);
         let _ = done_tx.send(());
     });
@@ -3192,6 +3272,7 @@ mod tests {
                 pane_id.into(),
                 command_id.into(),
                 text.into(),
+                Vec::new(),
             );
         }
 

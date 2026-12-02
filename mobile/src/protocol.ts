@@ -6,6 +6,12 @@
 
 export const PROTOCOL_VERSION = 2;
 
+/**
+ * 附件上传单块的原始字节上限(与 Rust 侧 `UPLOAD_CHUNK_BYTES` 同值):
+ * base64 后约 342 KiB,远低于中转对移动端单条消息的 1 MiB 上限。
+ */
+export const UPLOAD_CHUNK_BYTES = 256 * 1024;
+
 // ── 移动端 → 中转 ──
 
 export interface MobileHello {
@@ -42,6 +48,11 @@ export interface MobileCommandMsg {
   paneId: string;
   commandId: string;
   text: string;
+  /**
+   * 随指令送达的已就绪附件(uploadBegin 的 uploadId,按显示顺序)。
+   * 桌面端先逐个把附件路径粘进终端,再写正文与回车;有附件时 text 可为空。
+   */
+  attachments?: string[];
 }
 
 /**
@@ -159,6 +170,34 @@ export interface MobileRequestProjectSkills {
   paneId: string;
 }
 
+/**
+ * 附件上传开始:uploadId 由移动端生成,后续分块、取消与指令附件都用它引用。
+ * 桌面端校验后回 uploadAck(nextSeq = 0);size = 0 的空文件确认后直接回 uploadResult。
+ */
+export interface MobileUploadBegin {
+  type: 'uploadBegin';
+  uploadId: string;
+  paneId: string;
+  /** 原始文件名,只作展示与扩展名参考:落盘名由桌面端生成并清洗 */
+  fileName: string;
+  mime: string;
+  size: number;
+}
+
+/** 附件分块:seq 从 0 连续递增,data 为原始字节(≤ UPLOAD_CHUNK_BYTES)的标准 base64 */
+export interface MobileUploadChunk {
+  type: 'uploadChunk';
+  uploadId: string;
+  seq: number;
+  data: string;
+}
+
+/** 取消上传(删除附件卡片时发送),无回执 */
+export interface MobileUploadCancel {
+  type: 'uploadCancel';
+  uploadId: string;
+}
+
 export type MobileToRelay =
   | MobileHello
   | MobileSubscribePane
@@ -175,7 +214,10 @@ export type MobileToRelay =
   | MobileUnsubscribeTerminal
   | MobileSendTerminalKey
   | MobileRequestProjectFiles
-  | MobileRequestProjectSkills;
+  | MobileRequestProjectSkills
+  | MobileUploadBegin
+  | MobileUploadChunk
+  | MobileUploadCancel;
 
 // ── 中转 → 移动端 ──
 
@@ -259,6 +301,8 @@ export interface MobileSessionsSnapshot {
   supportsTerminalView?: boolean;
   /** 桌面端是否支持「@ 文件引用与 / 技能补全」(旧桌面端 / 旧中转缺省 false) */
   supportsInputAssist?: boolean;
+  /** 桌面端是否支持「输入框附件上传」(旧桌面端 / 旧中转缺省 false,缺省时不显示附件入口) */
+  supportsAttachments?: boolean;
 }
 
 export interface MobileSessionsDelta {
@@ -344,7 +388,8 @@ export type CommandFailReason =
   | 'desktopOffline'
   | 'paneNotFound'
   | 'writeFailed'
-  | 'questionNotPending';
+  | 'questionNotPending'
+  | 'attachmentNotReady';
 
 /** 指令回执:ok = 已写入桌面终端(AI 真正接收以镜像回流为准) */
 export interface MobileCommandReceipt {
@@ -484,6 +529,38 @@ export interface MobileProjectSkills {
   reason?: AssistFailReason;
 }
 
+// ── 附件上传 ──
+
+export type UploadFailReason =
+  | 'desktopOffline'
+  | 'paneNotFound'
+  | 'uploadNotFound'
+  | 'invalidChunk'
+  | 'writeFailed'
+  | 'remoteFailed';
+
+/**
+ * 上传进度确认:uploadBegin 的确认 nextSeq = 0,第 n 块的确认 nextSeq = n + 1。
+ * 收到确认才发下一块(停等)。ok = false 时本次上传作废,可整份重传。
+ */
+export interface MobileUploadAck {
+  type: 'uploadAck';
+  uploadId: string;
+  ok: boolean;
+  /** 中转总会带上这个键(失败时为 0) */
+  nextSeq: number;
+  reason?: UploadFailReason;
+}
+
+/** 附件已就绪(桌面端已落到目标位置,可随指令发送)或落盘失败;detail 为可选错误原文 */
+export interface MobileUploadResult {
+  type: 'uploadResult';
+  uploadId: string;
+  ok: boolean;
+  reason?: UploadFailReason;
+  detail?: string;
+}
+
 export type RelayToMobile =
   | MobileHelloAck
   | MobileHelloReject
@@ -501,4 +578,6 @@ export type RelayToMobile =
   | MobileSessionContent
   | MobileTerminalScreen
   | MobileProjectFiles
-  | MobileProjectSkills;
+  | MobileProjectSkills
+  | MobileUploadAck
+  | MobileUploadResult;

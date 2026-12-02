@@ -23,6 +23,7 @@ import {
 import { newRequestId } from './requestId';
 import { type MirrorState, type MirrorViewMode, useRelayStore } from './store';
 import { sendToRelay } from './transport';
+import { noteAttachmentSend } from './upload';
 
 export type MirrorIncomingMessage =
   | MobileMirrorSnapshot
@@ -114,16 +115,31 @@ function mirrorReady(): MirrorState | null {
 
 /**
  * 发送移动端指令(写穿,不排队)。返回本次的 commandId;null = 当前不可发送
- * (未连接 / 重连中 / 桌面端离线 / 单槽里已有在途指令 / 空文本),什么也没发出去。
+ * (未连接 / 重连中 / 桌面端离线 / 单槽里已有在途指令 / 空文本且没有附件),什么也没发出去。
  * 结果看 `mirror.receipt`(commandId 对得上的那条):ok / failed / unknown。
+ *
+ * `attachments` = 已就绪附件的 uploadId(按显示顺序;调用方保证全部就绪):桌面端先逐个把
+ * 附件路径粘进终端,再写正文与回车,所以有附件时正文可以为空。附件的去留由 `upload.ts`
+ * 按回执处理(ok 清掉、attachmentNotReady 标失效、其它保留)。
  */
-export function sendMobileCommand(text: string): string | null {
+export function sendMobileCommand(
+  text: string,
+  attachments: readonly string[] = [],
+): string | null {
   const mirror = mirrorReady();
   const trimmed = text.trim();
-  if (!mirror || !trimmed || mirror.pendingCommandId != null) return null;
+  if (!mirror || mirror.pendingCommandId != null) return null;
+  if (!trimmed && attachments.length === 0) return null;
   const commandId = newRequestId();
   useRelayStore.setState({ mirror: beginCommand(mirror, commandId) });
-  sendToRelay({ type: 'mobileCommand', paneId: mirror.paneId, commandId, text: trimmed });
+  noteAttachmentSend(commandId, mirror.paneId, attachments);
+  sendToRelay({
+    type: 'mobileCommand',
+    paneId: mirror.paneId,
+    commandId,
+    text: trimmed,
+    ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
+  });
   armCommandTimeout(commandId);
   return commandId;
 }

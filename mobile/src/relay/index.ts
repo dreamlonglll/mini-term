@@ -8,6 +8,7 @@
  * - `mirror.ts`: 对话镜像订阅、指令写穿、提问作答与分页加载
  * - `history.ts`: 历史会话列表与只读正文预览(含超时与断线重连补发)
  * - `session.ts`: 发起新会话 / 恢复历史会话及自动跳转镜像
+ * - `upload.ts`: 输入框附件(按 pane 归档、逐个停等上传、回执后清理;纯逻辑在 `uploadPlan.ts`)
  * - `connection.ts`: WebSocket 握手、消息路由、重连、前后台与网络监听
  */
 export { type SavedDesktop } from './auth';
@@ -59,6 +60,22 @@ export {
   refreshProjectHistory,
 } from './history';
 export { resumeAiSession, startAiSession } from './session';
+export {
+  addAttachments,
+  removeAttachment,
+  retryAttachment,
+  useUploadStore,
+} from './upload';
+export {
+  type Attachment,
+  type AttachmentFailReason,
+  type AttachmentState,
+  type SendGate,
+  attachmentSendGate,
+  extensionBadge,
+  formatBytes,
+  uploadPercent,
+} from './uploadPlan';
 export {
   refreshSessions,
   removeSavedDesktop,

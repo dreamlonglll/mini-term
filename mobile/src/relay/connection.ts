@@ -51,6 +51,14 @@ import {
 import { finishStart, handleStartSessionReceipt, onProjectsChanged } from './session';
 import { findPane, resetDesktopSessionState, setPhase, useRelayStore } from './store';
 import { registerTransportSender, sendToRelay } from './transport';
+import {
+  failUploadsForDesktopSwitch,
+  handleUploadCommandReceipt,
+  handleUploadMessage,
+  interruptUploadsDesktopOffline,
+  interruptUploadsOnLinkLost,
+  resumeUploadsAfterSnapshot,
+} from './upload';
 
 /**
  * 建连 + 握手(收到 helloAck)的上限。浏览器自己的 WebSocket 建连超时动辄几十秒到
@@ -104,11 +112,14 @@ registerTransportSender((msg) => {
  * 这条连接没了(断线,或主动断开重连)。挂在它上面、等回执的请求不会从新连接回来:
  * - 在途指令置为「结果未知」(不自动重发,指令可能已执行);
  * - 在途的 @ / / 补全收敛,免得重连后浮层一直转圈、技能列表因「加载中」不再重拉。
+ * - 正在传的附件换新 uploadId 排回队首(同一附件最多自动重排 3 次),排队的一起等收到新快照后
+ *   继续;就绪的保留。上传没有副作用,自动重传是安全的(指令才不自动重发)。
  * 历史列表 / 预览不在这里收:收到新连接的快照后会用同一 requestId 补发(resyncPendingHistory)。
  */
 function handleLinkLost() {
   failPendingCommandOnLinkLost();
   failPendingAssistOffline();
+  interruptUploadsOnLinkLost();
 }
 
 function teardownSocket() {
@@ -129,6 +140,7 @@ function clearInFlightUiState() {
   clearHistoryPreviewTimer();
   resetAssistState();
   finishStart(null);
+  failUploadsForDesktopSwitch();
   resetDesktopSessionState();
 }
 
@@ -344,6 +356,7 @@ function connect(auth: {
           failPendingHistoryOffline();
           failPendingAssistOffline();
           failPendingCommandDesktopOffline();
+          interruptUploadsDesktopOffline();
         }
         break;
       }
@@ -351,12 +364,14 @@ function connect(auth: {
         const supportsHistory = msg.supportsHistory === true;
         const supportsTerminalView = msg.supportsTerminalView === true;
         const supportsInputAssist = msg.supportsInputAssist === true;
+        const supportsAttachments = msg.supportsAttachments === true;
         useRelayStore.setState((prev) => ({
           projects: msg.projects,
           launchers: msg.launchers ?? [],
           supportsHistory,
           supportsTerminalView,
           supportsInputAssist,
+          supportsAttachments,
           // 旧桌面端不支持历史:避免停在不可用的历史 tab
           homeTab: supportsHistory ? prev.homeTab : 'active',
           // 若重连到了不支持终端视图的旧桌面端，自动回退回对话视图
@@ -377,6 +392,8 @@ function connect(auth: {
           }
         }
         resyncPendingHistory(supportsHistory);
+        // 链路与桌面端都就绪了:补发断线时欠下的 uploadCancel,继续排队的附件上传
+        resumeUploadsAfterSnapshot();
         onProjectsChanged();
         if (pendingPaneId) {
           const paneId = pendingPaneId;
@@ -409,13 +426,21 @@ function connect(auth: {
       case 'mirrorAppend':
       case 'mirrorHistory':
       case 'paneClosed':
-      case 'commandReceipt':
       case 'terminalScreen':
+        handleMirrorMessage(msg);
+        break;
+      case 'commandReceipt':
+        // 带附件的指令:回执到了就收拾附件(镜像页已关也照样收拾,不依赖镜像状态)
+        handleUploadCommandReceipt(msg);
         handleMirrorMessage(msg);
         break;
       case 'projectFiles':
       case 'projectSkills':
         handleAssistMessage(msg);
+        break;
+      case 'uploadAck':
+      case 'uploadResult':
+        handleUploadMessage(msg);
         break;
       case 'startSessionReceipt':
         handleStartSessionReceipt(msg);

@@ -131,6 +131,8 @@ export interface RelayStore {
   supportsTerminalView: boolean;
   /** 桌面端是否支持 @ 文件引用与 / 技能补全(旧桌面端 / 旧中转为 false) */
   supportsInputAssist: boolean;
+  /** 桌面端是否支持输入框附件上传(旧桌面端 / 旧中转为 false,此时不显示附件入口) */
+  supportsAttachments: boolean;
   /** 首页分段标签:活跃会话 / 历史会话 */
   homeTab: HomeTab;
   /** 项目列表(全部项目,含没有活跃会话的;来自桌面端快照/增量) */
@@ -160,6 +162,7 @@ export const useRelayStore = create<RelayStore>(() => ({
   supportsHistory: false,
   supportsTerminalView: false,
   supportsInputAssist: false,
+  supportsAttachments: false,
   homeTab: 'active',
   projects: [],
   launchers: [],
@@ -178,6 +181,7 @@ export function resetDesktopSessionState() {
     supportsHistory: false,
     supportsTerminalView: false,
     supportsInputAssist: false,
+    supportsAttachments: false,
     homeTab: 'active',
     projects: [],
     launchers: [],

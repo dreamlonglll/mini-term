@@ -7,6 +7,7 @@
 // - navStack.ts            History API 同步规划(含一个模拟浏览器历史栈的端到端推演)
 // - pullGesture.ts         下拉刷新判顶 / 横滑放弃 / 阻尼
 // - relay/requestId.ts     请求 id:非安全上下文(http:// 中转,无 randomUUID)回落 getRandomValues
+// - relay/uploadPlan.ts    附件上传:分块规划 / base64 / 压缩判定 / 大文件提醒 / 发送条件 / 回执清理 / 状态机
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
@@ -529,4 +530,407 @@ test('请求 id:非安全上下文(没有 randomUUID)回落 getRandomValues,仍�
   const fill = (v) => ({ getRandomValues: (buf) => buf.fill(v) });
   assert.equal(newRequestId(fill(0xff)), 'ffffffff-ffff-4fff-bfff-ffffffffffff');
   assert.equal(newRequestId(fill(0x00)), '00000000-0000-4000-8000-000000000000');
+});
+
+// ---------------------------------------------------------------------------
+// uploadPlan(输入框附件上传,issue #111)
+// ---------------------------------------------------------------------------
+
+const KiB = 1024;
+const MiB = 1024 * 1024;
+
+test('附件分块:0 字节 / 恰好整块 / 多一字节 / 多块边界', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  const { UPLOAD_CHUNK_BYTES } = await load('protocol.ts');
+  const C = UPLOAD_CHUNK_BYTES;
+  assert.equal(C, 256 * KiB, '与协议常量同值');
+
+  assert.equal(plan.chunkCount(0), 0, '空文件 0 块:begin 确认后桌面端直接回 uploadResult');
+  assert.deepEqual(plan.planChunks(0), []);
+  assert.equal(plan.chunkRange(0, 0), null);
+
+  assert.equal(plan.chunkCount(1), 1);
+  assert.deepEqual(plan.planChunks(1), [{ seq: 0, offset: 0, length: 1 }]);
+
+  assert.equal(plan.chunkCount(C), 1, '恰好一整块');
+  assert.deepEqual(plan.planChunks(C), [{ seq: 0, offset: 0, length: C }]);
+
+  assert.equal(plan.chunkCount(C + 1), 2, '多一字节就多一块');
+  assert.deepEqual(plan.planChunks(C + 1), [
+    { seq: 0, offset: 0, length: C },
+    { seq: 1, offset: C, length: 1 },
+  ]);
+
+  assert.equal(plan.chunkCount(3 * C), 3);
+  assert.deepEqual(
+    plan.planChunks(3 * C).map((r) => [r.offset, r.length]),
+    [
+      [0, C],
+      [C, C],
+      [2 * C, C],
+    ],
+  );
+
+  // 各块首尾相接、总长等于文件大小
+  const size = 5 * C + 12345;
+  const chunks = plan.planChunks(size);
+  assert.equal(chunks.length, 6);
+  let cursor = 0;
+  for (const [i, r] of chunks.entries()) {
+    assert.equal(r.seq, i);
+    assert.equal(r.offset, cursor);
+    assert.ok(r.length > 0 && r.length <= C);
+    assert.deepEqual(plan.chunkRange(i, size), r, 'chunkRange 与分块表一致');
+    cursor += r.length;
+  }
+  assert.equal(cursor, size);
+  assert.equal(plan.chunkRange(6, size), null, '越界');
+  assert.equal(plan.chunkRange(-1, size), null);
+  assert.equal(plan.chunkRange(1.5, size), null);
+
+  // 自定义块大小
+  assert.deepEqual(
+    plan.planChunks(10, 4).map((r) => r.length),
+    [4, 4, 2],
+  );
+});
+
+test('附件分块:确认字节数随 nextSeq 推进,封顶为文件大小', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  const C = 256 * KiB;
+  const size = 2 * C + 100;
+  assert.equal(plan.ackedBytes(0, size), 0, 'begin 的确认 nextSeq=0');
+  assert.equal(plan.ackedBytes(1, size), C);
+  assert.equal(plan.ackedBytes(2, size), 2 * C);
+  assert.equal(plan.ackedBytes(3, size), size, '最后一块不足整块');
+  assert.equal(plan.ackedBytes(9, size), size);
+  assert.equal(plan.ackedBytes(0, 0), 0);
+});
+
+test('附件 base64:与 Buffer 对拍(含跨段边界与大于 64 KiB 的输入)', { skip }, async () => {
+  const { bytesToBase64 } = await load('relay/uploadPlan.ts');
+  const lengths = [
+    0, 1, 2, 3, 4, 5, 24575, 24576, 24577, 65535, 65536, 65537, 100_000, 256 * KiB, 256 * KiB + 1,
+  ];
+  for (const n of lengths) {
+    const bytes = new Uint8Array(n);
+    globalThis.crypto.getRandomValues(bytes.subarray(0, Math.min(n, 65536)));
+    for (let i = 65536; i < n; i += 1) bytes[i] = (i * 31 + 7) & 0xff;
+    assert.equal(bytesToBase64(bytes), Buffer.from(bytes).toString('base64'), `长度 ${n}`);
+  }
+  // 全 0x00 / 全 0xff 与 subarray 视图(带 byteOffset)
+  assert.equal(bytesToBase64(new Uint8Array(70_000)), Buffer.alloc(70_000).toString('base64'));
+  const ff = new Uint8Array(70_001).fill(0xff);
+  assert.equal(bytesToBase64(ff), Buffer.from(ff).toString('base64'));
+  const backing = new Uint8Array(1000).map((_, i) => i & 0xff);
+  const view = backing.subarray(17, 917);
+  assert.equal(bytesToBase64(view), Buffer.from(view).toString('base64'));
+});
+
+test('附件图片压缩判定:只压 jpeg / png / webp,长边 > 2048 或体积 > 2 MB', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  assert.equal(plan.isCompressibleMime('image/jpeg'), true);
+  assert.equal(plan.isCompressibleMime('IMAGE/PNG'), true, '大小写不敏感');
+  assert.equal(plan.isCompressibleMime('image/webp'), true);
+  assert.equal(plan.isCompressibleMime('image/gif'), false, 'GIF 可能是动图,不动');
+  assert.equal(plan.isCompressibleMime('image/heic'), false);
+  assert.equal(plan.isCompressibleMime(''), false);
+  assert.equal(plan.isCompressibleMime('application/pdf'), false);
+
+  assert.equal(plan.shouldCompress('image/jpeg', 3 * MiB, 4032, 3024), true, '手机原图');
+  assert.equal(plan.shouldCompress('image/jpeg', 500 * KiB, 4032, 3024), true, '尺寸超了');
+  assert.equal(plan.shouldCompress('image/png', 3 * MiB, 1000, 800), true, '体积超了');
+  assert.equal(plan.shouldCompress('image/webp', 100 * KiB, 10, 2049), true, '竖长图长边超了');
+  assert.equal(plan.shouldCompress('image/jpeg', 1 * MiB, 1600, 1200), false, '都不超');
+  assert.equal(plan.shouldCompress('image/jpeg', 2 * MiB, 2048, 2048), false, '恰好在线上不压');
+  assert.equal(plan.shouldCompress('image/jpeg', 2 * MiB + 1, 100, 100), true);
+  assert.equal(plan.shouldCompress('image/gif', 50 * MiB, 8000, 8000), false, 'GIF 再大也不压');
+  assert.equal(plan.shouldCompress('image/heic', 5 * MiB, 4032, 3024), false);
+});
+
+test('附件图片压缩:目标尺寸、结果取舍与文件名', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  assert.deepEqual(plan.fitLongEdge(4032, 3024), { width: 2048, height: 1536 });
+  assert.deepEqual(plan.fitLongEdge(3024, 4032), { width: 1536, height: 2048 });
+  assert.deepEqual(plan.fitLongEdge(1000, 500), { width: 1000, height: 500 }, '只缩不放');
+  assert.deepEqual(plan.fitLongEdge(2048, 10), { width: 2048, height: 10 });
+  assert.deepEqual(plan.fitLongEdge(100_000, 10), { width: 2048, height: 1 }, '极端宽高比:至少 1 像素');
+  const big = plan.fitLongEdge(5000, 5000, 5000, 1_000_000);
+  assert.ok(big.width * big.height <= 1_000_000, '面积上限(iOS canvas)');
+  assert.deepEqual(big, { width: 1000, height: 1000 });
+  const def = plan.fitLongEdge(40_000, 30_000);
+  assert.ok(def.width <= plan.COMPRESS_MAX_EDGE && def.height <= plan.COMPRESS_MAX_EDGE);
+  assert.ok(def.width * def.height <= plan.CANVAS_MAX_AREA);
+
+  assert.equal(plan.acceptCompressedResult(5 * MiB, null), false, 'toBlob 失败');
+  assert.equal(plan.acceptCompressedResult(5 * MiB, 0), false, '空 blob');
+  assert.equal(plan.acceptCompressedResult(5 * MiB, 6 * MiB), false, '压完更大');
+  assert.equal(plan.acceptCompressedResult(5 * MiB, 5 * MiB), false, '没变小');
+  assert.equal(plan.acceptCompressedResult(5 * MiB, 800 * KiB), true);
+
+  assert.equal(plan.compressedFileName('IMG_0001.PNG'), 'IMG_0001.jpg');
+  assert.equal(plan.compressedFileName('a.b.webp'), 'a.b.jpg');
+  assert.equal(plan.compressedFileName('photo'), 'photo.jpg');
+  assert.equal(plan.compressedFileName('.hidden'), '.hidden.jpg');
+  assert.equal(plan.compressedFileName(''), 'image.jpg');
+});
+
+test('附件大文件提醒与展示:> 20 MiB 才提醒;大小格式与扩展名徽标', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  assert.equal(plan.LARGE_FILE_BYTES, 20 * MiB);
+  assert.equal(plan.isLargeFile(20 * MiB), false);
+  assert.equal(plan.isLargeFile(20 * MiB + 1), true);
+  assert.equal(plan.isLargeFile(0), false);
+  assert.equal(plan.newAttachment('a', 'u', 'x.mov', 35 * MiB, 'video/quicktime').large, true);
+  assert.equal(plan.newAttachment('a', 'u', 'x.txt', 10, 'text/plain').large, false);
+  // 图片压缩前不按原图大小提醒:压完按实际要上传的大小重算
+  const photo = plan.newAttachment('p', 'up', 'IMG.PNG', 60 * MiB, 'image/png');
+  assert.equal(photo.large, false);
+  const compressed = plan.reduceAttachment(photo, {
+    type: 'prepared',
+    name: 'IMG.jpg',
+    size: 1.4 * MiB,
+    mime: 'image/jpeg',
+  });
+  assert.equal(compressed.large, false);
+  const gif = plan.reduceAttachment(plan.newAttachment('g', 'ug', 'a.gif', 30 * MiB, 'image/gif'), {
+    type: 'prepared',
+    name: 'a.gif',
+    size: 30 * MiB,
+    mime: 'image/gif',
+  });
+  assert.equal(gif.large, true, 'GIF 不压缩:处理完照原大小提醒');
+
+  assert.equal(plan.formatBytes(0), '0 B');
+  assert.equal(plan.formatBytes(1023), '1023 B');
+  assert.equal(plan.formatBytes(1024), '1 KB');
+  assert.equal(plan.formatBytes(1536), '1.5 KB');
+  assert.equal(plan.formatBytes(2 * MiB), '2 MB');
+  assert.equal(plan.formatBytes(35 * MiB), '35 MB');
+  assert.equal(plan.formatBytes(3 * 1024 * MiB), '3 GB');
+
+  assert.equal(plan.extensionBadge('report.pdf'), 'PDF');
+  assert.equal(plan.extensionBadge('archive.tar.gz'), 'GZ');
+  assert.equal(plan.extensionBadge('Makefile'), 'FILE');
+  assert.equal(plan.extensionBadge('.env'), 'FILE');
+  assert.equal(plan.extensionBadge('trailing.'), 'FILE');
+  assert.equal(plan.extensionBadge('weird.ext-with-dash'), 'FILE');
+});
+
+function att(plan, id, state, extra = {}) {
+  const base = plan.newAttachment(id, `up-${id}`, `${id}.png`, 1000, 'image/png');
+  return { ...base, state, ...extra };
+}
+
+test('附件发送条件:全部就绪才可发,有就绪附件时正文可空', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  const gate = plan.attachmentSendGate;
+  assert.equal(gate('', []), 'empty');
+  assert.equal(gate('   \n', []), 'empty');
+  assert.equal(gate('ls', []), 'ok');
+  assert.equal(gate('', [att(plan, 'a', 'ready')]), 'ok', '只有附件也能发');
+  assert.equal(gate('看图', [att(plan, 'a', 'ready'), att(plan, 'b', 'ready')]), 'ok');
+  for (const state of ['preparing', 'queued', 'uploading', 'finalizing']) {
+    assert.equal(gate('hi', [att(plan, 'a', 'ready'), att(plan, 'b', state)]), 'pending', state);
+  }
+  assert.equal(
+    gate('hi', [att(plan, 'a', 'uploading'), att(plan, 'b', 'failed')]),
+    'failed',
+    '有失败的优先提示失败',
+  );
+});
+
+test('附件回执清理:ok 清掉本次发出的;attachmentNotReady 标失效;其它失败 / 结果未知原样保留', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  const a = att(plan, 'a', 'ready');
+  const b = att(plan, 'b', 'ready');
+  const c = att(plan, 'c', 'uploading'); // 发送之后才加的
+  const list = [a, b, c];
+  const sent = [a.uploadId, b.uploadId];
+
+  const ok = plan.attachmentsAfterReceipt(list, sent, { status: 'ok' });
+  assert.deepEqual(
+    ok.map((x) => x.id),
+    ['c'],
+    '只清本次发出的,期间新加的不动',
+  );
+
+  for (const receipt of [
+    { status: 'failed', reason: 'paneNotFound' },
+    { status: 'failed', reason: 'writeFailed' },
+    { status: 'failed' },
+    { status: 'unknown' },
+  ]) {
+    assert.equal(plan.attachmentsAfterReceipt(list, sent, receipt), list, JSON.stringify(receipt));
+  }
+
+  const expired = plan.attachmentsAfterReceipt(list, sent, {
+    status: 'failed',
+    reason: 'attachmentNotReady',
+  });
+  assert.equal(expired.length, 3);
+  assert.equal(expired[0].state, 'failed');
+  assert.equal(expired[0].reason, 'expired');
+  assert.equal(expired[1].reason, 'expired');
+  assert.equal(expired[2], c, '没发出去的不动');
+
+  assert.equal(plan.attachmentsAfterReceipt(list, [], { status: 'ok' }), list, '没带附件');
+  assert.equal(plan.attachmentsAfterReceipt(list, ['other'], { status: 'ok' }), list, '对不上不动');
+  // 重传换了 uploadId:旧 id 的回执不再认它
+  const retried = plan.reduceAttachment(
+    plan.reduceAttachment(a, { type: 'fail', reason: 'timeout' }),
+    { type: 'retry', uploadId: 'up-new' },
+  );
+  assert.equal(plan.attachmentsAfterReceipt([retried], [a.uploadId], { status: 'ok' })[0], retried);
+});
+
+test('附件状态机:preparing → queued → uploading(进度)→ finalizing → ready', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  const a0 = plan.newAttachment('id1', 'up1', 'IMG.PNG', 9 * MiB, 'image/png');
+  assert.equal(a0.state, 'preparing');
+  assert.equal(a0.isImage, true);
+  assert.equal(a0.sentBytes, 0);
+
+  const a1 = plan.reduceAttachment(a0, {
+    type: 'prepared',
+    name: 'IMG.jpg',
+    size: 800 * KiB,
+    mime: 'image/jpeg',
+    previewUrl: 'blob:x',
+  });
+  assert.equal(a1.state, 'queued');
+  assert.equal(a1.name, 'IMG.jpg');
+  assert.equal(a1.size, 800 * KiB);
+  assert.equal(a1.mime, 'image/jpeg');
+  assert.equal(a1.previewUrl, 'blob:x');
+  assert.equal(a1.id, 'id1', '本地身份不变');
+
+  const a2 = plan.reduceAttachment(a1, { type: 'start' });
+  assert.equal(a2.state, 'uploading');
+  assert.equal(plan.isUploadInFlight(a2.state), true);
+
+  const a3 = plan.reduceAttachment(a2, { type: 'progress', sentBytes: 256 * KiB });
+  assert.equal(a3.sentBytes, 256 * KiB);
+  assert.equal(plan.uploadPercent(a3), 32);
+  assert.equal(plan.reduceAttachment(a3, { type: 'progress', sentBytes: 100 }), a3, '进度不倒退');
+  assert.equal(
+    plan.reduceAttachment(a3, { type: 'progress', sentBytes: 10 * MiB }).sentBytes,
+    800 * KiB,
+    '封顶为文件大小',
+  );
+
+  const a4 = plan.reduceAttachment(a3, { type: 'allSent' });
+  assert.equal(a4.state, 'finalizing');
+  assert.equal(a4.sentBytes, a4.size);
+  assert.equal(plan.isUploadInFlight(a4.state), true);
+
+  const a5 = plan.reduceAttachment(a4, { type: 'ready' });
+  assert.equal(a5.state, 'ready');
+  assert.equal(plan.isUploadInFlight(a5.state), false);
+  assert.equal(plan.uploadPercent(a5), 100);
+
+  // 空文件:begin 确认后直接 uploadResult,从 uploading 直接就绪
+  let empty = plan.newAttachment('e', 'ue', 'empty.txt', 0, 'text/plain');
+  empty = plan.reduceAttachment(empty, { type: 'prepared', name: 'empty.txt', size: 0, mime: 'text/plain' });
+  empty = plan.reduceAttachment(empty, { type: 'start' });
+  empty = plan.reduceAttachment(empty, { type: 'ready' });
+  assert.equal(empty.state, 'ready');
+  assert.equal(plan.uploadPercent(empty), 0);
+});
+
+test('附件状态机:失败、重试换新 uploadId,不匹配的事件原样返回', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  const uploading = att(plan, 'a', 'uploading', { sentBytes: 500 });
+
+  const failed = plan.reduceAttachment(uploading, {
+    type: 'fail',
+    reason: 'remoteFailed',
+    detail: 'sftp: permission denied',
+  });
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.reason, 'remoteFailed');
+  assert.equal(failed.detail, 'sftp: permission denied');
+  assert.equal(
+    plan.reduceAttachment(failed, { type: 'fail', reason: 'timeout' }),
+    failed,
+    '已失败的保留第一个原因',
+  );
+
+  const retried = plan.reduceAttachment(failed, { type: 'retry', uploadId: 'up-fresh' });
+  assert.equal(retried.state, 'queued');
+  assert.equal(retried.uploadId, 'up-fresh', '整份重传换新 uploadId');
+  assert.equal(retried.id, 'a');
+  assert.equal(retried.sentBytes, 0);
+  assert.equal(retried.reason, undefined);
+  assert.equal(retried.detail, undefined);
+
+  // 就绪的附件被桌面端判不可用 → 失效
+  const expired = plan.reduceAttachment(att(plan, 'b', 'ready'), { type: 'fail', reason: 'expired' });
+  assert.equal(expired.state, 'failed');
+  assert.equal(expired.reason, 'expired');
+
+  // 与当前状态不匹配的事件:同一个对象
+  const preparing = att(plan, 'c', 'preparing');
+  const queued = att(plan, 'd', 'queued');
+  const ready = att(plan, 'e', 'ready');
+  assert.equal(plan.reduceAttachment(preparing, { type: 'start' }), preparing);
+  assert.equal(plan.reduceAttachment(queued, { type: 'ready' }), queued);
+  assert.equal(plan.reduceAttachment(queued, { type: 'progress', sentBytes: 10 }), queued);
+  assert.equal(plan.reduceAttachment(queued, { type: 'allSent' }), queued);
+  assert.equal(plan.reduceAttachment(ready, { type: 'retry', uploadId: 'x' }), ready);
+  assert.equal(
+    plan.reduceAttachment(queued, { type: 'prepared', name: 'n', size: 1, mime: 'm' }),
+    queued,
+  );
+  assert.equal(plan.isUploadInFlight('queued'), false, '排队的不算在途:断线时不判失败');
+  assert.equal(plan.isUploadInFlight('preparing'), false);
+});
+
+test('附件状态机:断线自动重排最多 3 次,第 4 次判失败;手动重试清零计数', { skip }, async () => {
+  const plan = await load('relay/uploadPlan.ts');
+  assert.equal(plan.MAX_AUTO_REQUEUES, 3);
+  const cut = (a, id) =>
+    plan.reduceAttachment(a, { type: 'interrupted', uploadId: id, reason: 'disconnected' });
+  const start = (a) => plan.reduceAttachment(a, { type: 'start' });
+
+  let a = att(plan, 'a', 'uploading', { sentBytes: 600 });
+  assert.equal(a.autoRequeues, 0);
+  for (let n = 1; n <= 3; n += 1) {
+    a = cut(a, `up-${n}`);
+    assert.equal(a.state, 'queued', `第 ${n} 次断线:回队列`);
+    assert.equal(a.uploadId, `up-${n}`, '换新 uploadId');
+    assert.equal(a.autoRequeues, n);
+    assert.equal(a.sentBytes, 0, '整份重传,进度清零');
+    assert.equal(a.reason, undefined);
+    a = start(a);
+  }
+  const before = a.uploadId;
+  a = cut(a, 'up-4');
+  assert.equal(a.state, 'failed', '第 4 次再断:判失败');
+  assert.equal(a.reason, 'disconnected');
+  assert.equal(a.uploadId, before, '判失败不换 id(旧 id 由 store 补发 cancel)');
+  assert.equal(a.autoRequeues, 3);
+
+  const retried = plan.reduceAttachment(a, { type: 'retry', uploadId: 'up-manual' });
+  assert.equal(retried.state, 'queued');
+  assert.equal(retried.autoRequeues, 0, '手动重试清零');
+  assert.equal(cut(start(retried), 'up-again').state, 'queued', '清零后又能自动重排');
+
+  // 落盘中(字节都传完了)断线同样重排
+  const requeued = cut(att(plan, 'f', 'finalizing', { sentBytes: 1000 }), 'up-f2');
+  assert.equal(requeued.state, 'queued');
+  assert.equal(requeued.sentBytes, 0);
+
+  // 不在途的不受影响:排队 / 就绪 / 准备中 / 已失败
+  for (const state of ['queued', 'ready', 'preparing', 'failed']) {
+    const x = att(plan, 'x', state);
+    assert.equal(cut(x, 'up-x'), x, state);
+  }
+  // 超时之类的非断线失败照常判失败,自动重排计数不动
+  const timedOut = plan.reduceAttachment(
+    { ...att(plan, 't', 'uploading'), autoRequeues: 2 },
+    { type: 'fail', reason: 'timeout' },
+  );
+  assert.equal(timedOut.state, 'failed');
+  assert.equal(timedOut.autoRequeues, 2);
 });

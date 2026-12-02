@@ -2500,3 +2500,270 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ===== 输入区附件上传 ===== */
+
+/* 回形针:沿用 @ / / 按钮的尺寸与 touch-action,单独占一格放在最左 */
+.composer-attach-btn {
+  flex-shrink: 0;
+  align-self: flex-end;
+  margin-bottom: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.composer-attach-icon {
+  display: block;
+}
+
+/* 视觉隐藏的 file input(不用 display:none,见 MirrorView 注释) */
+.composer-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.composer-hint.is-warn {
+  color: var(--color-error);
+}
+
+/* 附件卡片行:横向滚动,不挤压输入框 */
+.composer-attachments {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 2px 0 8px;
+  align-items: stretch;
+}
+
+.composer-attachments::-webkit-scrollbar {
+  display: none;
+}
+
+.attach-card {
+  position: relative;
+  flex: 0 0 auto;
+  width: 196px;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) 34px;
+  column-gap: 8px;
+  row-gap: 6px;
+  align-items: center;
+  padding: 6px 0 6px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-base);
+  overflow: hidden;
+}
+
+.attach-card.is-failed {
+  border-color: var(--color-error);
+}
+
+.attach-card.is-ready {
+  border-color: var(--border-strong);
+}
+
+.attach-thumb {
+  width: 40px;
+  height: 40px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.attach-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.attach-ext {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 2px;
+}
+
+.attach-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.attach-name {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-meta {
+  display: flex;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.attach-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attach-card.is-uploading .attach-status,
+.attach-card.is-finalizing .attach-status {
+  color: var(--accent);
+}
+
+.attach-card.is-ready .attach-status {
+  color: var(--color-success);
+}
+
+.attach-card.is-failed .attach-status {
+  color: var(--color-error);
+}
+
+/* × 删除:视觉是小圆钮,触控热区 34×34 */
+.attach-remove {
+  align-self: start;
+  width: 34px;
+  height: 34px;
+  margin-top: -6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.attach-remove span {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elevated);
+}
+
+.attach-remove:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.attach-fail {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+}
+
+.attach-fail-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--color-error);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.attach-retry {
+  flex-shrink: 0;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.attach-retry:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* 大文件提醒:不阻断,用提醒色 */
+.attach-warn {
+  grid-column: 1 / -1;
+  padding-right: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--color-attention);
+}
+
+/* 贴底的细进度条 */
+.attach-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--border-subtle);
+}
+
+.attach-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease-out;
+}
+
+.attach-card.is-finalizing .attach-progress span {
+  animation: attach-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes attach-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .attach-progress span {
+    transition: none;
+  }
+  .attach-card.is-finalizing .attach-progress span {
+    animation: none;
+  }
+}

@@ -134,6 +134,7 @@ async fn command_routes_to_desktop_and_receipt_returns() {
             pane_id: "pane-1".into(),
             command_id: "cmd-1".into(),
             text: "npm test".into(),
+            attachments: vec![],
         },
     )
     .await;
@@ -143,6 +144,7 @@ async fn command_routes_to_desktop_and_receipt_returns() {
             pane_id: "pane-1".into(),
             command_id: "cmd-1".into(),
             text: "npm test".into(),
+            attachments: vec![],
         })
     );
 
@@ -255,6 +257,7 @@ async fn desktop_offline_rejects_command_immediately() {
             pane_id: "pane-1".into(),
             command_id: "cmd-9".into(),
             text: "lost command".into(),
+            attachments: vec![],
         },
     )
     .await;
@@ -281,6 +284,7 @@ async fn target_missing_failure_receipt_is_routed() {
             pane_id: "gone-pane".into(),
             command_id: "cmd-2".into(),
             text: "hello?".into(),
+            attachments: vec![],
         },
     )
     .await;
