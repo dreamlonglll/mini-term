@@ -464,6 +464,10 @@ impl Workspace {
         // 子视图挂起的整窗覆盖物(如 Markdown 预览里的 ImageLightbox)改完覆盖物栈后
         // 推进 OverlayRevision,这里必须收到通知以同步抓拍 / 释放毛玻璃快照。
         overlay::observe_in(cx);
+        // 在线更新状态变化(下载进度 / 就绪 / 失败):驱动边条更新按钮与打开中的更新弹窗重绘。
+        if let Some(hub) = crate::updater::hub(cx) {
+            cx.observe(&hub, |_, _, cx| cx.notify()).detach();
+        }
         // 托盘只在它读的数据变了时才重算快照。**推送时机就这一处** —— 原版在七个
         // 调用点上手动 `queueMicrotask(syncTrayStatus)`(状态变化 / 关项目 / 改布局 /
         // 清未读 / 焦点变化 / 托盘配置变化 …),对应的正是

@@ -553,7 +553,8 @@ impl AppStore {
             return;
         }
         self.config.extensions_download_url = next.clone();
-        crate::extensions::set_download_template(next);
+        crate::extensions::set_download_template(next.clone());
+        crate::updater::set_download_template(next);
         self.save_config_soon(cx);
         cx.changed(StoreEvent::Config(ConfigSection::Settings));
     }

@@ -369,9 +369,26 @@ impl Workspace {
             // 位置照原版:排在全部常规按钮之后(下面那颗「跳到已完成」是 GPUI
             // 独有的,继续留在最末)。
             .children(update_shown.map(|release| {
+                let stage = crate::updater::stage_for(&release.version);
+                let tip = match stage {
+                    crate::updater::UpdateStage::Ready { .. } => {
+                        tr!(
+                            "app",
+                            "update.titleReady",
+                            version = release.version.as_str()
+                        )
+                    }
+                    ref s if s.is_busy() => tr!(
+                        "app",
+                        "update.titleDownloading",
+                        version = release.version.as_str(),
+                        percent = s.percent()
+                    ),
+                    _ => tr!("app", "update.title", version = release.version.as_str()),
+                };
                 activity_bar::update_button(
                     "open-update",
-                    tr!("app", "update.title", version = release.version.as_str()),
+                    tip,
                     self.activity_bar_hover.is_visible("open-update"),
                     self.update_dot.clone(),
                     Self::activity_bar_item_hover_listener("open-update", cx),
@@ -726,16 +743,26 @@ impl Render for Workspace {
             )
         };
         let terminal_page_active = self.workbench_area.read(cx).is_terminal_active(cx);
-        // 边条更新按钮:查到的新版本还要过「忽略此版本」那道闸
+        // 边条更新按钮:若有正在下载或已就绪的更新直接展示(用户从设置页发起后台下载后可随时点开);
+        // 否则按启动自检结果并过「忽略此版本」那道闸。
         let update_shown = {
-            let ignored = self
-                .store
-                .read(cx)
-                .config()
-                .ignored_update_version
-                .as_deref();
-            self.update_release.clone().filter(|release| {
-                update_check::should_announce(release, env!("CARGO_PKG_VERSION"), ignored)
+            let current = env!("CARGO_PKG_VERSION");
+            let active_in_flight = crate::updater::active_release().and_then(|(release, stage)| {
+                let active =
+                    stage.is_busy() || matches!(stage, crate::updater::UpdateStage::Ready { .. });
+                (active && update_check::compare_versions(&release.version, current).is_gt())
+                    .then(|| Arc::new(release))
+            });
+            active_in_flight.or_else(|| {
+                let ignored = self
+                    .store
+                    .read(cx)
+                    .config()
+                    .ignored_update_version
+                    .as_deref();
+                self.update_release
+                    .clone()
+                    .filter(|release| update_check::should_announce(release, current, ignored))
             })
         };
 
@@ -755,8 +782,16 @@ impl Render for Workspace {
             self.ai_status_dot
                 .update(cx, |dot, cx| dot.sync(color, blinking, cx));
         }
-        if update_shown.is_some() {
-            let color = ui::accent();
+        if let Some(release) = update_shown.as_ref() {
+            let ready = matches!(
+                crate::updater::stage_for(&release.version),
+                crate::updater::UpdateStage::Ready { .. }
+            );
+            let color = if ready {
+                ui::color_success()
+            } else {
+                ui::accent()
+            };
             let blinking = activity_bar::update_dot_blinks();
             self.update_dot
                 .update(cx, |dot, cx| dot.sync(color, blinking, cx));

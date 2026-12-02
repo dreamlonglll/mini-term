@@ -14,10 +14,14 @@ use gpui_component::input::Input;
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_config::{AppConfig, EditorConfig};
 
+use crate::extensions::format_size;
 use crate::i18n::{t, tr};
 use crate::prompt::show_alert;
 use crate::ui;
-use crate::update_check::{compare_versions, fetch_latest_release, format_published_at};
+use crate::update_check::{
+    ReleaseInfo, compare_versions, fetch_latest_release, format_published_at,
+};
+use crate::updater::{self, UpdateStage};
 
 use super::widgets::{
     banner, dashed_button, form_card, number_row, page_root, radio_dot, section, toggle_row,
@@ -712,6 +716,16 @@ impl SettingsView {
 
     pub(super) fn render_about_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = env!("CARGO_PKG_VERSION");
+        // 若用户从边条弹窗发起了下载再打开「关于」页,直接承接该 release 展示实时进度与安装按钮
+        if self.latest.is_none()
+            && let Some((active, stage)) = updater::active_release()
+            && (!matches!(stage, UpdateStage::Idle)
+                && compare_versions(&active.version, current).is_gt())
+        {
+            self.latest_notes =
+                crate::file_viewer::sanitize_session_markdown(active.body.trim()).into();
+            self.latest = Some(active);
+        }
         let latest = self.latest.clone();
         // 手动检查**不过**「忽略此版本」那道闸:有新版就如实说有(忽略只管边条按钮)
         let has_update = latest
@@ -813,19 +827,7 @@ impl SettingsView {
                                         )),
                                 )
                                 .child(release_notes(&release.version, notes, notes_style))
-                                .child(
-                                    ui::primary_button(
-                                        "about-download",
-                                        t("settings", "about.downloadFromGitHub"),
-                                    )
-                                    .w_full()
-                                    .py(px(8.0))
-                                    .on_click(
-                                        move |_, _window, cx: &mut App| {
-                                            cx.open_url(&release.url);
-                                        },
-                                    ),
-                                )
+                                .child(render_about_update_controls(&release))
                         } else {
                             div()
                                 .text_size(ui::font_px(13.0))
@@ -870,6 +872,121 @@ impl SettingsView {
             .child(ui::hint(t("settings", "about.footer")))
             .into_any_element()
     }
+}
+
+fn render_about_update_controls(release: &ReleaseInfo) -> AnyElement {
+    let stage = updater::stage_for(&release.version);
+    let matched_asset = updater::match_asset(release);
+    let status_block = crate::update_dialog::render_update_status(&stage);
+    let github_url = release.url.clone();
+    let version = release.version.clone();
+
+    let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
+    match &stage {
+        UpdateStage::Idle => {
+            if let Some(asset) = matched_asset.as_ref() {
+                let dl_release = release.clone();
+                let dl_label = tr!(
+                    "app",
+                    "update.downloadWithSize",
+                    size = format_size(asset.size)
+                );
+                actions = actions
+                    .child(
+                        ui::primary_button("about-download-now", dl_label)
+                            .py(px(7.0))
+                            .on_click(move |_, _window, _cx: &mut App| {
+                                updater::start_download(dl_release.clone());
+                            }),
+                    )
+                    .child(
+                        ui::ghost_button("about-github", t("settings", "about.downloadFromGitHub"))
+                            .py(px(7.0))
+                            .on_click(move |_, _window, cx: &mut App| {
+                                cx.open_url(&github_url);
+                            }),
+                    );
+            } else {
+                actions = actions.child(
+                    ui::primary_button("about-download", t("settings", "about.downloadFromGitHub"))
+                        .w_full()
+                        .py(px(8.0))
+                        .on_click(move |_, _window, cx: &mut App| {
+                            cx.open_url(&github_url);
+                        }),
+                );
+            }
+        }
+        UpdateStage::FetchingChecksum
+        | UpdateStage::Downloading { .. }
+        | UpdateStage::Verifying => {
+            actions = actions.child(
+                ui::ghost_button("about-cancel-download", t("app", "update.cancelDownload"))
+                    .py(px(7.0))
+                    .on_click(|_, _window, _cx: &mut App| {
+                        updater::cancel_download();
+                    }),
+            );
+        }
+        UpdateStage::Ready { mode, .. } => {
+            let install_ver = version.clone();
+            let reveal_ver = version.clone();
+            actions = actions
+                .child(
+                    ui::primary_button("about-install-ready", updater::ready_action_label(*mode))
+                        .py(px(7.0))
+                        .on_click(move |_, window, cx: &mut App| {
+                            updater::install_ready(&install_ver, window, cx);
+                        }),
+                )
+                .child(
+                    ui::ghost_button("about-open-folder", t("app", "update.openFolder"))
+                        .py(px(7.0))
+                        .on_click(move |_, _window, cx: &mut App| {
+                            updater::reveal_downloaded(&reveal_ver, cx);
+                        }),
+                )
+                .child(
+                    ui::ghost_button("about-github", t("app", "update.downloadFromGitHub"))
+                        .py(px(7.0))
+                        .on_click(move |_, _window, cx: &mut App| {
+                            cx.open_url(&github_url);
+                        }),
+                );
+        }
+        UpdateStage::Failed(_) => {
+            let retry_release = release.clone();
+            actions = actions
+                .child(
+                    ui::primary_button("about-retry-download", t("app", "update.retryDownload"))
+                        .py(px(7.0))
+                        .on_click(move |_, _window, _cx: &mut App| {
+                            updater::start_download(retry_release.clone());
+                        }),
+                )
+                .child(
+                    ui::ghost_button("about-github", t("settings", "about.downloadFromGitHub"))
+                        .py(px(7.0))
+                        .on_click(move |_, _window, cx: &mut App| {
+                            cx.open_url(&github_url);
+                        }),
+                );
+        }
+    }
+
+    let show_mirror_hint =
+        matched_asset.is_some() && matches!(stage, UpdateStage::Idle | UpdateStage::Failed(_));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .when_some(status_block, |el, block| el.child(block))
+        .child(actions)
+        .when(show_mirror_hint, |el| {
+            el.child(ui::hint(t("app", "update.mirrorHint")))
+        })
+        .into_any_element()
 }
 
 /// 手动检查查到新版时那张卡里的发布说明:与「发现新版本」弹窗同一套清洗与排版

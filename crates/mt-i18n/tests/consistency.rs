@@ -346,8 +346,11 @@ use mt_i18n::{
 /// （`settings.shortcuts.toggleGit`）。
 /// 2084 → 2086：Git 抽屉最左边的 diff 吸附栏，标题栏两颗按钮的提示
 /// （`diffModal.{dockOpenInTab,dockClose}`）。
+/// 2086 → 2116（issue #113）：应用内在线更新 —— 边条下载/就绪提示、下载与校验进度、取消 / 后台 /
+/// 重试、按平台分流的安装动作与提示、错误原因与后台完成/失败 toast（`app.update.*` 新增 30 条）；
+/// `settings.extensions.sourceDesc` 同步写明下载源由扩展与在线更新共用，条数不变。
 const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2086;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2116;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

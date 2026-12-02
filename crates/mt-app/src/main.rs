@@ -125,6 +125,7 @@ mod tray;
 mod ui;
 mod update_check;
 mod update_dialog;
+mod updater;
 mod usage_panel;
 mod workbench_area;
 mod workspace;
@@ -491,6 +492,8 @@ fn main() {
         // 补齐器,并在后台清掉不属于当前清单的旧版本。要读配置里的下载源,排在 store 之后;
         // 必须早于任何托管 Git 部署(远程项目的 Git 面板要等首帧之后才会动)
         extensions::init(cx);
+        // 应用内在线更新(issue #113):复用同一套下载源模板、起状态事件泵、延迟清旧安装包缓存
+        updater::init(cx);
 
         // 用户改过的快捷键压在默认键位之上(默认键位上面 `bind_keys` 已绑好;机制见
         // `hotkeys::apply_overrides`)。必须赶在窗口开出来之前:首帧的菜单提示、首启引导的

@@ -160,6 +160,7 @@ shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-i
 | `hook-server.json` | hook 端口文件 | 主程序写，sidecar 读 |
 | `mini-term.log` | 装机版的 stderr/stdout（全部 `eprintln!`、panic 连同 backtrace 与模块基址、启动埋点）。只在进程没有控制台时接管，启动时超 2 MB 轮转成 `.log.1`；`MT_LOG_FILE=1` 可在控制台下强制落文件。backtrace 要解析成函数名 + 行号，把 release 资产里同版本的 `Mini-Term_<版本>_x64-pdb.zip` 解压到安装目录（`mini_term.pdb` 与 exe 同目录） | 主程序（`mt-app::logfile`） |
 | `extensions/` | **仅 dev 隔离实例**（设了 `MT_APP_DATA_DIR`）的按需扩展目录。装机版的扩展目录**不在这里**：在 `dirs::data_local_dir()/com.mini-term.app/extensions`（Windows 是 `%LOCALAPPDATA%`，Local 不是 Roaming —— 几十 MB 二进制不该进漫游配置），见下文「按需扩展」 | 主程序（`mt-extensions`） |
+| `updates/` | 在线更新安装包缓存，与 `extensions/` 同级（装机版在 `dirs::data_local_dir()/com.mini-term.app/updates`，dev 隔离实例在 `{MT_APP_DATA_DIR}/updates`）。安装包可走 `extensionsDownloadUrl` 镜像模板，但期望 SHA-256 强制取官方 GitHub API `digest` 或官方 `SHA256SUMS.txt`（fail-closed）；启动后延迟 5s 清理 `<= 当前版本` 的旧目录与 `.part-*`。Windows 正式装机版走 `setup.exe /S /LAUNCH` 静默更新并重启，真卸载删该目录、升级保留 | 主程序（`mt-app::updater`） |
 
 ⚠️ **config.db 前向兼容**：预览版与正式版会来回装、共用同一个库，所以旧版本**只删自己认识的键**，不认识的 settings 键、项目/连接行里不认识的字段（`extra`）、读不懂的键与行都原样留着（口径见 `mt-config/src/db.rs` 模块注释）。由此两条硬规矩：**删 `AppConfig` 字段时把键名加进 `db.rs` 的 `RETIRED_KEYS`**（否则库里旧值永远留着）；**下线的键名永不复用**。
 

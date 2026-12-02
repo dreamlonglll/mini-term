@@ -108,8 +108,19 @@ pub fn format_published_at(iso: &str) -> String {
 /// GitHub 上的仓库(`updateChecker.ts:3`)。
 const GITHUB_REPO: &str = "dreamlonglll/mini-term";
 
+/// release 里的单个附件(安装包 / 校验和文件等)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub size: u64,
+    pub download_url: String,
+    /// GitHub REST API 返回的 `digest`(如 `"sha256:<64 hex>"`)解析出的小写 SHA256。
+    /// 老版本或未返回时为 `None`,由在线更新模块回退到官方 `SHA256SUMS.txt`。
+    pub sha256: Option<String>,
+}
+
 /// 一条 release 的关键信息。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub version: String,
     pub url: String,
@@ -117,6 +128,83 @@ pub struct ReleaseInfo {
     /// 发布说明(release 的 `body`,Markdown 原文;没写为空串)。与列表同一次响应带回来,
     /// 不另发请求。来自网络,渲染前要过一遍清洗(见 `update_dialog` 模块注释)。
     pub body: String,
+    /// 该 release 下的资产清单(安装包、SHA256SUMS.txt 等)。
+    pub assets: Vec<ReleaseAsset>,
+}
+
+impl ReleaseInfo {
+    /// 按精确文件名查一条 release 资产。
+    pub fn find_asset(&self, name: &str) -> Option<&ReleaseAsset> {
+        self.assets.iter().find(|asset| asset.name == name)
+    }
+}
+
+/// 解析 GitHub API 资产上的 `digest` 字段(`"sha256:<64 hex>"`)。
+pub fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
+/// 从 GitHub `/releases` 接口返回的 JSON 数组解析出公开 release 列表。
+pub fn parse_releases_json(json: &serde_json::Value) -> Vec<ReleaseInfo> {
+    json.as_array()
+        .map(|list| {
+            list.iter()
+                // 匿名请求本就看不到 draft,这层过滤只是防御性的
+                .filter(|r| !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false))
+                .map(|r| {
+                    let field = |name: &str| {
+                        r.get(name)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    let assets = r
+                        .get("assets")
+                        .and_then(|v| v.as_array())
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    let name = item.get("name")?.as_str()?.trim();
+                                    let download_url =
+                                        item.get("browser_download_url")?.as_str()?.trim();
+                                    let size = item.get("size")?.as_u64()?;
+                                    if name.is_empty() || download_url.is_empty() || size == 0 {
+                                        return None;
+                                    }
+                                    let sha256 = item
+                                        .get("digest")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(parse_sha256_digest);
+                                    Some(ReleaseAsset {
+                                        name: name.to_string(),
+                                        size,
+                                        download_url: download_url.to_string(),
+                                        sha256,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ReleaseInfo {
+                        version: field("tag_name"),
+                        url: field("html_url"),
+                        published_at: field("published_at"),
+                        // 没写说明时 GitHub 给的是 null,`field` 一样落成空串
+                        body: field("body"),
+                        assets,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 拉 release 列表(异步跑在共享 tokio 运行时上,不占 GPUI 后台线程)。
@@ -174,30 +262,7 @@ async fn fetch_releases() -> Result<Vec<ReleaseInfo>, String> {
         }
     };
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let releases: Vec<ReleaseInfo> = json
-        .as_array()
-        .map(|list| {
-            list.iter()
-                // 匿名请求本就看不到 draft,这层过滤只是防御性的
-                .filter(|r| !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false))
-                .map(|r| {
-                    let field = |name: &str| {
-                        r.get(name)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string()
-                    };
-                    ReleaseInfo {
-                        version: field("tag_name"),
-                        url: field("html_url"),
-                        published_at: field("published_at"),
-                        // 没写说明时 GitHub 给的是 null,`field` 一样落成空串
-                        body: field("body"),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let releases = parse_releases_json(&json);
     if releases.is_empty() {
         return Err(t("updateChecker", "noRelease").to_string());
     }
@@ -306,6 +371,7 @@ mod tests {
             url: "https://example.invalid/r".to_string(),
             published_at: "2026-08-19T00:00:00Z".to_string(),
             body: String::new(),
+            assets: Vec::new(),
         };
         assert!(pick_newer(release("v0.14.0"), "0.13.1").is_some());
         // 带 `v` 前缀的 tag 与不带的当前版本要能对上(GitHub tag 是 `v0.13.1`)
@@ -330,6 +396,7 @@ mod tests {
             url: "https://example.invalid/r".to_string(),
             published_at: "2026-08-20T00:00:00Z".to_string(),
             body: String::new(),
+            assets: Vec::new(),
         };
         let all = || {
             vec![
@@ -366,6 +433,7 @@ mod tests {
             url: "https://example.invalid/r".to_string(),
             published_at: "2026-11-18T00:00:00Z".to_string(),
             body: "- 修复若干问题".to_string(),
+            assets: Vec::new(),
         };
         let current = "1.13.32";
         assert!(should_announce(&release("v1.13.33"), current, None));
@@ -409,5 +477,63 @@ mod tests {
         assert_eq!(format_published_at("2026-12-01"), "2026/12/1");
         // 认不出的原样返回,不崩
         assert_eq!(format_published_at("nope"), "nope");
+    }
+
+    #[test]
+    fn 解析_release_资产与_sha256_摘要() {
+        let digest = "A".repeat(64);
+        let raw = serde_json::json!([
+            {
+                "tag_name": "v1.15.0",
+                "html_url": "https://github.com/dreamlonglll/mini-term/releases/tag/v1.15.0",
+                "published_at": "2026-12-02T00:00:00Z",
+                "draft": false,
+                "body": "## 更新内容",
+                "assets": [
+                    {
+                        "name": "Mini-Term_1.15.0_x64-setup.exe",
+                        "size": 23594192,
+                        "browser_download_url": "https://github.com/dreamlonglll/mini-term/releases/download/v1.15.0/Mini-Term_1.15.0_x64-setup.exe",
+                        "digest": format!("sha256:{digest}")
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "size": 2048,
+                        "browser_download_url": "https://github.com/dreamlonglll/mini-term/releases/download/v1.15.0/SHA256SUMS.txt",
+                        "digest": null
+                    },
+                    {
+                        "name": "empty.bin",
+                        "size": 0,
+                        "browser_download_url": "https://example.invalid/empty.bin"
+                    }
+                ]
+            },
+            {
+                "tag_name": "v1.15.1",
+                "draft": true,
+                "assets": []
+            }
+        ]);
+        let releases = parse_releases_json(&raw);
+        assert_eq!(releases.len(), 1);
+        let r = &releases[0];
+        assert_eq!(r.version, "v1.15.0");
+        assert_eq!(r.assets.len(), 2, "size=0 的异常资产过滤掉");
+        let setup = r.find_asset("Mini-Term_1.15.0_x64-setup.exe").unwrap();
+        assert_eq!(setup.size, 23_594_192);
+        assert_eq!(setup.sha256.as_deref(), Some("a".repeat(64).as_str()));
+        let sums = r.find_asset("SHA256SUMS.txt").unwrap();
+        assert_eq!(sums.sha256, None);
+
+        assert_eq!(parse_sha256_digest("sha256:short"), None);
+        assert_eq!(
+            parse_sha256_digest(&format!("md5:{}", "0".repeat(64))),
+            None
+        );
+        assert_eq!(
+            parse_sha256_digest(&format!("SHA256:{}", "f".repeat(64))),
+            Some("f".repeat(64))
+        );
     }
 }

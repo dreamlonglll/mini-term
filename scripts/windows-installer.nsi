@@ -34,6 +34,10 @@
 ; 就默认不勾。静默安装(/S)走的就是这个默认值。开始菜单快捷方式始终建,它是
 ; 卸载入口之一,不给选。
 ;
+; 在线更新静默重启:带 `/S /LAUNCH` 启动时,安装成功后在 `.onInstSuccess` 自动
+; 拉起新版 `$INSTDIR\mini-term.exe`。普通静默安装(仅 `/S`,不带 `/LAUNCH`)与
+; 交互安装(Finish 页自带勾选运行)不受影响。
+;
 ; 编译期必须 /D 传入(全部绝对路径):
 ;   VERSION      完整语义版本(如 1.0.0-beta,进注册表 DisplayVersion)
 ;   VERSION_NUM  纯数字四段(如 1.0.0.0,VIProductVersion 只收这个)
@@ -68,9 +72,10 @@ Unicode true
 
 !define PRODUCT_NAME "Mini-Term"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
-; 按需扩展的本机目录(见文件头;与 mt-extensions 的 `default_root` 同一口径)。$LOCALAPPDATA
-; 运行时展开(用户级安装 = 当前用户的 Local)。dev 实例用 MT_APP_DATA_DIR 隔离的扩展目录不归它管
+; 按需扩展与在线更新缓存的本机目录(见文件头;与 mt-extensions 的 `default_root` 同一口径)。
+; $LOCALAPPDATA 运行时展开(用户级安装 = 当前用户的 Local)。dev 实例用 MT_APP_DATA_DIR 隔离的目录不归它管
 !define EXTENSIONS_DIR "$LOCALAPPDATA\com.mini-term.app\extensions"
+!define UPDATES_DIR "$LOCALAPPDATA\com.mini-term.app\updates"
 
 ; 已装旧版的现场(.onInit 探到,Section 用):空串 = 没装过,走全新安装。
 Var OldUninstaller
@@ -381,6 +386,22 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; 静默在线更新(/S /LAUNCH):安装成功后自动拉起新版主程序。
+; 非静默安装由 Finish 页的运行勾选项控制;不带 /LAUNCH 的静默安装不自动弹窗口。
+Function .onInstSuccess
+  ${If} ${Silent}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/LAUNCH" $1
+    ${IfNot} ${Errors}
+      ${If} ${FileExists} "$INSTDIR\mini-term.exe"
+        SetOutPath "$INSTDIR"
+        Exec '"$INSTDIR\mini-term.exe"'
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 Section "Uninstall"
   ; 先认出这次是不是升级(新安装器调旧卸载器时带 /UPGRADE,理由见 UNINSTALL_OLD):升级不摘
   ; hook、不删扩展目录
@@ -440,10 +461,12 @@ Section "Uninstall"
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   DeleteRegKey HKCU "${UNINST_KEY}"
 
-  ; 按需下载的扩展:真卸载才删。升级保留 —— 目录内容寻址,新版本启动后自己 GC 掉不属于它
-  ; 清单的那几份。配置与数据在 Roaming 下,照旧不碰
+  ; 按需下载的扩展与在线更新缓存:真卸载才删。升级保留 —— 扩展目录内容寻址,新版本启动后
+  ; 自己 GC;升级时新安装器本身也可能正从 UPDATES_DIR 运行。配置与数据在 Roaming 下,照旧不碰
   ${If} $IsUpgrade == "0"
     DetailPrint "$(MSG_REMOVE_EXTENSIONS)"
     RMDir /r "${EXTENSIONS_DIR}"
+    RMDir /r "${UPDATES_DIR}"
+    RMDir "$LOCALAPPDATA\com.mini-term.app"
   ${EndIf}
 SectionEnd

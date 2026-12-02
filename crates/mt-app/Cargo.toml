@@ -230,6 +230,9 @@ windows = { version = "0.62", features = [
     # PNG/JFIF/GIF/SVG 四个**注册格式**,截图工具放的 CF_DIB 它一概读不到。
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    # 在线更新(updater.rs):读 HKCU Uninstall\Mini-Term 的 InstallLocation,区分正式装机版
+    # 与开发/便携实例,只对正式装机版执行静默原地升级。
+    "Win32_System_Registry",
     # 托盘线程要注册自己的窗口类,RegisterClassW 的 hInstance 来自 GetModuleHandleW。
     "Win32_System_LibraryLoader",
     # Shell_NotifyIconW / NOTIFYICONDATAW —— 系统托盘图标的唯一入口;

@@ -902,6 +902,10 @@ impl SettingsView {
         if let Some(hub) = crate::extensions::hub(cx) {
             this._subs.push(cx.observe(&hub, |_, _, cx| cx.notify()));
         }
+        // 在线更新的下载 / 校验 / 就绪状态同理,供「关于」页实时刷新
+        if let Some(hub) = crate::updater::hub(cx) {
+            this._subs.push(cx.observe(&hub, |_, _, cx| cx.notify()));
+        }
 
         this.init_env_rows(&config.terminal_env_vars, window, cx);
         this.subscribe_remote_inputs(window, cx);

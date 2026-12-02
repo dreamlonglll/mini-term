@@ -124,6 +124,8 @@ pub enum ToastAction {
     ByKind,
     /// 打开设置并直达这一页。
     OpenSettings(SettingsPage),
+    /// 打开当前活跃更新的「发现新版本」弹窗(不存在时退回设置 → 关于页)。
+    OpenUpdateDialog,
 }
 
 /// 点下去之后的去向(由 [`click_target`] 算出,`activate` 照着执行)。
@@ -135,12 +137,15 @@ enum ClickTarget {
     JumpToProject(String),
     /// 关闭并打开设置。
     OpenSettings(SettingsPage),
+    /// 关闭并打开更新弹窗。
+    OpenUpdateDialog,
 }
 
 /// 一条 toast 点下去去哪:带了 [`ToastAction`] 的照它,否则按 kind。
 fn click_target(item: &ToastItem) -> ClickTarget {
     match item.action {
         ToastAction::OpenSettings(page) => ClickTarget::OpenSettings(page),
+        ToastAction::OpenUpdateDialog => ClickTarget::OpenUpdateDialog,
         ToastAction::ByKind if item.kind.jumps_to_project() => {
             ClickTarget::JumpToProject(item.project_id.clone())
         }
@@ -166,7 +171,7 @@ impl ToastItem {
     /// 自动消失前停留多久。
     fn ttl(&self) -> Duration {
         match self.action {
-            ToastAction::OpenSettings(_) => SETTINGS_HINT_TTL,
+            ToastAction::OpenSettings(_) | ToastAction::OpenUpdateDialog => SETTINGS_HINT_TTL,
             ToastAction::ByKind => TTL,
         }
     }
@@ -477,6 +482,29 @@ pub fn push_keyed(
     page: SettingsPage,
     cx: &mut App,
 ) {
+    push_keyed_with_action(
+        key,
+        kind,
+        title,
+        message,
+        ToastAction::OpenSettings(page),
+        cx,
+    );
+}
+
+/// 在线更新后台完成/失败提示:同 `key` 原地覆盖并重新计时,点击直开「发现新版本」弹窗。
+pub fn push_update_toast(key: &str, kind: ToastKind, title: String, message: String, cx: &mut App) {
+    push_keyed_with_action(key, kind, title, message, ToastAction::OpenUpdateDialog, cx);
+}
+
+fn push_keyed_with_action(
+    key: &str,
+    kind: ToastKind,
+    title: String,
+    message: String,
+    action: ToastAction,
+    cx: &mut App,
+) {
     layer(cx).update(cx, |layer, cx| {
         let live = layer
             .queue
@@ -487,6 +515,7 @@ pub fn push_keyed(
             item.kind = kind;
             item.project_name = title;
             item.message = Some(message);
+            item.action = action;
             let id = item.id;
             // 悬停中(定时器已丢)的那条别重新计时:移开时 `pause(false)` 会补上
             if layer.timers.contains_key(&id) {
@@ -501,7 +530,7 @@ pub fn push_keyed(
             project_name: title,
             kind,
             message: Some(message),
-            action: ToastAction::OpenSettings(page),
+            action,
         };
         let Some(id) = layer.queue.push(item, false) else {
             return;
@@ -677,6 +706,22 @@ impl ToastLayer {
                 window.defer(cx, move |window, cx| {
                     let store = AppStore::global(cx);
                     crate::settings::open_settings(store, Some(page), window, cx);
+                });
+                return;
+            }
+            Some(ClickTarget::OpenUpdateDialog) => {
+                window.defer(cx, move |window, cx| {
+                    if let Some((release, _)) = crate::updater::active_release() {
+                        crate::update_dialog::open(&release, window, cx);
+                    } else {
+                        let store = AppStore::global(cx);
+                        crate::settings::open_settings(
+                            store,
+                            Some(SettingsPage::About),
+                            window,
+                            cx,
+                        );
+                    }
                 });
                 return;
             }
@@ -1375,5 +1420,13 @@ mod tests {
         // message 缺失的信息类退化成空串,而不是掉回 aiDone(那会张冠李戴)
         let empty = item(WSL_INFO_PROJECT, ToastKind::WslInfo);
         assert_eq!(description(&empty), SharedString::from(""));
+    }
+
+    #[test]
+    fn 在线更新提示走打开更新弹窗并延长停留时长() {
+        let mut update = item("__app_update__", ToastKind::Info);
+        update.action = ToastAction::OpenUpdateDialog;
+        assert_eq!(click_target(&update), ClickTarget::OpenUpdateDialog);
+        assert_eq!(update.ttl(), SETTINGS_HINT_TTL);
     }
 }

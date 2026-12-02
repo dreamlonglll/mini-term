@@ -385,27 +385,19 @@ fn close_risk_preview(items: &[String]) -> String {
     lines.join("\n")
 }
 
-/// 现在可以关窗吗。`false` = 这次别关(确认框已经弹出来了 / 或正开着)。
-///
-/// 这是 `on_window_should_close` 的**同步**回调体:gpui 要求当场返回 bool,
-/// 而确认框是异步的(用户点了才有结果)。套路即上图 —— 先返回 false 把这次关闭
-/// 吞掉,确认回调里再走 `remove_window()`(它绕过本函数)。
-pub fn allow_close(window: &mut Window, cx: &mut App) -> bool {
-    if FORCE_CLOSE.with(|f| f.get()) {
-        return true;
-    }
-
+/// 检查当前窗口是否存在关闭风险(运行中 AI 会话 / 未保存文档)。
+/// `None` = 无风险;`Some((title, message))` = 需展示的确认框文案。
+fn close_risk_prompt(cx: &App) -> Option<(String, String)> {
     let live = crate::pane_actions::collect_live_ai_panes(AppStore::global(cx).read(cx));
     let dirty_documents = crate::workbench_area::dirty_document_names(cx);
     if live.is_empty() && dirty_documents.is_empty() {
-        finish_close(cx);
-        return true;
+        return None;
     }
 
     // 正文里那两个换行符由 `prompt::body` 拆成多个 child —— gpui 的文本不认转义符
     let (title, message) = match (dirty_documents.is_empty(), live.is_empty()) {
         (true, false) => (
-            t("app", "closeConfirm.titleAi"),
+            t("app", "closeConfirm.titleAi").to_string(),
             crate::i18n::tr!(
                 "app",
                 "closeConfirm.messageWithSessions",
@@ -414,7 +406,7 @@ pub fn allow_close(window: &mut Window, cx: &mut App) -> bool {
             ),
         ),
         (false, true) => (
-            t("app", "closeConfirm.titleUnsaved"),
+            t("app", "closeConfirm.titleUnsaved").to_string(),
             crate::i18n::tr!(
                 "app",
                 "closeConfirm.messageWithDocuments",
@@ -423,7 +415,7 @@ pub fn allow_close(window: &mut Window, cx: &mut App) -> bool {
             ),
         ),
         (false, false) => (
-            t("app", "closeConfirm.titleUnsaved"),
+            t("app", "closeConfirm.titleUnsaved").to_string(),
             crate::i18n::tr!(
                 "app",
                 "closeConfirm.messageWithDocumentsAndSessions",
@@ -435,6 +427,24 @@ pub fn allow_close(window: &mut Window, cx: &mut App) -> bool {
         ),
         (true, true) => unreachable!("close risks were checked above"),
     };
+    Some((title, message))
+}
+
+/// 现在可以关窗吗。`false` = 这次别关(确认框已经弹出来了 / 或正开着)。
+///
+/// 这是 `on_window_should_close` 的**同步**回调体:gpui 要求当场返回 bool,
+/// 而确认框是异步的(用户点了才有结果)。套路即上图 —— 先返回 false 把这次关闭
+/// 吞掉,确认回调里再走 `remove_window()`(它绕过本函数)。
+pub fn allow_close(window: &mut Window, cx: &mut App) -> bool {
+    if FORCE_CLOSE.with(|f| f.get()) {
+        return true;
+    }
+
+    let Some((title, message)) = close_risk_prompt(cx) else {
+        finish_close(cx);
+        return true;
+    };
+
     Confirm::new(title, message).open(
         move |window, cx| {
             FORCE_CLOSE.with(|f| f.set(true));
@@ -445,6 +455,35 @@ pub fn allow_close(window: &mut Window, cx: &mut App) -> bool {
         cx,
     );
     false
+}
+
+/// 在线更新等「需要先过统一关闭风险确认、再执行退出前动作并关闭窗口」的入口。
+///
+/// 风险判据与 [`allow_close`] 100% 共享(在跑 AI 会话 / 未保存文档)。无风险时立即执行
+/// `before_close`;有风险时弹出同一份确认框,用户点确定后再执行 `before_close`。
+/// 先刷配置落盘再调 `before_close`;只有 `before_close` 返回 `true`(例如安装器启动成功)
+/// 才置 `FORCE_CLOSE` 并关闭窗口,返回 `false` 则留着窗口让调用方报错。
+pub fn confirm_and_close_with(
+    before_close: impl FnOnce(&mut Window, &mut App) -> bool + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let action = std::rc::Rc::new(std::cell::RefCell::new(Some(before_close)));
+    let run = move |window: &mut Window, cx: &mut App| {
+        let Some(before_close) = action.borrow_mut().take() else {
+            return;
+        };
+        finish_close(cx);
+        if before_close(window, cx) {
+            FORCE_CLOSE.with(|f| f.set(true));
+            window.remove_window();
+        }
+    };
+    let Some((title, message)) = close_risk_prompt(cx) else {
+        run(window, cx);
+        return;
+    };
+    Confirm::new(title, message).open(run, window, cx);
 }
 
 /// 真关之前把配置刷下去。
