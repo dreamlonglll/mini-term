@@ -1172,10 +1172,7 @@ mod tests {
             supports_attachments: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
-        assert!(
-            json.contains(r#""supportsAttachments":true"#),
-            "{json}"
-        );
+        assert!(json.contains(r#""supportsAttachments":true"#), "{json}");
         assert!(
             json.contains(r#""projectId":"p1""#)
                 && json.contains(r#""paneId":"pane-1""#)
@@ -1928,7 +1925,8 @@ mod tests {
             begin
         );
         // mime 缺省按空串收(浏览器给不出类型时移动端可以不发)
-        let no_mime = r#"{"type":"uploadBegin","uploadId":"u-2","paneId":"p","fileName":"a.bin","size":0}"#;
+        let no_mime =
+            r#"{"type":"uploadBegin","uploadId":"u-2","paneId":"p","fileName":"a.bin","size":0}"#;
         assert!(matches!(
             serde_json::from_str::<RelayToDesktop>(no_mime).unwrap(),
             RelayToDesktop::UploadBegin { mime, size: 0, .. } if mime.is_empty()
@@ -1971,7 +1969,10 @@ mod tests {
         };
         let json = serde_json::to_string(&offline).unwrap();
         assert!(json.contains(r#""reason":"desktopOffline""#), "{json}");
-        assert_eq!(serde_json::from_str::<RelayToMobile>(&json).unwrap(), offline);
+        assert_eq!(
+            serde_json::from_str::<RelayToMobile>(&json).unwrap(),
+            offline
+        );
 
         let ready = RelayToMobile::UploadResult {
             upload_id: "u-1".into(),
@@ -1991,10 +1992,14 @@ mod tests {
         };
         let json = serde_json::to_string(&remote_fail).unwrap();
         assert!(
-            json.contains(r#""reason":"remoteFailed""#) && json.contains(r#""detail":"Permission denied""#),
+            json.contains(r#""reason":"remoteFailed""#)
+                && json.contains(r#""detail":"Permission denied""#),
             "{json}"
         );
-        assert_eq!(serde_json::from_str::<DesktopToRelay>(&json).unwrap(), remote_fail);
+        assert_eq!(
+            serde_json::from_str::<DesktopToRelay>(&json).unwrap(),
+            remote_fail
+        );
     }
 
     #[test]
@@ -2036,6 +2041,10 @@ mod tests {
             data,
         })
         .unwrap();
-        assert!(json.len() < 512 * 1024, "chunk frame too large: {}", json.len());
+        assert!(
+            json.len() < 512 * 1024,
+            "chunk frame too large: {}",
+            json.len()
+        );
     }
 }

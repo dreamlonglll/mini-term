@@ -362,10 +362,7 @@ impl RelayEvents for EventsImpl {
     /// 粘贴目标要读 store(主线程),落盘要移文件 / 跨网络上传:一律交主线程,稍后回执。
     /// 泵已关(应用退出中)当场报失败,不让这份附件卡在「落盘中」。
     fn upload_received(&self, payload: UploadReceivedPayload) -> UploadLanding {
-        match self
-            .tx
-            .unbounded_send(RelaySignal::UploadReceived(payload))
-        {
+        match self.tx.unbounded_send(RelaySignal::UploadReceived(payload)) {
             Ok(()) => UploadLanding::Deferred,
             Err(_) => UploadLanding::Failed(UploadLandError {
                 reason: UploadFailReason::WriteFailed,
@@ -374,7 +371,6 @@ impl RelayEvents for EventsImpl {
         }
     }
 }
-
 
 // ─── 快照组装(纯数据,可测) ─────────────────────────────────
 

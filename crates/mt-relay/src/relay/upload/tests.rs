@@ -9,9 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use mt_relay_protocol::{MirrorMessage, PROTOCOL_VERSION, RelayToDesktop};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::host::{
-    AiLauncher, HookSessionId, NoopRelayHost, RelayEvents, RelayHost, RelayProject,
-};
+use crate::host::{AiLauncher, HookSessionId, NoopRelayHost, RelayEvents, RelayHost, RelayProject};
 use crate::relay::{
     Attempt, DesktopIdentity, MobileRelayStatusPayload, RelabelScope, RenamePanePayload,
     StartSessionPayload, SyncPane, SyncProject, connect_once, handle_mobile_command,
@@ -117,7 +115,11 @@ struct Fx {
 
 impl Fx {
     fn new() -> Self {
-        Self::build(Arc::new(NoopRelayHost), Duration::from_secs(30), Duration::from_millis(1))
+        Self::build(
+            Arc::new(NoopRelayHost),
+            Duration::from_secs(30),
+            Duration::from_millis(1),
+        )
     }
 
     fn build(events: Arc<dyn RelayEvents>, idle: Duration, submit_delay: Duration) -> Self {
@@ -487,7 +489,9 @@ fn cancel_deletes_unsent_files_but_keeps_sent_ones() {
     fx.expect_ack("recv", 1);
     fx.cancel("recv");
     assert!(!fx.registered("recv"));
-    wait_until("接收中的半截文件被删", || fx.part_files().is_empty());
+    wait_until("接收中的半截文件被删", || {
+        fx.part_files().is_empty()
+    });
     fx.chunk("recv", 1, b"67890");
     fx.expect_reject("recv", UploadFailReason::UploadNotFound);
 
@@ -574,9 +578,8 @@ fn disconnect_discards_inflight_but_keeps_ready_uploads() {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let _hello = ws.next().await;
-            let send = |msg: RelayToDesktop| {
-                Message::Text(serde_json::to_string(&msg).unwrap().into())
-            };
+            let send =
+                |msg: RelayToDesktop| Message::Text(serde_json::to_string(&msg).unwrap().into());
             ws.send(send(RelayToDesktop::HelloAck {
                 protocol_version: PROTOCOL_VERSION,
                 supports_multi_desktop: false,
@@ -619,7 +622,13 @@ fn disconnect_discards_inflight_but_keeps_ready_uploads() {
         let url = format!("ws://{addr}/ws/desktop");
         tokio::time::timeout(
             Duration::from_secs(5),
-            connect_once(&manager, &url, "key", &DesktopIdentity::default(), &mut cancel_rx),
+            connect_once(
+                &manager,
+                &url,
+                "key",
+                &DesktopIdentity::default(),
+                &mut cancel_rx,
+            ),
         )
         .await
         .expect("中转关闭后应返回")
@@ -627,7 +636,9 @@ fn disconnect_discards_inflight_but_keeps_ready_uploads() {
     assert!(matches!(outcome, Attempt::ConnectedThenLost));
     assert!(!fx.registered("recv"));
     assert!(fx.registered("ready"));
-    wait_until("接收中的半截文件被删", || fx.part_files().is_empty());
+    wait_until("接收中的半截文件被删", || {
+        fx.part_files().is_empty()
+    });
     assert!(ready.exists());
 }
 
@@ -656,7 +667,12 @@ fn attachments_are_pasted_one_by_one_before_text() {
     );
     assert_eq!(
         fx.writes(),
-        [format!("{i2} "), format!("{i1} "), "看看这两张图".into(), "\r".into()]
+        [
+            format!("{i2} "),
+            format!("{i1} "),
+            "看看这两张图".into(),
+            "\r".into()
+        ]
     );
     assert!(fx.host.writes.lock().iter().all(|(pty, _)| *pty == 7));
     assert!(fx.used("u1") && fx.used("u2"));
@@ -772,7 +788,10 @@ fn landed_file_replaces_staging_and_is_what_cleanup_deletes() {
     assert_eq!(fx.ready_path("u1"), Some(dest.clone()));
     fx.command("pane-1", "c1", "", &["u1"]);
     assert_eq!(fx.receipt(), ("c1".to_string(), true, None));
-    assert_eq!(fx.writes(), [format!("\"{}\" ", dest.display()), "\r".into()]);
+    assert_eq!(
+        fx.writes(),
+        [format!("\"{}\" ", dest.display()), "\r".into()]
+    );
 
     // 取消未发出过的:删项目内那份
     let staging = upload_until_landing(&mut fx, &events, 1, "u2");
@@ -789,7 +808,9 @@ fn landed_file_replaces_staging_and_is_what_cleanup_deletes() {
     assert_eq!(fx.result(), ("u3".to_string(), true, None, None));
     fx.manager
         .update_sessions(vec![sync_project(&[("pane-2", 8)])]);
-    wait_until("pane 离开时删项目内的落地文件", || !dest3.exists());
+    wait_until("pane 离开时删项目内的落地文件", || {
+        !dest3.exists()
+    });
     assert!(dest.exists(), "发出过的附件 agent 可能还在读,不能删");
     assert!(fx.part_files().is_empty());
     assert!(
@@ -834,11 +855,17 @@ fn deferred_landing_waits_for_host_receipt() {
     fx.expect_ack("fail", 0);
     fx.chunk("fail", 0, b"abc");
     fx.expect_ack("fail", 1);
-    wait_until("宿主收到第一份", || events.received.lock().len() == 1);
+    wait_until("宿主收到第一份", || {
+        events.received.lock().len() == 1
+    });
     fx.assert_quiet(Duration::from_millis(100));
     let payload = events.received.lock()[0].clone();
     assert_eq!(
-        (payload.upload_id.as_str(), payload.pane_id.as_str(), payload.pty_id),
+        (
+            payload.upload_id.as_str(),
+            payload.pane_id.as_str(),
+            payload.pty_id
+        ),
         ("fail", "pane-1", 7)
     );
     assert!(payload.local_path.starts_with(&fx.dir) && payload.local_path.exists());
@@ -859,7 +886,9 @@ fn deferred_landing_waits_for_host_receipt() {
         )
     );
     assert!(!fx.registered("fail"));
-    wait_until("落盘失败的本机文件被删", || !payload.local_path.exists());
+    wait_until("落盘失败的本机文件被删", || {
+        !payload.local_path.exists()
+    });
 
     fx.begin("remote", "pane-1", "b.png", 1);
     fx.expect_ack("remote", 0);
@@ -879,7 +908,8 @@ fn deferred_landing_waits_for_host_receipt() {
     assert_eq!(fx.receipt(), ("c1".to_string(), true, None));
     assert_eq!(fx.writes(), [format!("{remote} "), "\r".into()]);
     // 已就绪的再回执一次不改任何东西
-    fx.manager.upload_landed("remote", Ok(ssh("\"/elsewhere\"")));
+    fx.manager
+        .upload_landed("remote", Ok(ssh("\"/elsewhere\"")));
     assert_eq!(fx.insert_text("remote"), remote);
 
     // 插入文本为空:当落盘失败收拾
@@ -898,7 +928,9 @@ fn deferred_landing_waits_for_host_receipt() {
 
     let local = upload_until_landing(&mut fx, &events, 3, "gone");
     fx.cancel("gone");
-    wait_until("落盘中被取消的暂存文件被删", || !local.exists());
+    wait_until("落盘中被取消的暂存文件被删", || {
+        !local.exists()
+    });
     fx.manager.upload_landed("gone", Ok(ssh("\"x\"")));
     fx.assert_quiet(Duration::from_millis(100));
     assert!(!fx.registered("gone"));
@@ -975,12 +1007,19 @@ fn echo_key_strips_image_markers_and_attachment_paths() {
         "[image #12] 看看这张图".to_string(),
         format!("{ins} {ins2} 看看这张图"),
         // agent 去掉了引号 / 路径一前一后
-        format!("{} 看看这张图 {}", ins2.trim_matches('"'), ins.trim_matches('"')),
+        format!(
+            "{} 看看这张图 {}",
+            ins2.trim_matches('"'),
+            ins.trim_matches('"')
+        ),
     ] {
         assert_eq!(attachment_echo_key(&echo, &both), key, "{echo:?}");
     }
     // 不是标记的方括号原样保留
-    assert_eq!(attachment_echo_key("[Image #] x [Image #1", &[]), "[Image #] x [Image #1");
+    assert_eq!(
+        attachment_echo_key("[Image #] x [Image #1", &[]),
+        "[Image #] x [Image #1"
+    );
     // 只有附件:两边都归一成空串
     assert_eq!(attachment_echo_key("", &both), "");
     assert_eq!(attachment_echo_key("[Image #1]\n[Image #2]", &both), "");

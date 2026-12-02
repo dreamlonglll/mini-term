@@ -72,13 +72,12 @@ pub fn land_job(store: &AppStore, pty_id: u32) -> Result<LandJob, UploadLandErro
         .ok_or_else(pane_gone)?;
     match clipboard::resolve_paste_target(store, pty_id) {
         PasteTarget::Ssh => {
-            let connection =
-                store
-                    .remote_connection_of(&project_id)
-                    .ok_or(UploadLandError {
-                        reason: UploadFailReason::RemoteFailed,
-                        detail: None,
-                    })?;
+            let connection = store
+                .remote_connection_of(&project_id)
+                .ok_or(UploadLandError {
+                    reason: UploadFailReason::RemoteFailed,
+                    detail: None,
+                })?;
             Ok(LandJob::Remote {
                 connection: Box::new(connection),
                 project_root,
@@ -322,7 +321,10 @@ mod tests {
             ),
             (r"\\wsl$\Ubuntu", "/.mini-term/pasted/a.txt"),
         ] {
-            let dest = Path::new(root).join(".mini-term").join("pasted").join("a.txt");
+            let dest = Path::new(root)
+                .join(".mini-term")
+                .join("pasted")
+                .join("a.txt");
             assert_eq!(
                 project_insert_path(&dest, root, PasteTarget::Wsl),
                 want,
@@ -365,8 +367,14 @@ mod tests {
         let dest = land_in_project(&staging, &project).unwrap();
         assert_eq!(dest, pasted.join("mobile-1-a-2.png"));
         assert_eq!(std::fs::read(&dest).unwrap(), b"new");
-        assert_eq!(std::fs::read(pasted.join("mobile-1-a.png")).unwrap(), b"old");
-        assert_eq!(std::fs::read(pasted.join("mobile-1-a-1.png")).unwrap(), b"old1");
+        assert_eq!(
+            std::fs::read(pasted.join("mobile-1-a.png")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            std::fs::read(pasted.join("mobile-1-a-1.png")).unwrap(),
+            b"old1"
+        );
         assert!(!staging.exists());
     }
 

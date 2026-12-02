@@ -275,9 +275,8 @@ impl MobileRelayManager {
     ) -> Result<Vec<String>, CommandFailReason> {
         let mut map = self.uploads.map.lock();
         let all_ready = ids.iter().all(|id| {
-            map.get(id).is_some_and(|u| {
-                u.pane_id == pane_id && matches!(u.stage, Stage::Ready { .. })
-            })
+            map.get(id)
+                .is_some_and(|u| u.pane_id == pane_id && matches!(u.stage, Stage::Ready { .. }))
         });
         if !all_ready {
             return Err(CommandFailReason::AttachmentNotReady);
@@ -332,7 +331,10 @@ impl MobileRelayManager {
     /// 摘下来的登记收尾:删该由摘的一方删的文件。接收中的那份 `.part` 由接收任务自己删
     /// (发送端随登记一起丢掉,它收到通道关闭就收摊)。
     fn discard_uploads(&self, uploads: impl IntoIterator<Item = Upload>) {
-        let paths = uploads.into_iter().filter_map(Upload::into_orphan).collect();
+        let paths = uploads
+            .into_iter()
+            .filter_map(Upload::into_orphan)
+            .collect();
         self.remove_files(paths);
     }
 
@@ -354,9 +356,11 @@ impl MobileRelayManager {
 
     /// 这条登记还在册且仍在接收中(身份对得上)。
     fn upload_is_receiving(&self, upload_id: &str, serial: u64) -> bool {
-        self.uploads.map.lock().get(upload_id).is_some_and(|u| {
-            u.serial == serial && matches!(u.stage, Stage::Receiving { .. })
-        })
+        self.uploads
+            .map
+            .lock()
+            .get(upload_id)
+            .is_some_and(|u| u.serial == serial && matches!(u.stage, Stage::Receiving { .. }))
     }
 
     /// 摘掉自己那条登记(身份对得上才摘)。返回是否摘到 —— 摘到才该给手机回失败确认。
@@ -574,10 +578,16 @@ async fn receive_task(
             remove_file_quietly(part).await;
             return;
         }
-        let Some(bytes) = decode_chunk(chunk.seq, &chunk.data, next_seq, received, job.size)
-        else {
+        let Some(bytes) = decode_chunk(chunk.seq, &chunk.data, next_seq, received, job.size) else {
             drop(file);
-            abort_receiving(&manager, &job, part, next_seq, UploadFailReason::InvalidChunk).await;
+            abort_receiving(
+                &manager,
+                &job,
+                part,
+                next_seq,
+                UploadFailReason::InvalidChunk,
+            )
+            .await;
             return;
         };
         let len = bytes.len() as u64;
@@ -586,8 +596,14 @@ async fn receive_task(
         file = match written {
             Ok(Ok(file)) => file,
             _ => {
-                abort_receiving(&manager, &job, part, next_seq, UploadFailReason::WriteFailed)
-                    .await;
+                abort_receiving(
+                    &manager,
+                    &job,
+                    part,
+                    next_seq,
+                    UploadFailReason::WriteFailed,
+                )
+                .await;
                 return;
             }
         };
@@ -663,13 +679,7 @@ async fn remove_file_quietly(path: PathBuf) {
 
 /// 一块的校验与解码:序号必须正好是下一块、base64(标准字母表)解得开、单块不超过
 /// [`UPLOAD_CHUNK_BYTES`]、累计不超过声明大小。任一不满足返回 None(`InvalidChunk`)。
-fn decode_chunk(
-    seq: u32,
-    data: &str,
-    next_seq: u32,
-    received: u64,
-    size: u64,
-) -> Option<Vec<u8>> {
+fn decode_chunk(seq: u32, data: &str, next_seq: u32, received: u64, size: u64) -> Option<Vec<u8>> {
     if seq != next_seq {
         return None;
     }
