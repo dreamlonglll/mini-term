@@ -25,17 +25,48 @@ class _HistoryListScreenState extends State<HistoryListScreen> {
   final _searchController = TextEditingController();
   String _query = '';
   UiHistoryListState? _cachedList;
+  bool _popped = false;
 
   @override
   void initState() {
     super.initState();
     _cachedList = widget.controller.state.historyList;
+    widget.controller.addListener(_onUpdate);
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onUpdate);
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onUpdate() {
+    final list = widget.controller.state.historyList;
+    if (list != null) {
+      _cachedList = list;
+      return;
+    }
+
+    // 切换桌面端、配对被吊销/拒绝导致 historyList 被清空时，自动收起本路由，
+    // 避免滞留在旧桌面端的历史列表上。
+    if (!_popped && mounted) {
+      final route = ModalRoute.of(context);
+      if (route != null && route.isActive) {
+        _popped = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final current = ModalRoute.of(context);
+          if (current == null || !current.isActive) return;
+          final nav = Navigator.of(context);
+          if (current.isCurrent) {
+            if (nav.canPop()) nav.pop();
+          } else {
+            nav.removeRoute(current);
+          }
+        });
+      }
+    }
   }
 
   String _historyErrorText(UiHistoryFailReason reason) {
@@ -115,7 +146,11 @@ class _HistoryListScreenState extends State<HistoryListScreen> {
                     item.agentLabel.toLowerCase().contains(needle);
               }).toList(growable: false);
 
-        return Scaffold(
+        return PopScope(
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) _popped = true;
+          },
+          child: Scaffold(
           backgroundColor: c.bgBase,
           appBar: AppBar(
             leading: IconButton(
@@ -570,6 +605,7 @@ class _HistoryListScreenState extends State<HistoryListScreen> {
               ),
             ],
           ),
+        ),
         );
       },
     );

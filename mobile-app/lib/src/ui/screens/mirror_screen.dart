@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -34,8 +35,11 @@ class _MirrorScreenState extends State<MirrorScreen> {
   final _inputController = TextEditingController();
   final _inputFocus = FocusNode();
   final Set<int> _expandedToolGroups = {};
+  final GlobalKey _centerKey = GlobalKey();
 
   bool _atBottom = true;
+  bool _initialScrollDone = false;
+  int? _anchorRowKey;
   int _lastTailKey = -1;
   int _lastRowCount = 0;
   String? _lastSentText;
@@ -78,12 +82,36 @@ class _MirrorScreenState extends State<MirrorScreen> {
     if (nearBottom != _atBottom) {
       setState(() => _atBottom = nearBottom);
     }
+    if (_initialScrollDone &&
+        pos.userScrollDirection != ScrollDirection.reverse &&
+        pos.pixels <= pos.minScrollExtent + 48) {
+      _maybeAutoLoadOlder();
+    }
   }
 
-  void _jumpToBottom({bool animated = true}) {
+  void _maybeAutoLoadOlder() {
+    final mirror = widget.controller.state.mirror;
+    if (mirror == null ||
+        !mirror.hasMore ||
+        mirror.loadingOlder ||
+        mirror.rows.isEmpty ||
+        widget.controller.linkDown ||
+        widget.controller.desktopOffline) {
+      return;
+    }
+    widget.controller.loadOlderMirror();
+  }
+
+  void _jumpToBottom({bool animated = true, bool markInitial = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scrollController.hasClients) return;
-      final target = _scrollController.position.maxScrollExtent;
+      if (!mounted || !_scrollController.hasClients) return;
+      final pos = _scrollController.position;
+      // 短对话不满一屏且顶部有「加载更早」按钮时，停在 minScrollExtent 让按钮直接可见
+      final target = (markInitial &&
+              pos.maxScrollExtent <= 0 &&
+              pos.minScrollExtent < 0)
+          ? pos.minScrollExtent
+          : pos.maxScrollExtent;
       if (animated) {
         _scrollController.animateTo(
           target,
@@ -92,6 +120,9 @@ class _MirrorScreenState extends State<MirrorScreen> {
         );
       } else {
         _scrollController.jumpTo(target);
+      }
+      if (markInitial) {
+        _initialScrollDone = true;
       }
       if (!_atBottom && mounted) {
         setState(() => _atBottom = true);
@@ -105,10 +136,10 @@ class _MirrorScreenState extends State<MirrorScreen> {
     final count = mirror.rows.length;
     final tailKey = count > 0 ? mirror.rows.last.key : -1;
 
-    if (initial || (_lastRowCount == 0 && count > 0)) {
+    if ((initial && count > 0) || (_lastRowCount == 0 && count > 0)) {
       _lastRowCount = count;
       _lastTailKey = tailKey;
-      _jumpToBottom(animated: false);
+      _jumpToBottom(animated: false, markInitial: true);
       return;
     }
 
@@ -203,7 +234,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
     final mirror = widget.controller.state.mirror;
 
     if (mirror != null) {
-      // 跨 pane 切换时复位本地草稿和补全关闭记录
+      // 跨 pane 切换时复位本地草稿、锚点与补全关闭记录
       if (_cachedMirror != null && _cachedMirror!.paneId != mirror.paneId) {
         _inputController.clear();
         _dismissedTriggerKey = null;
@@ -211,6 +242,10 @@ class _MirrorScreenState extends State<MirrorScreen> {
         _lastSentText = null;
         _lastSentCommandId = null;
         _expandedToolGroups.clear();
+        _anchorRowKey = null;
+        _initialScrollDone = false;
+        _lastRowCount = 0;
+        _lastTailKey = -1;
       }
       _cachedMirror = mirror;
     } else {
@@ -513,58 +548,14 @@ class _MirrorScreenState extends State<MirrorScreen> {
                                         ),
                                       ),
                                     )
-                                  : ListView.builder(
-                                      controller: _scrollController,
-                                      keyboardDismissBehavior:
-                                          ScrollViewKeyboardDismissBehavior
-                                              .onDrag,
-                                      padding: const EdgeInsets.fromLTRB(
-                                        14,
-                                        12,
-                                        14,
-                                        20,
-                                      ),
-                                      itemCount: mirror.rows.length +
-                                          (mirror.hasMore ? 1 : 0),
-                                      itemBuilder: (context, index) {
-                                        if (mirror.hasMore && index == 0) {
-                                          return Padding(
-                                            padding: const EdgeInsets.only(
-                                              bottom: 10,
-                                            ),
-                                            child: Center(
-                                              child: OutlinedButton.icon(
-                                                onPressed: mirror.loadingOlder ||
-                                                        linkDown ||
-                                                        offline
-                                                    ? null
-                                                    : widget.controller
-                                                        .loadOlderMirror,
-                                                icon: mirror.loadingOlder
-                                                    ? const SizedBox(
-                                                        width: 14,
-                                                        height: 14,
-                                                        child:
-                                                            CircularProgressIndicator(
-                                                          strokeWidth: 2,
-                                                        ),
-                                                      )
-                                                    : const Icon(
-                                                        Icons.history_rounded,
-                                                        size: 16,
-                                                      ),
-                                                label: Text(
-                                                  mirror.loadingOlder
-                                                      ? s.loadingOlder
-                                                      : s.loadOlder,
-                                                ),
-                                              ),
-                                            ),
-                                          );
-                                        }
+                                  : () {
+                                      final anchored = splitRowsAroundAnchor(
+                                        mirror.rows,
+                                        _anchorRowKey,
+                                      );
+                                      _anchorRowKey = anchored.anchorKey;
 
-                                        final row = mirror.rows[
-                                            index - (mirror.hasMore ? 1 : 0)];
+                                      Widget buildRow(UiMirrorRow row) {
                                         return KeyedSubtree(
                                           key: ValueKey(row.key),
                                           child: switch (row.kind) {
@@ -621,8 +612,96 @@ class _MirrorScreenState extends State<MirrorScreen> {
                                               ),
                                           },
                                         );
-                                      },
-                                    ),
+                                      }
+
+                                      return CustomScrollView(
+                                        controller: _scrollController,
+                                        center: _centerKey,
+                                        keyboardDismissBehavior:
+                                            ScrollViewKeyboardDismissBehavior
+                                                .onDrag,
+                                        slivers: [
+                                          if (mirror.hasMore)
+                                            SliverPadding(
+                                              padding:
+                                                  const EdgeInsets.fromLTRB(
+                                                14,
+                                                12,
+                                                14,
+                                                10,
+                                              ),
+                                              sliver: SliverToBoxAdapter(
+                                                child: Center(
+                                                  child: OutlinedButton.icon(
+                                                    onPressed:
+                                                        mirror.loadingOlder ||
+                                                                linkDown ||
+                                                                offline
+                                                            ? null
+                                                            : widget.controller
+                                                                .loadOlderMirror,
+                                                    icon: mirror.loadingOlder
+                                                        ? const SizedBox(
+                                                            width: 14,
+                                                            height: 14,
+                                                            child:
+                                                                CircularProgressIndicator(
+                                                              strokeWidth: 2,
+                                                            ),
+                                                          )
+                                                        : const Icon(
+                                                            Icons
+                                                                .history_rounded,
+                                                            size: 16,
+                                                          ),
+                                                    label: Text(
+                                                      mirror.loadingOlder
+                                                          ? s.loadingOlder
+                                                          : s.loadOlder,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          if (anchored.olderReversed.isNotEmpty)
+                                            SliverPadding(
+                                              padding: EdgeInsets.fromLTRB(
+                                                14,
+                                                mirror.hasMore ? 0 : 12,
+                                                14,
+                                                0,
+                                              ),
+                                              sliver: SliverList.builder(
+                                                itemCount: anchored
+                                                    .olderReversed.length,
+                                                itemBuilder: (_, idx) =>
+                                                    buildRow(
+                                                  anchored.olderReversed[idx],
+                                                ),
+                                              ),
+                                            ),
+                                          SliverPadding(
+                                            key: _centerKey,
+                                            padding: EdgeInsets.fromLTRB(
+                                              14,
+                                              (mirror.hasMore ||
+                                                      anchored.olderReversed
+                                                          .isNotEmpty)
+                                                  ? 0
+                                                  : 12,
+                                              14,
+                                              20,
+                                            ),
+                                            sliver: SliverList.builder(
+                                              itemCount: anchored.newer.length,
+                                              itemBuilder: (_, idx) => buildRow(
+                                                anchored.newer[idx],
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      );
+                                    }(),
                         ),
                         // 上翻阅读历史时浮现的「回到底部」胶囊
                         if (!_atBottom && mirror.rows.isNotEmpty)

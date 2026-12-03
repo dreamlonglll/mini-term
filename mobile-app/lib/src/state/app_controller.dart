@@ -6,6 +6,7 @@ import '../i18n/app_strings.dart';
 import '../rust/api.dart';
 import '../rust/api/types.dart';
 import '../services/local_storage.dart';
+import '../ui/widgets/attachment_strip.dart';
 
 /// 全局应用控制器：承接 Rust Core 状态快照流、凭据安全落盘、前后台重连与 UI 偏好。
 class AppController extends ChangeNotifier with WidgetsBindingObserver {
@@ -92,6 +93,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> init(Locale systemLocale) async {
     WidgetsBinding.instance.addObserver(this);
+    unawaited(cleanupStaleUploadTempFiles());
     final prefs = await _storage.loadPreferences(systemLocale);
     _lang = prefs.lang;
     _termRenderMode = prefs.termRenderMode;
@@ -112,7 +114,9 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   void _onStateUpdate(UiState next) {
     if (_disposed) return;
+    final prevAttachments = _state.attachmentsByPane;
     _state = next;
+    _cleanupRetiredAttachmentTemps(prevAttachments, next.attachmentsByPane);
     if (next.savedDesktopsRev != _lastPersistedRev) {
       _lastPersistedRev = next.savedDesktopsRev;
       unawaited(
@@ -120,6 +124,28 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       );
     }
     notifyListeners();
+  }
+
+  void _cleanupRetiredAttachmentTemps(
+    Map<String, List<UiAttachment>> prev,
+    Map<String, List<UiAttachment>> next,
+  ) {
+    if (prev.isEmpty) return;
+    final stillInUse = <String>{};
+    for (final list in next.values) {
+      for (final item in list) {
+        if (item.localPath.isNotEmpty) {
+          stillInUse.add(item.localPath);
+        }
+      }
+    }
+    for (final list in prev.values) {
+      for (final item in list) {
+        if (item.localPath.isNotEmpty && !stillInUse.contains(item.localPath)) {
+          unawaited(deleteManagedUploadTempFile(item.localPath));
+        }
+      }
+    }
   }
 
   @override

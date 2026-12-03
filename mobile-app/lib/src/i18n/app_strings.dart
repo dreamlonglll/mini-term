@@ -82,6 +82,8 @@ class AppStrings {
   String get copied => isZh ? '已复制' : 'Copied';
   String get selectTextTitle => isZh ? '选择文本' : 'Select Text';
   String get copyAll => isZh ? '复制全文' : 'Copy all';
+  String get openLinkFailedCopied =>
+      isZh ? '无法直接打开链接，已复制到剪贴板' : 'Could not open link — copied to clipboard';
   String get settingsTitle => isZh ? '偏好设置' : 'Preferences';
   String get languageLabel => isZh ? '界面语言' : 'Language';
   String get themeLabel => isZh ? '外观主题' : 'Theme';
@@ -128,6 +130,12 @@ class AppStrings {
       isZh ? '桌面端尚未配置移动端 AI 启动器' : 'No AI launchers configured on desktop';
   String get startNoSupportedProjects =>
       isZh ? '没有可远程发起会话的本机项目' : 'No supported local projects available';
+  String get fabDisabledOffline =>
+      isZh ? '桌面端离线，暂时无法新建会话' : 'Desktop offline — cannot start session';
+  String get fabDisabledNoLaunchers =>
+      isZh ? '请先在桌面端配置移动端 AI 启动器' : 'Configure AI launchers on desktop first';
+  String get fabDisabledNoProjects =>
+      isZh ? '暂无支持远程新建会话的本机项目' : 'No supported local projects available';
   String startingBanner(String projectName) =>
       isZh ? '正在「$projectName」启动 AI 会话…' : 'Starting AI session in "$projectName"…';
 
@@ -249,10 +257,13 @@ class AppStrings {
   String get termConfirmLabel => isZh ? '快捷确认' : 'Confirm';
   String get termFontSmaller => isZh ? '缩小字号' : 'Smaller font';
   String get termFontLarger => isZh ? '放大字号' : 'Larger font';
+  String get termCopyTooltip => isZh ? '选择或复制终端文本' : 'Select or copy terminal text';
+  String get termCopyTitle => isZh ? '终端文本' : 'Terminal Text';
 
   // ── 历史会话（阶段 2） ──
   String get tabActive => isZh ? '活跃会话' : 'Active';
   String get tabHistory => isZh ? '历史记录' : 'History';
+  String get historyQuickEntry => isZh ? '历史' : 'History';
   String get historyTitle => isZh ? '历史会话' : 'History';
   String get historyProjectsEmpty => isZh ? '桌面端暂无项目' : 'No projects on desktop';
   String get historyProjectUnsupported => isZh ? '不支持远程历史' : 'Not supported';
@@ -361,5 +372,58 @@ class AppStrings {
       default:
         return isZh ? '桌面端写入失败' : 'Desktop write failed';
     }
+  }
+
+  /// 将 Rust Core 返回的英文解析/连接错误映射为当前语言文案，并保留必要的底层细节。
+  String localizeCoreError(String raw) {
+    var msg = raw.trim();
+    if (msg.startsWith('AnyhowException(') && msg.endsWith(')')) {
+      msg = msg.substring('AnyhowException('.length, msg.length - 1).trim();
+    }
+    if (msg.isEmpty) return msg;
+
+    if (msg == 'Relay URL is empty') {
+      return isZh ? '中转链接不能为空' : 'Relay URL is empty';
+    }
+    if (msg == 'Relay URL missing host') {
+      return isZh ? '中转链接缺少主机地址' : 'Relay URL is missing host';
+    }
+    if (msg.startsWith('Unsupported URL scheme:')) {
+      final detail = msg.substring('Unsupported URL scheme:'.length).trim();
+      return isZh
+          ? '不支持的链接协议：$detail（仅支持 http / https / ws / wss）'
+          : 'Unsupported URL scheme: $detail (use http, https, ws, or wss)';
+    }
+    if (msg.startsWith('Invalid URL:')) {
+      final detail = msg.substring('Invalid URL:'.length).trim();
+      return isZh ? '链接格式无效：$detail' : 'Invalid URL: $detail';
+    }
+    if (msg.startsWith('Pairing link missing #pair= code')) {
+      return isZh
+          ? '链接缺少 #pair= 配对码，且本机未保存该中转对应的桌面端凭证'
+          : 'Link is missing #pair= code and no saved desktop matches this relay';
+    }
+    if (msg == 'Connection timed out') {
+      return isZh ? '连接中转超时，请检查网络或中转地址' : 'Connection to relay timed out';
+    }
+    if (msg == 'Handshake timed out') {
+      return isZh ? '中转握手超时，请稍后重试' : 'Relay handshake timed out';
+    }
+    if (msg == 'Client stopped') {
+      return isZh ? '客户端已停止' : 'Client stopped';
+    }
+    if (msg.startsWith('Connection failed:')) {
+      final detail = msg.substring('Connection failed:'.length).trim();
+      return isZh ? '无法连接中转：$detail' : 'Connection failed: $detail';
+    }
+    if (msg.startsWith('WebSocket error:')) {
+      final detail = msg.substring('WebSocket error:'.length).trim();
+      return isZh ? '连接异常中断：$detail' : 'WebSocket error: $detail';
+    }
+    if (msg.startsWith('Send hello failed:')) {
+      final detail = msg.substring('Send hello failed:'.length).trim();
+      return isZh ? '发送握手消息失败：$detail' : 'Failed to send handshake: $detail';
+    }
+    return msg;
   }
 }

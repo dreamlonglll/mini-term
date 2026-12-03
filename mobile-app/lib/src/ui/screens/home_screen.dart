@@ -400,6 +400,10 @@ class _HomeScreenState extends State<HomeScreen> {
               child: _ProjectSessionCard(
                 project: leaf.project,
                 controller: widget.controller,
+                onOpenHistory: widget.controller.state.supportsHistory &&
+                        leaf.project.canStartSession
+                    ? () => _openProjectHistory(leaf.project)
+                    : null,
               ),
             ),
           );
@@ -421,11 +425,24 @@ class _HomeScreenState extends State<HomeScreen> {
         final showDesktopTrigger = st.savedDesktops.isNotEmpty || showMain;
         final offline = widget.controller.desktopOffline;
         final linkDown = widget.controller.linkDown;
+        final hasSupportedProjects =
+            st.projects.any((p) => p.canStartSession);
         final canStart = showMain &&
             !offline &&
             !linkDown &&
             st.launchers.isNotEmpty &&
+            hasSupportedProjects &&
             st.starting == null;
+        final String? fabDisabledHint = !showMain ||
+                canStart ||
+                linkDown ||
+                st.starting != null
+            ? null
+            : offline
+                ? s.fabDisabledOffline
+                : st.launchers.isEmpty
+                    ? s.fabDisabledNoLaunchers
+                    : s.fabDisabledNoProjects;
 
         return Scaffold(
           backgroundColor: c.bgBase,
@@ -472,23 +489,49 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? _buildMainView(context, c)
                   : _buildStatusView(context, c),
           floatingActionButton: showMain
-              ? FloatingActionButton.extended(
-                  onPressed: canStart
-                      ? () => showStartSessionSheet(
-                            context: context,
-                            controller: widget.controller,
-                          )
-                      : null,
-                  backgroundColor: canStart ? c.accent : c.bgElevated,
-                  foregroundColor: canStart ? Colors.white : c.textMuted,
-                  icon: st.starting != null
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.add_rounded),
-                  label: Text(s.startSessionFab),
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (fabDisabledHint != null)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.bgElevated,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: c.borderSubtle, width: 0.8),
+                        ),
+                        child: Text(
+                          fabDisabledHint,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    FloatingActionButton.extended(
+                      onPressed: canStart
+                          ? () => showStartSessionSheet(
+                                context: context,
+                                controller: widget.controller,
+                              )
+                          : null,
+                      backgroundColor: canStart ? c.accent : c.bgElevated,
+                      foregroundColor: canStart ? Colors.white : c.textMuted,
+                      icon: st.starting != null
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.add_rounded),
+                      label: Text(s.startSessionFab),
+                    ),
+                  ],
                 )
               : null,
         );
@@ -804,7 +847,9 @@ class _HomeScreenState extends State<HomeScreen> {
           Icons.sync_problem_rounded,
           c.attention,
           s.reconnecting,
-          st.lastError ?? st.currentRelayDisplay ?? '',
+          st.lastError != null
+              ? s.localizeCoreError(st.lastError!)
+              : (st.currentRelayDisplay ?? ''),
           true,
         ),
       UiPhase.revoked => (
@@ -825,7 +870,9 @@ class _HomeScreenState extends State<HomeScreen> {
           Icons.terminal_rounded,
           c.accent,
           s.appSubtitle,
-          st.lastError != null ? '${st.lastError}\n\n${s.scanHint}' : s.scanHint,
+          st.lastError != null
+              ? '${s.localizeCoreError(st.lastError!)}\n\n${s.scanHint}'
+              : s.scanHint,
           false,
         ),
     };
@@ -947,10 +994,12 @@ class _ProjectSessionCard extends StatelessWidget {
   const _ProjectSessionCard({
     required this.project,
     required this.controller,
+    this.onOpenHistory,
   });
 
   final UiProject project;
   final AppController controller;
+  final VoidCallback? onOpenHistory;
 
   @override
   Widget build(BuildContext context) {
@@ -958,6 +1007,7 @@ class _ProjectSessionCard extends StatelessWidget {
     final s = controller.strings;
     final linkDown = controller.linkDown;
     final offline = controller.desktopOffline;
+    final historyDisabled = linkDown || offline;
 
     return Container(
       decoration: BoxDecoration(
@@ -970,7 +1020,7 @@ class _ProjectSessionCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+            padding: const EdgeInsets.fromLTRB(14, 10, 8, 8),
             child: Row(
               children: [
                 Icon(Icons.folder_outlined, size: 16, color: c.textMuted),
@@ -987,6 +1037,47 @@ class _ProjectSessionCard extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (onOpenHistory != null)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: historyDisabled ? null : onOpenHistory,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.history_rounded,
+                            size: 14,
+                            color: historyDisabled
+                                ? c.textMuted.withValues(alpha: 0.45)
+                                : c.textSecondary,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            s.historyQuickEntry,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: historyDisabled
+                                  ? c.textMuted.withValues(alpha: 0.45)
+                                  : c.textSecondary,
+                            ),
+                          ),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 15,
+                            color: historyDisabled
+                                ? c.textMuted.withValues(alpha: 0.45)
+                                : c.textMuted,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),

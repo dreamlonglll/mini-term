@@ -171,3 +171,110 @@ int charCellWidth(int cp) {
   }
   return 1;
 }
+
+/// 双向锚定滚动切分结果：
+/// - `olderReversed` 挂在 `CustomScrollView.center` 上方（倒序向上生长，零跳动）；
+/// - `newer` 从 `center` 起向下正常顺序排列。
+class AnchoredRows {
+  const AnchoredRows({
+    required this.olderReversed,
+    required this.newer,
+    required this.anchorKey,
+  });
+
+  final List<UiMirrorRow> olderReversed;
+  final List<UiMirrorRow> newer;
+  final int? anchorKey;
+}
+
+/// 按锚点 key 将行列表拆为上方历史段（倒序）与下方主段（正序）。
+/// 若锚点缺失或已被整体替换（换绑快照），则以当前首行重新立锚。
+AnchoredRows splitRowsAroundAnchor(List<UiMirrorRow> rows, int? anchorKey) {
+  if (rows.isEmpty) {
+    return const AnchoredRows(
+      olderReversed: [],
+      newer: [],
+      anchorKey: null,
+    );
+  }
+  final anchorIdx =
+      anchorKey == null ? -1 : rows.indexWhere((r) => r.key == anchorKey);
+  if (anchorIdx < 0) {
+    return AnchoredRows(
+      olderReversed: const [],
+      newer: rows,
+      anchorKey: rows.first.key,
+    );
+  }
+  return AnchoredRows(
+    olderReversed: rows.sublist(0, anchorIdx).reversed.toList(growable: false),
+    newer: rows.sublist(anchorIdx),
+    anchorKey: anchorKey,
+  );
+}
+
+/// 判断文件是否属于可安全转 JPEG 压缩的图片类型（对齐 PWA `imageCompress.ts`：
+/// 仅处理 JPEG / PNG / WebP，不动 GIF / SVG / HEIC 及非图片文件）。
+bool isCompressibleImageFile(String name, String mime) {
+  final lowerMime = mime.trim().toLowerCase();
+  if (lowerMime == 'image/jpeg' ||
+      lowerMime == 'image/jpg' ||
+      lowerMime == 'image/png' ||
+      lowerMime == 'image/webp') {
+    return true;
+  }
+  if (lowerMime.isNotEmpty && lowerMime != 'application/octet-stream') {
+    return false;
+  }
+  final dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot == name.length - 1) return false;
+  final ext = name.substring(dot + 1).toLowerCase();
+  return ext == 'jpg' || ext == 'jpeg' || ext == 'png' || ext == 'webp';
+}
+
+/// 压缩为 JPEG 后同步调整文件名后缀（对齐 PWA `compressedFileName`）。
+String compressedJpegName(String name) {
+  final trimmed = name.trim();
+  if (trimmed.isEmpty) return 'image.jpg';
+  final dot = trimmed.lastIndexOf('.');
+  if (dot <= 0) return '$trimmed.jpg';
+  final ext = trimmed.substring(dot + 1).toLowerCase();
+  if (ext == 'jpg' || ext == 'jpeg') return trimmed;
+  return '${trimmed.substring(0, dot)}.jpg';
+}
+
+/// 将终端画面快照拼接为可复制/选词的纯文本（重排模式合并软换行，网格模式保留原行）。
+String terminalScreenToPlainText(
+  UiTerminalScreen screen, {
+  required bool reflow,
+}) {
+  final rawLines = <String>[];
+  if (reflow) {
+    final buf = StringBuffer();
+    for (var i = 0; i < screen.lines.length; i++) {
+      final line = screen.lines[i];
+      if (i > 0 && !line.wrapped) {
+        rawLines.add(buf.toString().trimRight());
+        buf.clear();
+      }
+      for (final span in line.spans) {
+        buf.write(span.text);
+      }
+    }
+    if (screen.lines.isNotEmpty) {
+      rawLines.add(buf.toString().trimRight());
+    }
+  } else {
+    for (final line in screen.lines) {
+      final buf = StringBuffer();
+      for (final span in line.spans) {
+        buf.write(span.text);
+      }
+      rawLines.add(buf.toString().trimRight());
+    }
+  }
+  while (rawLines.isNotEmpty && rawLines.last.isEmpty) {
+    rawLines.removeLast();
+  }
+  return rawLines.join('\n');
+}

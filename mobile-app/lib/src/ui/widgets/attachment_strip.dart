@@ -7,9 +7,43 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../i18n/app_strings.dart';
 import '../../rust/api/types.dart';
+import '../../services/native_bridge.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/input_assist.dart';
+
+Directory _uploadTempDir() => Directory(
+      '${Directory.systemTemp.path}${Platform.pathSeparator}mt_uploads',
+    );
+
+/// 应用启动时清理上次遗留的 SAF 拷贝与图片压缩临时文件，避免缓存目录无限增长。
+Future<void> cleanupStaleUploadTempFiles() async {
+  try {
+    final dir = _uploadTempDir();
+    if (!await dir.exists()) return;
+    await for (final entity in dir.list(followLinks: false)) {
+      try {
+        await entity.delete(recursive: true);
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+/// 仅当路径严格位于本应用托管的 `mt_uploads` 临时目录内时删除该副本（绝不误删用户原文件）。
+Future<void> deleteManagedUploadTempFile(String localPath) async {
+  if (localPath.isEmpty) return;
+  try {
+    final dirPath = _uploadTempDir().absolute.path;
+    final prefix = dirPath.endsWith(Platform.pathSeparator)
+        ? dirPath
+        : '$dirPath${Platform.pathSeparator}';
+    final target = File(localPath).absolute;
+    if (!target.path.startsWith(prefix)) return;
+    if (await target.exists()) {
+      await target.delete();
+    }
+  } catch (_) {}
+}
 
 /// 底部弹出附件来源选择抽屉：拍照 / 从相册选图 / 选择任意文件。
 ///
@@ -128,13 +162,40 @@ Future<List<UiUploadFileInput>> _pickForSource(_AttachSource source) async {
       if (picked.isEmpty) return const [];
       final out = <UiUploadFileInput>[];
       for (final file in picked) {
-        final localPath = await _materializeXFile(file);
-        if (localPath == null) continue;
+        final materialized = await _materializeXFile(file);
+        if (materialized == null) continue;
+        final origName = file.name.isNotEmpty ? file.name : 'file';
+        final origMime = file.mimeType ?? '';
+        var finalPath = materialized;
+        var finalName = origName;
+        var finalMime = origMime;
+
+        // 对通过系统文件选择器选中的 JPEG/PNG/WebP 图片也执行与拍照/相册一致的按需压缩
+        if (isCompressibleImageFile(origName, origMime)) {
+          final tmpDir = _uploadTempDir();
+          if (!await tmpDir.exists()) {
+            await tmpDir.create(recursive: true);
+          }
+          final stamp = DateTime.now().microsecondsSinceEpoch;
+          final compressedPath =
+              '${tmpDir.path}${Platform.pathSeparator}cmp_$stamp.jpg';
+          final compressed = await NativeBridge.compressImageFile(
+            inputPath: materialized,
+            outputPath: compressedPath,
+          );
+          if (compressed) {
+            await deleteManagedUploadTempFile(materialized);
+            finalPath = compressedPath;
+            finalName = compressedJpegName(origName);
+            finalMime = 'image/jpeg';
+          }
+        }
+
         out.add(
           UiUploadFileInput(
-            localPath: localPath,
-            name: file.name.isNotEmpty ? file.name : 'file',
-            mime: file.mimeType ?? '',
+            localPath: finalPath,
+            name: finalName,
+            mime: finalMime,
           ),
         );
       }
@@ -151,9 +212,7 @@ Future<String?> _materializeXFile(XFile file) async {
       await File(direct).exists()) {
     return direct;
   }
-  final tmpDir = Directory(
-    '${Directory.systemTemp.path}${Platform.pathSeparator}mt_uploads',
-  );
+  final tmpDir = _uploadTempDir();
   if (!await tmpDir.exists()) {
     await tmpDir.create(recursive: true);
   }

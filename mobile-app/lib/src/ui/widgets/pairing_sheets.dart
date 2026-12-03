@@ -57,7 +57,7 @@ class _PastePairingLinkSheetState extends State<_PastePairingLinkSheet> {
     } catch (e) {
       setState(() {
         _parsed = null;
-        _error = e.toString().replaceFirst('AnyhowException(', '').replaceFirst(RegExp(r'\)$'), '');
+        _error = widget.controller.strings.localizeCoreError(e.toString());
       });
     }
   }
@@ -86,7 +86,7 @@ class _PastePairingLinkSheetState extends State<_PastePairingLinkSheet> {
       if (!mounted) return;
       setState(() {
         _submitting = false;
-        _error = e.toString();
+        _error = widget.controller.strings.localizeCoreError(e.toString());
       });
     }
   }
@@ -279,7 +279,10 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
         _handled = false;
         await _scanner.start();
         if (mounted) {
-          setState(() => _scanFeedback = e.toString());
+          setState(
+            () => _scanFeedback =
+                widget.controller.strings.localizeCoreError(e.toString()),
+          );
         }
       }
       return;

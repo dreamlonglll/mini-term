@@ -8,8 +8,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use mt_mobile_core::api::types::{
-    UiAttachmentState, UiMirrorRowKind, UiMirrorViewMode, UiPhase, UiReceiptKind, UiState,
-    UiTerminalKey, UiUploadFileInput,
+    UiAssistFailReason, UiAttachmentState, UiMirrorRowKind, UiMirrorViewMode, UiPhase,
+    UiReceiptKind, UiState, UiTerminalKey, UiUploadFileInput,
 };
 use mt_mobile_core::MobileClientCore;
 use mt_relay_protocol::{
@@ -934,4 +934,198 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
             .as_deref(),
         Some("pane-resumed")
     );
+}
+
+#[tokio::test]
+async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_snapshot() {
+    let addr = spawn_relay().await;
+    let base_http = format!("http://{addr}");
+    let desktop_ws_url = format!("ws://{addr}/ws/desktop");
+    let (mut desktop_ws, _) = tokio_tungstenite::connect_async(&desktop_ws_url)
+        .await
+        .expect("desktop connect failed");
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            desktop_key: DESKTOP_KEY.into(),
+            desktop_id: Some("desk-s2-edge".into()),
+            desktop_name: Some("Edge Desktop".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::HelloAck { .. }
+    ));
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::PairingUpdate { paired: false }
+    ));
+
+    send_desktop(&mut desktop_ws, &DesktopToRelay::RequestPairingCode).await;
+    let code = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::PairingCode { code } => code,
+        other => panic!("expected PairingCode, got {other:?}"),
+    };
+
+    let client = MobileClientCore::new();
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+    client.set_listener(Box::new(move |st| {
+        let _ = state_tx.send(st);
+    }));
+    client.bootstrap(vec![], None);
+    client
+        .pair_with_link(format!("{base_http}/?desktop=desk-s2-edge#pair={code}"))
+        .await
+        .expect("pair link should parse");
+
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::PairingUpdate { paired: true }
+    ));
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SessionsSnapshotRequest
+    ));
+
+    let project = MobileProject {
+        project_id: "proj-edge".into(),
+        name: "edge".into(),
+        can_start_session: true,
+        group_path: vec![],
+        panes: vec![MobilePane {
+            pane_id: "pane-edge".into(),
+            title: "Claude".into(),
+            status: "ai-idle".into(),
+            needs_attention: false,
+        }],
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionsSnapshot {
+            projects: vec![project.clone()],
+            launchers: vec![],
+            supports_history: true,
+            supports_terminal_view: true,
+            supports_input_assist: true,
+            supports_attachments: true,
+        },
+    )
+    .await;
+    let _ = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.supports_terminal_view && s.supports_input_assist
+    })
+    .await;
+
+    // 打开镜像、切终端视图，并触发技能补全但不回复（模拟断线时在途）
+    client.open_mirror("pane-edge".into(), "Claude".into());
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribePane { pane_id } if pane_id == "pane-edge"
+    ));
+    client.set_mirror_view_mode(UiMirrorViewMode::Terminal);
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribeTerminal { pane_id } if pane_id == "pane-edge"
+    ));
+    client.request_project_skills("pane-edge".into(), false);
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::RequestProjectSkills { pane_id, .. } if pane_id == "pane-edge"
+    ));
+    let _ = wait_state(&mut state_rx, |s| {
+        s.assist.skills.as_ref().is_some_and(|sk| sk.loading)
+            && s.mirror
+                .as_ref()
+                .is_some_and(|m| m.view_mode == UiMirrorViewMode::Terminal)
+    })
+    .await;
+
+    // 主动断开重连（teardown_connection(true)）：在途补全必须立刻收敛，不能永远卡在 loading=true
+    client.refresh_sessions();
+    let lost_state = wait_state(&mut state_rx, |s| {
+        s.assist
+            .skills
+            .as_ref()
+            .is_some_and(|sk| !sk.loading && sk.error == Some(UiAssistFailReason::DesktopOffline))
+    })
+    .await;
+    assert!(!lost_state.assist.skills.as_ref().unwrap().loaded);
+
+    // 消费旧连接退订并等到新连接发来的 SessionsSnapshotRequest
+    loop {
+        match recv_desktop(&mut desktop_ws).await {
+            RelayToDesktop::SessionsSnapshotRequest => break,
+            RelayToDesktop::UnsubscribePane { .. }
+            | RelayToDesktop::UnsubscribeTerminal { .. } => continue,
+            other => panic!("unexpected message during reconnect: {other:?}"),
+        }
+    }
+
+    // 重连后下发 supports_terminal_view=false 的快照：应自动回退回 Chat 视图且不发 SubscribeTerminal
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionsSnapshot {
+            projects: vec![project],
+            launchers: vec![],
+            supports_history: false,
+            supports_terminal_view: false,
+            supports_input_assist: true,
+            supports_attachments: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribePane { pane_id } if pane_id == "pane-edge"
+    ));
+
+    let recovered = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected
+            && !s.supports_terminal_view
+            && s.mirror
+                .as_ref()
+                .is_some_and(|m| m.view_mode == UiMirrorViewMode::Chat)
+    })
+    .await;
+    assert!(recovered.mirror.as_ref().unwrap().terminal_screen.is_none());
+
+    // 再次请求技能补全（force=false）：此前断线已收敛，本次必须正常重发而非被 loading=true 挡住
+    client.request_project_skills("pane-edge".into(), false);
+    let skill_req = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::RequestProjectSkills {
+            request_id,
+            pane_id,
+        } => {
+            assert_eq!(pane_id, "pane-edge");
+            request_id
+        }
+        other => panic!("expected re-fetched RequestProjectSkills, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::ProjectSkills {
+            request_id: skill_req,
+            pane_id: "pane-edge".into(),
+            ok: true,
+            prefix: "/".into(),
+            skills: vec![MobileSkillItem {
+                name: "review".into(),
+                description: "Review PR".into(),
+                source: "project".into(),
+            }],
+            reason: None,
+        },
+    )
+    .await;
+    let skills_ok = wait_state(&mut state_rx, |s| {
+        s.assist
+            .skills
+            .as_ref()
+            .is_some_and(|sk| sk.loaded && !sk.loading && sk.skills.len() == 1)
+    })
+    .await;
+    assert_eq!(skills_ok.assist.skills.as_ref().unwrap().skills[0].name, "review");
 }

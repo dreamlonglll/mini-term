@@ -1,9 +1,11 @@
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../rust/api/types.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
+import '../../utils/input_assist.dart';
 import '../widgets/mirror_widgets.dart';
 
 /// 历史会话只读预览页：复用对话渲染组件、支持顶部加载更早历史与底部一键续接对话。
@@ -22,7 +24,9 @@ class HistoryPreviewScreen extends StatefulWidget {
 class _HistoryPreviewScreenState extends State<HistoryPreviewScreen> {
   final _scrollController = ScrollController();
   final Set<int> _expandedToolGroups = {};
+  final GlobalKey _centerKey = GlobalKey();
   UiHistoryPreviewState? _cachedPreview;
+  int? _anchorRowKey;
   bool _scrolledInitial = false;
   bool _popped = false;
 
@@ -30,6 +34,7 @@ class _HistoryPreviewScreenState extends State<HistoryPreviewScreen> {
   void initState() {
     super.initState();
     _cachedPreview = widget.controller.state.historyPreview;
+    _scrollController.addListener(_onScroll);
     widget.controller.addListener(_onUpdate);
     _maybeInitialScroll();
   }
@@ -37,17 +42,39 @@ class _HistoryPreviewScreenState extends State<HistoryPreviewScreen> {
   @override
   void dispose() {
     widget.controller.removeListener(_onUpdate);
+    _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scrolledInitial || !_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.userScrollDirection != ScrollDirection.reverse &&
+        pos.pixels <= pos.minScrollExtent + 48) {
+      final preview = widget.controller.state.historyPreview;
+      if (preview != null &&
+          preview.hasMore &&
+          !preview.loadingOlder &&
+          preview.rows.isNotEmpty &&
+          !widget.controller.desktopOffline &&
+          !widget.controller.linkDown) {
+        widget.controller.loadOlderHistoryPreview();
+      }
+    }
   }
 
   void _maybeInitialScroll() {
     final preview = widget.controller.state.historyPreview;
     if (preview != null && preview.loaded && !_scrolledInitial) {
-      _scrolledInitial = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_scrollController.hasClients) return;
-        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+        final pos = _scrollController.position;
+        final target = (pos.maxScrollExtent <= 0 && pos.minScrollExtent < 0)
+            ? pos.minScrollExtent
+            : pos.maxScrollExtent;
+        _scrollController.jumpTo(target);
+        _scrolledInitial = true;
       });
     }
   }
@@ -288,53 +315,14 @@ class _HistoryPreviewScreenState extends State<HistoryPreviewScreen> {
                                     ),
                                   ),
                                 )
-                              : ListView.builder(
-                                  controller: _scrollController,
-                                  padding: const EdgeInsets.fromLTRB(
-                                    14,
-                                    12,
-                                    14,
-                                    20,
-                                  ),
-                                  itemCount: preview.rows.length +
-                                      (preview.hasMore ? 1 : 0),
-                                  itemBuilder: (context, index) {
-                                    if (preview.hasMore && index == 0) {
-                                      return Padding(
-                                        padding:
-                                            const EdgeInsets.only(bottom: 10),
-                                        child: Center(
-                                          child: OutlinedButton.icon(
-                                            onPressed: preview.loadingOlder ||
-                                                    cannotRequest
-                                                ? null
-                                                : widget.controller
-                                                    .loadOlderHistoryPreview,
-                                            icon: preview.loadingOlder
-                                                ? const SizedBox(
-                                                    width: 14,
-                                                    height: 14,
-                                                    child:
-                                                        CircularProgressIndicator(
-                                                      strokeWidth: 2,
-                                                    ),
-                                                  )
-                                                : const Icon(
-                                                    Icons.history_rounded,
-                                                    size: 16,
-                                                  ),
-                                            label: Text(
-                                              preview.loadingOlder
-                                                  ? s.loadingOlder
-                                                  : s.loadOlder,
-                                            ),
-                                          ),
-                                        ),
-                                      );
-                                    }
+                              : () {
+                                  final anchored = splitRowsAroundAnchor(
+                                    preview.rows,
+                                    _anchorRowKey,
+                                  );
+                                  _anchorRowKey = anchored.anchorKey;
 
-                                    final row = preview.rows[
-                                        index - (preview.hasMore ? 1 : 0)];
+                                  Widget buildRow(UiMirrorRow row) {
                                     return KeyedSubtree(
                                       key: ValueKey(row.key),
                                       child: switch (row.kind) {
@@ -373,8 +361,89 @@ class _HistoryPreviewScreenState extends State<HistoryPreviewScreen> {
                                           ),
                                       },
                                     );
-                                  },
-                                ),
+                                  }
+
+                                  return CustomScrollView(
+                                    controller: _scrollController,
+                                    center: _centerKey,
+                                    slivers: [
+                                      if (preview.hasMore)
+                                        SliverPadding(
+                                          padding: const EdgeInsets.fromLTRB(
+                                            14,
+                                            12,
+                                            14,
+                                            10,
+                                          ),
+                                          sliver: SliverToBoxAdapter(
+                                            child: Center(
+                                              child: OutlinedButton.icon(
+                                                onPressed:
+                                                    preview.loadingOlder ||
+                                                            cannotRequest
+                                                        ? null
+                                                        : widget.controller
+                                                            .loadOlderHistoryPreview,
+                                                icon: preview.loadingOlder
+                                                    ? const SizedBox(
+                                                        width: 14,
+                                                        height: 14,
+                                                        child:
+                                                            CircularProgressIndicator(
+                                                          strokeWidth: 2,
+                                                        ),
+                                                      )
+                                                    : const Icon(
+                                                        Icons.history_rounded,
+                                                        size: 16,
+                                                      ),
+                                                label: Text(
+                                                  preview.loadingOlder
+                                                      ? s.loadingOlder
+                                                      : s.loadOlder,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (anchored.olderReversed.isNotEmpty)
+                                        SliverPadding(
+                                          padding: EdgeInsets.fromLTRB(
+                                            14,
+                                            preview.hasMore ? 0 : 12,
+                                            14,
+                                            0,
+                                          ),
+                                          sliver: SliverList.builder(
+                                            itemCount:
+                                                anchored.olderReversed.length,
+                                            itemBuilder: (_, idx) => buildRow(
+                                              anchored.olderReversed[idx],
+                                            ),
+                                          ),
+                                        ),
+                                      SliverPadding(
+                                        key: _centerKey,
+                                        padding: EdgeInsets.fromLTRB(
+                                          14,
+                                          (preview.hasMore ||
+                                                  anchored.olderReversed
+                                                      .isNotEmpty)
+                                              ? 0
+                                              : 12,
+                                          14,
+                                          20,
+                                        ),
+                                        sliver: SliverList.builder(
+                                          itemCount: anchored.newer.length,
+                                          itemBuilder: (_, idx) => buildRow(
+                                            anchored.newer[idx],
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  );
+                                }(),
                 ),
                 // 底部继续对话操作栏
                 Container(

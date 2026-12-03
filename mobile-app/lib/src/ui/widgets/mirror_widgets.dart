@@ -5,6 +5,7 @@ import 'package:markdown/markdown.dart' as md;
 
 import '../../i18n/app_strings.dart';
 import '../../rust/api/types.dart';
+import '../../services/native_bridge.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/project_tree.dart';
 
@@ -156,10 +157,14 @@ class MirrorMessageCard extends StatefulWidget {
     super.key,
     required this.message,
     required this.strings,
+    this.onTapLink,
   });
 
   final UiMirrorMessage message;
   final AppStrings strings;
+
+  /// 可选链接打开回调（测试或自定义覆盖）；缺省调用原生浏览器并失败兜底复制。
+  final Future<bool> Function(String url)? onTapLink;
 
   @override
   State<MirrorMessageCard> createState() => _MirrorMessageCardState();
@@ -189,6 +194,26 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
         SnackBar(
           duration: const Duration(milliseconds: 1400),
           content: Text(widget.strings.copied),
+        ),
+      );
+  }
+
+  Future<void> _handleLinkTap(BuildContext context, String? href) async {
+    final target = href?.trim() ?? '';
+    if (target.isEmpty || target.startsWith('#')) return;
+    HapticFeedback.selectionClick();
+    final opened = widget.onTapLink != null
+        ? await widget.onTapLink!(target)
+        : await NativeBridge.openExternalUrl(target);
+    if (opened || !context.mounted) return;
+    await Clipboard.setData(ClipboardData(text: target));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(milliseconds: 2200),
+          content: Text(widget.strings.openLinkFailedCopied),
         ),
       );
   }
@@ -335,6 +360,7 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
                   data: msg.content,
                   selectable: false,
                   extensionSet: md.ExtensionSet.gitHubFlavored,
+                  onTapLink: (_, href, _) => _handleLinkTap(context, href),
                   builders: {
                     'code': _CodeBlockBuilder(colors: c, strings: s),
                   },
@@ -343,6 +369,11 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
                       fontSize: 14.5,
                       height: 1.56,
                       color: c.textPrimary,
+                    ),
+                    a: TextStyle(
+                      color: c.accent,
+                      decoration: TextDecoration.underline,
+                      decorationColor: c.accent.withValues(alpha: 0.7),
                     ),
                     h1: TextStyle(
                       fontSize: 18,
@@ -387,6 +418,10 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
                     ),
                     tableBorder:
                         TableBorder.all(color: c.borderSubtle, width: 0.7),
+                    tableColumnWidth: const IntrinsicColumnWidth(),
+                    tableHeadCellsDecoration: BoxDecoration(
+                      color: c.bgElevated.withValues(alpha: 0.75),
+                    ),
                     tableHead: TextStyle(
                       fontWeight: FontWeight.w600,
                       color: c.textPrimary,
@@ -394,7 +429,7 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
                     ),
                     tableBody: TextStyle(color: c.textPrimary, fontSize: 13),
                     tableCellsPadding: const EdgeInsets.symmetric(
-                      horizontal: 8,
+                      horizontal: 10,
                       vertical: 6,
                     ),
                   ),

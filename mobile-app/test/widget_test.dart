@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mini_term_mobile/src/i18n/app_strings.dart';
 import 'package:mini_term_mobile/src/rust/api/types.dart';
+import 'package:mini_term_mobile/src/services/native_bridge.dart';
 import 'package:mini_term_mobile/src/theme/app_theme.dart';
 import 'package:mini_term_mobile/src/ui/widgets/assist_popover.dart';
 import 'package:mini_term_mobile/src/ui/widgets/attachment_strip.dart';
@@ -454,6 +457,222 @@ void main() {
       await tester.tap(find.byIcon(Icons.close_rounded));
       await tester.pump();
       expect(removed, 'att-1');
+    });
+
+    test('splitRowsAroundAnchor keeps older reversed above anchor and resets on rebind', () {
+      UiMirrorRow makeRow(int key) => UiMirrorRow(
+            key: key,
+            kind: UiMirrorRowKind.message,
+            message: UiMirrorMessage(
+              seq: key,
+              source: 'assistant',
+              content: 'msg-$key',
+              timestamp: '',
+              questions: const [],
+              labels: const [],
+            ),
+            questionActive: false,
+            questionAnswered: false,
+            answeredLabels: const [],
+            tools: const [],
+          );
+
+      final initial = splitRowsAroundAnchor([makeRow(10), makeRow(11)], null);
+      expect(initial.anchorKey, 10);
+      expect(initial.olderReversed, isEmpty);
+      expect(initial.newer.map((r) => r.key).toList(), [10, 11]);
+
+      final prepended = splitRowsAroundAnchor(
+        [makeRow(7), makeRow(8), makeRow(9), makeRow(10), makeRow(11), makeRow(12)],
+        initial.anchorKey,
+      );
+      expect(prepended.anchorKey, 10);
+      expect(prepended.olderReversed.map((r) => r.key).toList(), [9, 8, 7]);
+      expect(prepended.newer.map((r) => r.key).toList(), [10, 11, 12]);
+
+      final rebound = splitRowsAroundAnchor([makeRow(100), makeRow(101)], 10);
+      expect(rebound.anchorKey, 100);
+      expect(rebound.olderReversed, isEmpty);
+      expect(rebound.newer.map((r) => r.key).toList(), [100, 101]);
+    });
+
+    test('image compression helpers, url whitelist, terminal plain text and localized errors', () {
+      expect(isCompressibleImageFile('shot.png', 'image/png'), isTrue);
+      expect(isCompressibleImageFile('photo.WEBP', ''), isTrue);
+      expect(isCompressibleImageFile('anim.gif', 'image/gif'), isFalse);
+      expect(isCompressibleImageFile('doc.pdf', 'application/pdf'), isFalse);
+      expect(compressedJpegName('screen.png'), 'screen.jpg');
+      expect(compressedJpegName('photo.jpeg'), 'photo.jpeg');
+
+      expect(NativeBridge.isAllowedExternalUrl('https://example.com/a'), isTrue);
+      expect(NativeBridge.isAllowedExternalUrl('mailto:dev@example.com'), isTrue);
+      expect(NativeBridge.isAllowedExternalUrl('javascript:alert(1)'), isFalse);
+      expect(NativeBridge.isAllowedExternalUrl('file:///etc/passwd'), isFalse);
+
+      const screen = UiTerminalScreen(
+        cols: 40,
+        rows: 5,
+        cursorRow: 1,
+        cursorCol: 0,
+        cursorVisible: true,
+        altScreen: false,
+        lines: [
+          UiTerminalLine(
+            spans: [UiTerminalSpan(text: 'hello ', bold: false, dim: false, inverse: false)],
+            wrapped: false,
+          ),
+          UiTerminalLine(
+            spans: [UiTerminalSpan(text: 'world   ', bold: false, dim: false, inverse: false)],
+            wrapped: true,
+          ),
+          UiTerminalLine(
+            spans: [UiTerminalSpan(text: 'next line', bold: false, dim: false, inverse: false)],
+            wrapped: false,
+          ),
+          UiTerminalLine(spans: [], wrapped: false),
+        ],
+      );
+      expect(terminalScreenToPlainText(screen, reflow: true), 'hello world\nnext line');
+      expect(terminalScreenToPlainText(screen, reflow: false), 'hello\nworld\nnext line');
+
+      const zh = AppStrings(AppLang.zh);
+      expect(
+        zh.localizeCoreError('AnyhowException(Relay URL is empty)'),
+        '中转链接不能为空',
+      );
+      expect(
+        zh.localizeCoreError('Unsupported URL scheme: ftp'),
+        contains('ftp'),
+      );
+      expect(
+        zh.localizeCoreError('Connection timed out'),
+        contains('超时'),
+      );
+    });
+
+    test('deleteManagedUploadTempFile only deletes files inside mt_uploads', () async {
+      final managedDir = Directory(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}mt_uploads',
+      );
+      await managedDir.create(recursive: true);
+      final managedFile = File(
+        '${managedDir.path}${Platform.pathSeparator}test_cleanup_${DateTime.now().microsecondsSinceEpoch}.tmp',
+      );
+      await managedFile.writeAsString('temp');
+
+      final externalFile = File(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}mt_outside_${DateTime.now().microsecondsSinceEpoch}.tmp',
+      );
+      await externalFile.writeAsString('keep');
+
+      try {
+        await deleteManagedUploadTempFile(managedFile.path);
+        await deleteManagedUploadTempFile(externalFile.path);
+        expect(await managedFile.exists(), isFalse);
+        expect(await externalFile.exists(), isTrue);
+      } finally {
+        if (await externalFile.exists()) {
+          await externalFile.delete();
+        }
+      }
+    });
+
+    testWidgets('MirrorMessageCard opens Markdown links and wraps wide GFM tables in horizontal scroll',
+        (tester) async {
+      String? tappedUrl;
+      const msg = UiMirrorMessage(
+        seq: 1,
+        source: 'assistant',
+        content:
+            'Visit [mini-term](https://example.com/docs)\n\n'
+            '| Column A | Column B | Column C | Column D |\n'
+            '| --- | --- | --- | --- |\n'
+            '| alpha-123456 | beta-123456 | gamma-123456 | delta-123456 |',
+        timestamp: '',
+        questions: [],
+        labels: [],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(Brightness.dark),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: MirrorMessageCard(
+                message: msg,
+                strings: const AppStrings(AppLang.zh),
+                onTapLink: (url) async {
+                  tappedUrl = url;
+                  return true;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // GFM 表格走 IntrinsicColumnWidth，自动包在横向 SingleChildScrollView 中
+      final horizontalScrollers = tester
+          .widgetList<SingleChildScrollView>(find.byType(SingleChildScrollView))
+          .where((w) => w.scrollDirection == Axis.horizontal)
+          .toList();
+      expect(horizontalScrollers, isNotEmpty);
+
+      // 触发 Markdown 链接回调
+      await tester.tap(find.textContaining('mini-term'));
+      await tester.pump();
+      expect(tappedUrl, 'https://example.com/docs');
+    });
+
+    testWidgets('anchored CustomScrollView preserves reading position when older rows are prepended',
+        (tester) async {
+      final centerKey = GlobalKey();
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+
+      Widget buildAnchoredList(List<int> olderReversed, List<int> newer) {
+        return MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              height: 300,
+              child: CustomScrollView(
+                controller: controller,
+                center: centerKey,
+                slivers: [
+                  if (olderReversed.isNotEmpty)
+                    SliverList.builder(
+                      itemCount: olderReversed.length,
+                      itemBuilder: (_, i) => SizedBox(
+                        height: 80,
+                        child: Text('row-${olderReversed[i]}'),
+                      ),
+                    ),
+                  SliverList.builder(
+                    key: centerKey,
+                    itemCount: newer.length,
+                    itemBuilder: (_, i) => SizedBox(
+                      height: 80,
+                      child: Text('row-${newer[i]}'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildAnchoredList(const [], const [10, 11, 12, 13, 14]));
+      final beforeY = tester.getTopLeft(find.text('row-10')).dy;
+
+      // 在锚点之上插入 4 条更早消息：row-10 的屏幕纵坐标应纹丝不动（0px 跳动）
+      await tester.pumpWidget(
+        buildAnchoredList(const [9, 8, 7, 6], const [10, 11, 12, 13, 14]),
+      );
+      await tester.pump();
+      final afterY = tester.getTopLeft(find.text('row-10')).dy;
+      expect(afterY, beforeY);
+      expect(controller.position.minScrollExtent, lessThan(0));
     });
   });
 }

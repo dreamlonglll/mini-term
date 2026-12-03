@@ -586,6 +586,23 @@ impl ActorState {
         self.skills_assist = None;
     }
 
+    fn fail_pending_assist_offline(&mut self) {
+        if let Some(files) = &mut self.files_assist {
+            if files.loading {
+                files.request_id = None;
+                files.loading = false;
+                files.error = Some(UiAssistFailReason::DesktopOffline);
+            }
+        }
+        if let Some(skills) = &mut self.skills_assist {
+            if skills.loading {
+                skills.request_id = None;
+                skills.loading = false;
+                skills.error = Some(UiAssistFailReason::DesktopOffline);
+            }
+        }
+    }
+
     fn fail_pending_offline(&mut self) {
         if let Some(list) = &mut self.history_list {
             if list.loading {
@@ -601,20 +618,7 @@ impl ActorState {
                 preview.error = Some(UiHistoryFailReason::DesktopOffline);
             }
         }
-        if let Some(files) = &mut self.files_assist {
-            if files.loading {
-                files.request_id = None;
-                files.loading = false;
-                files.error = Some(UiAssistFailReason::DesktopOffline);
-            }
-        }
-        if let Some(skills) = &mut self.skills_assist {
-            if skills.loading {
-                skills.request_id = None;
-                skills.loading = false;
-                skills.error = Some(UiAssistFailReason::DesktopOffline);
-            }
-        }
+        self.fail_pending_assist_offline();
     }
 
     fn resync_pending_history(&self) {
@@ -658,6 +662,7 @@ impl ActorState {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
                     mirror.pending_terminal_key_ids.clear();
                 }
+                self.fail_pending_assist_offline();
                 self.uploads.on_link_lost();
             }
         }
@@ -1071,6 +1076,17 @@ impl ActorState {
                 self.supports_input_assist = supports_input_assist;
                 self.supports_attachments = supports_attachments;
 
+                // 若重连到了不支持终端视图的旧桌面端，自动回退回对话视图，避免退出时误发退订。
+                if !self.supports_terminal_view {
+                    if let Some(mirror) = &mut self.mirror {
+                        if mirror.view_mode == UiMirrorViewMode::Terminal {
+                            mirror.view_mode = UiMirrorViewMode::Chat;
+                            mirror.terminal_screen = None;
+                            mirror.terminal_loaded = false;
+                        }
+                    }
+                }
+
                 // 重连恢复后桌面端的订阅已清空，重订阅当前打开的未关闭镜像（及终端视图）。
                 if let Some(mirror) = &self.mirror {
                     if !mirror.closed {
@@ -1475,7 +1491,7 @@ impl ActorState {
             if prev.pane_id == pane_id && !prev.closed {
                 return;
             }
-            if prev.view_mode == UiMirrorViewMode::Terminal {
+            if prev.view_mode == UiMirrorViewMode::Terminal && self.supports_terminal_view {
                 self.send_ws(MobileToRelay::UnsubscribeTerminal {
                     pane_id: prev.pane_id.clone(),
                 });
@@ -1740,7 +1756,9 @@ impl ActorState {
             ActorCmd::CloseMirror => {
                 if let Some(prev) = self.mirror.take() {
                     if self.phase == UiPhase::Connected {
-                        if prev.view_mode == UiMirrorViewMode::Terminal {
+                        if prev.view_mode == UiMirrorViewMode::Terminal
+                            && self.supports_terminal_view
+                        {
                             self.send_ws(MobileToRelay::UnsubscribeTerminal {
                                 pane_id: prev.pane_id.clone(),
                             });
@@ -2303,6 +2321,7 @@ impl ActorState {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
                     mirror.pending_terminal_key_ids.clear();
                 }
+                self.fail_pending_assist_offline();
                 self.uploads.on_link_lost();
                 if let Some(err) = error {
                     self.last_error = Some(err);

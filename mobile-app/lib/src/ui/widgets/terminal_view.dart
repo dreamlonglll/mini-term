@@ -308,6 +308,91 @@ class _TerminalViewWidgetState extends State<TerminalViewWidget> {
     });
   }
 
+  Future<void> _openCopySheet(UiTerminalScreen screen, TermRenderMode mode) {
+    final c = context.appColors;
+    final s = widget.controller.strings;
+    final plain = terminalScreenToPlainText(
+      screen,
+      reflow: mode == TermRenderMode.reflow,
+    );
+    HapticFeedback.lightImpact();
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.78,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      s.termCopyTitle,
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: () async {
+                        await Clipboard.setData(ClipboardData(text: plain));
+                        HapticFeedback.lightImpact();
+                        if (!ctx.mounted) return;
+                        Navigator.of(ctx).pop();
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            SnackBar(
+                              duration: const Duration(milliseconds: 1400),
+                              content: Text(s.copied),
+                            ),
+                          );
+                      },
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: Text(s.copyAll),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: c.termBg,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: c.borderSubtle),
+                    ),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        plain.isEmpty ? s.termEmpty : plain,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 12.5,
+                          height: 1.45,
+                          color: c.termFg,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildKeyChip(_QuickKeyDef def, bool disabled, AppColors c) {
     final flashed = _flashedKey == def.key;
     final (Color bg, Color fg, Color border) = switch (def.emphasis) {
@@ -516,6 +601,36 @@ class _TerminalViewWidgetState extends State<TerminalViewWidget> {
                 enabled: fontSize < LocalStorageService.maxTermFontSize,
                 onTap: () => widget.controller.stepTermFontSize(1),
               ),
+              const SizedBox(width: 4),
+              Tooltip(
+                message: s.termCopyTooltip,
+                child: Material(
+                  color: c.bgElevated,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                    side: BorderSide(color: c.borderSubtle, width: 0.8),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: screen == null || screen.lines.isEmpty
+                        ? null
+                        : () => _openCopySheet(screen, mode),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 5,
+                      ),
+                      child: Icon(
+                        Icons.copy_rounded,
+                        size: 14,
+                        color: screen == null || screen.lines.isEmpty
+                            ? c.textMuted.withValues(alpha: 0.45)
+                            : c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -556,7 +671,11 @@ class _TerminalViewWidgetState extends State<TerminalViewWidget> {
                     ),
                   )
                 else
-                  _buildScreenBody(screen, mode, fontSize, c),
+                  GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onLongPress: () => _openCopySheet(screen, mode),
+                    child: _buildScreenBody(screen, mode, fontSize, c),
+                  ),
                 if (_showJumpBottom && screen != null && screen.lines.isNotEmpty)
                   Positioned(
                     right: 14,
