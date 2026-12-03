@@ -7,7 +7,10 @@ pub mod types;
 
 use flutter_rust_bridge::frb;
 
-use crate::api::types::{UiParsedLink, UiSavedDesktop, UiState};
+use crate::api::types::{
+    UiHistorySession, UiMirrorViewMode, UiParsedLink, UiSavedDesktop, UiState, UiTerminalKey,
+    UiUploadFileInput,
+};
 use crate::client::MobileClientCore;
 use crate::frb_generated::StreamSink;
 use crate::pairing::parse_pairing_link;
@@ -102,9 +105,10 @@ impl MobileRelayClient {
         self.core.load_older_mirror();
     }
 
-    /// 发送一条移动端指令（写穿桌面端 PTY）。返回本次 `command_id`；不可发送时返回 None。
-    pub async fn send_command(&self, text: String) -> Option<String> {
-        self.core.send_command(text).await
+    /// 发送一条移动端指令（写穿桌面端 PTY），可附带已就绪附件的 `upload_id` 列表。
+    /// 有附件时正文允许为空；返回本次 `command_id`，不可发送时返回 None。
+    pub async fn send_command(&self, text: String, attachments: Vec<String>) -> Option<String> {
+        self.core.send_command(text, attachments).await
     }
 
     /// 点选作答 AI 提问卡片。
@@ -126,6 +130,17 @@ impl MobileRelayClient {
         self.core.clear_command_receipt();
     }
 
+    /// 在对话视图与实时终端视图之间切换（自动按需订阅 / 退订终端快照流）。
+    #[frb(sync)]
+    pub fn set_mirror_view_mode(&self, mode: UiMirrorViewMode) {
+        self.core.set_mirror_view_mode(mode);
+    }
+
+    /// 向当前活跃 AI pane 发送应急特殊按键（不占单槽指令锁，支持连点）。
+    pub async fn send_terminal_key(&self, key: UiTerminalKey) -> bool {
+        self.core.send_terminal_key(key).await
+    }
+
     /// 重命名会话（空串清除自定义名称，不做乐观更新，等待桌面端结构增量回流）。
     pub async fn rename_pane(&self, pane_id: String, title: String) -> bool {
         self.core.rename_pane(pane_id, title).await
@@ -143,10 +158,94 @@ impl MobileRelayClient {
             .await
     }
 
-    /// 清除最近一次发起会话的错误提示。
+    /// 基于历史会话发起继续对话（若该会话此刻正运行中则直接切入其实时镜像）。
+    pub async fn resume_ai_session(
+        &self,
+        project_id: String,
+        project_name: String,
+        session: UiHistorySession,
+    ) -> bool {
+        self.core
+            .resume_ai_session(project_id, project_name, session)
+            .await
+    }
+
+    /// 清除最近一次发起/恢复会话的错误提示。
     #[frb(sync)]
     pub fn clear_start_error(&self) {
         self.core.clear_start_error();
+    }
+
+    /// 打开指定项目的历史会话列表并向桌面端拉取最新列表。
+    #[frb(sync)]
+    pub fn open_project_history(&self, project_id: String, project_name: String) {
+        self.core.open_project_history(project_id, project_name);
+    }
+
+    /// 刷新当前打开项目的历史会话列表。
+    #[frb(sync)]
+    pub fn refresh_project_history(&self) {
+        self.core.refresh_project_history();
+    }
+
+    /// 关闭历史会话列表与预览状态。
+    #[frb(sync)]
+    pub fn close_project_history(&self) {
+        self.core.close_project_history();
+    }
+
+    /// 打开一条历史会话的只读预览页并请求最近一页正文。
+    #[frb(sync)]
+    pub fn open_history_preview(
+        &self,
+        project_id: String,
+        project_name: String,
+        session: UiHistorySession,
+    ) {
+        self.core
+            .open_history_preview(project_id, project_name, session);
+    }
+
+    /// 上拉加载更早一页历史会话正文。
+    #[frb(sync)]
+    pub fn load_older_history_preview(&self) {
+        self.core.load_older_history_preview();
+    }
+
+    /// 关闭历史会话预览页，返回历史列表。
+    #[frb(sync)]
+    pub fn close_history_preview(&self) {
+        self.core.close_history_preview();
+    }
+
+    /// `@` 文件引用补全：按查询词检索目标 pane 所属项目的文件相对路径。
+    #[frb(sync)]
+    pub fn request_project_files(&self, pane_id: String, query: String) {
+        self.core.request_project_files(pane_id, query);
+    }
+
+    /// `/` 技能补全：拉取目标 pane 所属项目与当前 agent 的可用技能列表（同 pane 缓存复用）。
+    #[frb(sync)]
+    pub fn request_project_skills(&self, pane_id: String, force: bool) {
+        self.core.request_project_skills(pane_id, force);
+    }
+
+    /// 将选中的本机文件加入指定 pane 的附件上传队列（Rust 按路径流式 256KiB 停等分块上传）。
+    #[frb(sync)]
+    pub fn add_attachments(&self, pane_id: String, files: Vec<UiUploadFileInput>) {
+        self.core.add_attachments(pane_id, files);
+    }
+
+    /// 移除指定附件卡片（已向桌面端登记过的自动补发 `UploadCancel`）。
+    #[frb(sync)]
+    pub fn remove_attachment(&self, pane_id: String, id: String) {
+        self.core.remove_attachment(pane_id, id);
+    }
+
+    /// 重试上传失败的附件（换新 `upload_id` 整份重传）。
+    #[frb(sync)]
+    pub fn retry_attachment(&self, pane_id: String, id: String) {
+        self.core.retry_attachment(pane_id, id);
     }
 }
 

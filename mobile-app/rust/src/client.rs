@@ -4,32 +4,38 @@
 //! 避免多线程锁竞争和事件乱序；每次状态变动后构造不可变 `UiState` 推送给订阅者。
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use mt_relay_protocol::{
-    MirrorMessage, MobileLauncher, MobilePane, MobileProject, MobileRejectReason, MobileToRelay,
-    RelayToMobile, StartSessionFailReason, PROTOCOL_VERSION,
+    AssistFailReason, HistoryFailReason, MirrorMessage, MobileLauncher, MobilePane, MobileProject,
+    MobileRejectReason, MobileToRelay, RelayToMobile, StartSessionFailReason, PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::api::types::{
-    UiMirrorState, UiPhase, UiRejectReason, UiSavedDesktop, UiStartError, UiStartSessionState,
-    UiState,
+    UiAssistFailReason, UiAssistState, UiFilesAssistState, UiHistoryFailReason,
+    UiHistoryListState, UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode,
+    UiPhase, UiProjectFile, UiRejectReason, UiSavedDesktop, UiSkillItem, UiSkillsAssistState,
+    UiStartError, UiStartMode, UiStartSessionState, UiState, UiTerminalKey, UiTerminalScreen,
+    UiUploadFileInput,
 };
-use crate::command_slot::{CommandSlot, CommandUnknownCause};
+use crate::command_slot::{CommandReceiptStatus, CommandReceiptView, CommandSlot, CommandUnknownCause};
 use crate::mirror_merge::{
     append_mirror_messages, merge_mirror_snapshot, prepend_older_mirror_messages,
 };
 use crate::mirror_rows::{build_mirror_rows, has_active_question};
 use crate::pairing::{desktop_storage_key, parse_pairing_link, DEFAULT_DESKTOP_ID};
+use crate::upload::{read_chunk_base64, UploadEffect, UploadManager, UPLOAD_ACK_TIMEOUT_SECS};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const START_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
+const HISTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const STALE_AFTER_HIDDEN_MS: i64 = 30_000;
 
 fn now_ms() -> i64 {
@@ -88,13 +94,64 @@ struct InternalMirror {
     loading_older: bool,
     closed: bool,
     slot: CommandSlot,
+    view_mode: UiMirrorViewMode,
+    terminal_screen: Option<UiTerminalScreen>,
+    terminal_loaded: bool,
+    pending_terminal_key_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
 struct InternalStart {
     request_id: String,
+    mode: UiStartMode,
     project_name: String,
     pane_id: Option<String>,
+    resume_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct InternalHistoryList {
+    project_id: String,
+    project_name: String,
+    request_id: Option<String>,
+    loading: bool,
+    sessions: Vec<UiHistorySession>,
+    error: Option<UiHistoryFailReason>,
+}
+
+#[derive(Debug, Clone)]
+struct InternalHistoryPreview {
+    project_id: String,
+    project_name: String,
+    session: UiHistorySession,
+    request_id: Option<String>,
+    messages: Vec<MirrorMessage>,
+    has_more: bool,
+    loaded: bool,
+    loading_older: bool,
+    error: Option<UiHistoryFailReason>,
+}
+
+#[derive(Debug, Clone)]
+struct InternalFilesAssist {
+    pane_id: String,
+    query: String,
+    request_id: Option<String>,
+    loading: bool,
+    files: Vec<UiProjectFile>,
+    truncated: bool,
+    error: Option<UiAssistFailReason>,
+}
+
+#[derive(Debug, Clone)]
+struct InternalSkillsAssist {
+    pane_id: String,
+    request_id: Option<String>,
+    loading: bool,
+    loaded: bool,
+    prefix: String,
+    skills: Vec<UiSkillItem>,
+    error: Option<UiAssistFailReason>,
 }
 
 enum ActorCmd {
@@ -126,6 +183,7 @@ enum ActorCmd {
     LoadOlderMirror,
     SendCommand {
         text: String,
+        attachments: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Option<String>>,
     },
     AnswerQuestion {
@@ -136,6 +194,13 @@ enum ActorCmd {
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     ClearCommandReceipt,
+    SetMirrorViewMode {
+        mode: UiMirrorViewMode,
+    },
+    SendTerminalKey {
+        key: UiTerminalKey,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     RenamePane {
         pane_id: String,
         title: String,
@@ -147,7 +212,46 @@ enum ActorCmd {
         launcher_id: String,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    ResumeAiSession {
+        project_id: String,
+        project_name: String,
+        session: UiHistorySession,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     ClearStartError,
+    OpenProjectHistory {
+        project_id: String,
+        project_name: String,
+    },
+    RefreshProjectHistory,
+    CloseProjectHistory,
+    OpenHistoryPreview {
+        project_id: String,
+        project_name: String,
+        session: UiHistorySession,
+    },
+    LoadOlderHistoryPreview,
+    CloseHistoryPreview,
+    RequestProjectFiles {
+        pane_id: String,
+        query: String,
+    },
+    RequestProjectSkills {
+        pane_id: String,
+        force: bool,
+    },
+    AddAttachments {
+        pane_id: String,
+        files: Vec<UiUploadFileInput>,
+    },
+    RemoveAttachment {
+        pane_id: String,
+        id: String,
+    },
+    RetryAttachment {
+        pane_id: String,
+        id: String,
+    },
     // ── 内部事件 ──
     WsEstablished {
         conn_id: u64,
@@ -169,6 +273,21 @@ enum ActorCmd {
     },
     StartTimeout {
         request_id: String,
+    },
+    HistoryListTimeout {
+        request_id: String,
+    },
+    HistoryPreviewTimeout {
+        request_id: String,
+    },
+    UploadChunkRead {
+        token: u64,
+        upload_id: String,
+        seq: u32,
+        result: Result<String, String>,
+    },
+    UploadTimeout {
+        token: u64,
     },
     Shutdown,
 }
@@ -214,6 +333,12 @@ struct ActorState {
     start_error: Option<UiStartError>,
     pending_pane_id: Option<String>,
 
+    history_list: Option<InternalHistoryList>,
+    history_preview: Option<InternalHistoryPreview>,
+    files_assist: Option<InternalFilesAssist>,
+    skills_assist: Option<InternalSkillsAssist>,
+    uploads: UploadManager,
+
     stopped: bool,
     reconnect_attempt: u32,
     reconnect_gen: u64,
@@ -250,6 +375,11 @@ impl ActorState {
             starting: None,
             start_error: None,
             pending_pane_id: None,
+            history_list: None,
+            history_preview: None,
+            files_assist: None,
+            skills_assist: None,
+            uploads: UploadManager::default(),
             stopped: false,
             reconnect_attempt: 0,
             reconnect_gen: 0,
@@ -370,6 +500,153 @@ impl ActorState {
         self.mirror = None;
         self.starting = None;
         self.start_error = None;
+        self.history_list = None;
+        self.history_preview = None;
+        self.files_assist = None;
+        self.skills_assist = None;
+        self.uploads.fail_for_desktop_switch();
+    }
+
+    fn upload_link_ready(&self) -> bool {
+        self.phase == UiPhase::Connected
+            && self.desktop_online != Some(false)
+            && self.supports_attachments
+    }
+
+    fn apply_upload_effects(&self, effects: Vec<UploadEffect>) {
+        for effect in effects {
+            match effect {
+                UploadEffect::SendBegin {
+                    upload_id,
+                    pane_id,
+                    file_name,
+                    mime,
+                    size,
+                } => {
+                    self.send_ws(MobileToRelay::UploadBegin {
+                        upload_id,
+                        pane_id,
+                        file_name,
+                        mime,
+                        size,
+                    });
+                }
+                UploadEffect::ReadAndSendChunk {
+                    token,
+                    upload_id,
+                    local_path,
+                    seq,
+                    offset,
+                    length,
+                } => {
+                    let cmd_tx = self.cmd_tx.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            read_chunk_base64(Path::new(&local_path), offset, length).await;
+                        let _ = cmd_tx.send(ActorCmd::UploadChunkRead {
+                            token,
+                            upload_id,
+                            seq,
+                            result,
+                        });
+                    });
+                }
+                UploadEffect::SendCancel { upload_id } => {
+                    self.send_ws(MobileToRelay::UploadCancel { upload_id });
+                }
+                UploadEffect::ArmTimeout { token, secs } => {
+                    let cmd_tx = self.cmd_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                        let _ = cmd_tx.send(ActorCmd::UploadTimeout { token });
+                    });
+                }
+            }
+        }
+    }
+
+    fn arm_history_list_timeout(&self, request_id: String) {
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(HISTORY_REQUEST_TIMEOUT).await;
+            let _ = cmd_tx.send(ActorCmd::HistoryListTimeout { request_id });
+        });
+    }
+
+    fn arm_history_preview_timeout(&self, request_id: String) {
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(HISTORY_REQUEST_TIMEOUT).await;
+            let _ = cmd_tx.send(ActorCmd::HistoryPreviewTimeout { request_id });
+        });
+    }
+
+    fn reset_assist_state(&mut self) {
+        self.files_assist = None;
+        self.skills_assist = None;
+    }
+
+    fn fail_pending_offline(&mut self) {
+        if let Some(list) = &mut self.history_list {
+            if list.loading {
+                list.request_id = None;
+                list.loading = false;
+                list.error = Some(UiHistoryFailReason::DesktopOffline);
+            }
+        }
+        if let Some(preview) = &mut self.history_preview {
+            if preview.request_id.is_some() {
+                preview.request_id = None;
+                preview.loading_older = false;
+                preview.error = Some(UiHistoryFailReason::DesktopOffline);
+            }
+        }
+        if let Some(files) = &mut self.files_assist {
+            if files.loading {
+                files.request_id = None;
+                files.loading = false;
+                files.error = Some(UiAssistFailReason::DesktopOffline);
+            }
+        }
+        if let Some(skills) = &mut self.skills_assist {
+            if skills.loading {
+                skills.request_id = None;
+                skills.loading = false;
+                skills.error = Some(UiAssistFailReason::DesktopOffline);
+            }
+        }
+    }
+
+    fn resync_pending_history(&self) {
+        if !self.supports_history {
+            return;
+        }
+        if let Some(list) = &self.history_list {
+            if list.loading {
+                if let Some(request_id) = list.request_id.clone() {
+                    self.send_ws(MobileToRelay::RequestSessionHistory {
+                        request_id,
+                        project_id: list.project_id.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(preview) = &self.history_preview {
+            if let Some(request_id) = preview.request_id.clone() {
+                let before_seq = if preview.loading_older {
+                    preview.messages.first().map(|m| m.seq)
+                } else {
+                    None
+                };
+                self.send_ws(MobileToRelay::RequestSessionContent {
+                    request_id,
+                    project_id: preview.project_id.clone(),
+                    agent: preview.session.agent.clone(),
+                    session_id: preview.session.session_id.clone(),
+                    before_seq,
+                });
+            }
+        }
     }
 
     fn teardown_connection(&mut self, mark_link_lost: bool) {
@@ -379,7 +656,9 @@ impl ActorState {
             if mark_link_lost {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
+                    mirror.pending_terminal_key_ids.clear();
                 }
+                self.uploads.on_link_lost();
             }
         }
     }
@@ -414,8 +693,53 @@ impl ActorState {
                 pending_command_id: m.slot.pending_command_id.clone(),
                 answered_progress,
                 receipt: m.slot.receipt.as_ref().map(Into::into),
+                view_mode: m.view_mode,
+                terminal_screen: m.terminal_screen.clone(),
+                terminal_loaded: m.terminal_loaded,
             }
         });
+
+        let history_list = self.history_list.as_ref().map(|h| UiHistoryListState {
+            project_id: h.project_id.clone(),
+            project_name: h.project_name.clone(),
+            loading: h.loading,
+            sessions: h.sessions.clone(),
+            error: h.error,
+        });
+
+        let history_preview = self.history_preview.as_ref().map(|p| {
+            let built = build_mirror_rows(&p.messages);
+            let rows = built.iter().map(Into::into).collect();
+            UiHistoryPreviewState {
+                project_id: p.project_id.clone(),
+                project_name: p.project_name.clone(),
+                session: p.session.clone(),
+                rows,
+                has_more: p.has_more,
+                loaded: p.loaded,
+                loading_older: p.loading_older,
+                error: p.error,
+            }
+        });
+
+        let assist = UiAssistState {
+            files: self.files_assist.as_ref().map(|f| UiFilesAssistState {
+                pane_id: f.pane_id.clone(),
+                query: f.query.clone(),
+                loading: f.loading,
+                files: f.files.clone(),
+                truncated: f.truncated,
+                error: f.error,
+            }),
+            skills: self.skills_assist.as_ref().map(|s| UiSkillsAssistState {
+                pane_id: s.pane_id.clone(),
+                loading: s.loading,
+                loaded: s.loaded,
+                prefix: s.prefix.clone(),
+                skills: s.skills.clone(),
+                error: s.error,
+            }),
+        };
 
         UiState {
             phase: self.phase,
@@ -438,9 +762,15 @@ impl ActorState {
             mirror,
             starting: self.starting.as_ref().map(|s| UiStartSessionState {
                 request_id: s.request_id.clone(),
+                mode: s.mode,
                 project_name: s.project_name.clone(),
+                resume_session_id: s.resume_session_id.clone(),
             }),
             start_error: self.start_error,
+            history_list,
+            history_preview,
+            assist,
+            attachments_by_pane: self.uploads.snapshot(),
         }
     }
 
@@ -613,6 +943,7 @@ impl ActorState {
 
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.reset_for_new_link();
+                    mirror.pending_terminal_key_ids.clear();
                 }
 
                 self.current_desktop_key = Some(desktop_key.clone());
@@ -719,6 +1050,8 @@ impl ActorState {
                             .slot
                             .expire(CommandUnknownCause::DesktopOffline, None);
                     }
+                    self.fail_pending_offline();
+                    self.uploads.on_desktop_offline();
                 }
                 self.emit();
             }
@@ -738,14 +1071,28 @@ impl ActorState {
                 self.supports_input_assist = supports_input_assist;
                 self.supports_attachments = supports_attachments;
 
-                // 重连恢复后桌面端的订阅已清空，重订阅当前打开的未关闭镜像。
+                // 重连恢复后桌面端的订阅已清空，重订阅当前打开的未关闭镜像（及终端视图）。
                 if let Some(mirror) = &self.mirror {
                     if !mirror.closed {
                         self.send_ws(MobileToRelay::SubscribePane {
                             pane_id: mirror.pane_id.clone(),
                         });
+                        if mirror.view_mode == UiMirrorViewMode::Terminal
+                            && self.supports_terminal_view
+                        {
+                            self.send_ws(MobileToRelay::SubscribeTerminal {
+                                pane_id: mirror.pane_id.clone(),
+                            });
+                        }
                     }
                 }
+
+                // 若在途的历史请求因重连丢包，自动补发一次；并恢复附件队列与清理陈旧上传。
+                self.resync_pending_history();
+                let upload_effects = self
+                    .uploads
+                    .resume_after_snapshot(self.upload_link_ready());
+                self.apply_upload_effects(upload_effects);
 
                 self.on_projects_changed();
 
@@ -847,10 +1194,28 @@ impl ActorState {
                 ok,
                 reason,
             } => {
+                // 在镜像路由之前处理附件清理：即使镜像页已关也照样收拾本次带出的附件。
+                let upload_changed = self
+                    .uploads
+                    .handle_command_receipt(&command_id, ok, reason);
+                let mut mirror_changed = false;
                 if let Some(mirror) = &mut self.mirror {
-                    if mirror.pane_id == pane_id && mirror.slot.settle(&command_id, ok, reason) {
-                        self.emit();
+                    if mirror.pane_id == pane_id {
+                        if mirror.pending_terminal_key_ids.remove(&command_id) {
+                            if !ok {
+                                mirror.slot.receipt = Some(CommandReceiptView {
+                                    command_id,
+                                    status: CommandReceiptStatus::Failed { reason },
+                                });
+                                mirror_changed = true;
+                            }
+                        } else if mirror.slot.settle(&command_id, ok, reason) {
+                            mirror_changed = true;
+                        }
                     }
+                }
+                if upload_changed || mirror_changed {
+                    self.emit();
                 }
             }
 
@@ -881,14 +1246,193 @@ impl ActorState {
                 self.emit();
             }
 
-            // 阶段 2（终端画面、历史会话、补全、附件上传）消息在阶段 1 静默忽略。
-            RelayToMobile::SessionHistory { .. }
-            | RelayToMobile::SessionContent { .. }
-            | RelayToMobile::TerminalScreen { .. }
-            | RelayToMobile::ProjectFiles { .. }
-            | RelayToMobile::ProjectSkills { .. }
-            | RelayToMobile::UploadAck { .. }
-            | RelayToMobile::UploadResult { .. } => {}
+            RelayToMobile::TerminalScreen {
+                pane_id,
+                cols,
+                rows,
+                cursor_row,
+                cursor_col,
+                cursor_visible,
+                alt_screen,
+                lines,
+            } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.pane_id == pane_id {
+                        mirror.terminal_loaded = true;
+                        mirror.terminal_screen = Some(UiTerminalScreen {
+                            cols,
+                            rows,
+                            cursor_row,
+                            cursor_col,
+                            cursor_visible,
+                            alt_screen,
+                            lines: lines.iter().map(Into::into).collect(),
+                        });
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::SessionHistory {
+                request_id,
+                project_id: _,
+                ok,
+                sessions,
+                reason,
+            } => {
+                if let Some(list) = &mut self.history_list {
+                    if list.request_id.as_deref() == Some(request_id.as_str()) {
+                        list.request_id = None;
+                        list.loading = false;
+                        if ok {
+                            list.sessions = sessions.iter().map(Into::into).collect();
+                            list.error = None;
+                        } else {
+                            list.error = Some(
+                                reason
+                                    .unwrap_or(HistoryFailReason::ReadFailed)
+                                    .into(),
+                            );
+                        }
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::SessionContent {
+                request_id,
+                project_id: _,
+                session_id: _,
+                ok,
+                messages,
+                has_more,
+                reason,
+            } => {
+                if let Some(preview) = &mut self.history_preview {
+                    if preview.request_id.as_deref() == Some(request_id.as_str()) {
+                        preview.request_id = None;
+                        if ok {
+                            if preview.loading_older {
+                                prepend_older_mirror_messages(&mut preview.messages, messages);
+                            } else {
+                                preview.messages = messages;
+                            }
+                            preview.has_more = has_more;
+                            preview.loaded = true;
+                            preview.loading_older = false;
+                            preview.error = None;
+                        } else {
+                            preview.loading_older = false;
+                            preview.error = Some(
+                                reason
+                                    .unwrap_or(HistoryFailReason::ReadFailed)
+                                    .into(),
+                            );
+                        }
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::ProjectFiles {
+                request_id,
+                pane_id,
+                ok,
+                files,
+                truncated,
+                reason,
+            } => {
+                if let Some(cur) = &mut self.files_assist {
+                    if cur.request_id.as_deref() == Some(request_id.as_str())
+                        && cur.pane_id == pane_id
+                    {
+                        cur.request_id = None;
+                        cur.loading = false;
+                        if ok {
+                            cur.files = files.iter().map(Into::into).collect();
+                            cur.truncated = truncated;
+                            cur.error = None;
+                        } else {
+                            cur.files.clear();
+                            cur.truncated = false;
+                            cur.error = Some(
+                                reason
+                                    .unwrap_or(AssistFailReason::ReadFailed)
+                                    .into(),
+                            );
+                        }
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::ProjectSkills {
+                request_id,
+                pane_id,
+                ok,
+                prefix,
+                skills,
+                reason,
+            } => {
+                if let Some(cur) = &mut self.skills_assist {
+                    if cur.request_id.as_deref() == Some(request_id.as_str())
+                        && cur.pane_id == pane_id
+                    {
+                        cur.request_id = None;
+                        cur.loading = false;
+                        cur.loaded = ok;
+                        cur.prefix = if prefix.is_empty() {
+                            "/".into()
+                        } else {
+                            prefix
+                        };
+                        if ok {
+                            cur.skills = skills.iter().map(Into::into).collect();
+                            cur.error = None;
+                        } else {
+                            cur.skills.clear();
+                            cur.error = Some(
+                                reason
+                                    .unwrap_or(AssistFailReason::ReadFailed)
+                                    .into(),
+                            );
+                        }
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::UploadAck {
+                upload_id,
+                ok,
+                next_seq,
+                reason,
+            } => {
+                let link_ready = self.upload_link_ready();
+                let (changed, effects) =
+                    self.uploads
+                        .handle_ack(&upload_id, ok, next_seq, reason, link_ready);
+                self.apply_upload_effects(effects);
+                if changed {
+                    self.emit();
+                }
+            }
+
+            RelayToMobile::UploadResult {
+                upload_id,
+                ok,
+                reason,
+                detail,
+            } => {
+                let link_ready = self.upload_link_ready();
+                let (changed, effects) =
+                    self.uploads
+                        .handle_result(&upload_id, ok, reason, detail, link_ready);
+                self.apply_upload_effects(effects);
+                if changed {
+                    self.emit();
+                }
+            }
         }
     }
 
@@ -904,11 +1448,23 @@ impl ActorState {
             }
         }
 
-        // 若正在等待新发起的会话起来，一旦出现在活跃列表就自动进入它的镜像页
+        // 若正在等待新发起或恢复的会话起来，一旦出现在活跃列表就自动进入它的镜像页
         if let Some(target_pane_id) = self.starting.as_ref().and_then(|s| s.pane_id.clone()) {
             if let Some(pane) = self.find_pane(&target_pane_id).cloned() {
+                let resumed_id = self
+                    .starting
+                    .as_ref()
+                    .and_then(|s| s.resume_session_id.clone());
                 self.starting = None;
                 self.start_error = None;
+                self.history_preview = None;
+                if let (Some(rid), Some(list)) = (resumed_id, &mut self.history_list) {
+                    for s in &mut list.sessions {
+                        if s.session_id == rid {
+                            s.live_pane_id = Some(pane.pane_id.clone());
+                        }
+                    }
+                }
                 self.open_mirror_internal(pane.pane_id, pane.title);
             }
         }
@@ -919,10 +1475,16 @@ impl ActorState {
             if prev.pane_id == pane_id && !prev.closed {
                 return;
             }
+            if prev.view_mode == UiMirrorViewMode::Terminal {
+                self.send_ws(MobileToRelay::UnsubscribeTerminal {
+                    pane_id: prev.pane_id.clone(),
+                });
+            }
             self.send_ws(MobileToRelay::UnsubscribePane {
                 pane_id: prev.pane_id.clone(),
             });
         }
+        self.reset_assist_state();
         self.mirror = Some(InternalMirror {
             pane_id: pane_id.clone(),
             title,
@@ -932,6 +1494,10 @@ impl ActorState {
             loading_older: false,
             closed: false,
             slot: CommandSlot::default(),
+            view_mode: UiMirrorViewMode::Chat,
+            terminal_screen: None,
+            terminal_loaded: false,
+            pending_terminal_key_ids: HashSet::new(),
         });
         if self.phase == UiPhase::Connected {
             self.send_ws(MobileToRelay::SubscribePane { pane_id });
@@ -1174,10 +1740,16 @@ impl ActorState {
             ActorCmd::CloseMirror => {
                 if let Some(prev) = self.mirror.take() {
                     if self.phase == UiPhase::Connected {
+                        if prev.view_mode == UiMirrorViewMode::Terminal {
+                            self.send_ws(MobileToRelay::UnsubscribeTerminal {
+                                pane_id: prev.pane_id.clone(),
+                            });
+                        }
                         self.send_ws(MobileToRelay::UnsubscribePane {
                             pane_id: prev.pane_id,
                         });
                     }
+                    self.reset_assist_state();
                     self.emit();
                 }
             }
@@ -1203,9 +1775,21 @@ impl ActorState {
                 }
             }
 
-            ActorCmd::SendCommand { text, reply } => {
+            ActorCmd::SendCommand {
+                text,
+                attachments,
+                reply,
+            } => {
                 let trimmed = text.trim().to_string();
-                if trimmed.is_empty() || !self.mirror_ready() {
+                if (trimmed.is_empty() && attachments.is_empty()) || !self.mirror_ready() {
+                    let _ = reply.send(None);
+                    return true;
+                }
+                let pane_id = self.mirror.as_ref().unwrap().pane_id.clone();
+                if !attachments.is_empty()
+                    && (!self.supports_attachments
+                        || !self.uploads.are_all_ready(&pane_id, &attachments))
+                {
                     let _ = reply.send(None);
                     return true;
                 }
@@ -1217,18 +1801,19 @@ impl ActorState {
                     let _ = reply.send(None);
                     return true;
                 }
-                let pane_id = self.mirror.as_ref().unwrap().pane_id.clone();
                 let command_id = Uuid::new_v4().to_string();
                 self.mirror
                     .as_mut()
                     .unwrap()
                     .slot
                     .begin(command_id.clone(), None);
+                self.uploads
+                    .note_command_send(command_id.clone(), pane_id.clone(), attachments.clone());
                 self.send_ws(MobileToRelay::MobileCommand {
                     pane_id,
                     command_id: command_id.clone(),
                     text: trimmed,
-                    attachments: Vec::new(),
+                    attachments,
                 });
                 self.arm_command_timeout(command_id.clone());
                 self.emit();
@@ -1282,6 +1867,52 @@ impl ActorState {
                 }
             }
 
+            ActorCmd::SetMirrorViewMode { mode } => {
+                let Some(mirror) = &mut self.mirror else {
+                    return true;
+                };
+                if mode == UiMirrorViewMode::Terminal && !self.supports_terminal_view {
+                    return true;
+                }
+                if mirror.view_mode == mode {
+                    return true;
+                }
+                let pane_id = mirror.pane_id.clone();
+                let closed = mirror.closed;
+                mirror.view_mode = mode;
+                if mode == UiMirrorViewMode::Terminal {
+                    mirror.terminal_loaded = mirror.terminal_screen.is_some();
+                    if !closed && self.phase == UiPhase::Connected {
+                        self.send_ws(MobileToRelay::SubscribeTerminal { pane_id });
+                    }
+                } else if self.phase == UiPhase::Connected {
+                    self.send_ws(MobileToRelay::UnsubscribeTerminal { pane_id });
+                }
+                self.emit();
+            }
+
+            ActorCmd::SendTerminalKey { key, reply } => {
+                if !self.mirror_ready() {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let command_id = Uuid::new_v4().to_string();
+                let pane_id = {
+                    let mirror = self.mirror.as_mut().unwrap();
+                    if mirror.pending_terminal_key_ids.len() > 64 {
+                        mirror.pending_terminal_key_ids.clear();
+                    }
+                    mirror.pending_terminal_key_ids.insert(command_id.clone());
+                    mirror.pane_id.clone()
+                };
+                let ok = self.send_ws(MobileToRelay::SendTerminalKey {
+                    pane_id,
+                    command_id,
+                    key: key.into(),
+                });
+                let _ = reply.send(ok);
+            }
+
             ActorCmd::RenamePane {
                 pane_id,
                 title,
@@ -1314,8 +1945,10 @@ impl ActorState {
                 let request_id = Uuid::new_v4().to_string();
                 self.starting = Some(InternalStart {
                     request_id: request_id.clone(),
+                    mode: UiStartMode::Start,
                     project_name,
                     pane_id: None,
+                    resume_session_id: None,
                 });
                 self.start_error = None;
                 self.send_ws(MobileToRelay::StartAiSession {
@@ -1328,8 +1961,318 @@ impl ActorState {
                 let _ = reply.send(true);
             }
 
+            ActorCmd::ResumeAiSession {
+                project_id,
+                project_name,
+                session,
+                reply,
+            } => {
+                if let Some(live_id) = session.live_pane_id.as_deref() {
+                    if let Some(live) = self.find_pane(live_id).cloned() {
+                        self.history_preview = None;
+                        self.open_mirror_internal(live.pane_id, live.title);
+                        self.emit();
+                        let _ = reply.send(true);
+                        return true;
+                    }
+                }
+                if !session.can_resume
+                    || self.starting.is_some()
+                    || self.phase != UiPhase::Connected
+                    || self.desktop_online == Some(false)
+                {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let request_id = Uuid::new_v4().to_string();
+                self.starting = Some(InternalStart {
+                    request_id: request_id.clone(),
+                    mode: UiStartMode::Resume,
+                    project_name,
+                    pane_id: None,
+                    resume_session_id: Some(session.session_id.clone()),
+                });
+                self.start_error = None;
+                self.send_ws(MobileToRelay::ResumeAiSession {
+                    request_id: request_id.clone(),
+                    project_id,
+                    agent: session.agent,
+                    session_id: session.session_id,
+                });
+                self.arm_start_timeout(request_id);
+                self.emit();
+                let _ = reply.send(true);
+            }
+
             ActorCmd::ClearStartError => {
                 if self.start_error.take().is_some() {
+                    self.emit();
+                }
+            }
+
+            ActorCmd::OpenProjectHistory {
+                project_id,
+                project_name,
+            } => {
+                self.history_preview = None;
+                if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                    self.history_list = Some(InternalHistoryList {
+                        project_id,
+                        project_name,
+                        request_id: None,
+                        loading: false,
+                        sessions: Vec::new(),
+                        error: Some(UiHistoryFailReason::DesktopOffline),
+                    });
+                    self.emit();
+                    return true;
+                }
+                let request_id = Uuid::new_v4().to_string();
+                self.history_list = Some(InternalHistoryList {
+                    project_id: project_id.clone(),
+                    project_name,
+                    request_id: Some(request_id.clone()),
+                    loading: true,
+                    sessions: Vec::new(),
+                    error: None,
+                });
+                self.send_ws(MobileToRelay::RequestSessionHistory {
+                    request_id: request_id.clone(),
+                    project_id,
+                });
+                self.arm_history_list_timeout(request_id);
+                self.emit();
+            }
+
+            ActorCmd::RefreshProjectHistory => {
+                let Some(project_id) = self.history_list.as_ref().map(|h| h.project_id.clone())
+                else {
+                    return true;
+                };
+                if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                    if let Some(list) = &mut self.history_list {
+                        list.request_id = None;
+                        list.loading = false;
+                        list.error = Some(UiHistoryFailReason::DesktopOffline);
+                    }
+                    self.emit();
+                    return true;
+                }
+                let request_id = Uuid::new_v4().to_string();
+                if let Some(list) = &mut self.history_list {
+                    list.request_id = Some(request_id.clone());
+                    list.loading = true;
+                    list.error = None;
+                }
+                self.send_ws(MobileToRelay::RequestSessionHistory {
+                    request_id: request_id.clone(),
+                    project_id,
+                });
+                self.arm_history_list_timeout(request_id);
+                self.emit();
+            }
+
+            ActorCmd::CloseProjectHistory => {
+                if self.history_list.take().is_some() || self.history_preview.take().is_some() {
+                    self.emit();
+                }
+            }
+
+            ActorCmd::OpenHistoryPreview {
+                project_id,
+                project_name,
+                session,
+            } => {
+                if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                    self.history_preview = Some(InternalHistoryPreview {
+                        project_id,
+                        project_name,
+                        session,
+                        request_id: None,
+                        messages: Vec::new(),
+                        has_more: false,
+                        loaded: false,
+                        loading_older: false,
+                        error: Some(UiHistoryFailReason::DesktopOffline),
+                    });
+                    self.emit();
+                    return true;
+                }
+                let request_id = Uuid::new_v4().to_string();
+                let agent = session.agent.clone();
+                let session_id = session.session_id.clone();
+                self.history_preview = Some(InternalHistoryPreview {
+                    project_id: project_id.clone(),
+                    project_name,
+                    session,
+                    request_id: Some(request_id.clone()),
+                    messages: Vec::new(),
+                    has_more: false,
+                    loaded: false,
+                    loading_older: false,
+                    error: None,
+                });
+                self.send_ws(MobileToRelay::RequestSessionContent {
+                    request_id: request_id.clone(),
+                    project_id,
+                    agent,
+                    session_id,
+                    before_seq: None,
+                });
+                self.arm_history_preview_timeout(request_id);
+                self.emit();
+            }
+
+            ActorCmd::LoadOlderHistoryPreview => {
+                if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                    return true;
+                }
+                let req = self.history_preview.as_mut().and_then(|p| {
+                    if !p.has_more || p.request_id.is_some() || p.messages.is_empty() {
+                        return None;
+                    }
+                    let before_seq = p.messages.first()?.seq;
+                    let request_id = Uuid::new_v4().to_string();
+                    p.request_id = Some(request_id.clone());
+                    p.loading_older = true;
+                    p.error = None;
+                    Some((
+                        request_id,
+                        p.project_id.clone(),
+                        p.session.agent.clone(),
+                        p.session.session_id.clone(),
+                        before_seq,
+                    ))
+                });
+                if let Some((request_id, project_id, agent, session_id, before_seq)) = req {
+                    self.send_ws(MobileToRelay::RequestSessionContent {
+                        request_id: request_id.clone(),
+                        project_id,
+                        agent,
+                        session_id,
+                        before_seq: Some(before_seq),
+                    });
+                    self.arm_history_preview_timeout(request_id);
+                    self.emit();
+                }
+            }
+
+            ActorCmd::CloseHistoryPreview => {
+                if self.history_preview.take().is_some() {
+                    self.emit();
+                }
+            }
+
+            ActorCmd::RequestProjectFiles { pane_id, query } => {
+                if !self.supports_input_assist {
+                    return true;
+                }
+                if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                    self.files_assist = Some(InternalFilesAssist {
+                        pane_id,
+                        query,
+                        request_id: None,
+                        loading: false,
+                        files: Vec::new(),
+                        truncated: false,
+                        error: Some(UiAssistFailReason::DesktopOffline),
+                    });
+                    self.emit();
+                    return true;
+                }
+                let (prev_files, prev_truncated) = self
+                    .files_assist
+                    .as_ref()
+                    .filter(|f| f.pane_id == pane_id)
+                    .map(|f| (f.files.clone(), f.truncated))
+                    .unwrap_or_default();
+                let request_id = Uuid::new_v4().to_string();
+                self.files_assist = Some(InternalFilesAssist {
+                    pane_id: pane_id.clone(),
+                    query: query.clone(),
+                    request_id: Some(request_id.clone()),
+                    loading: true,
+                    files: prev_files,
+                    truncated: prev_truncated,
+                    error: None,
+                });
+                self.send_ws(MobileToRelay::RequestProjectFiles {
+                    request_id,
+                    pane_id,
+                    query,
+                });
+                self.emit();
+            }
+
+            ActorCmd::RequestProjectSkills { pane_id, force } => {
+                if !self.supports_input_assist {
+                    return true;
+                }
+                if !force
+                    && self
+                        .skills_assist
+                        .as_ref()
+                        .is_some_and(|s| s.pane_id == pane_id && (s.loaded || s.loading))
+                {
+                    return true;
+                }
+                if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                    self.skills_assist = Some(InternalSkillsAssist {
+                        pane_id,
+                        request_id: None,
+                        loading: false,
+                        loaded: false,
+                        prefix: "/".into(),
+                        skills: Vec::new(),
+                        error: Some(UiAssistFailReason::DesktopOffline),
+                    });
+                    self.emit();
+                    return true;
+                }
+                let (prev_prefix, prev_skills) = self
+                    .skills_assist
+                    .as_ref()
+                    .filter(|s| s.pane_id == pane_id)
+                    .map(|s| (s.prefix.clone(), s.skills.clone()))
+                    .unwrap_or_else(|| ("/".into(), Vec::new()));
+                let request_id = Uuid::new_v4().to_string();
+                self.skills_assist = Some(InternalSkillsAssist {
+                    pane_id: pane_id.clone(),
+                    request_id: Some(request_id.clone()),
+                    loading: true,
+                    loaded: false,
+                    prefix: prev_prefix,
+                    skills: prev_skills,
+                    error: None,
+                });
+                self.send_ws(MobileToRelay::RequestProjectSkills {
+                    request_id,
+                    pane_id,
+                });
+                self.emit();
+            }
+
+            ActorCmd::AddAttachments { pane_id, files } => {
+                let link_ready = self.upload_link_ready();
+                let effects = self.uploads.add_files(pane_id, files, link_ready);
+                self.apply_upload_effects(effects);
+                self.emit();
+            }
+
+            ActorCmd::RemoveAttachment { pane_id, id } => {
+                let link_ready = self.upload_link_ready();
+                let (changed, effects) = self.uploads.remove(&pane_id, &id, link_ready);
+                self.apply_upload_effects(effects);
+                if changed {
+                    self.emit();
+                }
+            }
+
+            ActorCmd::RetryAttachment { pane_id, id } => {
+                let link_ready = self.upload_link_ready();
+                let (changed, effects) = self.uploads.retry(&pane_id, &id, link_ready);
+                self.apply_upload_effects(effects);
+                if changed {
                     self.emit();
                 }
             }
@@ -1358,7 +2301,9 @@ impl ActorState {
                 self.conn = None;
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
+                    mirror.pending_terminal_key_ids.clear();
                 }
+                self.uploads.on_link_lost();
                 if let Some(err) = error {
                     self.last_error = Some(err);
                 }
@@ -1398,6 +2343,71 @@ impl ActorState {
                 {
                     self.starting = None;
                     self.start_error = Some(UiStartError::Timeout);
+                    self.emit();
+                }
+            }
+
+            ActorCmd::HistoryListTimeout { request_id } => {
+                if let Some(list) = &mut self.history_list {
+                    if list.request_id.as_deref() == Some(request_id.as_str()) {
+                        list.request_id = None;
+                        list.loading = false;
+                        list.error = Some(UiHistoryFailReason::Timeout);
+                        self.emit();
+                    }
+                }
+            }
+
+            ActorCmd::HistoryPreviewTimeout { request_id } => {
+                if let Some(preview) = &mut self.history_preview {
+                    if preview.request_id.as_deref() == Some(request_id.as_str()) {
+                        preview.request_id = None;
+                        preview.loading_older = false;
+                        preview.error = Some(UiHistoryFailReason::Timeout);
+                        self.emit();
+                    }
+                }
+            }
+
+            ActorCmd::UploadChunkRead {
+                token,
+                upload_id,
+                seq,
+                result,
+            } => {
+                if self.uploads.active_token() != Some(token) {
+                    return true;
+                }
+                match result {
+                    Ok(data) => {
+                        self.send_ws(MobileToRelay::UploadChunk {
+                            upload_id,
+                            seq,
+                            data,
+                        });
+                        self.apply_upload_effects(vec![UploadEffect::ArmTimeout {
+                            token,
+                            secs: UPLOAD_ACK_TIMEOUT_SECS,
+                        }]);
+                    }
+                    Err(err) => {
+                        let link_ready = self.upload_link_ready();
+                        let (changed, effects) =
+                            self.uploads
+                                .handle_chunk_read_failed(token, err, link_ready);
+                        self.apply_upload_effects(effects);
+                        if changed {
+                            self.emit();
+                        }
+                    }
+                }
+            }
+
+            ActorCmd::UploadTimeout { token } => {
+                let link_ready = self.upload_link_ready();
+                let (changed, effects) = self.uploads.handle_timeout(token, link_ready);
+                self.apply_upload_effects(effects);
+                if changed {
                     self.emit();
                 }
             }
@@ -1624,11 +2634,15 @@ impl MobileClientCore {
         let _ = self.cmd_tx.send(ActorCmd::LoadOlderMirror);
     }
 
-    pub async fn send_command(&self, text: String) -> Option<String> {
+    pub async fn send_command(&self, text: String, attachments: Vec<String>) -> Option<String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self
             .cmd_tx
-            .send(ActorCmd::SendCommand { text, reply: tx })
+            .send(ActorCmd::SendCommand {
+                text,
+                attachments,
+                reply: tx,
+            })
             .is_err()
         {
             return None;
@@ -1665,6 +2679,22 @@ impl MobileClientCore {
 
     pub fn clear_command_receipt(&self) {
         let _ = self.cmd_tx.send(ActorCmd::ClearCommandReceipt);
+    }
+
+    pub fn set_mirror_view_mode(&self, mode: UiMirrorViewMode) {
+        let _ = self.cmd_tx.send(ActorCmd::SetMirrorViewMode { mode });
+    }
+
+    pub async fn send_terminal_key(&self, key: UiTerminalKey) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::SendTerminalKey { key, reply: tx })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     pub async fn rename_pane(&self, pane_id: String, title: String) -> bool {
@@ -1705,8 +2735,92 @@ impl MobileClientCore {
         rx.await.unwrap_or(false)
     }
 
+    pub async fn resume_ai_session(
+        &self,
+        project_id: String,
+        project_name: String,
+        session: UiHistorySession,
+    ) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::ResumeAiSession {
+                project_id,
+                project_name,
+                session,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
     pub fn clear_start_error(&self) {
         let _ = self.cmd_tx.send(ActorCmd::ClearStartError);
+    }
+
+    pub fn open_project_history(&self, project_id: String, project_name: String) {
+        let _ = self.cmd_tx.send(ActorCmd::OpenProjectHistory {
+            project_id,
+            project_name,
+        });
+    }
+
+    pub fn refresh_project_history(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::RefreshProjectHistory);
+    }
+
+    pub fn close_project_history(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::CloseProjectHistory);
+    }
+
+    pub fn open_history_preview(
+        &self,
+        project_id: String,
+        project_name: String,
+        session: UiHistorySession,
+    ) {
+        let _ = self.cmd_tx.send(ActorCmd::OpenHistoryPreview {
+            project_id,
+            project_name,
+            session,
+        });
+    }
+
+    pub fn load_older_history_preview(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::LoadOlderHistoryPreview);
+    }
+
+    pub fn close_history_preview(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::CloseHistoryPreview);
+    }
+
+    pub fn request_project_files(&self, pane_id: String, query: String) {
+        let _ = self
+            .cmd_tx
+            .send(ActorCmd::RequestProjectFiles { pane_id, query });
+    }
+
+    pub fn request_project_skills(&self, pane_id: String, force: bool) {
+        let _ = self
+            .cmd_tx
+            .send(ActorCmd::RequestProjectSkills { pane_id, force });
+    }
+
+    pub fn add_attachments(&self, pane_id: String, files: Vec<UiUploadFileInput>) {
+        let _ = self
+            .cmd_tx
+            .send(ActorCmd::AddAttachments { pane_id, files });
+    }
+
+    pub fn remove_attachment(&self, pane_id: String, id: String) {
+        let _ = self.cmd_tx.send(ActorCmd::RemoveAttachment { pane_id, id });
+    }
+
+    pub fn retry_attachment(&self, pane_id: String, id: String) {
+        let _ = self.cmd_tx.send(ActorCmd::RetryAttachment { pane_id, id });
     }
 }
 

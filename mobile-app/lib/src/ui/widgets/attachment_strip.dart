@@ -1,0 +1,526 @@
+import 'dart:io';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../i18n/app_strings.dart';
+import '../../rust/api/types.dart';
+import '../../state/app_controller.dart';
+import '../../theme/app_theme.dart';
+import '../../utils/input_assist.dart';
+
+/// 底部弹出附件来源选择抽屉：拍照 / 从相册选图 / 选择任意文件。
+///
+/// - 图片来源使用 `ImagePicker` 原生按长边 2048、JPEG 质量 85 压缩；
+/// - 任意文件来源使用 Flutter 官方 `file_selector`（`openFiles`），若 Android SAF
+///   返回 `content://` URI 或非常规文件路径则按 `openRead()` 字节流拷贝至应用临时目录，
+///   再交给 Rust Core 256KiB 停等分块上传。
+Future<void> showAttachmentSourceSheet({
+  required BuildContext context,
+  required AppController controller,
+  required String paneId,
+}) async {
+  final c = context.appColors;
+  final s = controller.strings;
+
+  final source = await showModalBottomSheet<_AttachSource>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 2, 4, 10),
+              child: Text(
+                s.attachAdd,
+                style: TextStyle(
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary,
+                ),
+              ),
+            ),
+            _SourceTile(
+              icon: Icons.photo_camera_outlined,
+              label: s.attachTakePhoto,
+              onTap: () => Navigator.of(ctx).pop(_AttachSource.camera),
+            ),
+            const SizedBox(height: 8),
+            _SourceTile(
+              icon: Icons.photo_library_outlined,
+              label: s.attachPickPhotos,
+              onTap: () => Navigator.of(ctx).pop(_AttachSource.gallery),
+            ),
+            const SizedBox(height: 8),
+            _SourceTile(
+              icon: Icons.folder_open_outlined,
+              label: s.attachPickFiles,
+              onTap: () => Navigator.of(ctx).pop(_AttachSource.files),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  if (source == null || !context.mounted) return;
+
+  try {
+    final inputs = await _pickForSource(source);
+    if (inputs.isNotEmpty) {
+      controller.addAttachments(paneId, inputs);
+    }
+  } catch (e) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('${s.attachFailReason('readFailed')}: $e'),
+        ),
+      );
+  }
+}
+
+enum _AttachSource { camera, gallery, files }
+
+Future<List<UiUploadFileInput>> _pickForSource(_AttachSource source) async {
+  final picker = ImagePicker();
+  switch (source) {
+    case _AttachSource.camera:
+      final photo = await picker.pickImage(
+        source: ImageSource.camera,
+        maxWidth: 2048,
+        maxHeight: 2048,
+        imageQuality: 85,
+      );
+      if (photo == null) return const [];
+      return [
+        UiUploadFileInput(
+          localPath: photo.path,
+          name: photo.name.isNotEmpty ? photo.name : 'photo.jpg',
+          mime: photo.mimeType ?? 'image/jpeg',
+        ),
+      ];
+    case _AttachSource.gallery:
+      final photos = await picker.pickMultiImage(
+        maxWidth: 2048,
+        maxHeight: 2048,
+        imageQuality: 85,
+      );
+      return photos
+          .map(
+            (p) => UiUploadFileInput(
+              localPath: p.path,
+              name: p.name.isNotEmpty ? p.name : 'image.jpg',
+              mime: p.mimeType ?? '',
+            ),
+          )
+          .toList(growable: false);
+    case _AttachSource.files:
+      final picked = await openFiles();
+      if (picked.isEmpty) return const [];
+      final out = <UiUploadFileInput>[];
+      for (final file in picked) {
+        final localPath = await _materializeXFile(file);
+        if (localPath == null) continue;
+        out.add(
+          UiUploadFileInput(
+            localPath: localPath,
+            name: file.name.isNotEmpty ? file.name : 'file',
+            mime: file.mimeType ?? '',
+          ),
+        );
+      }
+      return out;
+  }
+}
+
+/// 若 `XFile.path` 已有本地磁盘路径则直接复用；若为 Android SAF `content://` URI，
+/// 按字节流拷贝至系统临时目录，避免将大文件整份读入 Dart 堆内存。
+Future<String?> _materializeXFile(XFile file) async {
+  final direct = file.path;
+  if (direct.isNotEmpty &&
+      !direct.startsWith('content://') &&
+      await File(direct).exists()) {
+    return direct;
+  }
+  final tmpDir = Directory(
+    '${Directory.systemTemp.path}${Platform.pathSeparator}mt_uploads',
+  );
+  if (!await tmpDir.exists()) {
+    await tmpDir.create(recursive: true);
+  }
+  final rawName = file.name.isNotEmpty ? file.name : 'file';
+  final safeName = rawName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+  final stamp = DateTime.now().microsecondsSinceEpoch;
+  final outFile = File(
+    '${tmpDir.path}${Platform.pathSeparator}${stamp}_$safeName',
+  );
+  final sink = outFile.openWrite();
+  try {
+    await for (final chunk in file.openRead()) {
+      sink.add(chunk);
+    }
+    await sink.flush();
+    return outFile.path;
+  } catch (_) {
+    try {
+      await outFile.delete();
+    } catch (_) {}
+    return null;
+  } finally {
+    await sink.close();
+  }
+}
+
+class _SourceTile extends StatelessWidget {
+  const _SourceTile({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    return Material(
+      color: c.bgBase,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(13),
+        side: BorderSide(color: c.borderSubtle, width: 0.9),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+          child: Row(
+            children: [
+              Icon(icon, size: 20, color: c.accent),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, size: 18, color: c.textMuted),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 输入框上方的横向滚动附件卡片条。
+class AttachmentStrip extends StatelessWidget {
+  const AttachmentStrip({
+    super.key,
+    required this.paneId,
+    required this.attachments,
+    required this.locked,
+    required this.strings,
+    required this.onRemove,
+    required this.onRetry,
+  });
+
+  final String paneId;
+  final List<UiAttachment> attachments;
+  final bool locked;
+  final AppStrings strings;
+  final void Function(String id) onRemove;
+  final void Function(String id) onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    if (attachments.isEmpty) return const SizedBox.shrink();
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: attachments
+              .map(
+                (a) => Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: _AttachmentCard(
+                    attachment: a,
+                    locked: locked,
+                    strings: strings,
+                    onRemove: () => onRemove(a.id),
+                    onRetry: () => onRetry(a.id),
+                  ),
+                ),
+              )
+              .toList(growable: false),
+        ),
+      ),
+    );
+  }
+}
+
+class _AttachmentCard extends StatelessWidget {
+  const _AttachmentCard({
+    required this.attachment,
+    required this.locked,
+    required this.strings,
+    required this.onRemove,
+    required this.onRetry,
+  });
+
+  final UiAttachment attachment;
+  final bool locked;
+  final AppStrings strings;
+  final VoidCallback onRemove;
+  final VoidCallback onRetry;
+
+  String _statusLabel() {
+    switch (attachment.state) {
+      case UiAttachmentState.queued:
+        return strings.attachQueued;
+      case UiAttachmentState.uploading:
+        return strings.attachUploading(uploadPercent(attachment));
+      case UiAttachmentState.finalizing:
+        return strings.attachFinalizing;
+      case UiAttachmentState.ready:
+        return strings.attachReady;
+      case UiAttachmentState.failed:
+        return strings.attachFailed;
+    }
+  }
+
+  String _failReasonText() {
+    final code = switch (attachment.failReason) {
+      UiAttachmentFailReason.desktopOffline => 'desktopOffline',
+      UiAttachmentFailReason.paneNotFound => 'paneNotFound',
+      UiAttachmentFailReason.uploadNotFound => 'uploadNotFound',
+      UiAttachmentFailReason.invalidChunk => 'invalidChunk',
+      UiAttachmentFailReason.remoteFailed => 'remoteFailed',
+      UiAttachmentFailReason.timeout => 'timeout',
+      UiAttachmentFailReason.disconnected => 'disconnected',
+      UiAttachmentFailReason.readFailed => 'readFailed',
+      UiAttachmentFailReason.expired => 'expired',
+      UiAttachmentFailReason.writeFailed || null => 'writeFailed',
+    };
+    final base = strings.attachFailReason(code);
+    final detail = attachment.detail?.trim() ?? '';
+    return detail.isEmpty ? base : '$base ($detail)';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final a = attachment;
+    final busy = a.state == UiAttachmentState.uploading ||
+        a.state == UiAttachmentState.finalizing;
+    final failed = a.state == UiAttachmentState.failed;
+    final ready = a.state == UiAttachmentState.ready;
+    final percent = uploadPercent(a);
+
+    final borderColor = failed
+        ? c.error.withValues(alpha: 0.6)
+        : ready
+            ? c.success.withValues(alpha: 0.5)
+            : c.borderSubtle;
+
+    return Container(
+      width: 214,
+      decoration: BoxDecoration(
+        color: c.bgBase,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor, width: 0.9),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 8, 6, 7),
+            child: Row(
+              children: [
+                _Thumb(attachment: a),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        a.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          Text(
+                            formatBytes(a.size),
+                            style: TextStyle(fontSize: 11, color: c.textMuted),
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              _statusLabel(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: failed
+                                    ? c.error
+                                    : ready
+                                        ? c.success
+                                        : c.accent,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: locked
+                      ? null
+                      : () {
+                          HapticFeedback.selectionClick();
+                          onRemove();
+                        },
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: locked
+                          ? c.textMuted.withValues(alpha: 0.4)
+                          : c.textMuted,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (failed)
+            Container(
+              padding: const EdgeInsets.fromLTRB(8, 4, 6, 6),
+              color: c.error.withValues(alpha: 0.1),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _failReasonText(),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: c.error),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      minimumSize: Size.zero,
+                    ),
+                    onPressed: locked ? null : onRetry,
+                    child: Text(
+                      strings.attachRetry,
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (a.large && !ready)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+              child: Text(
+                strings.attachLargeWarn(formatBytes(a.size)),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10.5, color: c.attention),
+              ),
+            ),
+          if (busy)
+            LinearProgressIndicator(
+              value: a.state == UiAttachmentState.finalizing
+                  ? null
+                  : percent / 100.0,
+              minHeight: 2.5,
+              backgroundColor: c.borderSubtle,
+              color: c.accent,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Thumb extends StatelessWidget {
+  const _Thumb({required this.attachment});
+
+  final UiAttachment attachment;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    Widget badge() => Container(
+          width: 36,
+          height: 36,
+          decoration: BoxDecoration(
+            color: c.bgElevated,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            extensionBadge(attachment.name),
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              color: c.textSecondary,
+            ),
+          ),
+        );
+
+    if (!attachment.isImage || attachment.localPath.isEmpty) {
+      return badge();
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: Image.file(
+        File(attachment.localPath),
+        width: 36,
+        height: 36,
+        fit: BoxFit.cover,
+        cacheWidth: 96,
+        errorBuilder: (_, _, _) => badge(),
+      ),
+    );
+  }
+}

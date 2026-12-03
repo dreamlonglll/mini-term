@@ -5,14 +5,17 @@ use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use mt_mobile_core::api::types::{
-    UiMirrorRowKind, UiPhase, UiReceiptKind, UiState,
+    UiAttachmentState, UiMirrorRowKind, UiMirrorViewMode, UiPhase, UiReceiptKind, UiState,
+    UiTerminalKey, UiUploadFileInput,
 };
 use mt_mobile_core::MobileClientCore;
 use mt_relay_protocol::{
-    DesktopToRelay, MirrorMessage, MirrorQuestionItem, MirrorQuestionOption, MobileLauncher,
-    MobilePane, MobileProject, RelayToDesktop, PROTOCOL_VERSION,
+    DesktopToRelay, MirrorMessage, MirrorQuestionItem, MirrorQuestionOption, MobileHistorySession,
+    MobileLauncher, MobilePane, MobileProject, MobileProjectFile, MobileSkillItem, RelayToDesktop,
+    TerminalKey, TerminalLine, TerminalSpan, PROTOCOL_VERSION, UPLOAD_CHUNK_BYTES,
 };
 use mt_relay_server::{app, RelayState};
 use tokio::net::TcpStream;
@@ -293,7 +296,7 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
 
     // 发送文本指令
     let cmd_id = client
-        .send_command("ship it".into())
+        .send_command("ship it".into(), Vec::new())
         .await
         .expect("send_command should succeed");
     match recv_desktop(&mut desktop_ws).await {
@@ -332,4 +335,603 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
     let revoked = wait_state(&mut state_rx, |s| s.phase == UiPhase::Revoked).await;
     assert!(revoked.saved_desktops.is_empty());
     assert!(revoked.mirror.is_none());
+}
+
+#[tokio::test]
+async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
+    let addr = spawn_relay().await;
+    let (mut desktop_ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
+            .await
+            .expect("desktop connect failed");
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            desktop_key: DESKTOP_KEY.into(),
+            desktop_id: Some("desk-s2".into()),
+            desktop_name: Some("Stage2Box".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::HelloAck { .. }
+    ));
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::PairingUpdate { paired: false }
+    ));
+    send_desktop(&mut desktop_ws, &DesktopToRelay::RequestPairingCode).await;
+    let code = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::PairingCode { code } => code,
+        other => panic!("expected PairingCode, got {other:?}"),
+    };
+
+    let client = MobileClientCore::new();
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<UiState>();
+    client.set_listener(Box::new(move |s| {
+        let _ = state_tx.send(s);
+    }));
+    let _ = wait_state(&mut state_rx, |s| s.phase == UiPhase::Idle).await;
+
+    client
+        .pair_with_link(format!("http://{addr}/?desktop=desk-s2#pair={code}"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let _ = recv_desktop(&mut desktop_ws).await;
+    }
+    let _ = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.desktop_online == Some(true)
+    })
+    .await;
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionsSnapshot {
+            projects: vec![MobileProject {
+                project_id: "proj-s2".into(),
+                name: "mini-term".into(),
+                can_start_session: true,
+                group_path: vec![],
+                panes: vec![MobilePane {
+                    pane_id: "pane-s2".into(),
+                    title: "Codex".into(),
+                    status: "ai-working".into(),
+                    needs_attention: true,
+                }],
+            }],
+            launchers: vec![MobileLauncher {
+                id: "codex".into(),
+                name: "Codex".into(),
+            }],
+            supports_history: true,
+            supports_terminal_view: true,
+            supports_input_assist: true,
+            supports_attachments: true,
+        },
+    )
+    .await;
+    let _ = wait_state(&mut state_rx, |s| s.projects.len() == 1).await;
+
+    // 1) 实时终端视图：打开镜像 → 切到终端 → 接收快照 → 发送应急键 KeyY → 切回对话
+    client.open_mirror("pane-s2".into(), "Codex".into());
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribePane { pane_id } if pane_id == "pane-s2"
+    ));
+
+    client.set_mirror_view_mode(UiMirrorViewMode::Terminal);
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribeTerminal { pane_id } if pane_id == "pane-s2"
+    ));
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::TerminalScreen {
+            pane_id: "pane-s2".into(),
+            cols: 80,
+            rows: 24,
+            cursor_row: 0,
+            cursor_col: 12,
+            cursor_visible: true,
+            alt_screen: true,
+            lines: vec![TerminalLine {
+                wrapped: false,
+                spans: vec![TerminalSpan {
+                    text: "Allow tool? [y/n]".into(),
+                    fg: Some("ansi:11".into()),
+                    bg: None,
+                    bold: true,
+                    dim: false,
+                    inverse: false,
+                }],
+            }],
+        },
+    )
+    .await;
+
+    let term_state = wait_state(&mut state_rx, |s| {
+        s.mirror
+            .as_ref()
+            .and_then(|m| m.terminal_screen.as_ref())
+            .is_some()
+    })
+    .await;
+    let screen = term_state
+        .mirror
+        .as_ref()
+        .unwrap()
+        .terminal_screen
+        .as_ref()
+        .unwrap();
+    assert_eq!(screen.cols, 80);
+    assert!(screen.alt_screen);
+    assert_eq!(screen.lines[0].spans[0].text, "Allow tool? [y/n]");
+
+    assert!(client.send_terminal_key(UiTerminalKey::KeyY).await);
+    let key_cmd_id = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::SendTerminalKey {
+            pane_id,
+            command_id,
+            key,
+        } => {
+            assert_eq!(pane_id, "pane-s2");
+            assert_eq!(key, TerminalKey::KeyY);
+            command_id
+        }
+        other => panic!("expected SendTerminalKey, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::CommandReceipt {
+            pane_id: "pane-s2".into(),
+            command_id: key_cmd_id,
+            ok: true,
+            reason: None,
+        },
+    )
+    .await;
+
+    client.set_mirror_view_mode(UiMirrorViewMode::Chat);
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::UnsubscribeTerminal { pane_id } if pane_id == "pane-s2"
+    ));
+
+    // 2) 输入辅助：@ 文件引用 + / 技能补全（带 Codex `$` prefix）
+    client.request_project_files("pane-s2".into(), "src/".into());
+    let files_req_id = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::RequestProjectFiles {
+            request_id,
+            pane_id,
+            query,
+        } => {
+            assert_eq!(pane_id, "pane-s2");
+            assert_eq!(query, "src/");
+            request_id
+        }
+        other => panic!("expected RequestProjectFiles, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::ProjectFiles {
+            request_id: files_req_id,
+            pane_id: "pane-s2".into(),
+            ok: true,
+            files: vec![MobileProjectFile {
+                path: "src/main.rs".into(),
+            }],
+            truncated: false,
+            reason: None,
+        },
+    )
+    .await;
+    let files_state = wait_state(&mut state_rx, |s| {
+        s.assist
+            .files
+            .as_ref()
+            .is_some_and(|f| !f.loading && f.files.len() == 1)
+    })
+    .await;
+    assert_eq!(
+        files_state.assist.files.as_ref().unwrap().files[0].path,
+        "src/main.rs"
+    );
+
+    client.request_project_skills("pane-s2".into(), false);
+    let skills_req_id = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::RequestProjectSkills {
+            request_id,
+            pane_id,
+        } => {
+            assert_eq!(pane_id, "pane-s2");
+            request_id
+        }
+        other => panic!("expected RequestProjectSkills, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::ProjectSkills {
+            request_id: skills_req_id,
+            pane_id: "pane-s2".into(),
+            ok: true,
+            prefix: "$".into(),
+            skills: vec![MobileSkillItem {
+                name: "tdd".into(),
+                description: "Test-driven development".into(),
+                source: "user".into(),
+            }],
+            reason: None,
+        },
+    )
+    .await;
+    let skills_state = wait_state(&mut state_rx, |s| {
+        s.assist
+            .skills
+            .as_ref()
+            .is_some_and(|sk| sk.loaded && sk.skills.len() == 1)
+    })
+    .await;
+    assert_eq!(skills_state.assist.skills.as_ref().unwrap().prefix, "$");
+
+    // 3) 多块 256KiB 停等流式附件上传 + 纯附件空文本指令发送 + 回执清理
+    let tmp_dir = std::env::temp_dir().join("mt-mobile-stage2-int");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let payload: Vec<u8> = (0..(UPLOAD_CHUNK_BYTES + 1234))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let file_path = tmp_dir.join(format!("blob-{}.bin", uuid::Uuid::new_v4()));
+    std::fs::write(&file_path, &payload).unwrap();
+
+    client.add_attachments(
+        "pane-s2".into(),
+        vec![UiUploadFileInput {
+            local_path: file_path.to_string_lossy().into(),
+            name: "blob.bin".into(),
+            mime: "application/octet-stream".into(),
+        }],
+    );
+
+    let upload_id = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::UploadBegin {
+            upload_id,
+            pane_id,
+            file_name,
+            size,
+            ..
+        } => {
+            assert_eq!(pane_id, "pane-s2");
+            assert_eq!(file_name, "blob.bin");
+            assert_eq!(size, payload.len() as u64);
+            upload_id
+        }
+        other => panic!("expected UploadBegin, got {other:?}"),
+    };
+
+    // Ack begin -> 收到第 0 块
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::UploadAck {
+            upload_id: upload_id.clone(),
+            ok: true,
+            next_seq: 0,
+            reason: None,
+        },
+    )
+    .await;
+    let mut reconstructed = Vec::new();
+    match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::UploadChunk {
+            upload_id: uid,
+            seq,
+            data,
+        } => {
+            assert_eq!(uid, upload_id);
+            assert_eq!(seq, 0);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            assert_eq!(decoded.len(), UPLOAD_CHUNK_BYTES);
+            reconstructed.extend_from_slice(&decoded);
+        }
+        other => panic!("expected UploadChunk 0, got {other:?}"),
+    }
+
+    // Ack chunk 0 -> 收到第 1 块
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::UploadAck {
+            upload_id: upload_id.clone(),
+            ok: true,
+            next_seq: 1,
+            reason: None,
+        },
+    )
+    .await;
+    match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::UploadChunk {
+            upload_id: uid,
+            seq,
+            data,
+        } => {
+            assert_eq!(uid, upload_id);
+            assert_eq!(seq, 1);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            assert_eq!(decoded.len(), 1234);
+            reconstructed.extend_from_slice(&decoded);
+        }
+        other => panic!("expected UploadChunk 1, got {other:?}"),
+    }
+    assert_eq!(reconstructed, payload);
+
+    // Ack chunk 1 + UploadResult(ok) -> 附件就绪
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::UploadAck {
+            upload_id: upload_id.clone(),
+            ok: true,
+            next_seq: 2,
+            reason: None,
+        },
+    )
+    .await;
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::UploadResult {
+            upload_id: upload_id.clone(),
+            ok: true,
+            reason: None,
+            detail: None,
+        },
+    )
+    .await;
+
+    let ready_state = wait_state(&mut state_rx, |s| {
+        s.attachments_by_pane
+            .get("pane-s2")
+            .and_then(|v| v.first())
+            .is_some_and(|a| a.state == UiAttachmentState::Ready)
+    })
+    .await;
+    let ready_uid = ready_state.attachments_by_pane["pane-s2"][0]
+        .upload_id
+        .clone();
+    assert_eq!(ready_uid, upload_id);
+
+    // 纯附件空文本发送指令
+    let attach_cmd_id = client
+        .send_command(String::new(), vec![upload_id.clone()])
+        .await
+        .expect("attachment-only send should succeed");
+    match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::MobileCommand {
+            pane_id,
+            command_id,
+            text,
+            attachments,
+        } => {
+            assert_eq!(pane_id, "pane-s2");
+            assert_eq!(command_id, attach_cmd_id);
+            assert!(text.is_empty());
+            assert_eq!(attachments, vec![upload_id.clone()]);
+        }
+        other => panic!("expected MobileCommand with attachment, got {other:?}"),
+    }
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::CommandReceipt {
+            pane_id: "pane-s2".into(),
+            command_id: attach_cmd_id,
+            ok: true,
+            reason: None,
+        },
+    )
+    .await;
+    let _ = wait_state(&mut state_rx, |s| {
+        !s.attachments_by_pane.contains_key("pane-s2")
+    })
+    .await;
+    let _ = std::fs::remove_file(file_path);
+
+    // 4) 历史会话列表 → 只读正文分页 → 续接历史会话并自动进入新 pane 镜像
+    client.close_mirror();
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::UnsubscribePane { pane_id } if pane_id == "pane-s2"
+    ));
+
+    client.open_project_history("proj-s2".into(), "mini-term".into());
+    let hist_req = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::RequestSessionHistory {
+            request_id,
+            project_id,
+        } => {
+            assert_eq!(project_id, "proj-s2");
+            request_id
+        }
+        other => panic!("expected RequestSessionHistory, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionHistory {
+            request_id: hist_req,
+            project_id: "proj-s2".into(),
+            ok: true,
+            sessions: vec![MobileHistorySession {
+                session_id: "sess-9".into(),
+                agent: "claude".into(),
+                agent_label: "Claude Code".into(),
+                title: "Fix scroll bug".into(),
+                timestamp: "2026-12-03T02:00:00Z".into(),
+                can_resume: true,
+                live_pane_id: None,
+            }],
+            reason: None,
+        },
+    )
+    .await;
+    let hist_state = wait_state(&mut state_rx, |s| {
+        s.history_list
+            .as_ref()
+            .is_some_and(|h| !h.loading && h.sessions.len() == 1)
+    })
+    .await;
+    let sess = hist_state.history_list.as_ref().unwrap().sessions[0].clone();
+
+    client.open_history_preview("proj-s2".into(), "mini-term".into(), sess.clone());
+    let content_req = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::RequestSessionContent {
+            request_id,
+            before_seq,
+            ..
+        } => {
+            assert_eq!(before_seq, None);
+            request_id
+        }
+        other => panic!("expected RequestSessionContent, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionContent {
+            request_id: content_req,
+            project_id: "proj-s2".into(),
+            session_id: "sess-9".into(),
+            ok: true,
+            has_more: true,
+            messages: vec![MirrorMessage {
+                seq: 10,
+                source: "assistant".into(),
+                content: "Recent reply".into(),
+                ..Default::default()
+            }],
+            reason: None,
+        },
+    )
+    .await;
+    let _ = wait_state(&mut state_rx, |s| {
+        s.history_preview
+            .as_ref()
+            .is_some_and(|p| p.loaded && p.rows.len() == 1 && p.has_more)
+    })
+    .await;
+
+    // 翻页加载更早消息
+    client.load_older_history_preview();
+    let older_req = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::RequestSessionContent {
+            request_id,
+            before_seq,
+            ..
+        } => {
+            assert_eq!(before_seq, Some(10));
+            request_id
+        }
+        other => panic!("expected older RequestSessionContent, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionContent {
+            request_id: older_req,
+            project_id: "proj-s2".into(),
+            session_id: "sess-9".into(),
+            ok: true,
+            has_more: false,
+            messages: vec![MirrorMessage {
+                seq: 5,
+                source: "desktop".into(),
+                content: "Earlier prompt".into(),
+                ..Default::default()
+            }],
+            reason: None,
+        },
+    )
+    .await;
+    let _ = wait_state(&mut state_rx, |s| {
+        s.history_preview
+            .as_ref()
+            .is_some_and(|p| !p.loading_older && p.rows.len() == 2 && !p.has_more)
+    })
+    .await;
+
+    // 续接历史会话 -> 收到回执 + SessionsDelta -> 自动打开新 pane 镜像并标绿历史条目
+    assert!(
+        client
+            .resume_ai_session("proj-s2".into(), "mini-term".into(), sess)
+            .await
+    );
+    let resume_req = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::ResumeAiSession {
+            request_id,
+            project_id,
+            agent,
+            session_id,
+        } => {
+            assert_eq!(project_id, "proj-s2");
+            assert_eq!(agent, "claude");
+            assert_eq!(session_id, "sess-9");
+            request_id
+        }
+        other => panic!("expected ResumeAiSession, got {other:?}"),
+    };
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::StartSessionReceipt {
+            request_id: resume_req,
+            ok: true,
+            pane_id: Some("pane-resumed".into()),
+            reason: None,
+        },
+    )
+    .await;
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionsDelta {
+            upserts: vec![MobileProject {
+                project_id: "proj-s2".into(),
+                name: "mini-term".into(),
+                can_start_session: true,
+                group_path: vec![],
+                panes: vec![
+                    MobilePane {
+                        pane_id: "pane-s2".into(),
+                        title: "Codex".into(),
+                        status: "ai-idle".into(),
+                        needs_attention: false,
+                    },
+                    MobilePane {
+                        pane_id: "pane-resumed".into(),
+                        title: "Fix scroll bug".into(),
+                        status: "ai-idle".into(),
+                        needs_attention: false,
+                    },
+                ],
+            }],
+            removed_project_ids: vec![],
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribePane { pane_id } if pane_id == "pane-resumed"
+    ));
+    let resumed_state = wait_state(&mut state_rx, |s| {
+        s.mirror
+            .as_ref()
+            .is_some_and(|m| m.pane_id == "pane-resumed")
+    })
+    .await;
+    assert!(resumed_state.history_preview.is_none());
+    assert_eq!(
+        resumed_state.history_list.as_ref().unwrap().sessions[0]
+            .live_pane_id
+            .as_deref(),
+        Some("pane-resumed")
+    );
 }

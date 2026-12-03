@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -206721166;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1821066153;
 
 // Section: executor
 
@@ -48,6 +48,61 @@ flutter_rust_bridge::frb_generated_default_handler!();
 
 // Section: wire_funcs
 
+fn wire__crate__api__MobileRelayClient_add_attachments_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_add_attachments",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_pane_id = <String>::sse_decode(&mut deserializer);
+            let api_files =
+                <Vec<crate::api::types::UiUploadFileInput>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::add_attachments(
+                        &*api_that_guard,
+                        api_pane_id,
+                        api_files,
+                    );
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_answer_question_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -267,6 +322,54 @@ fn wire__crate__api__MobileRelayClient_clear_start_error_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_close_history_preview_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_close_history_preview",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::close_history_preview(&*api_that_guard);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_close_mirror_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -315,6 +418,54 @@ fn wire__crate__api__MobileRelayClient_close_mirror_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_close_project_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_close_project_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::close_project_history(&*api_that_guard);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_default_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -344,6 +495,54 @@ fn wire__crate__api__MobileRelayClient_default_impl(
                     std::result::Result::Ok(output_ok)
                 })())
             }
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_load_older_history_preview_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_load_older_history_preview",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::load_older_history_preview(&*api_that_guard);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
         },
     )
 }
@@ -476,6 +675,62 @@ fn wire__crate__api__MobileRelayClient_on_app_resumed_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_open_history_preview_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_open_history_preview",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_project_id = <String>::sse_decode(&mut deserializer);
+            let api_project_name = <String>::sse_decode(&mut deserializer);
+            let api_session = <crate::api::types::UiHistorySession>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::open_history_preview(
+                        &*api_that_guard,
+                        api_project_id,
+                        api_project_name,
+                        api_session,
+                    );
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_open_mirror_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -523,6 +778,60 @@ fn wire__crate__api__MobileRelayClient_open_mirror_impl(
                         &*api_that_guard,
                         api_pane_id,
                         api_title,
+                    );
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_open_project_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_open_project_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_project_id = <String>::sse_decode(&mut deserializer);
+            let api_project_name = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::open_project_history(
+                        &*api_that_guard,
+                        api_project_id,
+                        api_project_name,
                     );
                 })?;
                 std::result::Result::Ok(output_ok)
@@ -590,6 +899,54 @@ fn wire__crate__api__MobileRelayClient_pair_with_link_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_refresh_project_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_refresh_project_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::refresh_project_history(&*api_that_guard);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_refresh_sessions_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -632,6 +989,60 @@ fn wire__crate__api__MobileRelayClient_refresh_sessions_impl(
                 let api_that_guard = api_that_guard.unwrap();
                 let output_ok = Ok::<_, ()>({
                     crate::api::MobileRelayClient::refresh_sessions(&*api_that_guard);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_remove_attachment_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_remove_attachment",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_pane_id = <String>::sse_decode(&mut deserializer);
+            let api_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::remove_attachment(
+                        &*api_that_guard,
+                        api_pane_id,
+                        api_id,
+                    );
                 })?;
                 std::result::Result::Ok(output_ok)
             })())
@@ -754,6 +1165,234 @@ fn wire__crate__api__MobileRelayClient_rename_pane_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_request_project_files_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_request_project_files",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_pane_id = <String>::sse_decode(&mut deserializer);
+            let api_query = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::request_project_files(
+                        &*api_that_guard,
+                        api_pane_id,
+                        api_query,
+                    );
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_request_project_skills_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_request_project_skills",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_pane_id = <String>::sse_decode(&mut deserializer);
+            let api_force = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::request_project_skills(
+                        &*api_that_guard,
+                        api_pane_id,
+                        api_force,
+                    );
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_resume_ai_session_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_resume_ai_session",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_project_id = <String>::sse_decode(&mut deserializer);
+            let api_project_name = <String>::sse_decode(&mut deserializer);
+            let api_session = <crate::api::types::UiHistorySession>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = Ok::<_, ()>(
+                            crate::api::MobileRelayClient::resume_ai_session(
+                                &*api_that_guard,
+                                api_project_id,
+                                api_project_name,
+                                api_session,
+                            )
+                            .await,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_retry_attachment_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_retry_attachment",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_pane_id = <String>::sse_decode(&mut deserializer);
+            let api_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::retry_attachment(
+                        &*api_that_guard,
+                        api_pane_id,
+                        api_id,
+                    );
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_retry_now_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -828,6 +1467,7 @@ fn wire__crate__api__MobileRelayClient_send_command_impl(
                 flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
             >>::sse_decode(&mut deserializer);
             let api_text = <String>::sse_decode(&mut deserializer);
+            let api_attachments = <Vec<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, ()>(
@@ -850,14 +1490,129 @@ fn wire__crate__api__MobileRelayClient_send_command_impl(
                         }
                         let api_that_guard = api_that_guard.unwrap();
                         let output_ok = Ok::<_, ()>(
-                            crate::api::MobileRelayClient::send_command(&*api_that_guard, api_text)
-                                .await,
+                            crate::api::MobileRelayClient::send_command(
+                                &*api_that_guard,
+                                api_text,
+                                api_attachments,
+                            )
+                            .await,
                         )?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
                 )
             }
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_send_terminal_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_send_terminal_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_key = <crate::api::types::UiTerminalKey>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = Ok::<_, ()>(
+                            crate::api::MobileRelayClient::send_terminal_key(
+                                &*api_that_guard,
+                                api_key,
+                            )
+                            .await,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_set_mirror_view_mode_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_set_mirror_view_mode",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_mode = <crate::api::types::UiMirrorViewMode>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::set_mirror_view_mode(&*api_that_guard, api_mode);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
         },
     )
 }
@@ -1064,6 +1819,38 @@ fn wire__crate__api__parse_pairing_url_impl(
         },
     )
 }
+fn wire__crate__api__types__ui_assist_state_default_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "ui_assist_state_default",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>(crate::api::types::UiAssistState::default())?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 
 // Section: related_funcs
 
@@ -1088,6 +1875,15 @@ impl SseDecode for MobileRelayClient {
             flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
         >>::sse_decode(deserializer);
         return flutter_rust_bridge::for_generated::rust_auto_opaque_decode_owned(inner);
+    }
+}
+
+impl SseDecode for std::collections::HashMap<String, Vec<crate::api::types::UiAttachment>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner =
+            <Vec<(String, Vec<crate::api::types::UiAttachment>)>>::sse_decode(deserializer);
+        return inner.into_iter().collect();
     }
 }
 
@@ -1184,6 +1980,44 @@ impl SseDecode for Vec<(i64, u32)> {
     }
 }
 
+impl SseDecode for Vec<(String, Vec<crate::api::types::UiAttachment>)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<(String, Vec<crate::api::types::UiAttachment>)>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::UiAttachment> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiAttachment>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::UiHistorySession> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiHistorySession>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::types::UiLauncher> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1246,6 +2080,18 @@ impl SseDecode for Vec<crate::api::types::UiProject> {
     }
 }
 
+impl SseDecode for Vec<crate::api::types::UiProjectFile> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiProjectFile>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::types::UiQuestionItem> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1288,6 +2134,60 @@ impl SseDecode for Vec<crate::api::types::UiSavedDesktop> {
     }
 }
 
+impl SseDecode for Vec<crate::api::types::UiSkillItem> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiSkillItem>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::UiTerminalLine> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiTerminalLine>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::UiTerminalSpan> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiTerminalSpan>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::UiUploadFileInput> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiUploadFileInput>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Option<String> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1315,6 +2215,32 @@ impl SseDecode for Option<i64> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<i64>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::UiAssistFailReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiAssistFailReason>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::UiAttachmentFailReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiAttachmentFailReason>::sse_decode(
+                deserializer,
+            ));
         } else {
             return None;
         }
@@ -1360,6 +2286,58 @@ impl SseDecode for Option<crate::api::types::UiCommandUnknownCause> {
     }
 }
 
+impl SseDecode for Option<crate::api::types::UiFilesAssistState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiFilesAssistState>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::UiHistoryFailReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiHistoryFailReason>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::UiHistoryListState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiHistoryListState>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::UiHistoryPreviewState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiHistoryPreviewState>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::types::UiMirrorMessage> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1397,6 +2375,19 @@ impl SseDecode for Option<crate::api::types::UiRejectReason> {
     }
 }
 
+impl SseDecode for Option<crate::api::types::UiSkillsAssistState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiSkillsAssistState>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::types::UiStartError> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1421,12 +2412,41 @@ impl SseDecode for Option<crate::api::types::UiStartSessionState> {
     }
 }
 
+impl SseDecode for Option<crate::api::types::UiTerminalScreen> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiTerminalScreen>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for (i64, u32) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_field0 = <i64>::sse_decode(deserializer);
         let mut var_field1 = <u32>::sse_decode(deserializer);
         return (var_field0, var_field1);
+    }
+}
+
+impl SseDecode for (String, Vec<crate::api::types::UiAttachment>) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_field0 = <String>::sse_decode(deserializer);
+        let mut var_field1 = <Vec<crate::api::types::UiAttachment>>::sse_decode(deserializer);
+        return (var_field0, var_field1);
+    }
+}
+
+impl SseDecode for u16 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_u16::<NativeEndian>().unwrap()
     }
 }
 
@@ -1441,6 +2461,102 @@ impl SseDecode for u8 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_u8().unwrap()
+    }
+}
+
+impl SseDecode for crate::api::types::UiAssistFailReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiAssistFailReason::DesktopOffline,
+            1 => crate::api::types::UiAssistFailReason::PaneNotFound,
+            2 => crate::api::types::UiAssistFailReason::NotSupported,
+            3 => crate::api::types::UiAssistFailReason::ReadFailed,
+            _ => unreachable!("Invalid variant for UiAssistFailReason: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiAssistState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_files =
+            <Option<crate::api::types::UiFilesAssistState>>::sse_decode(deserializer);
+        let mut var_skills =
+            <Option<crate::api::types::UiSkillsAssistState>>::sse_decode(deserializer);
+        return crate::api::types::UiAssistState {
+            files: var_files,
+            skills: var_skills,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiAttachment {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_uploadId = <String>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_mime = <String>::sse_decode(deserializer);
+        let mut var_localPath = <String>::sse_decode(deserializer);
+        let mut var_size = <i64>::sse_decode(deserializer);
+        let mut var_sentBytes = <i64>::sse_decode(deserializer);
+        let mut var_isImage = <bool>::sse_decode(deserializer);
+        let mut var_large = <bool>::sse_decode(deserializer);
+        let mut var_state = <crate::api::types::UiAttachmentState>::sse_decode(deserializer);
+        let mut var_failReason =
+            <Option<crate::api::types::UiAttachmentFailReason>>::sse_decode(deserializer);
+        let mut var_detail = <Option<String>>::sse_decode(deserializer);
+        return crate::api::types::UiAttachment {
+            id: var_id,
+            upload_id: var_uploadId,
+            name: var_name,
+            mime: var_mime,
+            local_path: var_localPath,
+            size: var_size,
+            sent_bytes: var_sentBytes,
+            is_image: var_isImage,
+            large: var_large,
+            state: var_state,
+            fail_reason: var_failReason,
+            detail: var_detail,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiAttachmentFailReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiAttachmentFailReason::DesktopOffline,
+            1 => crate::api::types::UiAttachmentFailReason::PaneNotFound,
+            2 => crate::api::types::UiAttachmentFailReason::UploadNotFound,
+            3 => crate::api::types::UiAttachmentFailReason::InvalidChunk,
+            4 => crate::api::types::UiAttachmentFailReason::WriteFailed,
+            5 => crate::api::types::UiAttachmentFailReason::RemoteFailed,
+            6 => crate::api::types::UiAttachmentFailReason::Timeout,
+            7 => crate::api::types::UiAttachmentFailReason::Disconnected,
+            8 => crate::api::types::UiAttachmentFailReason::ReadFailed,
+            9 => crate::api::types::UiAttachmentFailReason::Expired,
+            _ => unreachable!("Invalid variant for UiAttachmentFailReason: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiAttachmentState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiAttachmentState::Queued,
+            1 => crate::api::types::UiAttachmentState::Uploading,
+            2 => crate::api::types::UiAttachmentState::Finalizing,
+            3 => crate::api::types::UiAttachmentState::Ready,
+            4 => crate::api::types::UiAttachmentState::Failed,
+            _ => unreachable!("Invalid variant for UiAttachmentState: {}", inner),
+        };
     }
 }
 
@@ -1486,6 +2602,110 @@ impl SseDecode for crate::api::types::UiCommandUnknownCause {
             1 => crate::api::types::UiCommandUnknownCause::Disconnected,
             2 => crate::api::types::UiCommandUnknownCause::DesktopOffline,
             _ => unreachable!("Invalid variant for UiCommandUnknownCause: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiFilesAssistState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_paneId = <String>::sse_decode(deserializer);
+        let mut var_query = <String>::sse_decode(deserializer);
+        let mut var_loading = <bool>::sse_decode(deserializer);
+        let mut var_files = <Vec<crate::api::types::UiProjectFile>>::sse_decode(deserializer);
+        let mut var_truncated = <bool>::sse_decode(deserializer);
+        let mut var_error =
+            <Option<crate::api::types::UiAssistFailReason>>::sse_decode(deserializer);
+        return crate::api::types::UiFilesAssistState {
+            pane_id: var_paneId,
+            query: var_query,
+            loading: var_loading,
+            files: var_files,
+            truncated: var_truncated,
+            error: var_error,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiHistoryFailReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiHistoryFailReason::DesktopOffline,
+            1 => crate::api::types::UiHistoryFailReason::ProjectNotFound,
+            2 => crate::api::types::UiHistoryFailReason::NotSupported,
+            3 => crate::api::types::UiHistoryFailReason::SessionNotFound,
+            4 => crate::api::types::UiHistoryFailReason::UnsupportedAgent,
+            5 => crate::api::types::UiHistoryFailReason::ReadFailed,
+            6 => crate::api::types::UiHistoryFailReason::Timeout,
+            _ => unreachable!("Invalid variant for UiHistoryFailReason: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiHistoryListState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_projectId = <String>::sse_decode(deserializer);
+        let mut var_projectName = <String>::sse_decode(deserializer);
+        let mut var_loading = <bool>::sse_decode(deserializer);
+        let mut var_sessions = <Vec<crate::api::types::UiHistorySession>>::sse_decode(deserializer);
+        let mut var_error =
+            <Option<crate::api::types::UiHistoryFailReason>>::sse_decode(deserializer);
+        return crate::api::types::UiHistoryListState {
+            project_id: var_projectId,
+            project_name: var_projectName,
+            loading: var_loading,
+            sessions: var_sessions,
+            error: var_error,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiHistoryPreviewState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_projectId = <String>::sse_decode(deserializer);
+        let mut var_projectName = <String>::sse_decode(deserializer);
+        let mut var_session = <crate::api::types::UiHistorySession>::sse_decode(deserializer);
+        let mut var_rows = <Vec<crate::api::types::UiMirrorRow>>::sse_decode(deserializer);
+        let mut var_hasMore = <bool>::sse_decode(deserializer);
+        let mut var_loaded = <bool>::sse_decode(deserializer);
+        let mut var_loadingOlder = <bool>::sse_decode(deserializer);
+        let mut var_error =
+            <Option<crate::api::types::UiHistoryFailReason>>::sse_decode(deserializer);
+        return crate::api::types::UiHistoryPreviewState {
+            project_id: var_projectId,
+            project_name: var_projectName,
+            session: var_session,
+            rows: var_rows,
+            has_more: var_hasMore,
+            loaded: var_loaded,
+            loading_older: var_loadingOlder,
+            error: var_error,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiHistorySession {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_sessionId = <String>::sse_decode(deserializer);
+        let mut var_agent = <String>::sse_decode(deserializer);
+        let mut var_agentLabel = <String>::sse_decode(deserializer);
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_timestamp = <String>::sse_decode(deserializer);
+        let mut var_canResume = <bool>::sse_decode(deserializer);
+        let mut var_livePaneId = <Option<String>>::sse_decode(deserializer);
+        return crate::api::types::UiHistorySession {
+            session_id: var_sessionId,
+            agent: var_agent,
+            agent_label: var_agentLabel,
+            title: var_title,
+            timestamp: var_timestamp,
+            can_resume: var_canResume,
+            live_pane_id: var_livePaneId,
         };
     }
 }
@@ -1585,6 +2805,10 @@ impl SseDecode for crate::api::types::UiMirrorState {
             <std::collections::HashMap<i64, u32>>::sse_decode(deserializer);
         let mut var_receipt =
             <Option<crate::api::types::UiCommandReceipt>>::sse_decode(deserializer);
+        let mut var_viewMode = <crate::api::types::UiMirrorViewMode>::sse_decode(deserializer);
+        let mut var_terminalScreen =
+            <Option<crate::api::types::UiTerminalScreen>>::sse_decode(deserializer);
+        let mut var_terminalLoaded = <bool>::sse_decode(deserializer);
         return crate::api::types::UiMirrorState {
             pane_id: var_paneId,
             title: var_title,
@@ -1597,6 +2821,21 @@ impl SseDecode for crate::api::types::UiMirrorState {
             pending_command_id: var_pendingCommandId,
             answered_progress: var_answeredProgress,
             receipt: var_receipt,
+            view_mode: var_viewMode,
+            terminal_screen: var_terminalScreen,
+            terminal_loaded: var_terminalLoaded,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiMirrorViewMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiMirrorViewMode::Chat,
+            1 => crate::api::types::UiMirrorViewMode::Terminal,
+            _ => unreachable!("Invalid variant for UiMirrorViewMode: {}", inner),
         };
     }
 }
@@ -1667,6 +2906,14 @@ impl SseDecode for crate::api::types::UiProject {
             can_start_session: var_canStartSession,
             group_path: var_groupPath,
         };
+    }
+}
+
+impl SseDecode for crate::api::types::UiProjectFile {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_path = <String>::sse_decode(deserializer);
+        return crate::api::types::UiProjectFile { path: var_path };
     }
 }
 
@@ -1747,6 +2994,41 @@ impl SseDecode for crate::api::types::UiSavedDesktop {
     }
 }
 
+impl SseDecode for crate::api::types::UiSkillItem {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_description = <String>::sse_decode(deserializer);
+        let mut var_source = <String>::sse_decode(deserializer);
+        return crate::api::types::UiSkillItem {
+            name: var_name,
+            description: var_description,
+            source: var_source,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiSkillsAssistState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_paneId = <String>::sse_decode(deserializer);
+        let mut var_loading = <bool>::sse_decode(deserializer);
+        let mut var_loaded = <bool>::sse_decode(deserializer);
+        let mut var_prefix = <String>::sse_decode(deserializer);
+        let mut var_skills = <Vec<crate::api::types::UiSkillItem>>::sse_decode(deserializer);
+        let mut var_error =
+            <Option<crate::api::types::UiAssistFailReason>>::sse_decode(deserializer);
+        return crate::api::types::UiSkillsAssistState {
+            pane_id: var_paneId,
+            loading: var_loading,
+            loaded: var_loaded,
+            prefix: var_prefix,
+            skills: var_skills,
+            error: var_error,
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::UiStartError {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1765,14 +3047,30 @@ impl SseDecode for crate::api::types::UiStartError {
     }
 }
 
+impl SseDecode for crate::api::types::UiStartMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiStartMode::Start,
+            1 => crate::api::types::UiStartMode::Resume,
+            _ => unreachable!("Invalid variant for UiStartMode: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::UiStartSessionState {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_requestId = <String>::sse_decode(deserializer);
+        let mut var_mode = <crate::api::types::UiStartMode>::sse_decode(deserializer);
         let mut var_projectName = <String>::sse_decode(deserializer);
+        let mut var_resumeSessionId = <Option<String>>::sse_decode(deserializer);
         return crate::api::types::UiStartSessionState {
             request_id: var_requestId,
+            mode: var_mode,
             project_name: var_projectName,
+            resume_session_id: var_resumeSessionId,
         };
     }
 }
@@ -1804,6 +3102,15 @@ impl SseDecode for crate::api::types::UiState {
             <Option<crate::api::types::UiStartSessionState>>::sse_decode(deserializer);
         let mut var_startError =
             <Option<crate::api::types::UiStartError>>::sse_decode(deserializer);
+        let mut var_historyList =
+            <Option<crate::api::types::UiHistoryListState>>::sse_decode(deserializer);
+        let mut var_historyPreview =
+            <Option<crate::api::types::UiHistoryPreviewState>>::sse_decode(deserializer);
+        let mut var_assist = <crate::api::types::UiAssistState>::sse_decode(deserializer);
+        let mut var_attachmentsByPane = <std::collections::HashMap<
+            String,
+            Vec<crate::api::types::UiAttachment>,
+        >>::sse_decode(deserializer);
         return crate::api::types::UiState {
             phase: var_phase,
             reject_reason: var_rejectReason,
@@ -1825,6 +3132,112 @@ impl SseDecode for crate::api::types::UiState {
             mirror: var_mirror,
             starting: var_starting,
             start_error: var_startError,
+            history_list: var_historyList,
+            history_preview: var_historyPreview,
+            assist: var_assist,
+            attachments_by_pane: var_attachmentsByPane,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiTerminalKey {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiTerminalKey::Escape,
+            1 => crate::api::types::UiTerminalKey::CtrlC,
+            2 => crate::api::types::UiTerminalKey::CtrlD,
+            3 => crate::api::types::UiTerminalKey::CtrlU,
+            4 => crate::api::types::UiTerminalKey::Tab,
+            5 => crate::api::types::UiTerminalKey::ShiftTab,
+            6 => crate::api::types::UiTerminalKey::Enter,
+            7 => crate::api::types::UiTerminalKey::Backspace,
+            8 => crate::api::types::UiTerminalKey::Space,
+            9 => crate::api::types::UiTerminalKey::Up,
+            10 => crate::api::types::UiTerminalKey::Down,
+            11 => crate::api::types::UiTerminalKey::Left,
+            12 => crate::api::types::UiTerminalKey::Right,
+            13 => crate::api::types::UiTerminalKey::Home,
+            14 => crate::api::types::UiTerminalKey::End,
+            15 => crate::api::types::UiTerminalKey::PageUp,
+            16 => crate::api::types::UiTerminalKey::PageDown,
+            17 => crate::api::types::UiTerminalKey::KeyY,
+            18 => crate::api::types::UiTerminalKey::KeyN,
+            19 => crate::api::types::UiTerminalKey::KeyA,
+            20 => crate::api::types::UiTerminalKey::Digit1,
+            21 => crate::api::types::UiTerminalKey::Digit2,
+            22 => crate::api::types::UiTerminalKey::Digit3,
+            23 => crate::api::types::UiTerminalKey::Digit4,
+            _ => unreachable!("Invalid variant for UiTerminalKey: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiTerminalLine {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_spans = <Vec<crate::api::types::UiTerminalSpan>>::sse_decode(deserializer);
+        let mut var_wrapped = <bool>::sse_decode(deserializer);
+        return crate::api::types::UiTerminalLine {
+            spans: var_spans,
+            wrapped: var_wrapped,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiTerminalScreen {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_cols = <u16>::sse_decode(deserializer);
+        let mut var_rows = <u16>::sse_decode(deserializer);
+        let mut var_cursorRow = <u16>::sse_decode(deserializer);
+        let mut var_cursorCol = <u16>::sse_decode(deserializer);
+        let mut var_cursorVisible = <bool>::sse_decode(deserializer);
+        let mut var_altScreen = <bool>::sse_decode(deserializer);
+        let mut var_lines = <Vec<crate::api::types::UiTerminalLine>>::sse_decode(deserializer);
+        return crate::api::types::UiTerminalScreen {
+            cols: var_cols,
+            rows: var_rows,
+            cursor_row: var_cursorRow,
+            cursor_col: var_cursorCol,
+            cursor_visible: var_cursorVisible,
+            alt_screen: var_altScreen,
+            lines: var_lines,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiTerminalSpan {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_text = <String>::sse_decode(deserializer);
+        let mut var_fg = <Option<String>>::sse_decode(deserializer);
+        let mut var_bg = <Option<String>>::sse_decode(deserializer);
+        let mut var_bold = <bool>::sse_decode(deserializer);
+        let mut var_dim = <bool>::sse_decode(deserializer);
+        let mut var_inverse = <bool>::sse_decode(deserializer);
+        return crate::api::types::UiTerminalSpan {
+            text: var_text,
+            fg: var_fg,
+            bg: var_bg,
+            bold: var_bold,
+            dim: var_dim,
+            inverse: var_inverse,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiUploadFileInput {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_localPath = <String>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_mime = <String>::sse_decode(deserializer);
+        return crate::api::types::UiUploadFileInput {
+            local_path: var_localPath,
+            name: var_name,
+            mime: var_mime,
         };
     }
 }
@@ -1850,37 +3263,52 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        1 => wire__crate__api__MobileRelayClient_answer_question_impl(
+        2 => wire__crate__api__MobileRelayClient_answer_question_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        6 => wire__crate__api__MobileRelayClient_default_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__MobileRelayClient_pair_with_link_impl(
+        9 => wire__crate__api__MobileRelayClient_default_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__MobileRelayClient_pair_with_link_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        14 => {
+        22 => {
             wire__crate__api__MobileRelayClient_rename_pane_impl(port, ptr, rust_vec_len, data_len)
         }
-        16 => {
+        25 => wire__crate__api__MobileRelayClient_resume_ai_session_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        28 => {
             wire__crate__api__MobileRelayClient_send_command_impl(port, ptr, rust_vec_len, data_len)
         }
-        17 => wire__crate__api__MobileRelayClient_start_ai_session_impl(
+        29 => wire__crate__api__MobileRelayClient_send_terminal_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        18 => wire__crate__api__MobileRelayClient_subscribe_state_impl(
+        31 => wire__crate__api__MobileRelayClient_start_ai_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
+        32 => wire__crate__api__MobileRelayClient_subscribe_state_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        35 => {
+            wire__crate__api__types__ui_assist_state_default_impl(port, ptr, rust_vec_len, data_len)
+        }
         _ => unreachable!(),
     }
 }
@@ -1893,29 +3321,81 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        2 => wire__crate__api__MobileRelayClient_bootstrap_impl(ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__MobileRelayClient_clear_command_receipt_impl(
+        1 => wire__crate__api__MobileRelayClient_add_attachments_impl(ptr, rust_vec_len, data_len),
+        3 => wire__crate__api__MobileRelayClient_bootstrap_impl(ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__MobileRelayClient_clear_command_receipt_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        4 => {
+        5 => {
             wire__crate__api__MobileRelayClient_clear_start_error_impl(ptr, rust_vec_len, data_len)
         }
-        5 => wire__crate__api__MobileRelayClient_close_mirror_impl(ptr, rust_vec_len, data_len),
-        7 => {
+        6 => wire__crate__api__MobileRelayClient_close_history_preview_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        7 => wire__crate__api__MobileRelayClient_close_mirror_impl(ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__MobileRelayClient_close_project_history_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        10 => wire__crate__api__MobileRelayClient_load_older_history_preview_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        11 => {
             wire__crate__api__MobileRelayClient_load_older_mirror_impl(ptr, rust_vec_len, data_len)
         }
-        8 => wire__crate__api__MobileRelayClient_new_impl(ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__MobileRelayClient_on_app_resumed_impl(ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__MobileRelayClient_open_mirror_impl(ptr, rust_vec_len, data_len),
-        12 => {
+        12 => wire__crate__api__MobileRelayClient_new_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__MobileRelayClient_on_app_resumed_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__MobileRelayClient_open_history_preview_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        15 => wire__crate__api__MobileRelayClient_open_mirror_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__MobileRelayClient_open_project_history_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        18 => wire__crate__api__MobileRelayClient_refresh_project_history_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        19 => {
             wire__crate__api__MobileRelayClient_refresh_sessions_impl(ptr, rust_vec_len, data_len)
         }
-        13 => wire__crate__api__MobileRelayClient_remove_desktop_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__MobileRelayClient_retry_now_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__MobileRelayClient_switch_desktop_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__parse_pairing_url_impl(ptr, rust_vec_len, data_len),
+        20 => {
+            wire__crate__api__MobileRelayClient_remove_attachment_impl(ptr, rust_vec_len, data_len)
+        }
+        21 => wire__crate__api__MobileRelayClient_remove_desktop_impl(ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__MobileRelayClient_request_project_files_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        24 => wire__crate__api__MobileRelayClient_request_project_skills_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        26 => {
+            wire__crate__api__MobileRelayClient_retry_attachment_impl(ptr, rust_vec_len, data_len)
+        }
+        27 => wire__crate__api__MobileRelayClient_retry_now_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__MobileRelayClient_set_mirror_view_mode_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        33 => wire__crate__api__MobileRelayClient_switch_desktop_impl(ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__parse_pairing_url_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1937,6 +3417,134 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<MobileRelayClient>> for Mobile
     }
 }
 
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiAssistFailReason {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::DesktopOffline => 0.into_dart(),
+            Self::PaneNotFound => 1.into_dart(),
+            Self::NotSupported => 2.into_dart(),
+            Self::ReadFailed => 3.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiAssistFailReason
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiAssistFailReason>
+    for crate::api::types::UiAssistFailReason
+{
+    fn into_into_dart(self) -> crate::api::types::UiAssistFailReason {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiAssistState {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.files.into_into_dart().into_dart(),
+            self.skills.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiAssistState
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiAssistState>
+    for crate::api::types::UiAssistState
+{
+    fn into_into_dart(self) -> crate::api::types::UiAssistState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiAttachment {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.upload_id.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.mime.into_into_dart().into_dart(),
+            self.local_path.into_into_dart().into_dart(),
+            self.size.into_into_dart().into_dart(),
+            self.sent_bytes.into_into_dart().into_dart(),
+            self.is_image.into_into_dart().into_dart(),
+            self.large.into_into_dart().into_dart(),
+            self.state.into_into_dart().into_dart(),
+            self.fail_reason.into_into_dart().into_dart(),
+            self.detail.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiAttachment
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiAttachment>
+    for crate::api::types::UiAttachment
+{
+    fn into_into_dart(self) -> crate::api::types::UiAttachment {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiAttachmentFailReason {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::DesktopOffline => 0.into_dart(),
+            Self::PaneNotFound => 1.into_dart(),
+            Self::UploadNotFound => 2.into_dart(),
+            Self::InvalidChunk => 3.into_dart(),
+            Self::WriteFailed => 4.into_dart(),
+            Self::RemoteFailed => 5.into_dart(),
+            Self::Timeout => 6.into_dart(),
+            Self::Disconnected => 7.into_dart(),
+            Self::ReadFailed => 8.into_dart(),
+            Self::Expired => 9.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiAttachmentFailReason
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiAttachmentFailReason>
+    for crate::api::types::UiAttachmentFailReason
+{
+    fn into_into_dart(self) -> crate::api::types::UiAttachmentFailReason {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiAttachmentState {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Queued => 0.into_dart(),
+            Self::Uploading => 1.into_dart(),
+            Self::Finalizing => 2.into_dart(),
+            Self::Ready => 3.into_dart(),
+            Self::Failed => 4.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiAttachmentState
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiAttachmentState>
+    for crate::api::types::UiAttachmentState
+{
+    fn into_into_dart(self) -> crate::api::types::UiAttachmentState {
+        self
+    }
+}
 // Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::UiCommandFailReason {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
@@ -2003,6 +3611,134 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiCommandUnknownCause>
     for crate::api::types::UiCommandUnknownCause
 {
     fn into_into_dart(self) -> crate::api::types::UiCommandUnknownCause {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiFilesAssistState {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.pane_id.into_into_dart().into_dart(),
+            self.query.into_into_dart().into_dart(),
+            self.loading.into_into_dart().into_dart(),
+            self.files.into_into_dart().into_dart(),
+            self.truncated.into_into_dart().into_dart(),
+            self.error.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiFilesAssistState
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiFilesAssistState>
+    for crate::api::types::UiFilesAssistState
+{
+    fn into_into_dart(self) -> crate::api::types::UiFilesAssistState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiHistoryFailReason {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::DesktopOffline => 0.into_dart(),
+            Self::ProjectNotFound => 1.into_dart(),
+            Self::NotSupported => 2.into_dart(),
+            Self::SessionNotFound => 3.into_dart(),
+            Self::UnsupportedAgent => 4.into_dart(),
+            Self::ReadFailed => 5.into_dart(),
+            Self::Timeout => 6.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiHistoryFailReason
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiHistoryFailReason>
+    for crate::api::types::UiHistoryFailReason
+{
+    fn into_into_dart(self) -> crate::api::types::UiHistoryFailReason {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiHistoryListState {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.project_id.into_into_dart().into_dart(),
+            self.project_name.into_into_dart().into_dart(),
+            self.loading.into_into_dart().into_dart(),
+            self.sessions.into_into_dart().into_dart(),
+            self.error.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiHistoryListState
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiHistoryListState>
+    for crate::api::types::UiHistoryListState
+{
+    fn into_into_dart(self) -> crate::api::types::UiHistoryListState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiHistoryPreviewState {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.project_id.into_into_dart().into_dart(),
+            self.project_name.into_into_dart().into_dart(),
+            self.session.into_into_dart().into_dart(),
+            self.rows.into_into_dart().into_dart(),
+            self.has_more.into_into_dart().into_dart(),
+            self.loaded.into_into_dart().into_dart(),
+            self.loading_older.into_into_dart().into_dart(),
+            self.error.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiHistoryPreviewState
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiHistoryPreviewState>
+    for crate::api::types::UiHistoryPreviewState
+{
+    fn into_into_dart(self) -> crate::api::types::UiHistoryPreviewState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiHistorySession {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.session_id.into_into_dart().into_dart(),
+            self.agent.into_into_dart().into_dart(),
+            self.agent_label.into_into_dart().into_dart(),
+            self.title.into_into_dart().into_dart(),
+            self.timestamp.into_into_dart().into_dart(),
+            self.can_resume.into_into_dart().into_dart(),
+            self.live_pane_id.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiHistorySession
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiHistorySession>
+    for crate::api::types::UiHistorySession
+{
+    fn into_into_dart(self) -> crate::api::types::UiHistorySession {
         self
     }
 }
@@ -2118,6 +3854,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorState {
             self.pending_command_id.into_into_dart().into_dart(),
             self.answered_progress.into_into_dart().into_dart(),
             self.receipt.into_into_dart().into_dart(),
+            self.view_mode.into_into_dart().into_dart(),
+            self.terminal_screen.into_into_dart().into_dart(),
+            self.terminal_loaded.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2130,6 +3869,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiMirrorState>
     for crate::api::types::UiMirrorState
 {
     fn into_into_dart(self) -> crate::api::types::UiMirrorState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorViewMode {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Chat => 0.into_dart(),
+            Self::Terminal => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiMirrorViewMode
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiMirrorViewMode>
+    for crate::api::types::UiMirrorViewMode
+{
+    fn into_into_dart(self) -> crate::api::types::UiMirrorViewMode {
         self
     }
 }
@@ -2214,6 +3974,23 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiProject>
     for crate::api::types::UiProject
 {
     fn into_into_dart(self) -> crate::api::types::UiProject {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiProjectFile {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [self.path.into_into_dart().into_dart()].into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiProjectFile
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiProjectFile>
+    for crate::api::types::UiProjectFile
+{
+    fn into_into_dart(self) -> crate::api::types::UiProjectFile {
         self
     }
 }
@@ -2333,6 +4110,53 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiSavedDesktop>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiSkillItem {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.name.into_into_dart().into_dart(),
+            self.description.into_into_dart().into_dart(),
+            self.source.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiSkillItem
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiSkillItem>
+    for crate::api::types::UiSkillItem
+{
+    fn into_into_dart(self) -> crate::api::types::UiSkillItem {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiSkillsAssistState {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.pane_id.into_into_dart().into_dart(),
+            self.loading.into_into_dart().into_dart(),
+            self.loaded.into_into_dart().into_dart(),
+            self.prefix.into_into_dart().into_dart(),
+            self.skills.into_into_dart().into_dart(),
+            self.error.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiSkillsAssistState
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiSkillsAssistState>
+    for crate::api::types::UiSkillsAssistState
+{
+    fn into_into_dart(self) -> crate::api::types::UiSkillsAssistState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::UiStartError {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
@@ -2360,11 +4184,34 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiStartError>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiStartMode {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Start => 0.into_dart(),
+            Self::Resume => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiStartMode
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiStartMode>
+    for crate::api::types::UiStartMode
+{
+    fn into_into_dart(self) -> crate::api::types::UiStartMode {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::UiStartSessionState {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.request_id.into_into_dart().into_dart(),
+            self.mode.into_into_dart().into_dart(),
             self.project_name.into_into_dart().into_dart(),
+            self.resume_session_id.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2404,6 +4251,10 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiState {
             self.mirror.into_into_dart().into_dart(),
             self.starting.into_into_dart().into_dart(),
             self.start_error.into_into_dart().into_dart(),
+            self.history_list.into_into_dart().into_dart(),
+            self.history_preview.into_into_dart().into_dart(),
+            self.assist.into_into_dart().into_dart(),
+            self.attachments_by_pane.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2411,6 +4262,143 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiState {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::types::UiState {}
 impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiState> for crate::api::types::UiState {
     fn into_into_dart(self) -> crate::api::types::UiState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiTerminalKey {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Escape => 0.into_dart(),
+            Self::CtrlC => 1.into_dart(),
+            Self::CtrlD => 2.into_dart(),
+            Self::CtrlU => 3.into_dart(),
+            Self::Tab => 4.into_dart(),
+            Self::ShiftTab => 5.into_dart(),
+            Self::Enter => 6.into_dart(),
+            Self::Backspace => 7.into_dart(),
+            Self::Space => 8.into_dart(),
+            Self::Up => 9.into_dart(),
+            Self::Down => 10.into_dart(),
+            Self::Left => 11.into_dart(),
+            Self::Right => 12.into_dart(),
+            Self::Home => 13.into_dart(),
+            Self::End => 14.into_dart(),
+            Self::PageUp => 15.into_dart(),
+            Self::PageDown => 16.into_dart(),
+            Self::KeyY => 17.into_dart(),
+            Self::KeyN => 18.into_dart(),
+            Self::KeyA => 19.into_dart(),
+            Self::Digit1 => 20.into_dart(),
+            Self::Digit2 => 21.into_dart(),
+            Self::Digit3 => 22.into_dart(),
+            Self::Digit4 => 23.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiTerminalKey
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiTerminalKey>
+    for crate::api::types::UiTerminalKey
+{
+    fn into_into_dart(self) -> crate::api::types::UiTerminalKey {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiTerminalLine {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.spans.into_into_dart().into_dart(),
+            self.wrapped.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiTerminalLine
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiTerminalLine>
+    for crate::api::types::UiTerminalLine
+{
+    fn into_into_dart(self) -> crate::api::types::UiTerminalLine {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiTerminalScreen {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.cols.into_into_dart().into_dart(),
+            self.rows.into_into_dart().into_dart(),
+            self.cursor_row.into_into_dart().into_dart(),
+            self.cursor_col.into_into_dart().into_dart(),
+            self.cursor_visible.into_into_dart().into_dart(),
+            self.alt_screen.into_into_dart().into_dart(),
+            self.lines.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiTerminalScreen
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiTerminalScreen>
+    for crate::api::types::UiTerminalScreen
+{
+    fn into_into_dart(self) -> crate::api::types::UiTerminalScreen {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiTerminalSpan {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.text.into_into_dart().into_dart(),
+            self.fg.into_into_dart().into_dart(),
+            self.bg.into_into_dart().into_dart(),
+            self.bold.into_into_dart().into_dart(),
+            self.dim.into_into_dart().into_dart(),
+            self.inverse.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiTerminalSpan
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiTerminalSpan>
+    for crate::api::types::UiTerminalSpan
+{
+    fn into_into_dart(self) -> crate::api::types::UiTerminalSpan {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiUploadFileInput {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.local_path.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.mime.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiUploadFileInput
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiUploadFileInput>
+    for crate::api::types::UiUploadFileInput
+{
+    fn into_into_dart(self) -> crate::api::types::UiUploadFileInput {
         self
     }
 }
@@ -2426,6 +4414,16 @@ impl SseEncode for MobileRelayClient {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>>>::sse_encode(flutter_rust_bridge::for_generated::rust_auto_opaque_encode::<_, MoiArc<_>>(self), serializer);
+    }
+}
+
+impl SseEncode for std::collections::HashMap<String, Vec<crate::api::types::UiAttachment>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<(String, Vec<crate::api::types::UiAttachment>)>>::sse_encode(
+            self.into_iter().collect(),
+            serializer,
+        );
     }
 }
 
@@ -2514,6 +4512,36 @@ impl SseEncode for Vec<(i64, u32)> {
     }
 }
 
+impl SseEncode for Vec<(String, Vec<crate::api::types::UiAttachment>)> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <(String, Vec<crate::api::types::UiAttachment>)>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiAttachment> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiAttachment>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiHistorySession> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiHistorySession>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::types::UiLauncher> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2564,6 +4592,16 @@ impl SseEncode for Vec<crate::api::types::UiProject> {
     }
 }
 
+impl SseEncode for Vec<crate::api::types::UiProjectFile> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiProjectFile>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::types::UiQuestionItem> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2590,6 +4628,46 @@ impl SseEncode for Vec<crate::api::types::UiSavedDesktop> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::types::UiSavedDesktop>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiSkillItem> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiSkillItem>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiTerminalLine> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiTerminalLine>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiTerminalSpan> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiTerminalSpan>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiUploadFileInput> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiUploadFileInput>::sse_encode(item, serializer);
         }
     }
 }
@@ -2624,6 +4702,26 @@ impl SseEncode for Option<i64> {
     }
 }
 
+impl SseEncode for Option<crate::api::types::UiAssistFailReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiAssistFailReason>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::UiAttachmentFailReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiAttachmentFailReason>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::types::UiCommandFailReason> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2650,6 +4748,46 @@ impl SseEncode for Option<crate::api::types::UiCommandUnknownCause> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::types::UiCommandUnknownCause>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::UiFilesAssistState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiFilesAssistState>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::UiHistoryFailReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiHistoryFailReason>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::UiHistoryListState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiHistoryListState>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::UiHistoryPreviewState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiHistoryPreviewState>::sse_encode(value, serializer);
         }
     }
 }
@@ -2684,6 +4822,16 @@ impl SseEncode for Option<crate::api::types::UiRejectReason> {
     }
 }
 
+impl SseEncode for Option<crate::api::types::UiSkillsAssistState> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiSkillsAssistState>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::types::UiStartError> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2704,11 +4852,36 @@ impl SseEncode for Option<crate::api::types::UiStartSessionState> {
     }
 }
 
+impl SseEncode for Option<crate::api::types::UiTerminalScreen> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiTerminalScreen>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for (i64, u32) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <i64>::sse_encode(self.0, serializer);
         <u32>::sse_encode(self.1, serializer);
+    }
+}
+
+impl SseEncode for (String, Vec<crate::api::types::UiAttachment>) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.0, serializer);
+        <Vec<crate::api::types::UiAttachment>>::sse_encode(self.1, serializer);
+    }
+}
+
+impl SseEncode for u16 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_u16::<NativeEndian>(self).unwrap();
     }
 }
 
@@ -2723,6 +4896,96 @@ impl SseEncode for u8 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         serializer.cursor.write_u8(self).unwrap();
+    }
+}
+
+impl SseEncode for crate::api::types::UiAssistFailReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiAssistFailReason::DesktopOffline => 0,
+                crate::api::types::UiAssistFailReason::PaneNotFound => 1,
+                crate::api::types::UiAssistFailReason::NotSupported => 2,
+                crate::api::types::UiAssistFailReason::ReadFailed => 3,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::types::UiAssistState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<crate::api::types::UiFilesAssistState>>::sse_encode(self.files, serializer);
+        <Option<crate::api::types::UiSkillsAssistState>>::sse_encode(self.skills, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiAttachment {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.upload_id, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <String>::sse_encode(self.mime, serializer);
+        <String>::sse_encode(self.local_path, serializer);
+        <i64>::sse_encode(self.size, serializer);
+        <i64>::sse_encode(self.sent_bytes, serializer);
+        <bool>::sse_encode(self.is_image, serializer);
+        <bool>::sse_encode(self.large, serializer);
+        <crate::api::types::UiAttachmentState>::sse_encode(self.state, serializer);
+        <Option<crate::api::types::UiAttachmentFailReason>>::sse_encode(
+            self.fail_reason,
+            serializer,
+        );
+        <Option<String>>::sse_encode(self.detail, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiAttachmentFailReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiAttachmentFailReason::DesktopOffline => 0,
+                crate::api::types::UiAttachmentFailReason::PaneNotFound => 1,
+                crate::api::types::UiAttachmentFailReason::UploadNotFound => 2,
+                crate::api::types::UiAttachmentFailReason::InvalidChunk => 3,
+                crate::api::types::UiAttachmentFailReason::WriteFailed => 4,
+                crate::api::types::UiAttachmentFailReason::RemoteFailed => 5,
+                crate::api::types::UiAttachmentFailReason::Timeout => 6,
+                crate::api::types::UiAttachmentFailReason::Disconnected => 7,
+                crate::api::types::UiAttachmentFailReason::ReadFailed => 8,
+                crate::api::types::UiAttachmentFailReason::Expired => 9,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::types::UiAttachmentState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiAttachmentState::Queued => 0,
+                crate::api::types::UiAttachmentState::Uploading => 1,
+                crate::api::types::UiAttachmentState::Finalizing => 2,
+                crate::api::types::UiAttachmentState::Ready => 3,
+                crate::api::types::UiAttachmentState::Failed => 4,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
     }
 }
 
@@ -2772,6 +5035,77 @@ impl SseEncode for crate::api::types::UiCommandUnknownCause {
             },
             serializer,
         );
+    }
+}
+
+impl SseEncode for crate::api::types::UiFilesAssistState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.pane_id, serializer);
+        <String>::sse_encode(self.query, serializer);
+        <bool>::sse_encode(self.loading, serializer);
+        <Vec<crate::api::types::UiProjectFile>>::sse_encode(self.files, serializer);
+        <bool>::sse_encode(self.truncated, serializer);
+        <Option<crate::api::types::UiAssistFailReason>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiHistoryFailReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiHistoryFailReason::DesktopOffline => 0,
+                crate::api::types::UiHistoryFailReason::ProjectNotFound => 1,
+                crate::api::types::UiHistoryFailReason::NotSupported => 2,
+                crate::api::types::UiHistoryFailReason::SessionNotFound => 3,
+                crate::api::types::UiHistoryFailReason::UnsupportedAgent => 4,
+                crate::api::types::UiHistoryFailReason::ReadFailed => 5,
+                crate::api::types::UiHistoryFailReason::Timeout => 6,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::types::UiHistoryListState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.project_id, serializer);
+        <String>::sse_encode(self.project_name, serializer);
+        <bool>::sse_encode(self.loading, serializer);
+        <Vec<crate::api::types::UiHistorySession>>::sse_encode(self.sessions, serializer);
+        <Option<crate::api::types::UiHistoryFailReason>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiHistoryPreviewState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.project_id, serializer);
+        <String>::sse_encode(self.project_name, serializer);
+        <crate::api::types::UiHistorySession>::sse_encode(self.session, serializer);
+        <Vec<crate::api::types::UiMirrorRow>>::sse_encode(self.rows, serializer);
+        <bool>::sse_encode(self.has_more, serializer);
+        <bool>::sse_encode(self.loaded, serializer);
+        <bool>::sse_encode(self.loading_older, serializer);
+        <Option<crate::api::types::UiHistoryFailReason>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiHistorySession {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.session_id, serializer);
+        <String>::sse_encode(self.agent, serializer);
+        <String>::sse_encode(self.agent_label, serializer);
+        <String>::sse_encode(self.title, serializer);
+        <String>::sse_encode(self.timestamp, serializer);
+        <bool>::sse_encode(self.can_resume, serializer);
+        <Option<String>>::sse_encode(self.live_pane_id, serializer);
     }
 }
 
@@ -2845,6 +5179,25 @@ impl SseEncode for crate::api::types::UiMirrorState {
         <Option<String>>::sse_encode(self.pending_command_id, serializer);
         <std::collections::HashMap<i64, u32>>::sse_encode(self.answered_progress, serializer);
         <Option<crate::api::types::UiCommandReceipt>>::sse_encode(self.receipt, serializer);
+        <crate::api::types::UiMirrorViewMode>::sse_encode(self.view_mode, serializer);
+        <Option<crate::api::types::UiTerminalScreen>>::sse_encode(self.terminal_screen, serializer);
+        <bool>::sse_encode(self.terminal_loaded, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiMirrorViewMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiMirrorViewMode::Chat => 0,
+                crate::api::types::UiMirrorViewMode::Terminal => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
     }
 }
 
@@ -2898,6 +5251,13 @@ impl SseEncode for crate::api::types::UiProject {
         <Vec<crate::api::types::UiPane>>::sse_encode(self.panes, serializer);
         <bool>::sse_encode(self.can_start_session, serializer);
         <Vec<String>>::sse_encode(self.group_path, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiProjectFile {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.path, serializer);
     }
 }
 
@@ -2967,6 +5327,27 @@ impl SseEncode for crate::api::types::UiSavedDesktop {
     }
 }
 
+impl SseEncode for crate::api::types::UiSkillItem {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.name, serializer);
+        <String>::sse_encode(self.description, serializer);
+        <String>::sse_encode(self.source, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiSkillsAssistState {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.pane_id, serializer);
+        <bool>::sse_encode(self.loading, serializer);
+        <bool>::sse_encode(self.loaded, serializer);
+        <String>::sse_encode(self.prefix, serializer);
+        <Vec<crate::api::types::UiSkillItem>>::sse_encode(self.skills, serializer);
+        <Option<crate::api::types::UiAssistFailReason>>::sse_encode(self.error, serializer);
+    }
+}
+
 impl SseEncode for crate::api::types::UiStartError {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2989,11 +5370,29 @@ impl SseEncode for crate::api::types::UiStartError {
     }
 }
 
+impl SseEncode for crate::api::types::UiStartMode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiStartMode::Start => 0,
+                crate::api::types::UiStartMode::Resume => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::types::UiStartSessionState {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.request_id, serializer);
+        <crate::api::types::UiStartMode>::sse_encode(self.mode, serializer);
         <String>::sse_encode(self.project_name, serializer);
+        <Option<String>>::sse_encode(self.resume_session_id, serializer);
     }
 }
 
@@ -3020,6 +5419,96 @@ impl SseEncode for crate::api::types::UiState {
         <Option<crate::api::types::UiMirrorState>>::sse_encode(self.mirror, serializer);
         <Option<crate::api::types::UiStartSessionState>>::sse_encode(self.starting, serializer);
         <Option<crate::api::types::UiStartError>>::sse_encode(self.start_error, serializer);
+        <Option<crate::api::types::UiHistoryListState>>::sse_encode(self.history_list, serializer);
+        <Option<crate::api::types::UiHistoryPreviewState>>::sse_encode(
+            self.history_preview,
+            serializer,
+        );
+        <crate::api::types::UiAssistState>::sse_encode(self.assist, serializer);
+        <std::collections::HashMap<String, Vec<crate::api::types::UiAttachment>>>::sse_encode(
+            self.attachments_by_pane,
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::types::UiTerminalKey {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiTerminalKey::Escape => 0,
+                crate::api::types::UiTerminalKey::CtrlC => 1,
+                crate::api::types::UiTerminalKey::CtrlD => 2,
+                crate::api::types::UiTerminalKey::CtrlU => 3,
+                crate::api::types::UiTerminalKey::Tab => 4,
+                crate::api::types::UiTerminalKey::ShiftTab => 5,
+                crate::api::types::UiTerminalKey::Enter => 6,
+                crate::api::types::UiTerminalKey::Backspace => 7,
+                crate::api::types::UiTerminalKey::Space => 8,
+                crate::api::types::UiTerminalKey::Up => 9,
+                crate::api::types::UiTerminalKey::Down => 10,
+                crate::api::types::UiTerminalKey::Left => 11,
+                crate::api::types::UiTerminalKey::Right => 12,
+                crate::api::types::UiTerminalKey::Home => 13,
+                crate::api::types::UiTerminalKey::End => 14,
+                crate::api::types::UiTerminalKey::PageUp => 15,
+                crate::api::types::UiTerminalKey::PageDown => 16,
+                crate::api::types::UiTerminalKey::KeyY => 17,
+                crate::api::types::UiTerminalKey::KeyN => 18,
+                crate::api::types::UiTerminalKey::KeyA => 19,
+                crate::api::types::UiTerminalKey::Digit1 => 20,
+                crate::api::types::UiTerminalKey::Digit2 => 21,
+                crate::api::types::UiTerminalKey::Digit3 => 22,
+                crate::api::types::UiTerminalKey::Digit4 => 23,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::types::UiTerminalLine {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<crate::api::types::UiTerminalSpan>>::sse_encode(self.spans, serializer);
+        <bool>::sse_encode(self.wrapped, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiTerminalScreen {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u16>::sse_encode(self.cols, serializer);
+        <u16>::sse_encode(self.rows, serializer);
+        <u16>::sse_encode(self.cursor_row, serializer);
+        <u16>::sse_encode(self.cursor_col, serializer);
+        <bool>::sse_encode(self.cursor_visible, serializer);
+        <bool>::sse_encode(self.alt_screen, serializer);
+        <Vec<crate::api::types::UiTerminalLine>>::sse_encode(self.lines, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiTerminalSpan {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.text, serializer);
+        <Option<String>>::sse_encode(self.fg, serializer);
+        <Option<String>>::sse_encode(self.bg, serializer);
+        <bool>::sse_encode(self.bold, serializer);
+        <bool>::sse_encode(self.dim, serializer);
+        <bool>::sse_encode(self.inverse, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiUploadFileInput {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.local_path, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <String>::sse_encode(self.mime, serializer);
     }
 }
 

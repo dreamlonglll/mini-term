@@ -25,6 +25,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool _disposed = false;
 
   AppLang _lang = AppLang.zh;
+  TermRenderMode _termRenderMode = TermRenderMode.reflow;
+  int _termFontSize = LocalStorageService.defaultTermFontSize;
   final ValueNotifier<ThemeMode> themeModeNotifier =
       ValueNotifier<ThemeMode>(ThemeMode.dark);
   UiState _state = const UiState(
@@ -48,6 +50,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     mirror: null,
     starting: null,
     startError: null,
+    historyList: null,
+    historyPreview: null,
+    assist: UiAssistState(files: null, skills: null),
+    attachmentsByPane: {},
   );
 
   bool get initialized => _initialized;
@@ -55,6 +61,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   AppLang get lang => _lang;
   AppStrings get strings => AppStrings(_lang);
   ThemeMode get themeMode => themeModeNotifier.value;
+  TermRenderMode get termRenderMode => _termRenderMode;
+  int get termFontSize => _termFontSize;
 
   /// 同一台桌面端断线重连 / 下拉刷新期间保持主视图挂载不卸载。
   bool get keepMainView =>
@@ -86,6 +94,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     final prefs = await _storage.loadPreferences(systemLocale);
     _lang = prefs.lang;
+    _termRenderMode = prefs.termRenderMode;
+    _termFontSize = prefs.termFontSize;
     themeModeNotifier.value = prefs.themeMode;
 
     final stored = await _storage.loadDesktops();
@@ -141,6 +151,29 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     await _storage.saveThemeMode(mode);
   }
 
+  Future<void> setTermRenderMode(TermRenderMode mode) async {
+    if (_termRenderMode == mode) return;
+    _termRenderMode = mode;
+    notifyListeners();
+    await _storage.saveTermRenderMode(mode);
+  }
+
+  Future<void> stepTermFontSize(int delta) async {
+    final next = (_termFontSize + delta).clamp(
+      LocalStorageService.minTermFontSize,
+      LocalStorageService.maxTermFontSize,
+    );
+    if (next == _termFontSize) return;
+    _termFontSize = next;
+    notifyListeners();
+    await _storage.saveTermFontSize(next);
+  }
+
+  List<UiAttachment> attachmentsForPane(String paneId) {
+    if (!_state.supportsAttachments || paneId.isEmpty) return const [];
+    return _state.attachmentsByPane[paneId] ?? const [];
+  }
+
   UiParsedLink parsePairingLink(String raw) =>
       parsePairingUrl(rawLink: raw);
 
@@ -164,8 +197,11 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   void loadOlderMirror() => _client.loadOlderMirror();
 
-  Future<String?> sendCommand(String text) =>
-      _client.sendCommand(text: text);
+  Future<String?> sendCommand(
+    String text, {
+    List<String> attachments = const [],
+  }) =>
+      _client.sendCommand(text: text, attachments: attachments);
 
   Future<bool> answerQuestion({
     required int seq,
@@ -182,6 +218,12 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   void clearCommandReceipt() => _client.clearCommandReceipt();
 
+  void setMirrorViewMode(UiMirrorViewMode mode) =>
+      _client.setMirrorViewMode(mode: mode);
+
+  Future<bool> sendTerminalKey(UiTerminalKey key) =>
+      _client.sendTerminalKey(key: key);
+
   Future<bool> renamePane(String paneId, String title) =>
       _client.renamePane(paneId: paneId, title: title);
 
@@ -196,7 +238,58 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         launcherId: launcherId,
       );
 
+  Future<bool> resumeAiSession({
+    required String projectId,
+    required String projectName,
+    required UiHistorySession session,
+  }) =>
+      _client.resumeAiSession(
+        projectId: projectId,
+        projectName: projectName,
+        session: session,
+      );
+
   void clearStartError() => _client.clearStartError();
+
+  void openProjectHistory(String projectId, String projectName) =>
+      _client.openProjectHistory(
+        projectId: projectId,
+        projectName: projectName,
+      );
+
+  void refreshProjectHistory() => _client.refreshProjectHistory();
+
+  void closeProjectHistory() => _client.closeProjectHistory();
+
+  void openHistoryPreview({
+    required String projectId,
+    required String projectName,
+    required UiHistorySession session,
+  }) =>
+      _client.openHistoryPreview(
+        projectId: projectId,
+        projectName: projectName,
+        session: session,
+      );
+
+  void loadOlderHistoryPreview() => _client.loadOlderHistoryPreview();
+
+  void closeHistoryPreview() => _client.closeHistoryPreview();
+
+  void requestProjectFiles(String paneId, String query) =>
+      _client.requestProjectFiles(paneId: paneId, query: query);
+
+  void requestProjectSkills(String paneId, {bool force = false}) =>
+      _client.requestProjectSkills(paneId: paneId, force: force);
+
+  void addAttachments(String paneId, List<UiUploadFileInput> files) =>
+      _client.addAttachments(paneId: paneId, files: files);
+
+  void removeAttachment(String paneId, String id) =>
+      _client.removeAttachment(paneId: paneId, id: id);
+
+  void retryAttachment(String paneId, String id) =>
+      _client.retryAttachment(paneId: paneId, id: id);
 
   @override
   void dispose() {

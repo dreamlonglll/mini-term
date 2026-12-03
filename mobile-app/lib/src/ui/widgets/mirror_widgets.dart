@@ -709,6 +709,8 @@ class QuestionCardWidget extends StatelessWidget {
     required this.sending,
     required this.answeredProgress,
     required this.onSelectOption,
+    this.readOnly = false,
+    this.onOpenTerminal,
   });
 
   final UiMirrorRow row;
@@ -718,6 +720,8 @@ class QuestionCardWidget extends StatelessWidget {
   final int answeredProgress;
   final void Function(int seq, String questionId, int questionIndex, int optionIndex)
       onSelectOption;
+  final bool readOnly;
+  final VoidCallback? onOpenTerminal;
 
   @override
   Widget build(BuildContext context) {
@@ -725,7 +729,7 @@ class QuestionCardWidget extends StatelessWidget {
     final msg = row.message!;
     final time = formatMessageTime(msg.timestamp);
     final answered = row.questionAnswered;
-    final active = row.questionActive && !answered;
+    final active = !readOnly && row.questionActive && !answered;
     final interactive = active && canInteract;
     final questionId = msg.questionId ?? '';
 
@@ -904,14 +908,44 @@ class QuestionCardWidget extends StatelessWidget {
                               ),
                             );
                           }),
-                          if (q.multiSelect)
-                            Text(
-                              strings.questionMultiSelectHint,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: c.textMuted,
-                              ),
+                          if (!readOnly && q.multiSelect) ...[
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    interactive && onOpenTerminal != null
+                                        ? strings.questionMultiSelectTerminalHint
+                                        : strings.questionMultiSelectHint,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: c.textMuted,
+                                    ),
+                                  ),
+                                ),
+                                if (interactive && onOpenTerminal != null) ...[
+                                  const SizedBox(width: 8),
+                                  TextButton.icon(
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
+                                      ),
+                                    ),
+                                    onPressed: onOpenTerminal,
+                                    icon: const Icon(
+                                      Icons.terminal_rounded,
+                                      size: 15,
+                                    ),
+                                    label: Text(
+                                      strings.openTerminalToAnswer,
+                                      style: const TextStyle(fontSize: 12.5),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
+                          ],
                         ],
                       ),
                     );
@@ -937,7 +971,7 @@ class QuestionCardWidget extends StatelessWidget {
                       ),
                     ],
                   ),
-                ] else if (!row.questionActive) ...[
+                ] else if (!readOnly && !row.questionActive) ...[
                   const SizedBox(height: 4),
                   Text(
                     strings.questionExpired,

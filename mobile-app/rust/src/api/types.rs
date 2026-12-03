@@ -6,8 +6,10 @@
 use std::collections::HashMap;
 
 use mt_relay_protocol::{
-    CommandFailReason, MirrorMessage, MirrorQuestionItem, MirrorQuestionOption, MobileLauncher,
-    MobilePane, MobileProject, MobileRejectReason, StartSessionFailReason,
+    AssistFailReason, CommandFailReason, HistoryFailReason, MirrorMessage, MirrorQuestionItem,
+    MirrorQuestionOption, MobileHistorySession, MobileLauncher, MobilePane, MobileProject,
+    MobileProjectFile, MobileRejectReason, MobileSkillItem, StartSessionFailReason, TerminalKey,
+    TerminalLine, TerminalSpan, UploadFailReason,
 };
 
 use crate::command_slot::{CommandReceiptStatus, CommandReceiptView, CommandUnknownCause};
@@ -378,6 +380,324 @@ impl From<&BuiltMirrorRow> for UiMirrorRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiMirrorViewMode {
+    Chat,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTerminalKey {
+    Escape,
+    CtrlC,
+    CtrlD,
+    CtrlU,
+    Tab,
+    ShiftTab,
+    Enter,
+    Backspace,
+    Space,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    KeyY,
+    KeyN,
+    KeyA,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+}
+
+impl From<UiTerminalKey> for TerminalKey {
+    fn from(v: UiTerminalKey) -> Self {
+        match v {
+            UiTerminalKey::Escape => Self::Escape,
+            UiTerminalKey::CtrlC => Self::CtrlC,
+            UiTerminalKey::CtrlD => Self::CtrlD,
+            UiTerminalKey::CtrlU => Self::CtrlU,
+            UiTerminalKey::Tab => Self::Tab,
+            UiTerminalKey::ShiftTab => Self::ShiftTab,
+            UiTerminalKey::Enter => Self::Enter,
+            UiTerminalKey::Backspace => Self::Backspace,
+            UiTerminalKey::Space => Self::Space,
+            UiTerminalKey::Up => Self::Up,
+            UiTerminalKey::Down => Self::Down,
+            UiTerminalKey::Left => Self::Left,
+            UiTerminalKey::Right => Self::Right,
+            UiTerminalKey::Home => Self::Home,
+            UiTerminalKey::End => Self::End,
+            UiTerminalKey::PageUp => Self::PageUp,
+            UiTerminalKey::PageDown => Self::PageDown,
+            UiTerminalKey::KeyY => Self::KeyY,
+            UiTerminalKey::KeyN => Self::KeyN,
+            UiTerminalKey::KeyA => Self::KeyA,
+            UiTerminalKey::Digit1 => Self::Digit1,
+            UiTerminalKey::Digit2 => Self::Digit2,
+            UiTerminalKey::Digit3 => Self::Digit3,
+            UiTerminalKey::Digit4 => Self::Digit4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiTerminalSpan {
+    pub text: String,
+    pub fg: Option<String>,
+    pub bg: Option<String>,
+    pub bold: bool,
+    pub dim: bool,
+    pub inverse: bool,
+}
+
+impl From<&TerminalSpan> for UiTerminalSpan {
+    fn from(s: &TerminalSpan) -> Self {
+        Self {
+            text: s.text.clone(),
+            fg: s.fg.clone(),
+            bg: s.bg.clone(),
+            bold: s.bold,
+            dim: s.dim,
+            inverse: s.inverse,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiTerminalLine {
+    pub spans: Vec<UiTerminalSpan>,
+    pub wrapped: bool,
+}
+
+impl From<&TerminalLine> for UiTerminalLine {
+    fn from(l: &TerminalLine) -> Self {
+        Self {
+            spans: l.spans.iter().map(Into::into).collect(),
+            wrapped: l.wrapped,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiTerminalScreen {
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub cursor_visible: bool,
+    pub alt_screen: bool,
+    pub lines: Vec<UiTerminalLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiHistoryFailReason {
+    DesktopOffline,
+    ProjectNotFound,
+    NotSupported,
+    SessionNotFound,
+    UnsupportedAgent,
+    ReadFailed,
+    Timeout,
+}
+
+impl From<HistoryFailReason> for UiHistoryFailReason {
+    fn from(v: HistoryFailReason) -> Self {
+        match v {
+            HistoryFailReason::DesktopOffline => Self::DesktopOffline,
+            HistoryFailReason::ProjectNotFound => Self::ProjectNotFound,
+            HistoryFailReason::NotSupported => Self::NotSupported,
+            HistoryFailReason::SessionNotFound => Self::SessionNotFound,
+            HistoryFailReason::UnsupportedAgent => Self::UnsupportedAgent,
+            HistoryFailReason::ReadFailed => Self::ReadFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiHistorySession {
+    pub session_id: String,
+    pub agent: String,
+    pub agent_label: String,
+    pub title: String,
+    pub timestamp: String,
+    pub can_resume: bool,
+    pub live_pane_id: Option<String>,
+}
+
+impl From<&MobileHistorySession> for UiHistorySession {
+    fn from(s: &MobileHistorySession) -> Self {
+        Self {
+            session_id: s.session_id.clone(),
+            agent: s.agent.clone(),
+            agent_label: s.agent_label.clone(),
+            title: s.title.clone(),
+            timestamp: s.timestamp.clone(),
+            can_resume: s.can_resume,
+            live_pane_id: s.live_pane_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiHistoryListState {
+    pub project_id: String,
+    pub project_name: String,
+    pub loading: bool,
+    pub sessions: Vec<UiHistorySession>,
+    pub error: Option<UiHistoryFailReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiHistoryPreviewState {
+    pub project_id: String,
+    pub project_name: String,
+    pub session: UiHistorySession,
+    pub rows: Vec<UiMirrorRow>,
+    pub has_more: bool,
+    pub loaded: bool,
+    pub loading_older: bool,
+    pub error: Option<UiHistoryFailReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAssistFailReason {
+    DesktopOffline,
+    PaneNotFound,
+    NotSupported,
+    ReadFailed,
+}
+
+impl From<AssistFailReason> for UiAssistFailReason {
+    fn from(v: AssistFailReason) -> Self {
+        match v {
+            AssistFailReason::DesktopOffline => Self::DesktopOffline,
+            AssistFailReason::PaneNotFound => Self::PaneNotFound,
+            AssistFailReason::NotSupported => Self::NotSupported,
+            AssistFailReason::ReadFailed => Self::ReadFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiProjectFile {
+    pub path: String,
+}
+
+impl From<&MobileProjectFile> for UiProjectFile {
+    fn from(f: &MobileProjectFile) -> Self {
+        Self {
+            path: f.path.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiSkillItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+}
+
+impl From<&MobileSkillItem> for UiSkillItem {
+    fn from(s: &MobileSkillItem) -> Self {
+        Self {
+            name: s.name.clone(),
+            description: s.description.clone(),
+            source: s.source.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiFilesAssistState {
+    pub pane_id: String,
+    pub query: String,
+    pub loading: bool,
+    pub files: Vec<UiProjectFile>,
+    pub truncated: bool,
+    pub error: Option<UiAssistFailReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiSkillsAssistState {
+    pub pane_id: String,
+    pub loading: bool,
+    pub loaded: bool,
+    pub prefix: String,
+    pub skills: Vec<UiSkillItem>,
+    pub error: Option<UiAssistFailReason>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiAssistState {
+    pub files: Option<UiFilesAssistState>,
+    pub skills: Option<UiSkillsAssistState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAttachmentState {
+    Queued,
+    Uploading,
+    Finalizing,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAttachmentFailReason {
+    DesktopOffline,
+    PaneNotFound,
+    UploadNotFound,
+    InvalidChunk,
+    WriteFailed,
+    RemoteFailed,
+    Timeout,
+    Disconnected,
+    ReadFailed,
+    Expired,
+}
+
+impl From<UploadFailReason> for UiAttachmentFailReason {
+    fn from(v: UploadFailReason) -> Self {
+        match v {
+            UploadFailReason::DesktopOffline => Self::DesktopOffline,
+            UploadFailReason::PaneNotFound => Self::PaneNotFound,
+            UploadFailReason::UploadNotFound => Self::UploadNotFound,
+            UploadFailReason::InvalidChunk => Self::InvalidChunk,
+            UploadFailReason::WriteFailed => Self::WriteFailed,
+            UploadFailReason::RemoteFailed => Self::RemoteFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiUploadFileInput {
+    pub local_path: String,
+    pub name: String,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiAttachment {
+    pub id: String,
+    pub upload_id: String,
+    pub name: String,
+    pub mime: String,
+    pub local_path: String,
+    pub size: i64,
+    pub sent_bytes: i64,
+    pub is_image: bool,
+    pub large: bool,
+    pub state: UiAttachmentState,
+    pub fail_reason: Option<UiAttachmentFailReason>,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiMirrorState {
     pub pane_id: String,
@@ -391,12 +711,23 @@ pub struct UiMirrorState {
     pub pending_command_id: Option<String>,
     pub answered_progress: HashMap<i64, u32>,
     pub receipt: Option<UiCommandReceipt>,
+    pub view_mode: UiMirrorViewMode,
+    pub terminal_screen: Option<UiTerminalScreen>,
+    pub terminal_loaded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiStartMode {
+    Start,
+    Resume,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiStartSessionState {
     pub request_id: String,
+    pub mode: UiStartMode,
     pub project_name: String,
+    pub resume_session_id: Option<String>,
 }
 
 /// Rust Core 每次状态变动推送给 Flutter UI 的完整不可变快照。
@@ -423,4 +754,8 @@ pub struct UiState {
     pub mirror: Option<UiMirrorState>,
     pub starting: Option<UiStartSessionState>,
     pub start_error: Option<UiStartError>,
+    pub history_list: Option<UiHistoryListState>,
+    pub history_preview: Option<UiHistoryPreviewState>,
+    pub assist: UiAssistState,
+    pub attachments_by_pane: HashMap<String, Vec<UiAttachment>>,
 }

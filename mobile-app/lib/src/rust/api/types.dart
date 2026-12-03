@@ -7,7 +7,113 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+
+enum UiAssistFailReason {
+  desktopOffline,
+  paneNotFound,
+  notSupported,
+  readFailed,
+}
+
+class UiAssistState {
+  final UiFilesAssistState? files;
+  final UiSkillsAssistState? skills;
+
+  const UiAssistState({this.files, this.skills});
+
+  static Future<UiAssistState> default_() =>
+      RustLib.instance.api.crateApiTypesUiAssistStateDefault();
+
+  @override
+  int get hashCode => files.hashCode ^ skills.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiAssistState &&
+          runtimeType == other.runtimeType &&
+          files == other.files &&
+          skills == other.skills;
+}
+
+class UiAttachment {
+  final String id;
+  final String uploadId;
+  final String name;
+  final String mime;
+  final String localPath;
+  final PlatformInt64 size;
+  final PlatformInt64 sentBytes;
+  final bool isImage;
+  final bool large;
+  final UiAttachmentState state;
+  final UiAttachmentFailReason? failReason;
+  final String? detail;
+
+  const UiAttachment({
+    required this.id,
+    required this.uploadId,
+    required this.name,
+    required this.mime,
+    required this.localPath,
+    required this.size,
+    required this.sentBytes,
+    required this.isImage,
+    required this.large,
+    required this.state,
+    this.failReason,
+    this.detail,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      uploadId.hashCode ^
+      name.hashCode ^
+      mime.hashCode ^
+      localPath.hashCode ^
+      size.hashCode ^
+      sentBytes.hashCode ^
+      isImage.hashCode ^
+      large.hashCode ^
+      state.hashCode ^
+      failReason.hashCode ^
+      detail.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiAttachment &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          uploadId == other.uploadId &&
+          name == other.name &&
+          mime == other.mime &&
+          localPath == other.localPath &&
+          size == other.size &&
+          sentBytes == other.sentBytes &&
+          isImage == other.isImage &&
+          large == other.large &&
+          state == other.state &&
+          failReason == other.failReason &&
+          detail == other.detail;
+}
+
+enum UiAttachmentFailReason {
+  desktopOffline,
+  paneNotFound,
+  uploadNotFound,
+  invalidChunk,
+  writeFailed,
+  remoteFailed,
+  timeout,
+  disconnected,
+  readFailed,
+  expired,
+}
+
+enum UiAttachmentState { queued, uploading, finalizing, ready, failed }
 
 enum UiCommandFailReason {
   desktopOffline,
@@ -49,6 +155,180 @@ class UiCommandReceipt {
 }
 
 enum UiCommandUnknownCause { timeout, disconnected, desktopOffline }
+
+class UiFilesAssistState {
+  final String paneId;
+  final String query;
+  final bool loading;
+  final List<UiProjectFile> files;
+  final bool truncated;
+  final UiAssistFailReason? error;
+
+  const UiFilesAssistState({
+    required this.paneId,
+    required this.query,
+    required this.loading,
+    required this.files,
+    required this.truncated,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      paneId.hashCode ^
+      query.hashCode ^
+      loading.hashCode ^
+      files.hashCode ^
+      truncated.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiFilesAssistState &&
+          runtimeType == other.runtimeType &&
+          paneId == other.paneId &&
+          query == other.query &&
+          loading == other.loading &&
+          files == other.files &&
+          truncated == other.truncated &&
+          error == other.error;
+}
+
+enum UiHistoryFailReason {
+  desktopOffline,
+  projectNotFound,
+  notSupported,
+  sessionNotFound,
+  unsupportedAgent,
+  readFailed,
+  timeout,
+}
+
+class UiHistoryListState {
+  final String projectId;
+  final String projectName;
+  final bool loading;
+  final List<UiHistorySession> sessions;
+  final UiHistoryFailReason? error;
+
+  const UiHistoryListState({
+    required this.projectId,
+    required this.projectName,
+    required this.loading,
+    required this.sessions,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      projectId.hashCode ^
+      projectName.hashCode ^
+      loading.hashCode ^
+      sessions.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiHistoryListState &&
+          runtimeType == other.runtimeType &&
+          projectId == other.projectId &&
+          projectName == other.projectName &&
+          loading == other.loading &&
+          sessions == other.sessions &&
+          error == other.error;
+}
+
+class UiHistoryPreviewState {
+  final String projectId;
+  final String projectName;
+  final UiHistorySession session;
+  final List<UiMirrorRow> rows;
+  final bool hasMore;
+  final bool loaded;
+  final bool loadingOlder;
+  final UiHistoryFailReason? error;
+
+  const UiHistoryPreviewState({
+    required this.projectId,
+    required this.projectName,
+    required this.session,
+    required this.rows,
+    required this.hasMore,
+    required this.loaded,
+    required this.loadingOlder,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      projectId.hashCode ^
+      projectName.hashCode ^
+      session.hashCode ^
+      rows.hashCode ^
+      hasMore.hashCode ^
+      loaded.hashCode ^
+      loadingOlder.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiHistoryPreviewState &&
+          runtimeType == other.runtimeType &&
+          projectId == other.projectId &&
+          projectName == other.projectName &&
+          session == other.session &&
+          rows == other.rows &&
+          hasMore == other.hasMore &&
+          loaded == other.loaded &&
+          loadingOlder == other.loadingOlder &&
+          error == other.error;
+}
+
+class UiHistorySession {
+  final String sessionId;
+  final String agent;
+  final String agentLabel;
+  final String title;
+  final String timestamp;
+  final bool canResume;
+  final String? livePaneId;
+
+  const UiHistorySession({
+    required this.sessionId,
+    required this.agent,
+    required this.agentLabel,
+    required this.title,
+    required this.timestamp,
+    required this.canResume,
+    this.livePaneId,
+  });
+
+  @override
+  int get hashCode =>
+      sessionId.hashCode ^
+      agent.hashCode ^
+      agentLabel.hashCode ^
+      title.hashCode ^
+      timestamp.hashCode ^
+      canResume.hashCode ^
+      livePaneId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiHistorySession &&
+          runtimeType == other.runtimeType &&
+          sessionId == other.sessionId &&
+          agent == other.agent &&
+          agentLabel == other.agentLabel &&
+          title == other.title &&
+          timestamp == other.timestamp &&
+          canResume == other.canResume &&
+          livePaneId == other.livePaneId;
+}
 
 class UiLauncher {
   final String id;
@@ -192,6 +472,9 @@ class UiMirrorState {
   final String? pendingCommandId;
   final Map<PlatformInt64, int> answeredProgress;
   final UiCommandReceipt? receipt;
+  final UiMirrorViewMode viewMode;
+  final UiTerminalScreen? terminalScreen;
+  final bool terminalLoaded;
 
   const UiMirrorState({
     required this.paneId,
@@ -205,6 +488,9 @@ class UiMirrorState {
     this.pendingCommandId,
     required this.answeredProgress,
     this.receipt,
+    required this.viewMode,
+    this.terminalScreen,
+    required this.terminalLoaded,
   });
 
   @override
@@ -219,7 +505,10 @@ class UiMirrorState {
       hasActiveQuestion.hashCode ^
       pendingCommandId.hashCode ^
       answeredProgress.hashCode ^
-      receipt.hashCode;
+      receipt.hashCode ^
+      viewMode.hashCode ^
+      terminalScreen.hashCode ^
+      terminalLoaded.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -236,8 +525,13 @@ class UiMirrorState {
           hasActiveQuestion == other.hasActiveQuestion &&
           pendingCommandId == other.pendingCommandId &&
           answeredProgress == other.answeredProgress &&
-          receipt == other.receipt;
+          receipt == other.receipt &&
+          viewMode == other.viewMode &&
+          terminalScreen == other.terminalScreen &&
+          terminalLoaded == other.terminalLoaded;
 }
+
+enum UiMirrorViewMode { chat, terminal }
 
 class UiPane {
   final String paneId;
@@ -352,6 +646,22 @@ class UiProject {
           groupPath == other.groupPath;
 }
 
+class UiProjectFile {
+  final String path;
+
+  const UiProjectFile({required this.path});
+
+  @override
+  int get hashCode => path.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiProjectFile &&
+          runtimeType == other.runtimeType &&
+          path == other.path;
+}
+
 class UiQuestionItem {
   final String question;
   final String header;
@@ -455,6 +765,69 @@ class UiSavedDesktop {
           updatedAtMs == other.updatedAtMs;
 }
 
+class UiSkillItem {
+  final String name;
+  final String description;
+  final String source;
+
+  const UiSkillItem({
+    required this.name,
+    required this.description,
+    required this.source,
+  });
+
+  @override
+  int get hashCode => name.hashCode ^ description.hashCode ^ source.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiSkillItem &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          description == other.description &&
+          source == other.source;
+}
+
+class UiSkillsAssistState {
+  final String paneId;
+  final bool loading;
+  final bool loaded;
+  final String prefix;
+  final List<UiSkillItem> skills;
+  final UiAssistFailReason? error;
+
+  const UiSkillsAssistState({
+    required this.paneId,
+    required this.loading,
+    required this.loaded,
+    required this.prefix,
+    required this.skills,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      paneId.hashCode ^
+      loading.hashCode ^
+      loaded.hashCode ^
+      prefix.hashCode ^
+      skills.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiSkillsAssistState &&
+          runtimeType == other.runtimeType &&
+          paneId == other.paneId &&
+          loading == other.loading &&
+          loaded == other.loaded &&
+          prefix == other.prefix &&
+          skills == other.skills &&
+          error == other.error;
+}
+
 enum UiStartError {
   desktopOffline,
   projectNotFound,
@@ -466,17 +839,27 @@ enum UiStartError {
   timeout,
 }
 
+enum UiStartMode { start, resume }
+
 class UiStartSessionState {
   final String requestId;
+  final UiStartMode mode;
   final String projectName;
+  final String? resumeSessionId;
 
   const UiStartSessionState({
     required this.requestId,
+    required this.mode,
     required this.projectName,
+    this.resumeSessionId,
   });
 
   @override
-  int get hashCode => requestId.hashCode ^ projectName.hashCode;
+  int get hashCode =>
+      requestId.hashCode ^
+      mode.hashCode ^
+      projectName.hashCode ^
+      resumeSessionId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -484,7 +867,9 @@ class UiStartSessionState {
       other is UiStartSessionState &&
           runtimeType == other.runtimeType &&
           requestId == other.requestId &&
-          projectName == other.projectName;
+          mode == other.mode &&
+          projectName == other.projectName &&
+          resumeSessionId == other.resumeSessionId;
 }
 
 /// Rust Core 每次状态变动推送给 Flutter UI 的完整不可变快照。
@@ -511,6 +896,10 @@ class UiState {
   final UiMirrorState? mirror;
   final UiStartSessionState? starting;
   final UiStartError? startError;
+  final UiHistoryListState? historyList;
+  final UiHistoryPreviewState? historyPreview;
+  final UiAssistState assist;
+  final Map<String, List<UiAttachment>> attachmentsByPane;
 
   const UiState({
     required this.phase,
@@ -533,6 +922,10 @@ class UiState {
     this.mirror,
     this.starting,
     this.startError,
+    this.historyList,
+    this.historyPreview,
+    required this.assist,
+    required this.attachmentsByPane,
   });
 
   @override
@@ -556,7 +949,11 @@ class UiState {
       launchers.hashCode ^
       mirror.hashCode ^
       starting.hashCode ^
-      startError.hashCode;
+      startError.hashCode ^
+      historyList.hashCode ^
+      historyPreview.hashCode ^
+      assist.hashCode ^
+      attachmentsByPane.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -582,5 +979,160 @@ class UiState {
           launchers == other.launchers &&
           mirror == other.mirror &&
           starting == other.starting &&
-          startError == other.startError;
+          startError == other.startError &&
+          historyList == other.historyList &&
+          historyPreview == other.historyPreview &&
+          assist == other.assist &&
+          attachmentsByPane == other.attachmentsByPane;
+}
+
+enum UiTerminalKey {
+  escape,
+  ctrlC,
+  ctrlD,
+  ctrlU,
+  tab,
+  shiftTab,
+  enter,
+  backspace,
+  space,
+  up,
+  down,
+  left,
+  right,
+  home,
+  end,
+  pageUp,
+  pageDown,
+  keyY,
+  keyN,
+  keyA,
+  digit1,
+  digit2,
+  digit3,
+  digit4,
+}
+
+class UiTerminalLine {
+  final List<UiTerminalSpan> spans;
+  final bool wrapped;
+
+  const UiTerminalLine({required this.spans, required this.wrapped});
+
+  @override
+  int get hashCode => spans.hashCode ^ wrapped.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiTerminalLine &&
+          runtimeType == other.runtimeType &&
+          spans == other.spans &&
+          wrapped == other.wrapped;
+}
+
+class UiTerminalScreen {
+  final int cols;
+  final int rows;
+  final int cursorRow;
+  final int cursorCol;
+  final bool cursorVisible;
+  final bool altScreen;
+  final List<UiTerminalLine> lines;
+
+  const UiTerminalScreen({
+    required this.cols,
+    required this.rows,
+    required this.cursorRow,
+    required this.cursorCol,
+    required this.cursorVisible,
+    required this.altScreen,
+    required this.lines,
+  });
+
+  @override
+  int get hashCode =>
+      cols.hashCode ^
+      rows.hashCode ^
+      cursorRow.hashCode ^
+      cursorCol.hashCode ^
+      cursorVisible.hashCode ^
+      altScreen.hashCode ^
+      lines.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiTerminalScreen &&
+          runtimeType == other.runtimeType &&
+          cols == other.cols &&
+          rows == other.rows &&
+          cursorRow == other.cursorRow &&
+          cursorCol == other.cursorCol &&
+          cursorVisible == other.cursorVisible &&
+          altScreen == other.altScreen &&
+          lines == other.lines;
+}
+
+class UiTerminalSpan {
+  final String text;
+  final String? fg;
+  final String? bg;
+  final bool bold;
+  final bool dim;
+  final bool inverse;
+
+  const UiTerminalSpan({
+    required this.text,
+    this.fg,
+    this.bg,
+    required this.bold,
+    required this.dim,
+    required this.inverse,
+  });
+
+  @override
+  int get hashCode =>
+      text.hashCode ^
+      fg.hashCode ^
+      bg.hashCode ^
+      bold.hashCode ^
+      dim.hashCode ^
+      inverse.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiTerminalSpan &&
+          runtimeType == other.runtimeType &&
+          text == other.text &&
+          fg == other.fg &&
+          bg == other.bg &&
+          bold == other.bold &&
+          dim == other.dim &&
+          inverse == other.inverse;
+}
+
+class UiUploadFileInput {
+  final String localPath;
+  final String name;
+  final String mime;
+
+  const UiUploadFileInput({
+    required this.localPath,
+    required this.name,
+    required this.mime,
+  });
+
+  @override
+  int get hashCode => localPath.hashCode ^ name.hashCode ^ mime.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiUploadFileInput &&
+          runtimeType == other.runtimeType &&
+          localPath == other.localPath &&
+          name == other.name &&
+          mime == other.mime;
 }

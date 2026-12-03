@@ -145,10 +145,17 @@ class AppStrings {
         return isZh
             ? '启动超时：命令已写入终端，但尚未检测到 AI 会话就绪（可能正在等待确认）'
             : 'Timed out waiting for AI session to appear (it may be awaiting confirmation on desktop).';
+      case 'sessionNotFound':
+        return isZh ? '恢复失败：历史会话不存在或不属于该项目' : 'Failed to resume: session not found';
+      case 'resumeUnsupported':
+        return isZh ? '该 AI 工具不支持从移动端继续此会话' : 'This agent does not support resuming sessions';
       default:
         return isZh ? '启动失败：创建终端或命令写入失败' : 'Failed to spawn terminal or start AI session';
     }
   }
+
+  String resumingBanner(String projectName) =>
+      isZh ? '正在「$projectName」恢复历史会话…' : 'Resuming session in "$projectName"…';
 
   // ── 对话镜像 ──
   String get mirrorLoading => isZh ? '正在加载对话记录…' : 'Loading conversation…';
@@ -203,6 +210,8 @@ class AppStrings {
         return isZh ? '发送失败：终端写入失败' : 'Failed: terminal write failed';
       case 'questionNotPending':
         return isZh ? '作答失败：该提问已处理或已失效' : 'Failed: question is no longer pending';
+      case 'attachmentNotReady':
+        return isZh ? '发送失败：部分附件已失效，请重试或移除' : 'Failed: attachment expired or unavailable';
       default:
         return isZh ? '发送失败' : 'Send failed';
     }
@@ -222,6 +231,135 @@ class AppStrings {
         return isZh
             ? '结果未知：等待回执超时。指令可能已写入终端，请在对话里确认，不会自动重发'
             : 'Outcome unknown: receipt timed out. Check conversation before retrying.';
+    }
+  }
+
+  // ── 实时终端视图（阶段 2） ──
+  String get mirrorViewChat => isZh ? '对话' : 'Chat';
+  String get mirrorViewTerminal => isZh ? '终端' : 'Terminal';
+  String get openTerminalAction => isZh ? '查看终端' : 'Open Terminal';
+  String get questionMultiSelectTerminalHint => isZh
+      ? '多选题请切换到终端视图使用方向键与空格作答'
+      : 'Switch to Terminal view to answer multi-select questions';
+  String get openTerminalToAnswer => isZh ? '打开终端作答' : 'Answer in Terminal';
+  String get termReflowMode => isZh ? '文本重排' : 'Reflow';
+  String get termGridMode => isZh ? '原屏网格' : 'Grid';
+  String get termLoading => isZh ? '正在同步终端画面…' : 'Syncing terminal screen…';
+  String get termEmpty => isZh ? '终端屏幕当前为空' : 'Terminal screen is empty';
+  String get termConfirmLabel => isZh ? '快捷确认' : 'Confirm';
+  String get termFontSmaller => isZh ? '缩小字号' : 'Smaller font';
+  String get termFontLarger => isZh ? '放大字号' : 'Larger font';
+
+  // ── 历史会话（阶段 2） ──
+  String get tabActive => isZh ? '活跃会话' : 'Active';
+  String get tabHistory => isZh ? '历史记录' : 'History';
+  String get historyTitle => isZh ? '历史会话' : 'History';
+  String get historyProjectsEmpty => isZh ? '桌面端暂无项目' : 'No projects on desktop';
+  String get historyProjectUnsupported => isZh ? '不支持远程历史' : 'Not supported';
+  String get historySearchPlaceholder => isZh ? '搜索标题或 AI 工具…' : 'Search title or agent…';
+  String get historyLoading => isZh ? '正在加载历史会话…' : 'Loading history…';
+  String get historyEmpty => isZh ? '该项目暂无历史会话记录' : 'No historical sessions in this project';
+  String get historyEmptyFiltered => isZh ? '没有匹配的历史会话' : 'No matching sessions';
+  String get historyRefresh => isZh ? '刷新' : 'Refresh';
+  String get historyRetry => isZh ? '重试' : 'Retry';
+  String get historyRunningBadge => isZh ? '运行中' : 'Live';
+  String get historyOpenLive => isZh ? '进入对话' : 'Open Live';
+  String get historyContinue => isZh ? '继续' : 'Continue';
+  String get historyContinueConversation => isZh ? '继续此对话' : 'Continue Conversation';
+  String get historyOpenLiveConversation => isZh ? '进入实时对话' : 'Open Live Conversation';
+  String get historyResumeUnsupported => isZh ? '该 AI 工具不支持继续对话' : 'Resume not supported';
+  String get historyPreviewEmpty => isZh ? '该历史会话暂无可展示内容' : 'No messages in this session';
+
+  String historyErrorText(String code) {
+    switch (code) {
+      case 'desktopOffline':
+        return isZh ? '桌面端离线，无法拉取历史记录' : 'Desktop is offline';
+      case 'projectNotFound':
+        return isZh ? '项目已不存在' : 'Project not found';
+      case 'notSupported':
+        return isZh ? '该项目不支持移动端历史记录' : 'History not supported for this project';
+      case 'sessionNotFound':
+        return isZh ? '找不到该历史会话' : 'Session not found';
+      case 'unsupportedAgent':
+        return isZh ? '该 AI 工具暂不支持查看历史正文' : 'Unsupported agent history';
+      case 'timeout':
+        return isZh ? '拉取历史超时，请重试' : 'Request timed out';
+      default:
+        return isZh ? '读取历史记录失败' : 'Failed to read history';
+    }
+  }
+
+  String get timeJustNow => isZh ? '刚刚' : 'Just now';
+  String timeMinutesAgo(int n) => isZh ? '$n 分钟前' : '${n}m ago';
+  String timeHoursAgo(int n) => isZh ? '$n 小时前' : '${n}h ago';
+  String timeDaysAgo(int n) => isZh ? '$n 天前' : '${n}d ago';
+  String timeMonthDay(int m, int d) => isZh ? '$m月$d日' : '$m/$d';
+
+  // ── 输入辅助 `@` / `/`（阶段 2） ──
+  String get assistFilesTitle => isZh ? '引用项目文件' : 'Reference Project File';
+  String get assistSkillsTitle => isZh ? '调用技能' : 'Invoke Skill';
+  String get assistTruncated => isZh ? '仅显示前部分结果' : 'Truncated';
+  String get assistLoading => isZh ? '正在检索…' : 'Loading…';
+  String get assistNoFiles => isZh ? '没有匹配的项目文件' : 'No matching files';
+  String get assistNoSkills => isZh ? '当前会话暂无可用技能' : 'No available skills';
+  String get assistSourceProject => isZh ? '项目' : 'Project';
+  String get assistSourceUser => isZh ? '用户' : 'User';
+
+  String assistErrorText(String code) {
+    switch (code) {
+      case 'desktopOffline':
+        return isZh ? '桌面端离线' : 'Desktop offline';
+      case 'paneNotFound':
+        return isZh ? '会话已关闭' : 'Session closed';
+      case 'notSupported':
+        return isZh ? '该项目不支持文件/技能扫描' : 'Not supported for this project';
+      default:
+        return isZh ? '获取补全列表失败' : 'Failed to load suggestions';
+    }
+  }
+
+  // ── 附件上传（阶段 2） ──
+  String get attachAdd => isZh ? '添加附件' : 'Attach';
+  String get attachTakePhoto => isZh ? '拍照' : 'Take Photo';
+  String get attachPickPhotos => isZh ? '从相册选图' : 'Photo Library';
+  String get attachPickFiles => isZh ? '选择任意文件' : 'Choose Files';
+  String get attachQueued => isZh ? '等待上传' : 'Queued';
+  String attachUploading(int percent) => isZh ? '上传中 $percent%' : 'Uploading $percent%';
+  String get attachFinalizing => isZh ? '桌面落盘中…' : 'Finalizing…';
+  String get attachReady => isZh ? '已就绪' : 'Ready';
+  String get attachFailed => isZh ? '上传失败' : 'Failed';
+  String get attachRetry => isZh ? '重试' : 'Retry';
+  String get attachWaitBeforeSend =>
+      isZh ? '附件上传中，全部就绪后即可发送' : 'Wait for attachments to finish uploading';
+  String get attachFailedBeforeSend =>
+      isZh ? '有附件上传失败，请重试或移除后再发送' : 'Retry or remove failed attachments before sending';
+  String get attachResumeAfterReconnect =>
+      isZh ? '链路恢复后将继续上传排队中的附件' : 'Queued uploads will resume after reconnecting';
+  String attachLargeWarn(String sizeText) =>
+      isZh ? '文件较大（$sizeText），上传可能较慢' : 'Large file ($sizeText), upload may take longer';
+
+  String attachFailReason(String? code) {
+    switch (code) {
+      case 'desktopOffline':
+        return isZh ? '桌面端离线' : 'Desktop offline';
+      case 'paneNotFound':
+        return isZh ? '会话已结束' : 'Session closed';
+      case 'uploadNotFound':
+        return isZh ? '上传会话已失效' : 'Upload expired';
+      case 'invalidChunk':
+        return isZh ? '分块校验失败' : 'Invalid chunk';
+      case 'remoteFailed':
+        return isZh ? '远端传输失败' : 'Remote transfer failed';
+      case 'timeout':
+        return isZh ? '上传超时' : 'Upload timed out';
+      case 'disconnected':
+        return isZh ? '连接中断' : 'Connection interrupted';
+      case 'readFailed':
+        return isZh ? '读取本机文件失败' : 'Failed to read local file';
+      case 'expired':
+        return isZh ? '附件已过期，请重传' : 'Attachment expired';
+      default:
+        return isZh ? '桌面端写入失败' : 'Desktop write failed';
     }
   }
 }

@@ -17,14 +17,20 @@ class StoredDesktopData {
   final String? activeDesktopKey;
 }
 
+enum TermRenderMode { reflow, grid }
+
 class StoredPreferences {
   const StoredPreferences({
     required this.lang,
     required this.themeMode,
+    required this.termRenderMode,
+    required this.termFontSize,
   });
 
   final AppLang lang;
   final ThemeMode themeMode;
+  final TermRenderMode termRenderMode;
+  final int termFontSize;
 }
 
 /// 本机安全存储（Android Keystore / iOS Keychain 保存配对凭证）与 UI 偏好持久化。
@@ -42,6 +48,12 @@ class LocalStorageService {
   static const _activeDesktopKey = 'mt.mobile.active_desktop_key.v1';
   static const _langKey = 'mt.mobile.lang';
   static const _themeKey = 'mt.mobile.theme';
+  static const _termModeKey = 'mt.mobile.term_mode';
+  static const _termFontSizeKey = 'mt.mobile.term_font_size';
+
+  static const int minTermFontSize = 10;
+  static const int maxTermFontSize = 18;
+  static const int defaultTermFontSize = 12;
 
   final FlutterSecureStorage _secure;
 
@@ -146,11 +158,28 @@ class LocalStorageService {
         'system' => ThemeMode.system,
         _ => ThemeMode.dark,
       };
-      return StoredPreferences(lang: lang, themeMode: themeMode);
+      final savedTermMode = prefs.getString(_termModeKey);
+      final termRenderMode = savedTermMode == 'grid'
+          ? TermRenderMode.grid
+          : TermRenderMode.reflow;
+      final savedFontSize = prefs.getInt(_termFontSizeKey);
+      final termFontSize = (savedFontSize != null &&
+              savedFontSize >= minTermFontSize &&
+              savedFontSize <= maxTermFontSize)
+          ? savedFontSize
+          : defaultTermFontSize;
+      return StoredPreferences(
+        lang: lang,
+        themeMode: themeMode,
+        termRenderMode: termRenderMode,
+        termFontSize: termFontSize,
+      );
     } catch (_) {
       return const StoredPreferences(
         lang: AppLang.zh,
         themeMode: ThemeMode.dark,
+        termRenderMode: TermRenderMode.reflow,
+        termFontSize: defaultTermFontSize,
       );
     }
   }
@@ -171,6 +200,26 @@ class LocalStorageService {
         ThemeMode.system => 'system',
       };
       await prefs.setString(_themeKey, value);
+    } catch (_) {}
+  }
+
+  Future<void> saveTermRenderMode(TermRenderMode mode) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _termModeKey,
+        mode == TermRenderMode.grid ? 'grid' : 'reflow',
+      );
+    } catch (_) {}
+  }
+
+  Future<void> saveTermFontSize(int size) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(
+        _termFontSizeKey,
+        size.clamp(minTermFontSize, maxTermFontSize),
+      );
     } catch (_) {}
   }
 }

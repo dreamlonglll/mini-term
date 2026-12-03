@@ -44,6 +44,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  Map<String, List<UiAttachment>> dco_decode_Map_String_list_ui_attachment_None(
+    dynamic raw,
+  );
+
+  @protected
   Map<PlatformInt64, int> dco_decode_Map_i_64_u_32_None(dynamic raw);
 
   @protected
@@ -68,6 +73,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
+  UiAssistFailReason dco_decode_box_autoadd_ui_assist_fail_reason(dynamic raw);
+
+  @protected
+  UiAttachmentFailReason dco_decode_box_autoadd_ui_attachment_fail_reason(
+    dynamic raw,
+  );
+
+  @protected
   UiCommandFailReason dco_decode_box_autoadd_ui_command_fail_reason(
     dynamic raw,
   );
@@ -81,6 +94,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiFilesAssistState dco_decode_box_autoadd_ui_files_assist_state(dynamic raw);
+
+  @protected
+  UiHistoryFailReason dco_decode_box_autoadd_ui_history_fail_reason(
+    dynamic raw,
+  );
+
+  @protected
+  UiHistoryListState dco_decode_box_autoadd_ui_history_list_state(dynamic raw);
+
+  @protected
+  UiHistoryPreviewState dco_decode_box_autoadd_ui_history_preview_state(
+    dynamic raw,
+  );
+
+  @protected
+  UiHistorySession dco_decode_box_autoadd_ui_history_session(dynamic raw);
+
+  @protected
   UiMirrorMessage dco_decode_box_autoadd_ui_mirror_message(dynamic raw);
 
   @protected
@@ -90,12 +122,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiRejectReason dco_decode_box_autoadd_ui_reject_reason(dynamic raw);
 
   @protected
+  UiSkillsAssistState dco_decode_box_autoadd_ui_skills_assist_state(
+    dynamic raw,
+  );
+
+  @protected
   UiStartError dco_decode_box_autoadd_ui_start_error(dynamic raw);
 
   @protected
   UiStartSessionState dco_decode_box_autoadd_ui_start_session_state(
     dynamic raw,
   );
+
+  @protected
+  UiTerminalScreen dco_decode_box_autoadd_ui_terminal_screen(dynamic raw);
 
   @protected
   int dco_decode_i_32(dynamic raw);
@@ -113,6 +153,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<(PlatformInt64, int)> dco_decode_list_record_i_64_u_32(dynamic raw);
 
   @protected
+  List<(String, List<UiAttachment>)>
+  dco_decode_list_record_string_list_ui_attachment(dynamic raw);
+
+  @protected
+  List<UiAttachment> dco_decode_list_ui_attachment(dynamic raw);
+
+  @protected
+  List<UiHistorySession> dco_decode_list_ui_history_session(dynamic raw);
+
+  @protected
   List<UiLauncher> dco_decode_list_ui_launcher(dynamic raw);
 
   @protected
@@ -128,6 +178,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<UiProject> dco_decode_list_ui_project(dynamic raw);
 
   @protected
+  List<UiProjectFile> dco_decode_list_ui_project_file(dynamic raw);
+
+  @protected
   List<UiQuestionItem> dco_decode_list_ui_question_item(dynamic raw);
 
   @protected
@@ -137,6 +190,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<UiSavedDesktop> dco_decode_list_ui_saved_desktop(dynamic raw);
 
   @protected
+  List<UiSkillItem> dco_decode_list_ui_skill_item(dynamic raw);
+
+  @protected
+  List<UiTerminalLine> dco_decode_list_ui_terminal_line(dynamic raw);
+
+  @protected
+  List<UiTerminalSpan> dco_decode_list_ui_terminal_span(dynamic raw);
+
+  @protected
+  List<UiUploadFileInput> dco_decode_list_ui_upload_file_input(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
@@ -144,6 +209,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  UiAssistFailReason? dco_decode_opt_box_autoadd_ui_assist_fail_reason(
+    dynamic raw,
+  );
+
+  @protected
+  UiAttachmentFailReason? dco_decode_opt_box_autoadd_ui_attachment_fail_reason(
+    dynamic raw,
+  );
 
   @protected
   UiCommandFailReason? dco_decode_opt_box_autoadd_ui_command_fail_reason(
@@ -159,6 +234,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiFilesAssistState? dco_decode_opt_box_autoadd_ui_files_assist_state(
+    dynamic raw,
+  );
+
+  @protected
+  UiHistoryFailReason? dco_decode_opt_box_autoadd_ui_history_fail_reason(
+    dynamic raw,
+  );
+
+  @protected
+  UiHistoryListState? dco_decode_opt_box_autoadd_ui_history_list_state(
+    dynamic raw,
+  );
+
+  @protected
+  UiHistoryPreviewState? dco_decode_opt_box_autoadd_ui_history_preview_state(
+    dynamic raw,
+  );
+
+  @protected
   UiMirrorMessage? dco_decode_opt_box_autoadd_ui_mirror_message(dynamic raw);
 
   @protected
@@ -166,6 +261,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiRejectReason? dco_decode_opt_box_autoadd_ui_reject_reason(dynamic raw);
+
+  @protected
+  UiSkillsAssistState? dco_decode_opt_box_autoadd_ui_skills_assist_state(
+    dynamic raw,
+  );
 
   @protected
   UiStartError? dco_decode_opt_box_autoadd_ui_start_error(dynamic raw);
@@ -176,13 +276,39 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiTerminalScreen? dco_decode_opt_box_autoadd_ui_terminal_screen(dynamic raw);
+
+  @protected
   (PlatformInt64, int) dco_decode_record_i_64_u_32(dynamic raw);
+
+  @protected
+  (String, List<UiAttachment>) dco_decode_record_string_list_ui_attachment(
+    dynamic raw,
+  );
+
+  @protected
+  int dco_decode_u_16(dynamic raw);
 
   @protected
   int dco_decode_u_32(dynamic raw);
 
   @protected
   int dco_decode_u_8(dynamic raw);
+
+  @protected
+  UiAssistFailReason dco_decode_ui_assist_fail_reason(dynamic raw);
+
+  @protected
+  UiAssistState dco_decode_ui_assist_state(dynamic raw);
+
+  @protected
+  UiAttachment dco_decode_ui_attachment(dynamic raw);
+
+  @protected
+  UiAttachmentFailReason dco_decode_ui_attachment_fail_reason(dynamic raw);
+
+  @protected
+  UiAttachmentState dco_decode_ui_attachment_state(dynamic raw);
 
   @protected
   UiCommandFailReason dco_decode_ui_command_fail_reason(dynamic raw);
@@ -192,6 +318,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiCommandUnknownCause dco_decode_ui_command_unknown_cause(dynamic raw);
+
+  @protected
+  UiFilesAssistState dco_decode_ui_files_assist_state(dynamic raw);
+
+  @protected
+  UiHistoryFailReason dco_decode_ui_history_fail_reason(dynamic raw);
+
+  @protected
+  UiHistoryListState dco_decode_ui_history_list_state(dynamic raw);
+
+  @protected
+  UiHistoryPreviewState dco_decode_ui_history_preview_state(dynamic raw);
+
+  @protected
+  UiHistorySession dco_decode_ui_history_session(dynamic raw);
 
   @protected
   UiLauncher dco_decode_ui_launcher(dynamic raw);
@@ -209,6 +350,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiMirrorState dco_decode_ui_mirror_state(dynamic raw);
 
   @protected
+  UiMirrorViewMode dco_decode_ui_mirror_view_mode(dynamic raw);
+
+  @protected
   UiPane dco_decode_ui_pane(dynamic raw);
 
   @protected
@@ -219,6 +363,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiProject dco_decode_ui_project(dynamic raw);
+
+  @protected
+  UiProjectFile dco_decode_ui_project_file(dynamic raw);
 
   @protected
   UiQuestionItem dco_decode_ui_question_item(dynamic raw);
@@ -236,13 +383,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiSavedDesktop dco_decode_ui_saved_desktop(dynamic raw);
 
   @protected
+  UiSkillItem dco_decode_ui_skill_item(dynamic raw);
+
+  @protected
+  UiSkillsAssistState dco_decode_ui_skills_assist_state(dynamic raw);
+
+  @protected
   UiStartError dco_decode_ui_start_error(dynamic raw);
+
+  @protected
+  UiStartMode dco_decode_ui_start_mode(dynamic raw);
 
   @protected
   UiStartSessionState dco_decode_ui_start_session_state(dynamic raw);
 
   @protected
   UiState dco_decode_ui_state(dynamic raw);
+
+  @protected
+  UiTerminalKey dco_decode_ui_terminal_key(dynamic raw);
+
+  @protected
+  UiTerminalLine dco_decode_ui_terminal_line(dynamic raw);
+
+  @protected
+  UiTerminalScreen dco_decode_ui_terminal_screen(dynamic raw);
+
+  @protected
+  UiTerminalSpan dco_decode_ui_terminal_span(dynamic raw);
+
+  @protected
+  UiUploadFileInput dco_decode_ui_upload_file_input(dynamic raw);
 
   @protected
   void dco_decode_unit(dynamic raw);
@@ -262,6 +433,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   MobileRelayClient
   sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMobileRelayClient(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  Map<String, List<UiAttachment>> sse_decode_Map_String_list_ui_attachment_None(
     SseDeserializer deserializer,
   );
 
@@ -294,6 +470,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  UiAssistFailReason sse_decode_box_autoadd_ui_assist_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiAttachmentFailReason sse_decode_box_autoadd_ui_attachment_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiCommandFailReason sse_decode_box_autoadd_ui_command_fail_reason(
     SseDeserializer deserializer,
   );
@@ -305,6 +491,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiCommandUnknownCause sse_decode_box_autoadd_ui_command_unknown_cause(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiFilesAssistState sse_decode_box_autoadd_ui_files_assist_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryFailReason sse_decode_box_autoadd_ui_history_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryListState sse_decode_box_autoadd_ui_history_list_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryPreviewState sse_decode_box_autoadd_ui_history_preview_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistorySession sse_decode_box_autoadd_ui_history_session(
     SseDeserializer deserializer,
   );
 
@@ -324,12 +535,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiSkillsAssistState sse_decode_box_autoadd_ui_skills_assist_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiStartError sse_decode_box_autoadd_ui_start_error(
     SseDeserializer deserializer,
   );
 
   @protected
   UiStartSessionState sse_decode_box_autoadd_ui_start_session_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiTerminalScreen sse_decode_box_autoadd_ui_terminal_screen(
     SseDeserializer deserializer,
   );
 
@@ -351,6 +572,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<(String, List<UiAttachment>)>
+  sse_decode_list_record_string_list_ui_attachment(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UiAttachment> sse_decode_list_ui_attachment(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UiHistorySession> sse_decode_list_ui_history_session(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<UiLauncher> sse_decode_list_ui_launcher(SseDeserializer deserializer);
 
   @protected
@@ -368,6 +605,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<UiProject> sse_decode_list_ui_project(SseDeserializer deserializer);
 
   @protected
+  List<UiProjectFile> sse_decode_list_ui_project_file(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<UiQuestionItem> sse_decode_list_ui_question_item(
     SseDeserializer deserializer,
   );
@@ -383,6 +625,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<UiSkillItem> sse_decode_list_ui_skill_item(SseDeserializer deserializer);
+
+  @protected
+  List<UiTerminalLine> sse_decode_list_ui_terminal_line(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UiTerminalSpan> sse_decode_list_ui_terminal_span(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UiUploadFileInput> sse_decode_list_ui_upload_file_input(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
@@ -390,6 +650,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  UiAssistFailReason? sse_decode_opt_box_autoadd_ui_assist_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiAttachmentFailReason? sse_decode_opt_box_autoadd_ui_attachment_fail_reason(
+    SseDeserializer deserializer,
+  );
 
   @protected
   UiCommandFailReason? sse_decode_opt_box_autoadd_ui_command_fail_reason(
@@ -403,6 +673,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiCommandUnknownCause? sse_decode_opt_box_autoadd_ui_command_unknown_cause(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiFilesAssistState? sse_decode_opt_box_autoadd_ui_files_assist_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryFailReason? sse_decode_opt_box_autoadd_ui_history_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryListState? sse_decode_opt_box_autoadd_ui_history_list_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryPreviewState? sse_decode_opt_box_autoadd_ui_history_preview_state(
     SseDeserializer deserializer,
   );
 
@@ -422,6 +712,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiSkillsAssistState? sse_decode_opt_box_autoadd_ui_skills_assist_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiStartError? sse_decode_opt_box_autoadd_ui_start_error(
     SseDeserializer deserializer,
   );
@@ -432,15 +727,49 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiTerminalScreen? sse_decode_opt_box_autoadd_ui_terminal_screen(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   (PlatformInt64, int) sse_decode_record_i_64_u_32(
     SseDeserializer deserializer,
   );
+
+  @protected
+  (String, List<UiAttachment>) sse_decode_record_string_list_ui_attachment(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  int sse_decode_u_16(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_32(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_8(SseDeserializer deserializer);
+
+  @protected
+  UiAssistFailReason sse_decode_ui_assist_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiAssistState sse_decode_ui_assist_state(SseDeserializer deserializer);
+
+  @protected
+  UiAttachment sse_decode_ui_attachment(SseDeserializer deserializer);
+
+  @protected
+  UiAttachmentFailReason sse_decode_ui_attachment_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiAttachmentState sse_decode_ui_attachment_state(
+    SseDeserializer deserializer,
+  );
 
   @protected
   UiCommandFailReason sse_decode_ui_command_fail_reason(
@@ -454,6 +783,29 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiCommandUnknownCause sse_decode_ui_command_unknown_cause(
     SseDeserializer deserializer,
   );
+
+  @protected
+  UiFilesAssistState sse_decode_ui_files_assist_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryFailReason sse_decode_ui_history_fail_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryListState sse_decode_ui_history_list_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistoryPreviewState sse_decode_ui_history_preview_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiHistorySession sse_decode_ui_history_session(SseDeserializer deserializer);
 
   @protected
   UiLauncher sse_decode_ui_launcher(SseDeserializer deserializer);
@@ -471,6 +823,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiMirrorState sse_decode_ui_mirror_state(SseDeserializer deserializer);
 
   @protected
+  UiMirrorViewMode sse_decode_ui_mirror_view_mode(SseDeserializer deserializer);
+
+  @protected
   UiPane sse_decode_ui_pane(SseDeserializer deserializer);
 
   @protected
@@ -481,6 +836,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiProject sse_decode_ui_project(SseDeserializer deserializer);
+
+  @protected
+  UiProjectFile sse_decode_ui_project_file(SseDeserializer deserializer);
 
   @protected
   UiQuestionItem sse_decode_ui_question_item(SseDeserializer deserializer);
@@ -498,7 +856,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiSavedDesktop sse_decode_ui_saved_desktop(SseDeserializer deserializer);
 
   @protected
+  UiSkillItem sse_decode_ui_skill_item(SseDeserializer deserializer);
+
+  @protected
+  UiSkillsAssistState sse_decode_ui_skills_assist_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiStartError sse_decode_ui_start_error(SseDeserializer deserializer);
+
+  @protected
+  UiStartMode sse_decode_ui_start_mode(SseDeserializer deserializer);
 
   @protected
   UiStartSessionState sse_decode_ui_start_session_state(
@@ -507,6 +876,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiState sse_decode_ui_state(SseDeserializer deserializer);
+
+  @protected
+  UiTerminalKey sse_decode_ui_terminal_key(SseDeserializer deserializer);
+
+  @protected
+  UiTerminalLine sse_decode_ui_terminal_line(SseDeserializer deserializer);
+
+  @protected
+  UiTerminalScreen sse_decode_ui_terminal_screen(SseDeserializer deserializer);
+
+  @protected
+  UiTerminalSpan sse_decode_ui_terminal_span(SseDeserializer deserializer);
+
+  @protected
+  UiUploadFileInput sse_decode_ui_upload_file_input(
+    SseDeserializer deserializer,
+  );
 
   @protected
   void sse_decode_unit(SseDeserializer deserializer);
@@ -531,6 +917,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void
   sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMobileRelayClient(
     MobileRelayClient self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_Map_String_list_ui_attachment_None(
+    Map<String, List<UiAttachment>> self,
     SseSerializer serializer,
   );
 
@@ -569,6 +961,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_ui_assist_fail_reason(
+    UiAssistFailReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_attachment_fail_reason(
+    UiAttachmentFailReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_ui_command_fail_reason(
     UiCommandFailReason self,
     SseSerializer serializer,
@@ -583,6 +987,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ui_command_unknown_cause(
     UiCommandUnknownCause self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_files_assist_state(
+    UiFilesAssistState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_history_fail_reason(
+    UiHistoryFailReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_history_list_state(
+    UiHistoryListState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_history_preview_state(
+    UiHistoryPreviewState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_history_session(
+    UiHistorySession self,
     SseSerializer serializer,
   );
 
@@ -605,6 +1039,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_ui_skills_assist_state(
+    UiSkillsAssistState self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_ui_start_error(
     UiStartError self,
     SseSerializer serializer,
@@ -613,6 +1053,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ui_start_session_state(
     UiStartSessionState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_terminal_screen(
+    UiTerminalScreen self,
     SseSerializer serializer,
   );
 
@@ -634,6 +1080,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_record_i_64_u_32(
     List<(PlatformInt64, int)> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_record_string_list_ui_attachment(
+    List<(String, List<UiAttachment>)> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_attachment(
+    List<UiAttachment> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_history_session(
+    List<UiHistorySession> self,
     SseSerializer serializer,
   );
 
@@ -665,6 +1129,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_ui_project_file(
+    List<UiProjectFile> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_ui_question_item(
     List<UiQuestionItem> self,
     SseSerializer serializer,
@@ -683,6 +1153,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_ui_skill_item(
+    List<UiSkillItem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_terminal_line(
+    List<UiTerminalLine> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_terminal_span(
+    List<UiTerminalSpan> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_upload_file_input(
+    List<UiUploadFileInput> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
@@ -691,6 +1185,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_i_64(
     PlatformInt64? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ui_assist_fail_reason(
+    UiAssistFailReason? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ui_attachment_fail_reason(
+    UiAttachmentFailReason? self,
     SseSerializer serializer,
   );
 
@@ -713,6 +1219,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_ui_files_assist_state(
+    UiFilesAssistState? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ui_history_fail_reason(
+    UiHistoryFailReason? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ui_history_list_state(
+    UiHistoryListState? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ui_history_preview_state(
+    UiHistoryPreviewState? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_ui_mirror_message(
     UiMirrorMessage? self,
     SseSerializer serializer,
@@ -731,6 +1261,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_ui_skills_assist_state(
+    UiSkillsAssistState? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_ui_start_error(
     UiStartError? self,
     SseSerializer serializer,
@@ -743,16 +1279,55 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_ui_terminal_screen(
+    UiTerminalScreen? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_record_i_64_u_32(
     (PlatformInt64, int) self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_record_string_list_ui_attachment(
+    (String, List<UiAttachment>) self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_u_16(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_u_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_8(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_assist_fail_reason(
+    UiAssistFailReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_assist_state(UiAssistState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_attachment(UiAttachment self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_attachment_fail_reason(
+    UiAttachmentFailReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_attachment_state(
+    UiAttachmentState self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_ui_command_fail_reason(
@@ -769,6 +1344,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_ui_command_unknown_cause(
     UiCommandUnknownCause self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_files_assist_state(
+    UiFilesAssistState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_history_fail_reason(
+    UiHistoryFailReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_history_list_state(
+    UiHistoryListState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_history_preview_state(
+    UiHistoryPreviewState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_history_session(
+    UiHistorySession self,
     SseSerializer serializer,
   );
 
@@ -794,6 +1399,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_ui_mirror_state(UiMirrorState self, SseSerializer serializer);
 
   @protected
+  void sse_encode_ui_mirror_view_mode(
+    UiMirrorViewMode self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ui_pane(UiPane self, SseSerializer serializer);
 
   @protected
@@ -804,6 +1415,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ui_project(UiProject self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_project_file(UiProjectFile self, SseSerializer serializer);
 
   @protected
   void sse_encode_ui_question_item(
@@ -833,7 +1447,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_ui_skill_item(UiSkillItem self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_skills_assist_state(
+    UiSkillsAssistState self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ui_start_error(UiStartError self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_start_mode(UiStartMode self, SseSerializer serializer);
 
   @protected
   void sse_encode_ui_start_session_state(
@@ -843,6 +1469,33 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ui_state(UiState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_terminal_key(UiTerminalKey self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_terminal_line(
+    UiTerminalLine self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_terminal_screen(
+    UiTerminalScreen self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_terminal_span(
+    UiTerminalSpan self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_upload_file_input(
+    UiUploadFileInput self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);

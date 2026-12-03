@@ -14,6 +14,12 @@ UiParsedLink parsePairingUrl({required String rawLink}) =>
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>>
 abstract class MobileRelayClient implements RustOpaqueInterface {
+  /// 将选中的本机文件加入指定 pane 的附件上传队列（Rust 按路径流式 256KiB 停等分块上传）。
+  void addAttachments({
+    required String paneId,
+    required List<UiUploadFileInput> files,
+  });
+
   /// 点选作答 AI 提问卡片。
   Future<bool> answerQuestion({
     required PlatformInt64 seq,
@@ -31,14 +37,23 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   /// 清除当前指令回执提示。
   void clearCommandReceipt();
 
-  /// 清除最近一次发起会话的错误提示。
+  /// 清除最近一次发起/恢复会话的错误提示。
   void clearStartError();
+
+  /// 关闭历史会话预览页，返回历史列表。
+  void closeHistoryPreview();
 
   /// 关闭当前对话镜像并退订。
   void closeMirror();
 
+  /// 关闭历史会话列表与预览状态。
+  void closeProjectHistory();
+
   static Future<MobileRelayClient> default_() =>
       RustLib.instance.api.crateApiMobileRelayClientDefault();
+
+  /// 上拉加载更早一页历史会话正文。
+  void loadOlderHistoryPreview();
 
   /// 上拉加载更早一页对话历史。
   void loadOlderMirror();
@@ -49,14 +64,33 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   /// App 从后台回到前台时调用；后台时长超过 30 秒则主动探活重连。
   void onAppResumed({required PlatformInt64 backgroundMs});
 
+  /// 打开一条历史会话的只读预览页并请求最近一页正文。
+  void openHistoryPreview({
+    required String projectId,
+    required String projectName,
+    required UiHistorySession session,
+  });
+
   /// 打开某个活跃 AI pane 的实时对话镜像并向桌面端订阅。
   void openMirror({required String paneId, required String title});
+
+  /// 打开指定项目的历史会话列表并向桌面端拉取最新列表。
+  void openProjectHistory({
+    required String projectId,
+    required String projectName,
+  });
 
   /// 扫码或粘贴链接发起配对（也兼容携带 `#pane=` 的深链）。
   Future<void> pairWithLink({required String rawLink});
 
+  /// 刷新当前打开项目的历史会话列表。
+  void refreshProjectHistory();
+
   /// 下拉刷新：在保留主视图的前提下强制重连并重新同步完整快照。
   void refreshSessions();
+
+  /// 移除指定附件卡片（已向桌面端登记过的自动补发 `UploadCancel`）。
+  void removeAttachment({required String paneId, required String id});
 
   /// 从本机移除一台已配对桌面端。
   void removeDesktop({required String desktopKey});
@@ -64,11 +98,37 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   /// 重命名会话（空串清除自定义名称，不做乐观更新，等待桌面端结构增量回流）。
   Future<bool> renamePane({required String paneId, required String title});
 
+  /// `@` 文件引用补全：按查询词检索目标 pane 所属项目的文件相对路径。
+  void requestProjectFiles({required String paneId, required String query});
+
+  /// `/` 技能补全：拉取目标 pane 所属项目与当前 agent 的可用技能列表（同 pane 缓存复用）。
+  void requestProjectSkills({required String paneId, required bool force});
+
+  /// 基于历史会话发起继续对话（若该会话此刻正运行中则直接切入其实时镜像）。
+  Future<bool> resumeAiSession({
+    required String projectId,
+    required String projectName,
+    required UiHistorySession session,
+  });
+
+  /// 重试上传失败的附件（换新 `upload_id` 整份重传）。
+  void retryAttachment({required String paneId, required String id});
+
   /// 立即重试连接（取消当前退避倒计时）。
   void retryNow();
 
-  /// 发送一条移动端指令（写穿桌面端 PTY）。返回本次 `command_id`；不可发送时返回 None。
-  Future<String?> sendCommand({required String text});
+  /// 发送一条移动端指令（写穿桌面端 PTY），可附带已就绪附件的 `upload_id` 列表。
+  /// 有附件时正文允许为空；返回本次 `command_id`，不可发送时返回 None。
+  Future<String?> sendCommand({
+    required String text,
+    required List<String> attachments,
+  });
+
+  /// 向当前活跃 AI pane 发送应急特殊按键（不占单槽指令锁，支持连点）。
+  Future<bool> sendTerminalKey({required UiTerminalKey key});
+
+  /// 在对话视图与实时终端视图之间切换（自动按需订阅 / 退订终端快照流）。
+  void setMirrorViewMode({required UiMirrorViewMode mode});
 
   /// 在指定项目使用指定启动器新开一个 AI 会话。
   Future<bool> startAiSession({

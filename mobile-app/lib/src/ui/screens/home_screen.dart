@@ -13,6 +13,7 @@ import '../widgets/preferences_sheet.dart';
 import '../widgets/rename_session_dialog.dart';
 import '../widgets/start_session_sheet.dart';
 import '../widgets/status_dot.dart';
+import 'history_list_screen.dart';
 import 'mirror_screen.dart';
 
 /// 主入口页：承接未配对引导态、连接态与活跃会话分组列表，并自动协调原生 `MirrorScreen` 路由栈。
@@ -30,6 +31,8 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final Set<String> _collapsedGroups = {};
+  final Set<String> _collapsedHistoryGroups = {};
+  int _selectedTab = 0; // 0 = 活跃会话, 1 = 历史记录
   bool _mirrorRouteOpen = false;
   Timer? _startErrorTimer;
   UiStartError? _lastStartError;
@@ -137,11 +140,185 @@ class _HomeScreenState extends State<HomeScreen> {
       UiStartError.launcherNotFound => s.startErrorText('launcherNotFound'),
       UiStartError.notSupported => s.startErrorText('notSupported'),
       UiStartError.timeout => s.startErrorText('timeout'),
-      UiStartError.spawnFailed ||
-      UiStartError.sessionNotFound ||
-      UiStartError.resumeUnsupported =>
-        s.startErrorText('spawnFailed'),
+      UiStartError.sessionNotFound => s.startErrorText('sessionNotFound'),
+      UiStartError.resumeUnsupported => s.startErrorText('resumeUnsupported'),
+      UiStartError.spawnFailed => s.startErrorText('spawnFailed'),
     };
+  }
+
+  Future<void> _openProjectHistory(UiProject project) async {
+    HapticFeedback.selectionClick();
+    widget.controller.openProjectHistory(project.projectId, project.name);
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HistoryListScreen(controller: widget.controller),
+      ),
+    );
+    if (widget.controller.state.historyList != null) {
+      widget.controller.closeProjectHistory();
+    }
+  }
+
+  List<Widget> _buildHistoryProjectTree(
+    List<ProjectTreeNode> nodes,
+    int depth,
+    AppColors c,
+    bool disabledAll,
+  ) {
+    final s = widget.controller.strings;
+    final widgets = <Widget>[];
+    for (final node in nodes) {
+      switch (node) {
+        case ProjectGroupNode g:
+          final collapsed = _collapsedHistoryGroups.contains(g.key);
+          widgets.add(
+            Padding(
+              padding: EdgeInsets.only(
+                left: depth * 12.0,
+                top: depth == 0 ? 10 : 6,
+                bottom: 4,
+              ),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => setState(() {
+                  if (!_collapsedHistoryGroups.remove(g.key)) {
+                    _collapsedHistoryGroups.add(g.key);
+                  }
+                }),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        collapsed
+                            ? Icons.chevron_right_rounded
+                            : Icons.keyboard_arrow_down_rounded,
+                        size: 18,
+                        color: c.textMuted,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        g.name,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.bgElevated,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          '${g.projectCount}',
+                          style: TextStyle(fontSize: 11, color: c.textMuted),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+          if (!collapsed) {
+            widgets.addAll(
+              _buildHistoryProjectTree(g.children, depth + 1, c, disabledAll),
+            );
+          }
+        case ProjectLeafNode leaf:
+          final project = leaf.project;
+          final supported = project.canStartSession;
+          final enabled = supported && !disabledAll;
+          widgets.add(
+            Padding(
+              padding: EdgeInsets.only(left: depth * 12.0, bottom: 8),
+              child: Material(
+                color: c.bgSurface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: c.borderSubtle, width: 0.85),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: enabled ? () => _openProjectHistory(project) : null,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 13,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.history_rounded,
+                          size: 18,
+                          color: enabled ? c.accent : c.textMuted,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            project.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: enabled ? c.textPrimary : c.textMuted,
+                            ),
+                          ),
+                        ),
+                        if (supported) ...[
+                          if (project.panes.isNotEmpty)
+                            Container(
+                              margin: const EdgeInsets.only(right: 6),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: c.accentSoft,
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Text(
+                                '${project.panes.length}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.accent,
+                                ),
+                              ),
+                            ),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 19,
+                            color: c.textMuted,
+                          ),
+                        ] else
+                          Text(
+                            s.historyProjectUnsupported,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textMuted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+      }
+    }
+    return widgets;
   }
 
   List<Widget> _buildProjectTreeWidgets(
@@ -326,9 +503,45 @@ class _HomeScreenState extends State<HomeScreen> {
     final linkDown = widget.controller.linkDown;
     final activeProjects = widget.controller.activeProjects;
     final tree = buildProjectTree(activeProjects);
+    final allTree = buildProjectTree(st.projects);
+    final showHistoryTab = st.supportsHistory;
+    final activeTab = showHistoryTab ? _selectedTab : 0;
 
     return Column(
       children: [
+        if (showHistoryTab)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+            decoration: BoxDecoration(
+              color: c.bgSurface,
+              border: Border(
+                bottom: BorderSide(color: c.borderSubtle, width: 0.7),
+              ),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _HomeTabButton(
+                    icon: Icons.chat_bubble_outline_rounded,
+                    label: s.tabActive,
+                    count: widget.controller.totalActivePanes,
+                    selected: activeTab == 0,
+                    onTap: () => setState(() => _selectedTab = 0),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _HomeTabButton(
+                    icon: Icons.history_rounded,
+                    label: s.tabHistory,
+                    selected: activeTab == 1,
+                    onTap: () => setState(() => _selectedTab = 1),
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (linkDown)
           Container(
             width: double.infinity,
@@ -433,7 +646,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    s.startingBanner(st.starting!.projectName),
+                    st.starting!.mode == UiStartMode.resume
+                        ? s.resumingBanner(st.starting!.projectName)
+                        : s.startingBanner(st.starting!.projectName),
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w500,
@@ -481,46 +696,82 @@ class _HomeScreenState extends State<HomeScreen> {
             onRefresh: _onRefresh,
             color: c.accent,
             backgroundColor: c.bgSurface,
-            child: activeProjects.isEmpty
-                ? ListView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 28,
-                      vertical: 84,
-                    ),
-                    children: [
-                      Icon(
-                        Icons.chat_bubble_outline_rounded,
-                        size: 46,
-                        color: c.textMuted.withValues(alpha: 0.7),
-                      ),
-                      const SizedBox(height: 16),
-                      Text(
-                        s.sessionsEmptyTitle,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
+            child: activeTab == 1
+                ? st.projects.isEmpty
+                    ? ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 28,
+                          vertical: 84,
                         ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        s.sessionsEmptyHint,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          color: c.textMuted,
-                          height: 1.5,
+                        children: [
+                          Icon(
+                            Icons.history_rounded,
+                            size: 46,
+                            color: c.textMuted.withValues(alpha: 0.7),
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            s.historyProjectsEmpty,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                        ],
+                      )
+                    : ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(14, 14, 14, 96),
+                        children: _buildHistoryProjectTree(
+                          allTree,
+                          0,
+                          c,
+                          offline || linkDown,
                         ),
+                      )
+                : activeProjects.isEmpty
+                    ? ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 28,
+                          vertical: 84,
+                        ),
+                        children: [
+                          Icon(
+                            Icons.chat_bubble_outline_rounded,
+                            size: 46,
+                            color: c.textMuted.withValues(alpha: 0.7),
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            s.sessionsEmptyTitle,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            s.sessionsEmptyHint,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              color: c.textMuted,
+                              height: 1.5,
+                            ),
+                          ),
+                        ],
+                      )
+                    : ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(14, 14, 14, 96),
+                        children: _buildProjectTreeWidgets(tree, 0, c),
                       ),
-                    ],
-                  )
-                : ListView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 96),
-                    children: _buildProjectTreeWidgets(tree, 0, c),
-                  ),
           ),
         ),
       ],
@@ -844,6 +1095,84 @@ class _ProjectSessionCard extends StatelessWidget {
             );
           }),
         ],
+      ),
+    );
+  }
+}
+
+class _HomeTabButton extends StatelessWidget {
+  const _HomeTabButton({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.count,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  final int? count;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    return Material(
+      color: selected ? c.accentSoft : c.bgBase,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(11),
+        side: BorderSide(
+          color: selected ? c.accent.withValues(alpha: 0.45) : c.borderSubtle,
+          width: 0.9,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16.5,
+                color: selected ? c.accent : c.textSecondary,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? c.accent : c.textSecondary,
+                ),
+              ),
+              if (count != null && count! > 0) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: selected ? c.accent : c.bgElevated,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  child: Text(
+                    '$count',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: selected ? Colors.white : c.textMuted,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

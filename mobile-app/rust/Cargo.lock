@@ -857,6 +857,7 @@ name = "mt_mobile_core"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "flutter_rust_bridge",
  "futures-util",
  "mt-relay-protocol",

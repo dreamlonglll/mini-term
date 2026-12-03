@@ -20,6 +20,11 @@ class AppColors extends ThemeExtension<AppColors> {
     required this.userBubbleBg,
     required this.userBubbleBorder,
     required this.codeBg,
+    required this.termBg,
+    required this.termFg,
+    required this.termCursorBg,
+    required this.termCursorFg,
+    required this.ansiColors,
   });
 
   final Color bgBase;
@@ -38,6 +43,11 @@ class AppColors extends ThemeExtension<AppColors> {
   final Color userBubbleBg;
   final Color userBubbleBorder;
   final Color codeBg;
+  final Color termBg;
+  final Color termFg;
+  final Color termCursorBg;
+  final Color termCursorFg;
+  final List<Color> ansiColors;
 
   static const dark = AppColors(
     bgBase: Color(0xFF141416),
@@ -56,6 +66,28 @@ class AppColors extends ThemeExtension<AppColors> {
     userBubbleBg: Color(0xFF1B2738),
     userBubbleBorder: Color(0xFF2B4364),
     codeBg: Color(0xFF101012),
+    termBg: Color(0xFF0E0F12),
+    termFg: Color(0xFFE6E4DF),
+    termCursorBg: Color(0xFFE6E4DF),
+    termCursorFg: Color(0xFF0E0F12),
+    ansiColors: [
+      Color(0xFF2C2E34), // 0 black
+      Color(0xFFE06C75), // 1 red
+      Color(0xFF6BCB77), // 2 green
+      Color(0xFFE5C07B), // 3 yellow
+      Color(0xFF61AFEF), // 4 blue
+      Color(0xFFC678DD), // 5 magenta
+      Color(0xFF56B6C2), // 6 cyan
+      Color(0xFFD7DAE0), // 7 white
+      Color(0xFF697080), // 8 bright black
+      Color(0xFFF28B93), // 9 bright red
+      Color(0xFF8EE297), // 10 bright green
+      Color(0xFFF3D496), // 11 bright yellow
+      Color(0xFF84C6F8), // 12 bright blue
+      Color(0xFFDA9CED), // 13 bright magenta
+      Color(0xFF7AD0DB), // 14 bright cyan
+      Color(0xFFFFFFFF), // 15 bright white
+    ],
   );
 
   static const light = AppColors(
@@ -75,6 +107,28 @@ class AppColors extends ThemeExtension<AppColors> {
     userBubbleBg: Color(0xFFEAF2FE),
     userBubbleBorder: Color(0xFFC5DCFC),
     codeBg: Color(0xFFF0F2F6),
+    termBg: Color(0xFFFAFAFC),
+    termFg: Color(0xFF1E222A),
+    termCursorBg: Color(0xFF1E78E8),
+    termCursorFg: Color(0xFFFFFFFF),
+    ansiColors: [
+      Color(0xFF24292F), // 0 black
+      Color(0xFFC9372C), // 1 red
+      Color(0xFF1F7A4C), // 2 green
+      Color(0xFFA86F00), // 3 yellow
+      Color(0xFF1E6BD6), // 4 blue
+      Color(0xFF8947B8), // 5 magenta
+      Color(0xFF117B8A), // 6 cyan
+      Color(0xFF6E7781), // 7 white
+      Color(0xFF57606A), // 8 bright black
+      Color(0xFFE34935), // 9 bright red
+      Color(0xFF2A9D5F), // 10 bright green
+      Color(0xFFC48200), // 11 bright yellow
+      Color(0xFF2F81F7), // 12 bright blue
+      Color(0xFFA45CDB), // 13 bright magenta
+      Color(0xFF1B9AAA), // 14 bright cyan
+      Color(0xFF111318), // 15 bright white
+    ],
   );
 
   @override
@@ -95,6 +149,11 @@ class AppColors extends ThemeExtension<AppColors> {
     Color? userBubbleBg,
     Color? userBubbleBorder,
     Color? codeBg,
+    Color? termBg,
+    Color? termFg,
+    Color? termCursorBg,
+    Color? termCursorFg,
+    List<Color>? ansiColors,
   }) {
     return AppColors(
       bgBase: bgBase ?? this.bgBase,
@@ -113,12 +172,26 @@ class AppColors extends ThemeExtension<AppColors> {
       userBubbleBg: userBubbleBg ?? this.userBubbleBg,
       userBubbleBorder: userBubbleBorder ?? this.userBubbleBorder,
       codeBg: codeBg ?? this.codeBg,
+      termBg: termBg ?? this.termBg,
+      termFg: termFg ?? this.termFg,
+      termCursorBg: termCursorBg ?? this.termCursorBg,
+      termCursorFg: termCursorFg ?? this.termCursorFg,
+      ansiColors: ansiColors ?? this.ansiColors,
     );
   }
 
   @override
   AppColors lerp(ThemeExtension<AppColors>? other, double t) {
     if (other is! AppColors) return this;
+    final lerpedAnsi = List<Color>.generate(
+      ansiColors.length,
+      (i) => Color.lerp(
+        ansiColors[i],
+        i < other.ansiColors.length ? other.ansiColors[i] : ansiColors[i],
+        t,
+      )!,
+      growable: false,
+    );
     return AppColors(
       bgBase: Color.lerp(bgBase, other.bgBase, t)!,
       bgSurface: Color.lerp(bgSurface, other.bgSurface, t)!,
@@ -136,6 +209,11 @@ class AppColors extends ThemeExtension<AppColors> {
       userBubbleBg: Color.lerp(userBubbleBg, other.userBubbleBg, t)!,
       userBubbleBorder: Color.lerp(userBubbleBorder, other.userBubbleBorder, t)!,
       codeBg: Color.lerp(codeBg, other.codeBg, t)!,
+      termBg: Color.lerp(termBg, other.termBg, t)!,
+      termFg: Color.lerp(termFg, other.termFg, t)!,
+      termCursorBg: Color.lerp(termCursorBg, other.termCursorBg, t)!,
+      termCursorFg: Color.lerp(termCursorFg, other.termCursorFg, t)!,
+      ansiColors: lerpedAnsi,
     );
   }
 }

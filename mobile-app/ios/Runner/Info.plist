@@ -9,7 +9,9 @@
 	<key>CFBundleDisplayName</key>
 	<string>mini-term</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan the pairing QR code shown in desktop mini-term.</string>
+	<string>Scan pairing QR codes or take photos to attach to desktop mini-term sessions.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Select photos from your library to attach to desktop mini-term sessions.</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
