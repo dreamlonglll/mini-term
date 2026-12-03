@@ -86,6 +86,20 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       }
     }
+
+    // 原生深链解析或配对失败时给明确提示，而不是静默吞掉
+    final dlErr = widget.controller.deepLinkError;
+    if (dlErr != null && mounted) {
+      widget.controller.clearDeepLinkError();
+      final s = widget.controller.strings;
+      final text = '${s.deepLinkFailedPrefix}${s.localizeCoreError(dlErr)}';
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(text)));
+      });
+    }
   }
 
   Future<void> _openQrScanner() async {
@@ -485,9 +499,44 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           body: !widget.controller.initialized
               ? const Center(child: CircularProgressIndicator())
-              : showMain
-                  ? _buildMainView(context, c)
-                  : _buildStatusView(context, c),
+              : Column(
+                  children: [
+                    if (widget.controller.networkOffline)
+                      Container(
+                        width: double.infinity,
+                        color: c.error.withValues(alpha: 0.14),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 9,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.wifi_off_rounded,
+                              size: 16,
+                              color: c.error,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                s.networkOfflineBanner,
+                                style: TextStyle(
+                                  fontSize: 12.8,
+                                  fontWeight: FontWeight.w500,
+                                  color: c.error,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    Expanded(
+                      child: showMain
+                          ? _buildMainView(context, c)
+                          : _buildStatusView(context, c),
+                    ),
+                  ],
+                ),
           floatingActionButton: showMain
               ? Column(
                   mainAxisSize: MainAxisSize.min,
@@ -585,7 +634,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
-        if (linkDown)
+        if (linkDown && !widget.controller.networkOffline)
           Container(
             width: double.infinity,
             color: c.accentSoft,

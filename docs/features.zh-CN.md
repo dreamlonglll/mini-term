@@ -168,7 +168,7 @@ Mini-Term 用一个轻量桌面应用解决以上所有问题。
 - **附件上传** — 指令输入框左侧的回形针可从相册、相机或文件选取图片与任意文件（可多选），选完即开始上传，输入框上方的附件卡片显示缩略图与进度，可删除、失败可重试；大图在手机上先压缩到长边 2048，单个文件超过 20 MiB 给出提醒但不拦截。发送时桌面端先把每个附件的路径作为一次粘贴写进终端、再写正文并回车。本机与 WSL 项目的附件落在项目内的 `.mini-term/pasted/`（自带忽略用的 `.gitignore`，AI 读取不会因为是项目外文件而要授权；WSL 自动换算成发行版内的路径），SSH 远程项目经 SFTP 传到远程粘贴目录。实测 Claude Code 与 Codex 会把粘贴进来的图片路径直接识别成图片附件。附件按 256 KiB 分块经中转转发、中转不落盘；需要中转同步升级，旧中转或旧桌面端不显示附件入口
 - **返回手势与重连保活** — 接入浏览器 History API，Android 返回手势逐级退出视图（实时终端 → 对话 → 列表）；断线重连期间停在原页面而不是跳回连接页，重订阅回来的快照按 seq 与已加载的更早消息合并、不丢历史；指令与点选作答共用单槽，15s 等不到回执标「结果未知」、绝不自动重发；下拉刷新只在列表滚到顶时触发
 - **中转只转发不落盘** — 中转服务器不存储任何消息体，日志仅记录元数据（有子进程级自动化测试断言全流程零文件残留）；自带三阶段 Dockerfile 与 compose 示例，一条命令从源码构建启动，反代 + TLS 配置见 [部署文档](deploy-relay.zh-CN.md)
-- **PWA 体验** — 手机浏览器「添加到主屏幕」后以独立窗口运行，断线指数退避重连并自动恢复订阅，内置与桌面端同模式的中英双语
+- **PWA 与原生移动 App 体验** — 手机浏览器「添加到主屏幕」后以独立窗口运行，断线指数退避重连并自动恢复订阅，内置与桌面端同模式的中英双语；另提供基于 Flutter + `flutter_rust_bridge` 的原生移动客户端（[`mobile-app/`](../mobile-app/README.md)），支持原生相机扫码、多中转多桌面安全凭证管理、`miniterm://` 冷/热启动深链、系统级断网/切网即时重连与硬件大图压缩
 
 ### 项目管理
 
@@ -276,7 +276,7 @@ Mini-Term 用一个轻量桌面应用解决以上所有问题。
 | 状态 / 布局 | 单一 Store · 递归 SplitNode 分屏树 |
 | Git / 文件 | git2（libgit2）· notify + ignore |
 | 用量统计 | rusqlite 本地账本 · 自绘趋势图 |
-| 移动端中转 | axum + tokio WebSocket（`relay-server/`）· React + Vite PWA（`mobile/`） |
+| 移动端中转 | axum + tokio WebSocket（`relay-server/`）· React + Vite PWA（`mobile/`）· Flutter + `flutter_rust_bridge` 原生 App（`mobile-app/`） |
 | 测试 | **4396 个 Rust 测试**（54 个测试目标）+ 中转服务端协议边界测试 |
 
 ## 快速开始
@@ -387,6 +387,7 @@ mini-term/
 │   ├── server/                   # axum 中转服务（只转发不落盘 + PWA 静态托管）
 │   └── docker-compose.yml        # 一条命令从源码构建启动
 ├── mobile/                       # 移动端 PWA（React + TS + Vite，配对 / 列表 / 镜像 / 指令 / 发起会话 / 改名）
+├── mobile-app/                   # 原生移动端 App（Flutter + flutter_rust_bridge，共享 relay-server/protocol，支持深链与网络感知）
 ├── scripts/
 │   ├── stage-sidecars.mjs        # 构建 sidecar 与开发用语法包动态库，并连同便携 ConPTY 就位到主程序 exe 同目录
 │   ├── stage-git-helpers.mjs     # 将匹配服务器平台的 helper 就位到桌面 exe 旁

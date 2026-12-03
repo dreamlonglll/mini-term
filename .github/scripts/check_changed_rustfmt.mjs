@@ -95,7 +95,9 @@ if (changed.status !== 0) {
   process.exit(changed.status ?? 1);
 }
 
-const files = changed.stdout.split("\0").filter(Boolean);
+const files = changed.stdout
+  .split("\0")
+  .filter((f) => Boolean(f) && !f.endsWith("/frb_generated.rs") && f !== "frb_generated.rs");
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mini-term-rustfmt-"));
 const relevant = [];
 let ignoredBaseline = 0;

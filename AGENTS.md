@@ -33,8 +33,10 @@ MT_FRAME_OVERLAY=1 MT_APP_DATA_DIR="$LOCALAPPDATA/mini-term-gpui-dev" ./target/d
 cd relay-server && cargo test
 cargo build --manifest-path sidecars/Cargo.toml
 
-# 移动端 PWA
+# 移动端 PWA 与原生移动端 App
 cd mobile && npm run build
+cargo test --manifest-path mobile-app/rust/Cargo.toml
+cd mobile-app && flutter analyze && flutter test
 
 # 改文案后重新生成 i18n 字典
 node crates/mt-i18n/tools/gen_from_ts.mjs
@@ -68,6 +70,7 @@ tools/promo/build.sh
 | `sidecars/` | sidecar 二进制独立工作区（miniterm-hook / mt-ssh-mcp / mt-ssh-cli）。版本号自成语义——daemon 换代靠它判断，**不跟随主程序发版**，故不并入根 workspace。dev 下产物由 `scripts/stage-sidecars.mjs` 就位到主程序 exe 同目录（没有扩展清单时 exe 旁旧布局可信）；发布包里只有 `miniterm-hook` 随包，`mt-ssh-cli` / `mt-ssh-mcp` 是按需扩展 `ssh-tools`（见「按需扩展」） |
 | `relay-server/` | 移动端中转服务（axum），其 `protocol` crate 被 `mt-relay` 跨工作区 path 依赖 |
 | `mobile/` | 移动端 PWA（React + TS + Vite），产物由中转托管 |
+| `mobile-app/` | 原生移动端 App（Flutter + `flutter_rust_bridge` v2；`mobile-app/rust/` 为独立 Rust 工作区，直链 `relay-server/protocol` 并实现完整 v2 协议状态机、256 KiB 流式上传、`miniterm://` 深链；Android/iOS 原生通道承载外链、大图压缩、深链与网络感知） |
 
 ### crates/ 各 crate 职责
 
@@ -250,9 +253,9 @@ hook 上报（`mt-ai::hook_server`）一旦启用即为权威，退出以 Sessio
 
 **界面上的灯是五档**（`mt-app::tree::StatusLight`）：`PaneStatus` 四态（后端与移动端协议口径，不加值）再叠 `attention` 位，多出第五档「等你处理」（实心圆 + 叹号，`ui::color_attention`），优先级 error > attention > ai-working > ai-idle > idle。页签、折叠标题条、悬停预览、项目行、切换器、终端列表竖条、边条全局徽标、会话列表都按它画。
 
-### 移动端中转体系（`relay-server/` + `mobile/` + `mt-relay`）
+### 移动端中转体系（`relay-server/` + `mobile/` + `mobile-app/` + `mt-relay`）
 
-- `relay-server/protocol`：桌面端与中转共享的协议消息 crate（JSON over WebSocket，serde camelCase，版本号握手校验，当前 v2）；PWA 侧 TypeScript 类型在 `mobile/src/protocol.ts` 手写镜像，两侧字段必须同步维护
+- `relay-server/protocol`：桌面端、中转与原生移动端 App（`mobile-app/rust`）共享的协议消息 crate（JSON over WebSocket，serde camelCase，版本号握手校验，当前 v2）；PWA 侧 TypeScript 类型在 `mobile/src/protocol.ts` 手写镜像，两侧字段必须同步维护
 - `relay-server/server`：axum 中转，只做转发不落盘；桌面端接入需携带 `MT_RELAY_DESKTOP_KEY`（未配置即拒绝一切桌面连接，fail-closed）
 - **AI 启动器**：桌面端配置的具名 `{名称, shell?, 命令}`，移动端只按 id 引用、看得到名字，命令文本从不经过移动端或中转（ADR 0002 的边界）
 - 部署见 `docs/deploy-relay.zh-CN.md`（英文版 `docs/deploy-relay.md`）

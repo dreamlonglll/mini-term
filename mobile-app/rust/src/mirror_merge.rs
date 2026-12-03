@@ -110,7 +110,7 @@ pub fn append_mirror_messages(
     let last = existing.last().map(|m| m.seq);
     let fresh: Vec<MirrorMessage> = normalize(incoming)
         .into_iter()
-        .filter(|m| last.map_or(true, |l| m.seq > l))
+        .filter(|m| last.is_none_or(|l| m.seq > l))
         .collect();
     if fresh.is_empty() {
         return false;
@@ -127,7 +127,7 @@ pub fn prepend_older_mirror_messages(
     let first = existing.first().map(|m| m.seq);
     let mut fresh: Vec<MirrorMessage> = normalize(older)
         .into_iter()
-        .filter(|m| first.map_or(true, |f| m.seq < f))
+        .filter(|m| first.is_none_or(|f| m.seq < f))
         .collect();
     if fresh.is_empty() {
         return false;
@@ -153,7 +153,11 @@ mod tests {
 
     #[test]
     fn preserves_older_pages_when_overlap_matches_even_if_source_reclassified() {
-        let prev = vec![msg(0, "desktop", "a"), msg(1, "assistant", "b"), msg(2, "desktop", "c")];
+        let prev = vec![
+            msg(0, "desktop", "a"),
+            msg(1, "assistant", "b"),
+            msg(2, "desktop", "c"),
+        ];
         let snap = vec![msg(2, "mobile", "c"), msg(3, "assistant", "d")];
         let merged = merge_mirror_snapshot(&prev, true, snap, true);
         assert!(merged.merged);
@@ -176,9 +180,22 @@ mod tests {
     #[test]
     fn append_and_prepend_ignore_duplicates() {
         let mut msgs = vec![msg(2, "desktop", "c"), msg(3, "assistant", "d")];
-        assert!(append_mirror_messages(&mut msgs, vec![msg(3, "assistant", "d"), msg(4, "desktop", "e")]));
-        assert!(!append_mirror_messages(&mut msgs, vec![msg(4, "desktop", "e")]));
-        assert!(prepend_older_mirror_messages(&mut msgs, vec![msg(0, "desktop", "a"), msg(1, "assistant", "b"), msg(2, "desktop", "c")]));
+        assert!(append_mirror_messages(
+            &mut msgs,
+            vec![msg(3, "assistant", "d"), msg(4, "desktop", "e")]
+        ));
+        assert!(!append_mirror_messages(
+            &mut msgs,
+            vec![msg(4, "desktop", "e")]
+        ));
+        assert!(prepend_older_mirror_messages(
+            &mut msgs,
+            vec![
+                msg(0, "desktop", "a"),
+                msg(1, "assistant", "b"),
+                msg(2, "desktop", "c")
+            ]
+        ));
         let seqs: Vec<u64> = msgs.iter().map(|m| m.seq).collect();
         assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
     }

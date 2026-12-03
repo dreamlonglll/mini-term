@@ -223,6 +223,11 @@ impl UploadManager {
         self.active.as_ref().map(|a| a.token)
     }
 
+    /// 是否存在正在上传或排队待传的附件（用于避免切回前台探活打断活跃上传）。
+    pub fn has_in_flight(&self) -> bool {
+        self.active.is_some() || !self.queue.is_empty()
+    }
+
     /// 校验并筛选 `pane_id` 下即将随指令发送的附件：必须全部处于 `Ready`。
     pub fn are_all_ready(&self, pane_id: &str, upload_ids: &[String]) -> bool {
         if upload_ids.is_empty() {
@@ -434,7 +439,12 @@ impl UploadManager {
     }
 
     /// 删除一张附件卡片：已向桌面端登记过的发 `UploadCancel`。
-    pub fn remove(&mut self, pane_id: &str, id: &str, link_ready: bool) -> (bool, Vec<UploadEffect>) {
+    pub fn remove(
+        &mut self,
+        pane_id: &str,
+        id: &str,
+        link_ready: bool,
+    ) -> (bool, Vec<UploadEffect>) {
         let mut effects = Vec::new();
         let Some(list) = self.by_pane.get(pane_id) else {
             return (false, effects);
@@ -471,7 +481,12 @@ impl UploadManager {
     }
 
     /// 失败的附件整份重传：取消旧 `upload_id`，换新 `upload_id`，清零自动重排计数并排到队尾。
-    pub fn retry(&mut self, pane_id: &str, id: &str, link_ready: bool) -> (bool, Vec<UploadEffect>) {
+    pub fn retry(
+        &mut self,
+        pane_id: &str,
+        id: &str,
+        link_ready: bool,
+    ) -> (bool, Vec<UploadEffect>) {
         let mut effects = Vec::new();
         let old_upload_id = {
             let Some(att) = self.find_mut(pane_id, id) else {
@@ -510,7 +525,12 @@ impl UploadManager {
     }
 
     /// 记录指令带出的附件列表，待 `CommandReceipt` 回流时清理或标记失效。
-    pub fn note_command_send(&mut self, command_id: String, pane_id: String, upload_ids: Vec<String>) {
+    pub fn note_command_send(
+        &mut self,
+        command_id: String,
+        pane_id: String,
+        upload_ids: Vec<String>,
+    ) {
         if !upload_ids.is_empty() {
             self.pending_sends.insert(command_id, (pane_id, upload_ids));
         }
@@ -765,7 +785,8 @@ impl UploadManager {
 
     /// 切换桌面端 / 被拒 / 被吊销：在途与排队全部判 `Disconnected` 失败，清空跨会话状态。
     pub fn fail_for_desktop_switch(&mut self) -> bool {
-        let mut changed = !self.fail_active(UiAttachmentFailReason::Disconnected, None, false)
+        let mut changed = !self
+            .fail_active(UiAttachmentFailReason::Disconnected, None, false)
             .is_empty()
             || self.active.is_some();
         self.active = None;
@@ -825,8 +846,14 @@ mod tests {
             chunk_range(1, UPLOAD_CHUNK_BYTES as u64 + 7),
             Some((UPLOAD_CHUNK_BYTES as u64, 7))
         );
-        assert_eq!(acked_bytes(1, UPLOAD_CHUNK_BYTES as u64 + 7), UPLOAD_CHUNK_BYTES as u64);
-        assert_eq!(acked_bytes(2, UPLOAD_CHUNK_BYTES as u64 + 7), UPLOAD_CHUNK_BYTES as u64 + 7);
+        assert_eq!(
+            acked_bytes(1, UPLOAD_CHUNK_BYTES as u64 + 7),
+            UPLOAD_CHUNK_BYTES as u64
+        );
+        assert_eq!(
+            acked_bytes(2, UPLOAD_CHUNK_BYTES as u64 + 7),
+            UPLOAD_CHUNK_BYTES as u64 + 7
+        );
     }
 
     #[test]
@@ -892,8 +919,12 @@ mod tests {
             assert!(mgr.on_link_lost());
             assert_eq!(mgr.snapshot()["pane-1"][0].state, UiAttachmentState::Queued);
             let resumed = mgr.resume_after_snapshot(true);
-            assert!(resumed.iter().any(|e| matches!(e, UploadEffect::SendCancel { .. })));
-            assert!(resumed.iter().any(|e| matches!(e, UploadEffect::SendBegin { .. })));
+            assert!(resumed
+                .iter()
+                .any(|e| matches!(e, UploadEffect::SendCancel { .. })));
+            assert!(resumed
+                .iter()
+                .any(|e| matches!(e, UploadEffect::SendBegin { .. })));
         }
 
         // 第 4 次断线超过上限，落成 Failed(Disconnected)
@@ -905,7 +936,9 @@ mod tests {
         // 手动重试清零自动重排计数
         let (changed, retry_effs) = mgr.retry("pane-1", &att.id, true);
         assert!(changed);
-        assert!(retry_effs.iter().any(|e| matches!(e, UploadEffect::SendBegin { .. })));
+        assert!(retry_effs
+            .iter()
+            .any(|e| matches!(e, UploadEffect::SendBegin { .. })));
         let _ = std::fs::remove_file(path);
     }
 

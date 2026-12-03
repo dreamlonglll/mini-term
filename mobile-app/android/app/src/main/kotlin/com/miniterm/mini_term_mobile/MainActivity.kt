@@ -1,15 +1,25 @@
 package com.miniterm.mini_term_mobile
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
-import android.net.Uri
 import android.media.ExifInterface
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
@@ -19,20 +29,58 @@ import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
     companion object {
-        private const val CHANNEL = "com.miniterm.mini_term_mobile/native"
+        private const val METHOD_CHANNEL = "com.miniterm.mini_term_mobile/native"
+        private const val EVENT_CHANNEL = "com.miniterm.mini_term_mobile/events"
         private const val COMPRESS_SIZE_THRESHOLD = 2L * 1024L * 1024L
     }
 
     private val worker = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var pendingInitialLink: String? = null
+    private var eventSink: EventChannel.EventSink? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastReportedOnline: Boolean? = null
+    private var lastReportedTransport: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        extractSupportedDeepLink(intent)?.let { url ->
+            pendingInitialLink = url
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val url = extractSupportedDeepLink(intent) ?: return
+        val sink = eventSink
+        if (sink != null) {
+            runOnUiThread {
+                sink.success(mapOf("type" to "deepLink", "url" to url))
+            }
+        } else {
+            pendingInitialLink = url
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "openUrl" -> {
                         val url = call.argument<String>("url")
                         result.success(openExternalUrl(url))
+                    }
+                    "getInitialLink" -> {
+                        val link = pendingInitialLink
+                        pendingInitialLink = null
+                        result.success(link)
+                    }
+                    "getNetworkOnline" -> {
+                        result.success(readNetworkSnapshot().first)
                     }
                     "compressImage" -> {
                         val inputPath = call.argument<String>("inputPath")
@@ -56,11 +104,132 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    eventSink = events
+                    startNetworkMonitor()
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    stopNetworkMonitor()
+                    eventSink = null
+                }
+            })
     }
 
     override fun onDestroy() {
+        stopNetworkMonitor()
+        eventSink = null
         worker.shutdown()
         super.onDestroy()
+    }
+
+    private fun extractSupportedDeepLink(intent: Intent?): String? {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        val data = intent.data ?: return null
+        val scheme = data.scheme?.lowercase() ?: return null
+        return if (scheme == "miniterm" || scheme == "http" || scheme == "https") {
+            data.toString()
+        } else {
+            null
+        }
+    }
+
+    private fun connectivityManager(): ConnectivityManager? {
+        return getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+
+    private fun readNetworkSnapshot(): Pair<Boolean, String> {
+        val cm = connectivityManager() ?: return true to "unknown"
+        return try {
+            val active = cm.activeNetwork ?: return false to "none"
+            val caps = cm.getNetworkCapabilities(active) ?: return false to "none"
+            // 仅要求具备 INTERNET 能力而非 VALIDATED，避免纯局域网无公网环境被误判离线
+            val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (!online) return false to "none"
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+                else -> "other"
+            }
+            true to transport
+        } catch (_: Throwable) {
+            true to "unknown"
+        }
+    }
+
+    private fun emitNetworkStateIfChanged(force: Boolean = false) {
+        mainHandler.post {
+            val (online, transport) = readNetworkSnapshot()
+            val prevOnline = lastReportedOnline
+            val prevTransport = lastReportedTransport
+            val switched = prevOnline == true && online && prevTransport != null && prevTransport != transport
+            if (!force && prevOnline == online && !switched) {
+                return@post
+            }
+            lastReportedOnline = online
+            lastReportedTransport = transport
+            eventSink?.success(
+                mapOf(
+                    "type" to "network",
+                    "online" to online,
+                    "switched" to switched,
+                    "transport" to transport,
+                )
+            )
+        }
+    }
+
+    private fun startNetworkMonitor() {
+        stopNetworkMonitor()
+        lastReportedOnline = null
+        lastReportedTransport = null
+        emitNetworkStateIfChanged(force = true)
+
+        val cm = connectivityManager() ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                emitNetworkStateIfChanged()
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities,
+            ) {
+                emitNetworkStateIfChanged()
+            }
+
+            override fun onLost(network: Network) {
+                // onLost 回调触发瞬间 activeNetwork 可能尚未切换完成，稍作同步重检
+                mainHandler.postDelayed({ emitNetworkStateIfChanged() }, 150L)
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(cb)
+            } else {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(request, cb)
+            }
+            networkCallback = cb
+        } catch (_: Throwable) {
+            networkCallback = null
+        }
+    }
+
+    private fun stopNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            connectivityManager()?.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun openExternalUrl(rawUrl: String?): Boolean {

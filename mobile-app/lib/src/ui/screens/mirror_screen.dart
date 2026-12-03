@@ -478,7 +478,14 @@ class _MirrorScreenState extends State<MirrorScreen> {
             ),
             body: Column(
               children: [
-                if (linkDown)
+                if (widget.controller.networkOffline)
+                  _TopNoticeBanner(
+                    color: c.error.withValues(alpha: 0.14),
+                    textColor: c.error,
+                    icon: Icons.wifi_off_rounded,
+                    text: s.networkOfflineShort,
+                  )
+                else if (linkDown)
                   _TopNoticeBanner(
                     color: c.accentSoft,
                     textColor: c.accent,

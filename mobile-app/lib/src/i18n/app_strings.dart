@@ -32,6 +32,11 @@ class AppStrings {
   String get reconnecting => isZh ? '正在重新连接…' : 'Reconnecting…';
   String get syncing => isZh ? '正在同步最新状态…' : 'Syncing latest state…';
   String get retryNow => isZh ? '立即重试' : 'Retry now';
+  String get networkOfflineBanner => isZh
+      ? '当前无网络连接，恢复联网后将自动重连'
+      : 'No internet connection — will reconnect automatically';
+  String get networkOfflineShort => isZh ? '当前无网络连接' : 'No internet connection';
+  String get deepLinkFailedPrefix => isZh ? '无法打开链接：' : 'Could not open link: ';
 
   String get revokedTitle => isZh ? '配对已失效，请重新扫码' : 'Pairing revoked';
   String get revokedHint => isZh
@@ -391,8 +396,13 @@ class AppStrings {
     if (msg.startsWith('Unsupported URL scheme:')) {
       final detail = msg.substring('Unsupported URL scheme:'.length).trim();
       return isZh
-          ? '不支持的链接协议：$detail（仅支持 http / https / ws / wss）'
-          : 'Unsupported URL scheme: $detail (use http, https, ws, or wss)';
+          ? '不支持的链接协议：$detail（仅支持 http / https / ws / wss / miniterm）'
+          : 'Unsupported URL scheme: $detail (use http, https, ws, wss, or miniterm)';
+    }
+    if (msg == 'Invalid URL: miniterm link missing url parameter') {
+      return isZh
+          ? '深链缺少目标中转地址（请携带 ?url=... 或中转域名）'
+          : 'Deep link is missing target relay URL';
     }
     if (msg.startsWith('Invalid URL:')) {
       final detail = msg.substring('Invalid URL:'.length).trim();

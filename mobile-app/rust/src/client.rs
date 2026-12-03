@@ -18,13 +18,14 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::api::types::{
-    UiAssistFailReason, UiAssistState, UiFilesAssistState, UiHistoryFailReason,
-    UiHistoryListState, UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode,
-    UiPhase, UiProjectFile, UiRejectReason, UiSavedDesktop, UiSkillItem, UiSkillsAssistState,
-    UiStartError, UiStartMode, UiStartSessionState, UiState, UiTerminalKey, UiTerminalScreen,
-    UiUploadFileInput,
+    UiAssistFailReason, UiAssistState, UiFilesAssistState, UiHistoryFailReason, UiHistoryListState,
+    UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode, UiPhase,
+    UiProjectFile, UiRejectReason, UiSavedDesktop, UiSkillItem, UiSkillsAssistState, UiStartError,
+    UiStartMode, UiStartSessionState, UiState, UiTerminalKey, UiTerminalScreen, UiUploadFileInput,
 };
-use crate::command_slot::{CommandReceiptStatus, CommandReceiptView, CommandSlot, CommandUnknownCause};
+use crate::command_slot::{
+    CommandReceiptStatus, CommandReceiptView, CommandSlot, CommandUnknownCause,
+};
 use crate::mirror_merge::{
     append_mirror_messages, merge_mirror_snapshot, prepend_older_mirror_messages,
 };
@@ -418,9 +419,7 @@ impl ActorState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let prev_name = self
-            .find_saved(&key)
-            .and_then(|d| d.desktop_name.clone());
+        let prev_name = self.find_saved(&key).and_then(|d| d.desktop_name.clone());
         let resolved_name = if authoritative_name {
             cleaned_name
         } else {
@@ -448,9 +447,7 @@ impl ActorState {
     }
 
     fn update_saved_name(&mut self, key: &str, name: Option<String>) {
-        let cleaned = name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let cleaned = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(slot) = self.saved_desktops.iter_mut().find(|d| d.key == key) {
             if slot.desktop_name != cleaned {
                 slot.desktop_name = cleaned;
@@ -1005,13 +1002,12 @@ impl ActorState {
                     }
                 }
 
-                let mapped = if conn_auth.stale_code
-                    && reason == MobileRejectReason::InvalidCredential
-                {
-                    UiRejectReason::InvalidPairingCode
-                } else {
-                    reason.into()
-                };
+                let mapped =
+                    if conn_auth.stale_code && reason == MobileRejectReason::InvalidCredential {
+                        UiRejectReason::InvalidPairingCode
+                    } else {
+                        reason.into()
+                    };
                 self.phase = UiPhase::Rejected;
                 self.reject_reason = Some(mapped);
                 self.emit();
@@ -1105,9 +1101,7 @@ impl ActorState {
 
                 // 若在途的历史请求因重连丢包，自动补发一次；并恢复附件队列与清理陈旧上传。
                 self.resync_pending_history();
-                let upload_effects = self
-                    .uploads
-                    .resume_after_snapshot(self.upload_link_ready());
+                let upload_effects = self.uploads.resume_after_snapshot(self.upload_link_ready());
                 self.apply_upload_effects(upload_effects);
 
                 self.on_projects_changed();
@@ -1211,9 +1205,7 @@ impl ActorState {
                 reason,
             } => {
                 // 在镜像路由之前处理附件清理：即使镜像页已关也照样收拾本次带出的附件。
-                let upload_changed = self
-                    .uploads
-                    .handle_command_receipt(&command_id, ok, reason);
+                let upload_changed = self.uploads.handle_command_receipt(&command_id, ok, reason);
                 let mut mirror_changed = false;
                 if let Some(mirror) = &mut self.mirror {
                     if mirror.pane_id == pane_id {
@@ -1304,11 +1296,8 @@ impl ActorState {
                             list.sessions = sessions.iter().map(Into::into).collect();
                             list.error = None;
                         } else {
-                            list.error = Some(
-                                reason
-                                    .unwrap_or(HistoryFailReason::ReadFailed)
-                                    .into(),
-                            );
+                            list.error =
+                                Some(reason.unwrap_or(HistoryFailReason::ReadFailed).into());
                         }
                         self.emit();
                     }
@@ -1339,11 +1328,8 @@ impl ActorState {
                             preview.error = None;
                         } else {
                             preview.loading_older = false;
-                            preview.error = Some(
-                                reason
-                                    .unwrap_or(HistoryFailReason::ReadFailed)
-                                    .into(),
-                            );
+                            preview.error =
+                                Some(reason.unwrap_or(HistoryFailReason::ReadFailed).into());
                         }
                         self.emit();
                     }
@@ -1371,11 +1357,7 @@ impl ActorState {
                         } else {
                             cur.files.clear();
                             cur.truncated = false;
-                            cur.error = Some(
-                                reason
-                                    .unwrap_or(AssistFailReason::ReadFailed)
-                                    .into(),
-                            );
+                            cur.error = Some(reason.unwrap_or(AssistFailReason::ReadFailed).into());
                         }
                         self.emit();
                     }
@@ -1407,11 +1389,7 @@ impl ActorState {
                             cur.error = None;
                         } else {
                             cur.skills.clear();
-                            cur.error = Some(
-                                reason
-                                    .unwrap_or(AssistFailReason::ReadFailed)
-                                    .into(),
-                            );
+                            cur.error = Some(reason.unwrap_or(AssistFailReason::ReadFailed).into());
                         }
                         self.emit();
                     }
@@ -1425,9 +1403,9 @@ impl ActorState {
                 reason,
             } => {
                 let link_ready = self.upload_link_ready();
-                let (changed, effects) =
-                    self.uploads
-                        .handle_ack(&upload_id, ok, next_seq, reason, link_ready);
+                let (changed, effects) = self
+                    .uploads
+                    .handle_ack(&upload_id, ok, next_seq, reason, link_ready);
                 self.apply_upload_effects(effects);
                 if changed {
                     self.emit();
@@ -1441,9 +1419,9 @@ impl ActorState {
                 detail,
             } => {
                 let link_ready = self.upload_link_ready();
-                let (changed, effects) =
-                    self.uploads
-                        .handle_result(&upload_id, ok, reason, detail, link_ready);
+                let (changed, effects) = self
+                    .uploads
+                    .handle_result(&upload_id, ok, reason, detail, link_ready);
                 self.apply_upload_effects(effects);
                 if changed {
                     self.emit();
@@ -1549,7 +1527,8 @@ impl ActorState {
         let Some(relay_display_url) = self.current_relay_display.clone() else {
             return;
         };
-        let Some((target_desktop_id, credential)) = self.current_reconnect_credential(&relay_ws_url)
+        let Some((target_desktop_id, credential)) =
+            self.current_reconnect_credential(&relay_ws_url)
         else {
             return;
         };
@@ -1637,6 +1616,20 @@ impl ActorState {
                     ) {
                         // 纯深链或无配对码链接：若本机已有对应桌面端凭证则直接切过去。
                         let switching = self.current_desktop_key.as_deref() != Some(&saved.key);
+                        if !switching && self.phase == UiPhase::Connected {
+                            if let Some(target_pane) = parsed.pane_id.as_deref() {
+                                if let Some(pane) = self.find_pane(target_pane).cloned() {
+                                    self.pending_pane_id = None;
+                                    self.open_mirror_internal(pane.pane_id, pane.title);
+                                    self.emit();
+                                    let _ = reply.send(Ok(()));
+                                    return true;
+                                }
+                            } else {
+                                let _ = reply.send(Ok(()));
+                                return true;
+                            }
+                        }
                         if switching {
                             self.clear_desktop_session_state();
                         }
@@ -1743,7 +1736,9 @@ impl ActorState {
                 if self.stopped || self.phase == UiPhase::Idle || self.phase == UiPhase::Pairing {
                     return true;
                 }
-                if self.phase == UiPhase::Reconnecting || background_ms >= STALE_AFTER_HIDDEN_MS {
+                if self.phase == UiPhase::Reconnecting
+                    || (background_ms >= STALE_AFTER_HIDDEN_MS && !self.uploads.has_in_flight())
+                {
                     self.reconnect_current(true);
                 }
             }
@@ -1825,8 +1820,11 @@ impl ActorState {
                     .unwrap()
                     .slot
                     .begin(command_id.clone(), None);
-                self.uploads
-                    .note_command_send(command_id.clone(), pane_id.clone(), attachments.clone());
+                self.uploads.note_command_send(
+                    command_id.clone(),
+                    pane_id.clone(),
+                    attachments.clone(),
+                );
                 self.send_ws(MobileToRelay::MobileCommand {
                     pane_id,
                     command_id: command_id.clone(),
@@ -2411,9 +2409,9 @@ impl ActorState {
                     }
                     Err(err) => {
                         let link_ready = self.upload_link_ready();
-                        let (changed, effects) =
-                            self.uploads
-                                .handle_chunk_read_failed(token, err, link_ready);
+                        let (changed, effects) = self
+                            .uploads
+                            .handle_chunk_read_failed(token, err, link_ready);
                         self.apply_upload_effects(effects);
                         if changed {
                             self.emit();
@@ -2636,9 +2634,7 @@ impl MobileClientCore {
     }
 
     pub fn on_app_resumed(&self, background_ms: i64) {
-        let _ = self
-            .cmd_tx
-            .send(ActorCmd::OnAppResumed { background_ms });
+        let _ = self.cmd_tx.send(ActorCmd::OnAppResumed { background_ms });
     }
 
     pub fn open_mirror(&self, pane_id: String, title: String) {

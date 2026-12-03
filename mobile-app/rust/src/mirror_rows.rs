@@ -21,7 +21,7 @@ pub enum MirrorRowKind {
         /// 仍可作答：其后无非工具消息且未收到 `questionAnswered` 标记。
         active: bool,
         /// 回流的作答标记（若已作答）。
-        marker: Option<MirrorMessage>,
+        marker: Option<Box<MirrorMessage>>,
     },
     Tools {
         tools: Vec<MirrorMessage>,
@@ -79,7 +79,7 @@ pub fn build_mirror_rows(messages: &[MirrorMessage]) -> Vec<BuiltMirrorRow> {
             continue;
         }
         if m.kind.as_deref() == Some("question") {
-            let marker = markers.get(&m.seq).copied().cloned();
+            let marker = markers.get(&m.seq).copied().cloned().map(Box::new);
             let active = last_non_tool == Some(i) && marker.is_none();
             rows.push(BuiltMirrorRow {
                 key: m.seq,
@@ -150,7 +150,14 @@ mod tests {
         let rows = build_mirror_rows(&messages);
         assert_eq!(rows.len(), 3);
         assert!(matches!(rows[0].kind, MirrorRowKind::Tools { ref tools } if tools.len() == 2));
-        assert!(matches!(rows[1].kind, MirrorRowKind::Question { active: true, marker: None, .. }));
+        assert!(matches!(
+            rows[1].kind,
+            MirrorRowKind::Question {
+                active: true,
+                marker: None,
+                ..
+            }
+        ));
         assert!(matches!(rows[2].kind, MirrorRowKind::Tools { ref tools } if tools.len() == 1));
         assert!(has_active_question(&rows));
     }

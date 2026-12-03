@@ -73,10 +73,9 @@ async fn wait_state(
 #[tokio::test]
 async fn full_pairing_mirror_command_question_and_revoke_flow() {
     let addr = spawn_relay().await;
-    let (mut desktop_ws, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
-            .await
-            .expect("desktop connect failed");
+    let (mut desktop_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
+        .await
+        .expect("desktop connect failed");
 
     send_desktop(
         &mut desktop_ws,
@@ -174,7 +173,7 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
 
     let with_projects = wait_state(&mut state_rx, |s| s.projects.len() == 1).await;
     assert_eq!(with_projects.projects[0].name, "mini-term");
-    assert_eq!(with_projects.projects[0].panes[0].needs_attention, true);
+    assert!(with_projects.projects[0].panes[0].needs_attention);
     assert_eq!(with_projects.launchers.len(), 1);
 
     // 打开对话镜像
@@ -236,7 +235,9 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
     .await;
 
     let mirror_loaded = wait_state(&mut state_rx, |s| {
-        s.mirror.as_ref().is_some_and(|m| m.loaded && m.rows.len() == 3)
+        s.mirror
+            .as_ref()
+            .is_some_and(|m| m.loaded && m.rows.len() == 3)
     })
     .await;
     let mirror = mirror_loaded.mirror.as_ref().unwrap();
@@ -285,12 +286,7 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
     })
     .await;
     assert_eq!(
-        answered
-            .mirror
-            .as_ref()
-            .unwrap()
-            .answered_progress
-            .get(&2),
+        answered.mirror.as_ref().unwrap().answered_progress.get(&2),
         Some(&1)
     );
 
@@ -340,10 +336,9 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
 #[tokio::test]
 async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
     let addr = spawn_relay().await;
-    let (mut desktop_ws, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
-            .await
-            .expect("desktop connect failed");
+    let (mut desktop_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
+        .await
+        .expect("desktop connect failed");
 
     send_desktop(
         &mut desktop_ws,
@@ -1058,8 +1053,9 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
     loop {
         match recv_desktop(&mut desktop_ws).await {
             RelayToDesktop::SessionsSnapshotRequest => break,
-            RelayToDesktop::UnsubscribePane { .. }
-            | RelayToDesktop::UnsubscribeTerminal { .. } => continue,
+            RelayToDesktop::UnsubscribePane { .. } | RelayToDesktop::UnsubscribeTerminal { .. } => {
+                continue
+            }
             other => panic!("unexpected message during reconnect: {other:?}"),
         }
     }
@@ -1127,5 +1123,177 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
             .is_some_and(|sk| sk.loaded && !sk.loading && sk.skills.len() == 1)
     })
     .await;
-    assert_eq!(skills_ok.assist.skills.as_ref().unwrap().skills[0].name, "review");
+    assert_eq!(
+        skills_ok.assist.skills.as_ref().unwrap().skills[0].name,
+        "review"
+    );
+}
+
+#[tokio::test]
+async fn miniterm_deeplink_opens_pane_in_place_and_resume_preserves_inflight_upload() {
+    let addr = spawn_relay().await;
+    let base_http = format!("http://{addr}");
+    let (mut desktop_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
+        .await
+        .expect("desktop connect failed");
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            desktop_key: DESKTOP_KEY.into(),
+            desktop_id: Some("desk-dl".into()),
+            desktop_name: Some("DeepLinkBox".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::HelloAck { .. }
+    ));
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::PairingUpdate { paired: false }
+    ));
+    send_desktop(&mut desktop_ws, &DesktopToRelay::RequestPairingCode).await;
+    let code = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::PairingCode { code } => code,
+        other => panic!("expected PairingCode, got {other:?}"),
+    };
+
+    let client = MobileClientCore::new();
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<UiState>();
+    client.set_listener(Box::new(move |s| {
+        let _ = state_tx.send(s);
+    }));
+    let _ = wait_state(&mut state_rx, |s| s.phase == UiPhase::Idle).await;
+
+    client
+        .pair_with_link(format!("{base_http}/?desktop=desk-dl#pair={code}"))
+        .await
+        .expect("pair link should parse");
+    for _ in 0..2 {
+        let _ = recv_desktop(&mut desktop_ws).await;
+    }
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionsSnapshot {
+            projects: vec![MobileProject {
+                project_id: "proj-dl".into(),
+                name: "mini-term".into(),
+                can_start_session: true,
+                group_path: vec![],
+                panes: vec![MobilePane {
+                    pane_id: "pane-dl".into(),
+                    title: "Claude".into(),
+                    status: "ai-idle".into(),
+                    needs_attention: true,
+                }],
+            }],
+            launchers: vec![],
+            supports_history: true,
+            supports_terminal_view: true,
+            supports_input_assist: true,
+            supports_attachments: true,
+        },
+    )
+    .await;
+    let _ = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.projects.len() == 1
+    })
+    .await;
+
+    // 1) 同桌面已连接时触发 miniterm:// 深链：不断开 WS，直接订阅目标 pane 打开镜像
+    let encoded_inner = format!("http%3A%2F%2F{addr}%2F%3Fdesktop%3Ddesk-dl%23pane%3Dpane-dl");
+    client
+        .pair_with_link(format!("miniterm://open?url={encoded_inner}"))
+        .await
+        .expect("miniterm deeplink should succeed");
+
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribePane { pane_id } if pane_id == "pane-dl"
+    ));
+    let opened = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.mirror.as_ref().is_some_and(|m| m.pane_id == "pane-dl")
+    })
+    .await;
+    assert_eq!(opened.mirror.as_ref().unwrap().title, "Claude");
+
+    // 2) 附件在途上传时从外部选择器返回（background_ms >= 30s）：不得强拆健康连接打断上传
+    let tmp_path =
+        std::env::temp_dir().join(format!("mt_resume_upload_{}.txt", std::process::id()));
+    std::fs::write(&tmp_path, b"hello resume upload").expect("write temp file");
+
+    client.add_attachments(
+        "pane-dl".into(),
+        vec![UiUploadFileInput {
+            local_path: tmp_path.to_string_lossy().into_owned(),
+            name: "note.txt".into(),
+            mime: "text/plain".into(),
+        }],
+    );
+
+    let upload_id = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::UploadBegin { upload_id, .. } => upload_id,
+        other => panic!("expected UploadBegin, got {other:?}"),
+    };
+    let _ = wait_state(&mut state_rx, |s| {
+        s.attachments_by_pane
+            .get("pane-dl")
+            .and_then(|list| list.first())
+            .is_some_and(|a| a.state == UiAttachmentState::Uploading)
+    })
+    .await;
+
+    client.on_app_resumed(45_000);
+
+    // 桌面端确认 begin → chunk → result：若连接被拆，这里会失败或收到重连请求
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::UploadAck {
+            upload_id: upload_id.clone(),
+            ok: true,
+            next_seq: 0,
+            reason: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::UploadChunk { upload_id: uid, seq: 0, .. } if uid == upload_id
+    ));
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::UploadAck {
+            upload_id: upload_id.clone(),
+            ok: true,
+            next_seq: 1,
+            reason: None,
+        },
+    )
+    .await;
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::UploadResult {
+            upload_id: upload_id.clone(),
+            ok: true,
+            reason: None,
+            detail: None,
+        },
+    )
+    .await;
+
+    let ready = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected
+            && s.attachments_by_pane
+                .get("pane-dl")
+                .and_then(|list| list.first())
+                .is_some_and(|a| a.state == UiAttachmentState::Ready)
+    })
+    .await;
+    assert_eq!(ready.attachments_by_pane["pane-dl"][0].upload_id, upload_id);
+
+    let _ = std::fs::remove_file(&tmp_path);
 }

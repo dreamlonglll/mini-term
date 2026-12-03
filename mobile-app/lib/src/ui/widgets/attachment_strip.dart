@@ -106,7 +106,9 @@ Future<void> showAttachmentSourceSheet({
   if (source == null || !context.mounted) return;
 
   try {
-    final inputs = await _pickForSource(source);
+    final inputs = await controller.runExternalActivity(
+      () => _pickForSource(source),
+    );
     if (inputs.isNotEmpty) {
       controller.addAttachments(paneId, inputs);
     }

@@ -31,6 +31,7 @@ migrate_working_dir/
 .pub-cache/
 .pub/
 /build/
+/android/build/
 /coverage/
 
 # Symbolication related
@@ -49,3 +50,8 @@ app.*.map.json
 
 # Rust core build artifacts
 /rust/target/
+
+# Release signing secrets (never commit)
+/android/key.properties
+*.jks
+*.keystore

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mini_term_mobile/src/i18n/app_strings.dart';
 import 'package:mini_term_mobile/src/rust/api/types.dart';
 import 'package:mini_term_mobile/src/services/native_bridge.dart';
+import 'package:mini_term_mobile/src/state/app_controller.dart';
 import 'package:mini_term_mobile/src/theme/app_theme.dart';
 import 'package:mini_term_mobile/src/ui/widgets/assist_popover.dart';
 import 'package:mini_term_mobile/src/ui/widgets/attachment_strip.dart';
@@ -673,6 +674,109 @@ void main() {
       final afterY = tester.getTopLeft(find.text('row-10')).dy;
       expect(afterY, beforeY);
       expect(controller.position.minScrollExtent, lessThan(0));
+    });
+  });
+
+  group('stage 3 native bridge, lifecycle & deeplink localization', () {
+    test('NativeBridge.parseEvent parses deepLink and network events safely', () {
+      final dl = NativeBridge.parseEvent({
+        'type': 'deepLink',
+        'url': '  miniterm://open?url=https%3A%2F%2Fr.example.com%2F%23pane%3Dp1  ',
+      });
+      expect(dl, isA<NativeDeepLinkEvent>());
+      expect(
+        (dl as NativeDeepLinkEvent).url,
+        'miniterm://open?url=https%3A%2F%2Fr.example.com%2F%23pane%3Dp1',
+      );
+
+      final net = NativeBridge.parseEvent({
+        'type': 'network',
+        'online': true,
+        'switched': true,
+        'transport': 'cellular',
+      });
+      expect(net, isA<NativeNetworkEvent>());
+      final netEv = net as NativeNetworkEvent;
+      expect(netEv.online, isTrue);
+      expect(netEv.switched, isTrue);
+      expect(netEv.transport, 'cellular');
+
+      expect(NativeBridge.parseEvent(null), isNull);
+      expect(NativeBridge.parseEvent({'type': 'deepLink', 'url': '   '}), isNull);
+      expect(NativeBridge.parseEvent({'type': 'network', 'online': 'yes'}), isNull);
+      expect(NativeBridge.parseEvent({'type': 'unknown'}), isNull);
+    });
+
+    test('shouldNotifyResumeToCore protects active uploads and external pickers', () {
+      // 重连中切回前台始终立刻触发重连
+      expect(
+        shouldNotifyResumeToCore(
+          phase: UiPhase.reconnecting,
+          backgroundMs: 100,
+          pausedDuringExternalActivity: true,
+          hasActiveUploads: true,
+        ),
+        isTrue,
+      );
+
+      // 健康连接期间拉起文件/相册选择器返回，不强拆连接
+      expect(
+        shouldNotifyResumeToCore(
+          phase: UiPhase.connected,
+          backgroundMs: 45000,
+          pausedDuringExternalActivity: true,
+          hasActiveUploads: false,
+        ),
+        isFalse,
+      );
+
+      // 健康连接且有在途上传时切回前台，不强拆连接
+      expect(
+        shouldNotifyResumeToCore(
+          phase: UiPhase.connected,
+          backgroundMs: 45000,
+          pausedDuringExternalActivity: false,
+          hasActiveUploads: true,
+        ),
+        isFalse,
+      );
+
+      // 普通后台返回且无在途上传，正常交由 Rust 判断 30s 探活阈值
+      expect(
+        shouldNotifyResumeToCore(
+          phase: UiPhase.connected,
+          backgroundMs: 35000,
+          pausedDuringExternalActivity: false,
+          hasActiveUploads: false,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldNotifyResumeToCore(
+          phase: UiPhase.connected,
+          backgroundMs: 0,
+          pausedDuringExternalActivity: false,
+          hasActiveUploads: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('AppStrings localizes miniterm deep link errors in zh and en', () {
+      const zh = AppStrings(AppLang.zh);
+      const en = AppStrings(AppLang.en);
+      expect(
+        zh.localizeCoreError('Invalid URL: miniterm link missing url parameter'),
+        contains('目标中转地址'),
+      );
+      expect(
+        en.localizeCoreError('Invalid URL: miniterm link missing url parameter'),
+        contains('missing target relay URL'),
+      );
+      expect(
+        zh.localizeCoreError('Unsupported URL scheme: nested miniterm'),
+        contains('miniterm'),
+      );
     });
   });
 }

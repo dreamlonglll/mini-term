@@ -1,23 +1,162 @@
 import Flutter
+import Network
 import UIKit
+
+/// 统一承载 iOS 深链冷/热启动分发与 `NWPathMonitor` 网络感知（兼容 SceneDelegate 与 AppDelegate）。
+final class NativeEventHub: NSObject, FlutterStreamHandler {
+  static let shared = NativeEventHub()
+
+  private var pendingInitialLink: String?
+  private var eventSink: FlutterEventSink?
+  private var pathMonitor: NWPathMonitor?
+  private let monitorQueue = DispatchQueue(label: "com.miniterm.mini_term_mobile.network")
+  private var lastOnline: Bool = true
+  private var hasReportedNetwork: Bool = false
+  private var lastTransport: String = "unknown"
+
+  private override init() {
+    super.init()
+  }
+
+  func handleIncomingUrl(_ url: URL) {
+    guard let scheme = url.scheme?.lowercased(),
+          scheme == "miniterm" || scheme == "http" || scheme == "https" else {
+      return
+    }
+    let raw = url.absoluteString
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      if let sink = self.eventSink {
+        sink(["type": "deepLink", "url": raw])
+      } else {
+        self.pendingInitialLink = raw
+      }
+    }
+  }
+
+  func consumeInitialLink() -> String? {
+    let link = pendingInitialLink
+    pendingInitialLink = nil
+    return link
+  }
+
+  func currentOnline() -> Bool {
+    return lastOnline
+  }
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    self.eventSink = events
+    startNetworkMonitor()
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    stopNetworkMonitor()
+    self.eventSink = nil
+    return nil
+  }
+
+  private func startNetworkMonitor() {
+    stopNetworkMonitor()
+    hasReportedNetwork = false
+    let monitor = NWPathMonitor()
+    monitor.pathUpdateHandler = { [weak self] path in
+      guard let self else { return }
+      let online = path.status == .satisfied
+      let transport: String
+      if !online {
+        transport = "none"
+      } else if path.usesInterfaceType(.wifi) {
+        transport = "wifi"
+      } else if path.usesInterfaceType(.cellular) {
+        transport = "cellular"
+      } else if path.usesInterfaceType(.wiredEthernet) {
+        transport = "ethernet"
+      } else {
+        transport = "other"
+      }
+
+      DispatchQueue.main.async {
+        let switched = self.hasReportedNetwork && self.lastOnline && online && self.lastTransport != transport
+        let changed = !self.hasReportedNetwork || self.lastOnline != online || switched
+        self.hasReportedNetwork = true
+        self.lastOnline = online
+        self.lastTransport = transport
+        if changed, let sink = self.eventSink {
+          sink([
+            "type": "network",
+            "online": online,
+            "switched": switched,
+            "transport": transport,
+          ])
+        }
+      }
+    }
+    monitor.start(queue: monitorQueue)
+    pathMonitor = monitor
+  }
+
+  private func stopNetworkMonitor() {
+    pathMonitor?.cancel()
+    pathMonitor = nil
+  }
+}
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private static let nativeChannelName = "com.miniterm.mini_term_mobile/native"
+  private static let eventChannelName = "com.miniterm.mini_term_mobile/events"
   private static let compressSizeThreshold: Int64 = 2 * 1024 * 1024
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    if let url = launchOptions?[.url] as? URL {
+      NativeEventHub.shared.handleIncomingUrl(url)
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    NativeEventHub.shared.handleIncomingUrl(url)
+    return true
+  }
+
+  override func application(
+    _ application: UIApplication,
+    continue userActivity: NSUserActivity,
+    restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void
+  ) -> Bool {
+    if userActivity.activityType == NSUserActivityTypeBrowsingWeb,
+       let url = userActivity.webpageURL {
+      NativeEventHub.shared.handleIncomingUrl(url)
+      return true
+    }
+    return super.application(
+      application,
+      continue: userActivity,
+      restorationHandler: restorationHandler
+    )
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let messenger = engineBridge.applicationRegistrar.messenger()
+
+    let eventChannel = FlutterEventChannel(
+      name: Self.eventChannelName,
+      binaryMessenger: messenger
+    )
+    eventChannel.setStreamHandler(NativeEventHub.shared)
+
     let channel = FlutterMethodChannel(
       name: Self.nativeChannelName,
-      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+      binaryMessenger: messenger
     )
     channel.setMethodCallHandler { call, result in
       switch call.method {
@@ -35,6 +174,10 @@ import UIKit
         UIApplication.shared.open(url, options: [:]) { success in
           result(success)
         }
+      case "getInitialLink":
+        result(NativeEventHub.shared.consumeInitialLink())
+      case "getNetworkOnline":
+        result(NativeEventHub.shared.currentOnline())
       case "compressImage":
         guard
           let args = call.arguments as? [String: Any],

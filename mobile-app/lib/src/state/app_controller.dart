@@ -6,22 +6,58 @@ import '../i18n/app_strings.dart';
 import '../rust/api.dart';
 import '../rust/api/types.dart';
 import '../services/local_storage.dart';
+import '../services/native_bridge.dart';
 import '../ui/widgets/attachment_strip.dart';
 
-/// 全局应用控制器：承接 Rust Core 状态快照流、凭据安全落盘、前后台重连与 UI 偏好。
+/// 根据应用生命周期与当前上传/外部选择器状态，判断是否应在回到前台时触发 Rust 探活重连。
+///
+/// - 处于 `reconnecting` 态时始终立即触发重连（取消退避等待）；
+/// - 正在拉起系统相机/相册/文件选择器或已有在途上传且链路本身仍健康时，不因后台超过 30s
+///   强拆健康连接，避免中断正在进行的分块上传。
+bool shouldNotifyResumeToCore({
+  required UiPhase phase,
+  required int backgroundMs,
+  required bool pausedDuringExternalActivity,
+  required bool hasActiveUploads,
+}) {
+  if (phase == UiPhase.reconnecting) return true;
+  if (phase == UiPhase.connected &&
+      (pausedDuringExternalActivity || hasActiveUploads)) {
+    return false;
+  }
+  return backgroundMs > 0;
+}
+
+/// 全局应用控制器：承接 Rust Core 状态快照流、凭据安全落盘、原生深链与网络感知、前后台重连与 UI 偏好。
 class AppController extends ChangeNotifier with WidgetsBindingObserver {
   AppController({
     LocalStorageService? storage,
     MobileRelayClient? client,
+    Future<String?> Function()? readInitialLink,
+    Future<bool> Function()? readNetworkOnline,
+    Stream<NativeBridgeEvent>? nativeEvents,
   })  : _storage = storage ?? LocalStorageService(),
-        _client = client ?? MobileRelayClient();
+        _client = client ?? MobileRelayClient(),
+        _readInitialLink = readInitialLink ?? NativeBridge.getInitialLink,
+        _readNetworkOnline = readNetworkOnline ?? NativeBridge.getNetworkOnline,
+        _nativeEventsOverride = nativeEvents;
 
   final LocalStorageService _storage;
   final MobileRelayClient _client;
+  final Future<String?> Function() _readInitialLink;
+  final Future<bool> Function() _readNetworkOnline;
+  final Stream<NativeBridgeEvent>? _nativeEventsOverride;
 
   StreamSubscription<UiState>? _sub;
+  StreamSubscription<NativeBridgeEvent>? _nativeSub;
   int _lastPersistedRev = 0;
   DateTime? _pausedAt;
+  int _externalActivityDepth = 0;
+  bool _pausedDuringExternalActivity = false;
+  bool _networkOnline = true;
+  String? _deepLinkError;
+  String? _lastDeepLinkUrl;
+  DateTime? _lastDeepLinkAt;
   bool _initialized = false;
   bool _disposed = false;
 
@@ -75,6 +111,22 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool get showMainView => _state.phase == UiPhase.connected || keepMainView;
   bool get linkDown => _state.phase != UiPhase.connected;
   bool get desktopOffline => _state.desktopOnline == false;
+  bool get networkOffline => !_networkOnline;
+  String? get deepLinkError => _deepLinkError;
+
+  /// 是否存在仍在排队、传输或落盘中的附件。
+  bool get hasActiveUploads {
+    for (final list in _state.attachmentsByPane.values) {
+      for (final a in list) {
+        if (a.state == UiAttachmentState.queued ||
+            a.state == UiAttachmentState.uploading ||
+            a.state == UiAttachmentState.finalizing) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   List<UiProject> get activeProjects =>
       _state.projects.where((p) => p.panes.isNotEmpty).toList(growable: false);
@@ -101,6 +153,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     themeModeNotifier.value = prefs.themeMode;
 
     final stored = await _storage.loadDesktops();
+    _networkOnline = await _readNetworkOnline();
 
     _sub = _client.subscribeState().listen(_onStateUpdate);
     _client.bootstrap(
@@ -108,8 +161,88 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       activeDesktopKey: stored.activeDesktopKey,
     );
 
+    _nativeSub = (_nativeEventsOverride ?? NativeBridge.events())
+        .listen(_onNativeEvent);
+
+    final initialLink = await _readInitialLink();
+    if (initialLink != null && initialLink.isNotEmpty) {
+      unawaited(handleIncomingDeepLink(initialLink));
+    }
+
     _initialized = true;
     notifyListeners();
+  }
+
+  void _onNativeEvent(NativeBridgeEvent event) {
+    if (_disposed) return;
+    switch (event) {
+      case NativeDeepLinkEvent(:final url):
+        unawaited(handleIncomingDeepLink(url));
+      case NativeNetworkEvent():
+        handleNetworkEvent(event);
+    }
+  }
+
+  /// 处理系统网络通断与网络切换（Wi-Fi ↔ 蜂窝）：
+  /// - 断网时立即通知 UI 展示离线提示条；
+  /// - 恢复联网或切换底层网卡时，取消退避立即重连（正在上传且仍在线时不强拆连接）。
+  void handleNetworkEvent(NativeNetworkEvent event) {
+    if (_disposed) return;
+    final wasOffline = !_networkOnline;
+    final changed = _networkOnline != event.online;
+    _networkOnline = event.online;
+    if (changed) {
+      notifyListeners();
+    }
+    if (!event.online) return;
+    if (!wasOffline && !event.switched) return;
+
+    if (_state.phase == UiPhase.reconnecting ||
+        _state.phase == UiPhase.connecting) {
+      _client.retryNow();
+    } else if (_state.phase == UiPhase.connected && !hasActiveUploads) {
+      _client.refreshSessions();
+    }
+  }
+
+  /// 处理冷/热启动传入的 `miniterm://` 或中转配对/会话深链。
+  Future<void> handleIncomingDeepLink(String rawUrl) async {
+    if (_disposed) return;
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return;
+    final now = DateTime.now();
+    if (_lastDeepLinkUrl == trimmed &&
+        _lastDeepLinkAt != null &&
+        now.difference(_lastDeepLinkAt!).inMilliseconds < 500) {
+      return;
+    }
+    _lastDeepLinkUrl = trimmed;
+    _lastDeepLinkAt = now;
+
+    try {
+      await _client.pairWithLink(rawLink: trimmed);
+    } catch (e) {
+      if (_disposed) return;
+      _deepLinkError = e.toString();
+      notifyListeners();
+    }
+  }
+
+  void clearDeepLinkError() {
+    if (_deepLinkError == null) return;
+    _deepLinkError = null;
+    notifyListeners();
+  }
+
+  /// 在拉起系统相机/相册/文件选择器等外部页面期间包裹调用，防止短暂离开界面被误判为长后台断开。
+  Future<T> runExternalActivity<T>(Future<T> Function() action) async {
+    _externalActivityDepth += 1;
+    try {
+      return await action();
+    } finally {
+      _externalActivityDepth =
+          (_externalActivityDepth - 1).clamp(0, 1 << 20);
+    }
   }
 
   void _onStateUpdate(UiState next) {
@@ -150,15 +283,28 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 仅在真正切入后台（paused / hidden）时计时；拉通知栏、系统弹窗等短暂 inactive 不视为后台断开。
     if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
+        state == AppLifecycleState.hidden) {
       _pausedAt ??= DateTime.now();
+      if (_externalActivityDepth > 0) {
+        _pausedDuringExternalActivity = true;
+      }
     } else if (state == AppLifecycleState.resumed) {
       final paused = _pausedAt;
+      final duringExternal = _pausedDuringExternalActivity;
       _pausedAt = null;
+      _pausedDuringExternalActivity = false;
       if (paused != null) {
         final bgMs = DateTime.now().difference(paused).inMilliseconds;
-        _client.onAppResumed(backgroundMs: bgMs);
+        if (shouldNotifyResumeToCore(
+          phase: _state.phase,
+          backgroundMs: bgMs,
+          pausedDuringExternalActivity: duringExternal,
+          hasActiveUploads: hasActiveUploads,
+        )) {
+          _client.onAppResumed(backgroundMs: bgMs);
+        }
       }
     }
   }
@@ -321,6 +467,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_nativeSub?.cancel());
     unawaited(_sub?.cancel());
     themeModeNotifier.dispose();
     _client.dispose();
