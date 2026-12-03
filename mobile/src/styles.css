@@ -1413,6 +1413,13 @@ body {
   overflow-y: auto;
 }
 
+/* 占位文字只占一行，放不下用省略号（空输入的高度另由 JS 钉在一行） */
+.composer-input::placeholder {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .composer-input:focus {
   outline: none;
   border-color: var(--accent);

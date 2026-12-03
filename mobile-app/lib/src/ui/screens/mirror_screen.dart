@@ -998,6 +998,8 @@ class _MirrorScreenState extends State<MirrorScreen> {
                                             TextInputAction.newline,
                                         decoration: InputDecoration(
                                           hintText: placeholder,
+                                          // 默认跟 maxLines(5) 走：窄屏上提示文字折行会把空输入框撑成两行
+                                          hintMaxLines: 1,
                                           isDense: true,
                                           contentPadding:
                                               const EdgeInsets.symmetric(

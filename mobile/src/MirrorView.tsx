@@ -277,8 +277,13 @@ const CommandComposer = memo(function CommandComposer() {
     const el = inputRef.current;
     if (!el) return;
     el.style.height = 'auto';
+    // 空输入停在 rows=1 的自然高度：空 textarea 的 scrollHeight 把占位文字也算进去，
+    // 窄屏上占位文字一折行，输入框就成了两行高
+    if (!text) return;
     const line = parseFloat(getComputedStyle(el).lineHeight) || 20;
-    el.style.height = `${Math.min(el.scrollHeight, line * 6 + 16)}px`;
+    // border-box 下 height 含边框而 scrollHeight 不含，补上，否则单行内容也能滚动 2px
+    const border = el.offsetHeight - el.clientHeight;
+    el.style.height = `${Math.min(el.scrollHeight, line * 6 + 16) + border}px`;
   }, [text]);
 
   const applyReplacement = useCallback((start: number, end: number, inserted: string) => {
