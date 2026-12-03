@@ -205,32 +205,62 @@ pub fn lookup_ai_session_cwd(session_id: String) -> Option<String> {
     if !session_id_path_safe(&session_id) {
         return None;
     }
-    let projects = home_dir()?.join(".claude").join("projects");
-    let target = format!("{}.jsonl", session_id);
-    for entry in std::fs::read_dir(&projects).ok()?.flatten() {
+    lookup_claude_session_cwd_in(&claude_projects_dir()?, &session_id)
+}
+
+/// [`lookup_ai_session_cwd`] 的可测形态(`projects_dir` = `~/.claude/projects`)。
+///
+/// 返回的是**文件所在桶对应的那个 cwd**:`claude --resume` 只认当前目录的桶。普通会话就是
+/// 首个 cwd;会话中途进了 git worktree 的,文件已被搬进 worktree 路径的桶,记录前半段的
+/// cwd 还是项目根、后半段才是 worktree 路径 —— 取首个就会在项目根续接、报
+/// `No conversation found`。
+fn lookup_claude_session_cwd_in(projects_dir: &Path, session_id: &str) -> Option<String> {
+    let target = format!("{session_id}.jsonl");
+    for entry in fs::read_dir(projects_dir).ok()?.flatten() {
         let candidate = entry.path().join(&target);
         if !candidate.is_file() {
             continue;
         }
-        // cwd 几乎必在首条正式记录;50 行封顶,病态大文件不整读
-        if let Ok(f) = std::fs::File::open(&candidate) {
-            use std::io::BufRead;
-            let head: Vec<String> = std::io::BufReader::new(f)
-                .lines()
-                .map_while(Result::ok)
-                .take(50)
-                .collect();
-            if let Some(cwd) = extract_session_cwd(&head.join("\n")) {
-                // 目录可能已经不在了（worktree 被移除、项目搬家）。返回它只会让
-                // 续接时的 create_pty 直接失败、pane 变 error —— 不如当作查不到，
-                // 让前端回落 pane 自己的 cwd。
-                if std::path::Path::new(&cwd).is_dir() {
-                    return Some(cwd);
-                }
+        let bucket = entry.file_name().to_string_lossy().into_owned();
+        let Ok(file) = fs::File::open(&candidate) else {
+            continue;
+        };
+        let lines = BufReader::new(file).lines().map_while(Result::ok);
+        if let Some(cwd) = session_cwd_for_bucket(lines, &bucket) {
+            // 目录可能已经不在了（worktree 被移除、项目搬家）。返回它只会让
+            // 续接时的 create_pty 直接失败、pane 变 error —— 不如当作查不到，
+            // 让前端回落 pane 自己的 cwd。
+            if Path::new(&cwd).is_dir() {
+                return Some(cwd);
             }
         }
     }
     None
+}
+
+/// 记录里第一个「编码后就是所在桶名(含大小写 / 尾部 `-` 变体)」的 cwd;一个都对不上
+/// 回落首个 cwd(与改动前的口径一致)。
+///
+/// 普通会话第一条带 cwd 的记录就命中、立即返回;只有搬过桶的会话才往后读到搬家点
+/// (只解析含 `"cwd"` 的行)。调用方只在续接 / fork 前、后台线程上调。
+fn session_cwd_for_bucket(
+    lines: impl IntoIterator<Item = String>,
+    bucket: &str,
+) -> Option<String> {
+    let mut first: Option<String> = None;
+    for line in lines {
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        let Some(cwd) = extract_session_cwd(&line) else {
+            continue;
+        };
+        if is_encoded_variant(bucket, &encode_project_path(&cwd)) {
+            return Some(cwd);
+        }
+        first.get_or_insert(cwd);
+    }
+    first
 }
 
 /// cwd 比较用的路径语义。Claude/Codex 的会话文件里记录的是运行时 cwd,
@@ -345,6 +375,75 @@ pub fn find_claude_session_file_any_bucket_in(
         .flatten()
         .map(|entry| entry.path().join(&target))
         .find(|candidate| candidate.is_file())
+}
+
+/// Claude Code 把 git worktree 建在 `<项目根>/.claude/worktrees/<名>` 下,对应的桶名是
+/// 「项目编码名 + `--claude-worktrees-` + 名」。
+const CLAUDE_WORKTREE_BUCKET_INFIX: &str = "--claude-worktrees-";
+
+/// 项目的 Claude worktree 桶(`<编码项目路径>--claude-worktrees-*`,大小写不敏感)。
+///
+/// 会话中途 `EnterWorktree` 后,Claude Code 把 transcript 整份搬进 worktree 路径对应的桶
+/// (记录里多出 `type=relocated` / `worktree-state` 行,原桶不留文件);这些桶不是
+/// [`find_claude_project_dirs_in`] 认的编码名变体。**桶里可能还有直接起在 worktree 里的
+/// 会话**,调用方按用途自己决定收不收(会话列表只收「起于项目根」的,见
+/// [`claude_session_started_in`])。只按目录名匹配、不读文件。
+pub(crate) fn find_claude_worktree_dirs_in(projects_dir: &Path, project_path: &str) -> Vec<PathBuf> {
+    let prefix = format!(
+        "{}{CLAUDE_WORKTREE_BUCKET_INFIX}",
+        encode_project_path(project_path)
+    )
+    .to_lowercase();
+    let Ok(entries) = fs::read_dir(projects_dir) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_lowercase)
+                    .is_some_and(|name| name.len() > prefix.len() && name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// Windows 宿主视角的 [`find_claude_worktree_dirs_in`]。
+pub fn find_claude_worktree_dirs(project_path: &str) -> Vec<PathBuf> {
+    claude_projects_dir()
+        .map(|dir| find_claude_worktree_dirs_in(&dir, project_path))
+        .unwrap_or_default()
+}
+
+/// 会话是否起于 `normalized_project`(记录里首个 cwd,读前 50 行)。
+/// 用于从 worktree 桶里挑出「起于项目根、后来被搬进 worktree 桶」的会话。
+fn claude_session_started_in(path: &Path, normalized_project: &str, style: PathStyle) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let head: Vec<String> = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .take(50)
+        .collect();
+    extract_session_cwd(&head.join("\n"))
+        .is_some_and(|cwd| style.normalize(&cwd) == normalized_project)
+}
+
+/// 会话文件是否就在 `cwd` 对应的桶里 —— `claude --resume` 只认这个桶。
+/// 会话中途进过 git worktree 时,hook 记下的启动目录已不是它所在的桶。
+pub fn claude_session_in_cwd_bucket(cwd: &str, session_id: &str) -> bool {
+    if !session_id_path_safe(session_id) {
+        return false;
+    }
+    claude_projects_dir().is_some_and(|dir| {
+        dir.join(encode_project_path(cwd))
+            .join(format!("{session_id}.jsonl"))
+            .is_file()
+    })
 }
 
 /// Windows 宿主视角:查找项目路径对应的所有 Claude 项目目录
@@ -475,31 +574,28 @@ fn get_claude_sessions_in(
         return vec![];
     }
     let project_dirs = find_claude_project_dirs_in(&projects_dir, project_path, style);
-    if project_dirs.is_empty() {
+    let worktree_dirs = find_claude_worktree_dirs_in(&projects_dir, project_path);
+    if project_dirs.is_empty() && worktree_dirs.is_empty() {
         return vec![];
     }
 
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
+    collect_claude_jsonl(&project_dirs, &mut seen_ids, &mut paths);
 
-    for dir in &project_dirs {
-        let entries = match fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                let id = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                if seen_ids.insert(id) {
-                    paths.push(path);
-                }
-            }
-        }
+    // 会话中途进了 git worktree:transcript 被整份搬进 worktree 路径的桶。只收「起于本项目
+    // 根」的(首个 cwd 等于项目);直接起在 worktree 里的会话与起于子目录的会话同口径,不列。
+    // 先按 mtime 截断再读头,worktree 桶里文件再多也只读这么多个。
+    if !worktree_dirs.is_empty() {
+        let mut moved = Vec::new();
+        collect_claude_jsonl(&worktree_dirs, &mut seen_ids, &mut moved);
+        sort_newest_session_paths(&mut moved, max_files);
+        let normalized_project = style.normalize(project_path);
+        paths.extend(
+            moved
+                .into_iter()
+                .filter(|p| claude_session_started_in(p, &normalized_project, style)),
+        );
     }
 
     sort_newest_session_paths(&mut paths, max_files);
@@ -530,6 +626,33 @@ fn get_claude_sessions_in(
     }
 
     sessions
+}
+
+/// 把 `dirs` 下的 `*.jsonl` 按会话 id(文件名)去重收进 `out`。
+fn collect_claude_jsonl(
+    dirs: &[PathBuf],
+    seen_ids: &mut std::collections::HashSet<String>,
+    out: &mut Vec<PathBuf>,
+) {
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if seen_ids.insert(id) {
+                out.push(path);
+            }
+        }
+    }
 }
 
 /// Windows 宿主视角的 Claude 会话扫描
@@ -1092,10 +1215,12 @@ fn read_claude_session_content(
     session_id: &str,
     project_path: &str,
 ) -> Result<Vec<AiSessionMessage>, String> {
-    let project_dirs = find_claude_project_dirs(project_path);
+    let mut dirs = find_claude_project_dirs(project_path);
+    // 列表里收了被搬进 worktree 桶的会话(见 `get_claude_sessions_in`),读正文同样要找得到
+    dirs.extend(find_claude_worktree_dirs(project_path));
     let filename = format!("{}.jsonl", session_id);
 
-    let path = project_dirs
+    let path = dirs
         .iter()
         .map(|dir| dir.join(&filename))
         .find(|p| p.exists())
@@ -1113,7 +1238,10 @@ fn read_wsl_claude_session_content(
     let filename = format!("{}.jsonl", session_id);
     for home in wsl_candidate_homes(distro) {
         let projects_dir = home.join(".claude").join("projects");
-        for dir in find_claude_project_dirs_in(&projects_dir, unix_cwd, PathStyle::Unix) {
+        let dirs = find_claude_project_dirs_in(&projects_dir, unix_cwd, PathStyle::Unix)
+            .into_iter()
+            .chain(find_claude_worktree_dirs_in(&projects_dir, unix_cwd));
+        for dir in dirs {
             let path = dir.join(&filename);
             if path.exists() {
                 return read_claude_messages_from_file(&path);
@@ -1422,6 +1550,170 @@ mod tests {
         );
 
         fs::remove_dir_all(&projects).ok();
+    }
+
+    /// 一个临时 home:真实存在的项目目录与它的 worktree 目录(反查 cwd 有 `is_dir` 预检),
+    /// 以及按它们的**真实路径**编码出来的 Claude 桶。
+    struct WorktreeFixture {
+        home: PathBuf,
+        projects: PathBuf,
+        project: String,
+        worktree: String,
+        project_bucket: PathBuf,
+        worktree_bucket: PathBuf,
+    }
+
+    impl WorktreeFixture {
+        fn new(tag: &str) -> Self {
+            let home = std::env::temp_dir().join(format!(
+                "mini-term-wt-{tag}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let project_dir = home.join("proj");
+            let worktree_dir = project_dir.join(".claude").join("worktrees").join("wt");
+            fs::create_dir_all(&worktree_dir).unwrap();
+            let project = project_dir.to_string_lossy().into_owned();
+            let worktree = worktree_dir.to_string_lossy().into_owned();
+            let projects = home.join(".claude").join("projects");
+            let project_bucket = projects.join(encode_project_path(&project));
+            let worktree_bucket = projects.join(encode_project_path(&worktree));
+            fs::create_dir_all(&project_bucket).unwrap();
+            fs::create_dir_all(&worktree_bucket).unwrap();
+            Self {
+                home,
+                projects,
+                project,
+                worktree,
+                project_bucket,
+                worktree_bucket,
+            }
+        }
+
+        /// 一条 Claude 会话:先在 `start_cwd` 说一句话;`moved_to` 有值时模拟中途
+        /// EnterWorktree(relocated 行 + 之后的记录 cwd 换成 worktree 路径)。
+        fn session(&self, bucket: &Path, id: &str, start_cwd: &str, moved_to: Option<&str>) {
+            let q = |s: &str| serde_json::to_string(s).unwrap();
+            let mut lines = vec![
+                format!(r#"{{"type":"permission-mode","sessionId":{}}}"#, q(id)),
+                format!(
+                    r#"{{"type":"user","cwd":{},"sessionId":{},"timestamp":"2026-12-03T13:00:00Z","message":{{"role":"user","content":"hello {id}"}}}}"#,
+                    q(start_cwd),
+                    q(id)
+                ),
+            ];
+            if let Some(wt) = moved_to {
+                lines.push(format!(
+                    r#"{{"type":"relocated","sessionId":{},"relocatedCwd":{}}}"#,
+                    q(id),
+                    q(wt)
+                ));
+                lines.push(format!(
+                    r#"{{"type":"user","cwd":{},"sessionId":{},"message":{{"role":"user","content":"later"}}}}"#,
+                    q(wt),
+                    q(id)
+                ));
+            }
+            fs::write(bucket.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
+        }
+    }
+
+    impl Drop for WorktreeFixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.home).ok();
+        }
+    }
+
+    #[test]
+    fn worktree_桶按编码名前缀认_不误认兄弟项目() {
+        let fx = WorktreeFixture::new("dirs");
+        // 兄弟项目(编码名前缀相同但不是 worktree)与项目桶本身都不算
+        let sibling = fx
+            .projects
+            .join(format!("{}-other", encode_project_path(&fx.project)));
+        fs::create_dir_all(&sibling).unwrap();
+        // 大小写不同的 worktree 桶也认(Windows 盘符 / 目录大小写)
+        let upper = fx.projects.join(
+            format!("{}--claude-worktrees-Second", encode_project_path(&fx.project)).to_uppercase(),
+        );
+        fs::create_dir_all(&upper).unwrap();
+
+        let mut dirs = find_claude_worktree_dirs_in(&fx.projects, &fx.project);
+        dirs.sort();
+        let mut expected = vec![fx.worktree_bucket.clone(), upper];
+        expected.sort();
+        assert_eq!(dirs, expected);
+        assert!(find_claude_worktree_dirs_in(&fx.projects.join("nope"), &fx.project).is_empty());
+    }
+
+    #[test]
+    fn 会话列表收录中途搬进_worktree_桶的会话() {
+        let fx = WorktreeFixture::new("list");
+        fx.session(&fx.project_bucket, "stay", &fx.project, None);
+        fx.session(&fx.worktree_bucket, "moved", &fx.project, Some(&fx.worktree));
+        // 直接起在 worktree 里的会话:与起于子目录的会话同口径,不进项目列表
+        fx.session(&fx.worktree_bucket, "native", &fx.worktree, None);
+
+        let mut ids: Vec<String> =
+            get_claude_sessions_in(&fx.home, &fx.project, PathStyle::Windows, 50, None)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["moved".to_string(), "stay".to_string()]);
+
+        // 项目桶整个不存在(所有会话都被搬走了)时照样列得出来
+        fs::remove_dir_all(&fx.project_bucket).unwrap();
+        let ids: Vec<String> =
+            get_claude_sessions_in(&fx.home, &fx.project, PathStyle::Windows, 50, None)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+        assert_eq!(ids, vec!["moved".to_string()]);
+    }
+
+    #[test]
+    fn 续接反查返回会话文件所在桶对应的目录() {
+        let fx = WorktreeFixture::new("lookup");
+        fx.session(&fx.project_bucket, "stay", &fx.project, None);
+        fx.session(&fx.worktree_bucket, "moved", &fx.project, Some(&fx.worktree));
+
+        assert_eq!(
+            lookup_claude_session_cwd_in(&fx.projects, "stay").as_deref(),
+            Some(fx.project.as_str())
+        );
+        // 搬进 worktree 桶的会话:首个 cwd 是项目根,但 `--resume` 得在 worktree 目录里跑
+        assert_eq!(
+            lookup_claude_session_cwd_in(&fx.projects, "moved").as_deref(),
+            Some(fx.worktree.as_str())
+        );
+        assert!(lookup_claude_session_cwd_in(&fx.projects, "absent").is_none());
+    }
+
+    #[test]
+    fn 桶名对不上任何_cwd_时回落首个_cwd() {
+        let lines = [
+            r#"{"type":"summary"}"#,
+            r#"{"cwd":"D:\\a","type":"user"}"#,
+            r#"{"cwd":"D:\\b","type":"user"}"#,
+        ]
+        .map(String::from);
+        assert_eq!(
+            session_cwd_for_bucket(lines.clone(), "D--b").as_deref(),
+            Some("D:\\b")
+        );
+        // 大小写 / 尾部 `-` 变体同样算对上
+        assert_eq!(
+            session_cwd_for_bucket(lines.clone(), "d--B--").as_deref(),
+            Some("D:\\b")
+        );
+        assert_eq!(
+            session_cwd_for_bucket(lines.clone(), "D--zzz").as_deref(),
+            Some("D:\\a")
+        );
+        assert_eq!(session_cwd_for_bucket([String::new()], "D--a"), None);
     }
 
     // ---- 会话文件排序 ----

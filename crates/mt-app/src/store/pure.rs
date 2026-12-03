@@ -503,24 +503,41 @@ pub fn resolve_auto_resume_command(
 // 拆分前是模块私有;现在调用点(`store::panes::hydrate_project`)是兄弟模块,
 // 升到 `pub(super)`。
 pub(super) fn resolve_resume_cwd(session: &AiSessionRef) -> Option<String> {
-    resolve_resume_cwd_with(session, mt_ai::sessions::lookup_ai_session_cwd)
+    resolve_resume_cwd_with(
+        session,
+        mt_ai::sessions::claude_session_in_cwd_bucket,
+        mt_ai::sessions::lookup_ai_session_cwd,
+    )
 }
 
-/// [`resolve_resume_cwd`] 的可注入版本:`lookup` 是「按会话 id 翻 jsonl」那一步。
-/// 单测换成计数桩,证明非 claude 系根本不去翻盘。
+/// [`resolve_resume_cwd`] 的可注入版本:`in_bucket` 是「会话文件在不在这个目录的桶里」,
+/// `lookup` 是「按会话 id 翻 jsonl」那一步。单测换成计数桩,证明非 claude 系根本不去翻盘。
 fn resolve_resume_cwd_with(
     session: &AiSessionRef,
+    in_bucket: impl FnOnce(&str, &str) -> bool,
     lookup: impl FnOnce(String) -> Option<String>,
 ) -> Option<String> {
-    if let Some(cwd) = session.cwd.as_deref() {
-        return Path::new(cwd).is_dir().then(|| cwd.to_string());
-    }
     // 只有 claude 系(含缺省 agent)能按 id 反查:codex 不按目录分桶;omp / pi / grok
     // 按目录分桶但没有反查手段 —— 都不去 `~/.claude/projects` 里翻(那里只会有
     // claude 的桶)。口径见 `mt_ai::CwdBucket`
-    if !mt_ai::AgentKind::from_session_agent(session.agent.as_deref())
-        .is_some_and(|k| k.looks_up_session_cwd())
-    {
+    let looks_up = mt_ai::AgentKind::from_session_agent(session.agent.as_deref())
+        .is_some_and(|k| k.looks_up_session_cwd());
+    if let Some(cwd) = session.cwd.as_deref() {
+        if !Path::new(cwd).is_dir() {
+            return None;
+        }
+        // 会话中途进过 git worktree:Claude Code 把 transcript 整份搬进了 worktree 路径的桶,
+        // hook 在 SessionStart 记下的启动目录已不是它所在的桶,在那儿 `--resume` 会报
+        // `No conversation found`。桶里没有就按 id 反查(查不到仍用记录的目录)。
+        if looks_up
+            && !in_bucket(cwd, &session.session_id)
+            && let Some(found) = lookup(session.session_id.clone())
+        {
+            return Some(found);
+        }
+        return Some(cwd.to_string());
+    }
+    if !looks_up {
         return None;
     }
     lookup(session.session_id.clone())
@@ -1409,12 +1426,20 @@ mod tests {
             calls.set(calls.get() + 1);
             Some("D:/from-jsonl".to_string())
         };
+        let in_bucket = |_: &str, _: &str| true;
         for agent in ["codex", "omp", "pi", "grok", "agy", "opencode", "gemini"] {
-            let s = session(Some(agent), "rollout_9");
+            let mut s = session(Some(agent), "rollout_9");
             assert_eq!(
-                decide_resume_cwd(None, &s, |s| resolve_resume_cwd_with(s, lookup)),
+                decide_resume_cwd(None, &s, |s| resolve_resume_cwd_with(s, in_bucket, lookup)),
                 (None, None),
                 "{agent} 不该反查"
+            );
+            // 带着 cwd 也不查桶(桶是 claude 的概念)
+            let tmp = std::env::temp_dir().to_string_lossy().to_string();
+            s.cwd = Some(tmp.clone());
+            assert_eq!(
+                resolve_resume_cwd_with(&s, |_, _| panic!("{agent} 不该查桶"), lookup),
+                Some(tmp)
             );
         }
         assert_eq!(calls.get(), 0, "非 claude 系一次都不许翻盘");
@@ -1423,21 +1448,43 @@ mod tests {
         for agent in [Some("claude"), None, Some("claude-code")] {
             let s = session(agent, "abc-123");
             assert_eq!(
-                decide_resume_cwd(None, &s, |s| resolve_resume_cwd_with(s, lookup)).0,
+                decide_resume_cwd(None, &s, |s| resolve_resume_cwd_with(s, in_bucket, lookup)).0,
                 Some("D:/from-jsonl".into())
             );
         }
         assert_eq!(calls.get(), 3);
 
-        // 记录里带着在盘上的 cwd:直接用,不反查
+        // 记录里带着在盘上的 cwd、会话也确实在那个桶里:直接用,不反查
         let tmp = std::env::temp_dir().to_string_lossy().to_string();
         let mut s = session(Some("claude"), "abc-123");
         s.cwd = Some(tmp.clone());
         assert_eq!(
-            decide_resume_cwd(None, &s, |s| resolve_resume_cwd_with(s, lookup)),
+            decide_resume_cwd(None, &s, |s| resolve_resume_cwd_with(s, in_bucket, lookup)),
             (Some(tmp.clone()), Some(tmp))
         );
         assert_eq!(calls.get(), 3);
+    }
+
+    /// 会话中途进过 git worktree:hook 记下的启动目录桶里已经没有这个会话(被搬进了
+    /// worktree 路径的桶)→ 以按 id 反查到的目录为准;反查不到仍用记录的目录。
+    #[test]
+    fn 续接启动目录_会话被搬进_worktree_桶时以反查为准() {
+        let tmp = std::env::temp_dir().to_string_lossy().to_string();
+        let mut s = session(Some("claude"), "abc-123");
+        s.cwd = Some(tmp.clone());
+
+        let moved = resolve_resume_cwd_with(
+            &s,
+            |cwd, id| {
+                assert_eq!((cwd, id), (tmp.as_str(), "abc-123"));
+                false
+            },
+            |_| Some("D:/proj/.claude/worktrees/wt".to_string()),
+        );
+        assert_eq!(moved.as_deref(), Some("D:/proj/.claude/worktrees/wt"));
+
+        let not_found = resolve_resume_cwd_with(&s, |_, _| false, |_| None);
+        assert_eq!(not_found, Some(tmp));
     }
 
     /// 写回只认同一个会话,值没变不算改动。

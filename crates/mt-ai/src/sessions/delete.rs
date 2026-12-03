@@ -47,8 +47,8 @@ use super::omp::{
     PiFlavor, SessionProject, read_session_header, session_dirs, shared_sessions_root,
 };
 use super::{
-    PathStyle, derive_wsl_target, find_claude_project_dirs_in, home_dir, invalidate_session_cache,
-    session_id_path_safe, wsl_candidate_homes,
+    PathStyle, derive_wsl_target, find_claude_project_dirs_in, find_claude_worktree_dirs_in,
+    home_dir, invalidate_session_cache, session_id_path_safe, wsl_candidate_homes,
 };
 
 /// 多近的写入算「可能还有 AI 在用」。只用来提示:hook 没开时拿不到 pane 上的会话
@@ -330,7 +330,11 @@ fn claude_targets(
 ) -> Result<Vec<SessionDeleteTarget>, SessionDeleteError> {
     let root = home.join(".claude").join("projects");
     let mut targets = Vec::new();
-    for dir in find_claude_project_dirs_in(&root, project_path, style) {
+    // 列表里收了中途进 worktree、被搬进 worktree 桶的会话,删除也要找得到它
+    let dirs = find_claude_project_dirs_in(&root, project_path, style)
+        .into_iter()
+        .chain(find_claude_worktree_dirs_in(&root, project_path));
+    for dir in dirs {
         let transcript = dir.join(format!("{session_id}.jsonl"));
         if entry_exists(&transcript) {
             targets.push(checked_target(&root, transcript, false, None)?);

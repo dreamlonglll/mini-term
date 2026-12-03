@@ -13,8 +13,18 @@ use super::codex::{
 };
 use super::{
     MAX_CODEX_SESSION_FILES_TO_SCAN, PathStyle, claude_session_info_from_lines,
-    find_claude_project_dirs_in, home_dir, session_id_path_safe, sort_newest_session_paths,
+    find_claude_project_dirs_in, find_claude_worktree_dirs_in, home_dir, session_id_path_safe,
+    sort_newest_session_paths,
 };
+
+/// 项目桶 + 项目的 worktree 桶(会话中途进 worktree 会被整份搬过去,见
+/// `find_claude_worktree_dirs_in`)。边只按 id 挂到列表里的会话上,worktree 桶里
+/// 不属于本项目列表的会话即便产生了边也挂不上节点,不必在这里过滤。
+fn claude_lineage_dirs(projects_dir: &Path, project_path: &str) -> Vec<PathBuf> {
+    let mut dirs = find_claude_project_dirs_in(projects_dir, project_path, PathStyle::Windows);
+    dirs.extend(find_claude_worktree_dirs_in(projects_dir, project_path));
+    dirs
+}
 
 /// Claude 分支会话的复制行从文件头就带 forkedFrom（首行即含），普通会话则整
 /// 个文件都没有；前部可能垫着若干 summary/meta 行，因此扫头部一段而非只看首行。
@@ -268,7 +278,7 @@ pub(super) fn scan_claude_lineage(project_path: &str) -> Vec<LineageEdge> {
     if !projects_dir.exists() {
         return vec![];
     }
-    let dirs = find_claude_project_dirs_in(&projects_dir, project_path, PathStyle::Windows);
+    let dirs = claude_lineage_dirs(&projects_dir, project_path);
     let mut edges = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for dir in &dirs {
@@ -411,7 +421,7 @@ fn enrich_bookkept_edges(
         .map(|h| {
             let pd = h.join(".claude").join("projects");
             if pd.exists() {
-                find_claude_project_dirs_in(&pd, project_path, PathStyle::Windows)
+                claude_lineage_dirs(&pd, project_path)
             } else {
                 vec![]
             }

@@ -739,9 +739,15 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 }
 
 /// 项目的最新 Claude 会话文件(Windows 宿主来源)。
+///
+/// 连项目的 worktree 桶一起看:会话中途进了 git worktree 后 transcript 被整份搬过去,
+/// 只看项目桶,无 hook 的启发式镜像就停在搬家前、再也找不到它。
 fn newest_claude_file(project_path: &str) -> Option<(PathBuf, SystemTime)> {
     let mut newest: Option<(PathBuf, SystemTime)> = None;
-    for dir in ai_sessions::find_claude_project_dirs(project_path) {
+    let dirs = ai_sessions::find_claude_project_dirs(project_path)
+        .into_iter()
+        .chain(ai_sessions::find_claude_worktree_dirs(project_path));
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
