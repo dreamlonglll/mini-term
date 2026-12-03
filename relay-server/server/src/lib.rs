@@ -886,6 +886,7 @@ fn handle_desktop_message(
             supports_terminal_view,
             supports_input_assist,
             supports_attachments,
+            supports_question_batch,
         } => {
             if let Some(mobile) = inner
                 .rooms
@@ -899,6 +900,7 @@ fn handle_desktop_message(
                     supports_terminal_view,
                     supports_input_assist,
                     supports_attachments,
+                    supports_question_batch,
                 });
             }
         }
@@ -1598,6 +1600,27 @@ fn handle_mobile_message(
                 })
             } else {
                 reject_command_offline(room, "answer question", pane_id, command_id);
+                None
+            }
+        }
+        // 整组批量作答 agent 提问:与点选作答同通道,桌面端离线即拒
+        MobileToRelay::AnswerQuestionBatch {
+            pane_id,
+            command_id,
+            seq,
+            question_id,
+            answers,
+        } => {
+            if room.desktop.is_some() {
+                Some(RelayToDesktop::AnswerQuestionBatch {
+                    pane_id,
+                    command_id,
+                    seq,
+                    question_id,
+                    answers,
+                })
+            } else {
+                reject_command_offline(room, "answer question batch", pane_id, command_id);
                 None
             }
         }

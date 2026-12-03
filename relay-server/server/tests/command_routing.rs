@@ -235,6 +235,77 @@ async fn answer_question_routes_and_rejects_when_offline() {
 }
 
 #[tokio::test]
+async fn answer_question_batch_routes_and_rejects_when_offline() {
+    use mt_relay_protocol::QuestionAnswerItem;
+
+    let addr = spawn_relay().await;
+    let mut desktop = desktop_handshake(addr).await;
+    let mut mobile = paired_mobile(addr, &mut desktop).await;
+
+    let answers = vec![
+        QuestionAnswerItem {
+            option_indices: vec![1],
+            custom_text: None,
+        },
+        QuestionAnswerItem {
+            option_indices: vec![0, 2],
+            custom_text: None,
+        },
+    ];
+    send_json(
+        &mut mobile,
+        &MobileToRelay::AnswerQuestionBatch {
+            pane_id: "pane-1".into(),
+            command_id: "batch-1".into(),
+            seq: 8,
+            question_id: "agy:5:0".into(),
+            answers: answers.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::AnswerQuestionBatch {
+            pane_id: "pane-1".into(),
+            command_id: "batch-1".into(),
+            seq: 8,
+            question_id: "agy:5:0".into(),
+            answers: answers.clone(),
+        })
+    );
+
+    desktop.close(None).await.unwrap();
+    drop(desktop);
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::Presence {
+            desktop_online: false,
+            desktop_name: None,
+        })
+    );
+    send_json(
+        &mut mobile,
+        &MobileToRelay::AnswerQuestionBatch {
+            pane_id: "pane-1".into(),
+            command_id: "batch-2".into(),
+            seq: 8,
+            question_id: "agy:5:0".into(),
+            answers,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::CommandReceipt {
+            pane_id: "pane-1".into(),
+            command_id: "batch-2".into(),
+            ok: false,
+            reason: Some(CommandFailReason::DesktopOffline),
+        })
+    );
+}
+
+#[tokio::test]
 async fn desktop_offline_rejects_command_immediately() {
     let addr = spawn_relay().await;
     // 先配对(需要桌面端在线),然后桌面端下线

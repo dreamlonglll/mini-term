@@ -145,6 +145,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
+  Uint32List dco_decode_list_prim_u_32_strict(dynamic raw);
+
+  @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
@@ -177,6 +180,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<UiProjectFile> dco_decode_list_ui_project_file(dynamic raw);
+
+  @protected
+  List<UiQuestionAnswerItem> dco_decode_list_ui_question_answer_item(
+    dynamic raw,
+  );
 
   @protected
   List<UiQuestionItem> dco_decode_list_ui_question_item(dynamic raw);
@@ -364,6 +372,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiProjectFile dco_decode_ui_project_file(dynamic raw);
+
+  @protected
+  UiQuestionAnswerItem dco_decode_ui_question_answer_item(dynamic raw);
 
   @protected
   UiQuestionItem dco_decode_ui_question_item(dynamic raw);
@@ -562,6 +573,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
+  Uint32List sse_decode_list_prim_u_32_strict(SseDeserializer deserializer);
+
+  @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
@@ -604,6 +618,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<UiProjectFile> sse_decode_list_ui_project_file(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UiQuestionAnswerItem> sse_decode_list_ui_question_answer_item(
     SseDeserializer deserializer,
   );
 
@@ -839,6 +858,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiProjectFile sse_decode_ui_project_file(SseDeserializer deserializer);
 
   @protected
+  UiQuestionAnswerItem sse_decode_ui_question_answer_item(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiQuestionItem sse_decode_ui_question_item(SseDeserializer deserializer);
 
   @protected
@@ -1070,6 +1094,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_prim_u_32_strict(
+    Uint32List self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
     SseSerializer serializer,
@@ -1129,6 +1159,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_ui_project_file(
     List<UiProjectFile> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_question_answer_item(
+    List<UiQuestionAnswerItem> self,
     SseSerializer serializer,
   );
 
@@ -1416,6 +1452,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ui_project_file(UiProjectFile self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_question_answer_item(
+    UiQuestionAnswerItem self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_ui_question_item(

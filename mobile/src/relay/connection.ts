@@ -365,6 +365,7 @@ function connect(auth: {
         const supportsTerminalView = msg.supportsTerminalView === true;
         const supportsInputAssist = msg.supportsInputAssist === true;
         const supportsAttachments = msg.supportsAttachments === true;
+        const supportsQuestionBatch = msg.supportsQuestionBatch === true;
         useRelayStore.setState((prev) => ({
           projects: msg.projects,
           launchers: msg.launchers ?? [],
@@ -372,6 +373,7 @@ function connect(auth: {
           supportsTerminalView,
           supportsInputAssist,
           supportsAttachments,
+          supportsQuestionBatch,
           // 旧桌面端不支持历史:避免停在不可用的历史 tab
           homeTab: supportsHistory ? prev.homeTab : 'active',
           // 若重连到了不支持终端视图的旧桌面端，自动回退回对话视图

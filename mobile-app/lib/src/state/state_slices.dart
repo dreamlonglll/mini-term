@@ -27,6 +27,7 @@ bool homeSliceChanged(UiState prev, UiState next) {
       prev.supportsTerminalView != next.supportsTerminalView ||
       prev.supportsInputAssist != next.supportsInputAssist ||
       prev.supportsAttachments != next.supportsAttachments ||
+      prev.supportsQuestionBatch != next.supportsQuestionBatch ||
       prev.starting != next.starting ||
       prev.startError != next.startError ||
       !listEquals(prev.savedDesktops, next.savedDesktops) ||

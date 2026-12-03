@@ -190,6 +190,7 @@ mod tests {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
             projects: Vec::new(),
             launchers: Vec::new(),
             mirror,

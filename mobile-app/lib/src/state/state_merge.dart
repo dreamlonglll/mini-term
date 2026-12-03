@@ -110,6 +110,7 @@ UiState _stateWith(
     supportsTerminalView: s.supportsTerminalView,
     supportsInputAssist: s.supportsInputAssist,
     supportsAttachments: s.supportsAttachments,
+    supportsQuestionBatch: s.supportsQuestionBatch,
     projects: s.projects,
     launchers: s.launchers,
     mirror: mirror,

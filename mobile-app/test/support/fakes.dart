@@ -318,6 +318,7 @@ UiState connectedState({
     supportsTerminalView: false,
     supportsInputAssist: true,
     supportsAttachments: true,
+    supportsQuestionBatch: true,
     projects: [
       UiProject(
         projectId: 'p1',

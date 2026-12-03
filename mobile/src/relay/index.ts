@@ -34,6 +34,7 @@ export {
 export { sendToRelay } from './transport';
 export {
   answerQuestion,
+  answerQuestionBatch,
   clearCommandReceipt,
   closeMirror,
   loadOlderMirror,

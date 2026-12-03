@@ -345,13 +345,40 @@ class AppStrings {
   String get questionAnswered => isZh ? '已作答' : 'Answered';
   String get questionHandled => isZh ? '已处理' : 'Handled';
   String get questionExpired => isZh ? '该提问已在桌面端处理' : 'Already handled on desktop';
+  String get questionSingleTag => isZh ? '单选' : 'Single';
+  String get questionMultiTag => isZh ? '多选' : 'Multi';
+  String get questionCustomPlaceholder =>
+      isZh ? '输入自定义回答…' : 'Type a custom answer…';
+  String get questionCustomRequired =>
+      isZh ? '请填写自定义回答' : 'Enter your custom answer to submit';
+  String get questionCustomLegacyBlocked =>
+      isZh ? '该题的自定义项请到终端作答' : 'Answer this custom option in Terminal';
+  String get questionCustomLegacyHint => isZh
+      ? '当前桌面/中转版本不支持在卡片里填写该题的自定义回答，请回到桌面终端作答，或更新桌面端/中转'
+      : "This desktop/relay version can't take a custom answer for this question here — answer it on desktop, or update desktop/relay";
+  String get questionCustomLegacyTerminalHint => isZh
+      ? '该题的自定义项请到终端视图作答，或更新桌面端/中转'
+      : "Answer this question's custom option in Terminal view, or update desktop/relay";
+  String get questionSubmitSingle => isZh ? '提交回答' : 'Submit answer';
+  String questionSubmitAll(int total) =>
+      isZh ? '提交全部 $total 题回答' : 'Submit all $total answers';
+  String get questionSelectHint => isZh ? '请先选择一个选项' : 'Select an option to submit';
+  String questionRemainingHint(int answered, int total) => isZh
+      ? '已完成 $answered/$total 题，选齐后可提交'
+      : '$answered/$total answered — select remaining to submit';
+  String get questionSubmitting => isZh ? '正在提交…' : 'Submitting…';
+  String get questionWaitingConfirm => isZh ? '已提交，等待确认…' : 'Submitted, waiting…';
+  String questionProgressBadge(int answered, int total) =>
+      isZh ? '已选 $answered/$total' : '$answered/$total';
+  String get questionTerminalShortcut => isZh ? '终端' : 'Terminal';
   String get questionMultiSelectHint =>
-      isZh ? '多选题请回到桌面终端作答' : 'Multi-select questions must be answered on desktop';
+      isZh ? '当前桌面/中转版本暂不支持多选直提交，请回到桌面终端作答' : 'Multi-select requires updating desktop/relay or answering on desktop';
   String get interruptedLabel => isZh ? '已打断' : 'Interrupted';
 
   String get activityWorking => isZh ? 'AI 工作中' : 'AI working';
   String get activityAttention => isZh ? '等待你的处理' : 'Waiting for your input';
-  String get activityAnswerAbove => isZh ? '请点选上方提问卡片作答' : 'Tap an option in the question card above';
+  String get activityAnswerAbove =>
+      isZh ? '请在上方提问卡片选择并提交作答' : 'Select and submit your answer in the card above';
 
   String toolsSummary(int count) => isZh ? '工具调用 $count 次' : '$count tool calls';
   String toolsLatest(String label) => isZh ? '最近：$label' : 'Latest: $label';

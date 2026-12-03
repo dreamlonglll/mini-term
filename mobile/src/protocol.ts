@@ -99,6 +99,17 @@ export interface MobileResumeAiSession {
   sessionId: string;
 }
 
+/** 整组作答里的一道题(镜像 Rust 侧 `QuestionAnswerItem`) */
+export interface QuestionAnswerItem {
+  /** 单选题长度 1(选兜底项即尾项下标);多选题 1 个或多个下标 */
+  optionIndices: number[];
+  /**
+   * 选中会进输入态的兜底项(Other / Other (type your own) / Type your answer here)时必填的
+   * 自定义回答;Codex 的「None of the above」是普通选项,不带
+   */
+  customText?: string;
+}
+
 /**
  * 点选作答 agent 的提问:按镜像消息 seq + 提问身份(questionId)定位提问卡片,
  * 按题序+选项下标选择。桌面端校验该提问仍挂起后向 PTY 注入按键;回执复用
@@ -113,6 +124,16 @@ export interface MobileAnswerQuestion {
   questionId: string;
   questionIndex: number;
   optionIndex: number;
+}
+
+/** 整组批量作答 agent 提问(本地草稿表单统一提交,支持单选/多选/Other 自定义文本) */
+export interface MobileAnswerQuestionBatch {
+  type: 'answerQuestionBatch';
+  paneId: string;
+  commandId: string;
+  seq: number;
+  questionId: string;
+  answers: QuestionAnswerItem[];
 }
 
 /** 移动端可在终端视图下发送的应急特殊按键白名单 */
@@ -212,6 +233,7 @@ export type MobileToRelay =
   | MobileRequestMirrorHistory
   | MobileCommandMsg
   | MobileAnswerQuestion
+  | MobileAnswerQuestionBatch
   | MobileRenamePane
   | MobileStartAiSession
   | MobileRequestSessionHistory
@@ -310,6 +332,8 @@ export interface MobileSessionsSnapshot {
   supportsInputAssist?: boolean;
   /** 桌面端是否支持「输入框附件上传」(旧桌面端 / 旧中转缺省 false,缺省时不显示附件入口) */
   supportsAttachments?: boolean;
+  /** 桌面端是否支持「提问卡片整组批量作答(含多选与自定义文本)」(旧桌面端 / 旧中转缺省 false) */
+  supportsQuestionBatch?: boolean;
 }
 
 export interface MobileSessionsDelta {
@@ -333,7 +357,10 @@ export interface MirrorQuestionItem {
   /** 短标签(如「作答方式」);中转总会带上这个键,没有时为空串 */
   header: string;
   options: MirrorQuestionOption[];
-  /** 多选题:v1 只展示不可点选(中转总会带上这个键) */
+  /**
+   * 多选题(中转总会带上这个键):桌面端与中转都支持 `supportsQuestionBatch` 时可在卡片内勾选后
+   * 整组提交,否则回退到终端视图作答;多选题不追加自定义兜底项
+   */
   multiSelect: boolean;
 }
 

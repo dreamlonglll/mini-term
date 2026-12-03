@@ -381,6 +381,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
     required bool offline,
     required bool sending,
     required bool supportsTerminalView,
+    required bool supportsQuestionBatch,
   }) {
     final inputs = _ChatListInputs(
       rows: mirror.rows,
@@ -393,6 +394,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
       offline: offline,
       sending: sending,
       supportsTerminalView: supportsTerminalView,
+      supportsQuestionBatch: supportsQuestionBatch,
       lang: s.lang,
       colors: c,
       anchorKey: _anchorRowKey,
@@ -413,6 +415,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
       offline: offline,
       sending: sending,
       supportsTerminalView: supportsTerminalView,
+      supportsQuestionBatch: supportsQuestionBatch,
     );
     // 构建时可能刚立 / 换了锚点（_anchorRowKey 在构建中更新）：按构建后的锚点记忆，
     // 下一次同样的输入才能命中。
@@ -429,6 +432,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
     required bool offline,
     required bool sending,
     required bool supportsTerminalView,
+    required bool supportsQuestionBatch,
   }) {
     assert(() {
       MirrorScreen.debugChatListBuildCount++;
@@ -477,15 +481,14 @@ class _MirrorScreenState extends State<MirrorScreen> {
               canInteract: !mirror.closed && !linkDown && !offline,
               sending: sending,
               answeredProgress: mirror.answeredProgress[row.key] ?? 0,
+              supportsBatch: supportsQuestionBatch,
               onOpenTerminal: supportsTerminalView ? _switchToTerminal : null,
-              onSelectOption: (seq, qid, qi, oi) {
-                widget.controller.answerQuestion(
-                  seq: seq,
-                  questionId: qid,
-                  questionIndex: qi,
-                  optionIndex: oi,
-                );
-              },
+              onSubmitAnswers: (seq, qid, answers) =>
+                  widget.controller.answerQuestionBatch(
+                seq: seq,
+                questionId: qid,
+                answers: answers,
+              ),
             ),
         },
       );
@@ -752,6 +755,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
                             offline: offline,
                             sending: sending,
                             supportsTerminalView: st.supportsTerminalView,
+                            supportsQuestionBatch: st.supportsQuestionBatch,
                           ),
                         ),
                         // 上翻阅读历史时浮现的「回到底部」胶囊
@@ -1081,6 +1085,7 @@ class _ChatListInputs {
     required this.offline,
     required this.sending,
     required this.supportsTerminalView,
+    required this.supportsQuestionBatch,
     required this.lang,
     required this.colors,
     required this.anchorKey,
@@ -1100,6 +1105,7 @@ class _ChatListInputs {
   final bool offline;
   final bool sending;
   final bool supportsTerminalView;
+  final bool supportsQuestionBatch;
   final AppLang lang;
 
   /// 主题色板（亮 / 暗切换或主题动画插值时实例会变）。
@@ -1118,6 +1124,7 @@ class _ChatListInputs {
         offline: offline,
         sending: sending,
         supportsTerminalView: supportsTerminalView,
+        supportsQuestionBatch: supportsQuestionBatch,
         lang: lang,
         colors: colors,
         anchorKey: key,
@@ -1134,6 +1141,7 @@ class _ChatListInputs {
       offline == o.offline &&
       sending == o.sending &&
       supportsTerminalView == o.supportsTerminalView &&
+      supportsQuestionBatch == o.supportsQuestionBatch &&
       lang == o.lang &&
       identical(colors, o.colors) &&
       anchorKey == o.anchorKey &&

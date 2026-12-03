@@ -189,6 +189,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         },
     )
     .await;
@@ -209,6 +210,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: false,
+            supports_question_batch: false,
         },
     )
     .await;

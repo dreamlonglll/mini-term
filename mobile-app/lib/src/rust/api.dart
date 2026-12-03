@@ -20,12 +20,19 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
     required List<UiUploadFileInput> files,
   });
 
-  /// 点选作答 AI 提问卡片。
+  /// 点选作答 AI 提问卡片（单题兼容接口）。
   Future<bool> answerQuestion({
     required PlatformInt64 seq,
     required String questionId,
     required int questionIndex,
     required int optionIndex,
+  });
+
+  /// 整组提交 AI 提问卡片表单（支持单选、多选与自定义文本；旧桌面/中转下纯单选自动降级）。
+  Future<bool> answerQuestionBatch({
+    required PlatformInt64 seq,
+    required String questionId,
+    required List<UiQuestionAnswerItem> answers,
   });
 
   /// 启动时从 Flutter 安全存储灌入已配对桌面端列表并自动连接上次活跃设备。

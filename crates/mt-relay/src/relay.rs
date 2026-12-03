@@ -18,7 +18,7 @@ use mt_core::path_key::windows_eq_key;
 use mt_relay_protocol::{
     AssistFailReason, CommandFailReason, DesktopRejectReason, DesktopToRelay, HistoryFailReason,
     MirrorMessage, MobileHistorySession, MobileLauncher, MobilePane, MobileProject,
-    PROTOCOL_VERSION, RelayToDesktop, StartSessionFailReason, TerminalKey,
+    PROTOCOL_VERSION, QuestionAnswerItem, RelayToDesktop, StartSessionFailReason, TerminalKey,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -27,7 +27,8 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::assist;
 use crate::host::{AiLauncher, HostTerminalScreen, RelayEvents, RelayHost};
 use crate::mirror::{
-    self, CodexPeers, HeuristicScope, MIRROR_PAGE_SIZE, MirrorAgent, MirrorParser, history_slice,
+    self, AnswerBatchPlan, AnswerStepKind, AnswerStepPause, CodexPeers, HeuristicScope,
+    MIRROR_PAGE_SIZE, MirrorAgent, MirrorParser, history_slice,
 };
 use crate::util::is_wsl_unc_path;
 
@@ -1160,6 +1161,7 @@ impl MobileRelayManager {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         });
     }
 
@@ -1538,6 +1540,21 @@ fn handle_relay_message(manager: &Arc<MobileRelayManager>, text: &str) {
             question_id,
             question_index,
             option_index,
+        ),
+        // 移动端整组作答 agent 提问:校验仍挂起后按 CLI 规则分拍写入 PTY,回执复用 CommandReceipt
+        Ok(RelayToDesktop::AnswerQuestionBatch {
+            pane_id,
+            command_id,
+            seq,
+            question_id,
+            answers,
+        }) => handle_answer_question_batch(
+            manager,
+            pane_id,
+            command_id,
+            seq,
+            question_id,
+            answers,
         ),
         // 移动端重命名会话:pane 标题归上层布局状态所有,本 crate 只做长度收敛后转交
         Ok(RelayToDesktop::RenamePane { pane_id, title }) => {
@@ -2196,6 +2213,127 @@ fn try_answer_question(
         .map_err(|_| CommandFailReason::WriteFailed)?;
     rt.parser.mark_answered(seq);
     Ok(answer.label)
+}
+
+/// 移动端整组批量作答(t3code 风格表单统一提交):接入与 `handle_mobile_command` 同一条
+/// `command_tail` 串行接龙,防与手输指令交错写进 PTY,也不阻塞 WS 连接循环。
+fn handle_answer_question_batch(
+    manager: &Arc<MobileRelayManager>,
+    pane_id: String,
+    command_id: String,
+    seq: u64,
+    question_id: String,
+    answers: Vec<QuestionAnswerItem>,
+) {
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let prev = manager.command_tail.lock().replace(done_rx);
+    let task_manager = Arc::clone(manager);
+    manager.spawn(async move {
+        if let Some(prev) = prev {
+            let _ = prev.await;
+        }
+        let result = try_answer_question_batch(
+            &task_manager,
+            &pane_id,
+            seq,
+            &question_id,
+            &answers,
+        )
+        .await;
+        if let Ok(labels) = &result {
+            for label in labels {
+                task_manager.record_mobile_cmd(&pane_id, label);
+            }
+            task_manager.kick_terminal(&pane_id);
+        }
+        task_manager.send_command_receipt(pane_id, command_id, result.map(|_| ()));
+        let _ = done_tx.send(());
+    });
+}
+
+/// 分拍停顿档位 → 实际等待。`submit_delay` 为零(单测)时一律不等。
+fn answer_step_pause_duration(submit_delay: Duration, pause: AnswerStepPause) -> Duration {
+    if submit_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    match pause {
+        AnswerStepPause::None => Duration::ZERO,
+        AnswerStepPause::Key => Duration::from_millis(50),
+        AnswerStepPause::Step => Duration::from_millis(100),
+        AnswerStepPause::InputMode => Duration::from_millis(120),
+        // 自定义文本 → 单独的提交回车:与移动端指令正文 → 回车同一个间隔
+        AnswerStepPause::Submit => submit_delay,
+    }
+}
+
+/// 整组批量作答的校验、进度锁定与分拍 PTY 注入。
+///
+/// 在持锁生成分拍计划的同时立即将 `answered_items` 置满防重入;随后放开锁按拍写入 PTY。
+/// 若第一拍就写入失败则回滚进度允许重试,中途失败不回滚(PTY 状态已前移,应由终端视图兜底)。
+///
+/// 自定义文本拍([`AnswerStepKind::Text`])与 [`MobileRelayManager::write_mobile_command`]
+/// 写指令正文完全同口径:经 [`mobile_command_body`] 编码(终端开着 bracketed paste 就包裹),
+/// 等 `submit_delay`,提交回车是计划里单独的下一拍——一次写入 `文本\r` 时,稍长的回答在
+/// Claude Code 里只会停在输入框不提交(见 [`MOBILE_SUBMIT_DELAY`])。
+async fn try_answer_question_batch(
+    manager: &Arc<MobileRelayManager>,
+    pane_id: &str,
+    seq: u64,
+    question_id: &str,
+    answers: &[QuestionAnswerItem],
+) -> Result<Vec<String>, CommandFailReason> {
+    let handles = manager
+        .mirror_subs
+        .lock()
+        .get(pane_id)
+        .map(|sub| (sub.messages.clone(), sub.runtime.clone()));
+    let Some((messages, runtime)) = handles else {
+        return Err(CommandFailReason::QuestionNotPending);
+    };
+    manager.pump_mirror(pane_id, &messages, &runtime);
+
+    let Some(pty_id) = manager.pane_ptys.lock().get(pane_id).copied() else {
+        return Err(CommandFailReason::PaneNotFound);
+    };
+    let app_cursor = manager.host.app_cursor_mode(pty_id);
+
+    let plan: AnswerBatchPlan = {
+        let mut slot = runtime.lock();
+        let Some(rt) = slot.as_mut() else {
+            return Err(CommandFailReason::QuestionNotPending);
+        };
+        let Some(plan) =
+            rt.parser
+                .answer_batch_plan_with_cursor(seq, question_id, answers, app_cursor)
+        else {
+            return Err(CommandFailReason::QuestionNotPending);
+        };
+        rt.parser.mark_all_answered(seq, question_id);
+        plan
+    };
+
+    for (idx, step) in plan.steps.iter().enumerate() {
+        let data = match step.kind {
+            AnswerStepKind::Keys => step.keys.clone(),
+            AnswerStepKind::Text => {
+                mobile_command_body(&step.keys, manager.host.bracketed_paste(pty_id))
+            }
+        };
+        if manager.host.write_pty(pty_id, data).is_err() {
+            if idx == 0
+                && let Some(rt) = runtime.lock().as_mut()
+            {
+                rt.parser.rollback_answered(seq, question_id);
+            }
+            return Err(CommandFailReason::WriteFailed);
+        }
+        let wait = answer_step_pause_duration(manager.submit_delay, step.pause);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    Ok(plan.labels)
 }
 
 /// 终端视图快照轮询任务：按 [`TerminalPacer`] 定的节拍查目标 PTY 的无锁画面代数，
@@ -5028,5 +5166,246 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// agy 整组批量作答(单选 + 多选混合):分拍注入 PTY、防重复提交,
+    /// 回流的逗号拼接多选标签自动拆回并整体改标为 mobile。
+    #[test]
+    fn agy_batch_answer_mixed_single_and_multi_with_relabel() {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-relay-agy-batch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("transcript_full.jsonl");
+        let ask_line = r#"{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T02:09:14Z","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["方案A","方案B"],"question":"Q1?"},{"is_multi_select":true,"options":["甲","乙","丙"],"question":"Q2?"}]}}]}"#;
+        std::fs::write(&transcript, format!("{ask_line}\n")).unwrap();
+
+        let host = Arc::new(TerminalAssistTestHost::default());
+        *host.app_cursor.lock() = true;
+        let mut mgr = MobileRelayManager::new(host.clone(), Arc::new(NoopRelayHost));
+        mgr.submit_delay = Duration::ZERO;
+        let manager = Arc::new(mgr);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *manager.outbound.lock() = Some(tx);
+        manager.update_sessions(vec![SyncProject {
+            project_id: "p".into(),
+            name: "p".into(),
+            path: dir.to_string_lossy().into_owned(),
+            ssh_connection_id: None,
+            group_path: vec![],
+            panes: vec![SyncPane {
+                pane_id: "pane-agy".into(),
+                title: "agy".into(),
+                status: "ai-idle".into(),
+                pty_id: Some(77),
+                needs_attention: true,
+            }],
+        }]);
+        let _ = rx.try_recv();
+
+        let mut parser = MirrorParser::new(MirrorAgent::Agy, &dir.to_string_lossy());
+        let (msgs, cursor) = mirror::parse_whole_file(&transcript, &mut parser).unwrap();
+        let messages = Arc::new(Mutex::new(msgs));
+        let runtime = Arc::new(Mutex::new(Some(MirrorRuntime {
+            parser,
+            path: transcript.clone(),
+            cursor,
+        })));
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        manager.mirror_subs.lock().insert(
+            "pane-agy".into(),
+            MirrorSub {
+                cancel_tx,
+                messages: messages.clone(),
+                runtime: runtime.clone(),
+            },
+        );
+
+        let answers = vec![
+            QuestionAnswerItem {
+                option_indices: vec![1],
+                custom_text: None,
+            },
+            QuestionAnswerItem {
+                // 故意乱序且含重复下标:应升序去重为 [0, 2]
+                option_indices: vec![2, 0, 2],
+                custom_text: None,
+            },
+        ];
+        handle_answer_question_batch(
+            &manager,
+            "pane-agy".into(),
+            "batch-1".into(),
+            0,
+            "agy:8:0".into(),
+            answers.clone(),
+        );
+        let receipt = rx.blocking_recv().unwrap();
+        assert_eq!(
+            receipt,
+            DesktopToRelay::CommandReceipt {
+                pane_id: "pane-agy".into(),
+                command_id: "batch-1".into(),
+                ok: true,
+                reason: None,
+            }
+        );
+        assert_eq!(
+            *host.writes.lock(),
+            vec![
+                (77, "\x1bOB\r".into()),
+                (77, " ".into()),
+                (77, "\x1bOB\x1bOB ".into()),
+                (77, "\r".into()),
+            ]
+        );
+
+        // 重复提交同一提问必须被拒
+        handle_answer_question_batch(
+            &manager,
+            "pane-agy".into(),
+            "batch-dup".into(),
+            0,
+            "agy:8:0".into(),
+            answers,
+        );
+        let dup_receipt = rx.blocking_recv().unwrap();
+        assert_eq!(
+            dup_receipt,
+            DesktopToRelay::CommandReceipt {
+                pane_id: "pane-agy".into(),
+                command_id: "batch-dup".into(),
+                ok: false,
+                reason: Some(CommandFailReason::QuestionNotPending),
+            }
+        );
+
+        // 模拟 agy 回流作答 GENERIC 行(多选逗号拼接)→ 自动拆开并整体改标 mobile
+        let generic = r#"{"step_index":9,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2099-01-01T00:00:00Z","content":"Created At: t\nCompleted At: t\nA1: 方案B\nA2: 甲, 丙"}"#;
+        std::fs::write(&transcript, format!("{ask_line}\n{generic}\n")).unwrap();
+        manager.pump_mirror("pane-agy", &messages, &runtime);
+        let guard = messages.lock();
+        let mark = guard.last().unwrap();
+        assert_eq!(mark.kind.as_deref(), Some("questionAnswered"));
+        assert_eq!(mark.labels, vec!["方案B", "甲", "丙"]);
+        assert_eq!(mark.source, "mobile");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 把一份 agy 提问镜像挂到 [`CommandFixture`] 的 pane-1 上(整组作答测试用),返回临时目录。
+    fn attach_agy_question(manager: &Arc<MobileRelayManager>, ask_line: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-relay-agy-batch-text-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("transcript_full.jsonl");
+        std::fs::write(&transcript, format!("{ask_line}\n")).unwrap();
+        let mut parser = MirrorParser::new(MirrorAgent::Agy, &dir.to_string_lossy());
+        let (msgs, cursor) = mirror::parse_whole_file(&transcript, &mut parser).unwrap();
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        manager.mirror_subs.lock().insert(
+            "pane-1".into(),
+            MirrorSub {
+                cancel_tx,
+                messages: Arc::new(Mutex::new(msgs)),
+                runtime: Arc::new(Mutex::new(Some(MirrorRuntime {
+                    parser,
+                    path: transcript,
+                    cursor,
+                }))),
+            },
+        );
+        dir
+    }
+
+    /// 整组作答的自定义文本与提交回车分两次写,与移动端指令正文同口径:bracketed paste
+    /// 关着时裸写清洗后的文本,开着时按桌面粘贴同一编码包裹;回车都单独写在后面。
+    /// 选了 Other 却没填文本的整组提交被拒、一个字节不写,也不锁死该提问(随后可重提)。
+    #[test]
+    fn batch_answer_writes_custom_text_apart_from_enter() {
+        let ask = r#"{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T02:09:14Z","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["方案A","方案B"],"question":"Q1?"},{"is_multi_select":false,"options":["甲","乙"],"question":"Q2?"}]}}]}"#;
+        for (bracketed, expected_text) in [
+            (false, "换个思路 先做 A"),
+            (true, "\x1b[200~换个思路 先做 A\x1b[201~"),
+        ] {
+            let host = RecordingHost {
+                bracketed,
+                ..Default::default()
+            };
+            let mut fx = CommandFixture::new(host, Duration::from_millis(1));
+            let dir = attach_agy_question(&fx.manager, ask);
+
+            // 非末题选 Other 没填文本:拒收,不写 PTY
+            handle_answer_question_batch(
+                &fx.manager,
+                "pane-1".into(),
+                "b0".into(),
+                0,
+                "agy:8:0".into(),
+                vec![
+                    QuestionAnswerItem {
+                        option_indices: vec![2],
+                        custom_text: Some("  ".into()),
+                    },
+                    QuestionAnswerItem {
+                        option_indices: vec![1],
+                        custom_text: None,
+                    },
+                ],
+            );
+            assert_eq!(
+                fx.receipts(1),
+                [(
+                    "b0".to_string(),
+                    false,
+                    Some(CommandFailReason::QuestionNotPending)
+                )]
+            );
+            assert!(fx.writes().is_empty());
+
+            handle_answer_question_batch(
+                &fx.manager,
+                "pane-1".into(),
+                "b1".into(),
+                0,
+                "agy:8:0".into(),
+                vec![
+                    QuestionAnswerItem {
+                        option_indices: vec![2],
+                        custom_text: Some(" 换个思路\n先做 A ".into()),
+                    },
+                    QuestionAnswerItem {
+                        option_indices: vec![1],
+                        custom_text: None,
+                    },
+                ],
+            );
+            assert_eq!(fx.receipts(1), [ok_receipt("b1")], "bracketed={bracketed}");
+            assert_eq!(
+                fx.writes(),
+                ["\x1b[B\x1b[B\r", expected_text, "\r", "\x1b[B\r"],
+                "bracketed={bracketed}"
+            );
+            assert!(fx.host.writes.lock().iter().all(|(pty, _)| *pty == 7));
+            // 登记的是清洗后的原文(不带粘贴标记),回流改标按它对账
+            let registry = fx.manager.recent_mobile_cmds.lock();
+            assert!(
+                registry["pane-1"]
+                    .iter()
+                    .any(|cmd| cmd.text == "换个思路 先做 A"),
+                "bracketed={bracketed}"
+            );
+            drop(registry);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

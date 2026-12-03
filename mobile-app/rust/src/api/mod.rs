@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use flutter_rust_bridge::frb;
 
 use crate::api::types::{
-    UiHistorySession, UiMirrorViewMode, UiParsedLink, UiSavedDesktop, UiState, UiTerminalKey,
-    UiUploadFileInput,
+    UiHistorySession, UiMirrorViewMode, UiParsedLink, UiQuestionAnswerItem, UiSavedDesktop,
+    UiState, UiTerminalKey, UiUploadFileInput,
 };
 use crate::client::MobileClientCore;
 use crate::frb_generated::StreamSink;
@@ -127,7 +127,7 @@ impl MobileRelayClient {
         self.core.send_command(text, attachments).await
     }
 
-    /// 点选作答 AI 提问卡片。
+    /// 点选作答 AI 提问卡片（单题兼容接口）。
     pub async fn answer_question(
         &self,
         seq: i64,
@@ -137,6 +137,18 @@ impl MobileRelayClient {
     ) -> bool {
         self.core
             .answer_question(seq, question_id, question_index, option_index)
+            .await
+    }
+
+    /// 整组提交 AI 提问卡片表单（支持单选、多选与自定义文本；旧桌面/中转下纯单选自动降级）。
+    pub async fn answer_question_batch(
+        &self,
+        seq: i64,
+        question_id: String,
+        answers: Vec<UiQuestionAnswerItem>,
+    ) -> bool {
+        self.core
+            .answer_question_batch(seq, question_id, answers)
             .await
     }
 

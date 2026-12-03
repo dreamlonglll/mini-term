@@ -357,7 +357,8 @@ class _HistoryPreviewScreenState extends State<HistoryPreviewScreen> {
                                             sending: false,
                                             answeredProgress: 0,
                                             readOnly: true,
-                                            onSelectOption: (_, _, _, _) {},
+                                            onSubmitAnswers: (_, _, _) async =>
+                                                false,
                                           ),
                                       },
                                     );

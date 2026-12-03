@@ -5,6 +5,7 @@ import type {
   MobileMirrorSnapshot,
   MobilePaneClosed,
   MobileTerminalScreen,
+  QuestionAnswerItem,
   TerminalKey,
 } from '../protocol';
 import { resetAssistState } from './assist';
@@ -42,6 +43,18 @@ const COMMAND_RECEIPT_TIMEOUT_MS = 15_000;
 
 let commandTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** 连着旧中转/旧桌面时的纯单选串行降级队列。 */
+let pendingLegacyBatch: {
+  paneId: string;
+  seq: number;
+  questionId: string;
+  remaining: Array<[number, number]>;
+} | null = null;
+
+function clearLegacyBatch() {
+  pendingLegacyBatch = null;
+}
+
 function clearCommandTimer() {
   if (commandTimer) {
     clearTimeout(commandTimer);
@@ -53,6 +66,7 @@ function armCommandTimeout(commandId: string) {
   clearCommandTimer();
   commandTimer = setTimeout(() => {
     commandTimer = null;
+    clearLegacyBatch();
     const { mirror } = useRelayStore.getState();
     if (!mirror) return;
     // 只过期自己这条:期间换了会话 / 已落定,这里什么也不做
@@ -71,6 +85,7 @@ const pendingTerminalKeyIds = new Set<string>();
 export function openMirror(paneId: string, title: string) {
   pendingTerminalKeyIds.clear();
   clearCommandTimer();
+  clearLegacyBatch();
   resetAssistState();
   useRelayStore.setState({
     mirror: {
@@ -172,6 +187,76 @@ export function answerQuestion(
   return true;
 }
 
+/**
+ * 整组提交 AI 提问表单（支持单选、多选与自定义文本）。
+ * 连着旧中转/旧桌面时对纯单选表单自动按序串行降级成旧 `answerQuestion`。
+ */
+export function answerQuestionBatch(
+  seq: number,
+  questionId: string,
+  answers: QuestionAnswerItem[],
+): boolean {
+  const mirror = mirrorReady();
+  if (!mirror || mirror.pendingCommandId != null || !questionId || answers.length === 0) {
+    return false;
+  }
+  const { supportsQuestionBatch } = useRelayStore.getState();
+  clearLegacyBatch();
+
+  if (supportsQuestionBatch) {
+    const cleaned: QuestionAnswerItem[] = answers.map((a) => {
+      const trimmed = a.customText?.trim();
+      return trimmed
+        ? { optionIndices: [...a.optionIndices], customText: trimmed }
+        : { optionIndices: [...a.optionIndices] };
+    });
+    const commandId = newRequestId();
+    useRelayStore.setState({ mirror: beginCommand(mirror, commandId, seq, cleaned.length) });
+    sendToRelay({
+      type: 'answerQuestionBatch',
+      paneId: mirror.paneId,
+      commandId,
+      seq,
+      questionId,
+      answers: cleaned,
+    });
+    armCommandTimeout(commandId);
+    return true;
+  }
+
+  const steps: Array<[number, number]> = [];
+  for (let qi = 0; qi < answers.length; qi++) {
+    const ans = answers[qi];
+    if (ans.optionIndices.length !== 1 || (ans.customText && ans.customText.trim().length > 0)) {
+      return false;
+    }
+    steps.push([qi, ans.optionIndices[0]]);
+  }
+  const first = steps.shift();
+  if (!first) return false;
+  const commandId = newRequestId();
+  useRelayStore.setState({ mirror: beginCommand(mirror, commandId, seq, 1) });
+  if (steps.length > 0) {
+    pendingLegacyBatch = {
+      paneId: mirror.paneId,
+      seq,
+      questionId,
+      remaining: steps,
+    };
+  }
+  sendToRelay({
+    type: 'answerQuestion',
+    paneId: mirror.paneId,
+    commandId,
+    seq,
+    questionId,
+    questionIndex: first[0],
+    optionIndex: first[1],
+  });
+  armCommandTimeout(commandId);
+  return true;
+}
+
 /** 清除回执提示(UI 展示几秒后调用)。 */
 export function clearCommandReceipt() {
   const { mirror } = useRelayStore.getState();
@@ -186,6 +271,7 @@ export function clearCommandReceipt() {
  */
 export function failPendingCommandOnLinkLost() {
   clearCommandTimer();
+  clearLegacyBatch();
   pendingTerminalKeyIds.clear();
   const { mirror } = useRelayStore.getState();
   if (!mirror) return;
@@ -201,6 +287,7 @@ export function failPendingCommandDesktopOffline() {
   const { mirror } = useRelayStore.getState();
   if (!mirror || mirror.pendingCommandId === null) return;
   clearCommandTimer();
+  clearLegacyBatch();
   const next = expireCommand(mirror, 'desktopOffline');
   if (next) useRelayStore.setState({ mirror: next });
 }
@@ -208,6 +295,7 @@ export function failPendingCommandDesktopOffline() {
 /** 新连接握手成功:复位单槽(旧连接上的回执与迟到认领都作废)。 */
 export function resetCommandSlotAfterReconnect() {
   clearCommandTimer();
+  clearLegacyBatch();
   pendingTerminalKeyIds.clear();
   const { mirror } = useRelayStore.getState();
   if (!mirror) return;
@@ -265,6 +353,7 @@ export function closeMirror() {
   }
   pendingTerminalKeyIds.clear();
   clearCommandTimer();
+  clearLegacyBatch();
   resetAssistState();
   useRelayStore.setState({ mirror: null });
 }
@@ -326,6 +415,7 @@ export function handleMirrorMessage(msg: MirrorIncomingMessage) {
       });
       break;
     case 'paneClosed':
+      clearLegacyBatch();
       useRelayStore.setState({ mirror: { ...mirror, closed: true } });
       break;
     case 'terminalScreen':
@@ -361,7 +451,33 @@ export function handleMirrorMessage(msg: MirrorIncomingMessage) {
       const next = settleCommandReceipt(mirror, msg);
       if (!next) return;
       if (mirror.pendingCommandId === msg.commandId) clearCommandTimer();
-      useRelayStore.setState({ mirror: next });
+      if (
+        msg.ok &&
+        pendingLegacyBatch &&
+        pendingLegacyBatch.paneId === msg.paneId &&
+        pendingLegacyBatch.remaining.length > 0
+      ) {
+        const nextStep = pendingLegacyBatch.remaining.shift()!;
+        const { seq, questionId } = pendingLegacyBatch;
+        if (pendingLegacyBatch.remaining.length === 0) {
+          clearLegacyBatch();
+        }
+        const nextCmdId = newRequestId();
+        useRelayStore.setState({ mirror: beginCommand(next, nextCmdId, seq, 1) });
+        sendToRelay({
+          type: 'answerQuestion',
+          paneId: msg.paneId,
+          commandId: nextCmdId,
+          seq,
+          questionId,
+          questionIndex: nextStep[0],
+          optionIndex: nextStep[1],
+        });
+        armCommandTimeout(nextCmdId);
+      } else {
+        if (!msg.ok) clearLegacyBatch();
+        useRelayStore.setState({ mirror: next });
+      }
       break;
     }
   }

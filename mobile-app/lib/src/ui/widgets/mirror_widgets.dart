@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
@@ -734,8 +736,9 @@ class ToolGroupCard extends StatelessWidget {
   }
 }
 
-/// AI 提问卡片：大触控热区单选按钮、进度防抖、已答/过期明确标记。
-class QuestionCardWidget extends StatelessWidget {
+/// AI 提问卡片：借鉴 t3code 的本地草稿表单交互——单选/多选/Other 自定义文本均在本地即时
+/// 切换高亮、支持随时改选，填齐全部题目后由底部「提交回答」按钮一次性提交。
+class QuestionCardWidget extends StatefulWidget {
   const QuestionCardWidget({
     super.key,
     required this.row,
@@ -743,7 +746,8 @@ class QuestionCardWidget extends StatelessWidget {
     required this.canInteract,
     required this.sending,
     required this.answeredProgress,
-    required this.onSelectOption,
+    required this.onSubmitAnswers,
+    this.supportsBatch = true,
     this.readOnly = false,
     this.onOpenTerminal,
   });
@@ -753,20 +757,194 @@ class QuestionCardWidget extends StatelessWidget {
   final bool canInteract;
   final bool sending;
   final int answeredProgress;
-  final void Function(int seq, String questionId, int questionIndex, int optionIndex)
-      onSelectOption;
+  final bool supportsBatch;
+
+  /// 整组提交。返回 false = 没发出去（镜像未就绪、槽位占用、降级模式拒收等），
+  /// 卡片据此立即解除「已提交，等待确认」并保留草稿。
+  final Future<bool> Function(
+    int seq,
+    String questionId,
+    List<UiQuestionAnswerItem> answers,
+  ) onSubmitAnswers;
   final bool readOnly;
   final VoidCallback? onOpenTerminal;
 
   @override
+  State<QuestionCardWidget> createState() => _QuestionCardWidgetState();
+}
+
+class _QuestionCardWidgetState extends State<QuestionCardWidget> {
+  final Map<int, Set<int>> _selectedByQuestion = {};
+  final Map<int, TextEditingController> _customControllers = {};
+  bool _submittedDraft = false;
+
+  @override
+  void didUpdateWidget(covariant QuestionCardWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldMsg = oldWidget.row.message;
+    final newMsg = widget.row.message;
+    if (oldMsg?.seq != newMsg?.seq || oldMsg?.questionId != newMsg?.questionId) {
+      _selectedByQuestion.clear();
+      for (final ctrl in _customControllers.values) {
+        ctrl.dispose();
+      }
+      _customControllers.clear();
+      _submittedDraft = false;
+      return;
+    }
+
+    final total = newMsg?.questions.length ?? 0;
+    if (widget.row.questionAnswered) {
+      _submittedDraft = false;
+    } else if (oldWidget.sending &&
+        !widget.sending &&
+        widget.answeredProgress < total) {
+      // 提交失败或超时：解除等待态并完整保留用户草稿，方便直接点重试
+      _submittedDraft = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final ctrl in _customControllers.values) {
+      ctrl.dispose();
+    }
+    super.dispose();
+  }
+
+  TextEditingController _controllerFor(int qi) {
+    return _customControllers.putIfAbsent(qi, TextEditingController.new);
+  }
+
+  /// 桌面端追加在单选题尾部、选中后 TUI 进文本输入态的自定义兜底项（Claude / agy「Other」、
+  /// OMP「Other (type your own)」、Grok「Type your answer here」）。Codex 的
+  /// 「None of the above」选中即提交、没有输入态，是普通选项，不在此列。
+  bool _isCustomFallbackOption(UiQuestionItem q, int oi) {
+    if (q.multiSelect || q.options.isEmpty || oi != q.options.length - 1) {
+      return false;
+    }
+    final label = q.options[oi].label;
+    return label == 'Other' ||
+        label == 'Other (type your own)' ||
+        label == 'Type your answer here';
+  }
+
+  /// 该题当前选中的是会进输入态的兜底项。
+  bool _fallbackPicked(int qi, UiQuestionItem q) {
+    final chosen = _selectedByQuestion[qi];
+    return chosen != null &&
+        chosen.length == 1 &&
+        _isCustomFallbackOption(q, chosen.first);
+  }
+
+  String _customText(int qi) => _customControllers[qi]?.text.trim() ?? '';
+
+  /// 降级逐题作答（旧桌面 / 旧中转）时非末题选了兜底项：文本送不过去，下一题的按键
+  /// 还会灌进 TUI 打开的输入框。末题仍允许（随后在底部指令框接着打字）。
+  bool _legacyFallbackBlocked(int qi, UiQuestionItem q, int total) =>
+      !widget.supportsBatch && qi < total - 1 && _fallbackPicked(qi, q);
+
+  void _toggleOption(int qi, UiQuestionItem q, int oi) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      final chosen = _selectedByQuestion.putIfAbsent(qi, () => <int>{});
+      if (q.multiSelect) {
+        if (!chosen.remove(oi)) {
+          chosen.add(oi);
+        }
+      } else {
+        chosen
+          ..clear()
+          ..add(oi);
+      }
+    });
+  }
+
+  Future<void> _submit(UiMirrorMessage msg, String questionId) async {
+    final questions = msg.questions;
+    final answers = <UiQuestionAnswerItem>[];
+    for (var qi = 0; qi < questions.length; qi++) {
+      final q = questions[qi];
+      final chosen = (_selectedByQuestion[qi] ?? const <int>{}).toList()..sort();
+      if (chosen.isEmpty) return;
+      String? customText;
+      if (!q.multiSelect &&
+          widget.supportsBatch &&
+          _isCustomFallbackOption(q, chosen.first)) {
+        final text = _customText(qi);
+        // 兜底项的自定义回答必填（按钮已据此禁用，这里兜底）
+        if (text.isEmpty) return;
+        customText = text;
+      }
+      answers.add(
+        UiQuestionAnswerItem(
+          optionIndices: Uint32List.fromList(chosen),
+          customText: customText,
+        ),
+      );
+    }
+
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _submittedDraft = true;
+    });
+    bool sent;
+    try {
+      sent = await widget.onSubmitAnswers(msg.seq, questionId, answers);
+    } catch (_) {
+      sent = false;
+    }
+    if (sent || !mounted) return;
+    final current = widget.row.message;
+    // 没发出去（Rust 侧直接回 false，sending 不会翻转）：仍是同一个提问就解除等待态、保留草稿
+    if (current?.seq == msg.seq && current?.questionId == questionId) {
+      setState(() {
+        _submittedDraft = false;
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.appColors;
+    final s = widget.strings;
+    final row = widget.row;
     final msg = row.message!;
     final time = formatMessageTime(msg.timestamp);
     final answered = row.questionAnswered;
-    final active = !readOnly && row.questionActive && !answered;
-    final interactive = active && canInteract;
+    final active = !widget.readOnly && row.questionActive && !answered;
+    final interactive = active && widget.canInteract;
     final questionId = msg.questionId ?? '';
+    final total = msg.questions.length;
+
+    final waitingConfirm = !answered &&
+        (_submittedDraft || (total > 0 && widget.answeredProgress >= total));
+    final editable =
+        interactive && !widget.sending && !waitingConfirm && questionId.isNotEmpty;
+
+    final hasBlockedMultiSelect =
+        !widget.supportsBatch && msg.questions.any((q) => q.multiSelect);
+    var completedCount = 0;
+    // 整组作答时选了兜底项就必须填自定义回答，否则 TUI 停在输入框里
+    var customMissing = false;
+    var legacyCustomBlocked = false;
+    for (var qi = 0; qi < total; qi++) {
+      final q = msg.questions[qi];
+      if ((_selectedByQuestion[qi]?.isNotEmpty ?? false)) {
+        completedCount++;
+      }
+      if (widget.supportsBatch &&
+          _fallbackPicked(qi, q) &&
+          _customText(qi).isEmpty) {
+        customMissing = true;
+      }
+      if (_legacyFallbackBlocked(qi, q, total)) {
+        legacyCustomBlocked = true;
+      }
+    }
+    final allSelected =
+        total > 0 && completedCount == total && !hasBlockedMultiSelect;
+    final allReady = allSelected && !customMissing && !legacyCustomBlocked;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
@@ -778,7 +956,7 @@ class QuestionCardWidget extends StatelessWidget {
               Icon(Icons.help_outline_rounded, size: 14, color: c.attention),
               const SizedBox(width: 5),
               Text(
-                strings.questionBadge,
+                s.questionBadge,
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
@@ -789,6 +967,64 @@ class QuestionCardWidget extends StatelessWidget {
                 const SizedBox(width: 8),
                 Text(time, style: TextStyle(fontSize: 11, color: c.textMuted)),
               ],
+              if (active && total > 1) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: allReady
+                        ? c.success.withValues(alpha: 0.16)
+                        : c.bgElevated,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: allReady ? c.success : c.borderSubtle,
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Text(
+                    s.questionProgressBadge(completedCount, total),
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: allReady ? c.success : c.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+              const Spacer(),
+              if (interactive && widget.onOpenTerminal != null)
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: widget.onOpenTerminal,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.terminal_rounded,
+                          size: 13.5,
+                          color: c.textMuted,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          s.questionTerminalShortcut,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textMuted,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 6),
@@ -818,28 +1054,107 @@ class QuestionCardWidget extends StatelessWidget {
                   ...msg.questions.asMap().entries.map((entry) {
                     final qi = entry.key;
                     final q = entry.value;
-                    final stepInteractive = interactive &&
-                        !sending &&
-                        !q.multiSelect &&
-                        questionId.isNotEmpty &&
-                        qi == answeredProgress;
+                    final qBlockedMulti = q.multiSelect && !widget.supportsBatch;
+                    final qEditable = editable && !qBlockedMulti;
+                    final selectedSet = _selectedByQuestion[qi] ?? const <int>{};
+                    final qAnsweredLocally = selectedSet.isNotEmpty;
 
                     return Padding(
-                      padding: EdgeInsets.only(top: qi == 0 ? 0 : 14),
+                      padding: EdgeInsets.only(top: qi == 0 ? 0 : 16),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (q.header.trim().isNotEmpty) ...[
-                            Text(
-                              q.header,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                color: c.attention,
-                              ),
+                          if (qi > 0) ...[
+                            Divider(
+                              height: 1,
+                              thickness: 0.7,
+                              color: c.borderSubtle,
                             ),
-                            const SizedBox(height: 3),
+                            const SizedBox(height: 14),
                           ],
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              if (total > 1) ...[
+                                Container(
+                                  width: 20,
+                                  height: 20,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: answered || qAnsweredLocally
+                                        ? (answered ? c.success : c.accent)
+                                            .withValues(alpha: 0.18)
+                                        : c.bgElevated,
+                                    border: Border.all(
+                                      color: answered
+                                          ? c.success
+                                          : qAnsweredLocally
+                                              ? c.accent
+                                              : c.borderStrong,
+                                      width: 0.9,
+                                    ),
+                                  ),
+                                  child: answered || qAnsweredLocally
+                                      ? Icon(
+                                          Icons.check_rounded,
+                                          size: 13,
+                                          color:
+                                              answered ? c.success : c.accent,
+                                        )
+                                      : Text(
+                                          '${qi + 1}',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: c.textSecondary,
+                                          ),
+                                        ),
+                                ),
+                                const SizedBox(width: 7),
+                              ],
+                              if (q.header.trim().isNotEmpty) ...[
+                                Flexible(
+                                  child: Text(
+                                    q.header,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: c.attention,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: q.multiSelect
+                                      ? c.accentSoft
+                                      : c.bgElevated,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  q.multiSelect
+                                      ? s.questionMultiTag
+                                      : s.questionSingleTag,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: q.multiSelect
+                                        ? c.accent
+                                        : c.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
                           Text(
                             q.question,
                             style: TextStyle(
@@ -853,111 +1168,186 @@ class QuestionCardWidget extends StatelessWidget {
                           ...q.options.asMap().entries.map((optEntry) {
                             final oi = optEntry.key;
                             final opt = optEntry.value;
-                            final chosen = row.answeredLabels.contains(opt.label);
+                            final confirmedChosen =
+                                answered && row.answeredLabels.contains(opt.label);
+                            final draftChosen =
+                                !answered && selectedSet.contains(oi);
+                            final isHighlighted = confirmedChosen || draftChosen;
+                            final highlightColor =
+                                confirmedChosen ? c.success : c.accent;
+                            final showInlineCustomInput = draftChosen &&
+                                widget.supportsBatch &&
+                                _isCustomFallbackOption(q, oi);
+
                             return Padding(
                               padding: const EdgeInsets.only(bottom: 8),
-                              child: Material(
-                                color: chosen
-                                    ? c.success.withValues(alpha: 0.16)
-                                    : stepInteractive
-                                        ? c.bgBase
-                                        : c.bgBase.withValues(alpha: 0.55),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  side: BorderSide(
-                                    color: chosen
-                                        ? c.success
-                                        : stepInteractive
-                                            ? c.borderStrong
-                                            : c.borderSubtle,
-                                    width: chosen ? 1.2 : 0.9,
-                                  ),
-                                ),
-                                clipBehavior: Clip.antiAlias,
-                                child: InkWell(
-                                  onTap: stepInteractive
-                                      ? () {
-                                          HapticFeedback.mediumImpact();
-                                          onSelectOption(
-                                            msg.seq,
-                                            questionId,
-                                            qi,
-                                            oi,
-                                          );
-                                        }
-                                      : null,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 13,
-                                      vertical: 12,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Material(
+                                    color: isHighlighted
+                                        ? highlightColor.withValues(alpha: 0.15)
+                                        : qEditable
+                                            ? c.bgBase
+                                            : c.bgBase.withValues(alpha: 0.55),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(12),
+                                      side: BorderSide(
+                                        color: isHighlighted
+                                            ? highlightColor
+                                            : qEditable
+                                                ? c.borderStrong
+                                                : c.borderSubtle,
+                                        width: isHighlighted ? 1.35 : 0.9,
+                                      ),
                                     ),
-                                    child: Row(
-                                      children: [
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                opt.label,
-                                                style: TextStyle(
-                                                  fontSize: 14.5,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: stepInteractive || chosen
-                                                      ? c.textPrimary
-                                                      : c.textSecondary,
-                                                ),
-                                              ),
-                                              if (opt.description
-                                                  .trim()
-                                                  .isNotEmpty) ...[
-                                                const SizedBox(height: 3),
-                                                Text(
-                                                  opt.description,
-                                                  style: TextStyle(
-                                                    fontSize: 12.5,
-                                                    color: c.textMuted,
-                                                    height: 1.38,
+                                    clipBehavior: Clip.antiAlias,
+                                    child: InkWell(
+                                      onTap: qEditable
+                                          ? () => _toggleOption(qi, q, oi)
+                                          : null,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 11.5,
+                                        ),
+                                        child: Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.center,
+                                          children: [
+                                            Icon(
+                                              q.multiSelect
+                                                  ? (isHighlighted
+                                                      ? Icons.check_box_rounded
+                                                      : Icons
+                                                          .check_box_outline_blank_rounded)
+                                                  : (isHighlighted
+                                                      ? Icons
+                                                          .check_circle_rounded
+                                                      : Icons
+                                                          .radio_button_unchecked_rounded),
+                                              size: 20,
+                                              color: isHighlighted
+                                                  ? highlightColor
+                                                  : qEditable
+                                                      ? c.textMuted
+                                                      : c.borderStrong,
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    opt.label,
+                                                    style: TextStyle(
+                                                      fontSize: 14.5,
+                                                      fontWeight: isHighlighted
+                                                          ? FontWeight.w700
+                                                          : FontWeight.w600,
+                                                      color: qEditable ||
+                                                              isHighlighted
+                                                          ? c.textPrimary
+                                                          : c.textSecondary,
+                                                    ),
                                                   ),
-                                                ),
-                                              ],
-                                            ],
+                                                  if (opt.description
+                                                      .trim()
+                                                      .isNotEmpty) ...[
+                                                    const SizedBox(height: 3),
+                                                    Text(
+                                                      opt.description,
+                                                      style: TextStyle(
+                                                        fontSize: 12.5,
+                                                        color: c.textMuted,
+                                                        height: 1.38,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  if (showInlineCustomInput) ...[
+                                    const SizedBox(height: 6),
+                                    TextField(
+                                      controller: _controllerFor(qi),
+                                      enabled: qEditable,
+                                      // 文本必填决定提交按钮能否点：随输入刷新
+                                      onChanged: (_) => setState(() {}),
+                                      minLines: 1,
+                                      maxLines: 3,
+                                      textInputAction: TextInputAction.done,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        color: c.textPrimary,
+                                      ),
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        hintText: s.questionCustomPlaceholder,
+                                        hintStyle: TextStyle(
+                                          fontSize: 13,
+                                          color: c.textMuted,
+                                        ),
+                                        filled: true,
+                                        fillColor: c.bgBase,
+                                        contentPadding:
+                                            const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 10,
+                                        ),
+                                        border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                          borderSide: BorderSide(
+                                            color: c.borderStrong,
                                           ),
                                         ),
-                                        if (chosen)
-                                          Icon(
-                                            Icons.check_circle_rounded,
-                                            size: 18,
-                                            color: c.success,
-                                          )
-                                        else if (stepInteractive)
-                                          Icon(
-                                            Icons.chevron_right_rounded,
-                                            size: 18,
-                                            color: c.textMuted,
+                                        enabledBorder: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                          borderSide: BorderSide(
+                                            color: c.accent.withValues(
+                                              alpha: 0.65,
+                                            ),
                                           ),
-                                      ],
+                                        ),
+                                        focusedBorder: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                          borderSide: BorderSide(
+                                            color: c.accent,
+                                            width: 1.4,
+                                          ),
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                ),
+                                  ],
+                                ],
                               ),
                             );
                           }),
-                          if (!readOnly && q.multiSelect) ...[
+                          if (!widget.readOnly && qBlockedMulti) ...[
                             Row(
                               children: [
                                 Expanded(
                                   child: Text(
-                                    interactive && onOpenTerminal != null
-                                        ? strings.questionMultiSelectTerminalHint
-                                        : strings.questionMultiSelectHint,
+                                    interactive && widget.onOpenTerminal != null
+                                        ? s.questionMultiSelectTerminalHint
+                                        : s.questionMultiSelectHint,
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: c.textMuted,
                                     ),
                                   ),
                                 ),
-                                if (interactive && onOpenTerminal != null) ...[
+                                if (interactive &&
+                                    widget.onOpenTerminal != null) ...[
                                   const SizedBox(width: 8),
                                   TextButton.icon(
                                     style: TextButton.styleFrom(
@@ -967,13 +1357,52 @@ class QuestionCardWidget extends StatelessWidget {
                                         vertical: 4,
                                       ),
                                     ),
-                                    onPressed: onOpenTerminal,
+                                    onPressed: widget.onOpenTerminal,
                                     icon: const Icon(
                                       Icons.terminal_rounded,
                                       size: 15,
                                     ),
                                     label: Text(
-                                      strings.openTerminalToAnswer,
+                                      s.openTerminalToAnswer,
+                                      style: const TextStyle(fontSize: 12.5),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                          if (active && _legacyFallbackBlocked(qi, q, total)) ...[
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    interactive && widget.onOpenTerminal != null
+                                        ? s.questionCustomLegacyTerminalHint
+                                        : s.questionCustomLegacyHint,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: c.textMuted,
+                                    ),
+                                  ),
+                                ),
+                                if (interactive &&
+                                    widget.onOpenTerminal != null) ...[
+                                  const SizedBox(width: 8),
+                                  TextButton.icon(
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
+                                      ),
+                                    ),
+                                    onPressed: widget.onOpenTerminal,
+                                    icon: const Icon(
+                                      Icons.terminal_rounded,
+                                      size: 15,
+                                    ),
+                                    label: Text(
+                                      s.openTerminalToAnswer,
                                       style: const TextStyle(fontSize: 12.5),
                                     ),
                                   ),
@@ -985,18 +1414,102 @@ class QuestionCardWidget extends StatelessWidget {
                       ),
                     );
                   }),
+                if (active && total > 0 && questionId.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  if (hasBlockedMultiSelect)
+                    if (interactive && widget.onOpenTerminal != null)
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: widget.onOpenTerminal,
+                          icon: const Icon(Icons.terminal_rounded, size: 17),
+                          label: Text(s.openTerminalToAnswer),
+                        ),
+                      )
+                    else
+                      const SizedBox.shrink()
+                  else
+                    SizedBox(
+                      width: double.infinity,
+                      height: 44,
+                      child: FilledButton(
+                        onPressed: (editable && allReady)
+                            ? () => _submit(msg, questionId)
+                            : null,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: c.accent,
+                          foregroundColor: Colors.white,
+                          disabledBackgroundColor:
+                              c.bgElevated.withValues(alpha: 0.9),
+                          disabledForegroundColor: c.textMuted,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(11),
+                          ),
+                        ),
+                        child: widget.sending || waitingConfirm
+                            ? Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: c.accent,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    widget.sending
+                                        ? s.questionSubmitting
+                                        : s.questionWaitingConfirm,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.textPrimary,
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : Text(
+                                allReady
+                                    ? (total == 1
+                                        ? s.questionSubmitSingle
+                                        : s.questionSubmitAll(total))
+                                    : !allSelected
+                                        ? (total == 1
+                                            ? s.questionSelectHint
+                                            : s.questionRemainingHint(
+                                                completedCount,
+                                                total,
+                                              ))
+                                        : customMissing
+                                            ? s.questionCustomRequired
+                                            : s.questionCustomLegacyBlocked,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                      ),
+                    ),
+                ],
                 if (answered) ...[
                   const SizedBox(height: 4),
                   Row(
                     children: [
-                      Icon(Icons.check_circle_outline_rounded,
-                          size: 15, color: c.success),
+                      Icon(
+                        Icons.check_circle_outline_rounded,
+                        size: 15,
+                        color: c.success,
+                      ),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
                           row.answeredLabels.isNotEmpty
-                              ? '${strings.questionAnswered}: ${row.answeredLabels.join(', ')}'
-                              : strings.questionHandled,
+                              ? '${s.questionAnswered}: ${row.answeredLabels.join(', ')}'
+                              : s.questionHandled,
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w500,
@@ -1006,10 +1519,10 @@ class QuestionCardWidget extends StatelessWidget {
                       ),
                     ],
                   ),
-                ] else if (!readOnly && !row.questionActive) ...[
+                ] else if (!widget.readOnly && !row.questionActive) ...[
                   const SizedBox(height: 4),
                   Text(
-                    strings.questionExpired,
+                    s.questionExpired,
                     style: TextStyle(fontSize: 12.5, color: c.textMuted),
                   ),
                 ],

@@ -3,7 +3,7 @@
 //! 所有状态变更、WebSocket 收发、退避重连与超时收敛全部串行落在一条 tokio 任务里，
 //! 避免多线程锁竞争和事件乱序；每次状态变动后构造不可变 `UiState` 推送给订阅者。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use mt_relay_protocol::{
     AssistFailReason, HistoryFailReason, MirrorMessage, MobileLauncher, MobilePane, MobileProject,
-    MobileRejectReason, MobileToRelay, RelayToMobile, StartSessionFailReason, PROTOCOL_VERSION,
+    MobileRejectReason, MobileToRelay, QuestionAnswerItem, RelayToMobile, StartSessionFailReason,
+    PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -20,8 +21,9 @@ use uuid::Uuid;
 use crate::api::types::{
     UiAssistFailReason, UiAssistState, UiFilesAssistState, UiHistoryFailReason, UiHistoryListState,
     UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode, UiPhase,
-    UiProjectFile, UiRejectReason, UiSavedDesktop, UiSkillItem, UiSkillsAssistState, UiStartError,
-    UiStartMode, UiStartSessionState, UiState, UiTerminalKey, UiTerminalScreen, UiUploadFileInput,
+    UiProjectFile, UiQuestionAnswerItem, UiRejectReason, UiSavedDesktop, UiSkillItem,
+    UiSkillsAssistState, UiStartError, UiStartMode, UiStartSessionState, UiState, UiTerminalKey,
+    UiTerminalScreen, UiUploadFileInput,
 };
 use crate::command_slot::{
     CommandReceiptStatus, CommandReceiptView, CommandSlot, CommandUnknownCause,
@@ -96,6 +98,14 @@ struct ConnectRequest {
     stale_code: bool,
 }
 
+/// 连着不支持 `AnswerQuestionBatch` 的旧中转 / 旧桌面时，纯单选整组表单按序逐题降级队列。
+#[derive(Debug, Clone)]
+struct LegacyAnswerBatch {
+    seq: u64,
+    question_id: String,
+    remaining: VecDeque<(u32, u32)>,
+}
+
 #[derive(Debug, Clone)]
 struct InternalMirror {
     pane_id: String,
@@ -110,6 +120,7 @@ struct InternalMirror {
     terminal_screen: Option<UiTerminalScreen>,
     terminal_loaded: bool,
     pending_terminal_key_ids: HashSet<String>,
+    pending_legacy_batch: Option<LegacyAnswerBatch>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +214,12 @@ enum ActorCmd {
         question_id: String,
         question_index: u32,
         option_index: u32,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    AnswerQuestionBatch {
+        seq: u64,
+        question_id: String,
+        answers: Vec<UiQuestionAnswerItem>,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     ClearCommandReceipt,
@@ -343,6 +360,7 @@ struct ActorState {
     supports_terminal_view: bool,
     supports_input_assist: bool,
     supports_attachments: bool,
+    supports_question_batch: bool,
     projects: Vec<MobileProject>,
     launchers: Vec<MobileLauncher>,
 
@@ -389,6 +407,7 @@ impl ActorState {
             supports_terminal_view: false,
             supports_input_assist: false,
             supports_attachments: false,
+            supports_question_batch: false,
             projects: Vec::new(),
             launchers: Vec::new(),
             mirror: None,
@@ -515,6 +534,7 @@ impl ActorState {
         self.supports_terminal_view = false;
         self.supports_input_assist = false;
         self.supports_attachments = false;
+        self.supports_question_batch = false;
         self.projects.clear();
         self.launchers.clear();
         self.mirror = None;
@@ -697,6 +717,7 @@ impl ActorState {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
                     mirror.pending_terminal_key_ids.clear();
+                    mirror.pending_legacy_batch = None;
                 }
                 self.fail_pending_assist_offline();
                 self.uploads.on_link_lost();
@@ -801,6 +822,7 @@ impl ActorState {
             supports_terminal_view: self.supports_terminal_view,
             supports_input_assist: self.supports_input_assist,
             supports_attachments: self.supports_attachments,
+            supports_question_batch: self.supports_question_batch,
             projects: self.projects.iter().map(Into::into).collect(),
             launchers: self.launchers.iter().map(Into::into).collect(),
             mirror,
@@ -989,6 +1011,7 @@ impl ActorState {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.reset_for_new_link();
                     mirror.pending_terminal_key_ids.clear();
+                    mirror.pending_legacy_batch = None;
                 }
 
                 self.current_desktop_key = Some(desktop_key.clone());
@@ -1096,6 +1119,7 @@ impl ActorState {
                         mirror
                             .slot
                             .expire(CommandUnknownCause::DesktopOffline, None);
+                        mirror.pending_legacy_batch = None;
                     }
                     self.fail_pending_offline();
                     self.uploads.on_desktop_offline();
@@ -1110,6 +1134,7 @@ impl ActorState {
                 supports_terminal_view,
                 supports_input_assist,
                 supports_attachments,
+                supports_question_batch,
             } => {
                 self.projects = projects;
                 self.launchers = launchers;
@@ -1117,6 +1142,7 @@ impl ActorState {
                 self.supports_terminal_view = supports_terminal_view;
                 self.supports_input_assist = supports_input_assist;
                 self.supports_attachments = supports_attachments;
+                self.supports_question_batch = supports_question_batch;
 
                 // 若重连到了不支持终端视图的旧桌面端，自动回退回对话视图，避免退出时误发退订。
                 if !self.supports_terminal_view {
@@ -1239,6 +1265,7 @@ impl ActorState {
                 if let Some(mirror) = &mut self.mirror {
                     if mirror.pane_id == pane_id {
                         mirror.closed = true;
+                        mirror.pending_legacy_batch = None;
                         self.emit();
                     }
                 }
@@ -1253,6 +1280,7 @@ impl ActorState {
                 // 在镜像路由之前处理附件清理：即使镜像页已关也照样收拾本次带出的附件。
                 let upload_changed = self.uploads.handle_command_receipt(&command_id, ok, reason);
                 let mut mirror_changed = false;
+                let mut next_legacy: Option<(String, u64, String, u32, u32)> = None;
                 if let Some(mirror) = &mut self.mirror {
                     if mirror.pane_id == pane_id {
                         if mirror.pending_terminal_key_ids.remove(&command_id) {
@@ -1265,8 +1293,35 @@ impl ActorState {
                             }
                         } else if mirror.slot.settle(&command_id, ok, reason) {
                             mirror_changed = true;
+                            if !ok {
+                                mirror.pending_legacy_batch = None;
+                            } else if let Some(batch) = mirror.pending_legacy_batch.as_mut() {
+                                if let Some((qi, oi)) = batch.remaining.pop_front() {
+                                    let seq = batch.seq;
+                                    let qid = batch.question_id.clone();
+                                    if batch.remaining.is_empty() {
+                                        mirror.pending_legacy_batch = None;
+                                    }
+                                    let next_cmd = Uuid::new_v4().to_string();
+                                    mirror.slot.begin_answer(next_cmd.clone(), seq, 1);
+                                    next_legacy = Some((next_cmd, seq, qid, qi, oi));
+                                } else {
+                                    mirror.pending_legacy_batch = None;
+                                }
+                            }
                         }
                     }
+                }
+                if let Some((next_cmd, seq, qid, qi, oi)) = next_legacy {
+                    self.send_ws(MobileToRelay::AnswerQuestion {
+                        pane_id,
+                        command_id: next_cmd.clone(),
+                        seq,
+                        question_id: qid,
+                        question_index: qi,
+                        option_index: oi,
+                    });
+                    self.arm_command_timeout(next_cmd);
                 }
                 if upload_changed || mirror_changed {
                     self.emit();
@@ -1538,6 +1593,7 @@ impl ActorState {
             terminal_screen: None,
             terminal_loaded: false,
             pending_terminal_key_ids: HashSet::new(),
+            pending_legacy_batch: None,
         });
         if self.phase == UiPhase::Connected {
             self.send_ws(MobileToRelay::SubscribePane { pane_id });
@@ -1935,6 +1991,92 @@ impl ActorState {
                 self.arm_command_timeout(command_id);
                 self.emit();
                 let _ = reply.send(true);
+            }
+
+            ActorCmd::AnswerQuestionBatch {
+                seq,
+                question_id,
+                answers,
+                reply,
+            } => {
+                if question_id.is_empty() || answers.is_empty() || !self.mirror_ready() {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let slot_busy = self
+                    .mirror
+                    .as_ref()
+                    .is_some_and(|m| m.slot.pending_command_id.is_some());
+                if slot_busy {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let pane_id = self.mirror.as_ref().unwrap().pane_id.clone();
+
+                if self.supports_question_batch {
+                    let wire_answers: Vec<QuestionAnswerItem> = answers
+                        .into_iter()
+                        .map(|a| QuestionAnswerItem {
+                            option_indices: a.option_indices,
+                            custom_text: a
+                                .custom_text
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty()),
+                        })
+                        .collect();
+                    let count = wire_answers.len() as u32;
+                    let command_id = Uuid::new_v4().to_string();
+                    let mirror = self.mirror.as_mut().unwrap();
+                    mirror.pending_legacy_batch = None;
+                    mirror.slot.begin_answer(command_id.clone(), seq, count);
+                    self.send_ws(MobileToRelay::AnswerQuestionBatch {
+                        pane_id,
+                        command_id: command_id.clone(),
+                        seq,
+                        question_id,
+                        answers: wire_answers,
+                    });
+                    self.arm_command_timeout(command_id);
+                    self.emit();
+                    let _ = reply.send(true);
+                } else {
+                    // 旧中转 / 旧桌面降级：仅接受纯单选且无自定义文本，按序逐题发 AnswerQuestion
+                    let mut steps: VecDeque<(u32, u32)> = VecDeque::with_capacity(answers.len());
+                    for (qi, ans) in answers.iter().enumerate() {
+                        let has_custom = ans
+                            .custom_text
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if ans.option_indices.len() != 1 || has_custom {
+                            let _ = reply.send(false);
+                            return true;
+                        }
+                        steps.push_back((qi as u32, ans.option_indices[0]));
+                    }
+                    let Some((first_qi, first_oi)) = steps.pop_front() else {
+                        let _ = reply.send(false);
+                        return true;
+                    };
+                    let command_id = Uuid::new_v4().to_string();
+                    let mirror = self.mirror.as_mut().unwrap();
+                    mirror.slot.begin_answer(command_id.clone(), seq, 1);
+                    mirror.pending_legacy_batch = (!steps.is_empty()).then(|| LegacyAnswerBatch {
+                        seq,
+                        question_id: question_id.clone(),
+                        remaining: steps,
+                    });
+                    self.send_ws(MobileToRelay::AnswerQuestion {
+                        pane_id,
+                        command_id: command_id.clone(),
+                        seq,
+                        question_id,
+                        question_index: first_qi,
+                        option_index: first_oi,
+                    });
+                    self.arm_command_timeout(command_id);
+                    self.emit();
+                    let _ = reply.send(true);
+                }
             }
 
             ActorCmd::ClearCommandReceipt => {
@@ -2382,6 +2524,7 @@ impl ActorState {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
                     mirror.pending_terminal_key_ids.clear();
+                    mirror.pending_legacy_batch = None;
                 }
                 self.fail_pending_assist_offline();
                 self.uploads.on_link_lost();
@@ -2413,6 +2556,7 @@ impl ActorState {
                         .slot
                         .expire(CommandUnknownCause::Timeout, Some(&command_id))
                     {
+                        mirror.pending_legacy_batch = None;
                         self.emit();
                     }
                 }
@@ -2805,6 +2949,31 @@ impl MobileClientCore {
         rx.await.unwrap_or(false)
     }
 
+    pub async fn answer_question_batch(
+        &self,
+        seq: i64,
+        question_id: String,
+        answers: Vec<UiQuestionAnswerItem>,
+    ) -> bool {
+        if seq < 0 || answers.is_empty() {
+            return false;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::AnswerQuestionBatch {
+                seq: seq as u64,
+                question_id,
+                answers,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
     pub fn clear_command_receipt(&self) {
         let _ = self.cmd_tx.send(ActorCmd::ClearCommandReceipt);
     }
@@ -3070,6 +3239,7 @@ mod tests {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         }
     }
 
@@ -3405,5 +3575,171 @@ mod tests {
         assert_ne!(conn_id(&state), id);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn answer_question_batch_uses_batch_protocol_when_supported() {
+        let (mut state, mut out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+        state.handle_cmd(ActorCmd::OpenMirror {
+            pane_id: "pane-1".into(),
+            title: "agy".into(),
+        });
+        let _ = drain(&mut out);
+
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::AnswerQuestionBatch {
+            seq: 5,
+            question_id: "agy:5:0".into(),
+            answers: vec![
+                UiQuestionAnswerItem {
+                    option_indices: vec![1],
+                    custom_text: None,
+                },
+                UiQuestionAnswerItem {
+                    option_indices: vec![0, 2],
+                    custom_text: None,
+                },
+            ],
+            reply,
+        });
+        assert!(rx.await.unwrap());
+
+        let sent = drain(&mut out);
+        let cmd_id = match &sent[0] {
+            MobileToRelay::AnswerQuestionBatch {
+                pane_id,
+                command_id,
+                seq,
+                question_id,
+                answers,
+            } => {
+                assert_eq!(pane_id, "pane-1");
+                assert_eq!(*seq, 5);
+                assert_eq!(question_id, "agy:5:0");
+                assert_eq!(answers.len(), 2);
+                assert_eq!(answers[1].option_indices, vec![0, 2]);
+                command_id.clone()
+            }
+            other => panic!("expected AnswerQuestionBatch, got {other:?}"),
+        };
+
+        state.handle_ws_message(
+            id,
+            RelayToMobile::CommandReceipt {
+                pane_id: "pane-1".into(),
+                command_id: cmd_id,
+                ok: true,
+                reason: None,
+            },
+        );
+        assert_eq!(
+            state.mirror.as_ref().unwrap().slot.answered_progress.get(&5),
+            Some(&2)
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_question_batch_falls_back_to_sequential_legacy_answers() {
+        let (mut state, mut out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+        let mut snap = snapshot_with_pane("pane-1");
+        if let RelayToMobile::SessionsSnapshot {
+            supports_question_batch,
+            ..
+        } = &mut snap
+        {
+            *supports_question_batch = false;
+        }
+        state.handle_ws_message(id, snap);
+        state.handle_cmd(ActorCmd::OpenMirror {
+            pane_id: "pane-1".into(),
+            title: "claude".into(),
+        });
+        let _ = drain(&mut out);
+
+        // 旧端不支持多选：直接拒绝
+        let (bad_reply, bad_rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::AnswerQuestionBatch {
+            seq: 3,
+            question_id: "q-1".into(),
+            answers: vec![UiQuestionAnswerItem {
+                option_indices: vec![0, 1],
+                custom_text: None,
+            }],
+            reply: bad_reply,
+        });
+        assert!(!bad_rx.await.unwrap());
+
+        // 纯单选两题：按序发第 0 题，回执 ok 后自动发第 1 题
+        let (ok_reply, ok_rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::AnswerQuestionBatch {
+            seq: 3,
+            question_id: "q-1".into(),
+            answers: vec![
+                UiQuestionAnswerItem {
+                    option_indices: vec![1],
+                    custom_text: None,
+                },
+                UiQuestionAnswerItem {
+                    option_indices: vec![0],
+                    custom_text: None,
+                },
+            ],
+            reply: ok_reply,
+        });
+        assert!(ok_rx.await.unwrap());
+
+        let sent1 = drain(&mut out);
+        let cmd1 = match &sent1[0] {
+            MobileToRelay::AnswerQuestion {
+                command_id,
+                question_index,
+                option_index,
+                ..
+            } => {
+                assert_eq!((*question_index, *option_index), (0, 1));
+                command_id.clone()
+            }
+            other => panic!("expected legacy AnswerQuestion 0, got {other:?}"),
+        };
+
+        state.handle_ws_message(
+            id,
+            RelayToMobile::CommandReceipt {
+                pane_id: "pane-1".into(),
+                command_id: cmd1,
+                ok: true,
+                reason: None,
+            },
+        );
+        let sent2 = drain(&mut out);
+        let cmd2 = match &sent2[0] {
+            MobileToRelay::AnswerQuestion {
+                command_id,
+                question_index,
+                option_index,
+                ..
+            } => {
+                assert_eq!((*question_index, *option_index), (1, 0));
+                command_id.clone()
+            }
+            other => panic!("expected legacy AnswerQuestion 1, got {other:?}"),
+        };
+
+        state.handle_ws_message(
+            id,
+            RelayToMobile::CommandReceipt {
+                pane_id: "pane-1".into(),
+                command_id: cmd2,
+                ok: true,
+                reason: None,
+            },
+        );
+        assert_eq!(
+            state.mirror.as_ref().unwrap().slot.answered_progress.get(&3),
+            Some(&2)
+        );
     }
 }

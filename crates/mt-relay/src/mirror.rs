@@ -28,7 +28,13 @@ use std::time::SystemTime;
 use mt_ai::AgentKind;
 use mt_ai::sessions as ai_sessions;
 use mt_core::path_key::windows_eq_key;
-use mt_relay_protocol::{MirrorMessage, MirrorQuestionItem, MirrorQuestionOption};
+use mt_relay_protocol::{
+    MirrorMessage, MirrorQuestionItem, MirrorQuestionOption, QuestionAnswerItem,
+};
+
+/// 整组批量作答允许的最大题目数与单题自定义文本上限(字节)。
+const MAX_QUESTION_BATCH_ITEMS: usize = 32;
+const MAX_CUSTOM_ANSWER_BYTES: usize = 4096;
 
 /// 该 agent 是否有本模块能解析的会话记录(Claude / Codex / Grok / OMP / pi / agy 六家)。
 ///
@@ -91,6 +97,68 @@ pub struct AnswerKeys {
     pub keys: String,
     /// 选中选项的 label(登记为移动端指令原文,镜像回流改标来源用)
     pub label: String,
+}
+
+/// 整组批量作答每拍写入 PTY 后的停顿档位,避免 TUI 切题或打开输入框时吞掉后续按键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerStepPause {
+    /// 最后一拍,无需额外等待
+    None,
+    /// 同题内移动/空格勾选后的微停
+    Key,
+    /// 切到下一题或提交确认页前的换页等待
+    Step,
+    /// 选中 Other 后等待文本输入框挂载
+    InputMode,
+    /// 自定义文本写入后、单独补写提交回车前的间隔:与移动端指令正文 → 回车同口径,
+    /// 由写入方取它的 `submit_delay`(为什么必须分两次写见 relay.rs 的 `MOBILE_SUBMIT_DELAY`)
+    Submit,
+}
+
+/// 整组批量作答单拍写入的内容种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerStepKind {
+    /// 按键序列(方向键 / 空格 / Tab / 回车 / 热键),原样写入 PTY
+    Keys,
+    /// 用户的自定义回答(已清洗成单行、不含回车):写入方按移动端指令正文同口径编码
+    /// (终端开着 bracketed paste 就包裹),提交回车是计划里单独的下一拍
+    Text,
+}
+
+/// 整组批量作答的单拍写入动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerKeyStep {
+    /// [`AnswerStepKind::Keys`] 时是按键序列,[`AnswerStepKind::Text`] 时是自定义文本本身
+    pub keys: String,
+    pub kind: AnswerStepKind,
+    pub pause: AnswerStepPause,
+}
+
+impl AnswerKeyStep {
+    /// 一拍按键。
+    fn press(keys: impl Into<String>, pause: AnswerStepPause) -> Self {
+        Self {
+            keys: keys.into(),
+            kind: AnswerStepKind::Keys,
+            pause,
+        }
+    }
+
+    /// 一拍自定义文本(随后固定隔 [`AnswerStepPause::Submit`] 再单独写提交回车)。
+    fn text(text: impl Into<String>) -> Self {
+        Self {
+            keys: text.into(),
+            kind: AnswerStepKind::Text,
+            pause: AnswerStepPause::Submit,
+        }
+    }
+}
+
+/// [`MirrorParser::answer_batch_plan_with_cursor`] 的产物:分拍按键计划与每题标签列表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerBatchPlan {
+    pub steps: Vec<AnswerKeyStep>,
+    pub labels: Vec<String>,
 }
 
 /// 增量解析器:按字节块喂入,只消费完整行(以 `\n` 结尾),半行留待下一块拼接。
@@ -486,13 +554,14 @@ impl MirrorParser {
                     .items
                     .iter()
                     .flat_map(|item| {
-                        // Claude 的 answers 按题文对账;Codex 按题目 id
-                        answer
+                        // Claude 的 answers 按题文对账;Codex / agy 按题目 id
+                        let raw = answer
                             .answers
                             .get(&item.question)
                             .or_else(|| answer.answers.get(&item.id))
                             .cloned()
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        expand_multi_answer_labels(item, raw)
                     })
                     .collect()
             };
@@ -518,8 +587,8 @@ impl MirrorParser {
     /// 四家 TUI 都会在选项末尾自动追加一个会话记录里没有的兜底项
     /// (Claude「Other」/Codex「None of the above」/Grok「z. Type your answer here」/OMP「Other (type your own)」),
     /// 这里补进卡片与挂起,让移动端也点得到它——追加在尾部,已有选项的下标映射
-    /// 不受影响。选中后 TUI 进入文本输入态(Codex 直接提交),移动端用下方
-    /// 指令输入框接着打字即可。
+    /// 不受影响。选中后 TUI 进入文本输入态(Codex 直接提交,是普通选项):整组作答时
+    /// 自定义文本随卡片一起提交;逐题作答(旧链路)时移动端用下方指令输入框接着打字。
     fn push_question(
         &mut self,
         mut question: ai_sessions::AiQuestion,
@@ -537,7 +606,7 @@ impl MirrorParser {
             if let Some(index) = item.recommended_index.as_mut() {
                 *index = (*index).min(item.options.len().saturating_sub(1));
             }
-            // 多选题 v1 只展示不可点选,不补
+            // 多选题不补:多选可整组作答(勾选预置选项),但不追加兜底项
             if !item.multi_select {
                 item.options.push(ai_sessions::AiQuestionOption {
                     label: extra_label.to_string(),
@@ -627,6 +696,11 @@ impl MirrorParser {
             && option_index as usize == item.options.len() - 1;
         let is_omp_other = matches!(self.agent, MirrorAgent::Omp)
             && option_index as usize == item.options.len() - 1;
+        // Claude Code(2.1.333 实测)的 Other 行光标移上去就已经是输入态,后续文本由用户
+        // 经指令输入框补上;在**空的** Other 行上按回车会把整次提问拒掉(记录里是
+        // `User rejected tool use`),所以只移动、不回车
+        let is_claude_other = matches!(self.agent, MirrorAgent::Claude)
+            && option_index as usize == item.options.len() - 1;
         let initial = if matches!(self.agent, MirrorAgent::Omp) {
             item.recommended_index.unwrap_or(0)
         } else {
@@ -643,21 +717,26 @@ impl MirrorParser {
             } else {
                 up.repeat(initial - target)
             };
-            keys.push('\r');
+            if !is_claude_other {
+                keys.push('\r');
+            }
             keys
         };
-        // OMP 多题最后一题普通选项后进入 Submit 页,需要第二个 CR。
+        // OMP 与 Claude 多题最后一题普通选项后进入 Submit / 复核页,需要第二个 CR
+        // (Claude 2.1.333 实测:答完末题停在「Review your answers」,不会自动提交)。
         // Other 会打开输入态,不能提交第二个 CR。
-        if matches!(self.agent, MirrorAgent::Omp)
+        if matches!(self.agent, MirrorAgent::Omp | MirrorAgent::Claude)
             && question_index + 1 == pending.question.items.len() as u32
             && pending.question.items.len() > 1
             && !is_omp_other
+            && !is_claude_other
         {
             keys.push('\r');
         }
-        // 已知限制:最后一题选 Other 后,OMP 会切到 Submit 页;手机端自定义文本
-        // 发完后无法通过底部输入框发送裸回车(sendMobileCommand 会 trim 空文本),
-        // 因此用户需要回到桌面再按一次 Enter 完成提交。
+        // 已知限制:最后一题选 Other 后,OMP / Claude 会切到 Submit / 复核页;手机端自定义
+        // 文本发完后无法通过底部输入框发送裸回车(sendMobileCommand 会 trim 空文本),
+        // 因此用户需要在终端视图(或回到桌面)再按一次 Enter 完成提交。
+        // 整组批量作答([`Self::answer_batch_plan_with_cursor`])没有这个限制。
         Some(AnswerKeys {
             keys,
             label: option.label.clone(),
@@ -670,6 +749,283 @@ impl MirrorParser {
             pending.answered_items += 1;
         }
     }
+
+    /// 整组批量作答(t3code 风格表单统一提交):校验 `seq` 与 `question_id` 仍挂起、
+    /// 尚未经旧链路作答过部分题目、答案数与题目数完全对齐且每题合法,返回分拍注入计划。
+    ///
+    /// - 单选题:支持预置选项下标,以及选会进文本输入态的尾部兜底项(Claude / agy「Other」、
+    ///   OMP「Other (type your own)」、Grok「Type your answer here」)附带内联 `custom_text`:
+    ///   先打开输入态,间隔一拍写入清洗过的单行文本([`AnswerStepKind::Text`]),再隔
+    ///   [`AnswerStepPause::Submit`] 单独写 `\r`。选了这类兜底项却没有非空文本一律拒绝——
+    ///   TUI 会停在输入框里,后续按键全灌进去。Codex 的「None of the above」选中即提交、
+    ///   没有输入态,按普通选项处理;对 Codex 带非空 `custom_text` 同样拒绝(无处可落)。
+    /// - 多选题:先对 `option_indices` 升序去重,按最短下移路径逐项 `Space` 勾选,再按各家
+    ///   CLI 规则推进/提交:agy 回车确认(末题即提交);Claude 用 `\t` 切到下一题页签 /
+    ///   Submit 复核页(多选里回车是切换勾选,不能用来收尾);OMP 同样用 `\t`。
+    /// - 收尾:Claude 与 OMP 的多题(以及单题多选)最后停在复核 / Submit 页,补一个 `\r`。
+    ///
+    /// 按键规则的验证状态:**Claude Code 2.1.333 与 agy 1.5.23 是 2026-12-03 真机实测**
+    /// (单选 / 多选 / 混合 / Other 文本,逐键与连发各跑过);**Grok 与 OMP 的多选规则没有
+    /// 真机验证过**,是照各自单选路径的经验推的。
+    pub fn answer_batch_plan(
+        &self,
+        seq: u64,
+        question_id: &str,
+        answers: &[QuestionAnswerItem],
+    ) -> Option<AnswerBatchPlan> {
+        self.answer_batch_plan_with_cursor(seq, question_id, answers, false)
+    }
+
+    /// 同 [`Self::answer_batch_plan`],按目标终端当前 `DECCKM`(`app_cursor`) 编码方向键。
+    pub fn answer_batch_plan_with_cursor(
+        &self,
+        seq: u64,
+        question_id: &str,
+        answers: &[QuestionAnswerItem],
+        app_cursor: bool,
+    ) -> Option<AnswerBatchPlan> {
+        let pending = self
+            .pending
+            .iter()
+            .find(|p| p.seq == seq && p.question.tool_use_id == question_id)?;
+        let total = pending.question.items.len();
+        if pending.answered_items != 0
+            || total == 0
+            || total > MAX_QUESTION_BATCH_ITEMS
+            || answers.len() != total
+        {
+            return None;
+        }
+
+        let down = if app_cursor { "\x1bOB" } else { "\x1b[B" };
+        let up = if app_cursor { "\x1bOA" } else { "\x1b[A" };
+        let mut steps: Vec<AnswerKeyStep> = Vec::new();
+        let mut labels: Vec<String> = Vec::new();
+        // 尾部兜底项选中后会进文本输入态的几家(Claude / agy / OMP / Grok;pi 不出卡片,按 OMP
+        // 算只为穷尽)。Codex 的「None of the above」选中即提交,就是普通选项
+        let fallback_opens_input = !matches!(self.agent, MirrorAgent::Codex);
+
+        for (qi, (item, ans)) in pending.question.items.iter().zip(answers.iter()).enumerate() {
+            let is_last = qi + 1 == total;
+            let next_pause = if is_last {
+                AnswerStepPause::None
+            } else {
+                AnswerStepPause::Step
+            };
+            let initial = if matches!(self.agent, MirrorAgent::Omp) {
+                item.recommended_index.unwrap_or(0)
+            } else {
+                0
+            };
+
+            if item.multi_select {
+                if ans.option_indices.is_empty() {
+                    return None;
+                }
+                let mut sorted: Vec<usize> = Vec::with_capacity(ans.option_indices.len());
+                for &raw_idx in &ans.option_indices {
+                    let idx = raw_idx as usize;
+                    if idx >= item.options.len() {
+                        return None;
+                    }
+                    sorted.push(idx);
+                }
+                sorted.sort_unstable();
+                sorted.dedup();
+
+                let mut cur = initial;
+                for &idx in &sorted {
+                    let mut keys = cursor_move_keys(cur, idx, up, down);
+                    keys.push(' ');
+                    steps.push(AnswerKeyStep::press(keys, AnswerStepPause::Key));
+                    labels.push(item.options[idx].label.clone());
+                    cur = idx;
+                }
+
+                match self.agent {
+                    MirrorAgent::Omp => {
+                        // OMP 多选里 Enter 是 toggle,必须用 Tab 切到下一题或 Submit tab
+                        steps.push(AnswerKeyStep::press("\t", AnswerStepPause::Step));
+                    }
+                    MirrorAgent::Claude => {
+                        // Claude Code(2.1.333 实测)多选列表里回车与空格**都是切换勾选**——
+                        // 用回车收尾会把刚勾的最后一项取消掉、且不提交。Tab 切到下一题页签,
+                        // 末题(单题也一样)切到 Submit 复核页,由下面的收尾回车提交
+                        steps.push(AnswerKeyStep::press("\t", AnswerStepPause::Step));
+                    }
+                    _ => {
+                        // agy(1.5.23 实测):回车带着当前勾选进下一题,末题即提交全部,没有复核页。
+                        // Grok 照此推,未实测;Codex 没有多选形态,走不到这里
+                        steps.push(AnswerKeyStep::press("\r", next_pause));
+                    }
+                }
+            } else {
+                if ans.option_indices.len() != 1 {
+                    return None;
+                }
+                let target = ans.option_indices[0] as usize;
+                let option = item.options.get(target)?;
+                let opens_input = fallback_opens_input && target + 1 == item.options.len();
+                let custom = match ans.custom_text.as_deref() {
+                    Some(raw) if raw.len() > MAX_CUSTOM_ANSWER_BYTES => return None,
+                    Some(raw) => sanitize_inline_answer(raw),
+                    None => None,
+                };
+                // Codex 没有可写自定义文本的输入态:文本只会落进下一题或主输入框
+                if custom.is_some() && matches!(self.agent, MirrorAgent::Codex) {
+                    return None;
+                }
+
+                if opens_input {
+                    // 进输入态的兜底项必须带文本:否则 TUI 停在输入框里,后续题目的按键
+                    // (以及 OMP 收尾的 Submit 回车)全会灌进去
+                    let text = custom?;
+                    let select_keys = match self.agent {
+                        // grok 的自由输入项不在方向键导航序列里,热键 z 直达输入态
+                        MirrorAgent::Grok => "z".to_string(),
+                        // Claude Code(2.1.333 实测)的 Other 行光标移上去就已经是输入态,
+                        // 直接打字即可;在**空的** Other 行上按回车会把整次提问拒掉
+                        // (记录里是 `User rejected tool use`),所以这里只移动、不回车
+                        MirrorAgent::Claude => cursor_move_keys(initial, target, up, down),
+                        // agy(1.5.23 实测)等:回车打开输入框
+                        _ => {
+                            let mut keys = cursor_move_keys(initial, target, up, down);
+                            keys.push('\r');
+                            keys
+                        }
+                    };
+                    if !select_keys.is_empty() {
+                        steps.push(AnswerKeyStep::press(select_keys, AnswerStepPause::InputMode));
+                    }
+                    // 文本与提交回车分两拍写(与移动端指令正文同口径)
+                    steps.push(AnswerKeyStep::text(text.clone()));
+                    steps.push(AnswerKeyStep::press("\r", next_pause));
+                    labels.push(text);
+                } else {
+                    // 非兜底项上的 custom_text(Codex 以外)不落 PTY,忽略
+                    let mut keys = cursor_move_keys(initial, target, up, down);
+                    keys.push('\r');
+                    steps.push(AnswerKeyStep::press(keys, next_pause));
+                    labels.push(option.label.clone());
+                }
+            }
+        }
+
+        // 末尾 Submit 确认页补发回车:
+        // - OMP:多题(最后一题即便是「Other + 文本」,文本回车后也落在 Submit 页),
+        //   或单题多选(已 Tab 进 Submit tab)
+        // - Claude(2.1.333 实测):只要是多题、或者单题多选,最后都停在「Review your answers」
+        //   复核页(焦点在 Submit answers),要再按一次回车才提交——末题是单选时也一样,
+        //   不会自动提交;只有单题单选是回车直接提交
+        // - agy 没有复核页
+        let needs_final_submit = match self.agent {
+            MirrorAgent::Omp | MirrorAgent::Claude => {
+                total > 1 || pending.question.items[0].multi_select
+            }
+            _ => false,
+        };
+        if needs_final_submit {
+            if let Some(last) = steps.last_mut()
+                && last.pause == AnswerStepPause::None
+            {
+                last.pause = AnswerStepPause::Step;
+            }
+            steps.push(AnswerKeyStep::press("\r", AnswerStepPause::None));
+        }
+        if let Some(last) = steps.last_mut() {
+            last.pause = AnswerStepPause::None;
+        }
+
+        Some(AnswerBatchPlan { steps, labels })
+    }
+
+    /// 整组批量作答已锁定并开始注入:一次性推进进度到题数末尾,防并发重复提交。
+    pub fn mark_all_answered(&mut self, seq: u64, question_id: &str) {
+        if let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|p| p.seq == seq && p.question.tool_use_id == question_id)
+        {
+            pending.answered_items = pending.question.items.len();
+        }
+    }
+
+    /// 第一拍写入 PTY 尚未成功就失败时回滚进度,允许用户重试(中途写失败不回滚)。
+    pub fn rollback_answered(&mut self, seq: u64, question_id: &str) {
+        if let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|p| p.seq == seq && p.question.tool_use_id == question_id)
+        {
+            pending.answered_items = 0;
+        }
+    }
+}
+
+fn cursor_move_keys(from: usize, to: usize, up: &str, down: &str) -> String {
+    if to >= from {
+        down.repeat(to - from)
+    } else {
+        up.repeat(from - to)
+    }
+}
+
+/// 清洗单行自定义回答:换行与制表归一成空格、剔除其它控制字符(防 ESC 序列注入)。
+fn sanitize_inline_answer(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 将 agy 等 CLI 用 `", "` 拼成单串的多选题回答精确拆回各选项 label,
+/// 让移动端能逐项高亮勾选状态并与 `record_mobile_cmd` 精确对账。
+/// 优先匹配最长已知选项,避免选项自身含逗号时被误拆;拆不开则原样保留。
+fn expand_multi_answer_labels(item: &ai_sessions::AiQuestionItem, raw: Vec<String>) -> Vec<String> {
+    if !item.multi_select || raw.len() != 1 || item.options.is_empty() {
+        return raw;
+    }
+    let joined = raw[0].trim();
+    if joined.is_empty() {
+        return raw;
+    }
+    let mut known: Vec<&str> = item
+        .options
+        .iter()
+        .map(|o| o.label.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    known.sort_by_key(|label| std::cmp::Reverse(label.len()));
+    let mut parsed = Vec::new();
+    if split_joined_labels_dfs(joined, &known, &mut parsed) && !parsed.is_empty() {
+        parsed
+    } else {
+        raw
+    }
+}
+
+fn split_joined_labels_dfs(rem: &str, known: &[&str], out: &mut Vec<String>) -> bool {
+    for &label in known {
+        if let Some(after) = rem.strip_prefix(label) {
+            out.push(label.to_string());
+            if after.is_empty() {
+                return true;
+            }
+            if let Some(next) = after.strip_prefix(", ")
+                && split_joined_labels_dfs(next, known, out)
+            {
+                return true;
+            }
+            out.pop();
+        }
+    }
+    false
 }
 
 /// Codex 会话记录里的系统注入 user 行(`<user_instructions>`/`<turn_aborted>`/
@@ -1956,6 +2312,493 @@ mod tests {
         let synthetic = r#"{"type":"message","timestamp":"t2","message":{"role":"user","synthetic":true,"content":[{"type":"text","text":"internal"}]}}"#;
         assert!(parser.feed(format!("{synthetic}\n").as_bytes()).is_empty());
         assert!(parser.answer_keys(0, "ask-synthetic", 0, 0).is_some());
+    }
+
+    /// 整组批量作答:agy 混合题(单选自定义 + 多选乱序去重)、回流逗号拼接拆回(含本身带逗号的选项)。
+    #[test]
+    fn answer_batch_plan_agy_mixed_custom_and_multi_label_split() {
+        let mut parser = MirrorParser::new(MirrorAgent::Agy, r"D:\ws");
+        let plan_line = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t1","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["A","B"],"question":"Q1?"},{"is_multi_select":true,"options":["甲, 含逗号","乙","丙"],"question":"Q2?"}]}}]}"#;
+        let msgs = parser.feed(format!("{plan_line}\n").as_bytes());
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].seq, 0);
+
+        let batch = parser
+            .answer_batch_plan_with_cursor(
+                0,
+                "agy:3:0",
+                &[
+                    QuestionAnswerItem {
+                        option_indices: vec![2], // Other
+                        custom_text: Some("自定义\n回答\x1b[31m".into()),
+                    },
+                    QuestionAnswerItem {
+                        option_indices: vec![2, 0, 2],
+                        custom_text: None,
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            batch.steps,
+            vec![
+                AnswerKeyStep::press("\x1b[B\x1b[B\r", AnswerStepPause::InputMode),
+                // 文本单独一拍(不带回车),隔 Submit 档再单独写提交回车
+                AnswerKeyStep {
+                    keys: "自定义 回答[31m".into(),
+                    kind: AnswerStepKind::Text,
+                    pause: AnswerStepPause::Submit,
+                },
+                AnswerKeyStep::press("\r", AnswerStepPause::Step),
+                AnswerKeyStep::press(" ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\x1b[B\x1b[B ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+        assert_eq!(batch.labels, vec!["自定义 回答[31m", "甲, 含逗号", "丙"]);
+
+        // 多选回流含带逗号的选项名:精准按已知选项拆开,不误拆
+        let generic = r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"t2","content":"Created At: t2\nA1: 自定义 回答\nA2: 甲, 含逗号, 丙"}"#;
+        let marks = parser.feed(format!("{generic}\n").as_bytes());
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].labels, vec!["自定义 回答", "甲, 含逗号", "丙"]);
+    }
+
+    /// 整组批量作答:OMP(recommended 偏移 + 多选 Tab + 末尾 Submit 回车)与 Claude 多题多选(Tab + Submit)。
+    #[test]
+    fn answer_batch_plan_omp_and_claude_multi_select() {
+        let mut omp = MirrorParser::new(MirrorAgent::Omp, PROJECT);
+        let omp_line = r#"{"type":"message","timestamp":"t1","message":{"role":"assistant","content":[{"type":"toolCall","id":"ask-m","name":"ask","arguments":{"questions":[{"id":"q1","question":"Pick?","options":[{"label":"A"},{"label":"B"},{"label":"C"}],"multi":true,"recommended":1}]}}]}}"#;
+        omp.feed(format!("{omp_line}\n").as_bytes());
+        let omp_plan = omp
+            .answer_batch_plan(
+                0,
+                "ask-m",
+                &[QuestionAnswerItem {
+                    option_indices: vec![0, 2],
+                    custom_text: None,
+                }],
+            )
+            .unwrap();
+        // 初始高亮在 recommended=1:先向上到 0 空格,再向下两格到 2 空格,Tab 去 Submit,回车提交
+        assert_eq!(
+            omp_plan.steps,
+            vec![
+                AnswerKeyStep::press("\x1b[A ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\x1b[B\x1b[B ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\t", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+
+        let mut claude = MirrorParser::new(MirrorAgent::Claude, PROJECT);
+        let claude_line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_mix","name":"AskUserQuestion","input":{"questions":[{"question":"Q1","header":"H1","options":[{"label":"A","description":""},{"label":"B","description":""}],"multiSelect":false},{"question":"Q2","header":"H2","options":[{"label":"X","description":""},{"label":"Y","description":""}],"multiSelect":true}]}}]}}"#;
+        claude.feed(format!("{claude_line}\n").as_bytes());
+        let claude_plan = claude
+            .answer_batch_plan(
+                0,
+                "toolu_mix",
+                &[
+                    QuestionAnswerItem {
+                        option_indices: vec![1],
+                        custom_text: None,
+                    },
+                    QuestionAnswerItem {
+                        option_indices: vec![0, 1],
+                        custom_text: None,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            claude_plan.steps,
+            vec![
+                AnswerKeyStep::press("\x1b[B\r", AnswerStepPause::Step),
+                AnswerKeyStep::press(" ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\x1b[B ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\t", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+    }
+
+    /// 喂一条 Claude 的 AskUserQuestion 行(每题两个真实选项 A / B,另由解析器追加 Other),
+    /// `multi[i]` 指明第 i 题是否多选。提问身份固定为 `toolu_x`,卡片 seq 为 0。
+    fn claude_parser_with_questions(multi: &[bool]) -> MirrorParser {
+        let questions: Vec<String> = multi
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                format!(
+                    r#"{{"question":"Q{i}","header":"H{i}","options":[{{"label":"A","description":""}},{{"label":"B","description":""}}],"multiSelect":{m}}}"#
+                )
+            })
+            .collect();
+        let line = format!(
+            r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_x","name":"AskUserQuestion","input":{{"questions":[{}]}}}}]}}}}"#,
+            questions.join(",")
+        );
+        let mut parser = MirrorParser::new(MirrorAgent::Claude, PROJECT);
+        let msgs = parser.feed(format!("{line}\n").as_bytes());
+        assert_eq!(msgs.len(), 1, "应只产出一张提问卡片");
+        parser
+    }
+
+    fn pick(indices: &[u32]) -> QuestionAnswerItem {
+        QuestionAnswerItem {
+            option_indices: indices.to_vec(),
+            custom_text: None,
+        }
+    }
+
+    /// Claude Code 2.1.333 真机实测(2026-12-03)钉下来的整组作答按键规则:
+    /// - 多选列表里回车是切换勾选,收尾一律用 Tab(单题也一样)切到复核页;
+    /// - 只要是多题、或单题多选,最后都停在「Review your answers」,要再补一个回车;
+    /// - 只有单题单选是回车直接提交。
+    #[test]
+    fn answer_batch_plan_claude_review_page_rules() {
+        // 单题多选:勾第 1、2 项 → Tab 进复核页 → 回车提交(不能拿回车收尾)
+        let single_multi = claude_parser_with_questions(&[true]);
+        assert_eq!(
+            single_multi
+                .answer_batch_plan(0, "toolu_x", &[pick(&[0, 1])])
+                .unwrap()
+                .steps,
+            vec![
+                AnswerKeyStep::press(" ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\x1b[B ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\t", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+
+        // 两题都是单选:答完末题停在复核页,必须再补一个回车
+        let two_single = claude_parser_with_questions(&[false, false]);
+        assert_eq!(
+            two_single
+                .answer_batch_plan(0, "toolu_x", &[pick(&[1]), pick(&[0])])
+                .unwrap()
+                .steps,
+            vec![
+                AnswerKeyStep::press("\x1b[B\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+
+        // 多选在前、单选在后:Tab 切到下一题,末题回车后同样落在复核页
+        let multi_then_single = claude_parser_with_questions(&[true, false]);
+        assert_eq!(
+            multi_then_single
+                .answer_batch_plan(0, "toolu_x", &[pick(&[1]), pick(&[1])])
+                .unwrap()
+                .steps,
+            vec![
+                AnswerKeyStep::press("\x1b[B ", AnswerStepPause::Key),
+                AnswerKeyStep::press("\t", AnswerStepPause::Step),
+                AnswerKeyStep::press("\x1b[B\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+
+        // 单题单选:回车直接提交,没有复核页,不补键
+        let single_single = claude_parser_with_questions(&[false]);
+        assert_eq!(
+            single_single
+                .answer_batch_plan(0, "toolu_x", &[pick(&[1])])
+                .unwrap()
+                .steps,
+            vec![AnswerKeyStep::press("\x1b[B\r", AnswerStepPause::None)]
+        );
+    }
+
+    /// Claude Code 2.1.333 真机实测:Other 行光标移上去就是输入态,在空的 Other 行上按回车
+    /// 会把整次提问拒掉——所以选 Other 只移动、不回车,文本写完再单独回车(随后自动进下一题)。
+    #[test]
+    fn answer_batch_plan_claude_other_moves_without_enter() {
+        let parser = claude_parser_with_questions(&[false, false]);
+        let plan = parser
+            .answer_batch_plan(
+                0,
+                "toolu_x",
+                &[
+                    QuestionAnswerItem {
+                        // 两个真实选项之后的尾项 = Other
+                        option_indices: vec![2],
+                        custom_text: Some("purple haze".into()),
+                    },
+                    pick(&[1]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            plan.steps,
+            vec![
+                AnswerKeyStep::press("\x1b[B\x1b[B", AnswerStepPause::InputMode),
+                AnswerKeyStep::text("purple haze"),
+                AnswerKeyStep::press("\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\x1b[B\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+        assert_eq!(plan.labels, vec!["purple haze", "B"]);
+    }
+
+    /// 旧的逐题点选路径同样按 Claude Code 2.1.333 的实测规则走:
+    /// Other 只移动不回车;多题答完末题要多一个回车过复核页。
+    #[test]
+    fn answer_keys_claude_other_and_review_page() {
+        let mut parser = claude_parser_with_questions(&[false, false]);
+        // 第 1 题选 Other:只把光标移到 Other 行,文本由用户随后经指令输入框补上
+        assert_eq!(
+            parser.answer_keys(0, "toolu_x", 0, 2).unwrap().keys,
+            "\x1b[B\x1b[B"
+        );
+        // 第 1 题选普通项:一个回车(自动进下一题)
+        assert_eq!(
+            parser.answer_keys(0, "toolu_x", 0, 1).unwrap().keys,
+            "\x1b[B\r"
+        );
+        parser.mark_answered(0);
+        // 末题选普通项:选中的回车 + 复核页的回车
+        assert_eq!(
+            parser.answer_keys(0, "toolu_x", 1, 0).unwrap().keys,
+            "\r\r"
+        );
+        // 末题选 Other:只移动;文本回车后停在复核页,那一下回车由用户在终端视图补
+        assert_eq!(
+            parser.answer_keys(0, "toolu_x", 1, 2).unwrap().keys,
+            "\x1b[B\x1b[B"
+        );
+
+        // 单题单选:没有复核页,仍是一个回车
+        let single = claude_parser_with_questions(&[false]);
+        assert_eq!(
+            single.answer_keys(0, "toolu_x", 0, 1).unwrap().keys,
+            "\x1b[B\r"
+        );
+    }
+
+    /// 整组批量作答边界拒绝:题数不齐、多选为空、越界下标、单选多下标、已有部分作答进度。
+    #[test]
+    fn answer_batch_plan_rejects_invalid_inputs() {
+        let mut parser = MirrorParser::new(MirrorAgent::Agy, r"D:\ws");
+        let plan_line = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t1","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["A","B"],"question":"Q1?"},{"is_multi_select":true,"options":["X","Y"],"question":"Q2?"}]}}]}"#;
+        parser.feed(format!("{plan_line}\n").as_bytes());
+
+        // 题数不足
+        assert!(
+            parser
+                .answer_batch_plan(
+                    0,
+                    "agy:1:0",
+                    &[QuestionAnswerItem {
+                        option_indices: vec![0],
+                        custom_text: None,
+                    }]
+                )
+                .is_none()
+        );
+        // 多选为空
+        assert!(
+            parser
+                .answer_batch_plan(
+                    0,
+                    "agy:1:0",
+                    &[
+                        QuestionAnswerItem {
+                            option_indices: vec![0],
+                            custom_text: None,
+                        },
+                        QuestionAnswerItem {
+                            option_indices: vec![],
+                            custom_text: None,
+                        },
+                    ]
+                )
+                .is_none()
+        );
+        // 单选给了两个下标
+        assert!(
+            parser
+                .answer_batch_plan(
+                    0,
+                    "agy:1:0",
+                    &[
+                        QuestionAnswerItem {
+                            option_indices: vec![0, 1],
+                            custom_text: None,
+                        },
+                        QuestionAnswerItem {
+                            option_indices: vec![0],
+                            custom_text: None,
+                        },
+                    ]
+                )
+                .is_none()
+        );
+        // 多选越界(多选题未追加 Other,合法下标只有 0 / 1)
+        assert!(
+            parser
+                .answer_batch_plan(
+                    0,
+                    "agy:1:0",
+                    &[
+                        QuestionAnswerItem {
+                            option_indices: vec![0],
+                            custom_text: None,
+                        },
+                        QuestionAnswerItem {
+                            option_indices: vec![2],
+                            custom_text: None,
+                        },
+                    ]
+                )
+                .is_none()
+        );
+        // 旧链路已经推进了部分进度后不再接受整组提交
+        parser.mark_answered(0);
+        assert!(
+            parser
+                .answer_batch_plan(
+                    0,
+                    "agy:1:0",
+                    &[
+                        QuestionAnswerItem {
+                            option_indices: vec![0],
+                            custom_text: None,
+                        },
+                        QuestionAnswerItem {
+                            option_indices: vec![0],
+                            custom_text: None,
+                        },
+                    ]
+                )
+                .is_none()
+        );
+    }
+
+    fn single(option: u32, custom_text: Option<&str>) -> QuestionAnswerItem {
+        QuestionAnswerItem {
+            option_indices: vec![option],
+            custom_text: custom_text.map(str::to_string),
+        }
+    }
+
+    /// 选了会进输入态的兜底项却没有(清洗后)非空文本:不论是不是最后一题一律拒绝——
+    /// TUI 会停在输入框里,后续按键(下一题 / OMP 收尾回车)全灌进去。
+    #[test]
+    fn answer_batch_plan_rejects_fallback_without_text() {
+        let mut agy = MirrorParser::new(MirrorAgent::Agy, r"D:\ws");
+        let plan_line = r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t1","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["A","B"],"question":"Q1?"},{"is_multi_select":false,"options":["C","D"],"question":"Q2?"}]}}]}"#;
+        agy.feed(format!("{plan_line}\n").as_bytes());
+        // 非末题选 Other 没填
+        assert!(
+            agy.answer_batch_plan(0, "agy:5:0", &[single(2, None), single(0, None)])
+                .is_none()
+        );
+        // 末题选 Other 没填 / 只填了空白与控制字符
+        assert!(
+            agy.answer_batch_plan(0, "agy:5:0", &[single(0, None), single(2, None)])
+                .is_none()
+        );
+        assert!(
+            agy.answer_batch_plan(0, "agy:5:0", &[single(0, None), single(2, Some(" \n\x1b "))])
+                .is_none()
+        );
+        // 填了就照常出计划:Other 打开输入态 → 文本 → 单独回车
+        let plan = agy
+            .answer_batch_plan(0, "agy:5:0", &[single(2, Some(" 先这样 ")), single(1, None)])
+            .unwrap();
+        assert_eq!(
+            plan.steps,
+            vec![
+                AnswerKeyStep::press("\x1b[B\x1b[B\r", AnswerStepPause::InputMode),
+                AnswerKeyStep::text("先这样"),
+                AnswerKeyStep::press("\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\x1b[B\r", AnswerStepPause::None),
+            ]
+        );
+        assert_eq!(plan.labels, vec!["先这样", "D"]);
+
+        // Grok 的「Type your answer here」同理:没文本拒绝,有文本走热键 z
+        let mut grok = MirrorParser::new(MirrorAgent::Grok, PROJECT);
+        grok.feed(format!("{}\n", grok_question_line()).as_bytes());
+        assert!(grok.answer_batch_plan(0, "call-g1", &[single(2, None)]).is_none());
+        let plan = grok
+            .answer_batch_plan(0, "call-g1", &[single(2, Some("都要"))])
+            .unwrap();
+        assert_eq!(
+            plan.steps,
+            vec![
+                AnswerKeyStep::press("z", AnswerStepPause::InputMode),
+                AnswerKeyStep::text("都要"),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+    }
+
+    /// OMP 多题、最后一题是「Other + 文本」:文本回车后 OMP 落在 Submit 页,末尾仍补一个回车。
+    #[test]
+    fn answer_batch_plan_omp_last_other_with_text_still_submits() {
+        let mut omp = MirrorParser::new(MirrorAgent::Omp, PROJECT);
+        let line = r#"{"type":"message","timestamp":"t1","message":{"role":"assistant","content":[{"type":"toolCall","id":"ask-o","name":"ask","arguments":{"questions":[{"id":"q1","question":"One?","options":[{"label":"A"},{"label":"B"}]},{"id":"q2","question":"Two?","options":[{"label":"C"},{"label":"D"}]}]}}]}}"#;
+        omp.feed(format!("{line}\n").as_bytes());
+        let plan = omp
+            .answer_batch_plan(0, "ask-o", &[single(0, None), single(2, Some("自己写"))])
+            .unwrap();
+        assert_eq!(
+            plan.steps,
+            vec![
+                AnswerKeyStep::press("\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\x1b[B\x1b[B\r", AnswerStepPause::InputMode),
+                AnswerKeyStep::text("自己写"),
+                AnswerKeyStep::press("\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+        assert_eq!(plan.labels, vec!["A", "自己写"]);
+        // 末题 Other 没填:拒绝(不再出「停在输入态、不补 Submit 回车」的计划)
+        assert!(
+            omp.answer_batch_plan(0, "ask-o", &[single(0, None), single(2, None)])
+                .is_none()
+        );
+    }
+
+    /// Codex 的「None of the above」选中即提交、没有输入态:按普通选项处理,任何题位都能选,
+    /// 永远不在它后面写文本;带了非空自定义文本(不论选的哪项)一律拒绝。
+    #[test]
+    fn answer_batch_plan_codex_none_of_the_above_is_plain_option() {
+        let mut codex = MirrorParser::new(MirrorAgent::Codex, PROJECT);
+        let line = r#"{"timestamp":"t1","type":"response_item","payload":{"type":"function_call","name":"request_user_input","arguments":"{\"questions\":[{\"header\":\"H1\",\"id\":\"q1\",\"question\":\"One?\",\"options\":[{\"label\":\"A\",\"description\":\"\"},{\"label\":\"B\",\"description\":\"\"}]},{\"header\":\"H2\",\"id\":\"q2\",\"question\":\"Two?\",\"options\":[{\"label\":\"C\",\"description\":\"\"},{\"label\":\"D\",\"description\":\"\"}]}]}","call_id":"call_q2"}}"#;
+        codex.feed(format!("{line}\n").as_bytes());
+
+        // 非末题选「None of the above」:↓×2 + 回车,直接进下一题
+        let plan = codex
+            .answer_batch_plan(0, "call_q2", &[single(2, None), single(0, None)])
+            .unwrap();
+        assert_eq!(
+            plan.steps,
+            vec![
+                AnswerKeyStep::press("\x1b[B\x1b[B\r", AnswerStepPause::Step),
+                AnswerKeyStep::press("\r", AnswerStepPause::None),
+            ]
+        );
+        assert_eq!(plan.labels, vec!["None of the above", "C"]);
+        assert!(plan.steps.iter().all(|s| s.kind == AnswerStepKind::Keys));
+
+        // 带非空自定义文本:兜底项上、普通项上都拒绝
+        assert!(
+            codex
+                .answer_batch_plan(0, "call_q2", &[single(0, None), single(2, Some("别的"))])
+                .is_none()
+        );
+        assert!(
+            codex
+                .answer_batch_plan(0, "call_q2", &[single(1, Some("备注")), single(0, None)])
+                .is_none()
+        );
     }
 
     #[test]

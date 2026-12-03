@@ -167,6 +167,7 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         },
     )
     .await;
@@ -406,6 +407,7 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         },
     )
     .await;
@@ -1006,6 +1008,7 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         },
     )
     .await;
@@ -1070,6 +1073,7 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
             supports_terminal_view: false,
             supports_input_assist: true,
             supports_attachments: false,
+            supports_question_batch: false,
         },
     )
     .await;
@@ -1196,6 +1200,7 @@ async fn miniterm_deeplink_opens_pane_in_place_and_resume_preserves_inflight_upl
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         },
     )
     .await;

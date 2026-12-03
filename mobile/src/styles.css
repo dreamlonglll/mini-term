@@ -1034,17 +1034,57 @@ body {
 
 /* ── agent 提问卡片 ── */
 
+.question-source-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.question-source-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.question-progress-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.question-progress-pill.ready {
+  background: rgba(76, 175, 120, 0.16);
+  border-color: rgba(76, 175, 120, 0.5);
+  color: var(--color-success);
+}
+
+.question-terminal-link {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
 .question-card {
   border-radius: 12px;
-  padding: 10px 12px;
+  padding: 12px;
   font-size: 14px;
   line-height: 1.55;
   min-width: 0;
   background: var(--bg-surface);
-  border: 1px solid rgba(224, 169, 60, 0.45);
+  border: 1px solid rgba(224, 169, 60, 0.5);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .question-card.inactive {
@@ -1057,8 +1097,54 @@ body {
   gap: 8px;
 }
 
-.question-header {
+.question-item.with-divider {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.question-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.question-step-num {
+  width: 19px;
+  height: 19px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong, var(--border-subtle));
+}
+
+.question-step-num.done {
+  background: rgba(74, 158, 255, 0.18);
+  border-color: rgba(74, 158, 255, 0.55);
+  color: var(--accent, #4a9eff);
+}
+
+.question-mode-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-muted);
+}
+
+.question-mode-tag.multi {
+  background: rgba(74, 158, 255, 0.16);
+  color: var(--accent, #4a9eff);
+}
+
+.question-header {
+  font-size: 12px;
+  font-weight: 700;
   color: var(--color-attention);
 }
 
@@ -1067,10 +1153,17 @@ body {
 }
 
 .question-text {
+  font-weight: 600;
   overflow-wrap: break-word;
 }
 
 .question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.question-option-wrap {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1078,16 +1171,19 @@ body {
 
 .question-option {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
   text-align: left;
-  border-radius: 9px;
-  padding: 8px 10px;
-  background: rgba(224, 169, 60, 0.1);
-  border: 1px solid rgba(224, 169, 60, 0.35);
+  border-radius: 10px;
+  padding: 10px 11px;
+  background: var(--bg-base, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
   color: var(--text-primary);
   font: inherit;
   cursor: pointer;
+  touch-action: manipulation;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 
 .question-option:disabled {
@@ -1097,22 +1193,111 @@ body {
   color: var(--text-secondary);
 }
 
-/* 已作答的选中项:置灰后仍要看得出当初点的是哪个 */
+/* 本地草稿选中态与提交等待中均保持醒目高亮 */
+.question-option.selected,
+.question-option.selected:disabled {
+  background: rgba(74, 158, 255, 0.15);
+  border-color: var(--accent, #4a9eff);
+  color: var(--text-primary);
+}
+
+/* 已落盘作答的选中项:绿色常亮 */
 .question-option.chosen,
 .question-option.chosen:disabled {
-  background: rgba(74, 158, 255, 0.16);
-  border-color: rgba(74, 158, 255, 0.4);
+  background: rgba(76, 175, 120, 0.16);
+  border-color: var(--color-success);
   color: var(--text-primary);
+}
+
+.question-indicator {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1.5px solid var(--text-muted);
+  color: #fff;
+}
+
+.question-indicator.radio {
+  border-radius: 999px;
+}
+
+.question-indicator.checkbox {
+  border-radius: 5px;
+}
+
+.question-option.selected .question-indicator.checked {
+  background: var(--accent, #4a9eff);
+  border-color: var(--accent, #4a9eff);
+}
+
+.question-option.chosen .question-indicator.checked {
+  background: var(--color-success);
+  border-color: var(--color-success);
+}
+
+.question-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .question-option-label {
   font-size: 14px;
+  font-weight: 600;
 }
 
 .question-option-desc {
   font-size: 12px;
   color: var(--text-muted);
   overflow-wrap: break-word;
+}
+
+.question-custom-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(74, 158, 255, 0.65);
+  background: var(--bg-base, rgba(0, 0, 0, 0.25));
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.question-custom-input:focus {
+  outline: none;
+  border-color: var(--accent, #4a9eff);
+}
+
+.question-submit-btn {
+  width: 100%;
+  min-height: 42px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: none;
+  background: var(--accent, #4a9eff);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.question-submit-btn:disabled {
+  cursor: default;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-muted);
+}
+
+.question-submit-btn.busy:disabled {
+  color: var(--text-primary);
 }
 
 .question-hint-row {

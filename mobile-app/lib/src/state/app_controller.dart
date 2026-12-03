@@ -141,6 +141,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     supportsTerminalView: false,
     supportsInputAssist: false,
     supportsAttachments: false,
+    supportsQuestionBatch: false,
     projects: [],
     launchers: [],
     mirror: null,
@@ -930,6 +931,17 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         questionId: questionId,
         questionIndex: questionIndex,
         optionIndex: optionIndex,
+      );
+
+  Future<bool> answerQuestionBatch({
+    required int seq,
+    required String questionId,
+    required List<UiQuestionAnswerItem> answers,
+  }) =>
+      _client.answerQuestionBatch(
+        seq: seq,
+        questionId: questionId,
+        answers: answers,
       );
 
   void clearCommandReceipt() => _client.clearCommandReceipt();

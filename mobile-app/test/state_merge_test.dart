@@ -98,6 +98,7 @@ UiState _state({
       supportsTerminalView: true,
       supportsInputAssist: true,
       supportsAttachments: true,
+      supportsQuestionBatch: true,
       projects: const [],
       launchers: const [],
       mirror: mirror,

@@ -681,6 +681,12 @@ impl From<UploadFailReason> for UiAttachmentFailReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiQuestionAnswerItem {
+    pub option_indices: Vec<u32>,
+    pub custom_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiUploadFileInput {
     pub local_path: String,
     pub name: String,
@@ -757,6 +763,7 @@ pub struct UiState {
     pub supports_terminal_view: bool,
     pub supports_input_assist: bool,
     pub supports_attachments: bool,
+    pub supports_question_batch: bool,
     pub projects: Vec<UiProject>,
     pub launchers: Vec<UiLauncher>,
     pub mirror: Option<UiMirrorState>,

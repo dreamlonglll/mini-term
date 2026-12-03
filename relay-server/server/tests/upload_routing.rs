@@ -466,6 +466,7 @@ async fn snapshot_supports_attachments_flag_is_forwarded() {
                 supports_terminal_view: true,
                 supports_input_assist: true,
                 supports_attachments,
+                supports_question_batch: supports_attachments,
             },
         )
         .await;
@@ -478,6 +479,7 @@ async fn snapshot_supports_attachments_flag_is_forwarded() {
                 supports_terminal_view: true,
                 supports_input_assist: true,
                 supports_attachments,
+                supports_question_batch: supports_attachments,
             })
         );
     }

@@ -28,13 +28,13 @@ export type CommandReceiptView =
 export interface CommandSlot {
   /** 等待回执中的指令 id;null = 没有在途指令 */
   pendingCommandId: string | null;
-  /** 在途的点选作答(commandId 与 pendingCommandId 同值,额外记住卡片 seq) */
-  pendingAnswer: { commandId: string; seq: number } | null;
+  /** 在途的点选作答(commandId 与 pendingCommandId 同值,额外记住卡片 seq 与题数) */
+  pendingAnswer: { commandId: string; seq: number; count?: number } | null;
   /**
    * 上一条「结果未知」的指令:同一连接上它的回执迟到时据此认领并升级结果。
    * 发下一条指令或重连时清掉。answerSeq = 它是点选作答时的卡片 seq。
    */
-  unsettled: { commandId: string; answerSeq: number | null } | null;
+  unsettled: { commandId: string; answerSeq: number | null; answerCount?: number } | null;
   /** 各提问卡片已成功注入的作答数(卡片 seq → 已答题数),回执 ok 即推进 */
   answeredProgress: Record<number, number>;
   /** 最近一次指令回执的展示态 */
@@ -60,19 +60,31 @@ export function beginCommand<S extends CommandSlot>(
   slot: S,
   commandId: string,
   answerSeq: number | null = null,
+  answerCount = 1,
 ): S {
+  const count = Math.max(1, answerCount);
   return {
     ...slot,
     pendingCommandId: commandId,
-    pendingAnswer: answerSeq === null ? null : { commandId, seq: answerSeq },
+    pendingAnswer:
+      answerSeq === null
+        ? null
+        : count > 1
+          ? { commandId, seq: answerSeq, count }
+          : { commandId, seq: answerSeq },
     unsettled: null,
     receipt: null,
   };
 }
 
-function advanceProgress(progress: Record<number, number>, seq: number | null, ok: boolean) {
+function advanceProgress(
+  progress: Record<number, number>,
+  seq: number | null,
+  ok: boolean,
+  count = 1,
+) {
   if (!ok || seq === null) return progress;
-  return { ...progress, [seq]: (progress[seq] ?? 0) + 1 };
+  return { ...progress, [seq]: (progress[seq] ?? 0) + Math.max(1, count) };
 }
 
 /**
@@ -89,14 +101,18 @@ export function settleCommandReceipt<S extends CommandSlot>(
     ? { commandId: msg.commandId, status: 'ok' }
     : { commandId: msg.commandId, status: 'failed', reason: msg.reason };
   if (slot.pendingCommandId !== null && slot.pendingCommandId === msg.commandId) {
-    const answerSeq =
-      slot.pendingAnswer?.commandId === msg.commandId ? slot.pendingAnswer.seq : null;
+    const answer = slot.pendingAnswer?.commandId === msg.commandId ? slot.pendingAnswer : null;
     return {
       ...slot,
       pendingCommandId: null,
       pendingAnswer: null,
       unsettled: null,
-      answeredProgress: advanceProgress(slot.answeredProgress, answerSeq, msg.ok),
+      answeredProgress: advanceProgress(
+        slot.answeredProgress,
+        answer?.seq ?? null,
+        msg.ok,
+        answer?.count ?? 1,
+      ),
       receipt: view,
     };
   }
@@ -104,7 +120,12 @@ export function settleCommandReceipt<S extends CommandSlot>(
     return {
       ...slot,
       unsettled: null,
-      answeredProgress: advanceProgress(slot.answeredProgress, slot.unsettled.answerSeq, msg.ok),
+      answeredProgress: advanceProgress(
+        slot.answeredProgress,
+        slot.unsettled.answerSeq,
+        msg.ok,
+        slot.unsettled.answerCount ?? 1,
+      ),
       receipt: view,
     };
   }
@@ -123,12 +144,16 @@ export function expireCommand<S extends CommandSlot>(
   const id = slot.pendingCommandId;
   if (id === null) return null;
   if (onlyCommandId !== undefined && onlyCommandId !== id) return null;
-  const answerSeq = slot.pendingAnswer?.commandId === id ? slot.pendingAnswer.seq : null;
+  const answer = slot.pendingAnswer?.commandId === id ? slot.pendingAnswer : null;
+  const answerCount = answer?.count;
   return {
     ...slot,
     pendingCommandId: null,
     pendingAnswer: null,
-    unsettled: { commandId: id, answerSeq },
+    unsettled:
+      answerCount && answerCount > 1
+        ? { commandId: id, answerSeq: answer?.seq ?? null, answerCount }
+        : { commandId: id, answerSeq: answer?.seq ?? null },
     receipt: { commandId: id, status: 'unknown', cause },
   };
 }

@@ -322,7 +322,8 @@ pub struct MirrorQuestionItem {
     #[serde(default)]
     pub header: String,
     pub options: Vec<MirrorQuestionOption>,
-    /// 多选题:v1 移动端只展示不可点选(点选作答仅支持单选题)
+    /// 多选题:桌面端与中转均支持 `supports_question_batch` 时可在对话页勾选后统一提交,
+    /// 否则回退到终端视图作答
     #[serde(default)]
     pub multi_select: bool,
 }
@@ -334,6 +335,23 @@ pub struct MirrorQuestionOption {
     pub label: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// 整组提问作答中的单道题答案(表单草稿统一提交)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionAnswerItem {
+    /// 选中的选项下标列表:
+    /// - 单选题:长度 1(选自定义兜底项时即尾项下标);
+    /// - 多选题:1 个或多个选项下标(桌面端会去重升序后按序勾选;多选题没有兜底项)。
+    #[serde(default)]
+    pub option_indices: Vec<u32>,
+    /// 选中会进文本输入态的自定义兜底项(Claude / agy「Other」、OMP「Other (type your own)」、
+    /// Grok「Type your answer here」)时卡片内填写的自由文本,此时**必填**:桌面端打开输入态后
+    /// 写入文本、再单独回车确认;没有(清洗后)非空文本的整组提交会被拒收。
+    /// Codex 的「None of the above」选中即提交、没有输入态,是普通选项,对 Codex 不得携带。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<String>,
 }
 
 /// 桌面端 → 中转
@@ -377,6 +395,9 @@ pub enum DesktopToRelay {
         /// 能力位天然与中转版本取「与」,不必升协议版本。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_attachments: bool,
+        /// 桌面端是否支持「提问卡片整组批量作答(含多选与自定义文本)」(旧桌面端 / 旧中转缺省 false)。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_question_batch: bool,
     },
     /// 活跃 AI 会话结构增量:整项目 upsert + 项目移除。
     SessionsDelta {
@@ -565,6 +586,20 @@ pub enum RelayToDesktop {
         /// 选项下标(0 起)
         option_index: u32,
     },
+    /// 移动端整组作答 agent 提问(转发自移动端):一次提交全部题目的单选/多选/自定义文本,
+    /// 桌面端校验仍挂起后按目标 CLI 的 TUI 规则分拍注入 PTY,回执复用 CommandReceipt。
+    /// 答案不合规(题数不齐、下标越界、选了进输入态的兜底项却没填文本、对 Codex 带了
+    /// 自定义文本,见 [`QuestionAnswerItem::custom_text`])时整组拒收,失败原因 QuestionNotPending。
+    AnswerQuestionBatch {
+        pane_id: String,
+        command_id: String,
+        /// 提问卡片消息的镜像 seq
+        seq: u64,
+        /// 提问的稳定身份(卡片消息的 question_id)
+        question_id: String,
+        /// 按题序排列的整组答案(长度须与提问的题目数一致)
+        answers: Vec<QuestionAnswerItem>,
+    },
     /// 移动端重命名会话(转发自移动端):改的是目标 pane 的自定义标题。
     RenamePane { pane_id: String, title: String },
     /// 移动端发起新 AI 会话(原样转发自移动端):按 `launcher_id` 引用桌面端配置的
@@ -678,6 +713,15 @@ pub enum MobileToRelay {
         question_id: String,
         question_index: u32,
         option_index: u32,
+    },
+    /// 整组作答 agent 的提问:用户在移动端草稿表单内完成全部题目(含单选、多选与自定义文本)后
+    /// 一次性提交。桌面端校验提问仍挂起后分拍注入 PTY,回执复用 CommandReceipt。
+    AnswerQuestionBatch {
+        pane_id: String,
+        command_id: String,
+        seq: u64,
+        question_id: String,
+        answers: Vec<QuestionAnswerItem>,
     },
     /// 重命名会话:改目标 pane 的自定义标题(桌面端 tab 栏同步显示)。
     ///
@@ -796,6 +840,9 @@ pub enum RelayToMobile {
         /// 桌面端是否支持「输入框附件上传」(旧桌面端 / 旧中转缺省 false)。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_attachments: bool,
+        /// 桌面端是否支持「提问卡片整组批量作答(含多选与自定义文本)」(旧桌面端 / 旧中转缺省 false)。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_question_batch: bool,
     },
     /// 活跃 AI 会话结构增量(转发自桌面端)。
     SessionsDelta {
@@ -1177,9 +1224,11 @@ mod tests {
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
+            supports_question_batch: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""supportsAttachments":true"#), "{json}");
+        assert!(json.contains(r#""supportsQuestionBatch":true"#), "{json}");
         assert!(
             json.contains(r#""projectId":"p1""#)
                 && json.contains(r#""paneId":"pane-1""#)
@@ -1214,6 +1263,7 @@ mod tests {
             supports_terminal_view: false,
             supports_input_assist: false,
             supports_attachments: false,
+            supports_question_batch: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""panes":[]"#) && json.contains(r#""canStartSession":false"#), "{json}");
@@ -1223,6 +1273,7 @@ mod tests {
         assert!(!json.contains("supportsTerminalView"), "{json}");
         assert!(!json.contains("supportsInputAssist"), "{json}");
         assert!(!json.contains("supportsAttachments"), "{json}");
+        assert!(!json.contains("supportsQuestionBatch"), "{json}");
         assert_eq!(serde_json::from_str::<RelayToMobile>(&json).unwrap(), msg);
 
         // 旧桌面端发来的不带新能力位的快照按 false 解析
@@ -1236,6 +1287,7 @@ mod tests {
                 supports_terminal_view: false,
                 supports_input_assist: false,
                 supports_attachments: false,
+                supports_question_batch: false,
             }
         );
     }
@@ -1632,6 +1684,50 @@ mod tests {
         let reason: CommandFailReason =
             serde_json::from_str(r#""questionNotPending""#).unwrap();
         assert_eq!(reason, CommandFailReason::QuestionNotPending);
+    }
+
+    /// 整组提问批量作答(单选 + 多选 + 自定义文本):双向变体 camelCase 对齐并可往返。
+    #[test]
+    fn answer_question_batch_round_trip() {
+        let answers = vec![
+            QuestionAnswerItem {
+                option_indices: vec![2],
+                custom_text: Some("自定义方案".into()),
+            },
+            QuestionAnswerItem {
+                option_indices: vec![0, 2],
+                custom_text: None,
+            },
+        ];
+        let mobile = MobileToRelay::AnswerQuestionBatch {
+            pane_id: "pane-1".into(),
+            command_id: "cmd-10".into(),
+            seq: 9,
+            question_id: "agy:5:0".into(),
+            answers: answers.clone(),
+        };
+        let json = serde_json::to_string(&mobile).unwrap();
+        assert!(
+            json.contains(r#""type":"answerQuestionBatch""#)
+                && json.contains(r#""questionId":"agy:5:0""#)
+                && json.contains(r#""optionIndices":[2]"#)
+                && json.contains(r#""customText":"自定义方案""#)
+                && json.contains(r#""optionIndices":[0,2]"#),
+            "{json}"
+        );
+        // None 的 customText 不占 wire
+        assert_eq!(json.matches("customText").count(), 1, "{json}");
+        assert_eq!(serde_json::from_str::<MobileToRelay>(&json).unwrap(), mobile);
+
+        let desktop = RelayToDesktop::AnswerQuestionBatch {
+            pane_id: "pane-1".into(),
+            command_id: "cmd-10".into(),
+            seq: 9,
+            question_id: "agy:5:0".into(),
+            answers,
+        };
+        let json = serde_json::to_string(&desktop).unwrap();
+        assert_eq!(serde_json::from_str::<RelayToDesktop>(&json).unwrap(), desktop);
     }
 
     /// 镜像消息的提问扩展:新字段 camelCase 往返;普通文本消息不携带新字段;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -146,9 +147,10 @@ void main() {
       expect(find.text('lib/main.dart'), findsOneWidget);
     });
 
-    testWidgets('QuestionCardWidget triggers option callback when active',
+    testWidgets(
+        'QuestionCardWidget updates local draft and submits only on Submit tap',
         (tester) async {
-      (int, String, int, int)? captured;
+      (int, String, List<UiQuestionAnswerItem>)? captured;
       const row = UiMirrorRow(
         key: 7,
         kind: UiMirrorRowKind.question,
@@ -167,6 +169,7 @@ void main() {
               options: [
                 UiQuestionOption(label: 'Yes', description: 'Proceed'),
                 UiQuestionOption(label: 'No', description: 'Wait'),
+                UiQuestionOption(label: 'Other', description: ''),
               ],
             ),
           ],
@@ -182,23 +185,51 @@ void main() {
         MaterialApp(
           theme: buildAppTheme(Brightness.dark),
           home: Scaffold(
-            body: QuestionCardWidget(
-              row: row,
-              strings: const AppStrings(AppLang.en),
-              canInteract: true,
-              sending: false,
-              answeredProgress: 0,
-              onSelectOption: (seq, qid, qi, oi) {
-                captured = (seq, qid, qi, oi);
-              },
+            body: SingleChildScrollView(
+              child: QuestionCardWidget(
+                row: row,
+                strings: const AppStrings(AppLang.en),
+                canInteract: true,
+                sending: false,
+                answeredProgress: 0,
+                onSubmitAnswers: (seq, qid, answers) async {
+                  captured = (seq, qid, answers);
+                  return true;
+                },
+              ),
             ),
           ),
         ),
       );
 
+      // 点选项仅更新本地草稿，不立刻发送
       await tester.tap(find.text('Yes'));
       await tester.pump();
-      expect(captured, (7, 'q-7', 0, 0));
+      expect(captured, isNull);
+
+      // 选 Other 展开自定义输入框并打字；切回 No 再切回 Other，已输入草稿不丢失
+      await tester.tap(find.text('Other'));
+      await tester.pump();
+      expect(find.byType(TextField), findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'Deploy tomorrow');
+      await tester.pump();
+
+      await tester.tap(find.text('No'));
+      await tester.pump();
+      expect(find.byType(TextField), findsNothing);
+
+      await tester.tap(find.text('Other'));
+      await tester.pump();
+      expect(find.text('Deploy tomorrow'), findsOneWidget);
+
+      // 点提交按钮才一次性回传
+      await tester.tap(find.text('Submit answer'));
+      await tester.pump();
+      expect(captured?.$1, 7);
+      expect(captured?.$2, 'q-7');
+      expect(captured?.$3.length, 1);
+      expect(captured?.$3.first.optionIndices, [2]);
+      expect(captured?.$3.first.customText, 'Deploy tomorrow');
     });
 
     testWidgets(
@@ -236,10 +267,11 @@ void main() {
       expect(find.byType(SelectableText), findsOneWidget);
     });
 
-    testWidgets('QuestionCardWidget multiSelect shows open-terminal action',
+    testWidgets(
+        'QuestionCardWidget supports mixed single + multi-select batch submit and legacy terminal fallback',
         (tester) async {
-      var opened = false;
-      const row = UiMirrorRow(
+      (int, String, List<UiQuestionAnswerItem>)? submitted;
+      const mixedRow = UiMirrorRow(
         key: 9,
         kind: UiMirrorRowKind.question,
         message: UiMirrorMessage(
@@ -248,8 +280,17 @@ void main() {
           content: 'Pick features',
           timestamp: '',
           kind: 'question',
-          questionId: 'q-multi',
+          questionId: 'q-mixed',
           questions: [
+            UiQuestionItem(
+              header: 'Mode',
+              question: 'Pick one mode',
+              multiSelect: false,
+              options: [
+                UiQuestionOption(label: 'Fast', description: ''),
+                UiQuestionOption(label: 'Safe', description: ''),
+              ],
+            ),
             UiQuestionItem(
               header: 'Modules',
               question: 'Select modules to enable',
@@ -257,6 +298,7 @@ void main() {
               options: [
                 UiQuestionOption(label: 'Auth', description: ''),
                 UiQuestionOption(label: 'Metrics', description: ''),
+                UiQuestionOption(label: 'Tracing', description: ''),
               ],
             ),
           ],
@@ -272,23 +314,304 @@ void main() {
         MaterialApp(
           theme: buildAppTheme(Brightness.dark),
           home: Scaffold(
-            body: QuestionCardWidget(
-              row: row,
-              strings: const AppStrings(AppLang.zh),
-              canInteract: true,
-              sending: false,
-              answeredProgress: 0,
-              onOpenTerminal: () => opened = true,
-              onSelectOption: (_, _, _, _) {},
+            body: SingleChildScrollView(
+              child: QuestionCardWidget(
+                row: mixedRow,
+                strings: const AppStrings(AppLang.zh),
+                canInteract: true,
+                sending: false,
+                answeredProgress: 0,
+                supportsBatch: true,
+                onSubmitAnswers: (seq, qid, answers) async {
+                  submitted = (seq, qid, answers);
+                  return true;
+                },
+              ),
             ),
           ),
         ),
       );
 
-      expect(find.text('打开终端作答'), findsOneWidget);
-      await tester.tap(find.text('打开终端作答'));
+      // 先只选第一题：底部提示未选齐，不可提交
+      await tester.tap(find.text('Safe'));
+      await tester.pump();
+      expect(find.text('已完成 1/2 题，选齐后可提交'), findsOneWidget);
+
+      // 第二题多选：勾选两项再取消一项再勾第三项
+      await tester.tap(find.text('Tracing'));
+      await tester.pump();
+      await tester.tap(find.text('Auth'));
+      await tester.pump();
+      await tester.tap(find.text('Metrics'));
+      await tester.pump();
+      await tester.tap(find.text('Metrics'));
+      await tester.pump();
+
+      expect(find.text('提交全部 2 题回答'), findsOneWidget);
+      await tester.tap(find.text('提交全部 2 题回答'));
+      await tester.pump();
+
+      expect(submitted?.$1, 9);
+      expect(submitted?.$2, 'q-mixed');
+      expect(submitted?.$3.length, 2);
+      expect(submitted?.$3[0].optionIndices, [1]);
+      expect(submitted?.$3[1].optionIndices, [0, 2]);
+
+      // 旧端 supportsBatch=false 时，多选题退回显示「打开终端作答」入口
+      var opened = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(Brightness.dark),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: QuestionCardWidget(
+                row: mixedRow,
+                strings: const AppStrings(AppLang.zh),
+                canInteract: true,
+                sending: false,
+                answeredProgress: 0,
+                supportsBatch: false,
+                onOpenTerminal: () => opened = true,
+                onSubmitAnswers: (_, _, _) async => true,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('打开终端作答'), findsWidgets);
+      await tester.tap(find.text('打开终端作答').first);
       await tester.pump();
       expect(opened, isTrue);
+    });
+
+    testWidgets(
+        'QuestionCardWidget requires custom text once the fallback option is picked',
+        (tester) async {
+      List<UiQuestionAnswerItem>? captured;
+      await tester.pumpWidget(
+        _questionCardHost(
+          row: _questionRow(
+            seq: 11,
+            questionId: 'q-custom',
+            questions: const [
+              UiQuestionItem(
+                header: '',
+                question: 'Ship it?',
+                multiSelect: false,
+                options: [
+                  UiQuestionOption(label: 'Yes', description: ''),
+                  UiQuestionOption(label: 'No', description: ''),
+                  UiQuestionOption(label: 'Other', description: ''),
+                ],
+              ),
+            ],
+          ),
+          onSubmitAnswers: (_, _, answers) async {
+            captured = answers;
+            return true;
+          },
+        ),
+      );
+
+      await tester.tap(find.text('Other'));
+      await tester.pump();
+      // 文本框不再标「可选」；没填时按钮禁用并明确说明原因
+      expect(find.text('Type a custom answer…'), findsOneWidget);
+      expect(find.text('Enter your custom answer to submit'), findsOneWidget);
+      expect(_submitButton(tester).onPressed, isNull);
+
+      // 只填空白仍算没填
+      await tester.enterText(find.byType(TextField), '   ');
+      await tester.pump();
+      expect(_submitButton(tester).onPressed, isNull);
+
+      await tester.enterText(find.byType(TextField), ' Next week ');
+      await tester.pump();
+      expect(find.text('Submit answer'), findsOneWidget);
+      expect(_submitButton(tester).onPressed, isNotNull);
+      await tester.tap(find.text('Submit answer'));
+      await tester.pump();
+      expect(captured?.single.optionIndices, [2]);
+      expect(captured?.single.customText, 'Next week');
+    });
+
+    testWidgets(
+        'QuestionCardWidget leaves the waiting state when submit returns false',
+        (tester) async {
+      final reply = Completer<bool>();
+      var calls = 0;
+      final row = _questionRow(
+        seq: 12,
+        questionId: 'q-reject',
+        questions: const [
+          UiQuestionItem(
+            header: '',
+            question: 'Continue?',
+            multiSelect: false,
+            options: [
+              UiQuestionOption(label: 'Yes', description: ''),
+              UiQuestionOption(label: 'No', description: ''),
+            ],
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        _questionCardHost(
+          row: row,
+          onSubmitAnswers: (_, _, _) {
+            calls++;
+            return reply.future;
+          },
+        ),
+      );
+
+      await tester.tap(find.text('Yes'));
+      await tester.pump();
+      await tester.tap(find.text('Submit answer'));
+      await tester.pump();
+      expect(calls, 1);
+      expect(find.text('Submitted, waiting…'), findsOneWidget);
+
+      // Rust 侧直接回 false（sending 从未翻转）：解除等待态、保留草稿，可直接重试
+      reply.complete(false);
+      await tester.pump();
+      expect(find.text('Submitted, waiting…'), findsNothing);
+      expect(find.text('Submit answer'), findsOneWidget);
+      expect(_submitButton(tester).onPressed, isNotNull);
+    });
+
+    testWidgets(
+        'QuestionCardWidget treats None of the above as a plain option',
+        (tester) async {
+      List<UiQuestionAnswerItem>? captured;
+      const codexQuestions = [
+        UiQuestionItem(
+          header: 'H1',
+          question: 'First?',
+          multiSelect: false,
+          options: [
+            UiQuestionOption(label: 'A', description: ''),
+            UiQuestionOption(label: 'B', description: ''),
+            UiQuestionOption(label: 'None of the above', description: ''),
+          ],
+        ),
+        UiQuestionItem(
+          header: 'H2',
+          question: 'Second?',
+          multiSelect: false,
+          options: [
+            UiQuestionOption(label: 'C', description: ''),
+            UiQuestionOption(label: 'D', description: ''),
+            UiQuestionOption(label: 'None of the above', description: ''),
+          ],
+        ),
+      ];
+      for (final supportsBatch in [true, false]) {
+        captured = null;
+        await tester.pumpWidget(
+          _questionCardHost(
+            key: ValueKey(supportsBatch),
+            row: _questionRow(
+              seq: 13,
+              questionId: 'q-codex',
+              questions: codexQuestions,
+            ),
+            supportsBatch: supportsBatch,
+            onSubmitAnswers: (_, _, answers) async {
+              captured = answers;
+              return true;
+            },
+          ),
+        );
+
+        // 非末题选它：不出文本框、不挡提交（降级模式下也一样）
+        await tester.tap(find.text('None of the above').first);
+        await tester.pump();
+        await tester.tap(find.text('C'));
+        await tester.pump();
+        expect(find.byType(TextField), findsNothing);
+        expect(_submitButton(tester).onPressed, isNotNull);
+        await tester.tap(find.text('Submit all 2 answers'));
+        await tester.pump();
+        expect(captured?[0].optionIndices, [2]);
+        expect(captured?[0].customText, isNull);
+        expect(captured?[1].optionIndices, [0]);
+      }
+    });
+
+    testWidgets(
+        'QuestionCardWidget in legacy mode blocks the fallback option on non-last questions only',
+        (tester) async {
+      List<UiQuestionAnswerItem>? captured;
+      var opened = false;
+      const questions = [
+        UiQuestionItem(
+          header: 'H1',
+          question: 'First?',
+          multiSelect: false,
+          options: [
+            UiQuestionOption(label: 'A', description: ''),
+            UiQuestionOption(label: 'B', description: ''),
+            UiQuestionOption(label: 'Other', description: ''),
+          ],
+        ),
+        UiQuestionItem(
+          header: 'H2',
+          question: 'Second?',
+          multiSelect: false,
+          options: [
+            UiQuestionOption(label: 'C', description: ''),
+            UiQuestionOption(label: 'D', description: ''),
+            UiQuestionOption(label: 'Other', description: ''),
+          ],
+        ),
+      ];
+      await tester.pumpWidget(
+        _questionCardHost(
+          row: _questionRow(
+            seq: 14,
+            questionId: 'q-legacy',
+            questions: questions,
+          ),
+          supportsBatch: false,
+          onOpenTerminal: () => opened = true,
+          onSubmitAnswers: (_, _, answers) async {
+            captured = answers;
+            return true;
+          },
+        ),
+      );
+
+      // 非末题选 Other：禁用提交，提示去终端作答
+      await tester.tap(find.text('Other').first);
+      await tester.pump();
+      await tester.tap(find.text('D'));
+      await tester.pump();
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text('Answer this custom option in Terminal'), findsOneWidget);
+      expect(
+        find.text(
+          "Answer this question's custom option in Terminal view, or update desktop/relay",
+        ),
+        findsOneWidget,
+      );
+      expect(_submitButton(tester).onPressed, isNull);
+      await tester.tap(find.text('Answer in Terminal'));
+      await tester.pump();
+      expect(opened, isTrue);
+
+      // 末题选 Other 仍允许（随后在底部指令框接着打字）
+      await tester.tap(find.text('A'));
+      await tester.pump();
+      await tester.tap(find.text('Other').last);
+      await tester.pump();
+      expect(_submitButton(tester).onPressed, isNotNull);
+      await tester.tap(find.text('Submit all 2 answers'));
+      await tester.pump();
+      expect(captured?[0].optionIndices, [0]);
+      expect(captured?[1].optionIndices, [2]);
+      expect(captured?[1].customText, isNull);
     });
   });
 
@@ -780,3 +1103,59 @@ void main() {
     });
   });
 }
+
+UiMirrorRow _questionRow({
+  required int seq,
+  required String questionId,
+  required List<UiQuestionItem> questions,
+}) {
+  return UiMirrorRow(
+    key: seq,
+    kind: UiMirrorRowKind.question,
+    message: UiMirrorMessage(
+      seq: seq,
+      source: 'assistant',
+      content: 'question',
+      timestamp: '',
+      kind: 'question',
+      questionId: questionId,
+      questions: questions,
+      labels: const [],
+    ),
+    tools: const [],
+    questionActive: true,
+    questionAnswered: false,
+    answeredLabels: const [],
+  );
+}
+
+Widget _questionCardHost({
+  Key? key,
+  required UiMirrorRow row,
+  required Future<bool> Function(int, String, List<UiQuestionAnswerItem>)
+      onSubmitAnswers,
+  bool supportsBatch = true,
+  VoidCallback? onOpenTerminal,
+}) {
+  return MaterialApp(
+    theme: buildAppTheme(Brightness.dark),
+    home: Scaffold(
+      body: SingleChildScrollView(
+        child: QuestionCardWidget(
+          key: key,
+          row: row,
+          strings: const AppStrings(AppLang.en),
+          canInteract: true,
+          sending: false,
+          answeredProgress: 0,
+          supportsBatch: supportsBatch,
+          onOpenTerminal: onOpenTerminal,
+          onSubmitAnswers: onSubmitAnswers,
+        ),
+      ),
+    ),
+  );
+}
+
+FilledButton _submitButton(WidgetTester tester) =>
+    tester.widget<FilledButton>(find.byType(FilledButton));
