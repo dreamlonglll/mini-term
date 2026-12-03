@@ -13,6 +13,7 @@ import '../widgets/preferences_sheet.dart';
 import '../widgets/rename_session_dialog.dart';
 import '../widgets/start_session_sheet.dart';
 import '../widgets/status_dot.dart';
+import '../widgets/update_sheet.dart';
 import 'history_list_screen.dart';
 import 'mirror_screen.dart';
 
@@ -493,7 +494,25 @@ class _HomeScreenState extends State<HomeScreen> {
                   context: context,
                   controller: widget.controller,
                 ),
-                icon: const Icon(Icons.tune_rounded, size: 22),
+                icon: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    const Icon(Icons.tune_rounded, size: 22),
+                    if (widget.controller.hasUpdateBadge)
+                      Positioned(
+                        right: -2,
+                        top: -2,
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: c.accent,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -528,6 +547,14 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             ),
                           ],
+                        ),
+                      ),
+                    if (widget.controller.hasVisibleUpdateBanner)
+                      UpdateStatusBanner(
+                        controller: widget.controller,
+                        onOpenSheet: () => showAppUpdateSheet(
+                          context: context,
+                          controller: widget.controller,
                         ),
                       ),
                     Expanded(

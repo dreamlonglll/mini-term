@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
 import '../i18n/app_strings.dart';
 import '../rust/api.dart';
 import '../rust/api/types.dart';
+import '../services/app_updater.dart';
 import '../services/local_storage.dart';
 import '../services/native_bridge.dart';
 import '../ui/widgets/attachment_strip.dart';
@@ -33,23 +35,43 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   AppController({
     LocalStorageService? storage,
     MobileRelayClient? client,
+    AppUpdaterService? updater,
     Future<String?> Function()? readInitialLink,
     Future<bool> Function()? readNetworkOnline,
+    Future<NativeAppInfo?> Function()? readAppInfo,
+    Future<bool> Function()? checkInstallPermission,
+    Future<bool> Function()? openInstallPermSettings,
+    Future<ApkInstallResult> Function(String path)? installApk,
     Stream<NativeBridgeEvent>? nativeEvents,
+    this.autoCheckUpdatesOnInit = true,
   })  : _storage = storage ?? LocalStorageService(),
         _client = client ?? MobileRelayClient(),
+        _updater = updater ?? AppUpdaterService(),
         _readInitialLink = readInitialLink ?? NativeBridge.getInitialLink,
         _readNetworkOnline = readNetworkOnline ?? NativeBridge.getNetworkOnline,
+        _readAppInfo = readAppInfo ?? NativeBridge.getAppInfo,
+        _checkInstallPermission =
+            checkInstallPermission ?? NativeBridge.canRequestPackageInstalls,
+        _openInstallPermSettings =
+            openInstallPermSettings ?? NativeBridge.openInstallPermissionSettings,
+        _installApk = installApk ?? NativeBridge.installApk,
         _nativeEventsOverride = nativeEvents;
 
   final LocalStorageService _storage;
   final MobileRelayClient _client;
+  final AppUpdaterService _updater;
   final Future<String?> Function() _readInitialLink;
   final Future<bool> Function() _readNetworkOnline;
+  final Future<NativeAppInfo?> Function() _readAppInfo;
+  final Future<bool> Function() _checkInstallPermission;
+  final Future<bool> Function() _openInstallPermSettings;
+  final Future<ApkInstallResult> Function(String path) _installApk;
   final Stream<NativeBridgeEvent>? _nativeEventsOverride;
+  final bool autoCheckUpdatesOnInit;
 
   StreamSubscription<UiState>? _sub;
   StreamSubscription<NativeBridgeEvent>? _nativeSub;
+  Timer? _autoCheckTimer;
   int _lastPersistedRev = 0;
   DateTime? _pausedAt;
   int _externalActivityDepth = 0;
@@ -64,6 +86,21 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   AppLang _lang = AppLang.zh;
   TermRenderMode _termRenderMode = TermRenderMode.reflow;
   int _termFontSize = LocalStorageService.defaultTermFontSize;
+  bool _includePrerelease = false;
+  String? _ignoredUpdateVersion;
+  String? _updateDownloadMirror;
+  NativeAppInfo _appInfo = const NativeAppInfo(
+    platform: 'unknown',
+    versionName: '1.0.0',
+    versionCode: 1,
+    packageName: 'com.miniterm.mini_term_mobile',
+    supportedAbis: [],
+    updatesDir: '',
+    canInstallApk: false,
+  );
+  UpdateStage _updateStage = const UpdateStageIdle();
+  int _updateJobSeq = 0;
+  bool _pendingInstallAfterPermission = false;
   final ValueNotifier<ThemeMode> themeModeNotifier =
       ValueNotifier<ThemeMode>(ThemeMode.dark);
   UiState _state = const UiState(
@@ -100,6 +137,45 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   ThemeMode get themeMode => themeModeNotifier.value;
   TermRenderMode get termRenderMode => _termRenderMode;
   int get termFontSize => _termFontSize;
+  NativeAppInfo get appInfo => _appInfo;
+  String get appVersionLabel =>
+      'v${_appInfo.versionName} (${_appInfo.versionCode})';
+  UpdateStage get updateStage => _updateStage;
+  bool get includePrerelease => _includePrerelease;
+  String? get ignoredUpdateVersion => _ignoredUpdateVersion;
+  String? get updateDownloadMirror => _updateDownloadMirror;
+
+  MobileReleaseInfo? get latestUpdateRelease => switch (_updateStage) {
+        UpdateStageAvailable(:final release) => release,
+        UpdateStageFetchingChecksum(:final release) => release,
+        UpdateStageDownloading(:final release) => release,
+        UpdateStageVerifying(:final release) => release,
+        UpdateStageReady(:final release) => release,
+        UpdateStageFailed(:final release) => release,
+        _ => null,
+      };
+
+  /// 是否在首页顶部展示更新提示条（发现未忽略的新版本、或正在下载/校验/已就绪）。
+  bool get hasVisibleUpdateBanner => switch (_updateStage) {
+        UpdateStageAvailable(:final release) =>
+          _ignoredUpdateVersion == null ||
+              compareSemver(release.version, _ignoredUpdateVersion!) != 0,
+        UpdateStageFetchingChecksum() ||
+        UpdateStageDownloading() ||
+        UpdateStageVerifying() ||
+        UpdateStageReady() =>
+          true,
+        _ => false,
+      };
+
+  /// AppBar 设置图标角标（有未忽略的新版本或已下载就绪待安装）。
+  bool get hasUpdateBadge => switch (_updateStage) {
+        UpdateStageAvailable(:final release) =>
+          _ignoredUpdateVersion == null ||
+              compareSemver(release.version, _ignoredUpdateVersion!) != 0,
+        UpdateStageReady() => true,
+        _ => false,
+      };
 
   /// 同一台桌面端断线重连 / 下拉刷新期间保持主视图挂载不卸载。
   bool get keepMainView =>
@@ -150,7 +226,23 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     _lang = prefs.lang;
     _termRenderMode = prefs.termRenderMode;
     _termFontSize = prefs.termFontSize;
+    _includePrerelease = prefs.includePrerelease;
+    _ignoredUpdateVersion = prefs.ignoredUpdateVersion;
+    _updateDownloadMirror = prefs.updateDownloadMirror;
     themeModeNotifier.value = prefs.themeMode;
+
+    final nativeInfo = await _readAppInfo();
+    if (nativeInfo != null) {
+      _appInfo = nativeInfo;
+    }
+    if (_appInfo.updatesDir.isNotEmpty) {
+      unawaited(
+        cleanupStaleUpdateFiles(
+          Directory(_appInfo.updatesDir),
+          _appInfo.versionName,
+        ),
+      );
+    }
 
     final stored = await _storage.loadDesktops();
     _networkOnline = await _readNetworkOnline();
@@ -171,6 +263,15 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
     _initialized = true;
     notifyListeners();
+
+    if (autoCheckUpdatesOnInit && _networkOnline) {
+      _autoCheckTimer?.cancel();
+      _autoCheckTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (!_disposed && _networkOnline) {
+          unawaited(checkForUpdates(silent: true));
+        }
+      });
+    }
   }
 
   void _onNativeEvent(NativeBridgeEvent event) {
@@ -306,7 +407,334 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
           _client.onAppResumed(backgroundMs: bgMs);
         }
       }
+      if (_pendingInstallAfterPermission) {
+        _pendingInstallAfterPermission = false;
+        unawaited(_resumeInstallAfterPermissionReturn());
+      }
     }
+  }
+
+  Future<void> _resumeInstallAfterPermissionReturn() async {
+    final stage = _updateStage;
+    if (_disposed || stage is! UpdateStageReady) return;
+    final granted = await _checkInstallPermission();
+    if (_disposed || _updateStage is! UpdateStageReady) return;
+    if (granted) {
+      _updateStage = UpdateStageReady(
+        release: stage.release,
+        asset: stage.asset,
+        filePath: stage.filePath,
+        needsInstallPermission: false,
+      );
+      notifyListeners();
+      await installReadyUpdate();
+    }
+  }
+
+  /// 检查独立移动端 `mobile-v*` 更新。
+  /// - `silent = true`（启动自动检查）：正在下载/已就绪时不打扰；网络出错不展示红错。
+  /// - `silent = false`（用户手动点检查）：清空旧忽略屏蔽，明确反馈检查结果。
+  Future<void> checkForUpdates({bool silent = false}) async {
+    if (_disposed) return;
+    if (_updateStage is UpdateStageFetchingChecksum ||
+        _updateStage is UpdateStageDownloading ||
+        _updateStage is UpdateStageVerifying ||
+        _updateStage is UpdateStageChecking) {
+      return;
+    }
+    if (silent && _updateStage is UpdateStageReady) {
+      return;
+    }
+    if (!silent) {
+      _updateStage = const UpdateStageChecking();
+      notifyListeners();
+    }
+
+    final res = await _updater.checkForUpdates(
+      currentVersion: _appInfo.versionName,
+      includePrerelease: _includePrerelease,
+      supportedAbis: _appInfo.supportedAbis,
+      canInstallApk: _appInfo.canInstallApk,
+    );
+    if (_disposed) return;
+    // 检查期间若已有下载任务启动，不覆盖其进度状态
+    if (_updateStage is UpdateStageFetchingChecksum ||
+        _updateStage is UpdateStageDownloading ||
+        _updateStage is UpdateStageVerifying) {
+      return;
+    }
+
+    if (res.error != null) {
+      if (!silent) {
+        _updateStage = UpdateStageFailed(error: res.error!);
+        notifyListeners();
+      }
+      return;
+    }
+
+    final release = res.latestRelease;
+    if (release == null) {
+      if (!silent) {
+        _updateStage = UpdateStageUpToDate(checkedAt: DateTime.now());
+        notifyListeners();
+      }
+      return;
+    }
+
+    // 若用户主动手动检查，则解除对该版本的隐藏，方便重新下载
+    if (!silent &&
+        _ignoredUpdateVersion != null &&
+        compareSemver(release.version, _ignoredUpdateVersion!) == 0) {
+      _ignoredUpdateVersion = null;
+      unawaited(_storage.saveIgnoredUpdateVersion(null));
+    }
+
+    // 若当前已有同版本 Ready 文件在磁盘上，保持 Ready
+    final prev = _updateStage;
+    if (prev is UpdateStageReady &&
+        compareSemver(prev.release.version, release.version) == 0 &&
+        await File(prev.filePath).exists()) {
+      return;
+    }
+
+    _updateStage = UpdateStageAvailable(
+      release: release,
+      matchedAsset: res.matchedAsset,
+    );
+    notifyListeners();
+  }
+
+  /// 开始下载当前发现的新版本 APK，并在校验通过后进入 `UpdateStageReady`。
+  Future<void> startUpdateDownload({bool forceRedownload = false}) async {
+    if (_disposed) return;
+    final MobileReleaseInfo? release;
+    final MobileReleaseAsset? asset;
+    switch (_updateStage) {
+      case UpdateStageAvailable(release: final r, matchedAsset: final a):
+        release = r;
+        asset = a;
+      case UpdateStageFailed(release: final r, asset: final a):
+        release = r;
+        asset = a;
+      case UpdateStageReady(release: final r, asset: final a, :final filePath):
+        if (!forceRedownload && await File(filePath).exists()) {
+          return;
+        }
+        if (forceRedownload) {
+          try {
+            await File(filePath).delete();
+          } catch (_) {}
+        }
+        release = r;
+        asset = a;
+      case UpdateStageFetchingChecksum() ||
+          UpdateStageDownloading() ||
+          UpdateStageVerifying():
+        return;
+      default:
+        return;
+    }
+
+    if (release == null) return;
+    if (!_appInfo.canInstallApk) {
+      _updateStage = UpdateStageFailed(
+        error: const UpdateError(UpdateErrorKind.unsupportedPlatform),
+        release: release,
+      );
+      notifyListeners();
+      return;
+    }
+    if (asset == null) {
+      _updateStage = UpdateStageFailed(
+        error: const UpdateError(UpdateErrorKind.assetMissing),
+        release: release,
+      );
+      notifyListeners();
+      return;
+    }
+
+    _updateJobSeq += 1;
+    final jobSeq = _updateJobSeq;
+    _updateStage = asset.sha256 != null
+        ? UpdateStageDownloading(
+            release: release,
+            asset: asset,
+            received: 0,
+            total: asset.size,
+          )
+        : UpdateStageFetchingChecksum(release: release, asset: asset);
+    notifyListeners();
+
+    final res = await _updater.downloadApk(
+      release: release,
+      asset: asset,
+      updatesDirPath: _appInfo.updatesDir,
+      downloadTemplate: _updateDownloadMirror,
+      onStage: (stage) {
+        if (_disposed || jobSeq != _updateJobSeq) return;
+        _updateStage = stage;
+        notifyListeners();
+      },
+      isCancelled: () => _disposed || jobSeq != _updateJobSeq,
+    );
+
+    if (_disposed || jobSeq != _updateJobSeq || res.cancelled) return;
+    if (res.error != null || res.filePath == null) {
+      _updateStage = UpdateStageFailed(
+        error: res.error ?? const UpdateError(UpdateErrorKind.network),
+        release: release,
+        asset: asset,
+      );
+      notifyListeners();
+      return;
+    }
+
+    final hasPerm = await _checkInstallPermission();
+    if (_disposed || jobSeq != _updateJobSeq) return;
+    _updateStage = UpdateStageReady(
+      release: release,
+      asset: asset,
+      filePath: res.filePath!,
+      needsInstallPermission: !hasPerm,
+    );
+    notifyListeners();
+  }
+
+  /// 取消当前正在进行的更新下载，回退到可下载状态。
+  void cancelUpdateDownload() {
+    final stage = _updateStage;
+    MobileReleaseInfo? release;
+    MobileReleaseAsset? asset;
+    if (stage is UpdateStageFetchingChecksum) {
+      release = stage.release;
+      asset = stage.asset;
+    } else if (stage is UpdateStageDownloading) {
+      release = stage.release;
+      asset = stage.asset;
+    } else if (stage is UpdateStageVerifying) {
+      release = stage.release;
+      asset = stage.asset;
+    } else {
+      return;
+    }
+    _updateJobSeq += 1;
+    _updateStage = UpdateStageAvailable(release: release, matchedAsset: asset);
+    notifyListeners();
+  }
+
+  /// 忽略当前版本提醒（隐藏首页提示条和角标，仍可在设置页手动检查）。
+  Future<void> ignoreUpdateVersion(String version) async {
+    _ignoredUpdateVersion = version.trim();
+    notifyListeners();
+    await _storage.saveIgnoredUpdateVersion(_ignoredUpdateVersion);
+  }
+
+  /// 切换是否接收预发布版本（`mobile-v*-beta` 等）。
+  Future<void> setIncludePrerelease(bool value) async {
+    if (_includePrerelease == value) return;
+    _includePrerelease = value;
+    notifyListeners();
+    await _storage.saveIncludePrerelease(value);
+  }
+
+  /// 设置或清空自定义下载镜像模板；变更后将已有下载失败状态重置为可重试。
+  Future<bool> setUpdateDownloadMirror(String? rawTemplate) async {
+    final trimmed = rawTemplate?.trim() ?? '';
+    if (trimmed.isNotEmpty && !isValidDownloadTemplate(trimmed)) {
+      return false;
+    }
+    final next = trimmed.isEmpty ? null : trimmed;
+    if (_updateDownloadMirror != next) {
+      _updateDownloadMirror = next;
+      final stage = _updateStage;
+      if (stage is UpdateStageFailed && stage.release != null) {
+        _updateStage = UpdateStageAvailable(
+          release: stage.release!,
+          matchedAsset: stage.asset,
+        );
+      }
+      notifyListeners();
+      await _storage.saveUpdateDownloadMirror(next);
+    }
+    return true;
+  }
+
+  /// 拉起系统安装器完成覆盖升级并重启（Android 首次缺少未知来源安装权限时自动跳转授权页，
+  /// 授权返回应用后自动续接安装）。
+  Future<ApkInstallResult> installReadyUpdate() async {
+    final stage = _updateStage;
+    if (stage is! UpdateStageReady) {
+      return const ApkInstallResult(
+        status: ApkInstallStatus.missing,
+        message: 'No ready update package',
+      );
+    }
+
+    final result = await runExternalActivity(() => _installApk(stage.filePath));
+    if (_disposed) return result;
+
+    switch (result.status) {
+      case ApkInstallStatus.launched:
+        _updateStage = UpdateStageReady(
+          release: stage.release,
+          asset: stage.asset,
+          filePath: stage.filePath,
+          needsInstallPermission: false,
+        );
+        notifyListeners();
+      case ApkInstallStatus.needsPermission:
+        _pendingInstallAfterPermission = true;
+        _updateStage = UpdateStageReady(
+          release: stage.release,
+          asset: stage.asset,
+          filePath: stage.filePath,
+          needsInstallPermission: true,
+        );
+        notifyListeners();
+        await runExternalActivity(_openInstallPermSettings);
+      case ApkInstallStatus.missing || ApkInstallStatus.invalidPath:
+        _updateStage = UpdateStageFailed(
+          error: UpdateError(UpdateErrorKind.io, detail: result.message),
+          release: stage.release,
+          asset: stage.asset,
+        );
+        notifyListeners();
+      case ApkInstallStatus.invalidApk:
+        try {
+          await File(stage.filePath).delete();
+        } catch (_) {}
+        _updateStage = UpdateStageFailed(
+          error: const UpdateError(UpdateErrorKind.invalidApk),
+          release: stage.release,
+          asset: stage.asset,
+        );
+        notifyListeners();
+      case ApkInstallStatus.packageMismatch:
+        try {
+          await File(stage.filePath).delete();
+        } catch (_) {}
+        _updateStage = UpdateStageFailed(
+          error: const UpdateError(UpdateErrorKind.packageMismatch),
+          release: stage.release,
+          asset: stage.asset,
+        );
+        notifyListeners();
+      case ApkInstallStatus.unsupported:
+        _updateStage = UpdateStageFailed(
+          error: const UpdateError(UpdateErrorKind.unsupportedPlatform),
+          release: stage.release,
+          asset: stage.asset,
+        );
+        notifyListeners();
+      case ApkInstallStatus.launchFailed:
+        _updateStage = UpdateStageFailed(
+          error: UpdateError(UpdateErrorKind.launchFailed, detail: result.message),
+          release: stage.release,
+          asset: stage.asset,
+        );
+        notifyListeners();
+    }
+    return result;
   }
 
   Future<void> setLang(AppLang lang) async {
@@ -466,6 +894,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     _disposed = true;
+    _updateJobSeq += 1;
+    _autoCheckTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_nativeSub?.cancel());
     unawaited(_sub?.cancel());

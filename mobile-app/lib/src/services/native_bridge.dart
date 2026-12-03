@@ -25,6 +25,51 @@ final class NativeNetworkEvent extends NativeBridgeEvent {
   final String transport;
 }
 
+/// 宿主设备与应用包信息（供应用内更新进行版本号比较、ABI 匹配与缓存目录定位）。
+class NativeAppInfo {
+  const NativeAppInfo({
+    required this.platform,
+    required this.versionName,
+    required this.versionCode,
+    required this.packageName,
+    required this.supportedAbis,
+    required this.updatesDir,
+    required this.canInstallApk,
+  });
+
+  final String platform;
+  final String versionName;
+  final int versionCode;
+  final String packageName;
+  final List<String> supportedAbis;
+  final String updatesDir;
+  final bool canInstallApk;
+
+  bool get isAndroid => platform == 'android';
+  bool get isIos => platform == 'ios';
+}
+
+enum ApkInstallStatus {
+  launched,
+  needsPermission,
+  invalidPath,
+  missing,
+  invalidApk,
+  packageMismatch,
+  unsupported,
+  launchFailed,
+}
+
+class ApkInstallResult {
+  const ApkInstallResult({
+    required this.status,
+    this.message,
+  });
+
+  final ApkInstallStatus status;
+  final String? message;
+}
+
 /// 轻量原生通道（Android `MainActivity` / iOS `AppDelegate` & `SceneDelegate`）：
 /// - `openExternalUrl`：安全唤起系统浏览器或邮件客户端打开外链；
 /// - `compressImageFile`：调用系统硬件编解码按长边 2048、JPEG 质量 85 压缩大图并垫白透明区；
@@ -84,6 +129,134 @@ class NativeBridge {
       return true;
     } on PlatformException {
       return true;
+    }
+  }
+
+  /// 读取当前安装包版本、设备支持 ABI 与应用私有更新缓存目录；测试环境返回 `null`。
+  static Future<NativeAppInfo?> getAppInfo() async {
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('getAppInfo');
+      if (raw is! Map) return null;
+      final platform = raw['platform'] is String
+          ? (raw['platform'] as String).toLowerCase()
+          : 'unknown';
+      final versionName = raw['versionName'] is String &&
+              (raw['versionName'] as String).trim().isNotEmpty
+          ? (raw['versionName'] as String).trim()
+          : '1.0.0';
+      final versionCodeRaw = raw['versionCode'];
+      final versionCode = versionCodeRaw is int
+          ? versionCodeRaw
+          : int.tryParse(versionCodeRaw?.toString() ?? '') ?? 1;
+      final packageName = raw['packageName'] is String
+          ? raw['packageName'] as String
+          : '';
+      final abisRaw = raw['supportedAbis'];
+      final supportedAbis = abisRaw is List
+          ? abisRaw
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList(growable: false)
+          : const <String>[];
+      final updatesDir = raw['updatesDir'] is String
+          ? (raw['updatesDir'] as String).trim()
+          : '';
+      final canInstallApk = raw['canInstallApk'] == true;
+      return NativeAppInfo(
+        platform: platform,
+        versionName: versionName,
+        versionCode: versionCode,
+        packageName: packageName,
+        supportedAbis: supportedAbis,
+        updatesDir: updatesDir,
+        canInstallApk: canInstallApk,
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// 调用原生硬件加速引擎计算文件 SHA-256（小写 64 位 hex）；无插件测试环境返回 `null`，
+  /// 由调用方回退纯 Dart 流式 SHA-256。
+  static Future<String?> sha256File(String path) async {
+    try {
+      final digest = await _channel.invokeMethod<String>(
+        'sha256File',
+        {'path': path},
+      );
+      if (digest == null || digest.length != 64) return null;
+      return digest.toLowerCase();
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// 检查 Android 是否已授予本应用「安装未知应用」权限（API < 26 恒为 true；iOS 为 false）。
+  static Future<bool> canRequestPackageInstalls() async {
+    try {
+      final ok = await _channel.invokeMethod<bool>('canRequestPackageInstalls');
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// 跳转 Android 系统「允许来自此来源的应用」授权设置页。
+  static Future<bool> openInstallPermissionSettings() async {
+    try {
+      final ok =
+          await _channel.invokeMethod<bool>('openInstallPermissionSettings');
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// 校验 APK 包名并经私有 `FileProvider` 拉起 Android 系统安装器覆盖升级。
+  static Future<ApkInstallResult> installApk(String path) async {
+    try {
+      final raw = await _channel.invokeMethod<dynamic>(
+        'installApk',
+        {'path': path},
+      );
+      if (raw is! Map) {
+        return const ApkInstallResult(
+          status: ApkInstallStatus.launchFailed,
+          message: 'Unexpected native response',
+        );
+      }
+      final statusRaw = raw['status']?.toString() ?? 'launchFailed';
+      final message = raw['message']?.toString();
+      final status = switch (statusRaw) {
+        'launched' => ApkInstallStatus.launched,
+        'needsPermission' => ApkInstallStatus.needsPermission,
+        'invalidPath' => ApkInstallStatus.invalidPath,
+        'missing' => ApkInstallStatus.missing,
+        'invalidApk' => ApkInstallStatus.invalidApk,
+        'packageMismatch' => ApkInstallStatus.packageMismatch,
+        'unsupported' => ApkInstallStatus.unsupported,
+        _ => ApkInstallStatus.launchFailed,
+      };
+      return ApkInstallResult(status: status, message: message);
+    } on MissingPluginException {
+      return const ApkInstallResult(
+        status: ApkInstallStatus.unsupported,
+        message: 'Native installer unavailable',
+      );
+    } on PlatformException catch (e) {
+      return ApkInstallResult(
+        status: ApkInstallStatus.launchFailed,
+        message: e.message ?? e.code,
+      );
     }
   }
 

@@ -25,12 +25,18 @@ class StoredPreferences {
     required this.themeMode,
     required this.termRenderMode,
     required this.termFontSize,
+    required this.includePrerelease,
+    required this.ignoredUpdateVersion,
+    required this.updateDownloadMirror,
   });
 
   final AppLang lang;
   final ThemeMode themeMode;
   final TermRenderMode termRenderMode;
   final int termFontSize;
+  final bool includePrerelease;
+  final String? ignoredUpdateVersion;
+  final String? updateDownloadMirror;
 }
 
 /// 本机安全存储（Android Keystore / iOS Keychain 保存配对凭证）与 UI 偏好持久化。
@@ -50,6 +56,9 @@ class LocalStorageService {
   static const _themeKey = 'mt.mobile.theme';
   static const _termModeKey = 'mt.mobile.term_mode';
   static const _termFontSizeKey = 'mt.mobile.term_font_size';
+  static const _updatePrereleaseKey = 'mt.mobile.update_prerelease';
+  static const _ignoredUpdateVersionKey = 'mt.mobile.ignored_update_version';
+  static const _updateDownloadMirrorKey = 'mt.mobile.update_download_mirror';
 
   static const int minTermFontSize = 10;
   static const int maxTermFontSize = 18;
@@ -168,11 +177,21 @@ class LocalStorageService {
               savedFontSize <= maxTermFontSize)
           ? savedFontSize
           : defaultTermFontSize;
+      final includePrerelease = prefs.getBool(_updatePrereleaseKey) ?? false;
+      final rawIgnored = prefs.getString(_ignoredUpdateVersionKey)?.trim();
+      final ignoredUpdateVersion =
+          (rawIgnored != null && rawIgnored.isNotEmpty) ? rawIgnored : null;
+      final rawMirror = prefs.getString(_updateDownloadMirrorKey)?.trim();
+      final updateDownloadMirror =
+          (rawMirror != null && rawMirror.isNotEmpty) ? rawMirror : null;
       return StoredPreferences(
         lang: lang,
         themeMode: themeMode,
         termRenderMode: termRenderMode,
         termFontSize: termFontSize,
+        includePrerelease: includePrerelease,
+        ignoredUpdateVersion: ignoredUpdateVersion,
+        updateDownloadMirror: updateDownloadMirror,
       );
     } catch (_) {
       return const StoredPreferences(
@@ -180,6 +199,9 @@ class LocalStorageService {
         themeMode: ThemeMode.dark,
         termRenderMode: TermRenderMode.reflow,
         termFontSize: defaultTermFontSize,
+        includePrerelease: false,
+        ignoredUpdateVersion: null,
+        updateDownloadMirror: null,
       );
     }
   }
@@ -220,6 +242,37 @@ class LocalStorageService {
         _termFontSizeKey,
         size.clamp(minTermFontSize, maxTermFontSize),
       );
+    } catch (_) {}
+  }
+
+  Future<void> saveIncludePrerelease(bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_updatePrereleaseKey, value);
+    } catch (_) {}
+  }
+
+  Future<void> saveIgnoredUpdateVersion(String? version) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final trimmed = version?.trim() ?? '';
+      if (trimmed.isEmpty) {
+        await prefs.remove(_ignoredUpdateVersionKey);
+      } else {
+        await prefs.setString(_ignoredUpdateVersionKey, trimmed);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> saveUpdateDownloadMirror(String? template) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final trimmed = template?.trim() ?? '';
+      if (trimmed.isEmpty) {
+        await prefs.remove(_updateDownloadMirrorKey);
+      } else {
+        await prefs.setString(_updateDownloadMirrorKey, trimmed);
+      }
     } catch (_) {}
   }
 }

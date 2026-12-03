@@ -9,13 +9,22 @@
   - 单 Actor Tokio 运行时驱动 WebSocket 连接（`tokio-tungstenite` + `rustls` + `webpki-roots`）、10s 握手超时、指数退避重连、前后台切回探活重连（保护活跃附件上传不误断）、多中转/多桌面配对管理、项目快照/增量合并、对话镜像归并、工具调用分组、单槽安全指令状态机（断线/超时落「结果未知」不自动重发）、256 KiB 停等流式分块上传状态机。
 - **原生通道（Android `MainActivity.kt` / iOS `AppDelegate.swift` + `SceneDelegate.swift`）**：
   - `MethodChannel('com.miniterm.mini_term_mobile/native')` & `EventChannel('com.miniterm.mini_term_mobile/events')`；
-  - 零额外第三方插件实现：外链白名单唤起、硬件图片按需压缩（长边 2048 / JPEG 85 / EXIF 校正 / 透明垫白）、冷/热启动深链接收（`miniterm://` 与 http/https）、系统级网络通断与 Wi-Fi/蜂窝切网监听（Android `ConnectivityManager` / iOS `NWPathMonitor`）。
+  - 零额外第三方插件实现：外链白名单唤起、硬件图片按需压缩（长边 2048 / JPEG 85 / EXIF 校正 / 透明垫白）、冷/热启动深链接收（`miniterm://` 与 http/https）、系统级网络通断与 Wi-Fi/蜂窝切网监听（Android `ConnectivityManager` / iOS `NWPathMonitor`）、应用内在线更新所需的版本/ABI 探测、硬件加速文件 SHA-256 及 Android 私有 `FileProvider` 系统包安装器唤起。
 - **Flutter UI (`lib/`)**：
   - 原生导航与返回手势、`RefreshIndicator` 下拉刷新、双向锚定零跳动分页滚动（`CustomScrollView(center: ...)` + 滚顶自动加载更早历史）、紧贴软键盘自适应输入栏；
   - 原生相机扫码（`mobile_scanner`）+ 粘贴配对链接实时校验（兼容桌面端现有二维码与 `miniterm://` 深链）；
   - Android Keystore / iOS Keychain 安全保存多台桌面端凭证（`flutter_secure_storage`）；
   - 实时终端视图（文本重排 / 原屏网格双模式、ANSI 16 色与真彩色、长按复制文本、快捷确认条与 24 键应急栏）、项目历史会话浏览/搜索/预览/续接、`@` 文件与 `/` 技能补全、多源附件上传（拍照 / 相册 / 任意文件）及临时文件自动清理；
   - 亮/暗双主题、中/英双语即时切换、支持横向滚动 GFM 表格 / 外链唤起 / 一键复制代码块的 Markdown 渲染与大触控热区 AI 提问卡片。
+
+## 应用内在线更新与独立发布（`mobile-v*`）
+
+原生移动端采用**与桌面端 `v*` 解耦的独立发布 tag**：`mobile-v<semver>`（如 `mobile-v1.0.1`、`mobile-v1.1.0-beta.1`），由 [.github/workflows/mobile-release.yml](../.github/workflows/mobile-release.yml) 独立构建并发布到仓库 Releases。
+
+- **版本检查**：自动/手动查询 GitHub Releases 中非 draft 的 `mobile-v*` 发布（自动忽略桌面端 `v*` Release），按 SemVer §11 比较，支持正式版 / 预发布频道与「忽略此版本」；
+- **按 ABI 匹配资产**：Android 按设备 `Build.SUPPORTED_ABIS` 优先匹配 `Mini-Term-Mobile_<version>_android-<abi>.apk`（`arm64-v8a` / `armeabi-v7a` / `x86_64`），缺失时回退 `Mini-Term-Mobile_<version>_android-universal.apk`；iOS 受系统限制展示更新说明并跳转发布页；
+- **Fail-Closed 完整性校验**：安装包支持在偏好设置中配置自定义下载镜像模板（`{url}` / `{tag}` / `{asset}`），但**期望 SHA-256 强制直连官方 GitHub API `digest` 或官方 `SHA256SUMS.txt`**，缺失或不符即拒绝安装并删除临时文件；
+- **点击重启安装并升级（Android）**：下载校验通过后，经 `getPackageArchiveInfo` 校验包名一致，通过仅暴露 `cache/updates/` 的私有 `FileProvider` 拉起系统包安装器完成覆盖升级并重启进入新版；首次未授权「安装未知应用」时自动引导至系统授权页，返回应用后自动续接安装；启动自动清理不大于当前版本的旧安装包缓存。
 
 ## 深链协议（Deep Link）
 
@@ -51,9 +60,9 @@ flutter test
 rustup target add aarch64-linux-android x86_64-linux-android
 flutter run
 
-# 5. 构建 Android 调试包 / 正式包
+# 5. 构建 Android 调试包 / 正式包（正式发布设置 MT_REQUIRE_RELEASE_SIGNING=true 强制校验签名）
 flutter build apk --debug --target-platform android-arm64
-flutter build apk --release --target-platform android-arm64 -PrequireReleaseSigning=true
+MT_REQUIRE_RELEASE_SIGNING=true flutter build apk --release --target-platform android-arm64
 ```
 
 ## 发布签名与平台配置
@@ -75,7 +84,7 @@ flutter build apk --release --target-platform android-arm64 -PrequireReleaseSign
    keyPassword=your-key-password
    ```
 
-未配置密钥时，`flutter run --release` 会安全回退到 debug 签名；发布打包时请加 `-PrequireReleaseSigning=true` 强制校验正式签名配置，缺配置立即报错终止。
+未配置密钥时，`flutter run --release` 会安全回退到 debug 签名；发布打包时请设置环境变量 `MT_REQUIRE_RELEASE_SIGNING=true`（或 Gradle 参数 `-PrequireReleaseSigning=true`）强制校验正式签名配置，缺配置立即报错终止。
 
 ### iOS 构建说明
 
@@ -87,4 +96,4 @@ flutter build apk --release --target-platform android-arm64 -PrequireReleaseSign
 
 - **阶段 1（已完成）**：FRB + Cargokit 双端骨架、扫码/粘贴链接配对、多中转多桌面切换、项目分组树与活跃 AI 会话列表、发起新会话与重命名、实时对话镜像（Markdown 代码块复制 / 工具调用折叠组 / 提问点选作答 / 单槽指令安全回执）。
 - **阶段 2（已完成）**：实时终端画面视图与移动端专用快捷键栏（`TerminalKey` / 文本重排 / 原屏网格 / 长按复制）、历史会话列表/预览/续接、`@` 文件与 `/` 技能补全、Rust 流式 256 KiB 分块附件上传与大图硬件压缩及临时文件自动清理、零跳动双向锚定分页滚动、横向滚动 GFM 表格与外链唤起。
-- **阶段 3（已完成）**：`miniterm://` 原生冷/热启动深链、Android/iOS 系统级断网/切网感知与即时重连、前后台与外部选择器/在途上传生命周期保护、mini-term 品牌图标与启动屏资产、Android 正式签名支持、iOS 局域网与 Bundle ID 就绪、CI 自动化检查集成。
+- **阶段 3（已完成）**：`miniterm://` 原生冷/热启动深链、Android/iOS 系统级断网/切网感知与即时重连、前后台与外部选择器/在途上传生命周期保护、mini-term 品牌图标与启动屏资产、Android 正式签名支持、iOS 局域网与 Bundle ID 就绪、CI 自动化检查集成、以及基于独立 `mobile-v*` tag 的应用内检查更新 / 流式下载 / 官方 SHA-256 校验 / Android 一键重启安装升级与发布流水线。

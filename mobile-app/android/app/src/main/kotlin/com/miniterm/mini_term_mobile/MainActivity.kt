@@ -2,6 +2,7 @@ package com.miniterm.mini_term_mobile
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -17,12 +18,16 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -81,6 +86,39 @@ class MainActivity : FlutterActivity() {
                     }
                     "getNetworkOnline" -> {
                         result.success(readNetworkSnapshot().first)
+                    }
+                    "getAppInfo" -> {
+                        result.success(readAppInfo())
+                    }
+                    "sha256File" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.success(null)
+                        } else {
+                            worker.execute {
+                                val digest = computeSha256File(path)
+                                runOnUiThread { result.success(digest) }
+                            }
+                        }
+                    }
+                    "canRequestPackageInstalls" -> {
+                        result.success(canInstallPackages())
+                    }
+                    "openInstallPermissionSettings" -> {
+                        result.success(openInstallPermissionSettings())
+                    }
+                    "installApk" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.success(mapOf("status" to "invalidPath", "message" to "APK path is empty"))
+                        } else {
+                            worker.execute {
+                                val check = prepareApkInstall(path)
+                                runOnUiThread {
+                                    result.success(check.second?.let { launchApkInstaller(it) } ?: check.first)
+                                }
+                            }
+                        }
                     }
                     "compressImage" -> {
                         val inputPath = call.argument<String>("inputPath")
@@ -247,6 +285,180 @@ class MainActivity : FlutterActivity() {
             true
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    private fun updatesDirectory(): File {
+        val dir = File(cacheDir, "updates")
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readAppInfo(): Map<String, Any> {
+        val pkgInfo = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                packageManager.getPackageInfo(packageName, 0)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        val versionName = pkgInfo?.versionName?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        val versionCode = if (pkgInfo == null) {
+            1L
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo.longVersionCode
+        } else {
+            pkgInfo.versionCode.toLong()
+        }
+        val abis = Build.SUPPORTED_ABIS?.filter { it.isNotBlank() } ?: emptyList()
+        return mapOf(
+            "platform" to "android",
+            "versionName" to versionName,
+            "versionCode" to versionCode.toInt(),
+            "packageName" to packageName,
+            "supportedAbis" to abis,
+            "updatesDir" to updatesDirectory().absolutePath,
+            "canInstallApk" to true,
+        )
+    }
+
+    private fun computeSha256File(path: String): String? {
+        val file = File(path)
+        if (!file.isFile) return null
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            val digest = md.digest()
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                sb.append(String.format("%02x", b.toInt() and 0xff))
+            }
+            sb.toString()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun canInstallPackages(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                packageManager.canRequestPackageInstalls()
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    private fun openInstallPermissionSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        return try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            try {
+                val fallback = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallback)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun prepareApkInstall(path: String): Pair<Map<String, Any>, File?> {
+        return try {
+            val updatesRoot = updatesDirectory().canonicalFile
+            val apkFile = File(path).canonicalFile
+            val rootPrefix = updatesRoot.path.trimEnd(File.separatorChar) + File.separatorChar
+            if (!apkFile.path.startsWith(rootPrefix)) {
+                return mapOf(
+                    "status" to "invalidPath",
+                    "message" to "APK must be inside updates directory",
+                ) to null
+            }
+            if (!apkFile.isFile || apkFile.length() <= 0L || !apkFile.name.endsWith(".apk", ignoreCase = true)) {
+                return mapOf(
+                    "status" to "missing",
+                    "message" to "APK file missing or empty",
+                ) to null
+            }
+            val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            }
+            if (archiveInfo == null) {
+                return mapOf(
+                    "status" to "invalidApk",
+                    "message" to "Failed to parse APK package archive",
+                ) to null
+            }
+            if (archiveInfo.packageName != packageName) {
+                return mapOf(
+                    "status" to "packageMismatch",
+                    "message" to "APK package ${archiveInfo.packageName} does not match $packageName",
+                ) to null
+            }
+            if (!canInstallPackages()) {
+                return mapOf(
+                    "status" to "needsPermission",
+                    "message" to "Install unknown apps permission required",
+                ) to null
+            }
+            mapOf("status" to "ready") to apkFile
+        } catch (t: Throwable) {
+            mapOf(
+                "status" to "launchFailed",
+                "message" to (t.message ?: t.javaClass.simpleName),
+            ) to null
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File): Map<String, Any> {
+        return try {
+            val authority = "$packageName.update_fileprovider"
+            val contentUri = FileProvider.getUriForFile(this, authority, apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            mapOf("status" to "launched")
+        } catch (t: Throwable) {
+            mapOf(
+                "status" to "launchFailed",
+                "message" to (t.message ?: t.javaClass.simpleName),
+            )
         }
     }
 

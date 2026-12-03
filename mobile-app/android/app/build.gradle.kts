@@ -37,7 +37,9 @@ val hasReleaseSigning = releaseStoreFile != null &&
     !releaseKeyAlias.isNullOrEmpty() &&
     !releaseKeyPassword.isNullOrEmpty()
 val requireReleaseSigning = (project.findProperty("requireReleaseSigning") as? String)
-    ?.equals("true", ignoreCase = true) == true
+    ?.equals("true", ignoreCase = true) == true ||
+    System.getenv("MT_REQUIRE_RELEASE_SIGNING")?.trim()
+        ?.equals("true", ignoreCase = true) == true
 
 android {
     namespace = "com.miniterm.mini_term_mobile"

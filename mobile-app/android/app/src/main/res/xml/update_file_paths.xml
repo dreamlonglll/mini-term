@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 仅授权系统包安装器读取应用私有缓存下已通过 SHA-256 校验的 updates/ 安装包目录 -->
+    <cache-path name="updates" path="updates/" />
+</paths>

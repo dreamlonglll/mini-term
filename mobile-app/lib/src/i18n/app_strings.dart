@@ -1,3 +1,5 @@
+import '../services/app_updater.dart';
+
 enum AppLang { zh, en }
 
 /// 中/英双语文案（与桌面端及 PWA 术语表保持一致）。
@@ -95,6 +97,127 @@ class AppStrings {
   String get themeSystem => isZh ? '跟随系统' : 'System';
   String get themeDark => isZh ? '暗色' : 'Dark';
   String get themeLight => isZh ? '亮色' : 'Light';
+
+  // ── 应用内更新与关于 ──
+  String get aboutSectionTitle => isZh ? '应用更新' : 'App Updates';
+  String get currentVersionLabel => isZh ? '当前版本' : 'Current Version';
+  String get checkForUpdatesAction => isZh ? '检查更新' : 'Check for Updates';
+  String get checkingUpdates => isZh ? '正在检查更新…' : 'Checking for updates…';
+  String get upToDateStatus => isZh ? '已是最新版本' : "You're up to date";
+  String get viewUpdateAction => isZh ? '查看更新' : 'View Update';
+  String updateAvailableBanner(String version) =>
+      isZh ? '发现新版本 v$version · 查看更新' : 'Update v$version available · View';
+  String updateDownloadingBanner(int percent) =>
+      isZh ? '正在下载更新 $percent% · 点击查看' : 'Downloading update $percent% · Tap to view';
+  String updateVerifyingBanner() =>
+      isZh ? '正在校验安装包完整性…' : 'Verifying package integrity…';
+  String updateReadyBanner(String version) =>
+      isZh ? 'v$version 已就绪 · 点击重启并安装升级' : 'v$version ready · Tap to restart & install';
+  String get includePrereleaseLabel => isZh ? '接收预发布版本' : 'Include pre-releases';
+  String get includePrereleaseHint => isZh
+      ? '同时检查 mobile-v* 预发布测试版本'
+      : 'Also check mobile-v* pre-release builds';
+  String get updateMirrorLabel => isZh ? '下载镜像模板（可选）' : 'Download Mirror (Optional)';
+  String get updateMirrorHint => isZh
+      ? '留空直连 GitHub；支持 {url}、{tag}、{asset}。SHA-256 校验始终直连官方，不经镜像。'
+      : 'Leave blank for GitHub direct. Supports {url}, {tag}, {asset}. Official SHA-256 checksums always bypass mirrors.';
+  String get updateMirrorPlaceholder => 'https://mirror.example.com/{url}';
+  String get updateMirrorInvalid => isZh
+      ? '模板格式无效：需以 http:// 或 https:// 开头，包含 {asset} 或 {url}，且不含空格'
+      : 'Invalid template: must start with http(s)://, include {asset} or {url}, and contain no spaces';
+  String get updateMirrorSaved => isZh ? '已保存镜像模板' : 'Mirror template saved';
+  String get updateMirrorCleared => isZh ? '已恢复默认官方下载源' : 'Reset to official GitHub source';
+  String get saveAction => isZh ? '保存' : 'Save';
+  String get resetDefault => isZh ? '恢复默认' : 'Reset';
+  String updateDialogTitle(String version) =>
+      isZh ? '发现新版本 v$version' : 'Update Available: v$version';
+  String updatePublishedAt(String date) =>
+      isZh ? '发布于 $date' : 'Published $date';
+  String get updateNoNotes => isZh ? '该版本未附带更新说明。' : 'No release notes provided.';
+  String get updateIgnoreVersion => isZh ? '忽略此版本' : 'Skip Version';
+  String get updateLater => isZh ? '稍后' : 'Later';
+  String get updateOpenInBrowser => isZh ? '前往 GitHub' : 'Open on GitHub';
+  String updateDownloadWithSize(String size) =>
+      isZh ? '下载更新（$size）' : 'Download Update ($size)';
+  String get updateFetchingChecksum =>
+      isZh ? '正在获取官方 SHA-256 校验和…' : 'Fetching official SHA-256 checksum…';
+  String updateDownloadingProgress(int percent, String received, String total) =>
+      isZh ? '正在下载 $percent%（$received / $total）' : 'Downloading $percent% ($received / $total)';
+  String get updateVerifying =>
+      isZh ? '正在校验安装包 SHA-256 完整性…' : 'Verifying package SHA-256 integrity…';
+  String get updateCancelDownload => isZh ? '取消下载' : 'Cancel';
+  String get updateHideInBackground => isZh ? '后台下载' : 'Background';
+  String get updateReadyHint => isZh
+      ? '安装包已通过官方 SHA-256 校验。点击后将拉起系统安装器覆盖升级并重启进入新版本。'
+      : 'Package verified with official SHA-256. Tap to launch the system installer to upgrade and restart.';
+  String get updateReadyNeedPermHint => isZh
+      ? '安装包已校验就绪。首次应用内升级需先开启「允许来自此来源的应用」权限，授权返回后将自动继续安装。'
+      : 'Package verified. Enable "Install unknown apps" permission first; installation resumes automatically on return.';
+  String get updateRestartAndInstall => isZh ? '重启并安装升级' : 'Restart & Install';
+  String get updateGrantInstallPerm => isZh ? '开启安装权限并升级' : 'Allow & Upgrade';
+  String get updateRedownload => isZh ? '重新下载' : 'Redownload';
+  String get updateRetryDownload => isZh ? '重试下载' : 'Retry Download';
+  String get updateIosDownloadHint => isZh
+      ? '受 iOS 系统限制无法在应用内直接安装安装包，请前往 GitHub 发布页或 TestFlight 更新。'
+      : 'iOS does not allow in-app package installs. Please update via GitHub Releases or TestFlight.';
+  String get updateNoMatchingApkHint => isZh
+      ? '该版本未找到匹配当前设备架构的 APK，可前往 GitHub 发布页手动下载。'
+      : 'No APK matched your device ABI in this release. You can download manually from GitHub.';
+  String get updateCheckMirrorTip => isZh
+      ? '如果 GitHub 访问缓慢，可在偏好设置中配置下载镜像模板。'
+      : 'If GitHub is slow, you can configure a download mirror template in Preferences.';
+
+  String updateErrorText(UpdateError error) {
+    switch (error.kind) {
+      case UpdateErrorKind.noRelease:
+        return isZh ? '暂未发布移动端安装包' : 'No mobile releases published yet';
+      case UpdateErrorKind.assetMissing:
+        return isZh ? '该版本缺少适配当前设备的安装包' : 'No compatible installer found in this release';
+      case UpdateErrorKind.checksumUnavailable:
+        return isZh
+            ? '无法获取官方 SHA-256 校验和，已拒绝不安全安装'
+            : 'Official SHA-256 checksum unavailable — refusing unverified install';
+      case UpdateErrorKind.invalidTemplate:
+        return updateMirrorInvalid;
+      case UpdateErrorKind.http:
+        final code = error.statusCode;
+        return isZh
+            ? '下载源返回异常状态码（HTTP ${code ?? '?'}）'
+            : 'Server returned HTTP ${code ?? '?'}';
+      case UpdateErrorKind.stalled:
+        return isZh ? '连接或下载长时间无响应，请稍后重试' : 'Connection or download timed out';
+      case UpdateErrorKind.tooLarge:
+        return isZh ? '下载文件大小超出官方声明，已中止' : 'Downloaded file exceeded declared size';
+      case UpdateErrorKind.integrity:
+        return isZh
+            ? '安装包 SHA-256 校验不通过，文件可能损坏或被篡改，已自动清理'
+            : 'Package SHA-256 mismatch — deleted corrupted or tampered file';
+      case UpdateErrorKind.io:
+        return isZh
+            ? '本机缓存读写失败${error.detail != null ? '：${error.detail}' : ''}'
+            : 'Local storage error${error.detail != null ? ': ${error.detail}' : ''}';
+      case UpdateErrorKind.permissionDenied:
+        return isZh
+            ? '未授予「安装未知应用」权限，请先在系统设置中开启'
+            : 'Permission to install unknown apps is not granted';
+      case UpdateErrorKind.invalidApk:
+        return isZh ? '下载的 APK 无法解析，请重新下载' : 'Downloaded APK is invalid — please redownload';
+      case UpdateErrorKind.packageMismatch:
+        return isZh
+            ? '安装包应用标识与当前应用不匹配，已拒绝安装'
+            : 'APK package identifier does not match this app — install rejected';
+      case UpdateErrorKind.launchFailed:
+        return isZh
+            ? '无法拉起系统安装器${error.detail != null ? '：${error.detail}' : ''}'
+            : 'Failed to launch installer${error.detail != null ? ': ${error.detail}' : ''}';
+      case UpdateErrorKind.unsupportedPlatform:
+        return isZh ? '当前平台不支持应用内直接安装' : 'In-app installation is not supported on this platform';
+      case UpdateErrorKind.network:
+        return isZh
+            ? '网络请求失败，请检查网络连接后重试'
+            : 'Network request failed — check your connection and retry';
+    }
+  }
 
   // ── 会话列表 ──
   String get activeSessionsTitle => isZh ? '活跃 AI 会话' : 'Active AI Sessions';

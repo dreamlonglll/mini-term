@@ -1,0 +1,196 @@
+name: Mobile Release (Android)
+
+# 原生移动端独立发版流水线（tag 前缀 `mobile-v*`，与桌面端 `v*` Release 彻底解耦）：
+# - 仅触发于 `mobile-v*` tag 或手动 workflow_dispatch（补建已有 mobile-v* release）；
+# - 严格校验 `mobile-app/pubspec.yaml` 的 versionName 与 tag（去 `mobile-v`）一致；
+# - 通过 GitHub Secrets 提供正式签名密钥（缺失时由 Gradle `-PrequireReleaseSigning=true` fail-closed 拦截）；
+# - 产出按 ABI 分包 + universal 通用 APK，并生成 `SHA256SUMS.txt`：
+#     Mini-Term-Mobile_<version>_android-arm64-v8a.apk
+#     Mini-Term-Mobile_<version>_android-armeabi-v7a.apk
+#     Mini-Term-Mobile_<version>_android-x86_64.apk
+#     Mini-Term-Mobile_<version>_android-universal.apk
+# - 先建 draft release → 上传全部 APK 与 SHA256SUMS.txt → 全部成功后转正公开，确保应用内更新
+#   检查（mobile-app/lib/src/services/app_updater.dart）永远不会拉到半成品或缺失校验和的版本。
+
+on:
+  push:
+    tags:
+      - 'mobile-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的移动端 tag（如 mobile-v1.0.1），产物从该 tag 的代码构建'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-publish-android:
+    name: Build & Publish Android APKs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate mobile tag & pubspec version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          case "$TAG" in
+            mobile-v[0-9]*) ;;
+            *)
+              echo "::error::tag 必须符合 mobile-v<semver> 格式，当前为: $TAG"
+              exit 1
+              ;;
+          esac
+          VERSION="${TAG#mobile-v}"
+          PUBSPEC_LINE=$(grep -E '^version:[[:space:]]*' mobile-app/pubspec.yaml | head -n1)
+          PUBSPEC_VER=$(echo "$PUBSPEC_LINE" | sed -E 's/^version:[[:space:]]*([^+#[:space:]]+).*/\1/')
+          if [ "$PUBSPEC_VER" != "$VERSION" ]; then
+            echo "::error::mobile-app/pubspec.yaml version ($PUBSPEC_VER) 与 tag ($TAG -> $VERSION) 不一致"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Verified mobile release version: $VERSION (tag: $TAG)"
+
+      - name: Setup JDK 17 & Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${JAVA_HOME_17_X64:-}" ] && [ -d "$JAVA_HOME_17_X64" ]; then
+            echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          fi
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" >/dev/null
+
+      - name: Setup Rust (rust-toolchain.toml + Android targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          rustc -vV
+
+      - name: Setup Flutter SDK (official release tag)
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 3.50.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+
+      - name: Prepare Android release keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.MT_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::缺少 Secret MT_ANDROID_KEYSTORE_BASE64（正式发布必须提供签名密钥）"
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/mt-upload-keystore.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "MT_ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Android release APKs (per-ABI + universal)
+        working-directory: mobile-app
+        env:
+          MT_REQUIRE_RELEASE_SIGNING: "true"
+          MT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.MT_ANDROID_KEYSTORE_PASSWORD }}
+          MT_ANDROID_KEY_ALIAS: ${{ secrets.MT_ANDROID_KEY_ALIAS }}
+          MT_ANDROID_KEY_PASSWORD: ${{ secrets.MT_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build apk --release --split-per-abi
+          flutter build apk --release
+
+      - name: Cleanup temporary keystore
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/mt-upload-keystore.jks"
+
+      - name: Stage APKs & generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/mobile-release-assets"
+          mkdir -p "$OUT"
+          APK_DIR="mobile-app/build/app/outputs/flutter-apk"
+          cp "$APK_DIR/app-arm64-v8a-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-arm64-v8a.apk"
+          cp "$APK_DIR/app-armeabi-v7a-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-armeabi-v7a.apk"
+          cp "$APK_DIR/app-x86_64-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-x86_64.apk"
+          cp "$APK_DIR/app-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-universal.apk"
+          (
+            cd "$OUT"
+            sha256sum Mini-Term-Mobile_*.apk > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Generate changelog & publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/mobile-release-assets"
+          CURRENT_TAG="$RELEASE_TAG"
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'mobile-v*' "${CURRENT_TAG}^" 2>/dev/null || true)
+          if [ -z "$PREV_TAG" ]; then
+            RANGE="$CURRENT_TAG"
+          else
+            RANGE="${PREV_TAG}..${CURRENT_TAG}"
+          fi
+          LOGS=$(git log "$RANGE" --pretty=format:"- %s" --no-merges -- mobile-app/ || true)
+          {
+            echo "## 移动端更新内容"
+            echo ""
+            if [ -n "$LOGS" ]; then
+              echo "$LOGS"
+            else
+              echo "- 移动端版本 $CURRENT_TAG 发布"
+            fi
+            echo ""
+          } > "$RUNNER_TEMP/mobile-release-notes.md"
+
+          IS_NEW=0
+          if ! gh release view "$CURRENT_TAG" >/dev/null 2>&1; then
+            IS_NEW=1
+            flags=(--draft --verify-tag --title "Mini-Term Mobile $CURRENT_TAG"
+                   --notes-file "$RUNNER_TEMP/mobile-release-notes.md")
+            case "$CURRENT_TAG" in mobile-v*-*) flags+=(--prerelease) ;; esac
+            gh release create "$CURRENT_TAG" "${flags[@]}"
+          fi
+
+          gh release upload "$CURRENT_TAG" --clobber \
+            "$OUT"/Mini-Term-Mobile_*.apk \
+            "$OUT/SHA256SUMS.txt"
+
+          if [ "$IS_NEW" -eq 1 ]; then
+            gh release edit "$CURRENT_TAG" --draft=false
+          fi

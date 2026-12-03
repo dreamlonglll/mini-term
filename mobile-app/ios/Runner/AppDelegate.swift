@@ -1,3 +1,4 @@
+import CommonCrypto
 import Flutter
 import Network
 import UIKit
@@ -178,6 +179,32 @@ final class NativeEventHub: NSObject, FlutterStreamHandler {
         result(NativeEventHub.shared.consumeInitialLink())
       case "getNetworkOnline":
         result(NativeEventHub.shared.currentOnline())
+      case "getAppInfo":
+        result(Self.readAppInfo())
+      case "sha256File":
+        guard
+          let args = call.arguments as? [String: Any],
+          let path = args["path"] as? String,
+          !path.isEmpty
+        else {
+          result(nil)
+          return
+        }
+        DispatchQueue.global(qos: .utility).async {
+          let digest = Self.computeSha256File(path: path)
+          DispatchQueue.main.async {
+            result(digest)
+          }
+        }
+      case "canRequestPackageInstalls":
+        result(false)
+      case "openInstallPermissionSettings":
+        result(false)
+      case "installApk":
+        result([
+          "status": "unsupported",
+          "message": "In-app APK install is only supported on Android",
+        ])
       case "compressImage":
         guard
           let args = call.arguments as? [String: Any],
@@ -204,6 +231,50 @@ final class NativeEventHub: NSObject, FlutterStreamHandler {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private static func readAppInfo() -> [String: Any] {
+    let info = Bundle.main.infoDictionary
+    let versionName = (info?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+    let versionCodeStr = (info?["CFBundleVersion"] as? String) ?? "1"
+    let versionCode = Int(versionCodeStr) ?? 1
+    let bundleId = Bundle.main.bundleIdentifier ?? "com.miniterm.mini-term-mobile"
+    let cachesUrl = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+    let updatesDir = cachesUrl?.appendingPathComponent("updates", isDirectory: true).path ?? ""
+    return [
+      "platform": "ios",
+      "versionName": versionName,
+      "versionCode": versionCode,
+      "packageName": bundleId,
+      "supportedAbis": ["arm64"],
+      "updatesDir": updatesDir,
+      "canInstallApk": false,
+    ]
+  }
+
+  private static func computeSha256File(path: String) -> String? {
+    guard let stream = InputStream(fileAtPath: path) else { return nil }
+    stream.open()
+    defer { stream.close() }
+
+    var context = CC_SHA256_CTX()
+    CC_SHA256_Init(&context)
+    var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    while stream.hasBytesAvailable {
+      let readCount = stream.read(&buffer, maxLength: buffer.count)
+      if readCount < 0 {
+        return nil
+      }
+      if readCount == 0 {
+        break
+      }
+      _ = buffer.withUnsafeBytes { ptr in
+        CC_SHA256_Update(&context, ptr.baseAddress, CC_LONG(readCount))
+      }
+    }
+    var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    CC_SHA256_Final(&digest, &context)
+    return digest.map { String(format: "%02x", $0) }.joined()
   }
 
   private static func compressImageIfNeeded(
