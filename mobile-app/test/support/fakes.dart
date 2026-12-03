@@ -8,6 +8,7 @@ import 'package:mini_term_mobile/src/rust/api.dart';
 import 'package:mini_term_mobile/src/rust/api/types.dart';
 import 'package:mini_term_mobile/src/services/local_storage.dart';
 import 'package:mini_term_mobile/src/services/native_bridge.dart';
+import 'package:mini_term_mobile/src/services/system_notifier.dart';
 import 'package:mini_term_mobile/src/state/app_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -147,6 +148,8 @@ AppController buildTestController({
   String? initialLink,
   MemorySecureStorage? secure,
   Stream<NativeBridgeEvent>? nativeEvents,
+  SystemNotifier? notifier,
+  NativeAppInfo? appInfo,
 }) {
   return AppController(
     storage: LocalStorageService(
@@ -156,12 +159,131 @@ AppController buildTestController({
     client: client ?? FakeRelayClient(),
     readInitialLink: () async => initialLink,
     readNetworkOnline: () async => true,
-    readAppInfo: () async => null,
+    readAppInfo: () async => appInfo,
     nativeEvents: nativeEvents ?? const Stream<NativeBridgeEvent>.empty(),
     parseLink: fakeParseLink,
+    notifier: notifier,
     autoCheckUpdatesOnInit: false,
   );
 }
+
+/// Android 宿主信息（打开系统通知相关逻辑）。
+const NativeAppInfo androidAppInfo = NativeAppInfo(
+  platform: 'android',
+  versionName: '1.0.1',
+  versionCode: 2,
+  packageName: 'com.miniterm.mini_term_mobile',
+  supportedAbis: ['arm64-v8a'],
+  updatesDir: '',
+  canInstallApk: true,
+);
+
+/// 记录每一次原生通知调用的 [SystemNotifier] 替身。
+class FakeSystemNotifier implements SystemNotifier {
+  FakeSystemNotifier({this.granted = true, this.grantOnRequest = true});
+
+  bool granted;
+  bool grantOnRequest;
+  bool batteryIgnored = false;
+  bool running = false;
+  int permissionRequests = 0;
+  int settingsOpened = 0;
+  int cancelAllCalls = 0;
+  final List<({int id, String title, String body, String? link})> shown = [];
+  final List<int> cancelled = [];
+  final List<String> keepAliveStarts = [];
+  final List<String> keepAliveUpdates = [];
+  int keepAliveStops = 0;
+
+  @override
+  Future<bool> notificationsEnabled() async => granted;
+
+  @override
+  Future<bool> requestPermission() async {
+    permissionRequests++;
+    if (grantOnRequest) granted = true;
+    return granted;
+  }
+
+  @override
+  Future<bool> openNotificationSettings() async {
+    settingsOpened++;
+    return true;
+  }
+
+  @override
+  Future<bool> show({
+    required int id,
+    required String title,
+    required String body,
+    String? link,
+    required String channelName,
+    String? channelDescription,
+  }) async {
+    shown.add((id: id, title: title, body: body, link: link));
+    return true;
+  }
+
+  @override
+  Future<void> cancel(int id) async => cancelled.add(id);
+
+  @override
+  Future<void> cancelAll() async => cancelAllCalls++;
+
+  @override
+  Future<bool> startKeepAlive({
+    required String title,
+    required String text,
+    required String channelName,
+  }) async {
+    keepAliveStarts.add(text);
+    running = true;
+    return true;
+  }
+
+  @override
+  Future<bool> updateKeepAlive({
+    required String title,
+    required String text,
+  }) async {
+    keepAliveUpdates.add(text);
+    return running;
+  }
+
+  @override
+  Future<void> stopKeepAlive() async {
+    keepAliveStops++;
+    running = false;
+  }
+
+  @override
+  Future<bool> keepAliveRunning() async => running;
+
+  @override
+  Future<bool> ignoringBatteryOptimizations() async => batteryIgnored;
+
+  @override
+  Future<bool> requestIgnoreBatteryOptimizations() async => true;
+}
+
+UiPaneAlert paneAlert({
+  required int seq,
+  UiPaneAlertKind kind = UiPaneAlertKind.completion,
+  String paneId = 'pane-1',
+  String desktopKey = testDesktopKey,
+  bool catchUp = false,
+}) =>
+    UiPaneAlert(
+      seq: seq,
+      kind: kind,
+      desktopKey: desktopKey,
+      desktopName: 'Studio',
+      projectName: 'api',
+      paneId: paneId,
+      paneTitle: 'Claude',
+      openLink: 'miniterm://open?url=x#pane=$paneId',
+      catchUp: catchUp,
+    );
 
 /// 拉起完整 App（`MiniTermMobileApp` → `PairingConfirmHost` → `HomeScreen`），等初始化跑完。
 Future<AppController> pumpTestApp(
@@ -303,9 +425,11 @@ UiState connectedState({
   Map<String, List<UiAttachment>>? attachments,
   UiAssistState? assist,
   List<UiSavedDesktop>? saved,
+  List<UiPaneAlert>? alerts,
+  UiPhase phase = UiPhase.connected,
 }) {
   return UiState(
-    phase: UiPhase.connected,
+    phase: phase,
     currentDesktopKey: testDesktopKey,
     currentDesktopId: 'desk-1',
     currentDesktopName: 'Studio',
@@ -338,5 +462,6 @@ UiState connectedState({
     mirror: mirror,
     assist: assist ?? UiAssistState(files: null, skills: null),
     attachmentsByPane: attachments ?? <String, List<UiAttachment>>{},
+    alerts: alerts ?? <UiPaneAlert>[],
   );
 }

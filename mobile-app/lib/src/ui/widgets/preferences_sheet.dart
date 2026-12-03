@@ -159,6 +159,12 @@ class _PreferencesSheetState extends State<_PreferencesSheet> {
                     if (set.isNotEmpty) controller.setThemeMode(set.first);
                   },
                 ),
+                if (controller.supportsSystemNotifications) ...[
+                  const SizedBox(height: 22),
+                  Divider(height: 1, color: c.borderSubtle),
+                  const SizedBox(height: 16),
+                  _NotificationSection(controller: controller),
+                ],
                 const SizedBox(height: 22),
                 Divider(height: 1, color: c.borderSubtle),
                 const SizedBox(height: 16),
@@ -528,5 +534,132 @@ class _PreferencesSheetState extends State<_PreferencesSheet> {
           ),
         );
     }
+  }
+}
+
+/// 「通知」分区：AI 任务通知总开关、权限缺失提示、后台保持连接与电池优化引导（仅 Android 显示）。
+class _NotificationSection extends StatelessWidget {
+  const _NotificationSection({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = controller.strings;
+    final c = context.appColors;
+    final permissionMissing =
+        controller.notifyEnabled && controller.notificationsGranted == false;
+    final batteryRestricted = controller.keepAliveEnabled &&
+        controller.batteryOptimizationIgnored == false;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          s.notificationsSectionTitle,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: c.textSecondary,
+          ),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(
+            s.notifyEnabledLabel,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: c.textPrimary,
+            ),
+          ),
+          subtitle: Text(
+            s.notifyEnabledHint,
+            style: TextStyle(fontSize: 12, color: c.textMuted),
+          ),
+          value: controller.notifyEnabled,
+          onChanged: (v) => controller.setNotifyEnabled(v),
+        ),
+        if (permissionMissing)
+          _NoticeRow(
+            icon: Icons.notifications_off_outlined,
+            color: c.error,
+            text: s.notifyPermissionMissing,
+            actionLabel: s.notifyPermissionAction,
+            onAction: () => controller.requestNotificationPermission(),
+          ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(
+            s.keepAliveLabel,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: c.textPrimary,
+            ),
+          ),
+          subtitle: Text(
+            s.keepAliveHint,
+            style: TextStyle(fontSize: 12, color: c.textMuted),
+          ),
+          value: controller.keepAliveEnabled,
+          onChanged: controller.notifyEnabled
+              ? (v) => controller.setKeepAliveEnabled(v)
+              : null,
+        ),
+        if (batteryRestricted)
+          _NoticeRow(
+            icon: Icons.battery_alert_outlined,
+            color: c.accent,
+            text: s.batteryOptimizationHint,
+            actionLabel: s.batteryOptimizationAction,
+            onAction: () => controller.requestIgnoreBatteryOptimizations(),
+          ),
+        const SizedBox(height: 4),
+        Text(
+          s.notifyRequirementHint,
+          style: TextStyle(fontSize: 11.5, height: 1.45, color: c.textMuted),
+        ),
+      ],
+    );
+  }
+}
+
+class _NoticeRow extends StatelessWidget {
+  const _NoticeRow({
+    required this.icon,
+    required this.color,
+    required this.text,
+    required this.actionLabel,
+    required this.onAction,
+  });
+
+  final IconData icon;
+  final Color color;
+  final String text;
+  final String actionLabel;
+  final VoidCallback onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Icon(icon, size: 16, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary),
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(onPressed: onAction, child: Text(actionLabel)),
+        ],
+      ),
+    );
   }
 }

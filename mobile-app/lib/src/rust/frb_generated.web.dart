@@ -175,6 +175,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<UiPane> dco_decode_list_ui_pane(dynamic raw);
 
   @protected
+  List<UiPaneAlert> dco_decode_list_ui_pane_alert(dynamic raw);
+
+  @protected
   List<UiProject> dco_decode_list_ui_project(dynamic raw);
 
   @protected
@@ -354,6 +357,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiPane dco_decode_ui_pane(dynamic raw);
+
+  @protected
+  UiPaneAlert dco_decode_ui_pane_alert(dynamic raw);
+
+  @protected
+  UiPaneAlertKind dco_decode_ui_pane_alert_kind(dynamic raw);
 
   @protected
   UiParsedLink dco_decode_ui_parsed_link(dynamic raw);
@@ -602,6 +611,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<UiPane> sse_decode_list_ui_pane(SseDeserializer deserializer);
 
   @protected
+  List<UiPaneAlert> sse_decode_list_ui_pane_alert(SseDeserializer deserializer);
+
+  @protected
   List<UiProject> sse_decode_list_ui_project(SseDeserializer deserializer);
 
   @protected
@@ -827,6 +839,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiPane sse_decode_ui_pane(SseDeserializer deserializer);
+
+  @protected
+  UiPaneAlert sse_decode_ui_pane_alert(SseDeserializer deserializer);
+
+  @protected
+  UiPaneAlertKind sse_decode_ui_pane_alert_kind(SseDeserializer deserializer);
 
   @protected
   UiParsedLink sse_decode_ui_parsed_link(SseDeserializer deserializer);
@@ -1123,6 +1141,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_ui_pane(List<UiPane> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_ui_pane_alert(
+    List<UiPaneAlert> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_ui_project(
     List<UiProject> self,
     SseSerializer serializer,
@@ -1406,6 +1430,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ui_pane(UiPane self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_pane_alert(UiPaneAlert self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_pane_alert_kind(
+    UiPaneAlertKind self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_ui_parsed_link(UiParsedLink self, SseSerializer serializer);

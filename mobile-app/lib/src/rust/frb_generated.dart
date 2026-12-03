@@ -1731,6 +1731,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<UiPaneAlert> dco_decode_list_ui_pane_alert(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_ui_pane_alert).toList();
+  }
+
+  @protected
   List<UiProject> dco_decode_list_ui_project(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_ui_project).toList();
@@ -2231,6 +2237,31 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  UiPaneAlert dco_decode_ui_pane_alert(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    return UiPaneAlert(
+      seq: dco_decode_i_64(arr[0]),
+      kind: dco_decode_ui_pane_alert_kind(arr[1]),
+      desktopKey: dco_decode_String(arr[2]),
+      desktopName: dco_decode_opt_String(arr[3]),
+      projectName: dco_decode_String(arr[4]),
+      paneId: dco_decode_String(arr[5]),
+      paneTitle: dco_decode_String(arr[6]),
+      openLink: dco_decode_String(arr[7]),
+      catchUp: dco_decode_bool(arr[8]),
+    );
+  }
+
+  @protected
+  UiPaneAlertKind dco_decode_ui_pane_alert_kind(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return UiPaneAlertKind.values[raw as int];
+  }
+
+  @protected
   UiParsedLink dco_decode_ui_parsed_link(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -2389,8 +2420,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   UiState dco_decode_ui_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 24)
-      throw Exception('unexpected arr length: expect 24 but see ${arr.length}');
+    if (arr.length != 25)
+      throw Exception('unexpected arr length: expect 25 but see ${arr.length}');
     return UiState(
       phase: dco_decode_ui_phase(arr[0]),
       rejectReason: dco_decode_opt_box_autoadd_ui_reject_reason(arr[1]),
@@ -2418,6 +2449,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       ),
       assist: dco_decode_ui_assist_state(arr[22]),
       attachmentsByPane: dco_decode_Map_String_list_ui_attachment_None(arr[23]),
+      alerts: dco_decode_list_ui_pane_alert(arr[24]),
     );
   }
 
@@ -2863,6 +2895,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <UiPane>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_ui_pane(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<UiPaneAlert> sse_decode_list_ui_pane_alert(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <UiPaneAlert>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_ui_pane_alert(deserializer));
     }
     return ans_;
   }
@@ -3615,6 +3661,38 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  UiPaneAlert sse_decode_ui_pane_alert(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_seq = sse_decode_i_64(deserializer);
+    var var_kind = sse_decode_ui_pane_alert_kind(deserializer);
+    var var_desktopKey = sse_decode_String(deserializer);
+    var var_desktopName = sse_decode_opt_String(deserializer);
+    var var_projectName = sse_decode_String(deserializer);
+    var var_paneId = sse_decode_String(deserializer);
+    var var_paneTitle = sse_decode_String(deserializer);
+    var var_openLink = sse_decode_String(deserializer);
+    var var_catchUp = sse_decode_bool(deserializer);
+    return UiPaneAlert(
+      seq: var_seq,
+      kind: var_kind,
+      desktopKey: var_desktopKey,
+      desktopName: var_desktopName,
+      projectName: var_projectName,
+      paneId: var_paneId,
+      paneTitle: var_paneTitle,
+      openLink: var_openLink,
+      catchUp: var_catchUp,
+    );
+  }
+
+  @protected
+  UiPaneAlertKind sse_decode_ui_pane_alert_kind(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return UiPaneAlertKind.values[inner];
+  }
+
+  @protected
   UiParsedLink sse_decode_ui_parsed_link(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_relayWsUrl = sse_decode_String(deserializer);
@@ -3825,6 +3903,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_attachmentsByPane = sse_decode_Map_String_list_ui_attachment_None(
       deserializer,
     );
+    var var_alerts = sse_decode_list_ui_pane_alert(deserializer);
     return UiState(
       phase: var_phase,
       rejectReason: var_rejectReason,
@@ -3850,6 +3929,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       historyPreview: var_historyPreview,
       assist: var_assist,
       attachmentsByPane: var_attachmentsByPane,
+      alerts: var_alerts,
     );
   }
 
@@ -4324,6 +4404,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_ui_pane(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_ui_pane_alert(
+    List<UiPaneAlert> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_ui_pane_alert(item, serializer);
     }
   }
 
@@ -4967,6 +5059,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_ui_pane_alert(UiPaneAlert self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_64(self.seq, serializer);
+    sse_encode_ui_pane_alert_kind(self.kind, serializer);
+    sse_encode_String(self.desktopKey, serializer);
+    sse_encode_opt_String(self.desktopName, serializer);
+    sse_encode_String(self.projectName, serializer);
+    sse_encode_String(self.paneId, serializer);
+    sse_encode_String(self.paneTitle, serializer);
+    sse_encode_String(self.openLink, serializer);
+    sse_encode_bool(self.catchUp, serializer);
+  }
+
+  @protected
+  void sse_encode_ui_pane_alert_kind(
+    UiPaneAlertKind self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_ui_parsed_link(UiParsedLink self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.relayWsUrl, serializer);
@@ -5141,6 +5256,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.attachmentsByPane,
       serializer,
     );
+    sse_encode_list_ui_pane_alert(self.alerts, serializer);
   }
 
   @protected

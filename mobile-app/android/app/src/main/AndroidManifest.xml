@@ -4,6 +4,13 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- AI 任务完成 / 等你处理的系统通知（Android 13+ 运行时权限） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 「后台保持连接」前台服务（Android 14+ 需声明具体类型权限） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- 引导用户把本 App 加入电池优化白名单（侧载分发，不受商店政策约束） -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <!-- 关闭应用备份：配对凭证密文绑定本机 Keystore，恢复到别的设备上解不开，也不该进云备份。
          Android 12+ 的云备份与设备迁移另由 data_extraction_rules 全部排除。 -->
@@ -49,6 +56,15 @@
                 <data android:scheme="miniterm"/>
             </intent-filter>
         </activity>
+        <!-- 后台保持连接：只把进程钉在前台优先级，让进程内的中转连接与 Dart 继续运行以收发 AI 通知 -->
+        <service
+            android:name=".RelayKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user's self-hosted relay WebSocket alive so the paired desktop can deliver AI task completion notifications." />
+        </service>
         <!-- 应用内更新 APK 专用 FileProvider，仅暴露 cache/updates/ 目录 -->
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -54,6 +54,17 @@ pub fn desktop_storage_key(relay_ws_url: &str, desktop_id: &str) -> String {
     format!("{relay_ws_url}::{desktop_id}")
 }
 
+/// 构造「打开某台桌面上某个 pane」的原生深链（系统通知的点击目标）。
+///
+/// 内层直接用规范化后的 WS 端点（[`normalize_relay_endpoint`] 认 `ws/wss` 并剥掉 `/ws/mobile`），
+/// 解析回来的 `relay_ws_url` 与本地存储键逐字一致，不必经过展示串反推 scheme 与子路径。
+/// 不带配对码：按 [`parse_pairing_link`] 的口径只会切到本机已保存的桌面，不会触发配对确认。
+pub fn pane_open_link(relay_ws_url: &str, desktop_id: &str, pane_id: &str) -> String {
+    let inner = format!("{relay_ws_url}?desktop={desktop_id}#pane={pane_id}");
+    let encoded: String = url::form_urlencoded::byte_serialize(inner.as_bytes()).collect();
+    format!("miniterm://open?url={encoded}")
+}
+
 /// 将任意中转基础地址（http/https/ws/wss，可带子路径）规范化为移动端 WebSocket 端点和展示串。
 pub fn normalize_relay_endpoint(raw: &str) -> Result<(String, String), String> {
     let trimmed = raw.trim();
@@ -305,6 +316,27 @@ mod tests {
         let (ws, display) = normalize_relay_endpoint("wss://relay.local:9443/ws/mobile").unwrap();
         assert_eq!(ws, "wss://relay.local:9443/ws/mobile");
         assert_eq!(display, "relay.local:9443");
+    }
+
+    #[test]
+    fn pane_open_link_round_trips_to_same_desktop_key() {
+        for ws in [
+            "wss://relay.example.com/ws/mobile",
+            "ws://192.168.1.5:8080/mt/ws/mobile",
+            "wss://relay.example.com:8443/ws/mobile",
+        ] {
+            let link = pane_open_link(ws, "desk_1", "pane-7");
+            assert!(link.starts_with("miniterm://open?url="), "{link}");
+            let parsed = parse_pairing_link(&link).expect("should parse own link");
+            assert_eq!(parsed.relay_ws_url, ws);
+            assert_eq!(parsed.desktop_id.as_deref(), Some("desk_1"));
+            assert_eq!(parsed.pane_id.as_deref(), Some("pane-7"));
+            assert_eq!(parsed.pairing_code, None, "通知深链绝不能带配对码");
+            assert_eq!(
+                desktop_storage_key(&parsed.relay_ws_url, "desk_1"),
+                desktop_storage_key(ws, "desk_1")
+            );
+        }
     }
 
     #[test]

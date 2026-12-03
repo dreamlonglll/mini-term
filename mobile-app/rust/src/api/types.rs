@@ -738,6 +738,33 @@ pub struct UiStartSessionState {
     pub resume_session_id: Option<String>,
 }
 
+/// 系统通知的种类（判据见 `pane_alerts` 模块）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiPaneAlertKind {
+    /// AI 任务完成（桌面端完成计数变大）
+    Completion,
+    /// AI 停下来等你处理（桌面端黄灯上升沿）
+    Attention,
+}
+
+/// 一条待发的系统通知。Flutter 按 `seq` 去重，只处理比上次大的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiPaneAlert {
+    /// 本客户端实例内单调递增（从 1 起）
+    pub seq: i64,
+    pub kind: UiPaneAlertKind,
+    pub desktop_key: String,
+    pub desktop_name: Option<String>,
+    pub project_name: String,
+    pub pane_id: String,
+    pub pane_title: String,
+    /// 点通知打开该会话的深链（`miniterm://open?url=...#pane=...`），走与外部深链同一条路径：
+    /// 已连着这台桌面就直接进镜像，否则切过去、等快照到了再进。
+    pub open_link: String,
+    /// 由重连后的全量快照补报（断线期间发生），而不是实时增量
+    pub catch_up: bool,
+}
+
 /// Rust Core 每次状态变动推送给 Flutter UI 的完整不可变快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiState {
@@ -766,4 +793,7 @@ pub struct UiState {
     pub history_preview: Option<UiHistoryPreviewState>,
     pub assist: UiAssistState,
     pub attachments_by_pane: HashMap<String, Vec<UiAttachment>>,
+    /// 最近的系统通知（按 `seq` 升序，最多 8 条）。
+    /// 是一扇滑动窗口而不是队列：Flutter 记住处理过的最大 `seq`，每份状态只挑更大的。
+    pub alerts: Vec<UiPaneAlert>,
 }

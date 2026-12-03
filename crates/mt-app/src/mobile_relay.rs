@@ -398,6 +398,10 @@ pub struct PaneFacet {
     pub pty_id: Option<u32>,
     /// 桌面端黄灯(`PaneState.attention`:提问待答/等待授权),透传给移动端
     pub attention: bool,
+    /// 累计完成次数([`AppStore::pane_done_count`]),原生移动端据此发「任务完成」通知
+    ///
+    /// [`AppStore::pane_done_count`]: crate::store::AppStore::pane_done_count
+    pub done_seq: u64,
 }
 
 /// 组装好的一条 pane。**自带 `PartialEq`**:内容去重直接比结构,
@@ -411,6 +415,8 @@ pub struct SnapPane {
     pub pty_id: Option<u32>,
     /// 进 `PartialEq` 才能让黄灯变化触发内容去重后的重发
     pub needs_attention: bool,
+    /// 同上:完成计数变化(状态可能没变,如 ai-idle 上的不经 ai-working 的收尾)也得打破去重
+    pub done_seq: u64,
 }
 
 /// 组装好的一条项目。
@@ -442,6 +448,7 @@ impl From<SnapProject> for SyncProject {
                     status: x.status,
                     pty_id: x.pty_id,
                     needs_attention: x.needs_attention,
+                    done_seq: x.done_seq,
                 })
                 .collect(),
         }
@@ -546,6 +553,7 @@ pub fn build_snapshot(
                 status: pane.status.as_str().to_string(),
                 pty_id: pane.pty_id,
                 needs_attention: pane.attention,
+                done_seq: pane.done_seq,
             });
         }
         out.push(SnapProject {
@@ -1221,6 +1229,7 @@ impl RelayBridge {
                                 status: pane.status,
                                 pty_id: pane.pty_id,
                                 attention: pane.attention,
+                                done_seq: store.pane_done_count(&pane.id),
                             })
                             .collect()
                     })
@@ -1371,6 +1380,7 @@ mod tests {
             status,
             pty_id: pty,
             attention: false,
+            done_seq: 0,
         }
     }
 
@@ -1784,6 +1794,38 @@ mod tests {
         let after = build_snapshot(&projects, &panes, &mut ids);
         assert!(after[0].panes[0].needs_attention);
         assert_ne!(before, after, "黄灯变化必须打破内容去重");
+    }
+
+    /// 完成计数必须进快照、透传到 `SyncPane`,并参与 `PartialEq`:状态没变
+    /// (ai-idle 上不经 ai-working 的收尾)时它是唯一的变化,不参与比较就会被内容去重吞掉。
+    #[test]
+    fn done_seq_进快照且变化触发不相等() {
+        let projects = vec![ProjectFacet {
+            id: "a".into(),
+            name: "A".into(),
+            path: "D:/A".into(),
+            ssh_connection_id: None,
+            group_path: vec![],
+        }];
+        let idle = pane("p1", PaneStatus::AiIdle, Some(1));
+        let done = PaneFacet {
+            done_seq: 4,
+            ..idle.clone()
+        };
+
+        let mut ids = HashSet::new();
+        let mut panes = HashMap::new();
+        panes.insert("a".to_string(), vec![idle]);
+        let before = build_snapshot(&projects, &panes, &mut ids);
+        assert_eq!(before[0].panes[0].done_seq, 0);
+
+        panes.insert("a".to_string(), vec![done]);
+        let after = build_snapshot(&projects, &panes, &mut ids);
+        assert_eq!(after[0].panes[0].done_seq, 4);
+        assert_ne!(before, after, "完成计数变化必须打破内容去重");
+
+        let sync: SyncProject = after[0].clone().into();
+        assert_eq!(sync.panes[0].done_seq, 4);
     }
 
     /// 坑 10:`ai_pane_ids` 是跨调用状态。AI 会话崩成 error 之后 pane 必须**还在**

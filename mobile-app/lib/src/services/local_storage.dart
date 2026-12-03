@@ -28,6 +28,9 @@ class StoredPreferences {
     required this.includePrerelease,
     required this.ignoredUpdateVersion,
     required this.updateDownloadMirror,
+    this.notifyEnabled = true,
+    this.keepAliveEnabled = false,
+    this.notifyPermissionAsked = false,
   });
 
   final AppLang lang;
@@ -37,6 +40,15 @@ class StoredPreferences {
   final bool includePrerelease;
   final String? ignoredUpdateVersion;
   final String? updateDownloadMirror;
+
+  /// AI 任务系统通知总开关（默认开）
+  final bool notifyEnabled;
+
+  /// 「后台保持连接」前台服务（默认关：常驻通知与耗电要用户自己选）
+  final bool keepAliveEnabled;
+
+  /// 是否已经主动弹过一次通知权限申请（只在首次连上桌面时自动弹一次，之后只走设置页按钮）
+  final bool notifyPermissionAsked;
 }
 
 /// 本机安全存储（Android Keystore / iOS Keychain 保存配对凭证）与 UI 偏好持久化。
@@ -73,6 +85,9 @@ class LocalStorageService {
   static const _updatePrereleaseKey = 'mt.mobile.update_prerelease';
   static const _ignoredUpdateVersionKey = 'mt.mobile.ignored_update_version';
   static const _updateDownloadMirrorKey = 'mt.mobile.update_download_mirror';
+  static const _notifyEnabledKey = 'mt.mobile.notify_enabled';
+  static const _keepAliveEnabledKey = 'mt.mobile.keep_alive_enabled';
+  static const _notifyPermissionAskedKey = 'mt.mobile.notify_permission_asked';
 
   static const int minTermFontSize = 10;
   static const int maxTermFontSize = 18;
@@ -232,6 +247,9 @@ class LocalStorageService {
         includePrerelease: includePrerelease,
         ignoredUpdateVersion: ignoredUpdateVersion,
         updateDownloadMirror: updateDownloadMirror,
+        notifyEnabled: prefs.getBool(_notifyEnabledKey) ?? true,
+        keepAliveEnabled: prefs.getBool(_keepAliveEnabledKey) ?? false,
+        notifyPermissionAsked: prefs.getBool(_notifyPermissionAskedKey) ?? false,
       );
     } catch (_) {
       return const StoredPreferences(
@@ -301,6 +319,21 @@ class LocalStorageService {
       } else {
         await prefs.setString(_ignoredUpdateVersionKey, trimmed);
       }
+    } catch (_) {}
+  }
+
+  Future<void> saveNotifyEnabled(bool value) => _saveBool(_notifyEnabledKey, value);
+
+  Future<void> saveKeepAliveEnabled(bool value) =>
+      _saveBool(_keepAliveEnabledKey, value);
+
+  Future<void> saveNotifyPermissionAsked(bool value) =>
+      _saveBool(_notifyPermissionAskedKey, value);
+
+  Future<void> _saveBool(String key, bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(key, value);
     } catch (_) {}
   }
 

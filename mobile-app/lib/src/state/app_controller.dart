@@ -10,8 +10,10 @@ import '../rust/api/types.dart';
 import '../services/app_updater.dart';
 import '../services/local_storage.dart';
 import '../services/native_bridge.dart';
+import '../services/system_notifier.dart';
 import '../ui/widgets/attachment_strip.dart';
 import 'pairing_confirm.dart';
+import 'pane_notifications.dart';
 import 'state_merge.dart';
 import 'state_slices.dart';
 
@@ -48,8 +50,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     Future<ApkInstallResult> Function(String path)? installApk,
     Stream<NativeBridgeEvent>? nativeEvents,
     UiParsedLink Function(String rawLink)? parseLink,
+    SystemNotifier? notifier,
     this.autoCheckUpdatesOnInit = true,
   })  : _storage = storage ?? LocalStorageService(),
+        _notifier = notifier ?? const NativeSystemNotifier(),
         _client = client ?? MobileRelayClient(),
         _updater = updater ?? AppUpdaterService(),
         _readInitialLink = readInitialLink ?? NativeBridge.getInitialLink,
@@ -67,6 +71,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       parsePairingUrl(rawLink: rawLink);
 
   final LocalStorageService _storage;
+  final SystemNotifier _notifier;
   final MobileRelayClient _client;
   final AppUpdaterService _updater;
   final Future<String?> Function() _readInitialLink;
@@ -123,6 +128,24 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   UpdateStage _updateStage = const UpdateStageIdle();
   int _updateJobSeq = 0;
   bool _pendingInstallAfterPermission = false;
+
+  // ── 系统通知与后台保持连接（仅 Android） ──
+  bool _notifyEnabled = true;
+  bool _keepAliveEnabled = false;
+  bool _notifyPermissionAsked = false;
+  bool? _notificationsGranted;
+  bool? _batteryOptimizationIgnored;
+  bool _permissionPromptInFlight = false;
+
+  /// 已处理过的最大告警序号（Rust 侧 `UiState.alerts` 是滑动窗口，只挑比它大的）。
+  int _lastAlertSeq = 0;
+
+  /// 界面是否在前台（resumed）。`inactive`（拉通知栏、系统弹框）不改变它。
+  bool _appForeground = true;
+
+  /// 已请求启动前台服务且尚未停止；与 [_keepAliveText] 一起做「同值不重复调原生」。
+  bool _keepAliveActive = false;
+  String? _keepAliveText;
   final ValueNotifier<ThemeMode> themeModeNotifier =
       ValueNotifier<ThemeMode>(ThemeMode.dark);
   UiState _state = const UiState(
@@ -150,6 +173,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     historyPreview: null,
     assist: UiAssistState(files: null, skills: null),
     attachmentsByPane: {},
+    alerts: [],
   );
 
   bool get initialized => _initialized;
@@ -166,6 +190,17 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool get includePrerelease => _includePrerelease;
   String? get ignoredUpdateVersion => _ignoredUpdateVersion;
   String? get updateDownloadMirror => _updateDownloadMirror;
+
+  /// 本机是否支持系统通知与后台保持连接（目前只做了 Android 原生实现）。
+  bool get supportsSystemNotifications => _appInfo.isAndroid;
+  bool get notifyEnabled => _notifyEnabled;
+  bool get keepAliveEnabled => _keepAliveEnabled;
+
+  /// 系统层面能否弹出通知；`null` = 还没读到。
+  bool? get notificationsGranted => _notificationsGranted;
+
+  /// 是否已在电池优化白名单；`null` = 还没读到。
+  bool? get batteryOptimizationIgnored => _batteryOptimizationIgnored;
 
   MobileReleaseInfo? get latestUpdateRelease => switch (_updateStage) {
         UpdateStageAvailable(:final release) => release,
@@ -259,6 +294,9 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     _includePrerelease = prefs.includePrerelease;
     _ignoredUpdateVersion = prefs.ignoredUpdateVersion;
     _updateDownloadMirror = prefs.updateDownloadMirror;
+    _notifyEnabled = prefs.notifyEnabled;
+    _keepAliveEnabled = prefs.keepAliveEnabled;
+    _notifyPermissionAsked = prefs.notifyPermissionAsked;
     themeModeNotifier.value = prefs.themeMode;
 
     final nativeInfo = await _readAppInfo();
@@ -295,6 +333,11 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
     _initialized = true;
     notifyListeners();
+
+    if (supportsSystemNotifications) {
+      unawaited(_refreshNotificationStatus());
+      _syncKeepAlive();
+    }
 
     if (autoCheckUpdatesOnInit && _networkOnline) {
       _autoCheckTimer?.cancel();
@@ -462,6 +505,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         _storage.saveDesktops(next.savedDesktops, next.currentDesktopKey),
       );
     }
+    _postNewAlerts(next);
+    _clearAlertOfViewedPane(prev, next);
+    _maybeAskNotificationPermission(prev, next);
+    _syncKeepAlive();
     // 完整通知照发（别处仍监听整个 controller）；首页切片没变时不惊动首页。
     super.notifyListeners();
     if (homeSliceChanged(prev, next)) {
@@ -501,6 +548,16 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 通知口径：只有 resumed 算「人在看」；detached（Activity 被划掉、引擎仍由前台服务保活）同后台。
+    if (state == AppLifecycleState.resumed) {
+      _appForeground = true;
+      _onForegroundForNotifications();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _appForeground = false;
+    }
+
     // 仅在真正切入后台（paused / hidden）时计时；拉通知栏、系统弹窗等短暂 inactive 不视为后台断开。
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
@@ -529,6 +586,211 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         unawaited(_resumeInstallAfterPermissionReturn());
       }
     }
+  }
+
+  // ── 系统通知与后台保持连接 ──────────────────────────────
+
+  /// 把状态里新出现的告警弹成系统通知（判据见 [shouldPostAlert]）。
+  void _postNewAlerts(UiState next) {
+    final fresh = newAlertsSince(next.alerts, _lastAlertSeq);
+    if (fresh.isEmpty) return;
+    _lastAlertSeq = fresh.last.seq;
+    if (!supportsSystemNotifications) return;
+    final s = strings;
+    for (final alert in fresh) {
+      if (!shouldPostAlert(
+        alert: alert,
+        notificationsEnabled: _notifyEnabled,
+        appInForeground: _appForeground,
+        currentDesktopKey: next.currentDesktopKey,
+        viewingPaneId: next.mirror?.paneId,
+      )) {
+        continue;
+      }
+      unawaited(
+        _notifier.show(
+          id: alertNotificationId(alert.desktopKey, alert.paneId),
+          title: s.alertTitle(alert.kind, alert.paneTitle),
+          body: s.alertBody(alert.kind, alert.projectName, alert.desktopName),
+          link: alert.openLink,
+          channelName: s.alertChannelName,
+          channelDescription: s.alertChannelDescription,
+        ),
+      );
+    }
+  }
+
+  /// 进了某个会话的镜像页（点通知进来或自己点进来）：那条会话的通知已经没有意义，撤掉。
+  void _clearAlertOfViewedPane(UiState prev, UiState next) {
+    if (!supportsSystemNotifications || !_appForeground) return;
+    final paneId = next.mirror?.paneId;
+    final key = next.currentDesktopKey;
+    if (paneId == null || key == null) return;
+    if (prev.mirror?.paneId == paneId && prev.currentDesktopKey == key) return;
+    unawaited(_notifier.cancel(alertNotificationId(key, paneId)));
+  }
+
+  /// 首次连上桌面时（此时用户刚完成配对、最能理解为什么要通知权限）自动申请一次；之后只走设置页。
+  void _maybeAskNotificationPermission(UiState prev, UiState next) {
+    if (!supportsSystemNotifications ||
+        !_notifyEnabled ||
+        _notifyPermissionAsked ||
+        !_appForeground) {
+      return;
+    }
+    if (next.phase != UiPhase.connected || prev.phase == UiPhase.connected) {
+      return;
+    }
+    _notifyPermissionAsked = true;
+    unawaited(_storage.saveNotifyPermissionAsked(true));
+    unawaited(requestNotificationPermission(openSettingsIfDenied: false));
+  }
+
+  void _onForegroundForNotifications() {
+    if (!supportsSystemNotifications || _disposed) return;
+    // 用户可能刚从系统设置里改了通知权限 / 电池优化
+    unawaited(_refreshNotificationStatus());
+    unawaited(_verifyKeepAliveRunning());
+    final paneId = _state.mirror?.paneId;
+    final key = _state.currentDesktopKey;
+    if (paneId != null && key != null) {
+      unawaited(_notifier.cancel(alertNotificationId(key, paneId)));
+    }
+  }
+
+  Future<void> _refreshNotificationStatus() async {
+    if (!supportsSystemNotifications) return;
+    final granted = await _notifier.notificationsEnabled();
+    final battery = await _notifier.ignoringBatteryOptimizations();
+    if (_disposed) return;
+    if (granted != _notificationsGranted ||
+        battery != _batteryOptimizationIgnored) {
+      _notificationsGranted = granted;
+      _batteryOptimizationIgnored = battery;
+      notifyListeners();
+    }
+  }
+
+  /// 前台服务可能被系统 / 用户停掉（进程还在）：回到前台时核对一次，不在跑就重新拉起。
+  Future<void> _verifyKeepAliveRunning() async {
+    if (!_keepAliveActive) {
+      _syncKeepAlive();
+      return;
+    }
+    final running = await _notifier.keepAliveRunning();
+    if (_disposed || running) return;
+    _keepAliveActive = false;
+    _keepAliveText = null;
+    _syncKeepAlive();
+  }
+
+  /// 「后台保持连接」期望态与实际态对齐：开着且有一台要连的桌面 → 跑；否则停。
+  ///
+  /// Android 12+ 不允许后台启动前台服务，所以只在界面位于前台时启动（回到前台会再调一次）；
+  /// 运行中只在文案变了时更新常驻通知。
+  void _syncKeepAlive({bool force = false}) {
+    if (!supportsSystemNotifications || _disposed) return;
+    final phase = _state.phase;
+    final want = _keepAliveEnabled &&
+        _state.currentDesktopKey != null &&
+        _state.savedDesktops.isNotEmpty &&
+        phase != UiPhase.idle &&
+        phase != UiPhase.revoked &&
+        phase != UiPhase.rejected;
+    if (!want) {
+      if (_keepAliveActive) {
+        _keepAliveActive = false;
+        _keepAliveText = null;
+        unawaited(_notifier.stopKeepAlive());
+      }
+      return;
+    }
+    final s = strings;
+    final linkPhase = phase == UiPhase.connected
+        ? (_state.desktopOnline == false ? 'offline' : 'connected')
+        : 'connecting';
+    final text = s.keepAliveText(linkPhase, _state.currentDesktopName);
+    if (!_keepAliveActive) {
+      if (!_appForeground) return;
+      _keepAliveActive = true;
+      _keepAliveText = text;
+      unawaited(
+        _notifier
+            .startKeepAlive(
+          title: s.keepAliveTitle,
+          text: text,
+          channelName: s.keepAliveChannelName,
+        )
+            .then((ok) {
+          if (!ok && !_disposed) {
+            _keepAliveActive = false;
+            _keepAliveText = null;
+          }
+        }),
+      );
+      return;
+    }
+    if (force || text != _keepAliveText) {
+      _keepAliveText = text;
+      unawaited(_notifier.updateKeepAlive(title: s.keepAliveTitle, text: text));
+    }
+  }
+
+  /// 通知总开关。打开时顺手申请权限（不跳设置页），关掉时撤掉已弹出的告警。
+  Future<void> setNotifyEnabled(bool value) async {
+    if (_notifyEnabled == value) return;
+    _notifyEnabled = value;
+    notifyListeners();
+    await _storage.saveNotifyEnabled(value);
+    if (!supportsSystemNotifications || _disposed) return;
+    if (value) {
+      if (_notificationsGranted != true) {
+        await requestNotificationPermission(openSettingsIfDenied: false);
+      }
+    } else {
+      await _notifier.cancelAll();
+    }
+  }
+
+  /// 「后台保持连接」开关。打开时一并确保通知权限（常驻通知要能显示）。
+  Future<void> setKeepAliveEnabled(bool value) async {
+    if (_keepAliveEnabled == value) return;
+    _keepAliveEnabled = value;
+    notifyListeners();
+    await _storage.saveKeepAliveEnabled(value);
+    if (_disposed) return;
+    if (value && supportsSystemNotifications && _notificationsGranted != true) {
+      await requestNotificationPermission(openSettingsIfDenied: false);
+    }
+    _syncKeepAlive(force: true);
+  }
+
+  /// 申请通知权限；被拒（或已被设为不再询问）且 [openSettingsIfDenied] 时跳系统通知设置页。
+  /// 从设置页回来后由回到前台的 [_refreshNotificationStatus] 读到最新结果。
+  Future<void> requestNotificationPermission({
+    bool openSettingsIfDenied = true,
+  }) async {
+    if (!supportsSystemNotifications || _permissionPromptInFlight) return;
+    _permissionPromptInFlight = true;
+    try {
+      final granted = await runExternalActivity(_notifier.requestPermission);
+      if (_disposed) return;
+      if (granted != _notificationsGranted) {
+        _notificationsGranted = granted;
+        notifyListeners();
+      }
+      if (!granted && openSettingsIfDenied) {
+        await runExternalActivity(_notifier.openNotificationSettings);
+      }
+    } finally {
+      _permissionPromptInFlight = false;
+    }
+  }
+
+  /// 引导把本 App 加入电池优化白名单（回到前台时重新读取结果）。
+  Future<void> requestIgnoreBatteryOptimizations() async {
+    if (!supportsSystemNotifications) return;
+    await runExternalActivity(_notifier.requestIgnoreBatteryOptimizations);
   }
 
   Future<void> _resumeInstallAfterPermissionReturn() async {
@@ -858,6 +1120,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     if (_lang == lang) return;
     _lang = lang;
     notifyListeners();
+    // 常驻通知的文案跟着界面语言走
+    _syncKeepAlive(force: true);
     await _storage.saveLang(lang);
   }
 

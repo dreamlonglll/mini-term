@@ -180,6 +180,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
                     title: "claude".into(),
                     status: "ai-idle".into(),
                     needs_attention: false,
+                    done_seq: 0,
                 }],
                 can_start_session: true,
                 group_path: vec![],
