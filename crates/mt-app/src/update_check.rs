@@ -151,13 +151,31 @@ pub fn parse_sha256_digest(raw: &str) -> Option<String> {
     Some(hex.to_ascii_lowercase())
 }
 
-/// 从 GitHub `/releases` 接口返回的 JSON 数组解析出公开 release 列表。
+/// 是不是桌面端 release 的 tag:可选的 `v` / `V` 前缀后**紧跟数字**(`v1.15.0` / `1.15.0`)。
+///
+/// 原生移动端以 `mobile-v<semver>` 独立发版,与桌面端共用同一个 GitHub Releases 列表。
+/// 不显式挡掉的话,`mobile-v1.0.0` 只是碰巧被 [`is_prerelease`] 当成预发布(带 `-`)、
+/// 又被 [`compare_versions`] 把主干解析成 0 才没被选中 —— 换个移动端 tag 形状就会把
+/// 桌面端用户推去下载 APK。
+pub fn is_desktop_release_tag(tag: &str) -> bool {
+    let tag = tag.trim();
+    let rest = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    rest.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// 从 GitHub `/releases` 接口返回的 JSON 数组解析出公开的**桌面端** release 列表
+/// (其它 tag 形状的 release,如移动端 `mobile-v*`,直接跳过,见 [`is_desktop_release_tag`])。
 pub fn parse_releases_json(json: &serde_json::Value) -> Vec<ReleaseInfo> {
     json.as_array()
         .map(|list| {
             list.iter()
                 // 匿名请求本就看不到 draft,这层过滤只是防御性的
                 .filter(|r| !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false))
+                .filter(|r| {
+                    r.get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(is_desktop_release_tag)
+                })
                 .map(|r| {
                     let field = |name: &str| {
                         r.get(name)
@@ -535,5 +553,65 @@ mod tests {
             parse_sha256_digest(&format!("SHA256:{}", "f".repeat(64))),
             Some("f".repeat(64))
         );
+    }
+
+    /// 桌面端 tag 判定:可选 `v`/`V` 前缀后紧跟数字才算。
+    #[test]
+    fn 桌面端_tag_判定() {
+        assert!(is_desktop_release_tag("v1.15.0"));
+        assert!(is_desktop_release_tag("V1.15.0"));
+        assert!(is_desktop_release_tag("1.15.0"));
+        assert!(is_desktop_release_tag("v1.16.0-beta.1"));
+        assert!(!is_desktop_release_tag("mobile-v1.0.0"));
+        assert!(!is_desktop_release_tag("mobile-v1.1.0-beta.1"));
+        assert!(!is_desktop_release_tag("v"));
+        assert!(!is_desktop_release_tag(""));
+        assert!(!is_desktop_release_tag("vv1.0.0"));
+        assert!(!is_desktop_release_tag("nightly"));
+    }
+
+    /// 同一个 Releases 列表里混着移动端 `mobile-v*` 正式版与预发布版:解析时整条跳过,
+    /// 正式版用户与预发布用户挑出来的都只会是桌面端版本。
+    #[test]
+    fn 混有移动端_release_时只认桌面端版本() {
+        let entry = |tag: &str, prerelease: bool| {
+            serde_json::json!({
+                "tag_name": tag,
+                "html_url": format!("https://github.com/dreamlonglll/mini-term/releases/tag/{tag}"),
+                "published_at": "2026-12-03T00:00:00Z",
+                "draft": false,
+                "prerelease": prerelease,
+                "body": "",
+                "assets": []
+            })
+        };
+        let raw = serde_json::json!([
+            entry("mobile-v9.0.0", false),
+            entry("mobile-v9.1.0-beta.1", true),
+            entry("v1.15.0", false),
+            entry("v1.16.0-beta.1", true),
+            entry("mobile-v2.0.0", false),
+            entry("v1.14.2", false),
+        ]);
+        let releases = parse_releases_json(&raw);
+        let versions: Vec<&str> = releases.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, ["v1.15.0", "v1.16.0-beta.1", "v1.14.2"]);
+
+        // 正式版用户:只看桌面端正式版
+        assert_eq!(
+            pick_latest(releases.clone(), "1.14.2").map(|r| r.version),
+            Some("v1.15.0".to_string())
+        );
+        // 预发布用户:看得到桌面端预发布,但不会被移动端版本号带偏
+        assert_eq!(
+            pick_latest(releases.clone(), "1.16.0-beta.0").map(|r| r.version),
+            Some("v1.16.0-beta.1".to_string())
+        );
+        // 列表里只有移动端 release 时解析结果为空(由 fetch_releases 报「没有 release」)
+        let mobile_only = serde_json::json!([
+            entry("mobile-v1.0.0", false),
+            entry("mobile-v1.1.0-beta.1", true),
+        ]);
+        assert!(parse_releases_json(&mobile_only).is_empty());
     }
 }

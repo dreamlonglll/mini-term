@@ -11,6 +11,9 @@ name: Mobile Release (Android)
 #     Mini-Term-Mobile_<version>_android-universal.apk
 # - 先建 draft release → 上传全部 APK 与 SHA256SUMS.txt → 全部成功后转正公开，确保应用内更新
 #   检查（mobile-app/lib/src/services/app_updater.dart）永远不会拉到半成品或缺失校验和的版本。
+# - 建 release 与转正两处都带 `--latest=false`：移动端与桌面端共用同一个 Releases 列表，
+#   仓库的「Latest」标记必须始终留给桌面端 `v*` 正式版（README「下载安装包」进的 Releases 页
+#   以它置顶，GitHub `/releases/latest` 也指向它），移动端发版不得抢占。
 
 on:
   push:
@@ -181,7 +184,7 @@ jobs:
           IS_NEW=0
           if ! gh release view "$CURRENT_TAG" >/dev/null 2>&1; then
             IS_NEW=1
-            flags=(--draft --verify-tag --title "Mini-Term Mobile $CURRENT_TAG"
+            flags=(--draft --verify-tag --latest=false --title "Mini-Term Mobile $CURRENT_TAG"
                    --notes-file "$RUNNER_TEMP/mobile-release-notes.md")
             case "$CURRENT_TAG" in mobile-v*-*) flags+=(--prerelease) ;; esac
             gh release create "$CURRENT_TAG" "${flags[@]}"
@@ -192,5 +195,5 @@ jobs:
             "$OUT/SHA256SUMS.txt"
 
           if [ "$IS_NEW" -eq 1 ]; then
-            gh release edit "$CURRENT_TAG" --draft=false
+            gh release edit "$CURRENT_TAG" --draft=false --latest=false
           fi
