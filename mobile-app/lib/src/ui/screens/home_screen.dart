@@ -1,0 +1,847 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+
+import '../../rust/api/types.dart';
+import '../../state/app_controller.dart';
+import '../../theme/app_theme.dart';
+import '../../utils/project_tree.dart';
+import '../widgets/desktop_switcher_sheet.dart';
+import '../widgets/pairing_sheets.dart';
+import '../widgets/preferences_sheet.dart';
+import '../widgets/rename_session_dialog.dart';
+import '../widgets/start_session_sheet.dart';
+import '../widgets/status_dot.dart';
+import 'mirror_screen.dart';
+
+/// 主入口页：承接未配对引导态、连接态与活跃会话分组列表，并自动协调原生 `MirrorScreen` 路由栈。
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({
+    super.key,
+    required this.controller,
+  });
+
+  final AppController controller;
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final Set<String> _collapsedGroups = {};
+  bool _mirrorRouteOpen = false;
+  Timer? _startErrorTimer;
+  UiStartError? _lastStartError;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onStateChanged);
+  }
+
+  @override
+  void dispose() {
+    _startErrorTimer?.cancel();
+    widget.controller.removeListener(_onStateChanged);
+    super.dispose();
+  }
+
+  void _onStateChanged() {
+    final st = widget.controller.state;
+
+    // 统一路由协调：不论是用户点列表、发起会话就绪还是深链触发，统一推入单个原生 MirrorScreen。
+    if (st.mirror != null && !_mirrorRouteOpen && mounted) {
+      _mirrorRouteOpen = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || widget.controller.state.mirror == null) {
+          _mirrorRouteOpen = false;
+          return;
+        }
+        Navigator.of(context)
+            .push(
+              MaterialPageRoute<void>(
+                builder: (_) => MirrorScreen(controller: widget.controller),
+              ),
+            )
+            .then((_) {
+          _mirrorRouteOpen = false;
+          if (widget.controller.state.mirror != null) {
+            widget.controller.closeMirror();
+          }
+        });
+      });
+    }
+
+    // 发起会话报错 6 秒后自动收起
+    if (st.startError != _lastStartError) {
+      _lastStartError = st.startError;
+      _startErrorTimer?.cancel();
+      if (st.startError != null) {
+        _startErrorTimer = Timer(const Duration(seconds: 6), () {
+          if (mounted) widget.controller.clearStartError();
+        });
+      }
+    }
+  }
+
+  void _openQrScanner() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => QrScannerScreen(controller: widget.controller),
+      ),
+    );
+  }
+
+  void _openPasteSheet() {
+    showPastePairingLinkSheet(
+      context: context,
+      controller: widget.controller,
+    );
+  }
+
+  void _openDesktopSwitcher() {
+    showDesktopSwitcherSheet(
+      context: context,
+      controller: widget.controller,
+      onAddByQr: _openQrScanner,
+      onAddByLink: _openPasteSheet,
+    );
+  }
+
+  Future<void> _onRefresh() async {
+    widget.controller.refreshSessions();
+    // 给连接重对齐留一点反馈时长，避免刷新球瞬间闪退像没触发。
+    await Future<void>.delayed(const Duration(milliseconds: 650));
+  }
+
+  String _rejectText(UiRejectReason? reason) {
+    final s = widget.controller.strings;
+    return switch (reason) {
+      UiRejectReason.invalidPairingCode =>
+        s.rejectMessage('invalidPairingCode'),
+      UiRejectReason.invalidCredential => s.rejectMessage('invalidCredential'),
+      UiRejectReason.versionMismatch => s.rejectMessage('versionMismatch'),
+      UiRejectReason.missingAuth || null => s.rejectMessage('missingAuth'),
+    };
+  }
+
+  String _startErrorText(UiStartError error) {
+    final s = widget.controller.strings;
+    return switch (error) {
+      UiStartError.desktopOffline => s.startErrorText('desktopOffline'),
+      UiStartError.projectNotFound => s.startErrorText('projectNotFound'),
+      UiStartError.launcherNotFound => s.startErrorText('launcherNotFound'),
+      UiStartError.notSupported => s.startErrorText('notSupported'),
+      UiStartError.timeout => s.startErrorText('timeout'),
+      UiStartError.spawnFailed ||
+      UiStartError.sessionNotFound ||
+      UiStartError.resumeUnsupported =>
+        s.startErrorText('spawnFailed'),
+    };
+  }
+
+  List<Widget> _buildProjectTreeWidgets(
+    List<ProjectTreeNode> nodes,
+    int depth,
+    AppColors c,
+  ) {
+    final widgets = <Widget>[];
+    for (final node in nodes) {
+      switch (node) {
+        case ProjectGroupNode g:
+          final collapsed = _collapsedGroups.contains(g.key);
+          widgets.add(
+            Padding(
+              padding: EdgeInsets.only(
+                left: depth * 12.0,
+                top: depth == 0 ? 10 : 6,
+                bottom: 4,
+              ),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => setState(() {
+                  if (!_collapsedGroups.remove(g.key)) {
+                    _collapsedGroups.add(g.key);
+                  }
+                }),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        collapsed
+                            ? Icons.chevron_right_rounded
+                            : Icons.keyboard_arrow_down_rounded,
+                        size: 18,
+                        color: c.textMuted,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        g.name,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.2,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.bgElevated,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          '${g.activePaneCount}',
+                          style: TextStyle(fontSize: 11, color: c.textMuted),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+          if (!collapsed) {
+            widgets.addAll(_buildProjectTreeWidgets(g.children, depth + 1, c));
+          }
+        case ProjectLeafNode leaf:
+          widgets.add(
+            Padding(
+              padding: EdgeInsets.only(left: depth * 12.0, bottom: 12),
+              child: _ProjectSessionCard(
+                project: leaf.project,
+                controller: widget.controller,
+              ),
+            ),
+          );
+      }
+    }
+    return widgets;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        final c = context.appColors;
+        final s = widget.controller.strings;
+        final st = widget.controller.state;
+
+        final showMain = widget.controller.showMainView;
+        final showDesktopTrigger = st.savedDesktops.isNotEmpty || showMain;
+        final offline = widget.controller.desktopOffline;
+        final linkDown = widget.controller.linkDown;
+        final canStart = showMain &&
+            !offline &&
+            !linkDown &&
+            st.launchers.isNotEmpty &&
+            st.starting == null;
+
+        return Scaffold(
+          backgroundColor: c.bgBase,
+          appBar: AppBar(
+            title: showDesktopTrigger
+                ? DesktopTriggerChip(
+                    controller: widget.controller,
+                    onTap: _openDesktopSwitcher,
+                  )
+                : Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.terminal_rounded, size: 20, color: c.accent),
+                      const SizedBox(width: 8),
+                      Text(
+                        s.appName,
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+            actions: [
+              IconButton(
+                tooltip: s.scanQrAction,
+                onPressed: _openQrScanner,
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 22),
+              ),
+              IconButton(
+                tooltip: s.settingsTitle,
+                onPressed: () => showPreferencesSheet(
+                  context: context,
+                  controller: widget.controller,
+                ),
+                icon: const Icon(Icons.tune_rounded, size: 22),
+              ),
+            ],
+          ),
+          body: !widget.controller.initialized
+              ? const Center(child: CircularProgressIndicator())
+              : showMain
+                  ? _buildMainView(context, c)
+                  : _buildStatusView(context, c),
+          floatingActionButton: showMain
+              ? FloatingActionButton.extended(
+                  onPressed: canStart
+                      ? () => showStartSessionSheet(
+                            context: context,
+                            controller: widget.controller,
+                          )
+                      : null,
+                  backgroundColor: canStart ? c.accent : c.bgElevated,
+                  foregroundColor: canStart ? Colors.white : c.textMuted,
+                  icon: st.starting != null
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.add_rounded),
+                  label: Text(s.startSessionFab),
+                )
+              : null,
+        );
+      },
+    );
+  }
+
+  Widget _buildMainView(BuildContext context, AppColors c) {
+    final s = widget.controller.strings;
+    final st = widget.controller.state;
+    final offline = widget.controller.desktopOffline;
+    final linkDown = widget.controller.linkDown;
+    final activeProjects = widget.controller.activeProjects;
+    final tree = buildProjectTree(activeProjects);
+
+    return Column(
+      children: [
+        if (linkDown)
+          Container(
+            width: double.infinity,
+            color: c.accentSoft,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: c.accent,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    st.phase == UiPhase.reconnecting
+                        ? s.reconnecting
+                        : s.syncing,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: c.accent,
+                    ),
+                  ),
+                ),
+                if (st.phase == UiPhase.reconnecting)
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: widget.controller.retryNow,
+                    child: Text(s.retryNow),
+                  ),
+              ],
+            ),
+          ),
+        if (offline)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: c.attention.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: c.attention.withValues(alpha: 0.4)),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.cloud_off_rounded, size: 20, color: c.attention),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        s.desktopOfflineTitle,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: c.attention,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        s.desktopOfflineHint,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: c.textSecondary,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (st.starting != null)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: c.accentSoft,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.accent.withValues(alpha: 0.35)),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: c.accent,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    s.startingBanner(st.starting!.projectName),
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: c.accent,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (st.startError != null)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+            padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+            decoration: BoxDecoration(
+              color: c.error.withValues(alpha: 0.13),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.error.withValues(alpha: 0.4)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.error_outline_rounded, size: 18, color: c.error),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _startErrorText(st.startError!),
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: c.error,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.controller.clearStartError,
+                  icon: Icon(Icons.close_rounded, size: 16, color: c.error),
+                ),
+              ],
+            ),
+          ),
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: _onRefresh,
+            color: c.accent,
+            backgroundColor: c.bgSurface,
+            child: activeProjects.isEmpty
+                ? ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 28,
+                      vertical: 84,
+                    ),
+                    children: [
+                      Icon(
+                        Icons.chat_bubble_outline_rounded,
+                        size: 46,
+                        color: c.textMuted.withValues(alpha: 0.7),
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        s.sessionsEmptyTitle,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        s.sessionsEmptyHint,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: c.textMuted,
+                          height: 1.5,
+                        ),
+                      ),
+                    ],
+                  )
+                : ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 96),
+                    children: _buildProjectTreeWidgets(tree, 0, c),
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStatusView(BuildContext context, AppColors c) {
+    final s = widget.controller.strings;
+    final st = widget.controller.state;
+    final hasOtherDesktop = st.savedDesktops
+        .any((d) => d.key != st.currentDesktopKey);
+    final hasAnyDesktop = st.savedDesktops.isNotEmpty;
+
+    final (icon, iconColor, title, hint, spinning) = switch (st.phase) {
+      UiPhase.pairing => (
+          Icons.qr_code_2_rounded,
+          c.accent,
+          s.pairing,
+          st.currentRelayDisplay ?? '',
+          true,
+        ),
+      UiPhase.connecting => (
+          Icons.sync_rounded,
+          c.accent,
+          s.connecting,
+          st.currentRelayDisplay ?? '',
+          true,
+        ),
+      UiPhase.reconnecting => (
+          Icons.sync_problem_rounded,
+          c.attention,
+          s.reconnecting,
+          st.lastError ?? st.currentRelayDisplay ?? '',
+          true,
+        ),
+      UiPhase.revoked => (
+          Icons.link_off_rounded,
+          c.error,
+          s.revokedTitle,
+          s.revokedHint,
+          false,
+        ),
+      UiPhase.rejected => (
+          Icons.gpp_bad_outlined,
+          c.error,
+          _rejectText(st.rejectReason),
+          st.currentRelayDisplay ?? '',
+          false,
+        ),
+      UiPhase.idle || UiPhase.connected => (
+          Icons.terminal_rounded,
+          c.accent,
+          s.appSubtitle,
+          st.lastError != null ? '${st.lastError}\n\n${s.scanHint}' : s.scanHint,
+          false,
+        ),
+    };
+
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 32),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 68,
+                height: 68,
+                decoration: BoxDecoration(
+                  color: iconColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: iconColor.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: spinning
+                    ? Padding(
+                        padding: const EdgeInsets.all(20),
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.6,
+                          color: iconColor,
+                        ),
+                      )
+                    : Icon(icon, size: 34, color: iconColor),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                title,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 19,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary,
+                ),
+              ),
+              if (hint.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  hint,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: c.textSecondary,
+                    height: 1.55,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 28),
+              if (st.phase == UiPhase.reconnecting) ...[
+                FilledButton.icon(
+                  onPressed: widget.controller.retryNow,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(48),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  icon: const Icon(Icons.refresh_rounded),
+                  label: Text(s.retryNow),
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (!spinning) ...[
+                FilledButton.icon(
+                  onPressed: _openQrScanner,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(50),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  icon: const Icon(Icons.qr_code_scanner_rounded),
+                  label: Text(
+                    s.scanQrAction,
+                    style: const TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: _openPasteSheet,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size.fromHeight(48),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  icon: const Icon(Icons.link_rounded),
+                  label: Text(s.pasteLinkAction),
+                ),
+              ],
+              if (hasOtherDesktop ||
+                  (st.phase == UiPhase.idle && hasAnyDesktop)) ...[
+                const SizedBox(height: 12),
+                TextButton.icon(
+                  onPressed: _openDesktopSwitcher,
+                  icon: const Icon(Icons.devices_rounded, size: 18),
+                  label: Text(s.switchOtherDesktop),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ProjectSessionCard extends StatelessWidget {
+  const _ProjectSessionCard({
+    required this.project,
+    required this.controller,
+  });
+
+  final UiProject project;
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final s = controller.strings;
+    final linkDown = controller.linkDown;
+    final offline = controller.desktopOffline;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: c.bgSurface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: c.borderSubtle, width: 0.9),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+            child: Row(
+              children: [
+                Icon(Icons.folder_outlined, size: 16, color: c.textMuted),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    project.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: c.borderSubtle),
+          ...project.panes.asMap().entries.map((entry) {
+            final idx = entry.key;
+            final pane = entry.value;
+            final lightKind = paneLightFromState(
+              pane.status,
+              pane.needsAttention,
+            );
+            final statusText = s.statusLabel(pane.status, pane.needsAttention);
+            final statusColor = pane.needsAttention
+                ? c.attention
+                : switch (pane.status) {
+                    'ai-working' => c.success,
+                    'error' => c.error,
+                    _ => c.textMuted,
+                  };
+
+            return Column(
+              children: [
+                if (idx > 0)
+                  Divider(
+                    height: 1,
+                    indent: 14,
+                    endIndent: 14,
+                    color: c.borderSubtle.withValues(alpha: 0.7),
+                  ),
+                InkWell(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    controller.openMirror(pane.paneId, pane.title);
+                  },
+                  onLongPress: linkDown || offline
+                      ? null
+                      : () {
+                          HapticFeedback.mediumImpact();
+                          showRenameSessionDialog(
+                            context: context,
+                            controller: controller,
+                            paneId: pane.paneId,
+                            currentTitle: pane.title,
+                          );
+                        },
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 13, 6, 13),
+                    child: Row(
+                      children: [
+                        StatusDot(kind: lightKind, size: 9),
+                        const SizedBox(width: 11),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                pane.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                statusText,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: statusColor,
+                                  fontWeight: pane.needsAttention
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: s.renameTitle,
+                          onPressed: linkDown || offline
+                              ? null
+                              : () => showRenameSessionDialog(
+                                    context: context,
+                                    controller: controller,
+                                    paneId: pane.paneId,
+                                    currentTitle: pane.title,
+                                  ),
+                          icon: Icon(
+                            Icons.edit_outlined,
+                            size: 18,
+                            color: c.textMuted,
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 20,
+                          color: c.textMuted,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }),
+        ],
+      ),
+    );
+  }
+}

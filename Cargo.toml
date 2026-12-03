@@ -8,13 +8,15 @@
 #   - `relay-server/`:移动端中转服务(其 protocol crate 被 mt-relay path 依赖,
 #     与 sidecars 依赖 crates/mt-core 是同一种跨工作区用法)。
 #   - `mobile/`:移动端 PWA(纯前端,无 Rust)。
+#   - `mobile-app/`:移动端 Flutter 原生应用(mobile-app/rust 为独立 Rust 工作区,
+#     经 flutter_rust_bridge 桥接并跨工作区 path 依赖 relay-server/protocol)。
 #
 # 历史:旧 Tauri 版(`src-tauri/` + React 前端 `src/`)已随 v1.0.0-beta 后的
 # 发版切换整体删除,GPUI 版是唯一形态;找旧实现看 git 历史。
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["sidecars", "relay-server", "mobile", "patches"]
+exclude = ["sidecars", "relay-server", "mobile", "mobile-app", "patches"]
 
 [workspace.package]
 version = "1.14.14"

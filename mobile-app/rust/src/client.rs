@@ -1,0 +1,1723 @@
+//! 移动端中转客户端单 Actor 运行时。
+//!
+//! 所有状态变更、WebSocket 收发、退避重连与超时收敛全部串行落在一条 tokio 任务里，
+//! 避免多线程锁竞争和事件乱序；每次状态变动后构造不可变 `UiState` 推送给订阅者。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use mt_relay_protocol::{
+    MirrorMessage, MobileLauncher, MobilePane, MobileProject, MobileRejectReason, MobileToRelay,
+    RelayToMobile, StartSessionFailReason, PROTOCOL_VERSION,
+};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use uuid::Uuid;
+
+use crate::api::types::{
+    UiMirrorState, UiPhase, UiRejectReason, UiSavedDesktop, UiStartError, UiStartSessionState,
+    UiState,
+};
+use crate::command_slot::{CommandSlot, CommandUnknownCause};
+use crate::mirror_merge::{
+    append_mirror_messages, merge_mirror_snapshot, prepend_older_mirror_messages,
+};
+use crate::mirror_rows::{build_mirror_rows, has_active_question};
+use crate::pairing::{desktop_storage_key, parse_pairing_link, DEFAULT_DESKTOP_ID};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const COMMAND_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
+const START_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
+const STALE_AFTER_HIDDEN_MS: i64 = 30_000;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn backoff_duration(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    let ms = (1000u64 << shift).min(30_000);
+    Duration::from_millis(ms)
+}
+
+fn ensure_crypto_provider() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+fn shared_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        ensure_crypto_provider();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("mt-mobile-core")
+            .build()
+            .expect("failed to build tokio runtime for mt_mobile_core")
+    })
+}
+
+/// 外部状态订阅回调：生产走 FRB `StreamSink<UiState>`，测试走 mpsc channel。
+pub type StateListener = Box<dyn Fn(UiState) + Send + Sync + 'static>;
+
+#[derive(Debug, Clone)]
+struct ConnectRequest {
+    relay_ws_url: String,
+    relay_display_url: String,
+    pairing_code: Option<String>,
+    credential: Option<String>,
+    target_desktop_id: Option<String>,
+    stale_code: bool,
+}
+
+#[derive(Debug, Clone)]
+struct InternalMirror {
+    pane_id: String,
+    title: String,
+    messages: Vec<MirrorMessage>,
+    has_more: bool,
+    loaded: bool,
+    loading_older: bool,
+    closed: bool,
+    slot: CommandSlot,
+}
+
+#[derive(Debug, Clone)]
+struct InternalStart {
+    request_id: String,
+    project_name: String,
+    pane_id: Option<String>,
+}
+
+enum ActorCmd {
+    Subscribe(StateListener),
+    Bootstrap {
+        saved_desktops: Vec<UiSavedDesktop>,
+        active_desktop_key: Option<String>,
+    },
+    PairWithLink {
+        raw_link: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    SwitchDesktop {
+        desktop_key: String,
+    },
+    RemoveDesktop {
+        desktop_key: String,
+    },
+    RetryNow,
+    RefreshSessions,
+    OnAppResumed {
+        background_ms: i64,
+    },
+    OpenMirror {
+        pane_id: String,
+        title: String,
+    },
+    CloseMirror,
+    LoadOlderMirror,
+    SendCommand {
+        text: String,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+    AnswerQuestion {
+        seq: u64,
+        question_id: String,
+        question_index: u32,
+        option_index: u32,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    ClearCommandReceipt,
+    RenamePane {
+        pane_id: String,
+        title: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    StartAiSession {
+        project_id: String,
+        project_name: String,
+        launcher_id: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    ClearStartError,
+    // ── 内部事件 ──
+    WsEstablished {
+        conn_id: u64,
+        outbound: mpsc::UnboundedSender<MobileToRelay>,
+    },
+    WsMessage {
+        conn_id: u64,
+        msg: RelayToMobile,
+    },
+    WsClosed {
+        conn_id: u64,
+        error: Option<String>,
+    },
+    ReconnectDue {
+        generation: u64,
+    },
+    CommandTimeout {
+        command_id: String,
+    },
+    StartTimeout {
+        request_id: String,
+    },
+    Shutdown,
+}
+
+struct ActiveConn {
+    conn_id: u64,
+    outbound: Option<mpsc::UnboundedSender<MobileToRelay>>,
+    task: tokio::task::JoinHandle<()>,
+    auth: ConnectRequest,
+    handshake_done: bool,
+}
+
+struct ActorState {
+    cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+    listener: Option<StateListener>,
+
+    phase: UiPhase,
+    reject_reason: Option<UiRejectReason>,
+    last_error: Option<String>,
+
+    saved_desktops: Vec<UiSavedDesktop>,
+    saved_desktops_rev: i64,
+
+    current_desktop_key: Option<String>,
+    current_desktop_id: Option<String>,
+    current_desktop_name: Option<String>,
+    current_relay_ws_url: Option<String>,
+    current_relay_display: Option<String>,
+    active_credential: Option<String>,
+    established_desktop_key: Option<String>,
+    relay_supports_multi_desktop: bool,
+
+    desktop_online: Option<bool>,
+    supports_history: bool,
+    supports_terminal_view: bool,
+    supports_input_assist: bool,
+    supports_attachments: bool,
+    projects: Vec<MobileProject>,
+    launchers: Vec<MobileLauncher>,
+
+    mirror: Option<InternalMirror>,
+    starting: Option<InternalStart>,
+    start_error: Option<UiStartError>,
+    pending_pane_id: Option<String>,
+
+    stopped: bool,
+    reconnect_attempt: u32,
+    reconnect_gen: u64,
+    next_conn_id: u64,
+    conn: Option<ActiveConn>,
+}
+
+impl ActorState {
+    fn new(cmd_tx: mpsc::UnboundedSender<ActorCmd>) -> Self {
+        Self {
+            cmd_tx,
+            listener: None,
+            phase: UiPhase::Idle,
+            reject_reason: None,
+            last_error: None,
+            saved_desktops: Vec::new(),
+            saved_desktops_rev: 0,
+            current_desktop_key: None,
+            current_desktop_id: None,
+            current_desktop_name: None,
+            current_relay_ws_url: None,
+            current_relay_display: None,
+            active_credential: None,
+            established_desktop_key: None,
+            relay_supports_multi_desktop: false,
+            desktop_online: None,
+            supports_history: false,
+            supports_terminal_view: false,
+            supports_input_assist: false,
+            supports_attachments: false,
+            projects: Vec::new(),
+            launchers: Vec::new(),
+            mirror: None,
+            starting: None,
+            start_error: None,
+            pending_pane_id: None,
+            stopped: false,
+            reconnect_attempt: 0,
+            reconnect_gen: 0,
+            next_conn_id: 0,
+            conn: None,
+        }
+    }
+
+    fn sort_saved_desktops(&mut self) {
+        self.saved_desktops.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+    }
+
+    fn bump_saved_rev(&mut self) {
+        self.saved_desktops_rev += 1;
+    }
+
+    fn find_saved(&self, key: &str) -> Option<&UiSavedDesktop> {
+        self.saved_desktops.iter().find(|d| d.key == key)
+    }
+
+    fn upsert_saved_desktop(
+        &mut self,
+        relay_ws_url: String,
+        relay_display_url: String,
+        desktop_id: String,
+        desktop_name: Option<String>,
+        credential: String,
+        authoritative_name: bool,
+    ) -> UiSavedDesktop {
+        let key = desktop_storage_key(&relay_ws_url, &desktop_id);
+        let cleaned_name = desktop_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let prev_name = self
+            .find_saved(&key)
+            .and_then(|d| d.desktop_name.clone());
+        let resolved_name = if authoritative_name {
+            cleaned_name
+        } else {
+            cleaned_name.or(prev_name)
+        };
+
+        let entry = UiSavedDesktop {
+            key: key.clone(),
+            relay_ws_url,
+            relay_display_url,
+            desktop_id,
+            desktop_name: resolved_name,
+            credential,
+            updated_at_ms: now_ms(),
+        };
+
+        if let Some(slot) = self.saved_desktops.iter_mut().find(|d| d.key == key) {
+            *slot = entry.clone();
+        } else {
+            self.saved_desktops.push(entry.clone());
+        }
+        self.sort_saved_desktops();
+        self.bump_saved_rev();
+        entry
+    }
+
+    fn update_saved_name(&mut self, key: &str, name: Option<String>) {
+        let cleaned = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(slot) = self.saved_desktops.iter_mut().find(|d| d.key == key) {
+            if slot.desktop_name != cleaned {
+                slot.desktop_name = cleaned;
+                self.bump_saved_rev();
+            }
+        }
+    }
+
+    fn remove_saved_desktop_entry(&mut self, key: &str) -> bool {
+        let before = self.saved_desktops.len();
+        self.saved_desktops.retain(|d| d.key != key);
+        if self.saved_desktops.len() != before {
+            self.bump_saved_rev();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn find_pane(&self, pane_id: &str) -> Option<&MobilePane> {
+        for p in &self.projects {
+            if let Some(pane) = p.panes.iter().find(|pane| pane.pane_id == pane_id) {
+                return Some(pane);
+            }
+        }
+        None
+    }
+
+    fn send_ws(&self, msg: MobileToRelay) -> bool {
+        if let Some(conn) = &self.conn {
+            if let Some(tx) = &conn.outbound {
+                return tx.send(msg).is_ok();
+            }
+        }
+        false
+    }
+
+    fn clear_desktop_session_state(&mut self) {
+        self.established_desktop_key = None;
+        self.desktop_online = None;
+        self.supports_history = false;
+        self.supports_terminal_view = false;
+        self.supports_input_assist = false;
+        self.supports_attachments = false;
+        self.projects.clear();
+        self.launchers.clear();
+        self.mirror = None;
+        self.starting = None;
+        self.start_error = None;
+    }
+
+    fn teardown_connection(&mut self, mark_link_lost: bool) {
+        self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
+        if let Some(conn) = self.conn.take() {
+            conn.task.abort();
+            if mark_link_lost {
+                if let Some(mirror) = &mut self.mirror {
+                    mirror.slot.expire(CommandUnknownCause::Disconnected, None);
+                }
+            }
+        }
+    }
+
+    fn emit(&self) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        listener(self.snapshot());
+    }
+
+    fn snapshot(&self) -> UiState {
+        let mirror = self.mirror.as_ref().map(|m| {
+            let built = build_mirror_rows(&m.messages);
+            let active_q = has_active_question(&built);
+            let rows = built.iter().map(Into::into).collect();
+            let answered_progress = m
+                .slot
+                .answered_progress
+                .iter()
+                .map(|(k, v)| (*k as i64, *v))
+                .collect();
+            UiMirrorState {
+                pane_id: m.pane_id.clone(),
+                title: m.title.clone(),
+                rows,
+                has_more: m.has_more,
+                loaded: m.loaded,
+                loading_older: m.loading_older,
+                closed: m.closed,
+                has_active_question: active_q,
+                pending_command_id: m.slot.pending_command_id.clone(),
+                answered_progress,
+                receipt: m.slot.receipt.as_ref().map(Into::into),
+            }
+        });
+
+        UiState {
+            phase: self.phase,
+            reject_reason: self.reject_reason,
+            last_error: self.last_error.clone(),
+            current_desktop_key: self.current_desktop_key.clone(),
+            current_desktop_id: self.current_desktop_id.clone(),
+            current_desktop_name: self.current_desktop_name.clone(),
+            current_relay_display: self.current_relay_display.clone(),
+            established_desktop_key: self.established_desktop_key.clone(),
+            saved_desktops: self.saved_desktops.clone(),
+            saved_desktops_rev: self.saved_desktops_rev,
+            desktop_online: self.desktop_online,
+            supports_history: self.supports_history,
+            supports_terminal_view: self.supports_terminal_view,
+            supports_input_assist: self.supports_input_assist,
+            supports_attachments: self.supports_attachments,
+            projects: self.projects.iter().map(Into::into).collect(),
+            launchers: self.launchers.iter().map(Into::into).collect(),
+            mirror,
+            starting: self.starting.as_ref().map(|s| UiStartSessionState {
+                request_id: s.request_id.clone(),
+                project_name: s.project_name.clone(),
+            }),
+            start_error: self.start_error,
+        }
+    }
+
+    fn start_connect(&mut self, auth: ConnectRequest) {
+        self.teardown_connection(true);
+        self.stopped = false;
+        self.reject_reason = None;
+        self.last_error = None;
+
+        self.current_relay_ws_url = Some(auth.relay_ws_url.clone());
+        self.current_relay_display = Some(auth.relay_display_url.clone());
+
+        if let Some(ref did) = auth.target_desktop_id {
+            let key = desktop_storage_key(&auth.relay_ws_url, did);
+            let saved_name = self.find_saved(&key).and_then(|d| d.desktop_name.clone());
+            self.current_desktop_key = Some(key);
+            self.current_desktop_id = Some(did.clone());
+            if saved_name.is_some() {
+                self.current_desktop_name = saved_name;
+            }
+        }
+        if let Some(ref cred) = auth.credential {
+            self.active_credential = Some(cred.clone());
+        }
+
+        self.phase = if auth.pairing_code.is_some() {
+            UiPhase::Pairing
+        } else if self.reconnect_attempt > 0 {
+            UiPhase::Reconnecting
+        } else {
+            UiPhase::Connecting
+        };
+
+        self.next_conn_id += 1;
+        let conn_id = self.next_conn_id;
+        let cmd_tx = self.cmd_tx.clone();
+        let auth_for_task = auth.clone();
+
+        let task = tokio::spawn(async move {
+            run_ws_connection(conn_id, auth_for_task, cmd_tx).await;
+        });
+
+        self.conn = Some(ActiveConn {
+            conn_id,
+            outbound: None,
+            task,
+            auth,
+            handshake_done: false,
+        });
+        self.emit();
+    }
+
+    fn fallback_credential_for_stale_code(
+        &self,
+        relay_ws_url: &str,
+        target_desktop_id: Option<&str>,
+    ) -> Option<UiSavedDesktop> {
+        if let Some(did) = target_desktop_id {
+            let key = desktop_storage_key(relay_ws_url, did);
+            return self.find_saved(&key).cloned();
+        }
+        let same_relay: Vec<&UiSavedDesktop> = self
+            .saved_desktops
+            .iter()
+            .filter(|d| d.relay_ws_url == relay_ws_url)
+            .collect();
+        if same_relay.len() == 1 {
+            return Some(same_relay[0].clone());
+        }
+        None
+    }
+
+    fn schedule_reconnect(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let Some(relay_ws_url) = self.current_relay_ws_url.clone() else {
+            self.phase = UiPhase::Idle;
+            self.emit();
+            return;
+        };
+        let Some(cred) = self.current_reconnect_credential(&relay_ws_url) else {
+            self.phase = UiPhase::Idle;
+            self.emit();
+            return;
+        };
+        let _ = cred;
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        self.phase = UiPhase::Reconnecting;
+        self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
+        let generation = self.reconnect_gen;
+        let delay = backoff_duration(self.reconnect_attempt);
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = cmd_tx.send(ActorCmd::ReconnectDue { generation });
+        });
+        self.emit();
+    }
+
+    fn current_reconnect_credential(&self, relay_ws_url: &str) -> Option<(Option<String>, String)> {
+        if let Some(ref key) = self.current_desktop_key {
+            if let Some(saved) = self.find_saved(key) {
+                return Some((Some(saved.desktop_id.clone()), saved.credential.clone()));
+            }
+        }
+        if let Some(ref did) = self.current_desktop_id {
+            let key = desktop_storage_key(relay_ws_url, did);
+            if let Some(saved) = self.find_saved(&key) {
+                return Some((Some(saved.desktop_id.clone()), saved.credential.clone()));
+            }
+        }
+        self.active_credential
+            .clone()
+            .map(|c| (self.current_desktop_id.clone(), c))
+    }
+
+    fn handle_ws_message(&mut self, conn_id: u64, msg: RelayToMobile) {
+        let Some(active_conn) = self.conn.as_mut() else {
+            return;
+        };
+        if active_conn.conn_id != conn_id {
+            return;
+        }
+        let conn_auth = active_conn.auth.clone();
+
+        match msg {
+            RelayToMobile::HelloAck {
+                credential,
+                desktop_id,
+                desktop_name,
+                ..
+            } => {
+                active_conn.handshake_done = true;
+                self.reconnect_attempt = 0;
+                self.last_error = None;
+                self.reject_reason = None;
+
+                let authoritative_name = desktop_id.is_some();
+                self.relay_supports_multi_desktop = authoritative_name;
+
+                let resolved_desktop_id = desktop_id
+                    .or_else(|| conn_auth.target_desktop_id.clone())
+                    .unwrap_or_else(|| DEFAULT_DESKTOP_ID.to_string());
+                let resolved_credential = credential
+                    .or_else(|| conn_auth.credential.clone())
+                    .or_else(|| self.active_credential.clone());
+
+                let desktop_key =
+                    desktop_storage_key(&conn_auth.relay_ws_url, &resolved_desktop_id);
+
+                let saved_entry = resolved_credential.as_ref().map(|cred| {
+                    self.upsert_saved_desktop(
+                        conn_auth.relay_ws_url.clone(),
+                        conn_auth.relay_display_url.clone(),
+                        resolved_desktop_id.clone(),
+                        desktop_name.clone(),
+                        cred.clone(),
+                        authoritative_name,
+                    )
+                });
+
+                if self
+                    .established_desktop_key
+                    .as_deref()
+                    .is_some_and(|prev| prev != desktop_key)
+                {
+                    self.clear_desktop_session_state();
+                }
+
+                if let Some(mirror) = &mut self.mirror {
+                    mirror.slot.reset_for_new_link();
+                }
+
+                self.current_desktop_key = Some(desktop_key.clone());
+                self.current_desktop_id = Some(resolved_desktop_id);
+                self.current_relay_ws_url = Some(conn_auth.relay_ws_url);
+                self.current_relay_display = Some(conn_auth.relay_display_url);
+                self.active_credential = resolved_credential;
+                self.current_desktop_name = if authoritative_name {
+                    desktop_name
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    desktop_name
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| saved_entry.and_then(|s| s.desktop_name))
+                };
+                self.established_desktop_key = Some(desktop_key);
+                self.phase = UiPhase::Connected;
+                self.emit();
+            }
+
+            RelayToMobile::HelloReject { reason } => {
+                self.stopped = true;
+                self.teardown_connection(false);
+                self.clear_desktop_session_state();
+
+                if reason == MobileRejectReason::InvalidCredential {
+                    let target_id = conn_auth
+                        .target_desktop_id
+                        .clone()
+                        .or_else(|| self.current_desktop_id.clone());
+                    if let Some(did) = target_id {
+                        let key = desktop_storage_key(&conn_auth.relay_ws_url, &did);
+                        self.remove_saved_desktop_entry(&key);
+                    }
+                    self.active_credential = None;
+                }
+
+                if reason == MobileRejectReason::InvalidPairingCode {
+                    if let Some(fallback) = self.fallback_credential_for_stale_code(
+                        &conn_auth.relay_ws_url,
+                        conn_auth.target_desktop_id.as_deref(),
+                    ) {
+                        self.start_connect(ConnectRequest {
+                            relay_ws_url: fallback.relay_ws_url,
+                            relay_display_url: fallback.relay_display_url,
+                            pairing_code: None,
+                            credential: Some(fallback.credential),
+                            target_desktop_id: Some(fallback.desktop_id),
+                            stale_code: true,
+                        });
+                        return;
+                    }
+                }
+
+                let mapped = if conn_auth.stale_code
+                    && reason == MobileRejectReason::InvalidCredential
+                {
+                    UiRejectReason::InvalidPairingCode
+                } else {
+                    reason.into()
+                };
+                self.phase = UiPhase::Rejected;
+                self.reject_reason = Some(mapped);
+                self.emit();
+            }
+
+            RelayToMobile::Revoked => {
+                self.stopped = true;
+                self.teardown_connection(false);
+                self.active_credential = None;
+                if let Some(key) = self.current_desktop_key.clone() {
+                    self.remove_saved_desktop_entry(&key);
+                }
+                self.clear_desktop_session_state();
+                self.phase = UiPhase::Revoked;
+                self.emit();
+            }
+
+            RelayToMobile::Presence {
+                desktop_online,
+                desktop_name,
+            } => {
+                self.desktop_online = Some(desktop_online);
+                if (desktop_name.is_some() || self.relay_supports_multi_desktop)
+                    && self.current_desktop_key.is_some()
+                {
+                    let next_name = desktop_name
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    self.current_desktop_name = next_name.clone();
+                    if let Some(key) = self.current_desktop_key.clone() {
+                        self.update_saved_name(&key, next_name);
+                    }
+                }
+                if !desktop_online {
+                    if self.starting.is_some() {
+                        self.starting = None;
+                        self.start_error = Some(UiStartError::DesktopOffline);
+                    }
+                    if let Some(mirror) = &mut self.mirror {
+                        mirror
+                            .slot
+                            .expire(CommandUnknownCause::DesktopOffline, None);
+                    }
+                }
+                self.emit();
+            }
+
+            RelayToMobile::SessionsSnapshot {
+                projects,
+                launchers,
+                supports_history,
+                supports_terminal_view,
+                supports_input_assist,
+                supports_attachments,
+            } => {
+                self.projects = projects;
+                self.launchers = launchers;
+                self.supports_history = supports_history;
+                self.supports_terminal_view = supports_terminal_view;
+                self.supports_input_assist = supports_input_assist;
+                self.supports_attachments = supports_attachments;
+
+                // 重连恢复后桌面端的订阅已清空，重订阅当前打开的未关闭镜像。
+                if let Some(mirror) = &self.mirror {
+                    if !mirror.closed {
+                        self.send_ws(MobileToRelay::SubscribePane {
+                            pane_id: mirror.pane_id.clone(),
+                        });
+                    }
+                }
+
+                self.on_projects_changed();
+
+                if let Some(target_pane) = self.pending_pane_id.take() {
+                    if let Some(pane) = self.find_pane(&target_pane).cloned() {
+                        self.open_mirror_internal(pane.pane_id, pane.title);
+                    }
+                }
+
+                self.emit();
+            }
+
+            RelayToMobile::SessionsDelta {
+                upserts,
+                removed_project_ids,
+            } => {
+                let removed: HashSet<String> = removed_project_ids.into_iter().collect();
+                let mut upsert_map: HashMap<String, MobileProject> = upserts
+                    .into_iter()
+                    .map(|p| (p.project_id.clone(), p))
+                    .collect();
+
+                let mut next = Vec::with_capacity(self.projects.len() + upsert_map.len());
+                for p in std::mem::take(&mut self.projects) {
+                    if removed.contains(&p.project_id) {
+                        continue;
+                    }
+                    if let Some(updated) = upsert_map.remove(&p.project_id) {
+                        next.push(updated);
+                    } else {
+                        next.push(p);
+                    }
+                }
+                next.extend(upsert_map.into_values());
+                self.projects = next;
+                self.on_projects_changed();
+                self.emit();
+            }
+
+            RelayToMobile::MirrorSnapshot {
+                pane_id,
+                messages,
+                has_more,
+            } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.pane_id == pane_id {
+                        let merged = merge_mirror_snapshot(
+                            &mirror.messages,
+                            mirror.has_more,
+                            messages,
+                            has_more,
+                        );
+                        mirror.messages = merged.messages;
+                        mirror.has_more = merged.has_more;
+                        mirror.loaded = true;
+                        mirror.loading_older = false;
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::MirrorAppend { pane_id, messages } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.pane_id == pane_id
+                        && append_mirror_messages(&mut mirror.messages, messages)
+                    {
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::MirrorHistory {
+                pane_id,
+                messages,
+                has_more,
+            } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.pane_id == pane_id {
+                        prepend_older_mirror_messages(&mut mirror.messages, messages);
+                        mirror.has_more = has_more;
+                        mirror.loading_older = false;
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::PaneClosed { pane_id } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.pane_id == pane_id {
+                        mirror.closed = true;
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::CommandReceipt {
+                pane_id,
+                command_id,
+                ok,
+                reason,
+            } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.pane_id == pane_id && mirror.slot.settle(&command_id, ok, reason) {
+                        self.emit();
+                    }
+                }
+            }
+
+            RelayToMobile::StartSessionReceipt {
+                request_id,
+                ok,
+                pane_id,
+                reason,
+            } => {
+                let matches = self
+                    .starting
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id);
+                if !matches {
+                    return;
+                }
+                if !ok {
+                    self.starting = None;
+                    self.start_error =
+                        Some(reason.unwrap_or(StartSessionFailReason::SpawnFailed).into());
+                    self.emit();
+                    return;
+                }
+                if let Some(starting) = &mut self.starting {
+                    starting.pane_id = pane_id;
+                }
+                self.on_projects_changed();
+                self.emit();
+            }
+
+            // 阶段 2（终端画面、历史会话、补全、附件上传）消息在阶段 1 静默忽略。
+            RelayToMobile::SessionHistory { .. }
+            | RelayToMobile::SessionContent { .. }
+            | RelayToMobile::TerminalScreen { .. }
+            | RelayToMobile::ProjectFiles { .. }
+            | RelayToMobile::ProjectSkills { .. }
+            | RelayToMobile::UploadAck { .. }
+            | RelayToMobile::UploadResult { .. } => {}
+        }
+    }
+
+    fn on_projects_changed(&mut self) {
+        // 同步镜像页标题
+        if let Some(pane_id) = self.mirror.as_ref().map(|m| m.pane_id.clone()) {
+            if let Some(new_title) = self.find_pane(&pane_id).map(|p| p.title.clone()) {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.title != new_title {
+                        mirror.title = new_title;
+                    }
+                }
+            }
+        }
+
+        // 若正在等待新发起的会话起来，一旦出现在活跃列表就自动进入它的镜像页
+        if let Some(target_pane_id) = self.starting.as_ref().and_then(|s| s.pane_id.clone()) {
+            if let Some(pane) = self.find_pane(&target_pane_id).cloned() {
+                self.starting = None;
+                self.start_error = None;
+                self.open_mirror_internal(pane.pane_id, pane.title);
+            }
+        }
+    }
+
+    fn open_mirror_internal(&mut self, pane_id: String, title: String) {
+        if let Some(prev) = &self.mirror {
+            if prev.pane_id == pane_id && !prev.closed {
+                return;
+            }
+            self.send_ws(MobileToRelay::UnsubscribePane {
+                pane_id: prev.pane_id.clone(),
+            });
+        }
+        self.mirror = Some(InternalMirror {
+            pane_id: pane_id.clone(),
+            title,
+            messages: Vec::new(),
+            has_more: false,
+            loaded: false,
+            loading_older: false,
+            closed: false,
+            slot: CommandSlot::default(),
+        });
+        if self.phase == UiPhase::Connected {
+            self.send_ws(MobileToRelay::SubscribePane { pane_id });
+        }
+    }
+
+    fn mirror_ready(&self) -> bool {
+        self.phase == UiPhase::Connected
+            && self.desktop_online != Some(false)
+            && self.mirror.as_ref().is_some_and(|m| !m.closed)
+    }
+
+    fn arm_command_timeout(&self, command_id: String) {
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(COMMAND_RECEIPT_TIMEOUT).await;
+            let _ = cmd_tx.send(ActorCmd::CommandTimeout { command_id });
+        });
+    }
+
+    fn arm_start_timeout(&self, request_id: String) {
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(START_SESSION_TIMEOUT).await;
+            let _ = cmd_tx.send(ActorCmd::StartTimeout { request_id });
+        });
+    }
+
+    fn reconnect_current(&mut self, reset_backoff: bool) {
+        let Some(relay_ws_url) = self.current_relay_ws_url.clone() else {
+            return;
+        };
+        let Some(relay_display_url) = self.current_relay_display.clone() else {
+            return;
+        };
+        let Some((target_desktop_id, credential)) = self.current_reconnect_credential(&relay_ws_url)
+        else {
+            return;
+        };
+        if reset_backoff {
+            self.reconnect_attempt = 0;
+        }
+        self.start_connect(ConnectRequest {
+            relay_ws_url,
+            relay_display_url,
+            pairing_code: None,
+            credential: Some(credential),
+            target_desktop_id,
+            stale_code: false,
+        });
+    }
+
+    fn handle_cmd(&mut self, cmd: ActorCmd) -> bool {
+        match cmd {
+            ActorCmd::Subscribe(listener) => {
+                self.listener = Some(listener);
+                self.emit();
+            }
+
+            ActorCmd::Bootstrap {
+                saved_desktops,
+                active_desktop_key,
+            } => {
+                self.saved_desktops = saved_desktops;
+                self.sort_saved_desktops();
+
+                let target = active_desktop_key
+                    .as_deref()
+                    .and_then(|k| self.find_saved(k))
+                    .or_else(|| self.saved_desktops.first())
+                    .cloned();
+
+                if let Some(desktop) = target {
+                    self.reconnect_attempt = 0;
+                    self.current_desktop_key = Some(desktop.key.clone());
+                    self.current_desktop_id = Some(desktop.desktop_id.clone());
+                    self.current_desktop_name = desktop.desktop_name.clone();
+                    self.start_connect(ConnectRequest {
+                        relay_ws_url: desktop.relay_ws_url,
+                        relay_display_url: desktop.relay_display_url,
+                        pairing_code: None,
+                        credential: Some(desktop.credential),
+                        target_desktop_id: Some(desktop.desktop_id),
+                        stale_code: false,
+                    });
+                } else {
+                    self.phase = UiPhase::Idle;
+                    self.emit();
+                }
+            }
+
+            ActorCmd::PairWithLink { raw_link, reply } => match parse_pairing_link(&raw_link) {
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                }
+                Ok(parsed) => {
+                    self.pending_pane_id = parsed.pane_id.clone();
+
+                    if let Some(code) = parsed.pairing_code {
+                        self.reconnect_attempt = 0;
+                        self.clear_desktop_session_state();
+                        self.current_desktop_key = parsed
+                            .desktop_id
+                            .as_deref()
+                            .map(|did| desktop_storage_key(&parsed.relay_ws_url, did));
+                        self.current_desktop_id = parsed.desktop_id.clone();
+                        self.current_desktop_name = None;
+                        self.active_credential = None;
+                        self.start_connect(ConnectRequest {
+                            relay_ws_url: parsed.relay_ws_url,
+                            relay_display_url: parsed.relay_display_url,
+                            pairing_code: Some(code),
+                            credential: None,
+                            target_desktop_id: parsed.desktop_id,
+                            stale_code: false,
+                        });
+                        let _ = reply.send(Ok(()));
+                    } else if let Some(saved) = self.fallback_credential_for_stale_code(
+                        &parsed.relay_ws_url,
+                        parsed.desktop_id.as_deref(),
+                    ) {
+                        // 纯深链或无配对码链接：若本机已有对应桌面端凭证则直接切过去。
+                        let switching = self.current_desktop_key.as_deref() != Some(&saved.key);
+                        if switching {
+                            self.clear_desktop_session_state();
+                        }
+                        self.reconnect_attempt = 0;
+                        self.current_desktop_key = Some(saved.key.clone());
+                        self.current_desktop_id = Some(saved.desktop_id.clone());
+                        self.current_desktop_name = saved.desktop_name.clone();
+                        self.start_connect(ConnectRequest {
+                            relay_ws_url: saved.relay_ws_url,
+                            relay_display_url: saved.relay_display_url,
+                            pairing_code: None,
+                            credential: Some(saved.credential),
+                            target_desktop_id: Some(saved.desktop_id),
+                            stale_code: false,
+                        });
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        let _ = reply.send(Err(
+                            "Pairing link missing #pair= code and no saved desktop matches this relay"
+                                .into(),
+                        ));
+                    }
+                }
+            },
+
+            ActorCmd::SwitchDesktop { desktop_key } => {
+                if self.current_desktop_key.as_deref() == Some(&desktop_key)
+                    && self.phase == UiPhase::Connected
+                {
+                    return true;
+                }
+                let Some(desktop) = self.find_saved(&desktop_key).cloned() else {
+                    return true;
+                };
+                self.reconnect_attempt = 0;
+                self.clear_desktop_session_state();
+                self.current_desktop_key = Some(desktop.key.clone());
+                self.current_desktop_id = Some(desktop.desktop_id.clone());
+                self.current_desktop_name = desktop.desktop_name.clone();
+                self.bump_saved_rev();
+                self.start_connect(ConnectRequest {
+                    relay_ws_url: desktop.relay_ws_url,
+                    relay_display_url: desktop.relay_display_url,
+                    pairing_code: None,
+                    credential: Some(desktop.credential),
+                    target_desktop_id: Some(desktop.desktop_id),
+                    stale_code: false,
+                });
+            }
+
+            ActorCmd::RemoveDesktop { desktop_key } => {
+                let was_current = self.current_desktop_key.as_deref() == Some(&desktop_key);
+                if !self.remove_saved_desktop_entry(&desktop_key) {
+                    return true;
+                }
+                if !was_current {
+                    self.emit();
+                    return true;
+                }
+                self.teardown_connection(false);
+                self.clear_desktop_session_state();
+                self.active_credential = None;
+
+                if let Some(next) = self.saved_desktops.first().cloned() {
+                    self.reconnect_attempt = 0;
+                    self.current_desktop_key = Some(next.key.clone());
+                    self.current_desktop_id = Some(next.desktop_id.clone());
+                    self.current_desktop_name = next.desktop_name.clone();
+                    self.start_connect(ConnectRequest {
+                        relay_ws_url: next.relay_ws_url,
+                        relay_display_url: next.relay_display_url,
+                        pairing_code: None,
+                        credential: Some(next.credential),
+                        target_desktop_id: Some(next.desktop_id),
+                        stale_code: false,
+                    });
+                } else {
+                    self.stopped = true;
+                    self.current_desktop_key = None;
+                    self.current_desktop_id = None;
+                    self.current_desktop_name = None;
+                    self.current_relay_ws_url = None;
+                    self.current_relay_display = None;
+                    self.phase = UiPhase::Idle;
+                    self.emit();
+                }
+            }
+
+            ActorCmd::RetryNow => {
+                if self.stopped {
+                    return true;
+                }
+                self.reconnect_current(true);
+            }
+
+            ActorCmd::RefreshSessions => {
+                if self.stopped || self.phase == UiPhase::Pairing {
+                    return true;
+                }
+                self.reconnect_current(true);
+            }
+
+            ActorCmd::OnAppResumed { background_ms } => {
+                if self.stopped || self.phase == UiPhase::Idle || self.phase == UiPhase::Pairing {
+                    return true;
+                }
+                if self.phase == UiPhase::Reconnecting || background_ms >= STALE_AFTER_HIDDEN_MS {
+                    self.reconnect_current(true);
+                }
+            }
+
+            ActorCmd::OpenMirror { pane_id, title } => {
+                self.open_mirror_internal(pane_id, title);
+                self.emit();
+            }
+
+            ActorCmd::CloseMirror => {
+                if let Some(prev) = self.mirror.take() {
+                    if self.phase == UiPhase::Connected {
+                        self.send_ws(MobileToRelay::UnsubscribePane {
+                            pane_id: prev.pane_id,
+                        });
+                    }
+                    self.emit();
+                }
+            }
+
+            ActorCmd::LoadOlderMirror => {
+                let req = self.mirror.as_mut().and_then(|m| {
+                    if !m.has_more || m.loading_older || m.messages.is_empty() {
+                        return None;
+                    }
+                    if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                        return None;
+                    }
+                    let before_seq = m.messages.first()?.seq;
+                    m.loading_older = true;
+                    Some((m.pane_id.clone(), before_seq))
+                });
+                if let Some((pane_id, before_seq)) = req {
+                    self.send_ws(MobileToRelay::RequestMirrorHistory {
+                        pane_id,
+                        before_seq,
+                    });
+                    self.emit();
+                }
+            }
+
+            ActorCmd::SendCommand { text, reply } => {
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() || !self.mirror_ready() {
+                    let _ = reply.send(None);
+                    return true;
+                }
+                let slot_busy = self
+                    .mirror
+                    .as_ref()
+                    .is_some_and(|m| m.slot.pending_command_id.is_some());
+                if slot_busy {
+                    let _ = reply.send(None);
+                    return true;
+                }
+                let pane_id = self.mirror.as_ref().unwrap().pane_id.clone();
+                let command_id = Uuid::new_v4().to_string();
+                self.mirror
+                    .as_mut()
+                    .unwrap()
+                    .slot
+                    .begin(command_id.clone(), None);
+                self.send_ws(MobileToRelay::MobileCommand {
+                    pane_id,
+                    command_id: command_id.clone(),
+                    text: trimmed,
+                    attachments: Vec::new(),
+                });
+                self.arm_command_timeout(command_id.clone());
+                self.emit();
+                let _ = reply.send(Some(command_id));
+            }
+
+            ActorCmd::AnswerQuestion {
+                seq,
+                question_id,
+                question_index,
+                option_index,
+                reply,
+            } => {
+                if question_id.is_empty() || !self.mirror_ready() {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let slot_busy = self
+                    .mirror
+                    .as_ref()
+                    .is_some_and(|m| m.slot.pending_command_id.is_some());
+                if slot_busy {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let pane_id = self.mirror.as_ref().unwrap().pane_id.clone();
+                let command_id = Uuid::new_v4().to_string();
+                self.mirror
+                    .as_mut()
+                    .unwrap()
+                    .slot
+                    .begin(command_id.clone(), Some(seq));
+                self.send_ws(MobileToRelay::AnswerQuestion {
+                    pane_id,
+                    command_id: command_id.clone(),
+                    seq,
+                    question_id,
+                    question_index,
+                    option_index,
+                });
+                self.arm_command_timeout(command_id);
+                self.emit();
+                let _ = reply.send(true);
+            }
+
+            ActorCmd::ClearCommandReceipt => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.slot.receipt.take().is_some() {
+                        self.emit();
+                    }
+                }
+            }
+
+            ActorCmd::RenamePane {
+                pane_id,
+                title,
+                reply,
+            } => {
+                if self.phase != UiPhase::Connected || self.desktop_online == Some(false) {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let ok = self.send_ws(MobileToRelay::RenamePane {
+                    pane_id,
+                    title: title.trim().to_string(),
+                });
+                let _ = reply.send(ok);
+            }
+
+            ActorCmd::StartAiSession {
+                project_id,
+                project_name,
+                launcher_id,
+                reply,
+            } => {
+                if self.starting.is_some()
+                    || self.phase != UiPhase::Connected
+                    || self.desktop_online == Some(false)
+                {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let request_id = Uuid::new_v4().to_string();
+                self.starting = Some(InternalStart {
+                    request_id: request_id.clone(),
+                    project_name,
+                    pane_id: None,
+                });
+                self.start_error = None;
+                self.send_ws(MobileToRelay::StartAiSession {
+                    request_id: request_id.clone(),
+                    project_id,
+                    launcher_id,
+                });
+                self.arm_start_timeout(request_id);
+                self.emit();
+                let _ = reply.send(true);
+            }
+
+            ActorCmd::ClearStartError => {
+                if self.start_error.take().is_some() {
+                    self.emit();
+                }
+            }
+
+            ActorCmd::WsEstablished { conn_id, outbound } => {
+                if let Some(conn) = &mut self.conn {
+                    if conn.conn_id == conn_id {
+                        conn.outbound = Some(outbound);
+                    }
+                }
+            }
+
+            ActorCmd::WsMessage { conn_id, msg } => {
+                self.handle_ws_message(conn_id, msg);
+            }
+
+            ActorCmd::WsClosed { conn_id, error } => {
+                let is_current = self.conn.as_ref().is_some_and(|c| c.conn_id == conn_id);
+                if !is_current {
+                    return true;
+                }
+                let was_pairing_without_ack = self
+                    .conn
+                    .as_ref()
+                    .is_some_and(|c| !c.handshake_done && c.auth.pairing_code.is_some());
+                self.conn = None;
+                if let Some(mirror) = &mut self.mirror {
+                    mirror.slot.expire(CommandUnknownCause::Disconnected, None);
+                }
+                if let Some(err) = error {
+                    self.last_error = Some(err);
+                }
+                if was_pairing_without_ack {
+                    // 首次扫码连不上中转（例如地址错、局域网不通）：回落到可重试的错误提示而不死循环。
+                    self.stopped = true;
+                    self.phase = UiPhase::Idle;
+                    self.emit();
+                    return true;
+                }
+                self.schedule_reconnect();
+            }
+
+            ActorCmd::ReconnectDue { generation } => {
+                if generation != self.reconnect_gen || self.stopped {
+                    return true;
+                }
+                self.reconnect_current(false);
+            }
+
+            ActorCmd::CommandTimeout { command_id } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror
+                        .slot
+                        .expire(CommandUnknownCause::Timeout, Some(&command_id))
+                    {
+                        self.emit();
+                    }
+                }
+            }
+
+            ActorCmd::StartTimeout { request_id } => {
+                if self
+                    .starting
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id)
+                {
+                    self.starting = None;
+                    self.start_error = Some(UiStartError::Timeout);
+                    self.emit();
+                }
+            }
+
+            ActorCmd::Shutdown => {
+                self.stopped = true;
+                self.teardown_connection(false);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+async fn run_ws_connection(
+    conn_id: u64,
+    auth: ConnectRequest,
+    cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+) {
+    let connect_res = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::connect_async(&auth.relay_ws_url),
+    )
+    .await;
+
+    let ws_stream = match connect_res {
+        Ok(Ok((stream, _))) => stream,
+        Ok(Err(e)) => {
+            let _ = cmd_tx.send(ActorCmd::WsClosed {
+                conn_id,
+                error: Some(format!("Connection failed: {e}")),
+            });
+            return;
+        }
+        Err(_) => {
+            let _ = cmd_tx.send(ActorCmd::WsClosed {
+                conn_id,
+                error: Some("Connection timed out".into()),
+            });
+            return;
+        }
+    };
+
+    let (mut sink, mut stream) = ws_stream.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MobileToRelay>();
+    let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    let hello = MobileToRelay::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        pairing_code: auth.pairing_code.clone(),
+        credential: auth.credential.clone(),
+    };
+    let hello_json = match serde_json::to_string(&hello) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = cmd_tx.send(ActorCmd::WsClosed {
+                conn_id,
+                error: Some(format!("Serialize hello failed: {e}")),
+            });
+            return;
+        }
+    };
+
+    if let Err(e) = sink.send(WsMessage::Text(hello_json.into())).await {
+        let _ = cmd_tx.send(ActorCmd::WsClosed {
+            conn_id,
+            error: Some(format!("Send hello failed: {e}")),
+        });
+        return;
+    }
+
+    let _ = cmd_tx.send(ActorCmd::WsEstablished {
+        conn_id,
+        outbound: out_tx,
+    });
+
+    // 写协程：顺序转发应用层消息与 Ping 对应的 Pong。
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(payload) = pong_rx.recv() => {
+                    if sink.send(WsMessage::Pong(payload.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(msg) = out_rx.recv() => {
+                    let Ok(json) = serde_json::to_string(&msg) else {
+                        continue;
+                    };
+                    if sink.send(WsMessage::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+                else => break,
+            }
+        }
+    });
+
+    // 握手限时：在 HANDSHAKE_TIMEOUT 内必须收到首条文本协议消息（HelloAck / HelloReject）。
+    let mut handshake_received = false;
+    let handshake_deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
+    tokio::pin!(handshake_deadline);
+
+    let close_error = loop {
+        tokio::select! {
+            _ = &mut handshake_deadline, if !handshake_received => {
+                break Some("Handshake timed out".into());
+            }
+            next = stream.next() => {
+                match next {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<RelayToMobile>(&text) {
+                            handshake_received = true;
+                            if cmd_tx.send(ActorCmd::WsMessage { conn_id, msg: parsed }).is_err() {
+                                break None;
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = pong_tx.send(payload.to_vec());
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Binary(_))) => {}
+                    Some(Ok(WsMessage::Frame(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) => {
+                        break None;
+                    }
+                    Some(Err(e)) => {
+                        break Some(format!("WebSocket error: {e}"));
+                    }
+                    None => {
+                        break None;
+                    }
+                }
+            }
+        }
+    };
+
+    writer.abort();
+    let _ = cmd_tx.send(ActorCmd::WsClosed {
+        conn_id,
+        error: close_error,
+    });
+}
+
+/// 进程内客户端句柄（供 FRB 与集成测试共同使用）。
+pub struct MobileClientCore {
+    cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+}
+
+impl MobileClientCore {
+    pub fn new() -> Self {
+        let rt = shared_runtime();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let actor_tx = cmd_tx.clone();
+        rt.spawn(async move {
+            let mut state = ActorState::new(actor_tx);
+            while let Some(cmd) = cmd_rx.recv().await {
+                if !state.handle_cmd(cmd) {
+                    break;
+                }
+            }
+        });
+        Self { cmd_tx }
+    }
+
+    pub fn set_listener(&self, listener: StateListener) {
+        let _ = self.cmd_tx.send(ActorCmd::Subscribe(listener));
+    }
+
+    pub fn bootstrap(
+        &self,
+        saved_desktops: Vec<UiSavedDesktop>,
+        active_desktop_key: Option<String>,
+    ) {
+        let _ = self.cmd_tx.send(ActorCmd::Bootstrap {
+            saved_desktops,
+            active_desktop_key,
+        });
+    }
+
+    pub async fn pair_with_link(&self, raw_link: String) -> Result<(), String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(ActorCmd::PairWithLink {
+                raw_link,
+                reply: tx,
+            })
+            .map_err(|_| "Client stopped".to_string())?;
+        rx.await.map_err(|_| "Client stopped".to_string())?
+    }
+
+    pub fn switch_desktop(&self, desktop_key: String) {
+        let _ = self.cmd_tx.send(ActorCmd::SwitchDesktop { desktop_key });
+    }
+
+    pub fn remove_desktop(&self, desktop_key: String) {
+        let _ = self.cmd_tx.send(ActorCmd::RemoveDesktop { desktop_key });
+    }
+
+    pub fn retry_now(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::RetryNow);
+    }
+
+    pub fn refresh_sessions(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::RefreshSessions);
+    }
+
+    pub fn on_app_resumed(&self, background_ms: i64) {
+        let _ = self
+            .cmd_tx
+            .send(ActorCmd::OnAppResumed { background_ms });
+    }
+
+    pub fn open_mirror(&self, pane_id: String, title: String) {
+        let _ = self.cmd_tx.send(ActorCmd::OpenMirror { pane_id, title });
+    }
+
+    pub fn close_mirror(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::CloseMirror);
+    }
+
+    pub fn load_older_mirror(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::LoadOlderMirror);
+    }
+
+    pub async fn send_command(&self, text: String) -> Option<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::SendCommand { text, reply: tx })
+            .is_err()
+        {
+            return None;
+        }
+        rx.await.ok().flatten()
+    }
+
+    pub async fn answer_question(
+        &self,
+        seq: i64,
+        question_id: String,
+        question_index: u32,
+        option_index: u32,
+    ) -> bool {
+        if seq < 0 {
+            return false;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::AnswerQuestion {
+                seq: seq as u64,
+                question_id,
+                question_index,
+                option_index,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    pub fn clear_command_receipt(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::ClearCommandReceipt);
+    }
+
+    pub async fn rename_pane(&self, pane_id: String, title: String) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::RenamePane {
+                pane_id,
+                title,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    pub async fn start_ai_session(
+        &self,
+        project_id: String,
+        project_name: String,
+        launcher_id: String,
+    ) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::StartAiSession {
+                project_id,
+                project_name,
+                launcher_id,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    pub fn clear_start_error(&self) {
+        let _ = self.cmd_tx.send(ActorCmd::ClearStartError);
+    }
+}
+
+impl Default for MobileClientCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MobileClientCore {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(ActorCmd::Shutdown);
+    }
+}
