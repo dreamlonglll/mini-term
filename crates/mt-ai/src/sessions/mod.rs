@@ -319,6 +319,34 @@ fn find_claude_project_dirs_in(
     dirs
 }
 
+/// 本机 `~/.claude/projects`(不检查是否存在)。
+pub fn claude_projects_dir() -> Option<PathBuf> {
+    Some(home_dir()?.join(".claude").join("projects"))
+}
+
+/// 按 `<session_id>.jsonl` 精确文件名在 `projects_dir` 下的**全部**桶里找 Claude 会话文件。
+///
+/// 用途:按 hook 会话 id 定位、项目桶却找不到的兜底。Claude Code 在会话中途 EnterWorktree 后
+/// 会把 transcript 整份搬进 worktree 路径对应的桶(如 `D--Git-x--claude-worktrees-y`),
+/// 旧桶不留文件 —— 那个桶名不是项目编码名的变体,[`find_claude_project_dirs`] 认不出。
+///
+/// 只 stat、不读文件内容(调用方在定位不到时会按秒轮询);id 先过路径白名单,
+/// 且应来自该 pane 自己的 hook,不会串到别的会话。
+pub fn find_claude_session_file_any_bucket_in(
+    projects_dir: &Path,
+    session_id: &str,
+) -> Option<PathBuf> {
+    if !session_id_path_safe(session_id) {
+        return None;
+    }
+    let target = format!("{session_id}.jsonl");
+    fs::read_dir(projects_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join(&target))
+        .find(|candidate| candidate.is_file())
+}
+
 /// Windows 宿主视角:查找项目路径对应的所有 Claude 项目目录
 pub fn find_claude_project_dirs(project_path: &str) -> Vec<PathBuf> {
     let home = match home_dir() {
@@ -1356,6 +1384,44 @@ mod tests {
         // 纯文本 user 行没有 tool_result → None
         let plain = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"继续"}]}}"#;
         assert!(claude_question_answer_from_line(plain).is_none());
+    }
+
+    // ---- 按 id 跨桶定位 Claude 会话(会话中途进了 git worktree) ----
+
+    #[test]
+    fn claude_session_file_found_in_any_bucket_by_exact_id() {
+        let projects = std::env::temp_dir().join(format!(
+            "mini-term-any-bucket-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project_bucket = projects.join("D--proj");
+        let worktree_bucket = projects.join("D--proj--claude-worktrees-x");
+        fs::create_dir_all(&project_bucket).unwrap();
+        fs::create_dir_all(&worktree_bucket).unwrap();
+        // 项目桶里只有别的会话;目标会话被搬进了 worktree 桶
+        fs::write(project_bucket.join("other.jsonl"), b"{}\n").unwrap();
+        fs::write(worktree_bucket.join("sid-42.jsonl"), b"{}\n").unwrap();
+        // 同名目录不算(只认文件)
+        fs::create_dir_all(project_bucket.join("sid-dir.jsonl")).unwrap();
+
+        assert_eq!(
+            find_claude_session_file_any_bucket_in(&projects, "sid-42"),
+            Some(worktree_bucket.join("sid-42.jsonl"))
+        );
+        assert!(find_claude_session_file_any_bucket_in(&projects, "sid-missing").is_none());
+        assert!(find_claude_session_file_any_bucket_in(&projects, "sid-dir").is_none());
+        // 非法 id(路径穿越 / 空串)一律 None
+        assert!(find_claude_session_file_any_bucket_in(&projects, "../D--proj/other").is_none());
+        assert!(find_claude_session_file_any_bucket_in(&projects, "").is_none());
+        // projects 目录不存在
+        assert!(
+            find_claude_session_file_any_bucket_in(&projects.join("nope"), "sid-42").is_none()
+        );
+
+        fs::remove_dir_all(&projects).ok();
     }
 
     // ---- 会话文件排序 ----
