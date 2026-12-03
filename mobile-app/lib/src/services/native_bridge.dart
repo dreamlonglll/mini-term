@@ -260,6 +260,89 @@ class NativeBridge {
     }
   }
 
+  // ── 系统通知与后台保持连接（Android；iOS / 测试环境一律安全降级为 false / 空操作） ──
+
+  static Future<bool> _invokeBool(
+    String method, [
+    Map<String, Object?>? args,
+  ]) async {
+    try {
+      final ok = await _channel.invokeMethod<bool>(method, args);
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// 系统层面当前能否弹出本 App 的通知（Android 13+ 未授权或用户在系统设置里关掉时为 false）。
+  static Future<bool> getNotificationsEnabled() =>
+      _invokeBool('getNotificationsEnabled');
+
+  /// 申请通知权限（Android 13+ 弹系统授权框，更低版本直接返回当前开关状态）；返回最终是否可通知。
+  static Future<bool> requestNotificationPermission() =>
+      _invokeBool('requestNotificationPermission');
+
+  /// 跳转系统里本 App 的通知设置页。
+  static Future<bool> openNotificationSettings() =>
+      _invokeBool('openNotificationSettings');
+
+  /// 发一条 AI 告警通知；点击后以 [link] 作为深链拉起 App。同一 [id] 会覆盖旧通知。
+  static Future<bool> showAlertNotification({
+    required int id,
+    required String title,
+    required String body,
+    String? link,
+    required String channelName,
+    String? channelDescription,
+  }) =>
+      _invokeBool('showAlertNotification', {
+        'id': id,
+        'title': title,
+        'body': body,
+        'link': link,
+        'channelName': channelName,
+        'channelDescription': channelDescription,
+      });
+
+  static Future<bool> cancelAlertNotification(int id) =>
+      _invokeBool('cancelAlertNotification', {'id': id});
+
+  static Future<bool> cancelAllAlertNotifications() =>
+      _invokeBool('cancelAllAlertNotifications');
+
+  /// 启动「后台保持连接」前台服务（只能在 App 位于前台时成功）。
+  static Future<bool> startKeepAlive({
+    required String title,
+    required String text,
+    required String channelName,
+  }) =>
+      _invokeBool('startKeepAlive', {
+        'title': title,
+        'text': text,
+        'channelName': channelName,
+      });
+
+  /// 更新运行中的前台服务常驻通知文案；服务没在跑时返回 false。
+  static Future<bool> updateKeepAlive({
+    required String title,
+    required String text,
+  }) =>
+      _invokeBool('updateKeepAlive', {'title': title, 'text': text});
+
+  static Future<bool> stopKeepAlive() => _invokeBool('stopKeepAlive');
+
+  static Future<bool> isKeepAliveRunning() => _invokeBool('isKeepAliveRunning');
+
+  /// 本 App 是否已在系统电池优化白名单里（低于 Android 6 恒为 true）。
+  static Future<bool> isIgnoringBatteryOptimizations() =>
+      _invokeBool('isIgnoringBatteryOptimizations');
+
+  /// 拉起「忽略电池优化」系统弹框（部分 ROM 回落到电池优化列表页）。
+  static Future<bool> requestIgnoreBatteryOptimizations() =>
+      _invokeBool('requestIgnoreBatteryOptimizations');
+
   /// 解析原生 `EventChannel` 推送的原始字典为强类型事件。
   static NativeBridgeEvent? parseEvent(Object? raw) {
     if (raw is! Map) return null;

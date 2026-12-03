@@ -157,6 +157,7 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
                     title: "Claude Code".into(),
                     status: "ai-working".into(),
                     needs_attention: true,
+                    done_seq: 0,
                 }],
             }],
             launchers: vec![MobileLauncher {
@@ -397,6 +398,7 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
                     title: "Codex".into(),
                     status: "ai-working".into(),
                     needs_attention: true,
+                    done_seq: 0,
                 }],
             }],
             launchers: vec![MobileLauncher {
@@ -900,12 +902,14 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
                         title: "Codex".into(),
                         status: "ai-idle".into(),
                         needs_attention: false,
+                        done_seq: 0,
                     },
                     MobilePane {
                         pane_id: "pane-resumed".into(),
                         title: "Fix scroll bug".into(),
                         status: "ai-idle".into(),
                         needs_attention: false,
+                        done_seq: 0,
                     },
                 ],
             }],
@@ -997,6 +1001,7 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
             title: "Claude".into(),
             status: "ai-idle".into(),
             needs_attention: false,
+            done_seq: 0,
         }],
     };
     send_desktop(
@@ -1193,6 +1198,7 @@ async fn miniterm_deeplink_opens_pane_in_place_and_resume_preserves_inflight_upl
                     title: "Claude".into(),
                     status: "ai-idle".into(),
                     needs_attention: true,
+                    done_seq: 0,
                 }],
             }],
             launchers: vec![],

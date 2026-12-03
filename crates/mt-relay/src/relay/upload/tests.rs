@@ -95,6 +95,7 @@ fn sync_project(panes: &[(&str, u32)]) -> SyncProject {
                 status: "ai-idle".into(),
                 pty_id: Some(*pty),
                 needs_attention: false,
+                done_seq: 0,
             })
             .collect(),
     }

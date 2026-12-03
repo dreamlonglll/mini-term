@@ -402,12 +402,14 @@ impl AppStore {
                 let project_active = self.active_project_id.as_deref() == Some(owner.as_str());
                 let pane_focused = self.focused_pane_id.as_deref() == Some(pane_id.as_str());
 
-                // 这个 pane 在完成账本三份账里的那一格(未读 / 未看 / 完成序)
+                // 这个 pane 在完成账本里的那一格(未读 / 未看 / 完成序 / 移动端完成计数)。
+                // 计数也得算进来:它变了移动端快照就得重发(`PaneStatusChanged` 驱动同步)。
                 let ledger = |done: &DoneTracker| {
                     (
                         done.is_unread(&pane_id),
                         done.is_unseen(&pane_id),
                         done.order().get(&pane_id).copied(),
+                        done.completion_count(&pane_id),
                     )
                 };
                 let ledger_before = ledger(&self.done);
@@ -652,6 +654,12 @@ impl AppStore {
     /// `unseen`:按 pane 逐个看过才消,窗口聚焦不清)。
     pub fn is_pane_unseen_done(&self, pane_id: &str) -> bool {
         self.done.is_unseen(pane_id)
+    }
+
+    /// 这个 pane 累计播报过几次「完成」—— 移动端快照的 `done_seq`(原生移动端通知的信号,
+    /// 见 [`crate::notify::DoneTracker::completion_count`])。
+    pub fn pane_done_count(&self, pane_id: &str) -> u64 {
+        self.done.completion_count(pane_id)
     }
 
     pub fn clear_unread_done(&mut self, cx: &mut Context<Self>) {

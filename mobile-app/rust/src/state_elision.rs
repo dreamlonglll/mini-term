@@ -200,6 +200,7 @@ mod tests {
             history_preview,
             assist: UiAssistState::default(),
             attachments_by_pane: HashMap::new(),
+            alerts: Vec::new(),
         }
     }
 

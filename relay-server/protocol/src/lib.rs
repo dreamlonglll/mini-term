@@ -31,6 +31,18 @@ pub struct MobilePane {
     /// 加字段向后兼容:旧桌面端不发 → 缺省 false,移动端不显示徽章。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_attention: bool,
+    /// 该 pane 在桌面端进程内累计的「AI 任务完成」次数(单调递增,桌面端重启归零)。
+    ///
+    /// 判据与桌面端本地 / 远程完成通知同源(`DoneTracker`:hook 的 Stop 下降沿、降级路径
+    /// 的回合闩),移动端看到它比上次大就发「任务完成」通知。用计数而不是一条事件消息:
+    /// 桌面端结构同步有去抖、移动端会断线重连,计数随快照走,合并与补发都不丢。
+    /// 加字段向后兼容:旧桌面端不发 / 旧中转转发时丢掉 → 恒为 0,移动端只是收不到完成通知。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub done_seq: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// 移动端可见的项目条目。
@@ -1206,6 +1218,7 @@ mod tests {
                 title: "claude".into(),
                 status: "ai-working".into(),
                 needs_attention: false,
+                done_seq: 0,
             }],
             can_start_session: true,
             group_path: vec!["工作".into(), "后端".into()],
@@ -1859,6 +1872,7 @@ mod tests {
             title: "claude".into(),
             status: "ai-working".into(),
             needs_attention: false,
+            done_seq: 0,
         };
         let json = serde_json::to_string(&calm).unwrap();
         assert!(!json.contains("needsAttention"), "{json}");
@@ -1874,6 +1888,32 @@ mod tests {
         let legacy = r#"{"paneId":"p1","title":"claude","status":"ai-idle"}"#;
         let pane: MobilePane = serde_json::from_str(legacy).unwrap();
         assert!(!pane.needs_attention);
+    }
+
+    /// 完成计数:0 不上 wire,旧载荷缺字段按 0 解析;非 0 以 camelCase `doneSeq` 往返。
+    #[test]
+    fn mobile_pane_done_seq_is_backward_compatible() {
+        let fresh = MobilePane {
+            pane_id: "p1".into(),
+            title: "claude".into(),
+            status: "ai-idle".into(),
+            needs_attention: false,
+            done_seq: 0,
+        };
+        let json = serde_json::to_string(&fresh).unwrap();
+        assert!(!json.contains("doneSeq"), "{json}");
+
+        let done = MobilePane {
+            done_seq: 3,
+            ..fresh.clone()
+        };
+        let json = serde_json::to_string(&done).unwrap();
+        assert!(json.contains(r#""doneSeq":3"#), "{json}");
+        assert_eq!(serde_json::from_str::<MobilePane>(&json).unwrap(), done);
+
+        let legacy = r#"{"paneId":"p1","title":"claude","status":"ai-idle","needsAttention":true}"#;
+        let pane: MobilePane = serde_json::from_str(legacy).unwrap();
+        assert_eq!(pane.done_seq, 0);
     }
 
     #[test]

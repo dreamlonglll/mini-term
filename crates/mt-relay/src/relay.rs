@@ -134,6 +134,9 @@ pub struct SyncPane {
     /// 桌面端黄灯(agent 提问待答/等待授权批准),原样透传给移动端
     #[serde(default)]
     pub needs_attention: bool,
+    /// 累计完成次数(原生移动端「任务完成」通知的信号),原样透传给移动端
+    #[serde(default)]
+    pub done_seq: u64,
 }
 
 /// 一个镜像绑定的运行态:解析器 + 绑定文件与读取游标(偏移 + 续读锚)。
@@ -650,6 +653,7 @@ impl MobileRelayManager {
                         title: x.title,
                         status: x.status,
                         needs_attention: x.needs_attention,
+                        done_seq: x.done_seq,
                     })
                     .collect(),
             })
@@ -2931,6 +2935,7 @@ mod tests {
                     title: "claude".into(),
                     status: (*status).into(),
                     needs_attention: false,
+                    done_seq: 0,
                 })
                 .collect(),
             can_start_session: true,
@@ -4703,6 +4708,7 @@ mod tests {
                     status: "ai-idle".into(),
                     pty_id: Some(42),
                     needs_attention: false,
+                    done_seq: 0,
                 }],
             },
             SyncProject {
@@ -4717,6 +4723,7 @@ mod tests {
                     status: "ai-working".into(),
                     pty_id: Some(43),
                     needs_attention: false,
+                    done_seq: 0,
                 }],
             },
         ]);
@@ -5018,6 +5025,7 @@ mod tests {
                 status: "ai-working".into(),
                 pty_id: Some(42),
                 needs_attention: false,
+                done_seq: 0,
             }],
         }]);
         // 丢弃 SessionsDelta
@@ -5091,6 +5099,7 @@ mod tests {
                 status: "ai-idle".into(),
                 pty_id: Some(99),
                 needs_attention: true,
+                done_seq: 0,
             }],
         }]);
         let _ = rx.try_recv();
@@ -5203,6 +5212,7 @@ mod tests {
                 status: "ai-idle".into(),
                 pty_id: Some(77),
                 needs_attention: true,
+                done_seq: 0,
             }],
         }]);
         let _ = rx.try_recv();

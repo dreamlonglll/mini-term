@@ -120,5 +120,6 @@ UiState _stateWith(
     historyPreview: historyPreview,
     assist: s.assist,
     attachmentsByPane: s.attachmentsByPane,
+    alerts: s.alerts,
   );
 }

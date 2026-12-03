@@ -289,6 +289,11 @@ export interface MobilePane {
    * 与 status 正交。旧桌面端不发、旧中转会把它吃掉——缺省按 false 处理。
    */
   needsAttention?: boolean;
+  /**
+   * 该 pane 在桌面端进程内累计的「AI 任务完成」次数(单调递增,桌面端重启归零)。
+   * 原生移动端据此发「任务完成」系统通知;PWA 目前不用。0 不上 wire,缺省按 0 处理。
+   */
+  doneSeq?: number;
 }
 
 export interface MobileProject {

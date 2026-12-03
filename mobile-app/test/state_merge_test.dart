@@ -105,6 +105,7 @@ UiState _state({
       historyPreview: historyPreview,
       assist: const UiAssistState(),
       attachmentsByPane: const {},
+      alerts: const [],
     );
 
 void main() {

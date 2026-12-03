@@ -5,6 +5,7 @@ mod frb_generated;
 mod mirror_merge;
 mod mirror_rows;
 mod pairing;
+mod pane_alerts;
 mod state_elision;
 mod upload;
 

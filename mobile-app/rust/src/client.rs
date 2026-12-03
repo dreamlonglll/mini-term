@@ -20,10 +20,10 @@ use uuid::Uuid;
 
 use crate::api::types::{
     UiAssistFailReason, UiAssistState, UiFilesAssistState, UiHistoryFailReason, UiHistoryListState,
-    UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode, UiPhase,
-    UiProjectFile, UiQuestionAnswerItem, UiRejectReason, UiSavedDesktop, UiSkillItem,
-    UiSkillsAssistState, UiStartError, UiStartMode, UiStartSessionState, UiState, UiTerminalKey,
-    UiTerminalScreen, UiUploadFileInput,
+    UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode, UiPaneAlert,
+    UiPaneAlertKind, UiPhase, UiProjectFile, UiQuestionAnswerItem, UiRejectReason, UiSavedDesktop,
+    UiSkillItem, UiSkillsAssistState, UiStartError, UiStartMode, UiStartSessionState, UiState,
+    UiTerminalKey, UiTerminalScreen, UiUploadFileInput,
 };
 use crate::command_slot::{
     CommandReceiptStatus, CommandReceiptView, CommandSlot, CommandUnknownCause,
@@ -32,7 +32,8 @@ use crate::mirror_merge::{
     append_mirror_messages, merge_mirror_snapshot, prepend_older_mirror_messages,
 };
 use crate::mirror_rows::{build_mirror_rows, has_active_question};
-use crate::pairing::{desktop_storage_key, parse_pairing_link, DEFAULT_DESKTOP_ID};
+use crate::pairing::{desktop_storage_key, pane_open_link, parse_pairing_link, DEFAULT_DESKTOP_ID};
+use crate::pane_alerts::{DetectedAlert, PaneAlertKind, PaneAlertTracker};
 use crate::upload::{read_chunk_base64, UploadEffect, UploadManager, UPLOAD_ACK_TIMEOUT_SECS};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,6 +52,10 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// 读空闲看门狗判定断线时写进 `UiState::last_error` 的固定文案（供 UI 精确匹配本地化）。
 pub const IDLE_TIMEOUT_ERROR: &str = "Relay heartbeat timed out";
+
+/// `UiState::alerts` 滑动窗口的长度：一次快照补报最多也就几条，Flutter 每份状态都会处理，
+/// 窗口只是给「同一份状态里一次来好几条」留余量。
+pub const RECENT_ALERTS_CAP: usize = 8;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -375,6 +380,12 @@ struct ActorState {
     skills_assist: Option<InternalSkillsAssist>,
     uploads: UploadManager,
 
+    /// 系统通知判据的记账（每台桌面一份，换桌面时重置）
+    pane_alerts: PaneAlertTracker,
+    /// 最近的系统通知（滑动窗口，见 [`RECENT_ALERTS_CAP`]）
+    recent_alerts: Vec<UiPaneAlert>,
+    alert_seq: i64,
+
     stopped: bool,
     reconnect_attempt: u32,
     reconnect_gen: u64,
@@ -419,6 +430,9 @@ impl ActorState {
             files_assist: None,
             skills_assist: None,
             uploads: UploadManager::default(),
+            pane_alerts: PaneAlertTracker::default(),
+            recent_alerts: Vec::new(),
+            alert_seq: 0,
             stopped: false,
             reconnect_attempt: 0,
             reconnect_gen: 0,
@@ -545,6 +559,54 @@ impl ActorState {
         self.files_assist = None;
         self.skills_assist = None;
         self.uploads.fail_for_desktop_switch();
+        // 通知记账跟着桌面走：换桌面后下一份快照重新建基线（已发出的通知窗口留着，Flutter 按 seq 去重）
+        self.pane_alerts.reset();
+    }
+
+    /// 把一次快照 / 增量合并后的项目列表喂给通知判据，新告警进滑动窗口。
+    fn observe_pane_alerts(&mut self, from_snapshot: bool) {
+        let detected = self.pane_alerts.observe(&self.projects, from_snapshot);
+        if detected.is_empty() {
+            return;
+        }
+        let (Some(desktop_key), Some(relay_ws_url)) = (
+            self.current_desktop_key.clone(),
+            self.current_relay_ws_url.clone(),
+        ) else {
+            return;
+        };
+        let desktop_id = self
+            .current_desktop_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_DESKTOP_ID.to_string());
+        for DetectedAlert {
+            kind,
+            project_name,
+            pane_id,
+            pane_title,
+            catch_up,
+        } in detected
+        {
+            self.alert_seq += 1;
+            self.recent_alerts.push(UiPaneAlert {
+                seq: self.alert_seq,
+                kind: match kind {
+                    PaneAlertKind::Completion => UiPaneAlertKind::Completion,
+                    PaneAlertKind::Attention => UiPaneAlertKind::Attention,
+                },
+                desktop_key: desktop_key.clone(),
+                desktop_name: self.current_desktop_name.clone(),
+                project_name,
+                open_link: pane_open_link(&relay_ws_url, &desktop_id, &pane_id),
+                pane_id,
+                pane_title,
+                catch_up,
+            });
+        }
+        let overflow = self.recent_alerts.len().saturating_sub(RECENT_ALERTS_CAP);
+        if overflow > 0 {
+            self.recent_alerts.drain(..overflow);
+        }
     }
 
     fn upload_link_ready(&self) -> bool {
@@ -837,6 +899,7 @@ impl ActorState {
             history_preview,
             assist,
             attachments_by_pane: self.uploads.snapshot(),
+            alerts: self.recent_alerts.clone(),
         }
     }
 
@@ -1143,6 +1206,7 @@ impl ActorState {
                 self.supports_input_assist = supports_input_assist;
                 self.supports_attachments = supports_attachments;
                 self.supports_question_batch = supports_question_batch;
+                self.observe_pane_alerts(true);
 
                 // 若重连到了不支持终端视图的旧桌面端，自动回退回对话视图，避免退出时误发退订。
                 if !self.supports_terminal_view {
@@ -1210,6 +1274,7 @@ impl ActorState {
                 }
                 next.extend(upsert_map.into_values());
                 self.projects = next;
+                self.observe_pane_alerts(false);
                 self.on_projects_changed();
                 self.emit();
             }
@@ -3230,6 +3295,7 @@ mod tests {
                     title: "Claude".into(),
                     status: "ai-idle".into(),
                     needs_attention: false,
+                    done_seq: 0,
                 }],
                 can_start_session: true,
                 group_path: Vec::new(),
@@ -3241,6 +3307,117 @@ mod tests {
             supports_attachments: true,
             supports_question_batch: true,
         }
+    }
+
+    fn alert_project(pane_id: &str, attention: bool, done_seq: u64) -> MobileProject {
+        MobileProject {
+            project_id: "proj".into(),
+            name: "mini-term".into(),
+            panes: vec![MobilePane {
+                pane_id: pane_id.into(),
+                title: "Claude".into(),
+                status: "ai-idle".into(),
+                needs_attention: attention,
+                done_seq,
+            }],
+            can_start_session: true,
+            group_path: Vec::new(),
+        }
+    }
+
+    // ── 系统通知 ──
+
+    #[tokio::test]
+    async fn 完成计数与黄灯边沿进入通知窗口_深链可直达该_pane() {
+        let (mut state, _out) = connected_actor("desk-a", &["desk-b"]);
+        let id = conn_id(&state);
+
+        // 首个快照只建基线
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+        assert!(state.snapshot().alerts.is_empty());
+
+        // 增量：完成计数 0 → 1
+        state.handle_ws_message(
+            id,
+            RelayToMobile::SessionsDelta {
+                upserts: vec![alert_project("pane-1", false, 1)],
+                removed_project_ids: vec![],
+            },
+        );
+        let alerts = state.snapshot().alerts;
+        assert_eq!(alerts.len(), 1);
+        let a = &alerts[0];
+        assert_eq!(a.seq, 1);
+        assert_eq!(a.kind, UiPaneAlertKind::Completion);
+        assert_eq!(a.desktop_key, saved("desk-a").key);
+        assert_eq!(a.project_name, "mini-term");
+        assert_eq!(a.pane_title, "Claude");
+        assert!(!a.catch_up);
+        let link = parse_pairing_link(&a.open_link).unwrap();
+        assert_eq!(link.relay_ws_url, RELAY);
+        assert_eq!(link.desktop_id.as_deref(), Some("desk-a"));
+        assert_eq!(link.pane_id.as_deref(), Some("pane-1"));
+        assert_eq!(link.pairing_code, None);
+
+        // 点通知（同一台桌面、已连接、pane 在列表里）：直接打开镜像
+        pair_with_link(&mut state, &a.open_link.clone()).unwrap();
+        assert_eq!(
+            state.mirror.as_ref().map(|m| m.pane_id.as_str()),
+            Some("pane-1")
+        );
+
+        // 黄灯上升沿
+        state.handle_ws_message(
+            id,
+            RelayToMobile::SessionsDelta {
+                upserts: vec![alert_project("pane-1", true, 1)],
+                removed_project_ids: vec![],
+            },
+        );
+        let alerts = state.snapshot().alerts;
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[1].seq, 2);
+        assert_eq!(alerts[1].kind, UiPaneAlertKind::Attention);
+
+        // 换桌面：记账重置，新桌面首个快照（即便亮着灯）只建基线
+        state.handle_cmd(ActorCmd::SwitchDesktop {
+            desktop_key: saved("desk-b").key,
+        });
+        ack(&mut state, "desk-b");
+        state.handle_ws_message(
+            conn_id(&state),
+            RelayToMobile::SessionsSnapshot {
+                projects: vec![alert_project("pane-9", true, 7)],
+                launchers: Vec::new(),
+                supports_history: true,
+                supports_terminal_view: true,
+                supports_input_assist: true,
+                supports_attachments: true,
+                supports_question_batch: true,
+            },
+        );
+        assert_eq!(state.snapshot().alerts.last().map(|a| a.seq), Some(2));
+    }
+
+    #[tokio::test]
+    async fn 通知窗口有上限且_seq_单调() {
+        let (mut state, _out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+        for n in 1..=(RECENT_ALERTS_CAP as u64 + 3) {
+            state.handle_ws_message(
+                id,
+                RelayToMobile::SessionsDelta {
+                    upserts: vec![alert_project("pane-1", false, n)],
+                    removed_project_ids: vec![],
+                },
+            );
+        }
+        let alerts = state.snapshot().alerts;
+        assert_eq!(alerts.len(), RECENT_ALERTS_CAP);
+        let seqs: Vec<i64> = alerts.iter().map(|a| a.seq).collect();
+        let expected: Vec<i64> = (4..=(RECENT_ALERTS_CAP as i64 + 3)).collect();
+        assert_eq!(seqs, expected);
     }
 
     fn pair_with_link(state: &mut ActorState, raw_link: &str) -> Result<(), String> {

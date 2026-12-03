@@ -189,6 +189,15 @@ pub struct DoneTracker {
     order: HashMap<String, u64>,
     /// 单调发号器。取序号而不是时间戳:同一批完成事件常落在同一毫秒里。
     seq: u64,
+    /// 每个 pane 累计「播报过的完成」次数 —— 原生移动端通知的唯一信号
+    /// (经快照 `MobilePane.done_seq` 下发,手机看到变大就发「任务完成」)。
+    ///
+    /// 与 `order` 不同,它**不随离开完成态作废**:是单调计数,不是「此刻做完了没」。
+    /// 判据就是 [`Self::apply`] 里那个 `completion`(与本地提示音 / 远程通知同一下降沿,
+    /// 同一回合重复的 Stop 不再 +1),不看任何通知开关 —— 手机推不推由手机自己的开关定。
+    /// PTY 死掉([`Self::forget`])也不清:pane 还在,重连后接着数;只有 pane 关掉
+    /// ([`Self::retain_panes`])才撤。
+    completions: HashMap<String, u64>,
 }
 
 impl DoneTracker {
@@ -231,6 +240,10 @@ impl DoneTracker {
                 self.seq += 1;
                 self.order.insert(t.pane_id.to_string(), self.seq);
             }
+        }
+
+        if completion {
+            *self.completions.entry(t.pane_id.to_string()).or_insert(0) += 1;
         }
 
         let mut plan = AlertPlan::default();
@@ -279,6 +292,12 @@ impl DoneTracker {
         self.unread.retain(|id| live.contains(id));
         self.unseen.retain(|id| live.contains(id));
         self.order.retain(|id, _| live.contains(id));
+        self.completions.retain(|id, _| live.contains(id));
+    }
+
+    /// 这个 pane 累计播报过几次「完成」(见 `completions` 字段注释)。
+    pub fn completion_count(&self, pane_id: &str) -> u64 {
+        self.completions.get(pane_id).copied().unwrap_or(0)
     }
 
     pub fn unread_count(&self) -> usize {
@@ -820,6 +839,75 @@ mod tests {
         assert!(tracker.order().is_empty(), "待确认同样撤出完成排队");
         assert_eq!(plan.toast, Some(ToastKind::Attention));
         assert!(!plan.mark_needs_attention, "待确认不点项目行的完成标");
+    }
+
+    /// 移动端完成计数:与播报同一判据(下降沿 / 不经 ai-working 的 Stop),
+    /// 不看任何通知开关;同一回合重复的 Stop、打断、停摆、待确认都不 +1;
+    /// 离开完成态不作废、PTY 死掉不清,只有 pane 关掉才撤。
+    #[test]
+    fn 移动端完成计数与播报同源且单调() {
+        let off = NotifyPrefs {
+            sound: false,
+            flash: false,
+            popup: false,
+            remote: false,
+        };
+        let mut tracker = DoneTracker::default();
+        assert_eq!(tracker.completion_count("pane-1"), 0);
+
+        // 第一回合完成:开关全关也计数
+        let plan = tracker.apply(
+            &transition(PaneStatus::AiWorking, PaneStatus::AiIdle, Some("Stop")),
+            &off,
+        );
+        assert!(
+            !plan.sound && !plan.flash && plan.toast.is_none() && plan.remote.is_none(),
+            "本地 / 远程开关全关时各通道都不提醒(项目行完成标不归开关管)"
+        );
+        assert_eq!(tracker.completion_count("pane-1"), 1);
+
+        // 同一回合重复的 Stop 不再 +1
+        tracker.apply(
+            &transition(PaneStatus::AiIdle, PaneStatus::AiIdle, Some("Stop")),
+            &off,
+        );
+        assert_eq!(tracker.completion_count("pane-1"), 1);
+
+        // 打断 / 停摆 / 待确认都不是完成
+        for cause in ["Interrupt", "Stall", "PermissionRequest", "Quiet"] {
+            tracker.apply(
+                &transition(PaneStatus::AiIdle, PaneStatus::AiWorking, Some("UserPromptSubmit")),
+                &off,
+            );
+            tracker.apply(
+                &transition(PaneStatus::AiWorking, PaneStatus::AiIdle, Some(cause)),
+                &off,
+            );
+            assert_eq!(tracker.completion_count("pane-1"), 1, "{cause} 不算完成");
+        }
+
+        // 授权被拒后直接 Stop(ai-idle → ai-idle):补判为完成,计数 +1
+        tracker.apply(
+            &transition(PaneStatus::AiIdle, PaneStatus::AiIdle, Some("Stop")),
+            &off,
+        );
+        assert_eq!(tracker.completion_count("pane-1"), 2);
+
+        // 重新开工 / PTY 死掉都不清计数(单调)
+        tracker.apply(
+            &transition(PaneStatus::AiIdle, PaneStatus::AiWorking, Some("UserPromptSubmit")),
+            &off,
+        );
+        tracker.forget("pane-1");
+        assert_eq!(tracker.completion_count("pane-1"), 2);
+
+        // 降级路径(无成因)的下降沿同样计数
+        tracker.apply(&transition(PaneStatus::AiWorking, PaneStatus::AiIdle, None), &off);
+        assert_eq!(tracker.completion_count("pane-1"), 3);
+
+        // pane 关掉才撤
+        tracker.retain_panes(&HashSet::new());
+        assert_eq!(tracker.completion_count("pane-1"), 0);
     }
 
     /// 又开始干活 → 撤出完成排队(否则状态灯会往一个正在跑的 pane 上跳)。

@@ -2147,6 +2147,18 @@ impl SseDecode for Vec<crate::api::types::UiPane> {
     }
 }
 
+impl SseDecode for Vec<crate::api::types::UiPaneAlert> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiPaneAlert>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::types::UiProject> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2954,6 +2966,44 @@ impl SseDecode for crate::api::types::UiPane {
     }
 }
 
+impl SseDecode for crate::api::types::UiPaneAlert {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_seq = <i64>::sse_decode(deserializer);
+        let mut var_kind = <crate::api::types::UiPaneAlertKind>::sse_decode(deserializer);
+        let mut var_desktopKey = <String>::sse_decode(deserializer);
+        let mut var_desktopName = <Option<String>>::sse_decode(deserializer);
+        let mut var_projectName = <String>::sse_decode(deserializer);
+        let mut var_paneId = <String>::sse_decode(deserializer);
+        let mut var_paneTitle = <String>::sse_decode(deserializer);
+        let mut var_openLink = <String>::sse_decode(deserializer);
+        let mut var_catchUp = <bool>::sse_decode(deserializer);
+        return crate::api::types::UiPaneAlert {
+            seq: var_seq,
+            kind: var_kind,
+            desktop_key: var_desktopKey,
+            desktop_name: var_desktopName,
+            project_name: var_projectName,
+            pane_id: var_paneId,
+            pane_title: var_paneTitle,
+            open_link: var_openLink,
+            catch_up: var_catchUp,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiPaneAlertKind {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiPaneAlertKind::Completion,
+            1 => crate::api::types::UiPaneAlertKind::Attention,
+            _ => unreachable!("Invalid variant for UiPaneAlertKind: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::UiParsedLink {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3222,6 +3272,7 @@ impl SseDecode for crate::api::types::UiState {
             String,
             Vec<crate::api::types::UiAttachment>,
         >>::sse_decode(deserializer);
+        let mut var_alerts = <Vec<crate::api::types::UiPaneAlert>>::sse_decode(deserializer);
         return crate::api::types::UiState {
             phase: var_phase,
             reject_reason: var_rejectReason,
@@ -3248,6 +3299,7 @@ impl SseDecode for crate::api::types::UiState {
             history_preview: var_historyPreview,
             assist: var_assist,
             attachments_by_pane: var_attachmentsByPane,
+            alerts: var_alerts,
         };
     }
 }
@@ -4033,6 +4085,55 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiPane> for crate::api
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiPaneAlert {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.seq.into_into_dart().into_dart(),
+            self.kind.into_into_dart().into_dart(),
+            self.desktop_key.into_into_dart().into_dart(),
+            self.desktop_name.into_into_dart().into_dart(),
+            self.project_name.into_into_dart().into_dart(),
+            self.pane_id.into_into_dart().into_dart(),
+            self.pane_title.into_into_dart().into_dart(),
+            self.open_link.into_into_dart().into_dart(),
+            self.catch_up.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiPaneAlert
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiPaneAlert>
+    for crate::api::types::UiPaneAlert
+{
+    fn into_into_dart(self) -> crate::api::types::UiPaneAlert {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiPaneAlertKind {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Completion => 0.into_dart(),
+            Self::Attention => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiPaneAlertKind
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiPaneAlertKind>
+    for crate::api::types::UiPaneAlertKind
+{
+    fn into_into_dart(self) -> crate::api::types::UiPaneAlertKind {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::UiParsedLink {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -4398,6 +4499,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiState {
             self.history_preview.into_into_dart().into_dart(),
             self.assist.into_into_dart().into_dart(),
             self.attachments_by_pane.into_into_dart().into_dart(),
+            self.alerts.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4731,6 +4833,16 @@ impl SseEncode for Vec<crate::api::types::UiPane> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::types::UiPane>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiPaneAlert> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiPaneAlert>::sse_encode(item, serializer);
         }
     }
 }
@@ -5377,6 +5489,37 @@ impl SseEncode for crate::api::types::UiPane {
     }
 }
 
+impl SseEncode for crate::api::types::UiPaneAlert {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i64>::sse_encode(self.seq, serializer);
+        <crate::api::types::UiPaneAlertKind>::sse_encode(self.kind, serializer);
+        <String>::sse_encode(self.desktop_key, serializer);
+        <Option<String>>::sse_encode(self.desktop_name, serializer);
+        <String>::sse_encode(self.project_name, serializer);
+        <String>::sse_encode(self.pane_id, serializer);
+        <String>::sse_encode(self.pane_title, serializer);
+        <String>::sse_encode(self.open_link, serializer);
+        <bool>::sse_encode(self.catch_up, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiPaneAlertKind {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiPaneAlertKind::Completion => 0,
+                crate::api::types::UiPaneAlertKind::Attention => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::types::UiParsedLink {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5604,6 +5747,7 @@ impl SseEncode for crate::api::types::UiState {
             self.attachments_by_pane,
             serializer,
         );
+        <Vec<crate::api::types::UiPaneAlert>>::sse_encode(self.alerts, serializer);
     }
 }
 

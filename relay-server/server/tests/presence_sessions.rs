@@ -149,6 +149,8 @@ fn sample_projects() -> Vec<MobileProject> {
                 title: "claude".into(),
                 status: "ai-working".into(),
                 needs_attention: false,
+                // 非 0:中转「反序列化→再序列化」转发时同样守着完成计数不被吃掉
+                done_seq: 2,
             }],
             can_start_session: true,
             // 带分组的项目:中转是「反序列化→再序列化」转发的,这里同时守着 groupPath 不被吃掉

@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum UiAssistFailReason {
   desktopOffline,
@@ -583,6 +583,73 @@ class UiPane {
           needsAttention == other.needsAttention;
 }
 
+/// 一条待发的系统通知。Flutter 按 `seq` 去重，只处理比上次大的。
+class UiPaneAlert {
+  /// 本客户端实例内单调递增（从 1 起）
+  final PlatformInt64 seq;
+  final UiPaneAlertKind kind;
+  final String desktopKey;
+  final String? desktopName;
+  final String projectName;
+  final String paneId;
+  final String paneTitle;
+
+  /// 点通知打开该会话的深链（`miniterm://open?url=...#pane=...`），走与外部深链同一条路径：
+  /// 已连着这台桌面就直接进镜像，否则切过去、等快照到了再进。
+  final String openLink;
+
+  /// 由重连后的全量快照补报（断线期间发生），而不是实时增量
+  final bool catchUp;
+
+  const UiPaneAlert({
+    required this.seq,
+    required this.kind,
+    required this.desktopKey,
+    this.desktopName,
+    required this.projectName,
+    required this.paneId,
+    required this.paneTitle,
+    required this.openLink,
+    required this.catchUp,
+  });
+
+  @override
+  int get hashCode =>
+      seq.hashCode ^
+      kind.hashCode ^
+      desktopKey.hashCode ^
+      desktopName.hashCode ^
+      projectName.hashCode ^
+      paneId.hashCode ^
+      paneTitle.hashCode ^
+      openLink.hashCode ^
+      catchUp.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiPaneAlert &&
+          runtimeType == other.runtimeType &&
+          seq == other.seq &&
+          kind == other.kind &&
+          desktopKey == other.desktopKey &&
+          desktopName == other.desktopName &&
+          projectName == other.projectName &&
+          paneId == other.paneId &&
+          paneTitle == other.paneTitle &&
+          openLink == other.openLink &&
+          catchUp == other.catchUp;
+}
+
+/// 系统通知的种类（判据见 `pane_alerts` 模块）。
+enum UiPaneAlertKind {
+  /// AI 任务完成（桌面端完成计数变大）
+  completion,
+
+  /// AI 停下来等你处理（桌面端黄灯上升沿）
+  attention,
+}
+
 class UiParsedLink {
   final String relayWsUrl;
   final String relayDisplayUrl;
@@ -937,6 +1004,10 @@ class UiState {
   final UiAssistState assist;
   final Map<String, List<UiAttachment>> attachmentsByPane;
 
+  /// 最近的系统通知（按 `seq` 升序，最多 8 条）。
+  /// 是一扇滑动窗口而不是队列：Flutter 记住处理过的最大 `seq`，每份状态只挑更大的。
+  final List<UiPaneAlert> alerts;
+
   const UiState({
     required this.phase,
     this.rejectReason,
@@ -963,6 +1034,7 @@ class UiState {
     this.historyPreview,
     required this.assist,
     required this.attachmentsByPane,
+    required this.alerts,
   });
 
   @override
@@ -991,7 +1063,8 @@ class UiState {
       historyList.hashCode ^
       historyPreview.hashCode ^
       assist.hashCode ^
-      attachmentsByPane.hashCode;
+      attachmentsByPane.hashCode ^
+      alerts.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1022,7 +1095,8 @@ class UiState {
           historyList == other.historyList &&
           historyPreview == other.historyPreview &&
           assist == other.assist &&
-          attachmentsByPane == other.attachmentsByPane;
+          attachmentsByPane == other.attachmentsByPane &&
+          alerts == other.alerts;
 }
 
 enum UiTerminalKey {

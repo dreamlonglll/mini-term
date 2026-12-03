@@ -1,3 +1,4 @@
+import '../rust/api/types.dart';
 import '../services/app_updater.dart';
 
 enum AppLang { zh, en }
@@ -125,6 +126,72 @@ class AppStrings {
   String get themeSystem => isZh ? '跟随系统' : 'System';
   String get themeDark => isZh ? '暗色' : 'Dark';
   String get themeLight => isZh ? '亮色' : 'Light';
+
+  // ── 系统通知与后台保持连接 ──
+  String get notificationsSectionTitle => isZh ? '通知' : 'Notifications';
+  String get notifyEnabledLabel => isZh ? 'AI 任务通知' : 'AI task notifications';
+  String get notifyEnabledHint => isZh
+      ? 'AI 任务完成、或停下来等你确认 / 回答时发系统通知，点开直达该会话'
+      : 'Notify when an AI task finishes or stops to wait for your approval or answer; tap to open the session';
+  String get notifyPermissionMissing => isZh
+      ? '系统通知权限未开启，收不到通知'
+      : 'Notification permission is off — notifications cannot be shown';
+  String get notifyPermissionAction => isZh ? '去开启' : 'Enable';
+  String get keepAliveLabel => isZh ? '后台保持连接' : 'Stay connected in background';
+  String get keepAliveHint => isZh
+      ? '通知栏常驻一条「保持连接」，锁屏或从最近任务划掉后仍能收到通知；会增加少量耗电。关闭时只在 App 未被系统冻结前能收到'
+      : 'Keeps a persistent notification so alerts still arrive when locked or swiped away from recents; uses a little more battery. When off, alerts only arrive until the system suspends the app';
+  String get batteryOptimizationHint => isZh
+      ? '建议允许本 App 忽略电池优化，部分系统（MIUI / ColorOS / EMUI 等）还需在系统设置里允许自启动与后台运行'
+      : 'Allow this app to ignore battery optimization; some systems (MIUI / ColorOS / EMUI, etc.) also need auto-start and background activity enabled';
+  String get batteryOptimizationAction => isZh ? '去设置' : 'Settings';
+  String get notifyRequirementHint => isZh
+      ? '「任务完成」通知需要桌面端与中转服务器都更新到支持它的版本；旧版本只会收到「等你处理」通知。'
+      : '"Task done" alerts need both the desktop app and the relay server updated to a version that supports them; older versions only send "needs you" alerts.';
+
+  /// 告警通知渠道（Android 系统设置里显示的名称）。
+  String get alertChannelName => isZh ? 'AI 任务提醒' : 'AI task alerts';
+  String get alertChannelDescription => isZh
+      ? 'AI 任务完成、或等你确认 / 回答时提醒'
+      : 'When an AI task finishes or waits for your approval or answer';
+  String get keepAliveChannelName => isZh ? '后台连接' : 'Background connection';
+
+  String alertTitle(UiPaneAlertKind kind, String paneTitle) {
+    final name = paneTitle.trim().isEmpty ? 'AI' : paneTitle.trim();
+    return switch (kind) {
+      UiPaneAlertKind.completion => isZh ? '任务完成 · $name' : 'Task done · $name',
+      UiPaneAlertKind.attention => isZh ? '等你处理 · $name' : 'Needs you · $name',
+    };
+  }
+
+  String alertBody(
+    UiPaneAlertKind kind,
+    String projectName,
+    String? desktopName,
+  ) {
+    final where = [
+      projectName.trim(),
+      if (desktopName != null && desktopName.trim().isNotEmpty) desktopName.trim(),
+    ].where((s) => s.isNotEmpty).join(' · ');
+    final tail = switch (kind) {
+      UiPaneAlertKind.completion => isZh ? 'AI 已完成这一轮任务' : 'AI finished this turn',
+      UiPaneAlertKind.attention =>
+        isZh ? 'AI 在等你确认或回答' : 'AI is waiting for your approval or answer',
+    };
+    return where.isEmpty ? tail : '$where — $tail';
+  }
+
+  String get keepAliveTitle => isZh ? 'mini-term 保持连接中' : 'mini-term is staying connected';
+  String keepAliveText(String phase, String? desktopName) {
+    final desktop = (desktopName == null || desktopName.trim().isEmpty)
+        ? defaultDesktopName
+        : desktopName.trim();
+    return switch (phase) {
+      'connected' => isZh ? '已连接「$desktop」，有新动态会通知你' : 'Connected to "$desktop" — you will be notified',
+      'offline' => isZh ? '「$desktop」当前离线，上线后自动恢复' : '"$desktop" is offline — will resume when it is back',
+      _ => isZh ? '正在连接「$desktop」…' : 'Connecting to "$desktop"…',
+    };
+  }
 
   // ── 应用内更新与关于 ──
   String get aboutSectionTitle => isZh ? '应用更新' : 'App Updates';

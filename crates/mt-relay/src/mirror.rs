@@ -1095,9 +1095,15 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 }
 
 /// 项目的最新 Claude 会话文件(Windows 宿主来源)。
+///
+/// 连项目的 worktree 桶一起看:会话中途进了 git worktree 后 transcript 被整份搬过去,
+/// 只看项目桶,无 hook 的启发式镜像就停在搬家前、再也找不到它。
 fn newest_claude_file(project_path: &str) -> Option<(PathBuf, SystemTime)> {
     let mut newest: Option<(PathBuf, SystemTime)> = None;
-    for dir in ai_sessions::find_claude_project_dirs(project_path) {
+    let dirs = ai_sessions::find_claude_project_dirs(project_path)
+        .into_iter()
+        .chain(ai_sessions::find_claude_worktree_dirs(project_path));
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1344,6 +1350,19 @@ fn claude_session_file_in(dirs: &[PathBuf], session_id: &str) -> Option<PathBuf>
         .find(|p| p.is_file())
 }
 
+/// 先在项目桶里找;找不到再按 id 在 `projects_dir` 全部桶里精确找 —— 会话中途进了
+/// git worktree 时 Claude Code 把 transcript 整份搬进 worktree 路径的桶、旧桶不留文件,
+/// 只看项目桶镜像就成了空的(见 [`ai_sessions::find_claude_session_file_any_bucket_in`])。
+fn claude_session_file_with_fallback(
+    dirs: &[PathBuf],
+    projects_dir: Option<&Path>,
+    session_id: &str,
+) -> Option<PathBuf> {
+    claude_session_file_in(dirs, session_id).or_else(|| {
+        ai_sessions::find_claude_session_file_any_bucket_in(projects_dir?, session_id)
+    })
+}
+
 /// 在 Codex sessions 目录中按头部 session_meta 的 id 定位会话文件。
 ///
 /// 文件名 `rollout-<时刻>-<id>.jsonl` 本身带着 id:先按名字找、读头核对,不受
@@ -1397,7 +1416,9 @@ pub fn resolve_session_file_by_id(
             .map(|p| (p, MirrorAgent::Pi)),
         AgentKind::Claude => {
             let dirs = ai_sessions::find_claude_project_dirs(project_path);
-            claude_session_file_in(&dirs, session_id).map(|p| (p, MirrorAgent::Claude))
+            let projects_dir = ai_sessions::claude_projects_dir();
+            claude_session_file_with_fallback(&dirs, projects_dir.as_deref(), session_id)
+                .map(|p| (p, MirrorAgent::Claude))
         }
         AgentKind::OpenCode => None,
         // transcript 在全局 `brain/<id>/` 下,按 id 直达,不按项目找
@@ -2917,6 +2938,41 @@ mod tests {
 
         fs::remove_dir_all(&d1).ok();
         fs::remove_dir_all(&d2).ok();
+    }
+
+    /// 会话中途进了 git worktree:transcript 被搬进 worktree 路径的兄弟桶,项目桶里没有 →
+    /// 按 id 在全部桶里找到;项目桶里有时仍以项目桶为准。
+    /// (非法 id 由 [`resolve_session_file_by_id`] 入口的白名单挡住,兜底层自己的白名单在 mt-ai 测)
+    #[test]
+    fn claude_session_file_falls_back_to_any_bucket_after_worktree_move() {
+        let projects = temp_dir("claude-projects");
+        let project_bucket = projects.join("D--proj");
+        let worktree_bucket = projects.join("D--proj--claude-worktrees-x");
+        fs::create_dir_all(&project_bucket).unwrap();
+        fs::create_dir_all(&worktree_bucket).unwrap();
+        fs::write(worktree_bucket.join("moved.jsonl"), b"{}\n").unwrap();
+        fs::write(project_bucket.join("both.jsonl"), b"{}\n").unwrap();
+        fs::write(worktree_bucket.join("both.jsonl"), b"{}\n").unwrap();
+
+        let dirs = vec![project_bucket.clone()];
+        assert_eq!(
+            claude_session_file_with_fallback(&dirs, Some(&projects), "moved"),
+            Some(worktree_bucket.join("moved.jsonl"))
+        );
+        assert_eq!(
+            claude_session_file_with_fallback(&dirs, Some(&projects), "both"),
+            Some(project_bucket.join("both.jsonl")),
+            "项目桶优先"
+        );
+        assert!(claude_session_file_with_fallback(&dirs, Some(&projects), "absent").is_none());
+        assert!(
+            resolve_session_file_by_id("D:/proj", Some("claude"), "../D--proj/both").is_none(),
+            "入口白名单挡掉路径穿越"
+        );
+        // 拿不到 home(projects_dir 为 None):只看项目桶
+        assert!(claude_session_file_with_fallback(&dirs, None, "moved").is_none());
+
+        fs::remove_dir_all(&projects).ok();
     }
 
     #[test]

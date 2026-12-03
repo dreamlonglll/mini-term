@@ -70,7 +70,7 @@ tools/promo/build.sh
 | `sidecars/` | sidecar 二进制独立工作区（miniterm-hook / mt-ssh-mcp / mt-ssh-cli）。版本号自成语义——daemon 换代靠它判断，**不跟随主程序发版**，故不并入根 workspace。dev 下产物由 `scripts/stage-sidecars.mjs` 就位到主程序 exe 同目录（没有扩展清单时 exe 旁旧布局可信）；发布包里只有 `miniterm-hook` 随包，`mt-ssh-cli` / `mt-ssh-mcp` 是按需扩展 `ssh-tools`（见「按需扩展」） |
 | `relay-server/` | 移动端中转服务（axum），其 `protocol` crate 被 `mt-relay` 跨工作区 path 依赖 |
 | `mobile/` | 移动端 PWA（React + TS + Vite），产物由中转托管 |
-| `mobile-app/` | 原生移动端 App（Flutter + `flutter_rust_bridge` v2；`mobile-app/rust/` 为独立 Rust 工作区，直链 `relay-server/protocol` 并实现完整 v2 协议状态机、256 KiB 流式上传、`miniterm://` 深链；Android/iOS 原生通道承载外链、大图压缩、深链与网络感知） |
+| `mobile-app/` | 原生移动端 App（Flutter + `flutter_rust_bridge` v2；`mobile-app/rust/` 为独立 Rust 工作区，直链 `relay-server/protocol` 并实现完整 v2 协议状态机、256 KiB 流式上传、`miniterm://` 深链；Android/iOS 原生通道承载外链、大图压缩、深链与网络感知；Android 另有 AI 完成 / 待处理系统通知与可选的「后台保持连接」前台服务，FlutterEngine 由进程持有（`EngineHolder`），完成信号是快照里桌面端下发的 `MobilePane.doneSeq`，见 `mobile-app/README.md`） |
 
 ### crates/ 各 crate 职责
 

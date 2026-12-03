@@ -7,7 +7,7 @@
 - **Rust Core (`rust/`, crate `mt_mobile_core`)**：独立 Cargo 工作区（已加入根 `Cargo.toml` 的 `exclude`，不影响桌面端工作区构建与测试）。
   - 直接跨工作区 path 依赖 `../../relay-server/protocol`，与桌面端/中转共享同一份协议定义，覆盖全部 v2 上/下行消息。
   - 单 Actor Tokio 运行时驱动 WebSocket 连接（`tokio-tungstenite` + `rustls` + `webpki-roots`）、10s 握手超时、指数退避重连、前后台切回探活重连（保护活跃附件上传不误断）、多中转/多桌面配对管理、项目快照/增量合并、对话镜像归并、工具调用分组、单槽安全指令状态机（断线/超时落「结果未知」不自动重发）、256 KiB 停等流式分块上传状态机。
-- **原生通道（Android `MainActivity.kt` / iOS `AppDelegate.swift` + `SceneDelegate.swift`）**：
+- **原生通道（Android `NativeHost.kt`，引擎级、由 `MainActivity.kt` 挂载 / iOS `AppDelegate.swift` + `SceneDelegate.swift`）**：
   - `MethodChannel('com.miniterm.mini_term_mobile/native')` & `EventChannel('com.miniterm.mini_term_mobile/events')`；
   - 零额外第三方插件实现：外链白名单唤起、硬件图片按需压缩（长边 2048 / JPEG 85 / EXIF 校正 / 透明垫白）、冷/热启动深链接收（`miniterm://` 与 http/https）、系统级网络通断与 Wi-Fi/蜂窝切网监听（Android `ConnectivityManager` / iOS `NWPathMonitor`）、应用内在线更新所需的版本/ABI 探测、硬件加速文件 SHA-256 及 Android 私有 `FileProvider` 系统包安装器唤起。
 - **Flutter UI (`lib/`)**：
@@ -16,6 +16,15 @@
   - Android Keystore / iOS Keychain 安全保存多台桌面端凭证（`flutter_secure_storage`；启动读取偶发失败时短间隔重试，Android 关闭应用备份并排除云备份与设备迁移）；
   - 实时终端视图（文本重排 / 原屏网格双模式、ANSI 16 色与真彩色、长按复制文本、快捷确认条与 24 键应急栏）、项目历史会话浏览/搜索/预览/续接、`@` 文件与 `/` 技能补全、多源附件上传（拍照 / 相册 / 任意文件）及临时文件自动清理；
   - 亮/暗双主题、中/英双语即时切换、支持横向滚动 GFM 表格 / 外链唤起 / 一键复制代码块的 Markdown 渲染与大触控热区 AI 提问卡片。
+
+## 系统通知与后台保持连接（Android）
+
+AI 任务**完成**、或停下来**等你确认 / 回答**时弹系统通知，点开直达该会话的对话镜像（偏好设置 →「通知」）。
+
+- **判据不在手机上猜**：「完成」看快照里 `MobilePane.doneSeq` 变大——桌面端 `DoneTracker` 按与本地 / 远程完成通知同一判据累加（打断、停摆、空闲重绘都不算）；「等你处理」看 `needsAttention` 由灭转亮。Rust 核心 `pane_alerts` 模块做边沿检测：首个全量快照只建基线，同一台桌面断线重连后的快照会补报断线期间的完成（标 `catchUp`），换桌面重置。告警以 `UiState.alerts`（按 `seq` 去重的滑动窗口）交给 Flutter，每条带一个 `miniterm://open?url=...#pane=...` 深链，点通知走与外部深链同一条路径。
+- **什么时候弹**：后台 / 锁屏一律弹；前台时正看着该会话、或是重连补报的不弹。同一会话的新通知覆盖旧的；进入该会话镜像页时撤掉它的通知。首次连上桌面时自动申请一次通知权限（Android 13+），之后只能从设置页「去开启」。
+- **后台保持连接（可选，默认关）**：打开后起一个 `specialUse` 前台服务（常驻一条最低优先级通知），把进程钉在前台优先级；FlutterEngine 由进程持有（`EngineHolder`），Activity 被从最近任务划掉后 Dart 与中转连接照常运行。关闭时只在 App 未被系统冻结前收得到。国产 ROM 建议同时允许忽略电池优化与自启动（设置页有入口）。
+- **依赖**：「完成」通知需要桌面端与中转都更新到带 `doneSeq` 的版本（旧中转会丢掉这个字段，只剩「等你处理」通知）。iOS 端暂未实现（iOS 用户可继续用桌面端的 Bark 远程通知）。
 
 ## 应用内在线更新与独立发布（`mobile-v*`）
 
