@@ -489,8 +489,8 @@ fn omp_target(name: &str, args: &Value, paths: &ToolPathScope) -> Option<String>
 // `SearchPath` / `SearchDirectory` / `NotebookPath` / `Query` / `Url` …),工具与键的
 // 对应是按名字推的,所以每个工具都留了后备键,没对上也只是少一行目标。
 //
-// **不排除任何工具**:agy 不出提问卡片(见 mt-relay `parse_agy_line`),`ask_question`
-// 照常算一行工具活动,目标取第一道题的题面。
+// 排除 `ask_question`:提问走提问卡片(判据同 `agy_question_from_step`,与 Claude /
+// Codex / Grok / OMP 一致),不再重复算作工具活动行。
 
 /// 解析 agy transcript 的一行为工具调用(`PLANNER_RESPONSE.tool_calls`,按数组序)。
 /// 路径类目标按 `paths` 缩短。
@@ -510,7 +510,7 @@ pub fn agy_tool_calls_from_step(step: &AgyStep, paths: &ToolPathScope) -> Vec<Ai
     let timestamp = step.created_at.clone().unwrap_or_default();
     step.tool_calls
         .iter()
-        .filter(|call| !call.name.is_empty())
+        .filter(|call| !call.name.is_empty() && call.name != "ask_question")
         .map(|call| AiToolCall {
             name: call.name.clone(),
             target: agy_target(call, paths),
@@ -562,13 +562,6 @@ fn agy_target(call: &AgyToolCall, paths: &ToolPathScope) -> Option<String> {
         "send_message" => &[Field::Text("Message")],
         "call_mcp_tool" => &[Field::Text("ToolName"), Field::Text("ServerName")],
         "generate_image" => &[Field::Text("Prompt")],
-        "ask_question" => {
-            return args
-                .get("questions")?
-                .as_array()?
-                .iter()
-                .find_map(|q| q.get("question")?.as_str().and_then(summarize_tool_target));
-        }
         // 轮询 / 等待 / 权限类:没有能一行概括的对象
         "command_status" | "wait" | "wait_5_seconds" | "finish" | "list_permissions" => {
             return None;
@@ -1392,18 +1385,11 @@ mod tests {
         );
     }
 
-    /// ask_question 照出工具行(agy 不出提问卡片),目标是第一道题;子代理取 Role。
+    /// ask_question 走提问卡片,不再出工具行;子代理取 Role。
     #[test]
     fn agy_question_and_subagent_targets() {
         let ask = r#"{"type":"PLANNER_RESPONSE","created_at":"t","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["Red","Blue"],"question":"Which color do you prefer?"}]}}]}"#;
-        assert_eq!(
-            agy_tool_calls_from_line(ask, &no_paths()),
-            vec![call(
-                "ask_question",
-                Some("Which color do you prefer?"),
-                "t"
-            )]
-        );
+        assert!(agy_tool_calls_from_line(ask, &no_paths()).is_empty());
         let sub = r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Prompt":"Please read the file\nand reply","Role":"File Reader","TypeName":"research"}},{"name":"send_message","args":{"Message":"probe file line 1","Recipient":"35f9ab48"}}]}"#;
         assert_eq!(
             agy_tool_calls_from_line(sub, &no_paths()),

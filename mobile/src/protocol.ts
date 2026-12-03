@@ -133,7 +133,14 @@ export type TerminalKey =
   | 'home'
   | 'end'
   | 'pageUp'
-  | 'pageDown';
+  | 'pageDown'
+  | 'keyY'
+  | 'keyN'
+  | 'keyA'
+  | 'digit1'
+  | 'digit2'
+  | 'digit3'
+  | 'digit4';
 
 /** 切入终端视图：按需订阅活跃 AI pane 的实时终端屏幕快照 */
 export interface MobileSubscribeTerminal {

@@ -1,5 +1,5 @@
 import { memo, useLayoutEffect, useRef, useState } from 'react';
-import { answerQuestion, useRelayStore } from './relay';
+import { answerQuestion, setMirrorViewMode, useRelayStore } from './relay';
 import { useT } from './i18n';
 import { Markdown } from './MirrorMarkdown';
 import type { MirrorRow } from './mirrorRows';
@@ -184,6 +184,7 @@ export const QuestionCard = memo(function QuestionCard({
   const desktopOnline = useRelayStore((s) => (interactive ? s.desktopOnline : true));
   // 重连中作答发不出去:置灰,别让人以为点上了
   const linkUp = useRelayStore((s) => (interactive ? s.phase === 'connected' : true));
+  const supportsTerminalView = useRelayStore((s) => interactive && s.supportsTerminalView);
   const chosen = marker?.labels ?? [];
   const canAnswer = interactive && mirrorOpen && desktopOnline !== false && linkUp;
   const time = formatMessageTime(msg.timestamp);
@@ -225,7 +226,22 @@ export const QuestionCard = memo(function QuestionCard({
                 ))}
               </div>
               {!readOnly && item.multiSelect === true && (
-                <div className="question-hint">{t('mirror.question.multiSelectHint')}</div>
+                <div className="question-hint-row">
+                  <span className="question-hint">
+                    {canAnswer && supportsTerminalView
+                      ? t('mirror.question.multiSelectTerminalHint')
+                      : t('mirror.question.multiSelectHint')}
+                  </span>
+                  {canAnswer && supportsTerminalView && (
+                    <button
+                      type="button"
+                      className="question-terminal-btn"
+                      onClick={() => setMirrorViewMode('terminal')}
+                    >
+                      {t('mirror.question.openTerminal')}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ))

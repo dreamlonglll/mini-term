@@ -241,19 +241,42 @@ function buildReflowParagraphs(lines: TerminalLine[]): ReflowParagraph[] {
 interface QuickKeyDef {
   key: TerminalKey;
   label: string;
-  emphasis?: 'danger' | 'accent';
+  emphasis?: 'danger' | 'accent' | 'success';
 }
+
+/** 待授权/待确认时在按键栏上方浮现的一键确认条（无须横向滚动即可触达）。 */
+const CONFIRM_KEYS: QuickKeyDef[] = [
+  { key: 'keyY', label: 'y', emphasis: 'success' },
+  { key: 'keyA', label: 'a', emphasis: 'accent' },
+  { key: 'keyN', label: 'n', emphasis: 'danger' },
+  { key: 'up', label: '↑' },
+  { key: 'down', label: '↓' },
+  { key: 'enter', label: '↵', emphasis: 'accent' },
+  { key: 'space', label: 'Space' },
+  { key: 'digit1', label: '1' },
+  { key: 'digit2', label: '2' },
+  { key: 'digit3', label: '3' },
+  { key: 'digit4', label: '4' },
+  { key: 'escape', label: 'Esc', emphasis: 'accent' },
+];
 
 const QUICK_KEYS: QuickKeyDef[] = [
   { key: 'escape', label: 'Esc', emphasis: 'accent' },
   { key: 'ctrlC', label: 'Ctrl+C', emphasis: 'danger' },
-  { key: 'tab', label: 'Tab' },
-  { key: 'shiftTab', label: '⇧Tab' },
   { key: 'up', label: '↑' },
   { key: 'down', label: '↓' },
+  { key: 'enter', label: '↵', emphasis: 'accent' },
+  { key: 'keyY', label: 'y', emphasis: 'success' },
+  { key: 'keyN', label: 'n', emphasis: 'danger' },
+  { key: 'keyA', label: 'a', emphasis: 'accent' },
+  { key: 'digit1', label: '1' },
+  { key: 'digit2', label: '2' },
+  { key: 'digit3', label: '3' },
+  { key: 'digit4', label: '4' },
+  { key: 'tab', label: 'Tab' },
+  { key: 'shiftTab', label: '⇧Tab' },
   { key: 'left', label: '←' },
   { key: 'right', label: '→' },
-  { key: 'enter', label: '↵', emphasis: 'accent' },
   { key: 'space', label: 'Space' },
   { key: 'backspace', label: '⌫' },
   { key: 'ctrlD', label: 'Ctrl+D' },
@@ -263,6 +286,17 @@ const QUICK_KEYS: QuickKeyDef[] = [
   { key: 'pageUp', label: 'PgUp' },
   { key: 'pageDown', label: 'PgDn' },
 ];
+
+function selectTerminalAttention(s: ReturnType<typeof useRelayStore.getState>): boolean {
+  const m = s.mirror;
+  if (!m || m.closed || s.desktopOnline === false) return false;
+  for (const project of s.projects) {
+    const pane = project.panes.find((p) => p.paneId === m.paneId);
+    if (!pane) continue;
+    return pane.status !== 'error' && pane.needsAttention === true;
+  }
+  return false;
+}
 
 const ScreenLines = memo(function ScreenLines({
   screen,
@@ -341,6 +375,7 @@ export const TerminalView = memo(function TerminalView() {
   const closed = useRelayStore((s) => s.mirror?.closed ?? false);
   const desktopOnline = useRelayStore((s) => s.desktopOnline);
   const linkDown = useRelayStore(selectLinkDown);
+  const needsAttention = useRelayStore(selectTerminalAttention);
 
   const [mode, setMode] = useState<TermRenderMode>(loadSavedMode);
   const [fontSize, setFontSize] = useState<number>(loadSavedFontSize);
@@ -498,6 +533,26 @@ export const TerminalView = memo(function TerminalView() {
           </button>
         )}
       </div>
+
+      {needsAttention && (
+        <div className="term-confirm-bar" aria-label={t('mirror.terminal.confirmBar')}>
+          <span className="term-confirm-tag">{t('mirror.terminal.confirmLabel')}</span>
+          {CONFIRM_KEYS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={`term-key-btn${item.emphasis ? ` is-${item.emphasis}` : ''}${
+                pressedKey === item.key ? ' is-flash' : ''
+              }`}
+              disabled={keysDisabled}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleQuickKey(item.key)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="term-keybar" aria-label={t('mirror.terminal.keybar')}>
         {QUICK_KEYS.map((item) => (

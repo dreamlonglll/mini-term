@@ -61,19 +61,27 @@ pub enum MirrorAgent {
     Omp,
     /// pi:行形态与 OMP 相同,但没有内建提问工具 → 不出提问卡片
     Pi,
-    /// Antigravity CLI:transcript_full.jsonl 一行一步;同 pi 不出提问卡片
-    /// (理由见 `MirrorParser::parse_agy_line`)
+    /// Antigravity CLI:transcript_full.jsonl 一行一步,支持 `ask_question` 提问卡片与顺序对账
     Agy,
 }
 
 /// 挂起中的 agent 提问:卡片已下发、尚未见到作答或打断。
-/// Claude/Codex/Grok/OMP 四家共用同一套挂起与作答对账。
+/// Claude/Codex/Grok/OMP/agy 五家共用同一套挂起与作答对账。
 struct PendingQuestion {
     /// 提问卡片消息的镜像 seq(移动端作答以此定位)
     seq: u64,
     question: ai_sessions::AiQuestion,
     /// 已点选作答的题数:TUI 逐题推进,只接受按顺序作答下一题
     answered_items: usize,
+}
+
+/// agy 专用:记录当前挂起中的 `ask_question` 与同一步并发工具的剩余未回执数。
+/// agy 的 `GENERIC` 结果步不带工具名和调用 id,靠它把随后的 `GENERIC` / `ERROR_MESSAGE`
+/// 对回挂起的提问卡片(没有挂起提问时继续走零解析快路径跳过 `GENERIC`)。
+struct AgyQuestionTurn {
+    tool_use_id: String,
+    max_question_num: usize,
+    other_tools: usize,
 }
 
 /// [`MirrorParser::answer_keys`] 的产物:注入 PTY 的按键序列 + 选中项文本。
@@ -97,8 +105,10 @@ pub struct MirrorParser {
     /// grok 专用:消息被拆成任意多个 chunk 行,要攒到边界才成一条。
     /// 其余两家一行即一条,该状态机不参与。
     grok: Option<ai_sessions::GrokUpdateParser>,
-    /// 挂起中的提问(Claude 专用)。换绑即随解析器整体重建,天然清空。
+    /// 挂起中的提问(五家共用)。换绑即随解析器整体重建,天然清空。
     pending: Vec<PendingQuestion>,
+    /// agy 专用:当前挂起中的 `ask_question` 对账槽。换绑随解析器重建清空。
+    agy_question_turn: Option<AgyQuestionTurn>,
     /// 工具活动里路径类目标的缩短口径(项目根之下 → 相对路径、家目录 → `~`):
     /// 手机窄屏上绝对路径一截就丢了文件名。哪些目标算路径由 mt-ai 按工具声明。
     tool_paths: ai_sessions::ToolPathScope,
@@ -114,6 +124,7 @@ impl MirrorParser {
             scanned: 0,
             grok: (agent == MirrorAgent::Grok).then(ai_sessions::GrokUpdateParser::new),
             pending: Vec::new(),
+            agy_question_turn: None,
             tool_paths: ai_sessions::ToolPathScope::new(project_root),
         }
     }
@@ -359,27 +370,96 @@ impl MirrorParser {
     }
 
     /// agy 行(一行一步):用户请求 / 模型正文与桌面历史同一口径
-    /// ([`ai_sessions::agy_message_from_step`]),同一步里的 `tool_calls` 随后各出一行
-    /// 工具活动;工具结果、系统注入、断流提示(`ERROR_MESSAGE`)都不出。
+    /// ([`ai_sessions::agy_message_from_step`]),同一步里的非提问 `tool_calls` 随后各出
+    /// 一行工具活动,`ask_question` 产出提问卡片并由随后的 `GENERIC` / `ERROR_MESSAGE`
+    /// 步按序对账。
     ///
-    /// **不出提问卡片**(与 pi 同口径),`ask_question` 只算一行工具活动:
-    /// - 结果步(`GENERIC`)不带工具名、也不带调用 id,只能按顺序对上一步的调用,
-    ///   作答正文是 `A1: Red` 这样的纯文本,结构化对账无从做起;
-    /// - 提问框的 TUI 按键序列(选项导航、多选、自由输入)没有实测过,注错按键
-    ///   比不给卡片更糟;
-    /// - 提问框弹出期间 agy 不发任何 hook,桌面端也点不亮「等你处理」,移动端出卡
-    ///   也提示不到人。
+    /// 无挂起提问时继续沿用 [`ai_sessions::agy_dialogue_step_from_line`] 预筛,跳过动辄几 MB
+    /// 的 `GENERIC` 工具输出;仅当 `agy_question_turn` 挂起时才解析随后的 `GENERIC` /
+    /// `ERROR_MESSAGE`,不拖慢换绑整份重放。
     fn parse_agy_line(&mut self, line: &str, out: &mut Vec<MirrorMessage>) {
-        // 只解析可能是对话的两种步:GENERIC 装着几 MB 的工具输出,换绑整份重放时不该
-        // 为它们付全量 JSON 解析
-        let Some(step) = ai_sessions::agy_dialogue_step_from_line(line) else {
-            return;
+        let step = if self.agy_question_turn.is_some()
+            && (line.contains("GENERIC") || line.contains("ERROR_MESSAGE"))
+        {
+            let Some(step) = ai_sessions::parse_agy_step(line) else {
+                return;
+            };
+            step
+        } else {
+            let Some(step) = ai_sessions::agy_dialogue_step_from_line(line) else {
+                return;
+            };
+            step
         };
-        if let Some(raw) = ai_sessions::agy_message_from_step(&step) {
-            out.push(self.next_text_message(raw));
+
+        match step.kind {
+            ai_sessions::AgyStepKind::Generic => {
+                if let Some(mut turn) = self.agy_question_turn.take() {
+                    if turn.other_tools == 0
+                        || ai_sessions::agy_looks_like_question_answer(&step, turn.max_question_num)
+                    {
+                        if let Some(answer) = ai_sessions::agy_question_answer_from_step(
+                            &step,
+                            &turn.tool_use_id,
+                            turn.max_question_num,
+                        ) {
+                            self.resolve_answer(&answer, out);
+                        }
+                    } else {
+                        turn.other_tools -= 1;
+                        self.agy_question_turn = Some(turn);
+                    }
+                }
+            }
+            ai_sessions::AgyStepKind::ErrorMessage => {
+                if let Some(turn) = self.agy_question_turn.take()
+                    && let Some(answer) = ai_sessions::agy_question_answer_from_step(
+                        &step,
+                        &turn.tool_use_id,
+                        turn.max_question_num,
+                    )
+                {
+                    self.resolve_answer(&answer, out);
+                }
+            }
+            ai_sessions::AgyStepKind::UserInput => {
+                if let Some(raw) = ai_sessions::agy_message_from_step(&step) {
+                    out.push(self.next_text_message(raw));
+                }
+                self.pending.clear();
+                self.agy_question_turn = None;
+            }
+            ai_sessions::AgyStepKind::PlannerResponse => {
+                // 新一轮模型调用到来时,上一轮尚未见到回执的挂起提问必已结束
+                self.pending.clear();
+                self.agy_question_turn = None;
+                if let Some(raw) = ai_sessions::agy_message_from_step(&step) {
+                    out.push(self.next_text_message(raw));
+                }
+                let calls = ai_sessions::agy_tool_calls_from_step(&step, &self.tool_paths);
+                self.push_tool_calls(calls, out);
+                if let Some(question) = ai_sessions::agy_question_from_step(&step) {
+                    let max_question_num = question
+                        .items
+                        .iter()
+                        .filter_map(|i| i.id.strip_prefix('q')?.parse::<usize>().ok())
+                        .max()
+                        .unwrap_or(question.items.len());
+                    let other_tools = step
+                        .tool_calls
+                        .iter()
+                        .filter(|c| !c.name.is_empty() && c.name != "ask_question")
+                        .count();
+                    self.agy_question_turn = Some(AgyQuestionTurn {
+                        tool_use_id: question.tool_use_id.clone(),
+                        max_question_num,
+                        other_tools,
+                    });
+                    self.push_question(question, out);
+                }
+            }
+            _ => {}
         }
-        let calls = ai_sessions::agy_tool_calls_from_step(&step, &self.tool_paths);
-        self.push_tool_calls(calls, out);
     }
 
     /// 作答对账:回执命中挂起提问 → 产出标记并只移除**该**提问。
@@ -446,12 +526,11 @@ impl MirrorParser {
         out: &mut Vec<MirrorMessage>,
     ) {
         let extra_label = match self.agent {
-            MirrorAgent::Claude => "Other",
+            MirrorAgent::Claude | MirrorAgent::Agy => "Other",
             MirrorAgent::Codex => "None of the above",
             MirrorAgent::Grok => "Type your answer here",
-            // pi / agy 不出提问卡片(见 `parse_pi_line` / `parse_agy_line`),走不到这里;
-            // 按 OMP 写只为穷尽
-            MirrorAgent::Omp | MirrorAgent::Pi | MirrorAgent::Agy => "Other (type your own)",
+            // pi 不出提问卡片(见 `parse_pi_line`),走不到这里;按 OMP 写只为穷尽
+            MirrorAgent::Omp | MirrorAgent::Pi => "Other (type your own)",
         };
         for item in &mut question.items {
             // OMP 在追加 Other 前按真实选项范围钳位 recommended。
@@ -516,6 +595,19 @@ impl MirrorParser {
         question_index: u32,
         option_index: u32,
     ) -> Option<AnswerKeys> {
+        self.answer_keys_with_cursor(seq, question_id, question_index, option_index, false)
+    }
+
+    /// 同 [`Self::answer_keys`],按目标终端当前 `DECCKM`（[`app_cursor`]）编码方向键序列
+    /// (`CSI [A/B` vs `SS3 OA/OB`)。
+    pub fn answer_keys_with_cursor(
+        &self,
+        seq: u64,
+        question_id: &str,
+        question_index: u32,
+        option_index: u32,
+        app_cursor: bool,
+    ) -> Option<AnswerKeys> {
         let pending = self
             .pending
             .iter()
@@ -541,13 +633,15 @@ impl MirrorParser {
             0
         };
         let target = option_index as usize;
+        let down = if app_cursor { "\x1bOB" } else { "\x1b[B" };
+        let up = if app_cursor { "\x1bOA" } else { "\x1b[A" };
         let mut keys = if is_grok_free_input {
             "z".to_string()
         } else {
             let mut keys = if target >= initial {
-                "\x1b[B".repeat(target - initial)
+                down.repeat(target - initial)
             } else {
-                "\x1b[A".repeat(initial - target)
+                up.repeat(initial - target)
             };
             keys.push('\r');
             keys
@@ -1728,11 +1822,11 @@ mod tests {
         assert!(msgs.iter().all(|m| m.kind.as_deref() != Some("question")));
     }
 
-    /// agy:行形态取自本机 agy 1.5.12 的真实 transcript(ask_question 一问一答 + 跑命令 +
-    /// 子代理回信 + Esc 打断,正文截短)。用户请求块、模型正文、工具活动按步序出;
-    /// 工具结果 / 系统注入 / 断流提示不出;ask_question 只出工具行、不出提问卡片。
+    /// agy:行形态取自本机 agy 1.5.12 ~ 1.5.22 的真实 transcript(ask_question 一问一答 +
+    /// 跑命令 + 子代理回信 + Esc 打断,正文截短)。用户请求块、模型正文、非提问工具活动按步序出;
+    /// `ask_question` 出提问卡片并由随后的 `GENERIC` 回执对账产出 `questionAnswered`。
     #[test]
-    fn parser_agy_text_and_tools_without_question_cards() {
+    fn parser_agy_text_tools_and_question_card_lifecycle() {
         let mut parser = MirrorParser::new(MirrorAgent::Agy, r"D:\ws");
         let data = [
             r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-19T13:55:42Z","content":"<USER_REQUEST>\nAsk me: red or blue?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-19T21:55:42+08:00.\n</ADDITIONAL_METADATA>"}"#,
@@ -1750,27 +1844,80 @@ mod tests {
             .iter()
             .map(|m| (m.source.as_str(), m.kind.as_deref(), m.content.as_str()))
             .collect();
-        assert_eq!(
-            summary,
-            [
-                ("desktop", None, "Ask me: red or blue?"),
-                (
-                    "assistant",
-                    Some("tool"),
-                    "ask_question Which color do you prefer?"
-                ),
-                ("assistant", None, "You selected **Red**."),
-                ("assistant", Some("tool"), "run_command echo perm-probe"),
-                ("assistant", Some("tool"), "read_file hello.txt"),
-                ("assistant", None, "1\n2\n3"),
-            ]
-        );
+        assert_eq!(summary.len(), 7, "{summary:?}");
+        assert_eq!(summary[0], ("desktop", None, "Ask me: red or blue?"));
+        assert_eq!(summary[1].0, "assistant");
+        assert_eq!(summary[1].1, Some("question"));
+        assert_eq!(msgs[1].question_id.as_deref(), Some("agy:1:0"));
+        assert_eq!(msgs[1].questions[0].options.len(), 3);
+        assert_eq!(msgs[1].questions[0].options[2].label, "Other");
+        assert_eq!(summary[2], ("desktop", Some("questionAnswered"), "Red"));
+        assert_eq!(msgs[2].ref_seq, Some(1));
+        assert_eq!(msgs[2].labels, vec!["Red".to_string()]);
+        assert_eq!(summary[3], ("assistant", None, "You selected **Red**."));
+        assert_eq!(summary[4], ("assistant", Some("tool"), "run_command echo perm-probe"));
+        assert_eq!(summary[5], ("assistant", Some("tool"), "read_file hello.txt"));
+        assert_eq!(summary[6], ("assistant", None, "1\n2\n3"));
         let seqs: Vec<u64> = msgs.iter().map(|m| m.seq).collect();
-        assert_eq!(seqs, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(seqs, [0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(msgs[0].timestamp, "2026-11-19T13:55:42Z");
-        assert_eq!(msgs[1].tool_name.as_deref(), Some("ask_question"));
-        assert!(msgs.iter().all(|m| m.kind.as_deref() != Some("question")));
-        assert!(parser.answer_keys(1, "", 0, 0).is_none(), "没有挂起提问");
+        assert!(parser.answer_keys(1, "agy:1:0", 0, 0).is_none(), "已作答后不再挂起");
+    }
+
+    /// agy 多题提问卡片:支持逐题 ↓×n + 回车(跟随 APP_CURSOR)、Other 兜底、多题 A1/A2 回执,
+    /// 以及并发工具结果不误消挂起、Esc 打断(ERROR_MESSAGE)落成中性「已处理」。
+    #[test]
+    fn parser_agy_question_answer_keys_parallel_tools_and_interrupt() {
+        let mut parser = MirrorParser::new(MirrorAgent::Agy, r"D:\ws");
+        let plan = r#"{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t1","tool_calls":[{"name":"read_file","args":{"Path":"D:\\ws\\a.rs"}},{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["(Recommended) 方案一","方案二"],"question":"Q1?"},{"is_multi_select":false,"options":["A","B"],"question":"Q2?"}]}}]}"#;
+        let msgs = parser.feed(format!("{plan}\n").as_bytes());
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert_eq!(msgs[0].kind.as_deref(), Some("tool"));
+        assert_eq!(msgs[1].kind.as_deref(), Some("question"));
+        assert_eq!(msgs[1].question_id.as_deref(), Some("agy:10:1"));
+        assert_eq!(msgs[1].questions.len(), 2);
+        assert_eq!(msgs[1].questions[0].options[2].label, "Other");
+
+        // 并行 read_file 先回执:不该误消 ask_question 的挂起
+        let other_result = r#"{"step_index":11,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"t2","content":"Created At: t2\nShowing lines 1-3"}"#;
+        assert!(parser.feed(format!("{other_result}\n").as_bytes()).is_empty());
+
+        // 题 0:普通模式与 APP_CURSOR 模式分别编码 CSI / SS3,最后一题无多余 Submit CR
+        let k0 = parser.answer_keys(1, "agy:10:1", 0, 1).unwrap();
+        assert_eq!(k0.keys, "\x1b[B\r");
+        assert_eq!(k0.label, "方案二");
+        let k0_ss3 = parser
+            .answer_keys_with_cursor(1, "agy:10:1", 0, 1, true)
+            .unwrap();
+        assert_eq!(k0_ss3.keys, "\x1bOB\r");
+        parser.mark_answered(1);
+
+        let k1 = parser.answer_keys(1, "agy:10:1", 1, 2).unwrap();
+        assert_eq!(k1.keys, "\x1b[B\x1b[B\r");
+        assert_eq!(k1.label, "Other");
+        parser.mark_answered(1);
+
+        // 真正作答回执到来
+        let answered = r#"{"step_index":12,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"t3","content":"Created At: t3\nCompleted At: t3\nA1: 方案二\nA2: 自定义"}"#;
+        let marks = parser.feed(format!("{answered}\n").as_bytes());
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].kind.as_deref(), Some("questionAnswered"));
+        assert_eq!(marks[0].ref_seq, Some(1));
+        assert_eq!(marks[0].labels, vec!["方案二".to_string(), "自定义".to_string()]);
+        assert!(parser.answer_keys(1, "agy:10:1", 0, 0).is_none());
+
+        // 第二轮提问遭 Esc 打断(ERROR_MESSAGE)→ 落成中性「已处理」(labels 为空)
+        let plan2 = r#"{"step_index":20,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t4","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["Yes","No"],"question":"Continue?"}]}}]}"#;
+        let q2 = parser.feed(format!("{plan2}\n").as_bytes());
+        assert_eq!(q2.len(), 1);
+        assert_eq!(q2[0].seq, 3);
+        let abort = r#"{"step_index":21,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"t5","error":"The stream was interrupted.","content":"Error: The stream was interrupted."}"#;
+        let marks2 = parser.feed(format!("{abort}\n").as_bytes());
+        assert_eq!(marks2.len(), 1, "{marks2:?}");
+        assert_eq!(marks2[0].kind.as_deref(), Some("questionAnswered"));
+        assert_eq!(marks2[0].ref_seq, Some(3));
+        assert!(marks2[0].labels.is_empty());
+        assert!(parser.answer_keys(3, "agy:20:0", 0, 0).is_none());
     }
 
     /// agy 按 hook 身份定位:id 过不了白名单不碰盘;本机没有的会话不绑(空镜像)。

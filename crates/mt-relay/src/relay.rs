@@ -2167,14 +2167,24 @@ fn try_answer_question(
     };
     manager.pump_mirror(pane_id, &messages, &runtime);
 
+    let app_cursor = manager
+        .pane_ptys
+        .lock()
+        .get(pane_id)
+        .copied()
+        .is_some_and(|pty_id| manager.host.app_cursor_mode(pty_id));
+
     let mut slot = runtime.lock();
     let Some(rt) = slot.as_mut() else {
         return Err(CommandFailReason::QuestionNotPending);
     };
-    let Some(answer) = rt
-        .parser
-        .answer_keys(seq, question_id, question_index, option_index)
-    else {
+    let Some(answer) = rt.parser.answer_keys_with_cursor(
+        seq,
+        question_id,
+        question_index,
+        option_index,
+        app_cursor,
+    ) else {
         return Err(CommandFailReason::QuestionNotPending);
     };
     let Some(pty_id) = manager.pane_ptys.lock().get(pane_id).copied() else {
@@ -4907,5 +4917,116 @@ mod tests {
                 other => panic!("unexpected message: {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn agy_answer_question_respects_app_cursor_and_confirm_keys_write_raw() {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-relay-agy-answer-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("transcript_full.jsonl");
+        let ask_line = r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T02:09:14Z","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["Red","Blue"],"question":"Color?"}]}}]}"#;
+        std::fs::write(&transcript, format!("{ask_line}\n")).unwrap();
+
+        let host = Arc::new(TerminalAssistTestHost::default());
+        *host.app_cursor.lock() = true;
+        let manager = Arc::new(MobileRelayManager::new(
+            host.clone(),
+            Arc::new(NoopRelayHost),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *manager.outbound.lock() = Some(tx);
+        manager.update_sessions(vec![SyncProject {
+            project_id: "p".into(),
+            name: "p".into(),
+            path: dir.to_string_lossy().into_owned(),
+            ssh_connection_id: None,
+            group_path: vec![],
+            panes: vec![SyncPane {
+                pane_id: "pane-agy".into(),
+                title: "agy".into(),
+                status: "ai-idle".into(),
+                pty_id: Some(99),
+                needs_attention: true,
+            }],
+        }]);
+        let _ = rx.try_recv();
+
+        // 手动挂一个已绑定 agy transcript 的镜像订阅
+        let mut parser = MirrorParser::new(MirrorAgent::Agy, &dir.to_string_lossy());
+        let (msgs, cursor) = mirror::parse_whole_file(&transcript, &mut parser).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].kind.as_deref(), Some("question"));
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        manager.mirror_subs.lock().insert(
+            "pane-agy".into(),
+            MirrorSub {
+                cancel_tx,
+                messages: Arc::new(Mutex::new(msgs)),
+                runtime: Arc::new(Mutex::new(Some(MirrorRuntime {
+                    parser,
+                    path: transcript.clone(),
+                    cursor,
+                }))),
+            },
+        );
+
+        // 1. 点选作答遵循 app_cursor=true → SS3 向下 + 回车
+        handle_answer_question(
+            &manager,
+            "pane-agy".into(),
+            "ans-1".into(),
+            0,
+            "agy:5:0".into(),
+            0,
+            1,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            DesktopToRelay::CommandReceipt {
+                pane_id: "pane-agy".into(),
+                command_id: "ans-1".into(),
+                ok: true,
+                reason: None,
+            }
+        );
+
+        // 2. 授权确认单键(y / a / n / 1)走 write_terminal_key 裸字符写入,不包 bracketed paste、不追 CR
+        handle_send_terminal_key(&manager, "pane-agy".into(), "k-y".into(), TerminalKey::KeyY);
+        handle_send_terminal_key(&manager, "pane-agy".into(), "k-a".into(), TerminalKey::KeyA);
+        handle_send_terminal_key(&manager, "pane-agy".into(), "k-n".into(), TerminalKey::KeyN);
+        handle_send_terminal_key(
+            &manager,
+            "pane-agy".into(),
+            "k-1".into(),
+            TerminalKey::Digit1,
+        );
+
+        assert_eq!(
+            *host.writes.lock(),
+            vec![
+                (99, "\x1bOB\r".into()),
+                (99, "y".into()),
+                (99, "a".into()),
+                (99, "n".into()),
+                (99, "1".into()),
+            ]
+        );
+        assert_eq!(
+            *host.key_writes.lock(),
+            vec![
+                (99, "y".into()),
+                (99, "a".into()),
+                (99, "n".into()),
+                (99, "1".into()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

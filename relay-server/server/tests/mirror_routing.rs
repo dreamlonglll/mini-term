@@ -486,23 +486,29 @@ async fn terminal_view_and_input_assist_route_and_clean_up_on_disconnect() {
     ));
 
     // 发送应急特殊按键 → 转发给桌面端
-    send_json(
-        &mut mobile,
-        &MobileToRelay::SendTerminalKey {
-            pane_id: "pane-1".into(),
-            command_id: "key-1".into(),
-            key: TerminalKey::Escape,
-        },
-    )
-    .await;
-    assert_eq!(
-        recv_json::<RelayToDesktop>(&mut desktop).await,
-        Some(RelayToDesktop::SendTerminalKey {
-            pane_id: "pane-1".into(),
-            command_id: "key-1".into(),
-            key: TerminalKey::Escape,
-        })
-    );
+    for (cmd_id, key) in [
+        ("key-1", TerminalKey::Escape),
+        ("key-2", TerminalKey::KeyY),
+        ("key-3", TerminalKey::Digit1),
+    ] {
+        send_json(
+            &mut mobile,
+            &MobileToRelay::SendTerminalKey {
+                pane_id: "pane-1".into(),
+                command_id: cmd_id.into(),
+                key,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_json::<RelayToDesktop>(&mut desktop).await,
+            Some(RelayToDesktop::SendTerminalKey {
+                pane_id: "pane-1".into(),
+                command_id: cmd_id.into(),
+                key,
+            })
+        );
+    }
 
     // @ 文件请求 / / 技能请求端到端转发
     send_json(

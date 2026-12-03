@@ -91,6 +91,13 @@ pub fn encode_terminal_key(key: TerminalKey, app_cursor: bool) -> &'static str {
         }
         TerminalKey::PageUp => "\x1b[5~",
         TerminalKey::PageDown => "\x1b[6~",
+        TerminalKey::KeyY => "y",
+        TerminalKey::KeyN => "n",
+        TerminalKey::KeyA => "a",
+        TerminalKey::Digit1 => "1",
+        TerminalKey::Digit2 => "2",
+        TerminalKey::Digit3 => "3",
+        TerminalKey::Digit4 => "4",
     }
 }
 
@@ -587,6 +594,13 @@ mod tests {
         assert_eq!(encode_terminal_key(TerminalKey::Down, true), "\x1bOB");
         assert_eq!(encode_terminal_key(TerminalKey::Home, false), "\x1b[H");
         assert_eq!(encode_terminal_key(TerminalKey::Home, true), "\x1bOH");
+        assert_eq!(encode_terminal_key(TerminalKey::KeyY, false), "y");
+        assert_eq!(encode_terminal_key(TerminalKey::KeyN, true), "n");
+        assert_eq!(encode_terminal_key(TerminalKey::KeyA, false), "a");
+        assert_eq!(encode_terminal_key(TerminalKey::Digit1, false), "1");
+        assert_eq!(encode_terminal_key(TerminalKey::Digit2, false), "2");
+        assert_eq!(encode_terminal_key(TerminalKey::Digit3, false), "3");
+        assert_eq!(encode_terminal_key(TerminalKey::Digit4, true), "4");
     }
 
     #[test]

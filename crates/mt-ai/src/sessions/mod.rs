@@ -23,10 +23,11 @@ mod tool_path;
 
 pub use agy::{
     AGY_INDEX_SNAPSHOT_MAX_BYTES, AgyConversation, AgyStep, AgyStepKind, AgyToolCall,
-    agy_app_data_dir, agy_config_dir, agy_summaries_db_path_in, agy_tool_result_text,
-    agy_transcript_path_in, agy_user_request_text, file_uri_to_path, find_agy_transcript,
-    normalize_db_time, parse_agy_step, parse_workspace_uris, read_agy_conversations,
-    read_agy_conversations_from, read_agy_conversations_from_snapshot,
+    agy_app_data_dir, agy_config_dir, agy_looks_like_question_answer,
+    agy_question_answer_from_step, agy_question_from_line, agy_question_from_step,
+    agy_summaries_db_path_in, agy_tool_result_text, agy_transcript_path_in, agy_user_request_text,
+    file_uri_to_path, find_agy_transcript, normalize_db_time, parse_agy_step, parse_workspace_uris,
+    read_agy_conversations, read_agy_conversations_from, read_agy_conversations_from_snapshot,
     read_agy_conversations_via_snapshot, read_agy_transcript,
 };
 pub use agy_history::{

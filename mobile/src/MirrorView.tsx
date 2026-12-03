@@ -63,7 +63,15 @@ function selectActivity(
  * 尾部状态行。按状态换 key 重新挂载,每次切换都自下而上滑入——方向性位移,
  * 不做从透明起播的淡入(深色背景上读起来像闪烁)。
  */
-const ActivityIndicator = memo(function ActivityIndicator({ kind }: { kind: Indicator }) {
+const ActivityIndicator = memo(function ActivityIndicator({
+  kind,
+  canOpenTerminal = false,
+  onOpenTerminal,
+}: {
+  kind: Indicator;
+  canOpenTerminal?: boolean;
+  onOpenTerminal?: () => void;
+}) {
   const t = useT();
   if (kind === 'working') {
     return (
@@ -95,6 +103,11 @@ const ActivityIndicator = memo(function ActivityIndicator({ kind }: { kind: Indi
         <span className="activity-title">{t('mirror.activity.attention')}</span>
         <span className="activity-hint">{t('mirror.activity.attentionHint')}</span>
       </span>
+      {canOpenTerminal && onOpenTerminal && (
+        <button type="button" className="activity-action" onClick={onOpenTerminal}>
+          {t('mirror.activity.openTerminal')}
+        </button>
+      )}
     </div>
   );
 });
@@ -815,7 +828,14 @@ export function MirrorView() {
               onUserResize={syncStick}
             />
           )}
-          {indicator && <ActivityIndicator key={indicator} kind={indicator} />}
+          {indicator && (
+            <ActivityIndicator
+              key={indicator}
+              kind={indicator}
+              canOpenTerminal={supportsTerminalView && !closed}
+              onOpenTerminal={() => setMirrorViewMode('terminal')}
+            />
+          )}
         </div>
       )}
 

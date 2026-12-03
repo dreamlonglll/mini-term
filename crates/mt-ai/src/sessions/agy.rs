@@ -48,6 +48,7 @@
 //! `input_tokens` **不含**缓存命中部分(`cache_read_tokens` 另计),`output_tokens`
 //! **已含**思考 token。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -58,6 +59,7 @@ use mt_core::path_key::{posix_ci_eq_key, windows_eq_key};
 use serde_json::Value;
 
 use super::grok::percent_decode;
+use super::{AiQuestion, AiQuestionAnswer, AiQuestionItem, AiQuestionOption};
 
 /// 索引库里 CLI 会话的 `app_data_dir` 取值
 const CLI_APP_DATA_DIR: &str = "antigravity-cli";
@@ -595,6 +597,199 @@ pub fn agy_tool_result_text(content: &str) -> String {
     lines.collect::<Vec<_>>().join("\n").trim_end().to_string()
 }
 
+// ─── Agent 提问(`ask_question`)与作答对账 ────────────────────────
+//
+// 对照本机 agy 1.5.12 ~ 1.5.22 实测:
+// - 提问落在 `PLANNER_RESPONSE.tool_calls[]`(name = "ask_question",与模型流式结束
+//   同步落盘,不等用户答完),`args.questions[]` 每题含 `question`、`options`
+//   (纯字符串数组,UI 自动加编号并在尾部补 `Other`)、`is_multi_select`。
+// - 作答落在随后的 `GENERIC` 步,`content` 去掉时间戳头后按 `A1: <答案>\nA2: <答案>`
+//   逐题给出;Esc 打断会落 `ERROR_MESSAGE` 步,取消/报错的 `GENERIC` 不含 `A1:`。
+
+/// 从已解析的 agy `PLANNER_RESPONSE` 步中提取 `ask_question` 提问。
+///
+/// agy 工具调用不带 `tool_use_id`,以 `agy:{step_index}:{call_idx}` 合成稳定身份;
+/// 每题以 `q{1..=N}` 为 `id`,与 [`agy_question_answer_from_step`] 解析的 `A{1..=N}:` 对账。
+pub fn agy_question_from_step(step: &AgyStep) -> Option<AiQuestion> {
+    if step.kind != AgyStepKind::PlannerResponse {
+        return None;
+    }
+    let timestamp = step.created_at.clone().unwrap_or_default();
+    for (call_idx, call) in step.tool_calls.iter().enumerate() {
+        if call.name != "ask_question" {
+            continue;
+        }
+        let Some(raw_questions) = call.args.get("questions").and_then(Value::as_array) else {
+            continue;
+        };
+        let items: Vec<AiQuestionItem> = raw_questions
+            .iter()
+            .enumerate()
+            .filter_map(|(raw_idx, q)| parse_agy_question_item(raw_idx, q))
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        return Some(AiQuestion {
+            tool_use_id: format!("agy:{}:{call_idx}", step.step_index),
+            items,
+            timestamp,
+        });
+    }
+    None
+}
+
+/// 解析 agy transcript 的一行为 `ask_question` 提问(便捷封装)。
+pub fn agy_question_from_line(line: &str) -> Option<AiQuestion> {
+    if !line.contains("\"ask_question\"") {
+        return None;
+    }
+    let step = parse_agy_step(line)?;
+    agy_question_from_step(&step)
+}
+
+fn parse_agy_question_item(raw_idx: usize, q: &Value) -> Option<AiQuestionItem> {
+    let question = q.get("question")?.as_str()?.trim();
+    if question.is_empty() {
+        return None;
+    }
+    let options: Vec<AiQuestionOption> = q
+        .get("options")?
+        .as_array()?
+        .iter()
+        .filter_map(|opt| match opt {
+            Value::String(s) => {
+                let label = s.trim();
+                (!label.is_empty()).then(|| AiQuestionOption {
+                    label: label.to_string(),
+                    description: String::new(),
+                })
+            }
+            Value::Object(obj) => {
+                let label = obj.get("label")?.as_str()?.trim();
+                (!label.is_empty()).then(|| AiQuestionOption {
+                    label: label.to_string(),
+                    description: obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    if options.is_empty() {
+        return None;
+    }
+    let multi_select = q
+        .get("is_multi_select")
+        .or_else(|| q.get("multiSelect"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(AiQuestionItem {
+        question: question.to_string(),
+        header: q
+            .get("header")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        id: format!("q{}", raw_idx + 1),
+        options,
+        multi_select,
+        recommended_index: None,
+    })
+}
+
+/// 判断一条 `GENERIC` 步的正文是否呈现 `ask_question` 的 `A1: ...` 作答形态
+/// (用于同一步 `PLANNER_RESPONSE` 并发多个工具时区分 `ask_question` 回执与别家工具结果)。
+pub fn agy_looks_like_question_answer(step: &AgyStep, max_question_num: usize) -> bool {
+    if step.kind != AgyStepKind::Generic || max_question_num == 0 {
+        return false;
+    }
+    let body = step.tool_result_text().unwrap_or_default();
+    !parse_agy_answer_lines(&body, max_question_num).is_empty()
+}
+
+/// 将挂起中 `ask_question` 对应的结果步(`GENERIC`)或打断步(`ERROR_MESSAGE`)解析为
+/// [`AiQuestionAnswer`]。
+///
+/// - `ERROR_MESSAGE` / `GENERIC(status=ERROR)` / 含 `error` 字段 / 抽不出任何 `A<n>:`
+///   回答(例如用户取消):`is_error = true`、`answers` 为空,移动端显示中性的「已处理」;
+/// - 正常作答:按 `q1` / `q2` … 写入 `answers`,与 [`agy_question_from_step`] 的 `item.id` 对账。
+pub fn agy_question_answer_from_step(
+    step: &AgyStep,
+    tool_use_id: &str,
+    max_question_num: usize,
+) -> Option<AiQuestionAnswer> {
+    let timestamp = step.created_at.clone().unwrap_or_default();
+    match step.kind {
+        AgyStepKind::ErrorMessage => Some(AiQuestionAnswer {
+            tool_use_ids: vec![tool_use_id.to_string()],
+            answers: HashMap::new(),
+            is_error: true,
+            timestamp,
+        }),
+        AgyStepKind::Generic => {
+            let body = step.tool_result_text().unwrap_or_default();
+            let answers = parse_agy_answer_lines(&body, max_question_num);
+            let has_error = step.status.eq_ignore_ascii_case("ERROR")
+                || step.error.as_deref().is_some_and(|e| !e.trim().is_empty());
+            let is_error = has_error || answers.is_empty();
+            Some(AiQuestionAnswer {
+                tool_use_ids: vec![tool_use_id.to_string()],
+                answers: if is_error { HashMap::new() } else { answers },
+                is_error,
+                timestamp,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 解析 `A1: <值>\nA2: <值>` 块(支持多行自定义回答),返回 `q{k} -> [值]`。
+fn parse_agy_answer_lines(body: &str, max_question_num: usize) -> HashMap<String, Vec<String>> {
+    let mut raw: Vec<(usize, String)> = Vec::new();
+    for line in body.lines() {
+        if let Some((num, rest)) = parse_agy_answer_header(line, max_question_num) {
+            raw.push((num, rest.to_string()));
+        } else if let Some((_, cur)) = raw.last_mut() {
+            cur.push('\n');
+            cur.push_str(line);
+        }
+    }
+    let mut answers = HashMap::new();
+    for (num, text) in raw {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            answers.insert(format!("q{num}"), vec![trimmed.to_string()]);
+        }
+    }
+    answers
+}
+
+/// 识别 `A<k>: <rest>` 或 `A<k>:` 行首(`1 <= k <= max_question_num`)。
+fn parse_agy_answer_header(line: &str, max_question_num: usize) -> Option<(usize, &str)> {
+    let rest = line.strip_prefix('A')?;
+    let colon = rest.find(':')?;
+    let digits = &rest[..colon];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: usize = digits.parse().ok()?;
+    if num == 0 || num > max_question_num {
+        return None;
+    }
+    let after = &rest[colon + 1..];
+    if after.is_empty() {
+        Some((num, ""))
+    } else {
+        after.strip_prefix(' ').map(|v| (num, v))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,5 +1102,56 @@ mod tests {
 
         drop(writer);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 解析_agy_提问与单题多题作答回执() {
+        let ask_line = r#"{"step_index":100,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T02:09:14Z","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["(Recommended) 方案一","方案二"],"question":"范围怎么定？"},{"is_multi_select":true,"options":["甲","乙"],"question":"选哪些？"}]}}]}"#;
+        let q = agy_question_from_line(ask_line).expect("应解析出 agy 提问");
+        assert_eq!(q.tool_use_id, "agy:100:0");
+        assert_eq!(q.timestamp, "2026-12-03T02:09:14Z");
+        assert_eq!(q.items.len(), 2);
+        assert_eq!(q.items[0].id, "q1");
+        assert_eq!(q.items[0].question, "范围怎么定？");
+        assert!(!q.items[0].multi_select);
+        assert_eq!(q.items[0].options.len(), 2);
+        assert_eq!(q.items[0].options[0].label, "(Recommended) 方案一");
+        assert_eq!(q.items[1].id, "q2");
+        assert!(q.items[1].multi_select);
+
+        // 正常多题回执(含多行自定义回答)
+        let answer_step = parse_agy_step(
+            r#"{"step_index":101,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-03T02:10:49Z","content":"Created At: 2026-12-03T10:09:35+08:00\nCompleted At: 2026-12-03T10:10:49+08:00\nA1: (Recommended) 方案一\n补充说明\nA2: 甲, 乙"}"#,
+        )
+        .unwrap();
+        assert!(agy_looks_like_question_answer(&answer_step, 2));
+        let ans = agy_question_answer_from_step(&answer_step, "agy:100:0", 2).unwrap();
+        assert!(!ans.is_error);
+        assert_eq!(ans.tool_use_ids, vec!["agy:100:0".to_string()]);
+        assert_eq!(
+            ans.answers.get("q1"),
+            Some(&vec!["(Recommended) 方案一\n补充说明".to_string()])
+        );
+        assert_eq!(ans.answers.get("q2"), Some(&vec!["甲, 乙".to_string()]));
+
+        // 取消/无 A1 回答的 GENERIC 落成 is_error = true
+        let cancelled = parse_agy_step(
+            r#"{"step_index":102,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"t","content":"Created At: t\nUser cancelled"}"#,
+        )
+        .unwrap();
+        assert!(!agy_looks_like_question_answer(&cancelled, 2));
+        let ans_cancel = agy_question_answer_from_step(&cancelled, "agy:100:0", 2).unwrap();
+        assert!(ans_cancel.is_error);
+        assert!(ans_cancel.answers.is_empty());
+
+        // ERROR_MESSAGE(Esc 打断)落成 is_error = true
+        let abort_step = parse_agy_step(ABORT).unwrap();
+        let ans_abort = agy_question_answer_from_step(&abort_step, "agy:100:0", 2).unwrap();
+        assert!(ans_abort.is_error);
+        assert!(ans_abort.answers.is_empty());
+
+        // 空选项的 ask_question 不出卡
+        let empty = r#"{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"q","options":[]}]}}]}"#;
+        assert!(agy_question_from_line(empty).is_none());
     }
 }

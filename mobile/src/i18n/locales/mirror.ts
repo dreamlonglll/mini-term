@@ -17,12 +17,15 @@ export const mirror = {
       handled: "已处理",
       expired: "该提问已在桌面端处理",
       multiSelectHint: "多选题请回桌面终端作答",
+      multiSelectTerminalHint: "多选题请切到终端视图作答",
+      openTerminal: "去终端作答",
     },
     interrupted: "已打断",
     activity: {
       working: "AI 工作中",
       attention: "等你处理",
       attentionHint: "AI 正在等待授权或确认",
+      openTerminal: "去终端处理",
       answerQuestion: "AI 在等你作答上方的提问",
     },
     tools: {
@@ -70,6 +73,8 @@ export const mirror = {
       fontLarger: "放大终端字号",
       jumpBottom: "回到底部",
       keybar: "终端应急按键",
+      confirmBar: "授权与选择快捷操作",
+      confirmLabel: "待处理",
     },
     assist: {
       filesTitle: "引用项目文件",
@@ -135,12 +140,15 @@ export const mirror = {
       handled: "Handled",
       expired: "This question was handled on the desktop",
       multiSelectHint: "Multi-select questions must be answered in the desktop terminal",
+      multiSelectTerminalHint: "Answer multi-select questions in Terminal view",
+      openTerminal: "Open terminal",
     },
     interrupted: "Interrupted",
     activity: {
       working: "AI is working",
       attention: "Needs your input",
       attentionHint: "The AI is waiting for approval or confirmation",
+      openTerminal: "Open terminal",
       answerQuestion: "The AI is waiting for your answer above",
     },
     tools: {
@@ -188,6 +196,8 @@ export const mirror = {
       fontLarger: "Increase terminal font size",
       jumpBottom: "Jump to bottom",
       keybar: "Terminal quick keys",
+      confirmBar: "Approval & choice shortcuts",
+      confirmLabel: "Action needed",
     },
     assist: {
       filesTitle: "Reference project file",

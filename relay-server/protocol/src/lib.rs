@@ -227,6 +227,13 @@ pub enum TerminalKey {
     End,
     PageUp,
     PageDown,
+    KeyY,
+    KeyN,
+    KeyA,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
 }
 
 /// 移动端 `@` 文件补全返回的一条项目内相对路径（绝不携带文件内容）。
@@ -1803,6 +1810,28 @@ mod tests {
             "{json}"
         );
         assert_eq!(serde_json::from_str::<MobileToRelay>(&json).unwrap(), key);
+
+        for (variant, wire) in [
+            (TerminalKey::KeyY, "keyY"),
+            (TerminalKey::KeyN, "keyN"),
+            (TerminalKey::KeyA, "keyA"),
+            (TerminalKey::Digit1, "digit1"),
+            (TerminalKey::Digit2, "digit2"),
+            (TerminalKey::Digit3, "digit3"),
+            (TerminalKey::Digit4, "digit4"),
+        ] {
+            let msg = MobileToRelay::SendTerminalKey {
+                pane_id: "pane-1".into(),
+                command_id: "k-confirm".into(),
+                key: variant,
+            };
+            let s = serde_json::to_string(&msg).unwrap();
+            assert!(
+                s.contains(&format!(r#""key":"{wire}""#)),
+                "expected {wire} in {s}"
+            );
+            assert_eq!(serde_json::from_str::<MobileToRelay>(&s).unwrap(), msg);
+        }
 
         let screen = DesktopToRelay::TerminalScreen {
             pane_id: "pane-1".into(),
