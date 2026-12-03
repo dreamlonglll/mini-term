@@ -876,7 +876,11 @@ mod tests {
         // 打断 / 停摆 / 待确认都不是完成
         for cause in ["Interrupt", "Stall", "PermissionRequest", "Quiet"] {
             tracker.apply(
-                &transition(PaneStatus::AiIdle, PaneStatus::AiWorking, Some("UserPromptSubmit")),
+                &transition(
+                    PaneStatus::AiIdle,
+                    PaneStatus::AiWorking,
+                    Some("UserPromptSubmit"),
+                ),
                 &off,
             );
             tracker.apply(
@@ -895,14 +899,21 @@ mod tests {
 
         // 重新开工 / PTY 死掉都不清计数(单调)
         tracker.apply(
-            &transition(PaneStatus::AiIdle, PaneStatus::AiWorking, Some("UserPromptSubmit")),
+            &transition(
+                PaneStatus::AiIdle,
+                PaneStatus::AiWorking,
+                Some("UserPromptSubmit"),
+            ),
             &off,
         );
         tracker.forget("pane-1");
         assert_eq!(tracker.completion_count("pane-1"), 2);
 
         // 降级路径(无成因)的下降沿同样计数
-        tracker.apply(&transition(PaneStatus::AiWorking, PaneStatus::AiIdle, None), &off);
+        tracker.apply(
+            &transition(PaneStatus::AiWorking, PaneStatus::AiIdle, None),
+            &off,
+        );
         assert_eq!(tracker.completion_count("pane-1"), 3);
 
         // pane 关掉才撤
@@ -919,7 +930,11 @@ mod tests {
             &prefs(),
         );
         tracker.apply(
-            &transition(PaneStatus::AiIdle, PaneStatus::AiWorking, Some("UserPromptSubmit")),
+            &transition(
+                PaneStatus::AiIdle,
+                PaneStatus::AiWorking,
+                Some("UserPromptSubmit"),
+            ),
             &prefs(),
         );
         assert!(tracker.order().is_empty());

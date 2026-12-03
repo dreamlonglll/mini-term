@@ -59,7 +59,11 @@ impl PaneAlertTracker {
 
     /// 吃进合并后的**完整**项目列表（快照直接是它，增量是合并之后的 `projects`），
     /// 返回这一次新出现的告警。`from_snapshot` = 这次变化来自全量快照。
-    pub fn observe(&mut self, projects: &[MobileProject], from_snapshot: bool) -> Vec<DetectedAlert> {
+    pub fn observe(
+        &mut self,
+        projects: &[MobileProject],
+        from_snapshot: bool,
+    ) -> Vec<DetectedAlert> {
         if !self.primed {
             if from_snapshot {
                 self.primed = true;
@@ -183,13 +187,19 @@ mod tests {
         t.observe(&projects(vec![pane("a", "ai-working", false, 1)]), true);
 
         let got = t.observe(&projects(vec![pane("a", "ai-idle", false, 2)]), false);
-        assert_eq!(kinds(&got), vec![("a".into(), PaneAlertKind::Completion, false)]);
+        assert_eq!(
+            kinds(&got),
+            vec![("a".into(), PaneAlertKind::Completion, false)]
+        );
         assert_eq!(got[0].project_name, "api");
         assert_eq!(got[0].pane_title, "t-a");
 
         // 黄灯亮起
         let got = t.observe(&projects(vec![pane("a", "ai-working", true, 2)]), false);
-        assert_eq!(kinds(&got), vec![("a".into(), PaneAlertKind::Attention, false)]);
+        assert_eq!(
+            kinds(&got),
+            vec![("a".into(), PaneAlertKind::Attention, false)]
+        );
         // 黄灯一直亮着不重复报
         assert!(t
             .observe(&projects(vec![pane("a", "ai-working", true, 2)]), false)
@@ -197,7 +207,10 @@ mod tests {
         // 灭了再亮，再报一次
         t.observe(&projects(vec![pane("a", "ai-working", false, 2)]), false);
         let got = t.observe(&projects(vec![pane("a", "ai-working", true, 2)]), false);
-        assert_eq!(kinds(&got), vec![("a".into(), PaneAlertKind::Attention, false)]);
+        assert_eq!(
+            kinds(&got),
+            vec![("a".into(), PaneAlertKind::Attention, false)]
+        );
     }
 
     #[test]
@@ -216,18 +229,27 @@ mod tests {
         t.observe(&projects(vec![pane("a", "ai-working", true, 1)]), true);
         // 上一回合的黄灯还亮着（记账为亮），这一回合完成后马上又提问：计数变大 + 黄灯亮
         let got = t.observe(&projects(vec![pane("a", "ai-idle", true, 2)]), false);
-        assert_eq!(kinds(&got), vec![("a".into(), PaneAlertKind::Attention, false)]);
+        assert_eq!(
+            kinds(&got),
+            vec![("a".into(), PaneAlertKind::Attention, false)]
+        );
     }
 
     #[test]
     fn 重连快照补报断线期间的完成并标记补报() {
         let mut t = PaneAlertTracker::default();
         t.observe(
-            &projects(vec![pane("a", "ai-working", false, 1), pane("b", "ai-working", false, 0)]),
+            &projects(vec![
+                pane("a", "ai-working", false, 1),
+                pane("b", "ai-working", false, 0),
+            ]),
             true,
         );
         let got = t.observe(
-            &projects(vec![pane("a", "ai-idle", false, 2), pane("b", "ai-working", true, 0)]),
+            &projects(vec![
+                pane("a", "ai-idle", false, 2),
+                pane("b", "ai-working", true, 0),
+            ]),
             true,
         );
         assert_eq!(
@@ -249,10 +271,16 @@ mod tests {
             .is_empty());
         // 断线期间新开并已完成过一次的会话：报完成
         let got = t.observe(
-            &projects(vec![pane("n", "ai-working", false, 0), pane("m", "ai-idle", false, 1)]),
+            &projects(vec![
+                pane("n", "ai-working", false, 0),
+                pane("m", "ai-idle", false, 1),
+            ]),
             true,
         );
-        assert_eq!(kinds(&got), vec![("m".into(), PaneAlertKind::Completion, true)]);
+        assert_eq!(
+            kinds(&got),
+            vec![("m".into(), PaneAlertKind::Completion, true)]
+        );
     }
 
     #[test]
@@ -263,7 +291,10 @@ mod tests {
         assert!(t.observe(&projects(vec![]), false).is_empty());
         // 同一个 pane 重开 AI：计数没变不报完成；黄灯亮起要报
         let got = t.observe(&projects(vec![pane("a", "ai-working", true, 3)]), false);
-        assert_eq!(kinds(&got), vec![("a".into(), PaneAlertKind::Attention, false)]);
+        assert_eq!(
+            kinds(&got),
+            vec![("a".into(), PaneAlertKind::Attention, false)]
+        );
     }
 
     #[test]
@@ -276,7 +307,10 @@ mod tests {
             .is_empty());
         // 之后的第一次完成照常报
         let got = t.observe(&projects(vec![pane("a", "ai-idle", false, 1)]), false);
-        assert_eq!(kinds(&got), vec![("a".into(), PaneAlertKind::Completion, false)]);
+        assert_eq!(
+            kinds(&got),
+            vec![("a".into(), PaneAlertKind::Completion, false)]
+        );
         // PTY 死掉的 pane 不报
         assert!(t
             .observe(&projects(vec![pane("a", "error", true, 2)]), false)

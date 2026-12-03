@@ -805,7 +805,13 @@ impl MirrorParser {
         // 算只为穷尽)。Codex 的「None of the above」选中即提交,就是普通选项
         let fallback_opens_input = !matches!(self.agent, MirrorAgent::Codex);
 
-        for (qi, (item, ans)) in pending.question.items.iter().zip(answers.iter()).enumerate() {
+        for (qi, (item, ans)) in pending
+            .question
+            .items
+            .iter()
+            .zip(answers.iter())
+            .enumerate()
+        {
             let is_last = qi + 1 == total;
             let next_pause = if is_last {
                 AnswerStepPause::None
@@ -895,7 +901,10 @@ impl MirrorParser {
                         }
                     };
                     if !select_keys.is_empty() {
-                        steps.push(AnswerKeyStep::press(select_keys, AnswerStepPause::InputMode));
+                        steps.push(AnswerKeyStep::press(
+                            select_keys,
+                            AnswerStepPause::InputMode,
+                        ));
                     }
                     // 文本与提交回车分两拍写(与移动端指令正文同口径)
                     steps.push(AnswerKeyStep::text(text.clone()));
@@ -1358,9 +1367,8 @@ fn claude_session_file_with_fallback(
     projects_dir: Option<&Path>,
     session_id: &str,
 ) -> Option<PathBuf> {
-    claude_session_file_in(dirs, session_id).or_else(|| {
-        ai_sessions::find_claude_session_file_any_bucket_in(projects_dir?, session_id)
-    })
+    claude_session_file_in(dirs, session_id)
+        .or_else(|| ai_sessions::find_claude_session_file_any_bucket_in(projects_dir?, session_id))
 }
 
 /// 在 Codex sessions 目录中按头部 session_meta 的 id 定位会话文件。
@@ -2583,10 +2591,7 @@ mod tests {
         );
         parser.mark_answered(0);
         // 末题选普通项:选中的回车 + 复核页的回车
-        assert_eq!(
-            parser.answer_keys(0, "toolu_x", 1, 0).unwrap().keys,
-            "\r\r"
-        );
+        assert_eq!(parser.answer_keys(0, "toolu_x", 1, 0).unwrap().keys, "\r\r");
         // 末题选 Other:只移动;文本回车后停在复核页,那一下回车由用户在终端视图补
         assert_eq!(
             parser.answer_keys(0, "toolu_x", 1, 2).unwrap().keys,
@@ -2725,12 +2730,20 @@ mod tests {
                 .is_none()
         );
         assert!(
-            agy.answer_batch_plan(0, "agy:5:0", &[single(0, None), single(2, Some(" \n\x1b "))])
-                .is_none()
+            agy.answer_batch_plan(
+                0,
+                "agy:5:0",
+                &[single(0, None), single(2, Some(" \n\x1b "))]
+            )
+            .is_none()
         );
         // 填了就照常出计划:Other 打开输入态 → 文本 → 单独回车
         let plan = agy
-            .answer_batch_plan(0, "agy:5:0", &[single(2, Some(" 先这样 ")), single(1, None)])
+            .answer_batch_plan(
+                0,
+                "agy:5:0",
+                &[single(2, Some(" 先这样 ")), single(1, None)],
+            )
             .unwrap();
         assert_eq!(
             plan.steps,
@@ -2746,7 +2759,10 @@ mod tests {
         // Grok 的「Type your answer here」同理:没文本拒绝,有文本走热键 z
         let mut grok = MirrorParser::new(MirrorAgent::Grok, PROJECT);
         grok.feed(format!("{}\n", grok_question_line()).as_bytes());
-        assert!(grok.answer_batch_plan(0, "call-g1", &[single(2, None)]).is_none());
+        assert!(
+            grok.answer_batch_plan(0, "call-g1", &[single(2, None)])
+                .is_none()
+        );
         let plan = grok
             .answer_batch_plan(0, "call-g1", &[single(2, Some("都要"))])
             .unwrap();

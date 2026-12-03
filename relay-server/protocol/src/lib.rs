@@ -1730,7 +1730,10 @@ mod tests {
         );
         // None 的 customText 不占 wire
         assert_eq!(json.matches("customText").count(), 1, "{json}");
-        assert_eq!(serde_json::from_str::<MobileToRelay>(&json).unwrap(), mobile);
+        assert_eq!(
+            serde_json::from_str::<MobileToRelay>(&json).unwrap(),
+            mobile
+        );
 
         let desktop = RelayToDesktop::AnswerQuestionBatch {
             pane_id: "pane-1".into(),
@@ -1740,7 +1743,10 @@ mod tests {
             answers,
         };
         let json = serde_json::to_string(&desktop).unwrap();
-        assert_eq!(serde_json::from_str::<RelayToDesktop>(&json).unwrap(), desktop);
+        assert_eq!(
+            serde_json::from_str::<RelayToDesktop>(&json).unwrap(),
+            desktop
+        );
     }
 
     /// 镜像消息的提问扩展:新字段 camelCase 往返;普通文本消息不携带新字段;

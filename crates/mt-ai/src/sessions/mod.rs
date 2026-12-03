@@ -243,10 +243,7 @@ fn lookup_claude_session_cwd_in(projects_dir: &Path, session_id: &str) -> Option
 ///
 /// 普通会话第一条带 cwd 的记录就命中、立即返回;只有搬过桶的会话才往后读到搬家点
 /// (只解析含 `"cwd"` 的行)。调用方只在续接 / fork 前、后台线程上调。
-fn session_cwd_for_bucket(
-    lines: impl IntoIterator<Item = String>,
-    bucket: &str,
-) -> Option<String> {
+fn session_cwd_for_bucket(lines: impl IntoIterator<Item = String>, bucket: &str) -> Option<String> {
     let mut first: Option<String> = None;
     for line in lines {
         if !line.contains("\"cwd\"") {
@@ -388,7 +385,10 @@ const CLAUDE_WORKTREE_BUCKET_INFIX: &str = "--claude-worktrees-";
 /// [`find_claude_project_dirs_in`] 认的编码名变体。**桶里可能还有直接起在 worktree 里的
 /// 会话**,调用方按用途自己决定收不收(会话列表只收「起于项目根」的,见
 /// [`claude_session_started_in`])。只按目录名匹配、不读文件。
-pub(crate) fn find_claude_worktree_dirs_in(projects_dir: &Path, project_path: &str) -> Vec<PathBuf> {
+pub(crate) fn find_claude_worktree_dirs_in(
+    projects_dir: &Path,
+    project_path: &str,
+) -> Vec<PathBuf> {
     let prefix = format!(
         "{}{CLAUDE_WORKTREE_BUCKET_INFIX}",
         encode_project_path(project_path)
@@ -1545,9 +1545,7 @@ mod tests {
         assert!(find_claude_session_file_any_bucket_in(&projects, "../D--proj/other").is_none());
         assert!(find_claude_session_file_any_bucket_in(&projects, "").is_none());
         // projects 目录不存在
-        assert!(
-            find_claude_session_file_any_bucket_in(&projects.join("nope"), "sid-42").is_none()
-        );
+        assert!(find_claude_session_file_any_bucket_in(&projects.join("nope"), "sid-42").is_none());
 
         fs::remove_dir_all(&projects).ok();
     }
@@ -1636,7 +1634,11 @@ mod tests {
         fs::create_dir_all(&sibling).unwrap();
         // 大小写不同的 worktree 桶也认(Windows 盘符 / 目录大小写)
         let upper = fx.projects.join(
-            format!("{}--claude-worktrees-Second", encode_project_path(&fx.project)).to_uppercase(),
+            format!(
+                "{}--claude-worktrees-Second",
+                encode_project_path(&fx.project)
+            )
+            .to_uppercase(),
         );
         fs::create_dir_all(&upper).unwrap();
 
@@ -1652,7 +1654,12 @@ mod tests {
     fn 会话列表收录中途搬进_worktree_桶的会话() {
         let fx = WorktreeFixture::new("list");
         fx.session(&fx.project_bucket, "stay", &fx.project, None);
-        fx.session(&fx.worktree_bucket, "moved", &fx.project, Some(&fx.worktree));
+        fx.session(
+            &fx.worktree_bucket,
+            "moved",
+            &fx.project,
+            Some(&fx.worktree),
+        );
         // 直接起在 worktree 里的会话:与起于子目录的会话同口径,不进项目列表
         fx.session(&fx.worktree_bucket, "native", &fx.worktree, None);
 
@@ -1678,7 +1685,12 @@ mod tests {
     fn 续接反查返回会话文件所在桶对应的目录() {
         let fx = WorktreeFixture::new("lookup");
         fx.session(&fx.project_bucket, "stay", &fx.project, None);
-        fx.session(&fx.worktree_bucket, "moved", &fx.project, Some(&fx.worktree));
+        fx.session(
+            &fx.worktree_bucket,
+            "moved",
+            &fx.project,
+            Some(&fx.worktree),
+        );
 
         assert_eq!(
             lookup_claude_session_cwd_in(&fx.projects, "stay").as_deref(),

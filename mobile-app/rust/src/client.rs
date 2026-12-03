@@ -3812,7 +3812,13 @@ mod tests {
             },
         );
         assert_eq!(
-            state.mirror.as_ref().unwrap().slot.answered_progress.get(&5),
+            state
+                .mirror
+                .as_ref()
+                .unwrap()
+                .slot
+                .answered_progress
+                .get(&5),
             Some(&2)
         );
     }
@@ -3915,7 +3921,13 @@ mod tests {
             },
         );
         assert_eq!(
-            state.mirror.as_ref().unwrap().slot.answered_progress.get(&3),
+            state
+                .mirror
+                .as_ref()
+                .unwrap()
+                .slot
+                .answered_progress
+                .get(&3),
             Some(&2)
         );
     }

@@ -1552,14 +1552,7 @@ fn handle_relay_message(manager: &Arc<MobileRelayManager>, text: &str) {
             seq,
             question_id,
             answers,
-        }) => handle_answer_question_batch(
-            manager,
-            pane_id,
-            command_id,
-            seq,
-            question_id,
-            answers,
-        ),
+        }) => handle_answer_question_batch(manager, pane_id, command_id, seq, question_id, answers),
         // 移动端重命名会话:pane 标题归上层布局状态所有,本 crate 只做长度收敛后转交
         Ok(RelayToDesktop::RenamePane { pane_id, title }) => {
             manager.events.rename_pane(RenamePanePayload {
@@ -2236,14 +2229,8 @@ fn handle_answer_question_batch(
         if let Some(prev) = prev {
             let _ = prev.await;
         }
-        let result = try_answer_question_batch(
-            &task_manager,
-            &pane_id,
-            seq,
-            &question_id,
-            &answers,
-        )
-        .await;
+        let result =
+            try_answer_question_batch(&task_manager, &pane_id, seq, &question_id, &answers).await;
         if let Ok(labels) = &result {
             for label in labels {
                 task_manager.record_mobile_cmd(&pane_id, label);
