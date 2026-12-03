@@ -3094,7 +3094,10 @@ mod tests {
         let id = conn_id(&state);
 
         // 另一个中转、本机没有对应桌面 → 报错，且不能留下深链目标
-        let res = pair_with_link(&mut state, "https://elsewhere.test/?desktop=desk-z#pane=pane-1");
+        let res = pair_with_link(
+            &mut state,
+            "https://elsewhere.test/?desktop=desk-z#pane=pane-1",
+        );
         assert!(res.is_err());
         assert!(state.pending_pane_id.is_none());
         assert_eq!(conn_id(&state), id, "报错分支不动当前连接");
@@ -3110,7 +3113,11 @@ mod tests {
         state.handle_ws_message(conn_id(&state), snapshot_with_pane("pane-known"));
 
         // 同一台桌面、目标 pane 还没出现在列表里 → 挂起目标并重连当前桌面等新快照
-        pair_with_link(&mut state, "http://127.0.0.1:9/?desktop=desk-a#pane=pane-late").unwrap();
+        pair_with_link(
+            &mut state,
+            "http://127.0.0.1:9/?desktop=desk-a#pane=pane-late",
+        )
+        .unwrap();
         assert_eq!(state.pending_pane_id.as_deref(), Some("pane-late"));
 
         // 用户转而切到另一台桌面：目标作废，desk-b 的快照里有同 id 的 pane 也不打开
@@ -3189,7 +3196,13 @@ mod tests {
                 pane_id: "pane-1".into(),
                 query: query.into(),
             });
-            state.files_assist.as_ref().unwrap().request_id.clone().unwrap()
+            state
+                .files_assist
+                .as_ref()
+                .unwrap()
+                .request_id
+                .clone()
+                .unwrap()
         };
         let first = request_files(&mut state, "sr");
         let second = request_files(&mut state, "src");
@@ -3230,7 +3243,10 @@ mod tests {
         let files = state.files_assist.as_ref().unwrap();
         assert!(!files.loading && files.request_id.is_none());
         assert_eq!(files.error, Some(UiAssistFailReason::Timeout));
-        assert_eq!(state.snapshot().assist.files.unwrap().error, Some(UiAssistFailReason::Timeout));
+        assert_eq!(
+            state.snapshot().assist.files.unwrap().error,
+            Some(UiAssistFailReason::Timeout)
+        );
 
         // 超时之后才到的应答不得覆盖错误态
         state.handle_ws_message(
@@ -3281,7 +3297,13 @@ mod tests {
             pane_id: "pane-1".into(),
             force: false,
         });
-        let first = state.skills_assist.as_ref().unwrap().request_id.clone().unwrap();
+        let first = state
+            .skills_assist
+            .as_ref()
+            .unwrap()
+            .request_id
+            .clone()
+            .unwrap();
         state.handle_cmd(ActorCmd::SkillsAssistTimeout {
             request_id: first.clone(),
         });
@@ -3300,7 +3322,13 @@ mod tests {
             resent.as_slice(),
             [MobileToRelay::RequestProjectSkills { pane_id, .. }] if pane_id == "pane-1"
         ));
-        let second = state.skills_assist.as_ref().unwrap().request_id.clone().unwrap();
+        let second = state
+            .skills_assist
+            .as_ref()
+            .unwrap()
+            .request_id
+            .clone()
+            .unwrap();
         assert_ne!(first, second);
 
         // 旧请求的迟到应答被忽略，新请求的应答正常落地

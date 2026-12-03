@@ -1855,13 +1855,22 @@ mod tests {
         assert_eq!(msgs[2].ref_seq, Some(1));
         assert_eq!(msgs[2].labels, vec!["Red".to_string()]);
         assert_eq!(summary[3], ("assistant", None, "You selected **Red**."));
-        assert_eq!(summary[4], ("assistant", Some("tool"), "run_command echo perm-probe"));
-        assert_eq!(summary[5], ("assistant", Some("tool"), "read_file hello.txt"));
+        assert_eq!(
+            summary[4],
+            ("assistant", Some("tool"), "run_command echo perm-probe")
+        );
+        assert_eq!(
+            summary[5],
+            ("assistant", Some("tool"), "read_file hello.txt")
+        );
         assert_eq!(summary[6], ("assistant", None, "1\n2\n3"));
         let seqs: Vec<u64> = msgs.iter().map(|m| m.seq).collect();
         assert_eq!(seqs, [0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(msgs[0].timestamp, "2026-11-19T13:55:42Z");
-        assert!(parser.answer_keys(1, "agy:1:0", 0, 0).is_none(), "已作答后不再挂起");
+        assert!(
+            parser.answer_keys(1, "agy:1:0", 0, 0).is_none(),
+            "已作答后不再挂起"
+        );
     }
 
     /// agy 多题提问卡片:支持逐题 ↓×n + 回车(跟随 APP_CURSOR)、Other 兜底、多题 A1/A2 回执,
@@ -1880,7 +1889,11 @@ mod tests {
 
         // 并行 read_file 先回执:不该误消 ask_question 的挂起
         let other_result = r#"{"step_index":11,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"t2","content":"Created At: t2\nShowing lines 1-3"}"#;
-        assert!(parser.feed(format!("{other_result}\n").as_bytes()).is_empty());
+        assert!(
+            parser
+                .feed(format!("{other_result}\n").as_bytes())
+                .is_empty()
+        );
 
         // 题 0:普通模式与 APP_CURSOR 模式分别编码 CSI / SS3,最后一题无多余 Submit CR
         let k0 = parser.answer_keys(1, "agy:10:1", 0, 1).unwrap();
@@ -1903,7 +1916,10 @@ mod tests {
         assert_eq!(marks.len(), 1, "{marks:?}");
         assert_eq!(marks[0].kind.as_deref(), Some("questionAnswered"));
         assert_eq!(marks[0].ref_seq, Some(1));
-        assert_eq!(marks[0].labels, vec!["方案二".to_string(), "自定义".to_string()]);
+        assert_eq!(
+            marks[0].labels,
+            vec!["方案二".to_string(), "自定义".to_string()]
+        );
         assert!(parser.answer_keys(1, "agy:10:1", 0, 0).is_none());
 
         // 第二轮提问遭 Esc 打断(ERROR_MESSAGE)→ 落成中性「已处理」(labels 为空)

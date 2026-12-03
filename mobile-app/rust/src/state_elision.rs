@@ -246,8 +246,10 @@ mod tests {
 
     #[test]
     fn 行变化或换_pane_时整份送出并更新记忆() {
-        let (_, sent) =
-            elide_unchanged_rows(&SentRows::default(), state(Some(mirror("p1", vec![row(0, "a")])), None));
+        let (_, sent) = elide_unchanged_rows(
+            &SentRows::default(),
+            state(Some(mirror("p1", vec![row(0, "a")])), None),
+        );
 
         // 追加一行 → 整份送出
         let appended = state(Some(mirror("p1", vec![row(0, "a"), row(1, "b")])), None);
@@ -311,7 +313,11 @@ mod tests {
 
         // 只有预览的行变了：镜像照样省略，预览整份送
         let mut next = both.clone();
-        next.history_preview.as_mut().unwrap().rows.push(row(6, "z"));
+        next.history_preview
+            .as_mut()
+            .unwrap()
+            .rows
+            .push(row(6, "z"));
         let (out, _) = elide_unchanged_rows(&sent, next.clone());
         assert!(out.mirror.as_ref().unwrap().rows_unchanged);
         assert_eq!(out.history_preview, next.history_preview);
