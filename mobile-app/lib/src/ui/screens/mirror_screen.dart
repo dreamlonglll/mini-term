@@ -36,11 +36,13 @@ class _MirrorScreenState extends State<MirrorScreen> {
   String? _lastSentCommandId;
   String? _lastReceiptId;
   Timer? _receiptClearTimer;
-  bool _poppingSelf = false;
+  bool _popped = false;
+  UiMirrorState? _cachedMirror;
 
   @override
   void initState() {
     super.initState();
+    _cachedMirror = widget.controller.state.mirror;
     _scrollController.addListener(_onScroll);
     widget.controller.addListener(_onControllerUpdate);
     _syncScrollSnapshot(initial: true);
@@ -114,15 +116,26 @@ class _MirrorScreenState extends State<MirrorScreen> {
   void _onControllerUpdate() {
     final mirror = widget.controller.state.mirror;
 
-    // 若切换桌面端 / 凭证吊销导致 Rust 侧关闭镜像，则同步退出本页。
-    if (mirror == null) {
-      if (!_poppingSelf && mounted) {
-        _poppingSelf = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && Navigator.of(context).canPop()) {
-            Navigator.of(context).pop();
-          }
-        });
+    if (mirror != null) {
+      _cachedMirror = mirror;
+    } else {
+      // 仅在本页仍是当前活跃顶层路由、且不是用户已触发返回时才自动退出
+      // （避免用户返回后 HomeScreen.then 调 closeMirror 引发二次 pop）。
+      if (!_popped && mounted) {
+        final route = ModalRoute.of(context);
+        if (route != null && route.isActive && route.isCurrent) {
+          _popped = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            final currentRoute = ModalRoute.of(context);
+            if (currentRoute != null &&
+                currentRoute.isActive &&
+                currentRoute.isCurrent &&
+                Navigator.of(context).canPop()) {
+              Navigator.of(context).pop();
+            }
+          });
+        }
       }
       return;
     }
@@ -194,7 +207,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
         final c = context.appColors;
         final s = widget.controller.strings;
         final st = widget.controller.state;
-        final mirror = st.mirror;
+        final mirror = st.mirror ?? _cachedMirror;
 
         if (mirror == null) {
           return Scaffold(backgroundColor: c.bgBase);
@@ -218,9 +231,13 @@ class _MirrorScreenState extends State<MirrorScreen> {
                     ? s.inputLinkDownPlaceholder
                     : s.inputPlaceholder;
 
-        return Scaffold(
-          backgroundColor: c.bgBase,
-          resizeToAvoidBottomInset: true,
+        return PopScope(
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) _popped = true;
+          },
+          child: Scaffold(
+            backgroundColor: c.bgBase,
+            resizeToAvoidBottomInset: true,
           appBar: AppBar(
             leading: IconButton(
               icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
@@ -602,6 +619,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
               ),
             ],
           ),
+        ),
         );
       },
     );

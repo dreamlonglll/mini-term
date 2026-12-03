@@ -134,7 +134,7 @@ class _CopyableCodeBlockState extends State<_CopyableCodeBlock> {
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.all(12),
-            child: SelectableText(
+            child: Text(
               widget.code,
               style: TextStyle(
                 fontFamily: 'monospace',
@@ -179,6 +179,81 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
     return '\n'.allMatches(text).length >= _collapseLines;
   }
 
+  Future<void> _copyMessage(BuildContext context) async {
+    await Clipboard.setData(ClipboardData(text: widget.message.content));
+    HapticFeedback.lightImpact();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(milliseconds: 1400),
+          content: Text(widget.strings.copied),
+        ),
+      );
+  }
+
+  Future<void> _openSelectTextSheet(BuildContext context) {
+    final c = context.appColors;
+    final s = widget.strings;
+    final content = widget.message.content;
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.78,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      s.selectTextTitle,
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        _copyMessage(context);
+                      },
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: Text(s.copyAll),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      content,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        height: 1.55,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.appColors;
@@ -211,79 +286,117 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
                     style: TextStyle(fontSize: 11, color: c.textMuted),
                   ),
                 ],
+                const Spacer(),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => _openSelectTextSheet(context),
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.select_all_rounded,
+                      size: 15,
+                      color: c.textMuted,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => _copyMessage(context),
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.copy_rounded,
+                      size: 14.5,
+                      color: c.textMuted,
+                    ),
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 6),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              decoration: BoxDecoration(
-                color: c.bgSurface,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: c.borderSubtle, width: 0.8),
-              ),
-              child: MarkdownBody(
-                data: msg.content,
-                selectable: true,
-                extensionSet: md.ExtensionSet.gitHubFlavored,
-                builders: {
-                  'code': _CodeBlockBuilder(colors: c, strings: s),
-                },
-                styleSheet: MarkdownStyleSheet(
-                  p: TextStyle(
-                    fontSize: 14.5,
-                    height: 1.56,
-                    color: c.textPrimary,
-                  ),
-                  h1: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
-                  ),
-                  h2: TextStyle(
-                    fontSize: 16.5,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
-                  ),
-                  h3: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: c.textPrimary,
-                  ),
-                  code: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 13,
-                    color: c.accent,
-                    backgroundColor: c.codeBg,
-                  ),
-                  codeblockPadding: EdgeInsets.zero,
-                  codeblockDecoration: const BoxDecoration(),
-                  blockquote: TextStyle(
-                    color: c.textSecondary,
-                    fontSize: 14,
-                    height: 1.5,
-                  ),
-                  blockquoteDecoration: BoxDecoration(
-                    color: c.bgBase,
-                    border: Border(
-                      left: BorderSide(color: c.borderStrong, width: 3),
+            GestureDetector(
+              onLongPress: () {
+                HapticFeedback.lightImpact();
+                _openSelectTextSheet(context);
+              },
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: c.bgSurface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: c.borderSubtle, width: 0.8),
+                ),
+                // 列表内绝不开 MarkdownBody(selectable: true)：它会给每个段落生成
+                // 带 UniqueKey 的 EditableText/FocusNode，既拖慢滚动又易触发
+                // InheritedElement._dependents 断言；选词改由独立底栏承担。
+                child: MarkdownBody(
+                  data: msg.content,
+                  selectable: false,
+                  extensionSet: md.ExtensionSet.gitHubFlavored,
+                  builders: {
+                    'code': _CodeBlockBuilder(colors: c, strings: s),
+                  },
+                  styleSheet: MarkdownStyleSheet(
+                    p: TextStyle(
+                      fontSize: 14.5,
+                      height: 1.56,
+                      color: c.textPrimary,
                     ),
-                  ),
-                  listBullet: TextStyle(color: c.textSecondary, fontSize: 14.5),
-                  horizontalRuleDecoration: BoxDecoration(
-                    border: Border(
-                      top: BorderSide(color: c.borderSubtle, width: 1),
+                    h1: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
                     ),
-                  ),
-                  tableBorder: TableBorder.all(color: c.borderSubtle, width: 0.7),
-                  tableHead: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: c.textPrimary,
-                    fontSize: 13,
-                  ),
-                  tableBody: TextStyle(color: c.textPrimary, fontSize: 13),
-                  tableCellsPadding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 6,
+                    h2: TextStyle(
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                    h3: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                    code: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 13,
+                      color: c.accent,
+                      backgroundColor: c.codeBg,
+                    ),
+                    codeblockPadding: EdgeInsets.zero,
+                    codeblockDecoration: const BoxDecoration(),
+                    blockquote: TextStyle(
+                      color: c.textSecondary,
+                      fontSize: 14,
+                      height: 1.5,
+                    ),
+                    blockquoteDecoration: BoxDecoration(
+                      color: c.bgBase,
+                      border: Border(
+                        left: BorderSide(color: c.borderStrong, width: 3),
+                      ),
+                    ),
+                    listBullet:
+                        TextStyle(color: c.textSecondary, fontSize: 14.5),
+                    horizontalRuleDecoration: BoxDecoration(
+                      border: Border(
+                        top: BorderSide(color: c.borderSubtle, width: 1),
+                      ),
+                    ),
+                    tableBorder:
+                        TableBorder.all(color: c.borderSubtle, width: 0.7),
+                    tableHead: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                      fontSize: 13,
+                    ),
+                    tableBody: TextStyle(color: c.textPrimary, fontSize: 13),
+                    tableCellsPadding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
                   ),
                 ),
               ),
@@ -328,49 +441,69 @@ class _MirrorMessageCardState extends State<MirrorMessageCard> {
                   style: TextStyle(fontSize: 11, color: c.textMuted),
                 ),
               ],
+              const Spacer(),
+              InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () => _copyMessage(context),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    Icons.copy_rounded,
+                    size: 14.5,
+                    color: c.textMuted,
+                  ),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-            decoration: BoxDecoration(
-              color: c.userBubbleBg,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: c.userBubbleBorder, width: 0.9),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SelectableText(
-                  msg.content,
-                  maxLines: collapsed ? _collapseLines : null,
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    height: 1.5,
-                    color: c.textPrimary,
-                  ),
-                ),
-                if (canCollapse) ...[
-                  const SizedBox(height: 6),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 2,
-                        ),
-                      ),
-                      onPressed: () => setState(() => _expanded = !_expanded),
-                      child: Text(
-                        _expanded ? s.collapseText : s.expandText,
-                        style: const TextStyle(fontSize: 12.5),
-                      ),
+          GestureDetector(
+            onLongPress: () {
+              HapticFeedback.lightImpact();
+              _openSelectTextSheet(context);
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              decoration: BoxDecoration(
+                color: c.userBubbleBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: c.userBubbleBorder, width: 0.9),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    msg.content,
+                    maxLines: collapsed ? _collapseLines : null,
+                    overflow: collapsed ? TextOverflow.ellipsis : null,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      height: 1.5,
+                      color: c.textPrimary,
                     ),
                   ),
+                  if (canCollapse) ...[
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                        ),
+                        onPressed: () => setState(() => _expanded = !_expanded),
+                        child: Text(
+                          _expanded ? s.collapseText : s.expandText,
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ],

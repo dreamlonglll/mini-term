@@ -25,7 +25,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool _disposed = false;
 
   AppLang _lang = AppLang.zh;
-  ThemeMode _themeMode = ThemeMode.dark;
+  final ValueNotifier<ThemeMode> themeModeNotifier =
+      ValueNotifier<ThemeMode>(ThemeMode.dark);
   UiState _state = const UiState(
     phase: UiPhase.idle,
     rejectReason: null,
@@ -53,7 +54,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   UiState get state => _state;
   AppLang get lang => _lang;
   AppStrings get strings => AppStrings(_lang);
-  ThemeMode get themeMode => _themeMode;
+  ThemeMode get themeMode => themeModeNotifier.value;
 
   /// 同一台桌面端断线重连 / 下拉刷新期间保持主视图挂载不卸载。
   bool get keepMainView =>
@@ -85,7 +86,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     final prefs = await _storage.loadPreferences(systemLocale);
     _lang = prefs.lang;
-    _themeMode = prefs.themeMode;
+    themeModeNotifier.value = prefs.themeMode;
 
     final stored = await _storage.loadDesktops();
 
@@ -134,8 +135,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
-    if (_themeMode == mode) return;
-    _themeMode = mode;
+    if (themeModeNotifier.value == mode) return;
+    themeModeNotifier.value = mode;
     notifyListeners();
     await _storage.saveThemeMode(mode);
   }
@@ -202,6 +203,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_sub?.cancel());
+    themeModeNotifier.dispose();
     _client.dispose();
     super.dispose();
   }

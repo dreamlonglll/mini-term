@@ -80,6 +80,8 @@ class AppStrings {
   String get close => isZh ? '关闭' : 'Close';
   String get copy => isZh ? '复制' : 'Copy';
   String get copied => isZh ? '已复制' : 'Copied';
+  String get selectTextTitle => isZh ? '选择文本' : 'Select Text';
+  String get copyAll => isZh ? '复制全文' : 'Copy all';
   String get settingsTitle => isZh ? '偏好设置' : 'Preferences';
   String get languageLabel => isZh ? '界面语言' : 'Language';
   String get themeLabel => isZh ? '外观主题' : 'Theme';

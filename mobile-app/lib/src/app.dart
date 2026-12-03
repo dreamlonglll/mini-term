@@ -17,6 +17,9 @@ class MiniTermMobileApp extends StatefulWidget {
 }
 
 class _MiniTermMobileAppState extends State<MiniTermMobileApp> {
+  static final ThemeData _lightTheme = buildAppTheme(Brightness.light);
+  static final ThemeData _darkTheme = buildAppTheme(Brightness.dark);
+
   late final AppController _controller;
   late final bool _ownsController;
 
@@ -25,8 +28,7 @@ class _MiniTermMobileAppState extends State<MiniTermMobileApp> {
     super.initState();
     _ownsController = widget.controller == null;
     _controller = widget.controller ?? AppController();
-    final systemLocale =
-        WidgetsBinding.instance.platformDispatcher.locale;
+    final systemLocale = WidgetsBinding.instance.platformDispatcher.locale;
     _controller.init(systemLocale);
   }
 
@@ -40,18 +42,20 @@ class _MiniTermMobileAppState extends State<MiniTermMobileApp> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: _controller,
-      builder: (context, _) {
+    // MaterialApp 仅订阅主题模式变化，绝不随每秒消息流重建顶层 InheritedTheme 与 Navigator。
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _controller.themeModeNotifier,
+      builder: (context, themeMode, child) {
         return MaterialApp(
           title: 'mini-term',
           debugShowCheckedModeBanner: false,
-          themeMode: _controller.themeMode,
-          theme: buildAppTheme(Brightness.light),
-          darkTheme: buildAppTheme(Brightness.dark),
-          home: HomeScreen(controller: _controller),
+          themeMode: themeMode,
+          theme: _lightTheme,
+          darkTheme: _darkTheme,
+          home: child,
         );
       },
+      child: HomeScreen(controller: _controller),
     );
   }
 }

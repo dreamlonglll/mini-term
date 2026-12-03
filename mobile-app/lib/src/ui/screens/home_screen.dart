@@ -85,12 +85,15 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _openQrScanner() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
+  Future<void> _openQrScanner() async {
+    final switchToPaste = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
         builder: (_) => QrScannerScreen(controller: widget.controller),
       ),
     );
+    if (switchToPaste == true && mounted) {
+      _openPasteSheet();
+    }
   }
 
   void _openPasteSheet() {

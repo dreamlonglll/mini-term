@@ -343,11 +343,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                       const SizedBox(height: 20),
                       FilledButton.icon(
                         onPressed: () {
-                          Navigator.of(context).pop();
-                          showPastePairingLinkSheet(
-                            context: context,
-                            controller: widget.controller,
-                          );
+                          Navigator.of(context).pop(true);
                         },
                         icon: const Icon(Icons.link_rounded),
                         label: Text(s.pasteLinkAction),
@@ -415,11 +411,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                       backgroundColor: Colors.black.withValues(alpha: 0.45),
                     ),
                     onPressed: () {
-                      Navigator.of(context).pop();
-                      showPastePairingLinkSheet(
-                        context: context,
-                        controller: widget.controller,
-                      );
+                      Navigator.of(context).pop(true);
                     },
                     icon: const Icon(Icons.link_rounded, size: 18),
                     label: Text(s.pasteLinkAction),

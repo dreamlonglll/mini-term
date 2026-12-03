@@ -193,5 +193,40 @@ void main() {
       await tester.pump();
       expect(captured, (7, 'q-7', 0, 0));
     });
+
+    testWidgets(
+        'MirrorMessageCard renders Markdown without spawning EditableText in list and opens select-text sheet',
+        (tester) async {
+      const msg = UiMirrorMessage(
+        seq: 10,
+        source: 'assistant',
+        content: '# Summary\n\n- item one\n- item two\n\n```dart\nprint(1);\n```',
+        timestamp: '2026-12-03T02:00:00Z',
+        questions: [],
+        labels: [],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(Brightness.dark),
+          home: const Scaffold(
+            body: SingleChildScrollView(
+              child: MirrorMessageCard(
+                message: msg,
+                strings: AppStrings(AppLang.zh),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byType(EditableText), findsNothing);
+      expect(find.text('Summary'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.select_all_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('选择文本'), findsOneWidget);
+      expect(find.byType(SelectableText), findsOneWidget);
+    });
   });
 }
