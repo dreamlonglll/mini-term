@@ -37,7 +37,18 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const START_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
 const HISTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const ASSIST_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const STALE_AFTER_HIDDEN_MS: i64 = 30_000;
+
+/// 握手完成后的读空闲看门狗默认时长。
+///
+/// 中转每 30s 向移动端发一次 WS Ping、90s 读空闲即断开；75s 内收不到**任何**帧
+/// （Text / Ping / Pong / Binary 都算存活证据）说明至少连丢了两次 Ping，按半开连接
+/// 处理，主动断开并走退避重连，避免 `stream.next()` 永久挂起、界面一直停在 Connected。
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// 读空闲看门狗判定断线时写进 `UiState::last_error` 的固定文案（供 UI 精确匹配本地化）。
+pub const IDLE_TIMEOUT_ERROR: &str = "Relay heartbeat timed out";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -281,6 +292,12 @@ enum ActorCmd {
     HistoryPreviewTimeout {
         request_id: String,
     },
+    FilesAssistTimeout {
+        request_id: String,
+    },
+    SkillsAssistTimeout {
+        request_id: String,
+    },
     UploadChunkRead {
         token: u64,
         upload_id: String,
@@ -345,10 +362,12 @@ struct ActorState {
     reconnect_gen: u64,
     next_conn_id: u64,
     conn: Option<ActiveConn>,
+    /// 每条连接握手完成后的读空闲看门狗时长（生产恒为 [`DEFAULT_IDLE_TIMEOUT`]）。
+    idle_timeout: Duration,
 }
 
 impl ActorState {
-    fn new(cmd_tx: mpsc::UnboundedSender<ActorCmd>) -> Self {
+    fn new(cmd_tx: mpsc::UnboundedSender<ActorCmd>, idle_timeout: Duration) -> Self {
         Self {
             cmd_tx,
             listener: None,
@@ -386,6 +405,7 @@ impl ActorState {
             reconnect_gen: 0,
             next_conn_id: 0,
             conn: None,
+            idle_timeout,
         }
     }
 
@@ -486,6 +506,9 @@ impl ActorState {
     }
 
     fn clear_desktop_session_state(&mut self) {
+        // 深链目标 pane 只对发起它的那台桌面有效：换桌面 / 被拒 / 被吊销 / 移除时一并丢弃，
+        // 需要保留的路径（配对、换凭证回落重连同一台桌面）在调用之后重新挂上。
+        self.pending_pane_id = None;
         self.established_desktop_key = None;
         self.desktop_online = None;
         self.supports_history = false;
@@ -575,6 +598,22 @@ impl ActorState {
         tokio::spawn(async move {
             tokio::time::sleep(HISTORY_REQUEST_TIMEOUT).await;
             let _ = cmd_tx.send(ActorCmd::HistoryPreviewTimeout { request_id });
+        });
+    }
+
+    fn arm_files_assist_timeout(&self, request_id: String) {
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ASSIST_REQUEST_TIMEOUT).await;
+            let _ = cmd_tx.send(ActorCmd::FilesAssistTimeout { request_id });
+        });
+    }
+
+    fn arm_skills_assist_timeout(&self, request_id: String) {
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ASSIST_REQUEST_TIMEOUT).await;
+            let _ = cmd_tx.send(ActorCmd::SkillsAssistTimeout { request_id });
         });
     }
 
@@ -687,6 +726,8 @@ impl ActorState {
                 pane_id: m.pane_id.clone(),
                 title: m.title.clone(),
                 rows,
+                // 核心快照恒带完整行；只有 FRB 出口（`api::subscribe_state`）会省略未变的行
+                rows_unchanged: false,
                 has_more: m.has_more,
                 loaded: m.loaded,
                 loading_older: m.loading_older,
@@ -717,6 +758,7 @@ impl ActorState {
                 project_name: p.project_name.clone(),
                 session: p.session.clone(),
                 rows,
+                rows_unchanged: false,
                 has_more: p.has_more,
                 loaded: p.loaded,
                 loading_older: p.loading_older,
@@ -810,9 +852,10 @@ impl ActorState {
         let conn_id = self.next_conn_id;
         let cmd_tx = self.cmd_tx.clone();
         let auth_for_task = auth.clone();
+        let idle_timeout = self.idle_timeout;
 
         let task = tokio::spawn(async move {
-            run_ws_connection(conn_id, auth_for_task, cmd_tx).await;
+            run_ws_connection(conn_id, auth_for_task, cmd_tx, idle_timeout).await;
         });
 
         self.conn = Some(ActiveConn {
@@ -854,12 +897,12 @@ impl ActorState {
             self.emit();
             return;
         };
-        let Some(cred) = self.current_reconnect_credential(&relay_ws_url) else {
+        // 没有可用凭证就无从重连，回落 Idle；真正取凭证在 `ReconnectDue` → `reconnect_current` 里。
+        if self.current_reconnect_credential(&relay_ws_url).is_none() {
             self.phase = UiPhase::Idle;
             self.emit();
             return;
-        };
-        let _ = cred;
+        }
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         self.phase = UiPhase::Reconnecting;
         self.reconnect_gen = self.reconnect_gen.wrapping_add(1);
@@ -969,6 +1012,8 @@ impl ActorState {
             }
 
             RelayToMobile::HelloReject { reason } => {
+                // 深链目标只在「换已存凭证回落重连同一台桌面」时保留，其它被拒路径一律丢弃。
+                let pending_pane_id = self.pending_pane_id.take();
                 self.stopped = true;
                 self.teardown_connection(false);
                 self.clear_desktop_session_state();
@@ -990,6 +1035,7 @@ impl ActorState {
                         &conn_auth.relay_ws_url,
                         conn_auth.target_desktop_id.as_deref(),
                     ) {
+                        self.pending_pane_id = pending_pane_id;
                         self.start_connect(ConnectRequest {
                             relay_ws_url: fallback.relay_ws_url,
                             relay_display_url: fallback.relay_display_url,
@@ -1556,6 +1602,8 @@ impl ActorState {
                 saved_desktops,
                 active_desktop_key,
             } => {
+                // 重新灌入设备列表即重选目标桌面，之前挂起的深链目标不再适用
+                self.pending_pane_id = None;
                 self.saved_desktops = saved_desktops;
                 self.sort_saved_desktops();
 
@@ -1586,14 +1634,19 @@ impl ActorState {
 
             ActorCmd::PairWithLink { raw_link, reply } => match parse_pairing_link(&raw_link) {
                 Err(err) => {
+                    // 与「无可连接桌面」分支同一口径：最新一次深链解析失败时不保留旧目标
+                    self.pending_pane_id = None;
                     let _ = reply.send(Err(err));
                 }
                 Ok(parsed) => {
-                    self.pending_pane_id = parsed.pane_id.clone();
+                    // 深链目标 pane 只挂在「确实会去连接 / 已连接」的那台桌面上：每个分支各自决定，
+                    // 报错分支必须清掉，否则会被之后任意一台桌面的快照误用。
+                    let link_pane_id = parsed.pane_id.clone();
 
                     if let Some(code) = parsed.pairing_code {
                         self.reconnect_attempt = 0;
                         self.clear_desktop_session_state();
+                        self.pending_pane_id = link_pane_id;
                         self.current_desktop_key = parsed
                             .desktop_id
                             .as_deref()
@@ -1617,7 +1670,7 @@ impl ActorState {
                         // 纯深链或无配对码链接：若本机已有对应桌面端凭证则直接切过去。
                         let switching = self.current_desktop_key.as_deref() != Some(&saved.key);
                         if !switching && self.phase == UiPhase::Connected {
-                            if let Some(target_pane) = parsed.pane_id.as_deref() {
+                            if let Some(target_pane) = link_pane_id.as_deref() {
                                 if let Some(pane) = self.find_pane(target_pane).cloned() {
                                     self.pending_pane_id = None;
                                     self.open_mirror_internal(pane.pane_id, pane.title);
@@ -1626,6 +1679,7 @@ impl ActorState {
                                     return true;
                                 }
                             } else {
+                                self.pending_pane_id = None;
                                 let _ = reply.send(Ok(()));
                                 return true;
                             }
@@ -1633,6 +1687,7 @@ impl ActorState {
                         if switching {
                             self.clear_desktop_session_state();
                         }
+                        self.pending_pane_id = link_pane_id;
                         self.reconnect_attempt = 0;
                         self.current_desktop_key = Some(saved.key.clone());
                         self.current_desktop_id = Some(saved.desktop_id.clone());
@@ -1647,6 +1702,8 @@ impl ActorState {
                         });
                         let _ = reply.send(Ok(()));
                     } else {
+                        // 不会连接任何桌面：深链目标不得残留到当前（或之后）桌面的快照里
+                        self.pending_pane_id = None;
                         let _ = reply.send(Err(
                             "Pairing link missing #pair= code and no saved desktop matches this relay"
                                 .into(),
@@ -1727,6 +1784,11 @@ impl ActorState {
 
             ActorCmd::RefreshSessions => {
                 if self.stopped || self.phase == UiPhase::Pairing {
+                    return true;
+                }
+                // 已连接且有在途 / 排队上传时不拆连接：强制重连会让上传从头重传、
+                // 待回执指令落成「结果未知」（与 `OnAppResumed` 同一道保护）。
+                if self.phase == UiPhase::Connected && self.uploads.has_in_flight() {
                     return true;
                 }
                 self.reconnect_current(true);
@@ -2213,10 +2275,11 @@ impl ActorState {
                     error: None,
                 });
                 self.send_ws(MobileToRelay::RequestProjectFiles {
-                    request_id,
+                    request_id: request_id.clone(),
                     pane_id,
                     query,
                 });
+                self.arm_files_assist_timeout(request_id);
                 self.emit();
             }
 
@@ -2262,9 +2325,10 @@ impl ActorState {
                     error: None,
                 });
                 self.send_ws(MobileToRelay::RequestProjectSkills {
-                    request_id,
+                    request_id: request_id.clone(),
                     pane_id,
                 });
+                self.arm_skills_assist_timeout(request_id);
                 self.emit();
             }
 
@@ -2326,7 +2390,9 @@ impl ActorState {
                 }
                 if was_pairing_without_ack {
                     // 首次扫码连不上中转（例如地址错、局域网不通）：回落到可重试的错误提示而不死循环。
+                    // 这次配对不会再连，随链接带来的深链目标一并作废。
                     self.stopped = true;
+                    self.pending_pane_id = None;
                     self.phase = UiPhase::Idle;
                     self.emit();
                     return true;
@@ -2381,6 +2447,30 @@ impl ActorState {
                         preview.request_id = None;
                         preview.loading_older = false;
                         preview.error = Some(UiHistoryFailReason::Timeout);
+                        self.emit();
+                    }
+                }
+            }
+
+            // 补全请求超时：只认仍在途的那一条（被新请求取代或已回应的旧计时器按 request_id 对不上而忽略）；
+            // 与断线收敛同一口径，保留上一份结果、只摘掉 loading 并标错误。
+            ActorCmd::FilesAssistTimeout { request_id } => {
+                if let Some(files) = &mut self.files_assist {
+                    if files.request_id.as_deref() == Some(request_id.as_str()) {
+                        files.request_id = None;
+                        files.loading = false;
+                        files.error = Some(UiAssistFailReason::Timeout);
+                        self.emit();
+                    }
+                }
+            }
+
+            ActorCmd::SkillsAssistTimeout { request_id } => {
+                if let Some(skills) = &mut self.skills_assist {
+                    if skills.request_id.as_deref() == Some(request_id.as_str()) {
+                        skills.request_id = None;
+                        skills.loading = false;
+                        skills.error = Some(UiAssistFailReason::Timeout);
                         self.emit();
                     }
                 }
@@ -2443,6 +2533,7 @@ async fn run_ws_connection(
     conn_id: u64,
     auth: ConnectRequest,
     cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+    idle_timeout: Duration,
 ) {
     let connect_res = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -2528,12 +2619,25 @@ async fn run_ws_connection(
     let handshake_deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(handshake_deadline);
 
+    // 读空闲看门狗：握手完成后才生效，每收到一帧（任何类型）就顺延；超时即按断线处理，
+    // 交给 Actor 走 `WsClosed` → 退避重连（半开连接下 `stream.next()` 会永久挂起）。
+    let idle_deadline = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_deadline);
+
     let close_error = loop {
         tokio::select! {
+            // 先看握手限时、再读帧、最后才看空闲看门狗：进程被挂起后恢复时，
+            // 若 socket 里已有缓冲的帧，先消费它们（顺延看门狗）再判空闲，避免误判断线。
+            biased;
             _ = &mut handshake_deadline, if !handshake_received => {
                 break Some("Handshake timed out".into());
             }
             next = stream.next() => {
+                if matches!(next, Some(Ok(_))) {
+                    idle_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + idle_timeout);
+                }
                 match next {
                     Some(Ok(WsMessage::Text(text))) => {
                         if let Ok(parsed) = serde_json::from_str::<RelayToMobile>(&text) {
@@ -2560,6 +2664,9 @@ async fn run_ws_connection(
                     }
                 }
             }
+            _ = &mut idle_deadline, if handshake_received => {
+                break Some(IDLE_TIMEOUT_ERROR.into());
+            }
         }
     };
 
@@ -2577,11 +2684,17 @@ pub struct MobileClientCore {
 
 impl MobileClientCore {
     pub fn new() -> Self {
+        Self::with_idle_timeout(DEFAULT_IDLE_TIMEOUT)
+    }
+
+    /// 以自定义读空闲看门狗时长构造（仅供集成测试把 75s 缩短到毫秒级；生产一律走 [`Self::new`]）。
+    #[doc(hidden)]
+    pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
         let rt = shared_runtime();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let actor_tx = cmd_tx.clone();
         rt.spawn(async move {
-            let mut state = ActorState::new(actor_tx);
+            let mut state = ActorState::new(actor_tx, idle_timeout);
             while let Some(cmd) = cmd_rx.recv().await {
                 if !state.handle_cmd(cmd) {
                     break;
@@ -2848,5 +2961,421 @@ impl Default for MobileClientCore {
 impl Drop for MobileClientCore {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(ActorCmd::Shutdown);
+    }
+}
+
+/// Actor 状态机单测：直接驱动 `ActorState`，不起真实 WebSocket。
+///
+/// 测试体内不 `.await`，单线程测试运行时里 `tokio::spawn` 出来的连接 / 计时任务永远不会被调度，
+/// 结束时随运行时一起丢弃；需要的「超时到点」由测试直接投递对应的 `ActorCmd`。
+#[cfg(test)]
+mod tests {
+    use mt_relay_protocol::{MobileProjectFile, MobileSkillItem};
+
+    use super::*;
+
+    /// 不可达的本机端口：即便连接任务被调度也只会立刻失败，不碰外网 / DNS。
+    const RELAY: &str = "ws://127.0.0.1:9/ws/mobile";
+
+    fn saved(desktop_id: &str) -> UiSavedDesktop {
+        UiSavedDesktop {
+            key: desktop_storage_key(RELAY, desktop_id),
+            relay_ws_url: RELAY.into(),
+            relay_display_url: "127.0.0.1:9".into(),
+            desktop_id: desktop_id.into(),
+            desktop_name: None,
+            credential: format!("cred-{desktop_id}"),
+            updated_at_ms: 1,
+        }
+    }
+
+    fn conn_id(state: &ActorState) -> u64 {
+        state.conn.as_ref().expect("active conn").conn_id
+    }
+
+    /// 以「已与 `desktop_id` 握手完成、桌面端在线」的状态起一个 Actor；出站消息落进返回的接收端。
+    fn connected_actor(
+        desktop_id: &str,
+        others: &[&str],
+    ) -> (ActorState, mpsc::UnboundedReceiver<MobileToRelay>) {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut state = ActorState::new(cmd_tx, DEFAULT_IDLE_TIMEOUT);
+        let desktop = saved(desktop_id);
+        state.saved_desktops = std::iter::once(desktop.clone())
+            .chain(others.iter().map(|id| saved(id)))
+            .collect();
+        state.current_relay_ws_url = Some(desktop.relay_ws_url.clone());
+        state.current_relay_display = Some(desktop.relay_display_url.clone());
+        state.current_desktop_key = Some(desktop.key.clone());
+        state.current_desktop_id = Some(desktop.desktop_id.clone());
+
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        state.next_conn_id += 1;
+        state.conn = Some(ActiveConn {
+            conn_id: state.next_conn_id,
+            outbound: Some(out_tx),
+            task: tokio::spawn(async {}),
+            auth: ConnectRequest {
+                relay_ws_url: desktop.relay_ws_url.clone(),
+                relay_display_url: desktop.relay_display_url.clone(),
+                pairing_code: None,
+                credential: Some(desktop.credential.clone()),
+                target_desktop_id: Some(desktop.desktop_id.clone()),
+                stale_code: false,
+            },
+            handshake_done: false,
+        });
+        ack(&mut state, desktop_id);
+        (state, out_rx)
+    }
+
+    /// 给当前连接投递 HelloAck + 在线 Presence。
+    fn ack(state: &mut ActorState, desktop_id: &str) {
+        let id = conn_id(state);
+        state.handle_ws_message(
+            id,
+            RelayToMobile::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                credential: None,
+                desktop_id: Some(desktop_id.into()),
+                desktop_name: None,
+            },
+        );
+        state.handle_ws_message(
+            id,
+            RelayToMobile::Presence {
+                desktop_online: true,
+                desktop_name: None,
+            },
+        );
+        assert_eq!(state.phase, UiPhase::Connected);
+    }
+
+    fn snapshot_with_pane(pane_id: &str) -> RelayToMobile {
+        RelayToMobile::SessionsSnapshot {
+            projects: vec![MobileProject {
+                project_id: "proj".into(),
+                name: "mini-term".into(),
+                panes: vec![MobilePane {
+                    pane_id: pane_id.into(),
+                    title: "Claude".into(),
+                    status: "ai-idle".into(),
+                    needs_attention: false,
+                }],
+                can_start_session: true,
+                group_path: Vec::new(),
+            }],
+            launchers: Vec::new(),
+            supports_history: true,
+            supports_terminal_view: true,
+            supports_input_assist: true,
+            supports_attachments: true,
+        }
+    }
+
+    fn pair_with_link(state: &mut ActorState, raw_link: &str) -> Result<(), String> {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::PairWithLink {
+            raw_link: raw_link.into(),
+            reply,
+        });
+        rx.try_recv().expect("PairWithLink replies synchronously")
+    }
+
+    fn drain(out_rx: &mut mpsc::UnboundedReceiver<MobileToRelay>) -> Vec<MobileToRelay> {
+        std::iter::from_fn(|| out_rx.try_recv().ok()).collect()
+    }
+
+    // ── 深链目标 pane 不残留 ──
+
+    #[tokio::test]
+    async fn 无法连接的深链不得把目标_pane_带进当前桌面的快照() {
+        let (mut state, _out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+
+        // 另一个中转、本机没有对应桌面 → 报错，且不能留下深链目标
+        let res = pair_with_link(&mut state, "https://elsewhere.test/?desktop=desk-z#pane=pane-1");
+        assert!(res.is_err());
+        assert!(state.pending_pane_id.is_none());
+        assert_eq!(conn_id(&state), id, "报错分支不动当前连接");
+
+        // 当前桌面随后推来的快照里恰好有同 id 的 pane：不能被误开
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+        assert!(state.mirror.is_none());
+    }
+
+    #[tokio::test]
+    async fn 切换桌面后不再打开前一台桌面的深链目标() {
+        let (mut state, _out) = connected_actor("desk-a", &["desk-b"]);
+        state.handle_ws_message(conn_id(&state), snapshot_with_pane("pane-known"));
+
+        // 同一台桌面、目标 pane 还没出现在列表里 → 挂起目标并重连当前桌面等新快照
+        pair_with_link(&mut state, "http://127.0.0.1:9/?desktop=desk-a#pane=pane-late").unwrap();
+        assert_eq!(state.pending_pane_id.as_deref(), Some("pane-late"));
+
+        // 用户转而切到另一台桌面：目标作废，desk-b 的快照里有同 id 的 pane 也不打开
+        state.handle_cmd(ActorCmd::SwitchDesktop {
+            desktop_key: saved("desk-b").key,
+        });
+        assert!(state.pending_pane_id.is_none());
+        ack(&mut state, "desk-b");
+        state.handle_ws_message(conn_id(&state), snapshot_with_pane("pane-late"));
+        assert!(state.mirror.is_none());
+    }
+
+    #[tokio::test]
+    async fn 握手被拒时丢弃深链目标_换凭证回落同一桌面时保留() {
+        // 1) 凭证失效被拒：不会再连，目标作废
+        let (mut state, _out) = connected_actor("desk-a", &[]);
+        pair_with_link(&mut state, "http://127.0.0.1:9/?desktop=desk-a#pane=pane-x").unwrap();
+        assert_eq!(state.pending_pane_id.as_deref(), Some("pane-x"));
+        state.handle_ws_message(
+            conn_id(&state),
+            RelayToMobile::HelloReject {
+                reason: MobileRejectReason::InvalidCredential,
+            },
+        );
+        assert_eq!(state.phase, UiPhase::Rejected);
+        assert!(state.pending_pane_id.is_none());
+
+        // 2) 配对码过期 → 用本机已存凭证回落重连同一台桌面：目标保留并在其快照里打开
+        let (mut state, _out) = connected_actor("desk-a", &[]);
+        pair_with_link(
+            &mut state,
+            "http://127.0.0.1:9/?desktop=desk-a#pair=stale-code&pane=pane-y",
+        )
+        .unwrap();
+        assert_eq!(state.pending_pane_id.as_deref(), Some("pane-y"));
+        state.handle_ws_message(
+            conn_id(&state),
+            RelayToMobile::HelloReject {
+                reason: MobileRejectReason::InvalidPairingCode,
+            },
+        );
+        assert_eq!(state.pending_pane_id.as_deref(), Some("pane-y"));
+        assert!(state.conn.as_ref().is_some_and(|c| c.auth.stale_code));
+        ack(&mut state, "desk-a");
+        state.handle_ws_message(conn_id(&state), snapshot_with_pane("pane-y"));
+        assert_eq!(
+            state.mirror.as_ref().map(|m| m.pane_id.as_str()),
+            Some("pane-y")
+        );
+        assert!(state.pending_pane_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn 移除当前桌面时丢弃深链目标() {
+        let (mut state, _out) = connected_actor("desk-a", &["desk-b"]);
+        pair_with_link(&mut state, "http://127.0.0.1:9/?desktop=desk-a#pane=pane-x").unwrap();
+        state.handle_cmd(ActorCmd::RemoveDesktop {
+            desktop_key: saved("desk-a").key,
+        });
+        assert!(state.pending_pane_id.is_none());
+        ack(&mut state, "desk-b");
+        state.handle_ws_message(conn_id(&state), snapshot_with_pane("pane-x"));
+        assert!(state.mirror.is_none());
+    }
+
+    // ── 补全请求超时 ──
+
+    #[tokio::test]
+    async fn 文件补全超时收敛为错误态_旧请求与迟到应答不误伤() {
+        let (mut state, mut out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+
+        let request_files = |state: &mut ActorState, query: &str| {
+            state.handle_cmd(ActorCmd::RequestProjectFiles {
+                pane_id: "pane-1".into(),
+                query: query.into(),
+            });
+            state.files_assist.as_ref().unwrap().request_id.clone().unwrap()
+        };
+        let first = request_files(&mut state, "sr");
+        let second = request_files(&mut state, "src");
+        assert_eq!(
+            drain(&mut out)
+                .iter()
+                .filter(|m| matches!(m, MobileToRelay::RequestProjectFiles { .. }))
+                .count(),
+            2
+        );
+
+        // 被新请求取代的旧计时器到点、旧请求的迟到应答：都不能动当前在途请求
+        state.handle_cmd(ActorCmd::FilesAssistTimeout {
+            request_id: first.clone(),
+        });
+        state.handle_ws_message(
+            id,
+            RelayToMobile::ProjectFiles {
+                request_id: first,
+                pane_id: "pane-1".into(),
+                ok: true,
+                files: vec![MobileProjectFile {
+                    path: "stale.rs".into(),
+                }],
+                truncated: false,
+                reason: None,
+            },
+        );
+        let files = state.files_assist.as_ref().unwrap();
+        assert!(files.loading);
+        assert_eq!(files.request_id.as_deref(), Some(second.as_str()));
+        assert!(files.error.is_none() && files.files.is_empty());
+
+        // 当前请求到点：收敛成 Timeout
+        state.handle_cmd(ActorCmd::FilesAssistTimeout {
+            request_id: second.clone(),
+        });
+        let files = state.files_assist.as_ref().unwrap();
+        assert!(!files.loading && files.request_id.is_none());
+        assert_eq!(files.error, Some(UiAssistFailReason::Timeout));
+        assert_eq!(state.snapshot().assist.files.unwrap().error, Some(UiAssistFailReason::Timeout));
+
+        // 超时之后才到的应答不得覆盖错误态
+        state.handle_ws_message(
+            id,
+            RelayToMobile::ProjectFiles {
+                request_id: second.clone(),
+                pane_id: "pane-1".into(),
+                ok: true,
+                files: vec![MobileProjectFile {
+                    path: "late.rs".into(),
+                }],
+                truncated: false,
+                reason: None,
+            },
+        );
+        let files = state.files_assist.as_ref().unwrap();
+        assert_eq!(files.error, Some(UiAssistFailReason::Timeout));
+        assert!(files.files.is_empty());
+
+        // 已回应的请求，其计时器再到点也不改状态
+        let third = request_files(&mut state, "src/m");
+        state.handle_ws_message(
+            id,
+            RelayToMobile::ProjectFiles {
+                request_id: third.clone(),
+                pane_id: "pane-1".into(),
+                ok: true,
+                files: vec![MobileProjectFile {
+                    path: "src/main.rs".into(),
+                }],
+                truncated: false,
+                reason: None,
+            },
+        );
+        state.handle_cmd(ActorCmd::FilesAssistTimeout { request_id: third });
+        let files = state.files_assist.as_ref().unwrap();
+        assert!(files.error.is_none());
+        assert_eq!(files.files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn 技能补全超时收敛后可以重新请求() {
+        let (mut state, mut out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+
+        state.handle_cmd(ActorCmd::RequestProjectSkills {
+            pane_id: "pane-1".into(),
+            force: false,
+        });
+        let first = state.skills_assist.as_ref().unwrap().request_id.clone().unwrap();
+        state.handle_cmd(ActorCmd::SkillsAssistTimeout {
+            request_id: first.clone(),
+        });
+        let skills = state.skills_assist.as_ref().unwrap();
+        assert!(!skills.loading && !skills.loaded && skills.request_id.is_none());
+        assert_eq!(skills.error, Some(UiAssistFailReason::Timeout));
+
+        // 超时不算「已加载」：非强制请求也必须重新发出，而不是被同 pane 缓存挡住
+        drain(&mut out);
+        state.handle_cmd(ActorCmd::RequestProjectSkills {
+            pane_id: "pane-1".into(),
+            force: false,
+        });
+        let resent = drain(&mut out);
+        assert!(matches!(
+            resent.as_slice(),
+            [MobileToRelay::RequestProjectSkills { pane_id, .. }] if pane_id == "pane-1"
+        ));
+        let second = state.skills_assist.as_ref().unwrap().request_id.clone().unwrap();
+        assert_ne!(first, second);
+
+        // 旧请求的迟到应答被忽略，新请求的应答正常落地
+        state.handle_ws_message(
+            id,
+            RelayToMobile::ProjectSkills {
+                request_id: first,
+                pane_id: "pane-1".into(),
+                ok: true,
+                prefix: "/".into(),
+                skills: Vec::new(),
+                reason: None,
+            },
+        );
+        assert!(state.skills_assist.as_ref().unwrap().loading);
+        state.handle_ws_message(
+            id,
+            RelayToMobile::ProjectSkills {
+                request_id: second,
+                pane_id: "pane-1".into(),
+                ok: true,
+                prefix: "/".into(),
+                skills: vec![MobileSkillItem {
+                    name: "review".into(),
+                    description: String::new(),
+                    source: "project".into(),
+                }],
+                reason: None,
+            },
+        );
+        let skills = state.skills_assist.as_ref().unwrap();
+        assert!(skills.loaded && skills.error.is_none() && skills.skills.len() == 1);
+    }
+
+    // ── 下拉刷新与在途上传 ──
+
+    #[tokio::test]
+    async fn 已连接且有在途上传时下拉刷新不拆连接_其它情形照常重连() {
+        let (mut state, _out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+
+        // 没有上传：下拉刷新照旧强制重连
+        state.handle_cmd(ActorCmd::RefreshSessions);
+        assert_ne!(conn_id(&state), id);
+        ack(&mut state, "desk-a");
+        let id = conn_id(&state);
+        state.handle_ws_message(id, snapshot_with_pane("pane-1"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mt_refresh_upload_{}_{}.txt",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(&tmp, b"refresh must not restart me").unwrap();
+        state.handle_cmd(ActorCmd::AddAttachments {
+            pane_id: "pane-1".into(),
+            files: vec![UiUploadFileInput {
+                local_path: tmp.to_string_lossy().into_owned(),
+                name: "note.txt".into(),
+                mime: "text/plain".into(),
+            }],
+        });
+        assert!(state.uploads.has_in_flight());
+
+        // 已连接 + 在途上传：no-op，连接与阶段都不变
+        state.handle_cmd(ActorCmd::RefreshSessions);
+        assert_eq!(conn_id(&state), id);
+        assert_eq!(state.phase, UiPhase::Connected);
+
+        // 非 Connected（例如正处在重连退避里）：行为不变，照常立即重连
+        state.phase = UiPhase::Reconnecting;
+        state.handle_cmd(ActorCmd::RefreshSessions);
+        assert_ne!(conn_id(&state), id);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

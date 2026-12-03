@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../i18n/app_strings.dart';
@@ -10,6 +11,9 @@ import '../services/app_updater.dart';
 import '../services/local_storage.dart';
 import '../services/native_bridge.dart';
 import '../ui/widgets/attachment_strip.dart';
+import 'pairing_confirm.dart';
+import 'state_merge.dart';
+import 'state_slices.dart';
 
 /// 根据应用生命周期与当前上传/外部选择器状态，判断是否应在回到前台时触发 Rust 探活重连。
 ///
@@ -43,6 +47,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     Future<bool> Function()? openInstallPermSettings,
     Future<ApkInstallResult> Function(String path)? installApk,
     Stream<NativeBridgeEvent>? nativeEvents,
+    UiParsedLink Function(String rawLink)? parseLink,
     this.autoCheckUpdatesOnInit = true,
   })  : _storage = storage ?? LocalStorageService(),
         _client = client ?? MobileRelayClient(),
@@ -55,7 +60,11 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         _openInstallPermSettings =
             openInstallPermSettings ?? NativeBridge.openInstallPermissionSettings,
         _installApk = installApk ?? NativeBridge.installApk,
-        _nativeEventsOverride = nativeEvents;
+        _nativeEventsOverride = nativeEvents,
+        _parseLink = parseLink ?? _parseWithCore;
+
+  static UiParsedLink _parseWithCore(String rawLink) =>
+      parsePairingUrl(rawLink: rawLink);
 
   final LocalStorageService _storage;
   final MobileRelayClient _client;
@@ -67,7 +76,20 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   final Future<bool> Function() _openInstallPermSettings;
   final Future<ApkInstallResult> Function(String path) _installApk;
   final Stream<NativeBridgeEvent>? _nativeEventsOverride;
+  final UiParsedLink Function(String rawLink) _parseLink;
   final bool autoCheckUpdatesOnInit;
+
+  /// 首页专用的切片通知：镜像 / 历史 / 补全 / 附件切片单独变化时不触发（见 [notifyListeners]）。
+  final _SliceNotifier _homeNotifier = _SliceNotifier();
+
+  /// 当前挂起、等用户确认的深链配对请求（同一时间至多一份，新链接到达即替换）。
+  final ValueNotifier<PairingConfirmRequest?> _pendingPairing =
+      ValueNotifier<PairingConfirmRequest?>(null);
+
+  /// 安全存储里读出的桌面列表：核心首帧状态到达之前（冷启动深链）用它判断「新中转」与当前桌面。
+  List<UiSavedDesktop> _bootDesktops = const [];
+  String? _bootActiveDesktopKey;
+  bool _hasCoreState = false;
 
   StreamSubscription<UiState>? _sub;
   StreamSubscription<NativeBridgeEvent>? _nativeSub;
@@ -190,6 +212,14 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool get networkOffline => !_networkOnline;
   String? get deepLinkError => _deepLinkError;
 
+  /// 首页该监听的 Listenable：除状态流里首页切片之外的变化都不会触发它。
+  ///
+  /// `AppController` 本身仍是完整的 `ChangeNotifier`（每次状态推送都通知），别处照常监听它。
+  Listenable get homeListenable => _homeNotifier;
+
+  /// 当前挂起、等用户确认的深链配对请求；由 `PairingConfirmHost` 弹确认框。
+  ValueListenable<PairingConfirmRequest?> get pendingPairing => _pendingPairing;
+
   /// 是否存在仍在排队、传输或落盘中的附件。
   bool get hasActiveUploads {
     for (final list in _state.attachmentsByPane.values) {
@@ -245,6 +275,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final stored = await _storage.loadDesktops();
+    _bootDesktops = stored.desktops;
+    _bootActiveDesktopKey = stored.activeDesktopKey;
     _networkOnline = await _readNetworkOnline();
 
     _sub = _client.subscribeState().listen(_onStateUpdate);
@@ -307,6 +339,14 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// 处理冷/热启动传入的 `miniterm://` 或中转配对/会话深链。
+  ///
+  /// 系统深链谁都能触发（Android 过滤器是 BROWSABLE），所以：
+  /// - 先解析，解析失败沿用原报错路径；
+  /// - 不带配对码：只会切到本机已保存的桌面或报错，直接交给核心（行为不变）；
+  /// - 带配对码：只挂起一份 [PairingConfirmRequest]，由界面弹确认框，用户确认后才
+  ///   [confirmPendingPairing]；取消即丢弃，不产生任何连接动作。
+  ///
+  /// 新链接一律以最新为准：挂起中的旧请求被替换（或作废），旧框的确认不会作用到新链接上。
   Future<void> handleIncomingDeepLink(String rawUrl) async {
     if (_disposed) return;
     final trimmed = rawUrl.trim();
@@ -320,8 +360,69 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     _lastDeepLinkUrl = trimmed;
     _lastDeepLinkAt = now;
 
+    // 同一条链接已经在等用户确认（冷启动 getInitialLink 与热启动事件重复送达等）：沿用现有确认框。
+    if (_pendingPairing.value?.rawLink == trimmed) return;
+
+    final UiParsedLink parsed;
     try {
-      await _client.pairWithLink(rawLink: trimmed);
+      parsed = _parseLink(trimmed);
+    } catch (e) {
+      _pendingPairing.value = null;
+      _deepLinkError = e.toString();
+      notifyListeners();
+      return;
+    }
+
+    if (pairingLinkNeedsConfirmation(parsed, PairingLinkOrigin.deepLink)) {
+      _pendingPairing.value = describePairingLink(trimmed, parsed);
+      return;
+    }
+
+    _pendingPairing.value = null;
+    await _pairWithLinkReportingError(trimmed);
+  }
+
+  /// 用户在确认框里点了「确认」。只认当前挂起的那一份请求（按实例同一性）：已被新链接
+  /// 替换或已取消的旧请求一律忽略，返回 false。
+  Future<bool> confirmPendingPairing(PairingConfirmRequest request) async {
+    if (_disposed || !identical(_pendingPairing.value, request)) return false;
+    _pendingPairing.value = null;
+    await _pairWithLinkReportingError(request.rawLink);
+    return true;
+  }
+
+  /// 用户取消（或关闭）确认框：丢弃该请求，不产生任何连接动作。旧请求的取消不影响新请求。
+  void cancelPendingPairing(PairingConfirmRequest request) {
+    if (_disposed || !identical(_pendingPairing.value, request)) return;
+    _pendingPairing.value = null;
+  }
+
+  /// 为确认框整理链接信息。核心首帧状态还没到（冷启动深链）时，用安全存储里读出的桌面列表
+  /// 推断已保存中转与核心即将连接的当前桌面（与核心 bootstrap 同一选法）。
+  PairingConfirmRequest describePairingLink(String rawLink, UiParsedLink link) {
+    final List<UiSavedDesktop> saved;
+    final String? currentKey;
+    if (_hasCoreState) {
+      saved = _state.savedDesktops;
+      currentKey = _state.currentDesktopKey;
+    } else {
+      saved = _bootDesktops;
+      final active = _bootActiveDesktopKey;
+      currentKey = (active != null && saved.any((d) => d.key == active))
+          ? active
+          : (saved.isNotEmpty ? saved.first.key : null);
+    }
+    return buildPairingConfirmRequest(
+      rawLink: rawLink,
+      link: link,
+      savedDesktops: saved,
+      currentDesktopKey: currentKey,
+    );
+  }
+
+  Future<void> _pairWithLinkReportingError(String rawLink) async {
+    try {
+      await _client.pairWithLink(rawLink: rawLink);
     } catch (e) {
       if (_disposed) return;
       _deepLinkError = e.toString();
@@ -346,10 +447,14 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  void _onStateUpdate(UiState next) {
+  void _onStateUpdate(UiState raw) {
     if (_disposed) return;
-    final prevAttachments = _state.attachmentsByPane;
+    // Rust 出口会省略与上一份相同的对话行（rowsUnchanged），先接回上一份的同一 List 实例。
+    final prev = _state;
+    final next = mergeElidedState(prev, raw);
+    final prevAttachments = prev.attachmentsByPane;
     _state = next;
+    _hasCoreState = true;
     _cleanupRetiredAttachmentTemps(prevAttachments, next.attachmentsByPane);
     if (next.savedDesktopsRev != _lastPersistedRev) {
       _lastPersistedRev = next.savedDesktopsRev;
@@ -357,7 +462,19 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         _storage.saveDesktops(next.savedDesktops, next.currentDesktopKey),
       );
     }
-    notifyListeners();
+    // 完整通知照发（别处仍监听整个 controller）；首页切片没变时不惊动首页。
+    super.notifyListeners();
+    if (homeSliceChanged(prev, next)) {
+      _homeNotifier.notify();
+    }
+  }
+
+  /// 非状态流的通知（初始化、偏好、更新进度、网络通断、深链报错）首页都可能展示，
+  /// 一律同时转发给 [homeListenable]；状态流推送走 [_onStateUpdate]，按首页切片裁剪。
+  @override
+  void notifyListeners() {
+    super.notifyListeners();
+    _homeNotifier.notify();
   }
 
   void _cleanupRetiredAttachmentTemps(
@@ -774,8 +891,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return _state.attachmentsByPane[paneId] ?? const [];
   }
 
-  UiParsedLink parsePairingLink(String raw) =>
-      parsePairingUrl(rawLink: raw);
+  UiParsedLink parsePairingLink(String raw) => _parseLink(raw);
 
   Future<void> pairWithLink(String rawLink) =>
       _client.pairWithLink(rawLink: rawLink);
@@ -900,7 +1016,14 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     unawaited(_nativeSub?.cancel());
     unawaited(_sub?.cancel());
     themeModeNotifier.dispose();
+    _pendingPairing.dispose();
+    _homeNotifier.dispose();
     _client.dispose();
     super.dispose();
   }
+}
+
+/// 可从外部触发通知的 [ChangeNotifier]（`notifyListeners` 是 protected）。
+class _SliceNotifier extends ChangeNotifier {
+  void notify() => notifyListeners();
 }

@@ -1,0 +1,342 @@
+import 'dart:async';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mini_term_mobile/src/app.dart';
+import 'package:mini_term_mobile/src/rust/api.dart';
+import 'package:mini_term_mobile/src/rust/api/types.dart';
+import 'package:mini_term_mobile/src/services/local_storage.dart';
+import 'package:mini_term_mobile/src/services/native_bridge.dart';
+import 'package:mini_term_mobile/src/state/app_controller.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// 不加载 Rust 动态库的 [MobileRelayClient] 替身：状态流由测试手动推送，记录配对调用。
+class FakeRelayClient implements MobileRelayClient {
+  final StreamController<UiState> states = StreamController<UiState>.broadcast();
+  final List<String> pairedLinks = [];
+  final List<List<UiSavedDesktop>> bootstraps = [];
+
+  void push(UiState state) => states.add(state);
+
+  @override
+  Stream<UiState> subscribeState() => states.stream;
+
+  @override
+  void bootstrap({
+    required List<UiSavedDesktop> savedDesktops,
+    String? activeDesktopKey,
+  }) {
+    bootstraps.add(savedDesktops);
+  }
+
+  @override
+  Future<void> pairWithLink({required String rawLink}) async {
+    pairedLinks.add(rawLink);
+  }
+
+  @override
+  void closeMirror() {}
+
+  @override
+  void loadOlderMirror() {}
+
+  @override
+  void clearCommandReceipt() {}
+
+  @override
+  void clearStartError() {}
+
+  @override
+  void requestProjectFiles({required String paneId, required String query}) {}
+
+  @override
+  void requestProjectSkills({required String paneId, required bool force}) {}
+
+  @override
+  void dispose() {}
+
+  @override
+  bool get isDisposed => false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// 内存版安全存储：可指定前若干次读取抛异常，统计读取次数。
+class MemorySecureStorage extends FlutterSecureStorage {
+  MemorySecureStorage({Map<String, String>? data, this.failingReads = 0})
+      : data = data ?? {};
+
+  final Map<String, String> data;
+  int failingReads;
+  int readCalls = 0;
+
+  @override
+  Future<String?> read({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    readCalls++;
+    if (failingReads > 0) {
+      failingReads--;
+      throw Exception('keystore temporarily unavailable');
+    }
+    return data[key];
+  }
+
+  @override
+  Future<void> write({
+    required String key,
+    required String? value,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    if (value == null) {
+      data.remove(key);
+    } else {
+      data[key] = value;
+    }
+  }
+
+  @override
+  Future<void> delete({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    data.remove(key);
+  }
+}
+
+/// 测试用的链接解析（替代 Rust `parsePairingUrl`）：
+/// `miniterm://<host>[:port]/?desktop=..[&scheme=http]#pair=..&pane=..`。
+UiParsedLink fakeParseLink(String raw) {
+  final uri = Uri.parse(raw);
+  if (uri.scheme != 'miniterm' || uri.host.isEmpty) {
+    throw Exception('Invalid URL: unsupported test link');
+  }
+  final plaintext = uri.queryParameters['scheme'] == 'http';
+  final fragment =
+      uri.fragment.isEmpty ? const <String, String>{} : Uri.splitQueryString(uri.fragment);
+  final host = uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
+  return UiParsedLink(
+    relayWsUrl: '${plaintext ? 'ws' : 'wss'}://$host/ws/mobile',
+    relayDisplayUrl: host,
+    pairingCode: fragment['pair'] ?? uri.queryParameters['pair'],
+    desktopId: uri.queryParameters['desktop'],
+    paneId: fragment['pane'],
+  );
+}
+
+AppController buildTestController({
+  FakeRelayClient? client,
+  String? initialLink,
+  MemorySecureStorage? secure,
+  Stream<NativeBridgeEvent>? nativeEvents,
+}) {
+  return AppController(
+    storage: LocalStorageService(
+      secureStorage: secure ?? MemorySecureStorage(),
+      secureReadRetryDelays: const [],
+    ),
+    client: client ?? FakeRelayClient(),
+    readInitialLink: () async => initialLink,
+    readNetworkOnline: () async => true,
+    readAppInfo: () async => null,
+    nativeEvents: nativeEvents ?? const Stream<NativeBridgeEvent>.empty(),
+    parseLink: fakeParseLink,
+    autoCheckUpdatesOnInit: false,
+  );
+}
+
+/// 拉起完整 App（`MiniTermMobileApp` → `PairingConfirmHost` → `HomeScreen`），等初始化跑完。
+Future<AppController> pumpTestApp(
+  WidgetTester tester, {
+  required FakeRelayClient client,
+  String? initialLink,
+  MemorySecureStorage? secure,
+}) async {
+  // 固定界面语言，断言不随宿主机系统语言变化
+  SharedPreferences.setMockInitialValues({'mt.mobile.lang': 'en'});
+  final controller = buildTestController(
+    client: client,
+    initialLink: initialLink,
+    secure: secure,
+  );
+  await tester.pumpWidget(MiniTermMobileApp(controller: controller));
+  for (var i = 0; i < 5 && !controller.initialized; i++) {
+    await tester.pump();
+  }
+  expect(controller.initialized, isTrue);
+  return controller;
+}
+
+/// 卸载界面后再释放 controller（顺序反过来会让仍挂载的页面去监听已释放的通知器）。
+Future<void> tearDownTestApp(
+  WidgetTester tester,
+  AppController controller,
+) async {
+  await tester.pumpWidget(const SizedBox.shrink());
+  controller.dispose();
+}
+
+const String testRelay = 'wss://relay.example.com/ws/mobile';
+const String testDesktopKey = '$testRelay::desk-1';
+
+UiSavedDesktop savedDesktop({
+  String relayWsUrl = testRelay,
+  String desktopId = 'desk-1',
+  String? name = 'Studio',
+}) =>
+    UiSavedDesktop(
+      key: '$relayWsUrl::$desktopId',
+      relayWsUrl: relayWsUrl,
+      relayDisplayUrl: Uri.parse(relayWsUrl).host,
+      desktopId: desktopId,
+      desktopName: name,
+      credential: 'cred-$desktopId',
+      updatedAtMs: 1,
+    );
+
+UiMirrorRow messageRow(int key) => UiMirrorRow(
+      key: key,
+      kind: UiMirrorRowKind.message,
+      message: UiMirrorMessage(
+        seq: key,
+        source: 'assistant',
+        content: 'row $key',
+        timestamp: '',
+        questions: const [],
+        labels: const [],
+      ),
+      tools: const [],
+      questionActive: false,
+      questionAnswered: false,
+      answeredLabels: const [],
+    );
+
+UiMirrorRow toolsRow(int key) => UiMirrorRow(
+      key: key,
+      kind: UiMirrorRowKind.tools,
+      tools: [
+        UiMirrorMessage(
+          seq: key,
+          source: 'assistant',
+          content: 'Read lib/main.dart',
+          timestamp: '',
+          kind: 'tool',
+          questions: const [],
+          labels: const [],
+          toolName: 'Read',
+          toolTarget: 'lib/main.dart',
+        ),
+        UiMirrorMessage(
+          seq: key + 1,
+          source: 'assistant',
+          content: 'Bash flutter test',
+          timestamp: '',
+          kind: 'tool',
+          questions: const [],
+          labels: const [],
+          toolName: 'Bash',
+          toolTarget: 'flutter test',
+        ),
+      ],
+      questionActive: false,
+      questionAnswered: false,
+      answeredLabels: const [],
+    );
+
+UiMirrorState mirrorState({
+  required List<UiMirrorRow> rows,
+  bool rowsUnchanged = false,
+  String paneId = 'pane-1',
+  bool hasMore = false,
+}) =>
+    UiMirrorState(
+      paneId: paneId,
+      title: 'Claude',
+      rows: rows,
+      rowsUnchanged: rowsUnchanged,
+      hasMore: hasMore,
+      loaded: true,
+      loadingOlder: false,
+      closed: false,
+      hasActiveQuestion: false,
+      // 每次都是新 Map（模拟 FRB 每次推送重新解码）
+      answeredProgress: <int, int>{},
+      viewMode: UiMirrorViewMode.chat,
+      terminalLoaded: false,
+    );
+
+UiAttachment uploadingAttachment(int sentBytes) => UiAttachment(
+      id: 'att-1',
+      uploadId: 'up-1',
+      name: 'big.bin',
+      mime: 'application/octet-stream',
+      localPath: '',
+      size: 1000,
+      sentBytes: sentBytes,
+      isImage: false,
+      large: false,
+      state: UiAttachmentState.uploading,
+    );
+
+/// 一份已连接的状态快照。所有列表都是新实例（模拟 FRB 每次推送重新解码出的对象）。
+UiState connectedState({
+  String paneStatus = 'ai-idle',
+  UiMirrorState? mirror,
+  Map<String, List<UiAttachment>>? attachments,
+  UiAssistState? assist,
+  List<UiSavedDesktop>? saved,
+}) {
+  return UiState(
+    phase: UiPhase.connected,
+    currentDesktopKey: testDesktopKey,
+    currentDesktopId: 'desk-1',
+    currentDesktopName: 'Studio',
+    currentRelayDisplay: 'relay.example.com',
+    establishedDesktopKey: testDesktopKey,
+    savedDesktops: saved ?? [savedDesktop()],
+    savedDesktopsRev: 0,
+    desktopOnline: true,
+    supportsHistory: true,
+    supportsTerminalView: false,
+    supportsInputAssist: true,
+    supportsAttachments: true,
+    projects: [
+      UiProject(
+        projectId: 'p1',
+        name: 'api',
+        panes: [
+          UiPane(
+            paneId: 'pane-1',
+            title: 'Claude',
+            status: paneStatus,
+            needsAttention: false,
+          ),
+        ],
+        canStartSession: true,
+        groupPath: <String>[],
+      ),
+    ],
+    launchers: [UiLauncher(id: 'l1', name: 'Claude Code')],
+    mirror: mirror,
+    assist: assist ?? UiAssistState(files: null, skills: null),
+    attachmentsByPane: attachments ?? <String, List<UiAttachment>>{},
+  );
+}

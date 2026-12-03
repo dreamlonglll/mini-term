@@ -87,6 +87,7 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   void refreshProjectHistory();
 
   /// 下拉刷新：在保留主视图的前提下强制重连并重新同步完整快照。
+  /// 已连接且有在途 / 排队上传时不拆连接（no-op），避免上传从头重传、待回执指令变「结果未知」。
   void refreshSessions();
 
   /// 移除指定附件卡片（已向桌面端登记过的自动补发 `UploadCancel`）。
@@ -138,6 +139,11 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   });
 
   /// 订阅不可变状态快照流（立即推送当前状态，此后每次变更推送一份）。
+  ///
+  /// 对话行（`mirror.rows` / `history_preview.rows`）与上一份**成功送达**的同一 pane /
+  /// 同一条历史会话完全相同时不重传：行清空并置 `rows_unchanged = true`，Dart 侧用
+  /// `mergeElidedState` 沿用上一份行（见 `state_elision` 模块）。每次订阅都从空记忆开始，
+  /// 首帧必是完整快照。
   Stream<UiState> subscribeState();
 
   /// 切换到另一台已配对桌面端。

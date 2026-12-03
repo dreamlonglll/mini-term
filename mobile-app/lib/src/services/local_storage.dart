@@ -43,12 +43,26 @@ class StoredPreferences {
 class LocalStorageService {
   LocalStorageService({
     FlutterSecureStorage? secureStorage,
-  }) : _secure = secureStorage ??
+    List<Duration>? secureReadRetryDelays,
+  })  : _secure = secureStorage ??
             const FlutterSecureStorage(
               iOptions: IOSOptions(
                 accessibility: KeychainAccessibility.first_unlock_this_device,
               ),
-            );
+            ),
+        _secureReadRetryDelays =
+            secureReadRetryDelays ?? defaultSecureReadRetryDelays;
+
+  /// 安全存储读取抛异常后的重试间隔（首次失败后依次等待；全部用完仍失败才降级为空列表）。
+  /// Keystore / Keychain 在冷启动、刚解锁、系统服务忙时偶发瞬时失败，直接当空列表会让
+  /// 之后任何一次保存覆盖掉原有配对。
+  static const List<Duration> defaultSecureReadRetryDelays = [
+    Duration(milliseconds: 150),
+    Duration(milliseconds: 350),
+    Duration(milliseconds: 700),
+  ];
+
+  final List<Duration> _secureReadRetryDelays;
 
   static const _desktopsKey = 'mt.mobile.saved_desktops.v1';
   static const _activeDesktopKey = 'mt.mobile.active_desktop_key.v1';
@@ -67,9 +81,14 @@ class LocalStorageService {
   final FlutterSecureStorage _secure;
 
   Future<StoredDesktopData> loadDesktops() async {
+    final entries = await _readDesktopEntriesWithRetry();
+    if (entries == null) {
+      // 多次重试仍读不出来：按空列表降级启动（内存态照常工作）。
+      return const StoredDesktopData(desktops: [], activeDesktopKey: null);
+    }
+    final (raw, active) = entries;
+    // 以下是读取成功后的内容解析：JSON 结构不对、字段缺失等非异常情况维持原口径（不重试）。
     try {
-      final raw = await _secure.read(key: _desktopsKey);
-      final active = await _secure.read(key: _activeDesktopKey);
       if (raw == null || raw.isEmpty) {
         return const StoredDesktopData(desktops: [], activeDesktopKey: null);
       }
@@ -115,6 +134,27 @@ class LocalStorageService {
       );
     } catch (_) {
       return const StoredDesktopData(desktops: [], activeDesktopKey: null);
+    }
+  }
+
+  /// 读取两条安全存储记录；读取抛异常时按 [_secureReadRetryDelays] 短间隔重试，
+  /// 全部失败返回 null。
+  Future<(String?, String?)?> _readDesktopEntriesWithRetry() async {
+    for (var attempt = 0;; attempt++) {
+      try {
+        final raw = await _secure.read(key: _desktopsKey);
+        final active = await _secure.read(key: _activeDesktopKey);
+        return (raw, active);
+      } catch (e) {
+        if (attempt >= _secureReadRetryDelays.length) {
+          debugPrint(
+            '[local_storage] secure storage read failed after '
+            '${attempt + 1} attempts, starting with no saved desktops: $e',
+          );
+          return null;
+        }
+        await Future<void>.delayed(_secureReadRetryDelays[attempt]);
+      }
     }
   }
 

@@ -26,6 +26,10 @@ class HomeScreen extends StatefulWidget {
 
   final AppController controller;
 
+  /// 测试钩子：首页整页 builder 的执行次数（仅 debug 构建计数），用于验证重建裁剪。
+  @visibleForTesting
+  static int debugBuildCount = 0;
+
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
@@ -75,6 +79,9 @@ class _HomeScreenState extends State<HomeScreen> {
           }
         });
       });
+      // 首页只听首页切片，镜像打开这次推送不会让首页重建、也就不会排帧：
+      // 主动请求一帧，保证上面的帧尾回调（推入镜像页）及时执行。
+      WidgetsBinding.instance.ensureVisualUpdate();
     }
 
     // 发起会话报错 6 秒后自动收起
@@ -100,6 +107,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ..hideCurrentSnackBar()
           ..showSnackBar(SnackBar(content: Text(text)));
       });
+      WidgetsBinding.instance.ensureVisualUpdate();
     }
   }
 
@@ -429,9 +437,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 只听首页切片：镜像 / 历史 / 补全 / 附件单独变化时（终端帧、上传进度、补全结果）
+    // 不重建整页——首页被镜像页盖住时仍挂载，以前会跟着每一帧整页重建。
+    // 路由协调、报错计时、深链报错提示仍由 initState 里对整个 controller 的监听负责。
     return ListenableBuilder(
-      listenable: widget.controller,
+      listenable: widget.controller.homeListenable,
       builder: (context, _) {
+        assert(() {
+          HomeScreen.debugBuildCount++;
+          return true;
+        }());
         final c = context.appColors;
         final s = widget.controller.strings;
         final st = widget.controller.state;

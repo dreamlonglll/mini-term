@@ -5,6 +5,7 @@ mod frb_generated;
 mod mirror_merge;
 mod mirror_rows;
 mod pairing;
+mod state_elision;
 mod upload;
 
-pub use client::MobileClientCore;
+pub use client::{MobileClientCore, DEFAULT_IDLE_TIMEOUT, IDLE_TIMEOUT_ERROR};

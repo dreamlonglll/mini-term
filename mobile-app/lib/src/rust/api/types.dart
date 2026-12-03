@@ -14,6 +14,9 @@ enum UiAssistFailReason {
   paneNotFound,
   notSupported,
   readFailed,
+
+  /// 本地判定：请求发出 15s 内桌面端没有回应（协议里没有对应值，只由移动端核心产生）。
+  timeout,
 }
 
 class UiAssistState {
@@ -245,6 +248,10 @@ class UiHistoryPreviewState {
   final String projectName;
   final UiHistorySession session;
   final List<UiMirrorRow> rows;
+
+  /// 为 true 时 `rows` 被省略为空：与上一份送达 Flutter 的同一条历史会话的行完全相同，
+  /// 接收方应沿用上一份的行（见 Dart `mergeElidedState`）。核心快照里恒为 false。
+  final bool rowsUnchanged;
   final bool hasMore;
   final bool loaded;
   final bool loadingOlder;
@@ -255,6 +262,7 @@ class UiHistoryPreviewState {
     required this.projectName,
     required this.session,
     required this.rows,
+    required this.rowsUnchanged,
     required this.hasMore,
     required this.loaded,
     required this.loadingOlder,
@@ -267,6 +275,7 @@ class UiHistoryPreviewState {
       projectName.hashCode ^
       session.hashCode ^
       rows.hashCode ^
+      rowsUnchanged.hashCode ^
       hasMore.hashCode ^
       loaded.hashCode ^
       loadingOlder.hashCode ^
@@ -281,6 +290,7 @@ class UiHistoryPreviewState {
           projectName == other.projectName &&
           session == other.session &&
           rows == other.rows &&
+          rowsUnchanged == other.rowsUnchanged &&
           hasMore == other.hasMore &&
           loaded == other.loaded &&
           loadingOlder == other.loadingOlder &&
@@ -464,6 +474,10 @@ class UiMirrorState {
   final String paneId;
   final String title;
   final List<UiMirrorRow> rows;
+
+  /// 为 true 时 `rows` 被省略为空：与上一份送达 Flutter 的同一 pane 的行完全相同，
+  /// 接收方应沿用上一份的行（见 Dart `mergeElidedState`）。核心快照里恒为 false。
+  final bool rowsUnchanged;
   final bool hasMore;
   final bool loaded;
   final bool loadingOlder;
@@ -480,6 +494,7 @@ class UiMirrorState {
     required this.paneId,
     required this.title,
     required this.rows,
+    required this.rowsUnchanged,
     required this.hasMore,
     required this.loaded,
     required this.loadingOlder,
@@ -498,6 +513,7 @@ class UiMirrorState {
       paneId.hashCode ^
       title.hashCode ^
       rows.hashCode ^
+      rowsUnchanged.hashCode ^
       hasMore.hashCode ^
       loaded.hashCode ^
       loadingOlder.hashCode ^
@@ -518,6 +534,7 @@ class UiMirrorState {
           paneId == other.paneId &&
           title == other.title &&
           rows == other.rows &&
+          rowsUnchanged == other.rowsUnchanged &&
           hasMore == other.hasMore &&
           loaded == other.loaded &&
           loadingOlder == other.loadingOlder &&

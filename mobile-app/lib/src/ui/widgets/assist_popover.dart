@@ -32,6 +32,7 @@ class AssistPopover extends StatelessWidget {
       UiAssistFailReason.paneNotFound => 'paneNotFound',
       UiAssistFailReason.notSupported => 'notSupported',
       UiAssistFailReason.readFailed => 'readFailed',
+      UiAssistFailReason.timeout => 'timeout',
     };
     return strings.assistErrorText(code);
   }

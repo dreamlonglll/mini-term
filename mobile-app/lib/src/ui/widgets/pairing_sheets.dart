@@ -4,7 +4,9 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../rust/api/types.dart';
 import '../../state/app_controller.dart';
+import '../../state/pairing_confirm.dart';
 import '../../theme/app_theme.dart';
+import 'pairing_confirm_dialog.dart';
 
 /// 粘贴配对链接底部抽屉：实时调用 Rust `parsePairingUrl` 校验并展示中转地址预览。
 Future<void> showPastePairingLinkSheet({
@@ -166,6 +168,11 @@ class _PastePairingLinkSheetState extends State<_PastePairingLinkSheet> {
                             ),
                           ),
                         ),
+                        const SizedBox(width: 6),
+                        RelaySecurityBadge(
+                          plaintext: isPlaintextRelayUrl(_parsed!.relayWsUrl),
+                          strings: s,
+                        ),
                       ],
                     ),
                     if (_parsed!.desktopId != null || _parsed!.pairingCode != null) ...[
@@ -187,6 +194,10 @@ class _PastePairingLinkSheetState extends State<_PastePairingLinkSheet> {
                   ],
                 ),
               ),
+              if (isPlaintextRelayUrl(_parsed!.relayWsUrl)) ...[
+                const SizedBox(height: 8),
+                PlaintextRelayWarning(strings: s),
+              ],
             ],
             if (_error != null) ...[
               const SizedBox(height: 8),
@@ -249,6 +260,9 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
   bool _torchOn = false;
   String? _scanFeedback;
 
+  /// 用户在确认框里拒绝过的链接：相机重启后不再对着同一张码反复弹框。
+  String? _declinedRaw;
+
   @override
   void dispose() {
     _scanner.dispose();
@@ -260,8 +274,10 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
     for (final barcode in capture.barcodes) {
       final raw = barcode.rawValue?.trim();
       if (raw == null || raw.isEmpty) continue;
+      if (raw == _declinedRaw) continue;
+      final UiParsedLink parsed;
       try {
-        widget.controller.parsePairingLink(raw);
+        parsed = widget.controller.parsePairingLink(raw);
       } catch (_) {
         if (mounted && _scanFeedback == null) {
           setState(() => _scanFeedback = raw);
@@ -272,6 +288,25 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
       _handled = true;
       HapticFeedback.mediumImpact();
       await _scanner.stop();
+
+      // 明文（非 wss://）链接先走与深链同一个确认框；加密链接维持直接配对
+      if (pairingLinkNeedsConfirmation(parsed, PairingLinkOrigin.qrScan)) {
+        if (!mounted) return;
+        final confirmed = await showPairingConfirmDialog(
+          context: context,
+          strings: widget.controller.strings,
+          request: widget.controller.describePairingLink(raw, parsed),
+        );
+        if (!mounted) return;
+        if (!confirmed) {
+          _declinedRaw = raw;
+          _handled = false;
+          setState(() => _scanFeedback = widget.controller.strings.scanDeclinedHint);
+          await _scanner.start();
+          return;
+        }
+      }
+
       try {
         await widget.controller.pairWithLink(raw);
         if (mounted) Navigator.of(context).pop();

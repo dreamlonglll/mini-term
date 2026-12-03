@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'state/app_controller.dart';
 import 'theme/app_theme.dart';
 import 'ui/screens/home_screen.dart';
+import 'ui/widgets/pairing_confirm_dialog.dart';
 
 class MiniTermMobileApp extends StatefulWidget {
   const MiniTermMobileApp({
@@ -55,7 +56,11 @@ class _MiniTermMobileAppState extends State<MiniTermMobileApp> {
           home: child,
         );
       },
-      child: HomeScreen(controller: _controller),
+      // 深链配对确认框挂在 home 路由里，经根 Navigator 弹出，盖在任何已推入的页面之上。
+      child: PairingConfirmHost(
+        controller: _controller,
+        child: HomeScreen(controller: _controller),
+      ),
     );
   }
 }

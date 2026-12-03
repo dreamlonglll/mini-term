@@ -2097,17 +2097,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   UiHistoryPreviewState dco_decode_ui_history_preview_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return UiHistoryPreviewState(
       projectId: dco_decode_String(arr[0]),
       projectName: dco_decode_String(arr[1]),
       session: dco_decode_ui_history_session(arr[2]),
       rows: dco_decode_list_ui_mirror_row(arr[3]),
-      hasMore: dco_decode_bool(arr[4]),
-      loaded: dco_decode_bool(arr[5]),
-      loadingOlder: dco_decode_bool(arr[6]),
-      error: dco_decode_opt_box_autoadd_ui_history_fail_reason(arr[7]),
+      rowsUnchanged: dco_decode_bool(arr[4]),
+      hasMore: dco_decode_bool(arr[5]),
+      loaded: dco_decode_bool(arr[6]),
+      loadingOlder: dco_decode_bool(arr[7]),
+      error: dco_decode_opt_box_autoadd_ui_history_fail_reason(arr[8]),
     );
   }
 
@@ -2188,23 +2189,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   UiMirrorState dco_decode_ui_mirror_state(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return UiMirrorState(
       paneId: dco_decode_String(arr[0]),
       title: dco_decode_String(arr[1]),
       rows: dco_decode_list_ui_mirror_row(arr[2]),
-      hasMore: dco_decode_bool(arr[3]),
-      loaded: dco_decode_bool(arr[4]),
-      loadingOlder: dco_decode_bool(arr[5]),
-      closed: dco_decode_bool(arr[6]),
-      hasActiveQuestion: dco_decode_bool(arr[7]),
-      pendingCommandId: dco_decode_opt_String(arr[8]),
-      answeredProgress: dco_decode_Map_i_64_u_32_None(arr[9]),
-      receipt: dco_decode_opt_box_autoadd_ui_command_receipt(arr[10]),
-      viewMode: dco_decode_ui_mirror_view_mode(arr[11]),
-      terminalScreen: dco_decode_opt_box_autoadd_ui_terminal_screen(arr[12]),
-      terminalLoaded: dco_decode_bool(arr[13]),
+      rowsUnchanged: dco_decode_bool(arr[3]),
+      hasMore: dco_decode_bool(arr[4]),
+      loaded: dco_decode_bool(arr[5]),
+      loadingOlder: dco_decode_bool(arr[6]),
+      closed: dco_decode_bool(arr[7]),
+      hasActiveQuestion: dco_decode_bool(arr[8]),
+      pendingCommandId: dco_decode_opt_String(arr[9]),
+      answeredProgress: dco_decode_Map_i_64_u_32_None(arr[10]),
+      receipt: dco_decode_opt_box_autoadd_ui_command_receipt(arr[11]),
+      viewMode: dco_decode_ui_mirror_view_mode(arr[12]),
+      terminalScreen: dco_decode_opt_box_autoadd_ui_terminal_screen(arr[13]),
+      terminalLoaded: dco_decode_bool(arr[14]),
     );
   }
 
@@ -3439,6 +3441,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_projectName = sse_decode_String(deserializer);
     var var_session = sse_decode_ui_history_session(deserializer);
     var var_rows = sse_decode_list_ui_mirror_row(deserializer);
+    var var_rowsUnchanged = sse_decode_bool(deserializer);
     var var_hasMore = sse_decode_bool(deserializer);
     var var_loaded = sse_decode_bool(deserializer);
     var var_loadingOlder = sse_decode_bool(deserializer);
@@ -3450,6 +3453,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       projectName: var_projectName,
       session: var_session,
       rows: var_rows,
+      rowsUnchanged: var_rowsUnchanged,
       hasMore: var_hasMore,
       loaded: var_loaded,
       loadingOlder: var_loadingOlder,
@@ -3551,6 +3555,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_paneId = sse_decode_String(deserializer);
     var var_title = sse_decode_String(deserializer);
     var var_rows = sse_decode_list_ui_mirror_row(deserializer);
+    var var_rowsUnchanged = sse_decode_bool(deserializer);
     var var_hasMore = sse_decode_bool(deserializer);
     var var_loaded = sse_decode_bool(deserializer);
     var var_loadingOlder = sse_decode_bool(deserializer);
@@ -3570,6 +3575,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       paneId: var_paneId,
       title: var_title,
       rows: var_rows,
+      rowsUnchanged: var_rowsUnchanged,
       hasMore: var_hasMore,
       loaded: var_loaded,
       loadingOlder: var_loadingOlder,
@@ -4847,6 +4853,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.projectName, serializer);
     sse_encode_ui_history_session(self.session, serializer);
     sse_encode_list_ui_mirror_row(self.rows, serializer);
+    sse_encode_bool(self.rowsUnchanged, serializer);
     sse_encode_bool(self.hasMore, serializer);
     sse_encode_bool(self.loaded, serializer);
     sse_encode_bool(self.loadingOlder, serializer);
@@ -4924,6 +4931,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.paneId, serializer);
     sse_encode_String(self.title, serializer);
     sse_encode_list_ui_mirror_row(self.rows, serializer);
+    sse_encode_bool(self.rowsUnchanged, serializer);
     sse_encode_bool(self.hasMore, serializer);
     sse_encode_bool(self.loaded, serializer);
     sse_encode_bool(self.loadingOlder, serializer);
@@ -5337,6 +5345,7 @@ class MobileRelayClientImpl extends RustOpaque implements MobileRelayClient {
       .crateApiMobileRelayClientRefreshProjectHistory(that: this);
 
   /// 下拉刷新：在保留主视图的前提下强制重连并重新同步完整快照。
+  /// 已连接且有在途 / 排队上传时不拆连接（no-op），避免上传从头重传、待回执指令变「结果未知」。
   void refreshSessions() =>
       RustLib.instance.api.crateApiMobileRelayClientRefreshSessions(that: this);
 
@@ -5439,6 +5448,11 @@ class MobileRelayClientImpl extends RustOpaque implements MobileRelayClient {
   );
 
   /// 订阅不可变状态快照流（立即推送当前状态，此后每次变更推送一份）。
+  ///
+  /// 对话行（`mirror.rows` / `history_preview.rows`）与上一份**成功送达**的同一 pane /
+  /// 同一条历史会话完全相同时不重传：行清空并置 `rows_unchanged = true`，Dart 侧用
+  /// `mergeElidedState` 沿用上一份行（见 `state_elision` 模块）。每次订阅都从空记忆开始，
+  /// 首帧必是完整快照。
   Stream<UiState> subscribeState() =>
       RustLib.instance.api.crateApiMobileRelayClientSubscribeState(that: this);
 

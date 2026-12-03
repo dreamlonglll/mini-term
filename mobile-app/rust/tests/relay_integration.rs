@@ -11,7 +11,7 @@ use mt_mobile_core::api::types::{
     UiAssistFailReason, UiAttachmentState, UiMirrorRowKind, UiMirrorViewMode, UiPhase,
     UiReceiptKind, UiState, UiTerminalKey, UiUploadFileInput,
 };
-use mt_mobile_core::MobileClientCore;
+use mt_mobile_core::{MobileClientCore, IDLE_TIMEOUT_ERROR};
 use mt_relay_protocol::{
     DesktopToRelay, MirrorMessage, MirrorQuestionItem, MirrorQuestionOption, MobileHistorySession,
     MobileLauncher, MobilePane, MobileProject, MobileProjectFile, MobileSkillItem, RelayToDesktop,
@@ -1248,6 +1248,8 @@ async fn miniterm_deeplink_opens_pane_in_place_and_resume_preserves_inflight_upl
     .await;
 
     client.on_app_resumed(45_000);
+    // 已连接且有在途上传时下拉刷新同样不得拆连接
+    client.refresh_sessions();
 
     // 桌面端确认 begin → chunk → result：若连接被拆，这里会失败或收到重连请求
     send_desktop(
@@ -1296,4 +1298,95 @@ async fn miniterm_deeplink_opens_pane_in_place_and_resume_preserves_inflight_upl
     assert_eq!(ready.attachments_by_pane["pane-dl"][0].upload_id, upload_id);
 
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+/// 读空闲看门狗：中转的 Ping 周期调到远超客户端空闲时限（等价于链路静默中断、
+/// 半开连接下 `stream.next()` 永久挂起），客户端必须自行判定断线、带固定文案走
+/// `WsClosed` → 退避重连，并自动回到 Connected。
+#[tokio::test]
+async fn idle_watchdog_drops_silent_link_and_reconnects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay_state = RelayState::new()
+        .with_desktop_key(Some(DESKTOP_KEY.into()))
+        .with_heartbeat(Duration::from_secs(60), Duration::from_secs(120));
+    tokio::spawn(axum::serve(listener, app(relay_state)).into_future());
+
+    let (mut desktop_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
+        .await
+        .expect("desktop connect failed");
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            desktop_key: DESKTOP_KEY.into(),
+            desktop_id: Some("desk-idle".into()),
+            desktop_name: Some("Idle Box".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::HelloAck { .. }
+    ));
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::PairingUpdate { paired: false }
+    ));
+    send_desktop(&mut desktop_ws, &DesktopToRelay::RequestPairingCode).await;
+    let code = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::PairingCode { code } => code,
+        other => panic!("expected PairingCode, got {other:?}"),
+    };
+
+    let client = MobileClientCore::with_idle_timeout(Duration::from_millis(600));
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<UiState>();
+    client.set_listener(Box::new(move |s| {
+        let _ = state_tx.send(s);
+    }));
+    let _ = wait_state(&mut state_rx, |s| s.phase == UiPhase::Idle).await;
+
+    client
+        .pair_with_link(format!("http://{addr}/?desktop=desk-idle#pair={code}"))
+        .await
+        .expect("pair link should parse");
+    let mut got_snapshot_req = false;
+    for _ in 0..2 {
+        if matches!(
+            recv_desktop(&mut desktop_ws).await,
+            RelayToDesktop::SessionsSnapshotRequest
+        ) {
+            got_snapshot_req = true;
+        }
+    }
+    assert!(got_snapshot_req);
+    let _ = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.desktop_online == Some(true)
+    })
+    .await;
+
+    // 此后中转与桌面端都不再发任何帧：看门狗到点按断线处理，进入退避重连并带上固定文案
+    let dropped = wait_state(&mut state_rx, |s| {
+        s.last_error.as_deref() == Some(IDLE_TIMEOUT_ERROR)
+    })
+    .await;
+    assert_eq!(dropped.phase, UiPhase::Reconnecting);
+    assert_eq!(dropped.current_desktop_id.as_deref(), Some("desk-idle"));
+
+    // 退避到点后用已存凭证自动重连：回到 Connected，握手成功清掉错误文案
+    let recovered = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.last_error.is_none()
+    })
+    .await;
+    assert_eq!(recovered.current_desktop_id.as_deref(), Some("desk-idle"));
+    assert_eq!(recovered.saved_desktops.len(), 1);
+
+    // 桌面端侧也能看到这是一条新连接：中转为重连上来的移动端再要一次快照
+    loop {
+        match recv_desktop(&mut desktop_ws).await {
+            RelayToDesktop::SessionsSnapshotRequest => break,
+            RelayToDesktop::PairingUpdate { .. } => continue,
+            other => panic!("unexpected desktop message after reconnect: {other:?}"),
+        }
+    }
 }

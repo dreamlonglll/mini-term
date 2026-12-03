@@ -45,6 +45,68 @@ Future<void> deleteManagedUploadTempFile(String localPath) async {
   } catch (_) {}
 }
 
+/// 把系统选择器（`image_picker` 拍照 / 相册）落在应用临时目录里的副本挪进托管的
+/// `mt_uploads`，让 [deleteManagedUploadTempFile] / [cleanupStaleUploadTempFiles] 覆盖到它，
+/// 不再在缓存目录里无限累积。返回之后应使用的路径。
+///
+/// 硬约束：只挪动解析后确实位于 [tempRoot]（默认 `Directory.systemTemp`）之下、且尚不在
+/// [managedDir]（默认 `mt_uploads`）里的文件；同分区 rename，不复制、不删除。任何一步不满足
+/// 或失败都原样返回 [path]，绝不移动或删除用户的原始文件，也不让添加附件失败。
+Future<String> adoptPickerTempFile(
+  String path, {
+  Directory? tempRoot,
+  Directory? managedDir,
+}) async {
+  if (path.isEmpty) return path;
+  try {
+    final source = File(path);
+    if (!await source.exists()) return path;
+
+    final root = await (tempRoot ?? Directory.systemTemp).resolveSymbolicLinks();
+    final managed = managedDir ?? _uploadTempDir();
+    final resolvedSource = await source.resolveSymbolicLinks();
+    if (!_isStrictlyInside(resolvedSource, root)) return path;
+    if (await managed.exists() &&
+        _isStrictlyInside(
+          resolvedSource,
+          await managed.resolveSymbolicLinks(),
+        )) {
+      return path;
+    }
+
+    if (!await managed.exists()) {
+      await managed.create(recursive: true);
+    }
+    final rawName = source.uri.pathSegments.isNotEmpty
+        ? source.uri.pathSegments.last
+        : 'picked';
+    final safeName = rawName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final target =
+        '${managed.path}${Platform.pathSeparator}pick_${stamp}_$safeName';
+    final moved = await source.rename(target);
+    return moved.path;
+  } catch (_) {
+    return path;
+  }
+}
+
+bool _isStrictlyInside(String child, String parent) {
+  final sep = Platform.pathSeparator;
+  final prefix = parent.endsWith(sep) ? parent : '$parent$sep';
+  if (Platform.isWindows) {
+    return child.toLowerCase().startsWith(prefix.toLowerCase());
+  }
+  return child.startsWith(prefix);
+}
+
+/// 只有移动端的 `image_picker` 一定返回应用自己的缓存副本；桌面端实现会直接返回用户选中的
+/// 原文件路径（哪怕它恰好在系统临时目录里），不能挪动。
+bool get _pickerReturnsAppOwnedCopies => Platform.isAndroid || Platform.isIOS;
+
+Future<String> _adoptIfAppOwnedCopy(String path) =>
+    _pickerReturnsAppOwnedCopies ? adoptPickerTempFile(path) : Future.value(path);
+
 /// 底部弹出附件来源选择抽屉：拍照 / 从相册选图 / 选择任意文件。
 ///
 /// - 图片来源使用 `ImagePicker` 原生按长边 2048、JPEG 质量 85 压缩；
@@ -139,7 +201,7 @@ Future<List<UiUploadFileInput>> _pickForSource(_AttachSource source) async {
       if (photo == null) return const [];
       return [
         UiUploadFileInput(
-          localPath: photo.path,
+          localPath: await _adoptIfAppOwnedCopy(photo.path),
           name: photo.name.isNotEmpty ? photo.name : 'photo.jpg',
           mime: photo.mimeType ?? 'image/jpeg',
         ),
@@ -150,15 +212,17 @@ Future<List<UiUploadFileInput>> _pickForSource(_AttachSource source) async {
         maxHeight: 2048,
         imageQuality: 85,
       );
-      return photos
-          .map(
-            (p) => UiUploadFileInput(
-              localPath: p.path,
-              name: p.name.isNotEmpty ? p.name : 'image.jpg',
-              mime: p.mimeType ?? '',
-            ),
-          )
-          .toList(growable: false);
+      final out = <UiUploadFileInput>[];
+      for (final p in photos) {
+        out.add(
+          UiUploadFileInput(
+            localPath: await _adoptIfAppOwnedCopy(p.path),
+            name: p.name.isNotEmpty ? p.name : 'image.jpg',
+            mime: p.mimeType ?? '',
+          ),
+        );
+      }
+      return out;
     case _AttachSource.files:
       final picked = await openFiles();
       if (picked.isEmpty) return const [];

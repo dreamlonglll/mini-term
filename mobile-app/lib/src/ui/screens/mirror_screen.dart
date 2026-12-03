@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../../i18n/app_strings.dart';
 import '../../rust/api/types.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
@@ -25,6 +27,11 @@ class MirrorScreen extends StatefulWidget {
   });
 
   final AppController controller;
+
+  /// 测试钩子：对话视图消息列表子树真正（重新）构建的次数（仅 debug 构建计数），
+  /// 用于验证记忆化裁剪生效。
+  @visibleForTesting
+  static int debugChatListBuildCount = 0;
 
   @override
   State<MirrorScreen> createState() => _MirrorScreenState();
@@ -51,6 +58,13 @@ class _MirrorScreenState extends State<MirrorScreen> {
   String? _lastTriggeredKey;
   bool _popped = false;
   UiMirrorState? _cachedMirror;
+
+  /// 对话消息列表子树的记忆：输入（见 [_ChatListInputs]）全部未变时复用同一 Widget 实例。
+  _ChatListInputs? _chatListInputs;
+  Widget? _chatListWidget;
+
+  /// 列表依赖的本地状态（工具组展开、跨 pane 复位）变化时递增，作废上面的记忆。
+  int _chatListLocalRev = 0;
 
   @override
   void initState() {
@@ -242,6 +256,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
         _lastSentText = null;
         _lastSentCommandId = null;
         _expandedToolGroups.clear();
+        _chatListLocalRev++;
         _anchorRowKey = null;
         _initialScrollDone = false;
         _lastRowCount = 0;
@@ -341,6 +356,192 @@ class _MirrorScreenState extends State<MirrorScreen> {
         };
         return s.receiptUnknown(cause);
     }
+  }
+
+  void _toggleToolGroup(int rowKey) {
+    setState(() {
+      if (!_expandedToolGroups.remove(rowKey)) {
+        _expandedToolGroups.add(rowKey);
+      }
+      _chatListLocalRev++;
+    });
+  }
+
+  /// 对话消息列表（含骨架 / 空态）的记忆化入口。
+  ///
+  /// 上传进度每个分块、补全结果、终端帧、回执、`_atBottom` 切换都会让整页 builder 重跑；
+  /// 只要 [_ChatListInputs] 全部未变就原样返回上一次构建出的同一个 Widget 实例，Flutter
+  /// 据 identical 跳过整棵子树（`CustomScrollView` 与各 `SliverList`）的重建。对话行按实例
+  /// 同一性比较：`mergeElidedState` 保证行没变时沿用上一份的同一个 `List`。
+  Widget _memoChatList({
+    required UiMirrorState mirror,
+    required AppStrings s,
+    required AppColors c,
+    required bool linkDown,
+    required bool offline,
+    required bool sending,
+    required bool supportsTerminalView,
+  }) {
+    final inputs = _ChatListInputs(
+      rows: mirror.rows,
+      loaded: mirror.loaded,
+      hasMore: mirror.hasMore,
+      loadingOlder: mirror.loadingOlder,
+      closed: mirror.closed,
+      answeredProgress: mirror.answeredProgress,
+      linkDown: linkDown,
+      offline: offline,
+      sending: sending,
+      supportsTerminalView: supportsTerminalView,
+      lang: s.lang,
+      colors: c,
+      anchorKey: _anchorRowKey,
+      localRev: _chatListLocalRev,
+    );
+    final cachedInputs = _chatListInputs;
+    final cachedWidget = _chatListWidget;
+    if (cachedWidget != null &&
+        cachedInputs != null &&
+        cachedInputs.sameAs(inputs)) {
+      return cachedWidget;
+    }
+    final built = _buildChatList(
+      mirror: mirror,
+      s: s,
+      c: c,
+      linkDown: linkDown,
+      offline: offline,
+      sending: sending,
+      supportsTerminalView: supportsTerminalView,
+    );
+    // 构建时可能刚立 / 换了锚点（_anchorRowKey 在构建中更新）：按构建后的锚点记忆，
+    // 下一次同样的输入才能命中。
+    _chatListInputs = inputs.withAnchorKey(_anchorRowKey);
+    _chatListWidget = built;
+    return built;
+  }
+
+  Widget _buildChatList({
+    required UiMirrorState mirror,
+    required AppStrings s,
+    required AppColors c,
+    required bool linkDown,
+    required bool offline,
+    required bool sending,
+    required bool supportsTerminalView,
+  }) {
+    assert(() {
+      MirrorScreen.debugChatListBuildCount++;
+      return true;
+    }());
+
+    if (!mirror.loaded) {
+      return _MirrorSkeleton(label: s.mirrorLoading);
+    }
+    if (mirror.rows.isEmpty) {
+      return Center(
+        child: Text(
+          s.mirrorEmpty,
+          style: TextStyle(
+            color: c.textMuted,
+            fontSize: 14.5,
+          ),
+        ),
+      );
+    }
+
+    final anchored = splitRowsAroundAnchor(mirror.rows, _anchorRowKey);
+    _anchorRowKey = anchored.anchorKey;
+
+    Widget buildRow(UiMirrorRow row) {
+      return KeyedSubtree(
+        key: ValueKey(row.key),
+        child: switch (row.kind) {
+          UiMirrorRowKind.message => MirrorMessageCard(
+              message: row.message!,
+              strings: s,
+            ),
+          UiMirrorRowKind.interrupt => InterruptRowWidget(
+              message: row.message!,
+              strings: s,
+            ),
+          UiMirrorRowKind.tools => ToolGroupCard(
+              tools: row.tools,
+              expanded: _expandedToolGroups.contains(row.key),
+              strings: s,
+              onToggle: () => _toggleToolGroup(row.key),
+            ),
+          UiMirrorRowKind.question => QuestionCardWidget(
+              row: row,
+              strings: s,
+              canInteract: !mirror.closed && !linkDown && !offline,
+              sending: sending,
+              answeredProgress: mirror.answeredProgress[row.key] ?? 0,
+              onOpenTerminal: supportsTerminalView ? _switchToTerminal : null,
+              onSelectOption: (seq, qid, qi, oi) {
+                widget.controller.answerQuestion(
+                  seq: seq,
+                  questionId: qid,
+                  questionIndex: qi,
+                  optionIndex: oi,
+                );
+              },
+            ),
+        },
+      );
+    }
+
+    return CustomScrollView(
+      controller: _scrollController,
+      center: _centerKey,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      slivers: [
+        if (mirror.hasMore)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+            sliver: SliverToBoxAdapter(
+              child: Center(
+                child: OutlinedButton.icon(
+                  onPressed: mirror.loadingOlder || linkDown || offline
+                      ? null
+                      : widget.controller.loadOlderMirror,
+                  icon: mirror.loadingOlder
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.history_rounded, size: 16),
+                  label: Text(
+                    mirror.loadingOlder ? s.loadingOlder : s.loadOlder,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        if (anchored.olderReversed.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(14, mirror.hasMore ? 0 : 12, 14, 0),
+            sliver: SliverList.builder(
+              itemCount: anchored.olderReversed.length,
+              itemBuilder: (_, idx) => buildRow(anchored.olderReversed[idx]),
+            ),
+          ),
+        SliverPadding(
+          key: _centerKey,
+          padding: EdgeInsets.fromLTRB(
+            14,
+            (mirror.hasMore || anchored.olderReversed.isNotEmpty) ? 0 : 12,
+            14,
+            20,
+          ),
+          sliver: SliverList.builder(
+            itemCount: anchored.newer.length,
+            itemBuilder: (_, idx) => buildRow(anchored.newer[idx]),
+          ),
+        ),
+      ],
+    );
   }
 
   @override
@@ -543,172 +744,15 @@ class _MirrorScreenState extends State<MirrorScreen> {
                         GestureDetector(
                           behavior: HitTestBehavior.translucent,
                           onTap: () => _inputFocus.unfocus(),
-                          child: !mirror.loaded
-                              ? _MirrorSkeleton(label: s.mirrorLoading)
-                              : mirror.rows.isEmpty
-                                  ? Center(
-                                      child: Text(
-                                        s.mirrorEmpty,
-                                        style: TextStyle(
-                                          color: c.textMuted,
-                                          fontSize: 14.5,
-                                        ),
-                                      ),
-                                    )
-                                  : () {
-                                      final anchored = splitRowsAroundAnchor(
-                                        mirror.rows,
-                                        _anchorRowKey,
-                                      );
-                                      _anchorRowKey = anchored.anchorKey;
-
-                                      Widget buildRow(UiMirrorRow row) {
-                                        return KeyedSubtree(
-                                          key: ValueKey(row.key),
-                                          child: switch (row.kind) {
-                                            UiMirrorRowKind.message =>
-                                              MirrorMessageCard(
-                                                message: row.message!,
-                                                strings: s,
-                                              ),
-                                            UiMirrorRowKind.interrupt =>
-                                              InterruptRowWidget(
-                                                message: row.message!,
-                                                strings: s,
-                                              ),
-                                            UiMirrorRowKind.tools =>
-                                              ToolGroupCard(
-                                                tools: row.tools,
-                                                expanded: _expandedToolGroups
-                                                    .contains(row.key),
-                                                strings: s,
-                                                onToggle: () => setState(() {
-                                                  if (!_expandedToolGroups
-                                                      .remove(row.key)) {
-                                                    _expandedToolGroups
-                                                        .add(row.key);
-                                                  }
-                                                }),
-                                              ),
-                                            UiMirrorRowKind.question =>
-                                              QuestionCardWidget(
-                                                row: row,
-                                                strings: s,
-                                                canInteract: !mirror.closed &&
-                                                    !linkDown &&
-                                                    !offline,
-                                                sending: sending,
-                                                answeredProgress:
-                                                    mirror.answeredProgress[
-                                                            row.key] ??
-                                                        0,
-                                                onOpenTerminal:
-                                                    st.supportsTerminalView
-                                                        ? _switchToTerminal
-                                                        : null,
-                                                onSelectOption:
-                                                    (seq, qid, qi, oi) {
-                                                  widget.controller
-                                                      .answerQuestion(
-                                                    seq: seq,
-                                                    questionId: qid,
-                                                    questionIndex: qi,
-                                                    optionIndex: oi,
-                                                  );
-                                                },
-                                              ),
-                                          },
-                                        );
-                                      }
-
-                                      return CustomScrollView(
-                                        controller: _scrollController,
-                                        center: _centerKey,
-                                        keyboardDismissBehavior:
-                                            ScrollViewKeyboardDismissBehavior
-                                                .onDrag,
-                                        slivers: [
-                                          if (mirror.hasMore)
-                                            SliverPadding(
-                                              padding:
-                                                  const EdgeInsets.fromLTRB(
-                                                14,
-                                                12,
-                                                14,
-                                                10,
-                                              ),
-                                              sliver: SliverToBoxAdapter(
-                                                child: Center(
-                                                  child: OutlinedButton.icon(
-                                                    onPressed:
-                                                        mirror.loadingOlder ||
-                                                                linkDown ||
-                                                                offline
-                                                            ? null
-                                                            : widget.controller
-                                                                .loadOlderMirror,
-                                                    icon: mirror.loadingOlder
-                                                        ? const SizedBox(
-                                                            width: 14,
-                                                            height: 14,
-                                                            child:
-                                                                CircularProgressIndicator(
-                                                              strokeWidth: 2,
-                                                            ),
-                                                          )
-                                                        : const Icon(
-                                                            Icons
-                                                                .history_rounded,
-                                                            size: 16,
-                                                          ),
-                                                    label: Text(
-                                                      mirror.loadingOlder
-                                                          ? s.loadingOlder
-                                                          : s.loadOlder,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          if (anchored.olderReversed.isNotEmpty)
-                                            SliverPadding(
-                                              padding: EdgeInsets.fromLTRB(
-                                                14,
-                                                mirror.hasMore ? 0 : 12,
-                                                14,
-                                                0,
-                                              ),
-                                              sliver: SliverList.builder(
-                                                itemCount: anchored
-                                                    .olderReversed.length,
-                                                itemBuilder: (_, idx) =>
-                                                    buildRow(
-                                                  anchored.olderReversed[idx],
-                                                ),
-                                              ),
-                                            ),
-                                          SliverPadding(
-                                            key: _centerKey,
-                                            padding: EdgeInsets.fromLTRB(
-                                              14,
-                                              (mirror.hasMore ||
-                                                      anchored.olderReversed
-                                                          .isNotEmpty)
-                                                  ? 0
-                                                  : 12,
-                                              14,
-                                              20,
-                                            ),
-                                            sliver: SliverList.builder(
-                                              itemCount: anchored.newer.length,
-                                              itemBuilder: (_, idx) => buildRow(
-                                                anchored.newer[idx],
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      );
-                                    }(),
+                          child: _memoChatList(
+                            mirror: mirror,
+                            s: s,
+                            c: c,
+                            linkDown: linkDown,
+                            offline: offline,
+                            sending: sending,
+                            supportsTerminalView: st.supportsTerminalView,
+                          ),
                         ),
                         // 上翻阅读历史时浮现的「回到底部」胶囊
                         if (!_atBottom && mirror.rows.isNotEmpty)
@@ -1016,6 +1060,83 @@ class _MirrorScreenState extends State<MirrorScreen> {
       },
     );
   }
+}
+
+/// 对话消息列表子树的全部输入。任何一项变化都要重建列表；全部相同则复用上次的 Widget 实例。
+///
+/// ⚠️ 列表构建（[_MirrorScreenState._buildChatList]）新读到的外部值要同步加进来，否则那个值
+/// 单独变化时列表不会刷新。
+@immutable
+class _ChatListInputs {
+  const _ChatListInputs({
+    required this.rows,
+    required this.loaded,
+    required this.hasMore,
+    required this.loadingOlder,
+    required this.closed,
+    required this.answeredProgress,
+    required this.linkDown,
+    required this.offline,
+    required this.sending,
+    required this.supportsTerminalView,
+    required this.lang,
+    required this.colors,
+    required this.anchorKey,
+    required this.localRev,
+  });
+
+  /// 按实例同一性比较（行没变时 `mergeElidedState` 沿用同一个 List）。
+  final List<UiMirrorRow> rows;
+  final bool loaded;
+  final bool hasMore;
+  final bool loadingOlder;
+  final bool closed;
+
+  /// 每次推送都是新解码的 Map，按内容比较。
+  final Map<int, int> answeredProgress;
+  final bool linkDown;
+  final bool offline;
+  final bool sending;
+  final bool supportsTerminalView;
+  final AppLang lang;
+
+  /// 主题色板（亮 / 暗切换或主题动画插值时实例会变）。
+  final AppColors colors;
+  final int? anchorKey;
+  final int localRev;
+
+  _ChatListInputs withAnchorKey(int? key) => _ChatListInputs(
+        rows: rows,
+        loaded: loaded,
+        hasMore: hasMore,
+        loadingOlder: loadingOlder,
+        closed: closed,
+        answeredProgress: answeredProgress,
+        linkDown: linkDown,
+        offline: offline,
+        sending: sending,
+        supportsTerminalView: supportsTerminalView,
+        lang: lang,
+        colors: colors,
+        anchorKey: key,
+        localRev: localRev,
+      );
+
+  bool sameAs(_ChatListInputs o) =>
+      identical(rows, o.rows) &&
+      loaded == o.loaded &&
+      hasMore == o.hasMore &&
+      loadingOlder == o.loadingOlder &&
+      closed == o.closed &&
+      linkDown == o.linkDown &&
+      offline == o.offline &&
+      sending == o.sending &&
+      supportsTerminalView == o.supportsTerminalView &&
+      lang == o.lang &&
+      identical(colors, o.colors) &&
+      anchorKey == o.anchorKey &&
+      localRev == o.localRev &&
+      mapEquals(answeredProgress, o.answeredProgress);
 }
 
 class _ViewModePill extends StatelessWidget {

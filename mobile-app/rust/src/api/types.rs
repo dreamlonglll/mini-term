@@ -558,6 +558,9 @@ pub struct UiHistoryPreviewState {
     pub project_name: String,
     pub session: UiHistorySession,
     pub rows: Vec<UiMirrorRow>,
+    /// 为 true 时 `rows` 被省略为空：与上一份送达 Flutter 的同一条历史会话的行完全相同，
+    /// 接收方应沿用上一份的行（见 Dart `mergeElidedState`）。核心快照里恒为 false。
+    pub rows_unchanged: bool,
     pub has_more: bool,
     pub loaded: bool,
     pub loading_older: bool,
@@ -570,6 +573,8 @@ pub enum UiAssistFailReason {
     PaneNotFound,
     NotSupported,
     ReadFailed,
+    /// 本地判定：请求发出 15s 内桌面端没有回应（协议里没有对应值，只由移动端核心产生）。
+    Timeout,
 }
 
 impl From<AssistFailReason> for UiAssistFailReason {
@@ -703,6 +708,9 @@ pub struct UiMirrorState {
     pub pane_id: String,
     pub title: String,
     pub rows: Vec<UiMirrorRow>,
+    /// 为 true 时 `rows` 被省略为空：与上一份送达 Flutter 的同一 pane 的行完全相同，
+    /// 接收方应沿用上一份的行（见 Dart `mergeElidedState`）。核心快照里恒为 false。
+    pub rows_unchanged: bool,
     pub has_more: bool,
     pub loaded: bool,
     pub loading_older: bool,

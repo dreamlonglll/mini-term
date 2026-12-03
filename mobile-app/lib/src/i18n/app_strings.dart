@@ -40,6 +40,34 @@ class AppStrings {
   String get networkOfflineShort => isZh ? '当前无网络连接' : 'No internet connection';
   String get deepLinkFailedPrefix => isZh ? '无法打开链接：' : 'Could not open link: ';
 
+  // ── 配对确认（深链 / 明文扫码）与加密提示 ──
+  String get pairConfirmTitle => isZh ? '与这台桌面端配对？' : 'Pair with this desktop?';
+  String get connectConfirmTitle => isZh ? '连接这个中转服务器？' : 'Connect to this relay?';
+  String get pairConfirmIntro => isZh
+      ? '有链接请求本 App 与下面的中转服务器配对。只有在你刚刚于桌面端 mini-term 生成这个二维码或链接时才确认：配对后，你发出的指令和上传的附件都会经过这个中转。'
+      : 'A link is asking this app to pair with the relay below. Only confirm if you just generated this QR code or link in desktop mini-term — after pairing, your commands and attachments go through this relay.';
+  String get connectConfirmIntro => isZh
+      ? '扫到的链接会让本 App 连接下面的中转服务器，请核对地址。'
+      : 'The scanned link will connect this app to the relay below. Check the address.';
+  String get pairConfirmRelayLabel => isZh ? '中转地址' : 'Relay';
+  String get pairConfirmDesktopLabel => isZh ? '桌面标识' : 'Desktop ID';
+  String get relayEncrypted => isZh ? '加密连接（wss://）' : 'Encrypted (wss://)';
+  String get relayPlaintext => isZh ? '未加密（ws:// 明文）' : 'Not encrypted (ws://)';
+  String get pairConfirmNewRelay => isZh
+      ? '这是一个新的中转服务器：本机已配对的桌面端都不在这个地址上。'
+      : 'This is a new relay server — none of your paired desktops use this address.';
+  String get plaintextRelayWarning => isZh
+      ? '明文连接：配对凭证以及之后的指令、附件都会以明文传输，同一网络中的他人可以窃听或篡改。仅建议在可信的局域网内使用。'
+      : 'Unencrypted connection: the pairing credential and all later commands and attachments are sent in plain text and can be read or altered by others on the network. Only use this on a trusted local network.';
+  String pairConfirmLeaveCurrent(String desktopLabel) => isZh
+      ? '确认后将离开当前连接的桌面端「$desktopLabel」，改连这个中转。'
+      : 'Confirming will leave the current desktop "$desktopLabel" and switch to this relay.';
+  String get pairConfirmAction => isZh ? '确认配对' : 'Pair';
+  String get connectConfirmAction => isZh ? '确认连接' : 'Connect';
+  String get scanDeclinedHint => isZh
+      ? '已取消该链接，可对准其他二维码重新扫描'
+      : 'Cancelled — point the camera at another QR code';
+
   String get revokedTitle => isZh ? '配对已失效，请重新扫码' : 'Pairing revoked';
   String get revokedHint => isZh
       ? '新设备完成了配对，或桌面端重置了配对。请在桌面端重新生成二维码。'
@@ -452,6 +480,10 @@ class AppStrings {
         return isZh ? '会话已关闭' : 'Session closed';
       case 'notSupported':
         return isZh ? '该项目不支持文件/技能扫描' : 'Not supported for this project';
+      case 'timeout':
+        return isZh
+            ? '桌面端响应超时，请稍后重试'
+            : 'Desktop did not respond in time — try again';
       default:
         return isZh ? '获取补全列表失败' : 'Failed to load suggestions';
     }
@@ -541,6 +573,11 @@ class AppStrings {
     }
     if (msg == 'Handshake timed out') {
       return isZh ? '中转握手超时，请稍后重试' : 'Relay handshake timed out';
+    }
+    if (msg == 'Relay heartbeat timed out') {
+      return isZh
+          ? '中转长时间无响应（心跳超时），连接已断开'
+          : 'Relay stopped responding (heartbeat timed out)';
     }
     if (msg == 'Client stopped') {
       return isZh ? '客户端已停止' : 'Client stopped';

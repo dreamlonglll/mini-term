@@ -2473,6 +2473,7 @@ impl SseDecode for crate::api::types::UiAssistFailReason {
             1 => crate::api::types::UiAssistFailReason::PaneNotFound,
             2 => crate::api::types::UiAssistFailReason::NotSupported,
             3 => crate::api::types::UiAssistFailReason::ReadFailed,
+            4 => crate::api::types::UiAssistFailReason::Timeout,
             _ => unreachable!("Invalid variant for UiAssistFailReason: {}", inner),
         };
     }
@@ -2670,6 +2671,7 @@ impl SseDecode for crate::api::types::UiHistoryPreviewState {
         let mut var_projectName = <String>::sse_decode(deserializer);
         let mut var_session = <crate::api::types::UiHistorySession>::sse_decode(deserializer);
         let mut var_rows = <Vec<crate::api::types::UiMirrorRow>>::sse_decode(deserializer);
+        let mut var_rowsUnchanged = <bool>::sse_decode(deserializer);
         let mut var_hasMore = <bool>::sse_decode(deserializer);
         let mut var_loaded = <bool>::sse_decode(deserializer);
         let mut var_loadingOlder = <bool>::sse_decode(deserializer);
@@ -2680,6 +2682,7 @@ impl SseDecode for crate::api::types::UiHistoryPreviewState {
             project_name: var_projectName,
             session: var_session,
             rows: var_rows,
+            rows_unchanged: var_rowsUnchanged,
             has_more: var_hasMore,
             loaded: var_loaded,
             loading_older: var_loadingOlder,
@@ -2795,6 +2798,7 @@ impl SseDecode for crate::api::types::UiMirrorState {
         let mut var_paneId = <String>::sse_decode(deserializer);
         let mut var_title = <String>::sse_decode(deserializer);
         let mut var_rows = <Vec<crate::api::types::UiMirrorRow>>::sse_decode(deserializer);
+        let mut var_rowsUnchanged = <bool>::sse_decode(deserializer);
         let mut var_hasMore = <bool>::sse_decode(deserializer);
         let mut var_loaded = <bool>::sse_decode(deserializer);
         let mut var_loadingOlder = <bool>::sse_decode(deserializer);
@@ -2813,6 +2817,7 @@ impl SseDecode for crate::api::types::UiMirrorState {
             pane_id: var_paneId,
             title: var_title,
             rows: var_rows,
+            rows_unchanged: var_rowsUnchanged,
             has_more: var_hasMore,
             loaded: var_loaded,
             loading_older: var_loadingOlder,
@@ -3425,6 +3430,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiAssistFailReason {
             Self::PaneNotFound => 1.into_dart(),
             Self::NotSupported => 2.into_dart(),
             Self::ReadFailed => 3.into_dart(),
+            Self::Timeout => 4.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3697,6 +3703,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiHistoryPreviewState 
             self.project_name.into_into_dart().into_dart(),
             self.session.into_into_dart().into_dart(),
             self.rows.into_into_dart().into_dart(),
+            self.rows_unchanged.into_into_dart().into_dart(),
             self.has_more.into_into_dart().into_dart(),
             self.loaded.into_into_dart().into_dart(),
             self.loading_older.into_into_dart().into_dart(),
@@ -3846,6 +3853,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorState {
             self.pane_id.into_into_dart().into_dart(),
             self.title.into_into_dart().into_dart(),
             self.rows.into_into_dart().into_dart(),
+            self.rows_unchanged.into_into_dart().into_dart(),
             self.has_more.into_into_dart().into_dart(),
             self.loaded.into_into_dart().into_dart(),
             self.loading_older.into_into_dart().into_dart(),
@@ -4908,6 +4916,7 @@ impl SseEncode for crate::api::types::UiAssistFailReason {
                 crate::api::types::UiAssistFailReason::PaneNotFound => 1,
                 crate::api::types::UiAssistFailReason::NotSupported => 2,
                 crate::api::types::UiAssistFailReason::ReadFailed => 3,
+                crate::api::types::UiAssistFailReason::Timeout => 4,
                 _ => {
                     unimplemented!("");
                 }
@@ -5089,6 +5098,7 @@ impl SseEncode for crate::api::types::UiHistoryPreviewState {
         <String>::sse_encode(self.project_name, serializer);
         <crate::api::types::UiHistorySession>::sse_encode(self.session, serializer);
         <Vec<crate::api::types::UiMirrorRow>>::sse_encode(self.rows, serializer);
+        <bool>::sse_encode(self.rows_unchanged, serializer);
         <bool>::sse_encode(self.has_more, serializer);
         <bool>::sse_encode(self.loaded, serializer);
         <bool>::sse_encode(self.loading_older, serializer);
@@ -5171,6 +5181,7 @@ impl SseEncode for crate::api::types::UiMirrorState {
         <String>::sse_encode(self.pane_id, serializer);
         <String>::sse_encode(self.title, serializer);
         <Vec<crate::api::types::UiMirrorRow>>::sse_encode(self.rows, serializer);
+        <bool>::sse_encode(self.rows_unchanged, serializer);
         <bool>::sse_encode(self.has_more, serializer);
         <bool>::sse_encode(self.loaded, serializer);
         <bool>::sse_encode(self.loading_older, serializer);

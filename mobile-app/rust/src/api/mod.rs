@@ -5,6 +5,8 @@
 
 pub mod types;
 
+use std::sync::Mutex;
+
 use flutter_rust_bridge::frb;
 
 use crate::api::types::{
@@ -14,6 +16,7 @@ use crate::api::types::{
 use crate::client::MobileClientCore;
 use crate::frb_generated::StreamSink;
 use crate::pairing::parse_pairing_link;
+use crate::state_elision::{elide_unchanged_rows, SentRows};
 
 /// 预校验配对链接或深链（同步返回解析后的中转地址与配对码信息，供扫码/粘贴 UI 即时反馈）。
 #[frb(sync)]
@@ -36,9 +39,21 @@ impl MobileRelayClient {
     }
 
     /// 订阅不可变状态快照流（立即推送当前状态，此后每次变更推送一份）。
+    ///
+    /// 对话行（`mirror.rows` / `history_preview.rows`）与上一份**成功送达**的同一 pane /
+    /// 同一条历史会话完全相同时不重传：行清空并置 `rows_unchanged = true`，Dart 侧用
+    /// `mergeElidedState` 沿用上一份行（见 `state_elision` 模块）。每次订阅都从空记忆开始，
+    /// 首帧必是完整快照。
     pub fn subscribe_state(&self, sink: StreamSink<UiState>) {
+        let sent_rows = Mutex::new(SentRows::default());
         self.core.set_listener(Box::new(move |state| {
-            let _ = sink.add(state);
+            // 回调只在 Actor 任务里串行调用，锁不会争用；万一中毒也沿用里面的记忆继续推送。
+            let mut sent = sent_rows.lock().unwrap_or_else(|e| e.into_inner());
+            let (outgoing, next) = elide_unchanged_rows(&sent, state);
+            // 送达失败时记忆保持不变：它必须始终等于 Flutter 手上最后一份状态的行。
+            if sink.add(outgoing).is_ok() {
+                *sent = next;
+            }
         }));
     }
 
@@ -76,6 +91,7 @@ impl MobileRelayClient {
     }
 
     /// 下拉刷新：在保留主视图的前提下强制重连并重新同步完整快照。
+    /// 已连接且有在途 / 排队上传时不拆连接（no-op），避免上传从头重传、待回执指令变「结果未知」。
     #[frb(sync)]
     pub fn refresh_sessions(&self) {
         self.core.refresh_sessions();

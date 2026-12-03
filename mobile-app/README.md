@@ -13,7 +13,7 @@
 - **Flutter UI (`lib/`)**：
   - 原生导航与返回手势、`RefreshIndicator` 下拉刷新、双向锚定零跳动分页滚动（`CustomScrollView(center: ...)` + 滚顶自动加载更早历史）、紧贴软键盘自适应输入栏；
   - 原生相机扫码（`mobile_scanner`）+ 粘贴配对链接实时校验（兼容桌面端现有二维码与 `miniterm://` 深链）；
-  - Android Keystore / iOS Keychain 安全保存多台桌面端凭证（`flutter_secure_storage`）；
+  - Android Keystore / iOS Keychain 安全保存多台桌面端凭证（`flutter_secure_storage`；启动读取偶发失败时短间隔重试，Android 关闭应用备份并排除云备份与设备迁移）；
   - 实时终端视图（文本重排 / 原屏网格双模式、ANSI 16 色与真彩色、长按复制文本、快捷确认条与 24 键应急栏）、项目历史会话浏览/搜索/预览/续接、`@` 文件与 `/` 技能补全、多源附件上传（拍照 / 相册 / 任意文件）及临时文件自动清理；
   - 亮/暗双主题、中/英双语即时切换、支持横向滚动 GFM 表格 / 外链唤起 / 一键复制代码块的 Markdown 渲染与大触控热区 AI 提问卡片。
 
@@ -28,7 +28,7 @@
 
 ## 深链协议（Deep Link）
 
-已注册自定义 URL Scheme：`miniterm://`（Android `AndroidManifest.xml` 与 iOS `Info.plist` 均已启用，支持冷启动和热启动直达目标桌面/会话；同桌面已连接时秒切镜像页不断连）。支持以下形态：
+已注册自定义 URL Scheme：`miniterm://`（Android `AndroidManifest.xml` 与 iOS `Info.plist` 均已启用，支持冷启动和热启动直达已保存的目标桌面/会话；同桌面已连接时秒切镜像页不断连；带配对码的链接需先经用户确认，见下文「安全确认」）。支持以下形态：
 
 ```text
 # 1. 包装任意桌面端配对链接或通知链接（推荐，完整保留 http/https 与子路径）
@@ -39,6 +39,12 @@ miniterm://pair?url=http%3A%2F%2F192.168.1.5%3A8080%2F%3Fdesktop%3Ddesk-1%23pair
 miniterm://relay.example.com/?desktop=desk-1#pane=pane-7
 miniterm://192.168.1.5:8080/mt/?scheme=http#pair=AB12
 ```
+
+**安全确认**：`miniterm://` 过滤器是 BROWSABLE，任何网页或 App 都能触发深链，因此：
+
+- **不带配对码**的链接（如通知链接 `#pane=...`）只会切到本机已保存的桌面端或报错，不会把凭证交给未知中转，直接执行；
+- **带配对码**（`#pair=` / `?pair=`）的链接不会自动配对，必须在弹出的确认框里核对后点「确认配对」：框内展示完整中转地址与是否加密、桌面标识、是否为本机从未用过的新中转，并提示确认后会离开当前连接的桌面端；取消即丢弃、不产生任何连接。冷启动时界面就绪后再弹，同一时间只有一个确认框，确认期间又收到新链接时以新链接为准。
+- **明文中转**（`ws://` / `http://`，含 `?scheme=http`）：凭证与之后的指令、附件均以明文传输，仅建议在可信局域网使用。确认框与「粘贴配对链接」预览都会标出加密 / 未加密并给出警告；扫码扫到明文链接时也先弹同一个确认框，`wss://` 链接扫码后直接配对。
 
 > 若希望点击自建中转域名的 `https://<your-relay-host>/#pane=...` 通知链接直接拉起本 App，请在本地编译前按自己部署的中转域名在 Android 添加 `android:autoVerify="true"` App Links（并在中转域名托管 `.well-known/assetlinks.json`）或在 iOS Xcode Signing & Capabilities 中配置 Associated Domains。
 
