@@ -1,10 +1,18 @@
-//! 终端右键「SSH 连接 ▸」悬停展开的**快速连接面板**。
+//! 终端右键「SSH 连接 ▸」与 AI 态「选择 SSH 连接 ▸」悬停展开的**快速选择面板**。
 //!
 //! ```text
-//! 终端右键 ─→ 菜单项「SSH 连接」悬停 / →
-//!              └─ menu.rs 的自绘子菜单挂载点(MenuItem::submenu_element)
-//!                   └─ SshQuickPanel(本模块):搜索框 + 分组列表 + 底栏
+//! 非 AI 终端右键 ─→ 「SSH 连接」悬停 / →
+//! AI 终端右键    ─→ 「选择 SSH 连接」悬停 / →
+//!                     └─ menu.rs 的自绘子菜单挂载点(MenuItem::submenu_element)
+//!                          └─ SshQuickPanel(本模块):搜索框 + 分组列表 + 底栏
 //! ```
+//!
+//! 两种模式共用同一套搜索 / 分组 / 折叠 / 键盘导航:
+//! - **连接模式**([`menu_entry`]):非 AI 终端里列出全部已保存 SSH 连接,点击 / ↵ 发起连接,
+//!   Ctrl+单击 / Ctrl+↵ 在新终端里连;
+//! - **粘贴连接名模式**([`select_menu_entry`]):本地项目终端进入 AI 会话后,仅列出当前项目
+//!   已「关联 SSH」的连接,点击 / ↵ 将连接名直接粘贴进当前终端输入(不连 SSH、不污染剪贴板);
+//!   未关联时展示空态卡并可直达「关联 SSH」弹窗。
 //!
 //! 之前这里是一张纯文字子菜单:分组小标题 + 连接名。名字相近的连接(「prod」
 //! 「prod-2」)光看名字分不出连的是哪台机器,连接一多还得一路往下找。面板补了三样:
@@ -170,8 +178,46 @@ const ICON_MANAGE: &[Shape] = &[
     ring(17.0, 17.0, 3.0),
     ring(7.0, 7.0, 3.0),
 ];
+/// 关联(`link-2`)。
+const ICON_LINK: &[Shape] = &[
+    path("M9 17H7A5 5 0 0 1 7 7h2"),
+    path("M15 7h2a5 5 0 1 1 0 10h-2"),
+    path("M8 12h8"),
+];
 
 // ─── 菜单项 ───────────────────────────────────────────────────
+
+/// 面板的两种工作模式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SshQuickMode {
+    /// 非 AI 终端右键「SSH 连接」:展示全部连接,点击 / ↵ 发起连接,Ctrl+↵ 新终端连接。
+    Connect,
+    /// AI 终端右键「选择 SSH 连接」:仅展示当前项目已关联连接,点击 / ↵ 粘贴连接名到当前输入。
+    PickName { project_id: String },
+}
+
+fn build_menu_entry(
+    label: &'static str,
+    store: Entity<AppStore>,
+    pty_id: u32,
+    mode: SshQuickMode,
+) -> menu::MenuEntry {
+    let cached: RefCell<Option<Entity<SshQuickPanel>>> = RefCell::new(None);
+    menu::MenuItem::new(label)
+        .submenu_element(move |window, cx| {
+            let panel = cached
+                .borrow_mut()
+                .get_or_insert_with(|| {
+                    let store = store.clone();
+                    let mode = mode.clone();
+                    cx.new(|cx| SshQuickPanel::new(store, pty_id, mode, window, cx))
+                })
+                .clone();
+            SshQuickPanel::claim_focus(&panel, window, cx);
+            panel.into_any_element()
+        })
+        .into()
+}
 
 /// 终端右键里的「SSH 连接」—— 悬停展开快速连接面板。非 AI 终端里恒在(一条连接都没有时
 /// 面板是带「新建连接」的空态卡,原版那一项置灰的「SSH 连接(暂无)」点不动,
@@ -181,20 +227,28 @@ const ICON_MANAGE: &[Shape] = &[
 /// `submenu_element` 每次菜单重绘都调一遍,每次新建等于每帧丢掉搜索词与游标)。
 /// 缓存活到这一次菜单关闭为止,悬停别处再回来,搜索词还在。
 pub fn menu_entry(store: Entity<AppStore>, pty_id: u32) -> menu::MenuEntry {
-    let cached: RefCell<Option<Entity<SshQuickPanel>>> = RefCell::new(None);
-    menu::MenuItem::new(t("terminal", "sshConnect"))
-        .submenu_element(move |window, cx| {
-            let panel = cached
-                .borrow_mut()
-                .get_or_insert_with(|| {
-                    let store = store.clone();
-                    cx.new(|cx| SshQuickPanel::new(store, pty_id, window, cx))
-                })
-                .clone();
-            SshQuickPanel::claim_focus(&panel, window, cx);
-            panel.into_any_element()
-        })
-        .into()
+    build_menu_entry(
+        t("terminal", "sshConnect"),
+        store,
+        pty_id,
+        SshQuickMode::Connect,
+    )
+}
+
+/// AI 状态下终端右键里的「选择 SSH 连接」—— 悬停展开同一套快速面板,只列当前项目已
+/// 「关联 SSH」的连接,选中后直接把连接名粘贴到当前终端输入中;未关联时展示空态卡并可
+/// 直达「关联 SSH」弹窗。
+pub fn select_menu_entry(
+    store: Entity<AppStore>,
+    pty_id: u32,
+    project_id: String,
+) -> menu::MenuEntry {
+    build_menu_entry(
+        t("terminal", "sshSelect"),
+        store,
+        pty_id,
+        SshQuickMode::PickName { project_id },
+    )
 }
 
 // ─── 纯逻辑(可测) ────────────────────────────────────────────
@@ -391,8 +445,10 @@ pub fn auth_badges(conn: &SshConnection) -> Vec<AuthBadge> {
 
 pub struct SshQuickPanel {
     store: Entity<AppStore>,
-    /// 连到哪个终端。
+    /// 目标终端。
     pty_id: u32,
+    /// 连接模式或 AI 态粘贴连接名模式。
+    mode: SshQuickMode,
     query: Entity<InputState>,
     /// 键盘游标:过滤后**连接行**里的第几条(分组标题不算)。
     cursor: usize,
@@ -409,6 +465,7 @@ impl SshQuickPanel {
     fn new(
         store: Entity<AppStore>,
         pty_id: u32,
+        mode: SshQuickMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -436,12 +493,26 @@ impl SshQuickPanel {
         Self {
             store,
             pty_id,
+            mode,
             query,
             cursor: 0,
             reveal_cursor: false,
             scroll: ScrollHandle::new(),
             chevrons: crate::fold_motion::FlipTweens::new(mt_ui::motion::CHEVRON_ROTATE),
             _subs: vec![sub],
+        }
+    }
+
+    /// 按当前模式取要展示的连接列表:连接模式取全部,粘贴模式只取当前项目已关联连接。
+    fn scoped_connections(&self, store: &AppStore) -> Vec<SshConnection> {
+        match &self.mode {
+            SshQuickMode::Connect => store.ssh_connections().to_vec(),
+            SshQuickMode::PickName { project_id } => store
+                .project(project_id)
+                .map(|project| {
+                    crate::ssh_conn::project_ssh_connections(project, store.ssh_connections())
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -454,11 +525,12 @@ impl SshQuickPanel {
     ///
     /// 一条连接都没有时不画搜索框,焦点留在菜单容器上(Esc 照样管用)。
     fn claim_focus(panel: &Entity<Self>, window: &mut Window, cx: &mut App) {
-        let (input, store) = {
+        let (input, empty) = {
             let panel = panel.read(cx);
-            (panel.query.clone(), panel.store.clone())
+            let empty = panel.scoped_connections(panel.store.read(cx)).is_empty();
+            (panel.query.clone(), empty)
         };
-        if store.read(cx).ssh_connections().is_empty() {
+        if empty {
             return;
         }
         if input.read(cx).focus_handle(cx).is_focused(window) {
@@ -473,8 +545,9 @@ impl SshQuickPanel {
     fn buckets(&self, cx: &App) -> Vec<QuickBucket> {
         let query = self.query.read(cx).value().to_string();
         let store = self.store.read(cx);
+        let connections = self.scoped_connections(store);
         quick_buckets(
-            store.ssh_connections(),
+            &connections,
             &query,
             &store.config().ssh_menu_collapsed_groups,
         )
@@ -484,6 +557,9 @@ impl SshQuickPanel {
     ///
     /// 游标尽量**留在原来那条连接上** —— 折起来的是它上面的组时,下标会整体前移,
     /// 只按下标留着就会跳到别的连接上;它自己被折进去了才回到第一条。
+    ///
+    /// ⚠️ 清理陈旧组名时传**全量** `store.ssh_connections()` 而非项目子集,
+    /// 免得在「选择 SSH 连接」里折一组时把其他项目分组的折叠态一并误删。
     fn toggle_group(&mut self, key: String, cx: &mut Context<Self>) {
         let flat_ids = |buckets: Vec<QuickBucket>| -> Vec<String> {
             buckets
@@ -516,14 +592,28 @@ impl SshQuickPanel {
         cx.notify();
     }
 
-    /// 连游标所在那一条。`force_new` = Ctrl+↵:一律在新终端里连。
+    /// 确认游标所在那一条:连接模式下发起 SSH 连接(`force_new` = Ctrl+↵ 新终端),
+    /// 粘贴模式下把连接名直接粘贴进当前终端输入。
     fn commit(&mut self, force_new: bool, window: &mut Window, cx: &mut Context<Self>) {
         let rows: Vec<QuickRow> = self.buckets(cx).into_iter().flat_map(|b| b.rows).collect();
         let cursor = self.cursor.min(rows.len().saturating_sub(1));
         let Some(row) = rows.into_iter().nth(cursor) else {
             return;
         };
-        self.connect(row.conn, force_new, window, cx);
+        self.activate(row.conn, force_new, window, cx);
+    }
+
+    fn activate(
+        &mut self,
+        conn: SshConnection,
+        force_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.mode {
+            SshQuickMode::Connect => self.connect(conn, force_new, window, cx),
+            SshQuickMode::PickName { .. } => self.paste_name(conn.name, window, cx),
+        }
     }
 
     /// 连这条 SSH:敲进右键的那个终端,还是开新终端再连,由
@@ -547,6 +637,15 @@ impl SshQuickPanel {
         menu::close(window, cx);
     }
 
+    /// 把连接名直接粘贴到当前终端输入中并把焦点还给终端(时序同 [`Self::connect`])。
+    fn paste_name(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let pty_id = self.pty_id;
+        window.defer(cx, move |window, cx| {
+            crate::pane::paste_text_from_menu(pty_id, name, window, cx);
+        });
+        menu::close(window, cx);
+    }
+
     /// 底栏 / 空态卡那几颗按钮:收菜单,再开 SSH 管理面板。开弹窗也必须排在收菜单
     /// **之后** —— 菜单关闭时的焦点还原会把弹窗刚抢到的焦点覆盖掉。
     fn open_ssh_panel(adding: bool, window: &mut Window, cx: &mut App) {
@@ -556,6 +655,19 @@ impl SshQuickPanel {
             } else {
                 crate::ssh_panel::open(window, cx);
             }
+        });
+        menu::close(window, cx);
+    }
+
+    /// 收菜单后打开当前项目的「关联 SSH」弹窗(时序同 [`Self::open_ssh_panel`])。
+    fn open_ssh_assoc(
+        store: Entity<AppStore>,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.defer(cx, move |window, cx| {
+            crate::ssh_assoc::open(store, &project_id, window, cx);
         });
         menu::close(window, cx);
     }
@@ -703,7 +815,7 @@ impl SshQuickPanel {
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                this.connect(conn.clone(), click_forces_new(event), window, cx);
+                this.activate(conn.clone(), click_forces_new(event), window, cx);
             }))
             .child(
                 div()
@@ -771,48 +883,165 @@ impl SshQuickPanel {
     }
 
     fn render_footer(&self) -> impl IntoElement {
-        div()
+        let mut bar = div()
             .flex()
             .items_center()
             .gap(px(2.0))
             .px(px(6.0))
             .py(px(5.0))
             .border_t_1()
-            .border_color(ui::border_subtle())
-            .child(
-                Self::text_button(
-                    "ssh-quick-new",
-                    ICON_PLUS,
-                    t("terminal", "sshNewConnection"),
-                )
-                .on_click(|_: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    Self::open_ssh_panel(true, window, cx);
-                }),
-            )
-            .child(
-                Self::text_button("ssh-quick-manage", ICON_MANAGE, t("terminal", "sshManage"))
-                    .on_click(|_: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        Self::open_ssh_panel(false, window, cx);
-                    }),
-            )
-            .child(
-                div()
-                    .ml_auto()
-                    .pr(px(6.0))
-                    .text_size(ui::font_px(10.5))
-                    .text_color(ui::text_muted())
-                    // 提示补了「Ctrl+↵ 新终端」一截之后与两颗按钮并排已经不宽裕:放不下时收成
-                    // 省略号,不许顶出面板
-                    .min_w_0()
-                    .truncate()
-                    .child(t("terminal", "sshFooterHint")),
-            )
+            .border_color(ui::border_subtle());
+        let hint = match &self.mode {
+            SshQuickMode::Connect => {
+                bar = bar
+                    .child(
+                        Self::text_button(
+                            "ssh-quick-new",
+                            ICON_PLUS,
+                            t("terminal", "sshNewConnection"),
+                        )
+                        .on_click(|_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            Self::open_ssh_panel(true, window, cx);
+                        }),
+                    )
+                    .child(
+                        Self::text_button(
+                            "ssh-quick-manage",
+                            ICON_MANAGE,
+                            t("terminal", "sshManage"),
+                        )
+                        .on_click(|_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            Self::open_ssh_panel(false, window, cx);
+                        }),
+                    );
+                t("terminal", "sshFooterHint")
+            }
+            SshQuickMode::PickName { project_id } => {
+                let store = self.store.clone();
+                let project_id = project_id.clone();
+                bar = bar.child(
+                    Self::text_button("ssh-quick-assoc", ICON_LINK, t("terminal", "sshAssociate"))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            Self::open_ssh_assoc(store.clone(), project_id.clone(), window, cx);
+                        }),
+                );
+                t("terminal", "sshSelectFooterHint")
+            }
+        };
+        bar.child(
+            div()
+                .ml_auto()
+                .pr(px(6.0))
+                .text_size(ui::font_px(10.5))
+                .text_color(ui::text_muted())
+                // 提示补了「Ctrl+↵ 新终端」一截之后与两颗按钮并排已经不宽裕:放不下时收成
+                // 省略号,不许顶出面板
+                .min_w_0()
+                .truncate()
+                .child(hint),
+        )
     }
 
-    /// 一条连接都没有:图标 + 两行说明 + 一颗实打实的「新建连接」。
-    fn render_empty(&self) -> impl IntoElement {
+    /// 空态卡:
+    /// - 连接模式:一条连接都没有 → 图标 + 说明 + 「新建连接」;
+    /// - 粘贴连接名模式:当前项目未关联 SSH 连接 → 图标 + 说明 + 「关联 SSH」(全局一条连接
+    ///   都没有时顺带补一颗「新建连接」,免得用户进弹窗后再绕回边条建连接)。
+    fn render_empty(&self, has_any_connections: bool) -> impl IntoElement {
+        let (title, hint, actions) = match &self.mode {
+            SshQuickMode::Connect => (
+                t("terminal", "sshEmpty"),
+                t("terminal", "sshEmptyHint"),
+                div().mt(px(6.0)).flex().items_center().gap(px(8.0)).child(
+                    div()
+                        .id("ssh-quick-empty-new")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(ui::accent())
+                        .text_size(ui::font_px(12.0))
+                        .text_color(ui::accent())
+                        .cursor_pointer()
+                        .hover(|el| el.bg(ui::accent_subtle()))
+                        .child(VectorIcon::new(ICON_PLUS, px(12.0)).ink(ui::accent()))
+                        .child(t("terminal", "sshNewConnection"))
+                        .on_click(|_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            Self::open_ssh_panel(true, window, cx);
+                        }),
+                ),
+            ),
+            SshQuickMode::PickName { project_id } => {
+                let store = self.store.clone();
+                let project_id = project_id.clone();
+                let row = div()
+                    .mt(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("ssh-quick-empty-assoc")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(ui::accent())
+                            .text_size(ui::font_px(12.0))
+                            .text_color(ui::accent())
+                            .cursor_pointer()
+                            .hover(|el| el.bg(ui::accent_subtle()))
+                            .child(VectorIcon::new(ICON_LINK, px(12.0)).ink(ui::accent()))
+                            .child(t("terminal", "sshAssociate"))
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                Self::open_ssh_assoc(store.clone(), project_id.clone(), window, cx);
+                            }),
+                    )
+                    .when(!has_any_connections, |el| {
+                        el.child(
+                            div()
+                                .id("ssh-quick-empty-new")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(ui::border_default())
+                                .text_size(ui::font_px(12.0))
+                                .text_color(ui::text_secondary())
+                                .cursor_pointer()
+                                .hover(|el| {
+                                    el.bg(ui::border_subtle()).text_color(ui::text_primary())
+                                })
+                                .child(
+                                    VectorIcon::new(ICON_PLUS, px(12.0)).ink(ui::text_secondary()),
+                                )
+                                .child(t("terminal", "sshNewConnection"))
+                                .on_click(|_: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    Self::open_ssh_panel(true, window, cx);
+                                }),
+                        )
+                    });
+                (
+                    t("terminal", "sshSelectEmpty"),
+                    t("terminal", "sshSelectEmptyHint"),
+                    row,
+                )
+            }
+        };
         div()
             .px(px(20.0))
             .py(px(24.0))
@@ -836,38 +1065,16 @@ impl SshQuickPanel {
                     .pt(px(4.0))
                     .text_size(ui::font_px(13.0))
                     .text_color(ui::text_primary())
-                    .child(t("terminal", "sshEmpty")),
+                    .child(title),
             )
             .child(
                 div()
                     .text_size(ui::font_px(11.0))
                     .text_color(ui::text_muted())
                     .text_center()
-                    .child(t("terminal", "sshEmptyHint")),
+                    .child(hint),
             )
-            .child(
-                div()
-                    .id("ssh-quick-empty-new")
-                    .mt(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(14.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(ui::accent())
-                    .text_size(ui::font_px(12.0))
-                    .text_color(ui::accent())
-                    .cursor_pointer()
-                    .hover(|el| el.bg(ui::accent_subtle()))
-                    .child(VectorIcon::new(ICON_PLUS, px(12.0)).ink(ui::accent()))
-                    .child(t("terminal", "sshNewConnection"))
-                    .on_click(|_: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        Self::open_ssh_panel(true, window, cx);
-                    }),
-            )
+            .child(actions)
     }
 }
 
@@ -875,9 +1082,10 @@ impl Render for SshQuickPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.chevrons.drive(window);
         let store = self.store.read(cx);
-        let connections = store.ssh_connections();
+        let has_any_connections = !store.ssh_connections().is_empty();
+        let connections = self.scoped_connections(store);
         let empty = connections.is_empty();
-        let show_headers = shows_group_headers(connections);
+        let show_headers = shows_group_headers(&connections);
         let mono = crate::pane_preview::preview_style(store).font_family;
         let searching = !self.query.read(cx).value().trim().is_empty();
         let buckets = self.buckets(cx);
@@ -897,7 +1105,9 @@ impl Render for SshQuickPanel {
             }))
             .on_action(
                 cx.listener(|this, _: &SshQuickConnectInNewTerminal, window, cx| {
-                    this.commit(true, window, cx);
+                    if matches!(this.mode, SshQuickMode::Connect) {
+                        this.commit(true, window, cx);
+                    }
                 }),
             )
             .w(ui::font_px(PANEL_WIDTH))
@@ -912,7 +1122,7 @@ impl Render for SshQuickPanel {
             .occlude();
 
         if empty {
-            return panel.child(self.render_empty());
+            return panel.child(self.render_empty(has_any_connections));
         }
 
         let mut list = div()

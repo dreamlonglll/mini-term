@@ -489,6 +489,30 @@ pub fn plan_assoc_save(
     }
 }
 
+/// 该项目此刻已「关联 SSH」的可用连接列表(按 `connections` 原序)。
+///
+/// 口径与 sidecar 令牌过滤(`mt_core::config_reader::scope_connections_for_token`)及
+/// [`ProjectConfig::effective_ssh_connection_ids`] 严格一致:
+/// - 远程项目或未启用 `ssh_mcp_enabled` → 空列表;
+/// - `ssh_connection_ids == None`(旧配置未显式限定范围 = 全部连接可见)→ 全部连接;
+/// - `Some(ids)` → 单勾 id ∪ 整组关联此刻成员,只留仍存在于 `connections` 中的连接。
+pub fn project_ssh_connections(
+    project: &ProjectConfig,
+    connections: &[SshConnection],
+) -> Vec<SshConnection> {
+    if is_remote_project(project) || !project.ssh_mcp_enabled {
+        return Vec::new();
+    }
+    match project.effective_ssh_connection_ids(connections) {
+        None => connections.to_vec(),
+        Some(ids) => connections
+            .iter()
+            .filter(|conn| ids.iter().any(|id| id == &conn.id))
+            .cloned()
+            .collect(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 远程项目判定(`src/utils/remoteProject.ts`)
 // ---------------------------------------------------------------------------
@@ -1272,5 +1296,55 @@ mod tests {
         let mut other = conn("c1", None);
         other.port = 2222;
         assert!(ssh_session_identity_changed(&zero, &other));
+    }
+
+    // --- 项目已关联 SSH 连接列表 -------------------------------------------
+
+    #[test]
+    fn project_ssh_connections_respects_enabled_remote_and_scope() {
+        let conns = vec![
+            conn("c1", Some("生产")),
+            conn("c2", None),
+            conn("c3", Some("生产")),
+            conn("c4", Some("测试")),
+        ];
+        let ids_of = |v: Vec<SshConnection>| v.into_iter().map(|c| c.id).collect::<Vec<_>>();
+
+        // 未启用:即便残存 ids / groups 也返回空
+        let mut disabled = project(false, Some(vec!["c1"]));
+        disabled.ssh_connection_groups = vec!["生产".into()];
+        assert!(project_ssh_connections(&disabled, &conns).is_empty());
+
+        // 远程项目:没有「关联 SSH」概念,始终返回空
+        let mut remote = project(true, None);
+        remote.ssh_connection_id = Some("c1".into());
+        assert!(project_ssh_connections(&remote, &conns).is_empty());
+
+        // 旧配置(已启用且 ids == None):全部连接可见,保持原序
+        let legacy_all = project(true, None);
+        assert_eq!(
+            ids_of(project_ssh_connections(&legacy_all, &conns)),
+            vec!["c1", "c2", "c3", "c4"]
+        );
+
+        // 显式单勾(含陈旧 id 与乱序):只留现存项,按 connections 原序返回
+        let explicit = project(true, Some(vec!["c4", "gone", "c2"]));
+        assert_eq!(
+            ids_of(project_ssh_connections(&explicit, &conns)),
+            vec!["c2", "c4"]
+        );
+
+        // 单勾 ∪ 整组关联(含首尾空白组名与重叠项):去重并保持 connections 原序
+        let mut with_group = project(true, Some(vec!["c1", "c2"]));
+        with_group.ssh_connection_groups = vec![" 生产 ".into()];
+        assert_eq!(
+            ids_of(project_ssh_connections(&with_group, &conns)),
+            vec!["c1", "c2", "c3"]
+        );
+
+        // 只关联空组或关联项全被删:返回空
+        let mut empty_group = project(true, Some(vec!["gone"]));
+        empty_group.ssh_connection_groups = vec!["不存在的组".into()];
+        assert!(project_ssh_connections(&empty_group, &conns).is_empty());
     }
 }

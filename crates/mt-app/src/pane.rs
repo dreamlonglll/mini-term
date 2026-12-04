@@ -2745,6 +2745,27 @@ pub(crate) fn connect_ssh_from_menu(
     }
 }
 
+/// 终端右键「选择 SSH 连接」选定一条后,把连接名直接粘贴进当前终端输入并还焦点。
+///
+/// 走 [`TerminalView::paste_text`](遵守终端此刻的 bracketed paste 模式、回到底部、
+/// 经 `on_input` 走完 AI 旁路与接管路由,且不污染系统剪贴板);必须先从 `TerminalPane`
+/// 克隆出 `(view, focus)` 再更新 `view`,绝不能在 `pane.update` 里套 `view.update`
+/// —— `on_input` 会回调 `pane.update`,嵌套会触发同实体可变借用 panic。
+pub(crate) fn paste_text_from_menu(pty_id: u32, text: String, window: &mut Window, cx: &mut App) {
+    if text.is_empty() {
+        return;
+    }
+    let target = AppStore::global(cx).read(cx).terminal(pty_id).map(|pane| {
+        let pane = pane.read(cx);
+        (pane.view.clone(), pane.focus.clone())
+    });
+    let Some((view, focus)) = target else {
+        return;
+    };
+    view.update(cx, |view, cx| view.paste_text(&text, window, cx));
+    window.focus(&focus, cx);
+}
+
 /// 在指定终端里连 SSH。两条路,按连接的「终端使用系统 OpenSSH」(`use_system_ssh`)分:
 ///
 /// - **内置客户端**(默认):**接管**这个终端([`TerminalPane::request_takeover`])—— 本地
@@ -2875,26 +2896,32 @@ fn allows_local_menu(mode: TermMode, shift: bool, alt: bool, control: bool) -> b
 /// 终端右键菜单里 SSH 段的显隐计划,见 [`ssh_menu_plan`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SshMenuPlan {
-    /// 「SSH 连接」悬停面板入口。
+    /// 「SSH 连接」悬停面板入口(未进入 AI 会话时)。
     connect: bool,
+    /// 「选择 SSH 连接」悬停面板入口(本地项目进入 AI 会话时,用于粘贴已关联连接名)。
+    select: bool,
     /// 「断开 SSH」(右键接管中)。
     disconnect: bool,
 }
 
 impl SshMenuPlan {
     fn is_empty(self) -> bool {
-        !self.connect && !self.disconnect
+        !self.connect && !self.select && !self.disconnect
     }
 }
 
 /// 终端右键菜单里 SSH 段要出哪些项。
 ///
-/// 检测到终端正处于 AI 会话中(`ai_alive`,口径同 [`crate::pane_actions::is_ai_alive`])时,
-/// 不出「SSH 连接」;退出 AI 回到普通 shell 后恢复。若终端正处于右键「SSH 连接」接管中
-/// (`in_ssh_takeover`),即便远端里进了 AI,「断开 SSH」仍保留,免得失去断开出口。
-fn ssh_menu_plan(ai_alive: bool, in_ssh_takeover: bool) -> SshMenuPlan {
+/// - 未进入 AI 会话(`!ai_alive`):出「SSH 连接」;
+/// - 检测到终端正处于 AI 会话中(`ai_alive`,口径同 [`crate::pane_actions::is_ai_alive`]):
+///   隐藏「SSH 连接」;本地项目(`!remote`)改出「选择 SSH 连接」(选一条当前项目已关联的
+///   SSH 连接并将连接名粘贴到当前输入),远程项目不支持「关联 SSH」故不出;
+/// - 若终端正处于右键「SSH 连接」接管中(`in_ssh_takeover`),即便远端里进了 AI,「断开 SSH」
+///   仍保留,免得失去断开出口。
+fn ssh_menu_plan(ai_alive: bool, remote: bool, in_ssh_takeover: bool) -> SshMenuPlan {
     SshMenuPlan {
         connect: !ai_alive,
+        select: ai_alive && !remote,
         disconnect: in_ssh_takeover,
     }
 }
@@ -3082,8 +3109,9 @@ impl TerminalPane {
     /// 3. 查找…(与 Ctrl+F 同一个 [`Self::open_search`]);
     /// 4. 清除缓冲 / 将缓冲保存为文件…;
     /// 5. 会话分支段(有才出)与 SSH 段:未进入 AI 会话时出「SSH 连接」(一条连接都没有时
-    ///    面板是带「新建连接」的空态卡),检测到终端进入 AI 后隐藏;右键「SSH 连接」接管中
-    ///    另有「断开 SSH」(见 [`Self::disconnect_takeover`])。
+    ///    面板是带「新建连接」的空态卡);检测到终端进入 AI 后隐藏「SSH 连接」,本地项目改出
+    ///    「选择 SSH 连接」(只列当前项目已关联连接,选中后将连接名直接粘贴进当前输入);
+    ///    右键「SSH 连接」接管中另有「断开 SSH」(见 [`Self::disconnect_takeover`])。
     ///
     /// 置灰:没有选区时「复制」灰(原版 `disabled: !hasSelection`);缓冲里一个可见字都
     /// 没有时「全选」「保存」灰。各项动作都在菜单关掉之后跑,不借着本 pane,所以一律经
@@ -3167,22 +3195,44 @@ impl TerminalPane {
         // 会话分支入口:终端本体右键与 tab 右键**同权**(用户在哪儿
         // 右键都找得到),显隐口径与项的实现都是同一份
         entries.extend(branch_entries_for_pty(self.pty_id, cx));
-        // SSH 段:终端进入 AI 会话后不出「SSH 连接」;非 AI 时恒出(一条连接都没有时
-        // 面板是带「新建连接」的空态卡,见 `ssh_quick_connect`)。右键接管中另出「断开 SSH」。
+        // SSH 段:未进 AI 时出「SSH 连接」;进入 AI 后隐藏「SSH 连接」,本地项目改出
+        // 「选择 SSH 连接」(列出当前项目已关联连接并粘贴连接名,见 `ssh_quick_connect`);
+        // 右键接管中另出「断开 SSH」。
         let store = AppStore::global(cx);
-        let ai_alive = {
+        let (project_id, ai_alive, remote) = {
             let s = store.read(cx);
-            s.pane_of_pty(self.pty_id)
-                .and_then(|(pid, pane_id)| s.project_state(&pid)?.pane(&pane_id))
-                .is_some_and(|p| crate::pane_actions::is_ai_alive(p.status))
+            let owner = s.pane_of_pty(self.pty_id);
+            let ai_alive = owner
+                .as_ref()
+                .and_then(|(pid, pane_id)| s.project_state(pid)?.pane(pane_id))
+                .is_some_and(|p| crate::pane_actions::is_ai_alive(p.status));
+            let remote = self.remote
+                || owner
+                    .as_ref()
+                    .and_then(|(pid, _)| s.project(pid))
+                    .is_some_and(crate::ssh_conn::is_remote_project);
+            (owner.map(|(pid, _)| pid), ai_alive, remote)
         };
-        let ssh_menu = ssh_menu_plan(ai_alive, self.in_ssh_takeover());
+        let ssh_menu = ssh_menu_plan(
+            ai_alive,
+            remote || project_id.is_none(),
+            self.in_ssh_takeover(),
+        );
         if !ssh_menu.is_empty() {
             entries.push(menu::separator());
             if ssh_menu.connect {
                 entries.push(crate::ssh_quick_connect::menu_entry(
                     store.clone(),
                     self.pty_id,
+                ));
+            }
+            if ssh_menu.select
+                && let Some(project_id) = project_id
+            {
+                entries.push(crate::ssh_quick_connect::select_menu_entry(
+                    store.clone(),
+                    self.pty_id,
+                    project_id,
                 ));
             }
             // 右键「SSH 连接」接管中(含还在等首屏 / 建连):断开它、回到接管前的终端
@@ -3483,52 +3533,93 @@ mod tests {
         }
     }
 
-    /// 终端右键 SSH 段:检测到进入 AI 后隐藏「SSH 连接」;接管中即便远端进了 AI 仍留「断开 SSH」。
+    /// 终端右键 SSH 段:非 AI 时出「SSH 连接」;进入 AI 后隐藏「SSH 连接」,本地项目改出
+    /// 「选择 SSH 连接」,远程项目没有关联 SSH 故不出;接管中始终保留「断开 SSH」。
     #[test]
-    fn 终端进入_ai_后右键不出_ssh_连接() {
-        // 普通终端:只出「SSH 连接」
-        let normal = ssh_menu_plan(false, false);
+    fn 终端进入_ai_后右键切换为选择_ssh_连接() {
+        // 本地普通终端:只出「SSH 连接」
+        let normal = ssh_menu_plan(false, false, false);
         assert_eq!(
             normal,
             SshMenuPlan {
                 connect: true,
+                select: false,
                 disconnect: false,
             }
         );
         assert!(!normal.is_empty());
 
-        // 右键接管中且未进 AI:两项都出
-        let takeover = ssh_menu_plan(false, true);
+        // 本地右键接管中且未进 AI:出「SSH 连接」+「断开 SSH」
+        let takeover = ssh_menu_plan(false, false, true);
         assert_eq!(
             takeover,
             SshMenuPlan {
                 connect: true,
+                select: false,
                 disconnect: true,
             }
         );
         assert!(!takeover.is_empty());
 
-        // 检测到进入 AI(未接管):整段不出,不留多余分隔线
-        let in_ai = ssh_menu_plan(true, false);
+        // 本地终端进入 AI(未接管):改出「选择 SSH 连接」
+        let local_in_ai = ssh_menu_plan(true, false, false);
         assert_eq!(
-            in_ai,
+            local_in_ai,
             SshMenuPlan {
                 connect: false,
+                select: true,
                 disconnect: false,
             }
         );
-        assert!(in_ai.is_empty());
+        assert!(!local_in_ai.is_empty());
 
-        // 右键接管中在远端进了 AI:隐藏「SSH 连接」,保留「断开 SSH」
-        let takeover_in_ai = ssh_menu_plan(true, true);
+        // 本地右键接管中且远端进了 AI:出「选择 SSH 连接」+「断开 SSH」
+        let local_takeover_in_ai = ssh_menu_plan(true, false, true);
         assert_eq!(
-            takeover_in_ai,
+            local_takeover_in_ai,
             SshMenuPlan {
                 connect: false,
+                select: true,
                 disconnect: true,
             }
         );
-        assert!(!takeover_in_ai.is_empty());
+        assert!(!local_takeover_in_ai.is_empty());
+
+        // 远程项目普通终端:仍出「SSH 连接」
+        let remote_normal = ssh_menu_plan(false, true, false);
+        assert_eq!(
+            remote_normal,
+            SshMenuPlan {
+                connect: true,
+                select: false,
+                disconnect: false,
+            }
+        );
+        assert!(!remote_normal.is_empty());
+
+        // 远程项目进入 AI(未接管):没有「关联 SSH」,整段不出、不留多余分隔线
+        let remote_in_ai = ssh_menu_plan(true, true, false);
+        assert_eq!(
+            remote_in_ai,
+            SshMenuPlan {
+                connect: false,
+                select: false,
+                disconnect: false,
+            }
+        );
+        assert!(remote_in_ai.is_empty());
+
+        // 远程项目接管中进入 AI:不出「选择 SSH 连接」,保留「断开 SSH」
+        let remote_takeover_in_ai = ssh_menu_plan(true, true, true);
+        assert_eq!(
+            remote_takeover_in_ai,
+            SshMenuPlan {
+                connect: false,
+                select: false,
+                disconnect: true,
+            }
+        );
+        assert!(!remote_takeover_in_ai.is_empty());
     }
 
     /// 没开鼠标上报 = 本地菜单照弹(修饰键无关)。

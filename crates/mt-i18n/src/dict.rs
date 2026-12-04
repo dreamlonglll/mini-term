@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2116;
+pub const ZH_ENTRY_COUNT: usize = 2121;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2116;
+pub const EN_ENTRY_COUNT: usize = 2121;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -4095,6 +4095,7 @@ static TERMINAL_ZH: &[(&str, &str)] = &[
     ("scrollToBottom", "回到底部（{shortcut}）"),
     ("selectAll", "全选"),
     ("sshAlreadyConnected", "这个终端已经在 SSH 会话里了，先右键「断开 SSH」再连接"),
+    ("sshAssociate", "关联 SSH"),
     ("sshAuthKey", "密钥"),
     ("sshAuthPassword", "密码"),
     ("sshConnect", "SSH 连接"),
@@ -4110,6 +4111,10 @@ static TERMINAL_ZH: &[(&str, &str)] = &[
     ("sshNewTerminalRemote", "远程项目里不能在新终端中自动连接：新终端要先登录服务器，预先输入的 ssh 命令会被登录提示吞掉。请在空闲的终端里连接"),
     ("sshNoMatch", "没有匹配的连接"),
     ("sshSearchPlaceholder", "搜索名称、主机或用户…"),
+    ("sshSelect", "选择 SSH 连接"),
+    ("sshSelectEmpty", "当前项目未关联 SSH 连接"),
+    ("sshSelectEmptyHint", "关联后即可在这里选择并粘贴连接名到当前输入"),
+    ("sshSelectFooterHint", "↑↓ 选择 · ↵ 粘贴"),
     ("sshTakeoverUnavailable", "这个终端还在连接或已经退出，没法在里面连接 SSH"),
     ("ungrouped", "未分组"),
 ];
@@ -4133,6 +4138,7 @@ static TERMINAL_EN: &[(&str, &str)] = &[
     ("scrollToBottom", "Scroll to bottom ({shortcut})"),
     ("selectAll", "Select all"),
     ("sshAlreadyConnected", "This terminal is already in an SSH session. Disconnect it first (right-click → Disconnect SSH)"),
+    ("sshAssociate", "Associate SSH"),
     ("sshAuthKey", "Key"),
     ("sshAuthPassword", "Password"),
     ("sshConnect", "SSH Connection"),
@@ -4148,6 +4154,10 @@ static TERMINAL_EN: &[(&str, &str)] = &[
     ("sshNewTerminalRemote", "Can't connect in a new terminal of a remote project: the new terminal logs in to the server first and its login prompt would swallow the typed ssh command. Connect from an idle terminal instead"),
     ("sshNoMatch", "No matching connections"),
     ("sshSearchPlaceholder", "Search name, host or user…"),
+    ("sshSelect", "Select SSH Connection"),
+    ("sshSelectEmpty", "No SSH connections linked"),
+    ("sshSelectEmptyHint", "Link connections to paste their names into the prompt"),
+    ("sshSelectFooterHint", "↑↓ Select · ↵ Paste"),
     ("sshTakeoverUnavailable", "This terminal is still connecting or has exited, so it can't start an SSH connection"),
     ("ungrouped", "Ungrouped"),
 ];

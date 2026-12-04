@@ -349,8 +349,11 @@ use mt_i18n::{
 /// 2086 → 2116（issue #113）：应用内在线更新 —— 边条下载/就绪提示、下载与校验进度、取消 / 后台 /
 /// 重试、按平台分流的安装动作与提示、错误原因与后台完成/失败 toast（`app.update.*` 新增 30 条）；
 /// `settings.extensions.sourceDesc` 同步写明下载源由扩展与在线更新共用，条数不变。
+/// 2116 → 2121：AI 状态下终端右键新增「选择 SSH 连接」粘贴当前项目已关联连接名 —— 入口、空态、
+/// 直达「关联 SSH」与底栏操作提示（`terminal.{sshSelect,sshSelectEmpty,sshSelectEmptyHint,
+/// sshAssociate,sshSelectFooterHint}` 共 5 条）。
 const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2116;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2121;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
