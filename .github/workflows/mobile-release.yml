@@ -1,16 +1,24 @@
-name: Mobile Release (Android)
+name: Mobile Release (Android + iOS)
 
 # 原生移动端独立发版流水线（tag 前缀 `mobile-v*`，与桌面端 `v*` Release 彻底解耦）：
 # - 仅触发于 `mobile-v*` tag 或手动 workflow_dispatch（补建已有 mobile-v* release）；
 # - 严格校验 `mobile-app/pubspec.yaml` 的 versionName 与 tag（去 `mobile-v`）一致；
-# - 通过 GitHub Secrets 提供正式签名密钥（缺失时由 Gradle `-PrequireReleaseSigning=true` fail-closed 拦截）；
-# - 产出按 ABI 分包 + universal 通用 APK，并生成 `SHA256SUMS.txt`：
+# - Android 通过 GitHub Secrets 提供正式签名密钥（缺失时由 Gradle `-PrequireReleaseSigning=true` fail-closed 拦截）；
+# - iOS 出**未签名**的 ipa：`flutter build ios --no-codesign` 产出的 `Runner.app` 装进 `Payload/` 打包。
+#   不需要、也不读取任何 Apple 证书 / 描述文件 Secret；使用者自行用 AltStore / SideStore / Sideloadly
+#   等工具以自己的 Apple ID 重签后安装（应用内更新在 iOS 上本来就只展示说明并跳转发布页）；
+# - 产物与 `SHA256SUMS.txt`：
 #     Mini-Term-Mobile_<version>_android-arm64-v8a.apk
 #     Mini-Term-Mobile_<version>_android-armeabi-v7a.apk
 #     Mini-Term-Mobile_<version>_android-x86_64.apk
 #     Mini-Term-Mobile_<version>_android-universal.apk
-# - 先建 draft release → 上传全部 APK 与 SHA256SUMS.txt → 全部成功后转正公开，确保应用内更新
-#   检查（mobile-app/lib/src/services/app_updater.dart）永远不会拉到半成品或缺失校验和的版本。
+#     Mini-Term-Mobile_<version>_ios-unsigned.ipa
+# - 作业：prepare（校验）→ build-android / build-ios（并行）→ publish。两个平台都构建成功后 publish
+#   才先建 draft release → 上传全部产物与 SHA256SUMS.txt → 全部成功后转正公开，确保应用内更新检查
+#   （mobile-app/lib/src/services/app_updater.dart）永远不会拉到半成品或缺失校验和的版本。
+#   任一平台失败整版都不发（含另一平台）：宁可不出，也不出缺一半资产的 release。
+# - workflow_dispatch 补建已有 release 时两个平台都按 tag 的代码重建并 `--clobber` 覆盖上传
+#   （pubspec.lock / Cargo.lock 均已入库，Android 用同一把签名密钥），不改 release notes。
 # - 建 release 与转正两处都带 `--latest=false`：移动端与桌面端共用同一个 Releases 列表，
 #   仓库的「Latest」标记必须始终留给桌面端 `v*` 正式版（README「下载安装包」进的 Releases 页
 #   以它置顶，GitHub `/releases/latest` 也指向它），移动端发版不得抢占。
@@ -32,20 +40,20 @@ permissions:
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: always
+  FLUTTER_VERSION: 3.50.1
 
 jobs:
-  build-and-publish-android:
-    name: Build & Publish Android APKs
+  prepare:
+    name: Validate tag & version
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    permissions:
-      contents: write
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ env.RELEASE_TAG }}
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Validate mobile tag & pubspec version
@@ -70,6 +78,18 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Verified mobile release version: $VERSION (tag: $TAG)"
+
+  build-android:
+    name: Build Android APKs
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
 
       # Gradle 跑在 JDK 21 上：新版 Android lint（lintVitalAnalyzeRelease）内部调用 JDK 21 才有的
       # `List.removeLast()`，在 JDK 17 上分析插件模块时抛 NoSuchMethodError。应用字节码目标仍是 17
@@ -107,7 +127,7 @@ jobs:
       - name: Setup Flutter SDK (official release tag)
         shell: bash
         run: |
-          git clone --depth 1 --branch 3.50.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" --version
 
@@ -147,22 +167,159 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/mt-upload-keystore.jks"
 
-      - name: Stage APKs & generate SHA256SUMS.txt
+      - name: Stage APKs
         shell: bash
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          OUT="$RUNNER_TEMP/mobile-release-assets"
+          OUT="$RUNNER_TEMP/android-assets"
           mkdir -p "$OUT"
           APK_DIR="mobile-app/build/app/outputs/flutter-apk"
           cp "$APK_DIR/app-arm64-v8a-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-arm64-v8a.apk"
           cp "$APK_DIR/app-armeabi-v7a-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-armeabi-v7a.apk"
           cp "$APK_DIR/app-x86_64-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-x86_64.apk"
           cp "$APK_DIR/app-release.apk" "$OUT/Mini-Term-Mobile_${VERSION}_android-universal.apk"
+          ls -l "$OUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mobile-android
+          path: ${{ runner.temp }}/android-assets/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  build-ios:
+    name: Build iOS IPA (unsigned)
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      # Cargokit（rust_builder/cargokit）用 `rustup run stable cargo build` 编 Rust 核心，缺 target
+      # 时会自己装；这里显式备好 stable + aarch64-apple-ios，失败能早点、清楚地暴露在这一步。
+      - name: Setup Rust (stable + iOS device target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add --toolchain stable aarch64-apple-ios
+          rustup run stable rustc -vV
+
+      - name: Setup Flutter SDK (official release tag)
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+          xcodebuild -version
+          pod --version
+
+      # 插件大多走 Swift Package Manager；Rust 核心插件（mt_mobile_core）只有 podspec，走 CocoaPods，
+      # 仓库里没提交 Podfile，由 flutter 构建时按模板生成。--no-codesign = CODE_SIGNING_ALLOWED=NO。
+      - name: Build iOS release app (no codesign)
+        working-directory: mobile-app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP="mobile-app/build/ios/iphoneos/Runner.app"
+          test -d "$APP" || { echo "::error::没有找到 $APP"; exit 1; }
+
+          # 版本号必须与 tag 一致（Flutter 把 pubspec 的 build-name 写进 CFBundleShortVersionString）
+          APP_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          if [ "$APP_VER" != "$VERSION" ]; then
+            echo "::error::Runner.app 的 CFBundleShortVersionString ($APP_VER) 与 tag 版本 ($VERSION) 不一致"
+            exit 1
+          fi
+          # 下面的检查都先把输出落成变量 / 文件再 grep：pipefail 下 `cmd | grep -q` 里 grep 命中即退，
+          # cmd 会吃 SIGPIPE，整条管道被误判为失败。
+          ARCHS=$(lipo -archs "$APP/Runner")
+          echo "Runner archs: $ARCHS"
+          case " $ARCHS " in *" arm64 "*) ;; *) echo "::error::Runner 不含 arm64"; exit 1 ;; esac
+
+          # Rust 核心必须真的链进包里（FRB 运行时按 mt_mobile_core.framework/mt_mobile_core 加载），
+          # 否则 App 一启动就因找不到 frbgen_* 符号崩溃——没有真机验证时这是最后一道闸。
+          RUST_BIN="$APP/Frameworks/mt_mobile_core.framework/mt_mobile_core"
+          [ -f "$RUST_BIN" ] || RUST_BIN="$APP/Runner"
+          SYMS="$RUNNER_TEMP/rust-core-symbols.txt"
+          nm -gU "$RUST_BIN" > "$SYMS"
+          FRB_COUNT=$(grep -c 'frbgen_mini_term_mobile' "$SYMS" || true)
+          if [ "${FRB_COUNT:-0}" -eq 0 ]; then
+            echo "::error::$RUST_BIN 里没有 frbgen_mini_term_mobile* 符号，Rust 核心没有链进去"
+            exit 1
+          fi
+          echo "Rust core: $FRB_COUNT frbgen symbols in ${RUST_BIN#"$APP/"}"
+
+          STAGE="$RUNNER_TEMP/ipa-stage"
+          OUT="$RUNNER_TEMP/ios-assets"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE/Payload" "$OUT"
+          ditto "$APP" "$STAGE/Payload/Runner.app"
+          IPA="$OUT/Mini-Term-Mobile_${VERSION}_ios-unsigned.ipa"
+          (cd "$STAGE" && zip -qry -X "$IPA" Payload)
+          unzip -l "$IPA" > "$RUNNER_TEMP/ipa-listing.txt"
+          grep -q 'Payload/Runner.app/Info.plist' "$RUNNER_TEMP/ipa-listing.txt" || { echo "::error::ipa 结构不对"; exit 1; }
+          ls -l "$OUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mobile-ios
+          path: ${{ runner.temp }}/ios-assets/*.ipa
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-android, build-ios]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: mobile-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/mobile-release-assets
+
+      - name: Verify assets & generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/mobile-release-assets"
+          for name in \
+            "Mini-Term-Mobile_${VERSION}_android-arm64-v8a.apk" \
+            "Mini-Term-Mobile_${VERSION}_android-armeabi-v7a.apk" \
+            "Mini-Term-Mobile_${VERSION}_android-x86_64.apk" \
+            "Mini-Term-Mobile_${VERSION}_android-universal.apk" \
+            "Mini-Term-Mobile_${VERSION}_ios-unsigned.ipa"; do
+            test -s "$OUT/$name" || { echo "::error::缺少产物 $name"; exit 1; }
+          done
           (
             cd "$OUT"
-            sha256sum Mini-Term-Mobile_*.apk > SHA256SUMS.txt
+            sha256sum Mini-Term-Mobile_*.apk Mini-Term-Mobile_*.ipa > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -171,6 +328,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/mobile-release-assets"
@@ -191,6 +349,11 @@ jobs:
               echo "- 移动端版本 $CURRENT_TAG 发布"
             fi
             echo ""
+            echo "## 下载"
+            echo ""
+            echo "- **Android**：大多数手机选 \`Mini-Term-Mobile_${VERSION}_android-arm64-v8a.apk\`，不确定选哪个用 \`Mini-Term-Mobile_${VERSION}_android-universal.apk\`"
+            echo "- **iOS**：\`Mini-Term-Mobile_${VERSION}_ios-unsigned.ipa\` 是**未签名**安装包，需要用 AltStore / SideStore / Sideloadly 等工具以自己的 Apple ID 签名后安装（免费 Apple ID 签的 7 天后需续签）"
+            echo ""
           } > "$RUNNER_TEMP/mobile-release-notes.md"
 
           IS_NEW=0
@@ -202,8 +365,11 @@ jobs:
             gh release create "$CURRENT_TAG" "${flags[@]}"
           fi
 
+          # SHA256SUMS.txt 放最后：补建已有 release 时，新旧产物交替的窗口里它仍指向旧产物，
+          # 应用内更新优先认 GitHub API 的逐资产 digest，不受这个窗口影响。
           gh release upload "$CURRENT_TAG" --clobber \
             "$OUT"/Mini-Term-Mobile_*.apk \
+            "$OUT"/Mini-Term-Mobile_*.ipa \
             "$OUT/SHA256SUMS.txt"
 
           if [ "$IS_NEW" -eq 1 ]; then

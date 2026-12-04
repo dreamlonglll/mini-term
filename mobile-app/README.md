@@ -28,7 +28,7 @@ AI 任务**完成**、或停下来**等你确认 / 回答**时弹系统通知，
 
 ## 应用内在线更新与独立发布（`mobile-v*`）
 
-原生移动端采用**与桌面端 `v*` 解耦的独立发布 tag**：`mobile-v<semver>`（如 `mobile-v1.0.1`、`mobile-v1.1.0-beta.1`），由 [.github/workflows/mobile-release.yml](../.github/workflows/mobile-release.yml) 独立构建并发布到仓库 Releases。
+原生移动端采用**与桌面端 `v*` 解耦的独立发布 tag**：`mobile-v<semver>`（如 `mobile-v1.0.1`、`mobile-v1.1.0-beta.1`），由 [.github/workflows/mobile-release.yml](../.github/workflows/mobile-release.yml) 独立构建并发布到仓库 Releases：Android 是正式签名的 APK（按 ABI 分包 + 通用包），iOS 是**未签名**的 `Mini-Term-Mobile_<version>_ios-unsigned.ipa`（见下文「iOS 安装（未签名 ipa）」），全部产物列入同一份 `SHA256SUMS.txt`。两个平台都构建成功才发布，任一失败整版不出。
 
 - **版本检查**：自动/手动查询 GitHub Releases 中非 draft 的 `mobile-v*` 发布（自动忽略桌面端 `v*` Release），按 SemVer §11 比较，支持正式版 / 预发布频道与「忽略此版本」；
 - **按 ABI 匹配资产**：Android 按设备 `Build.SUPPORTED_ABIS` 优先匹配 `Mini-Term-Mobile_<version>_android-<abi>.apk`（`arm64-v8a` / `armeabi-v7a` / `x86_64`），缺失时回退 `Mini-Term-Mobile_<version>_android-universal.apk`；iOS 受系统限制展示更新说明并跳转发布页；
@@ -106,6 +106,15 @@ MT_REQUIRE_RELEASE_SIGNING=true flutter build apk --release --target-platform an
 - **Bundle ID**：`com.miniterm.mini-term-mobile`（Android `applicationId` 为 `com.miniterm.mini_term_mobile`）；
 - **权限配置**：`ios/Runner/Info.plist` 已配置相机（扫码/拍照）、相册、`NSLocalNetworkUsageDescription`（iOS 14+ 局域网自建中转必需）以及 `NSAppTransportSecurity.NSAllowsLocalNetworking = true`（允许局域网明文连接，保持公网 TLS 强制）；
 - 在 macOS 上执行真机签名或归档前，需安装 `aarch64-apple-ios` Rust target 并在 Xcode 的 `Runner` Target 中选择自己的 Apple Development Team。
+
+### iOS 安装（未签名 ipa）
+
+Releases 里的 `Mini-Term-Mobile_<version>_ios-unsigned.ipa` 由 CI 在 macOS runner 上 `flutter build ios --release --no-codesign` 构建（只含 arm64 真机架构，最低 iOS 15），**不带任何签名**，项目不提供 Apple 开发者证书。使用者需要自己签名后安装：
+
+- **AltStore / SideStore / Sideloadly / 爱思助手等**：用自己的 Apple ID 重签安装。免费 Apple ID 签出来的 App 7 天后过期、需要续签（AltStore / SideStore 可自动续签），同时最多装 3 个这类 App；付费开发者账号签的一年有效；
+- **TrollStore**：系统版本受支持的设备可直接安装、不过期；
+- 校验：下载后可对照同一 Release 的 `SHA256SUMS.txt`（重签会改变包内容，校验要在签名前做）；
+- **iOS 端限制**：应用内更新只提示新版本并跳转发布页（无法自动安装）；AI 完成 / 待处理系统通知尚未实现，且 iOS 会很快挂起后台 App、断开中转，需要提醒的话用桌面端「设置 → AI → 远程通知」推送到 Bark。
 
 ## 完成进度
 
