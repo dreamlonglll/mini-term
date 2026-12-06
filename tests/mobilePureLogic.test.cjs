@@ -8,6 +8,7 @@
 // - pullGesture.ts         下拉刷新判顶 / 横滑放弃 / 阻尼
 // - relay/requestId.ts     请求 id:非安全上下文(http:// 中转,无 randomUUID)回落 getRandomValues
 // - relay/uploadPlan.ts    附件上传:分块规划 / base64 / 压缩判定 / 大文件提醒 / 发送条件 / 回执清理 / 状态机
+// - mirrorRows.ts          镜像行切分 / 可作答问答判定 / 待确认无问答时的终端引导判定
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
@@ -933,4 +934,141 @@ test('附件状态机:断线自动重排最多 3 次,第 4 次判失败;手动�
   );
   assert.equal(timedOut.state, 'failed');
   assert.equal(timedOut.autoRequeues, 2);
+});
+
+// ---------------------------------------------------------------------------
+// mirrorRows: 可作答提问卡片与终端引导判定
+// ---------------------------------------------------------------------------
+
+function questionMsg(seq, overrides = {}) {
+  return {
+    seq,
+    source: 'assistant',
+    content: 'Choose one',
+    timestamp: `t${seq}`,
+    kind: 'question',
+    questionId: `q-${seq}`,
+    questions: [
+      {
+        header: 'Confirm',
+        question: 'Proceed?',
+        multiSelect: false,
+        options: [
+          { label: 'Yes', description: '' },
+          { label: 'No', description: '' },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test('对话引导判定:hasAnswerableQuestion 区分可作答问答与不可映射提问', { skip }, async () => {
+  const { buildMirrorRows, hasAnswerableQuestion } = await load('mirrorRows.ts');
+
+  // 无消息 / 仅普通消息 / 仅工具调用 → false
+  assert.equal(hasAnswerableQuestion([], true), false);
+  assert.equal(hasAnswerableQuestion(buildMirrorRows([msg(0)], []), true), false);
+  assert.equal(
+    hasAnswerableQuestion(buildMirrorRows([msg(0, { kind: 'tool', toolName: 'Bash' })], []), true),
+    false,
+  );
+
+  // 正常活跃单选提问（后面紧跟并行工具调用仍有效）→ true
+  const activeWithTools = buildMirrorRows(
+    [questionMsg(1), msg(2, { kind: 'tool', toolName: 'Read' })],
+    [],
+  );
+  assert.equal(hasAnswerableQuestion(activeWithTools, true), true);
+  assert.equal(hasAnswerableQuestion(activeWithTools, false), true);
+
+  // 已作答（questionAnswered 标记回流）→ false
+  const answered = buildMirrorRows(
+    [questionMsg(1), msg(2, { kind: 'questionAnswered', refSeq: 1, labels: ['Yes'] })],
+    [],
+  );
+  assert.equal(hasAnswerableQuestion(answered, true), false);
+
+  // 已过期（后续出现新的非工具消息）→ false
+  const stale = buildMirrorRows([questionMsg(1), msg(2)], []);
+  assert.equal(hasAnswerableQuestion(stale, true), false);
+
+  // 残缺卡片：缺 questionId / 空题目 / 某题无选项 → false
+  const noId = buildMirrorRows([questionMsg(1, { questionId: '  ' })], []);
+  assert.equal(hasAnswerableQuestion(noId, true), false);
+  const emptyQs = buildMirrorRows([questionMsg(1, { questions: [] })], []);
+  assert.equal(hasAnswerableQuestion(emptyQs, true), false);
+  const emptyOpts = buildMirrorRows(
+    [
+      questionMsg(1, {
+        questions: [{ header: '', question: 'Free text?', multiSelect: false, options: [] }],
+      }),
+    ],
+    [],
+  );
+  assert.equal(hasAnswerableQuestion(emptyOpts, true), false);
+
+  // 多选题：支持 batch 时可在对话作答；旧桌面降级模式下不可作答，需引导去终端
+  const multi = buildMirrorRows(
+    [
+      questionMsg(1, {
+        questions: [
+          {
+            header: 'Scope',
+            question: 'Pick targets',
+            multiSelect: true,
+            options: [
+              { label: 'A', description: '' },
+              { label: 'B', description: '' },
+            ],
+          },
+        ],
+      }),
+    ],
+    [],
+  );
+  assert.equal(hasAnswerableQuestion(multi, true), true);
+  assert.equal(hasAnswerableQuestion(multi, false), false);
+});
+
+test('对话引导判定:resolveMirrorActivity 在待确认且无可用问答时进入 terminalGuide', { skip }, async () => {
+  const { resolveMirrorActivity } = await load('mirrorRows.ts');
+  const base = {
+    loaded: true,
+    closed: false,
+    desktopOffline: false,
+    paneStatus: 'ai-idle',
+    needsAttention: false,
+    hasAnswerableQuestion: false,
+  };
+
+  // 未加载 / 已关闭 / 桌面离线 / error 终态：一律不展示引导
+  assert.equal(resolveMirrorActivity({ ...base, loaded: false, needsAttention: true }), null);
+  assert.equal(resolveMirrorActivity({ ...base, closed: true, needsAttention: true }), null);
+  assert.equal(resolveMirrorActivity({ ...base, desktopOffline: true, needsAttention: true }), null);
+  assert.equal(
+    resolveMirrorActivity({ ...base, paneStatus: 'error', needsAttention: true }),
+    null,
+  );
+
+  // 待确认/授权且没法映射到问答（无论 ai-idle 还是 ai-working）→ terminalGuide
+  assert.equal(resolveMirrorActivity({ ...base, needsAttention: true }), 'terminalGuide');
+  assert.equal(
+    resolveMirrorActivity({ ...base, paneStatus: 'ai-working', needsAttention: true }),
+    'terminalGuide',
+  );
+
+  // 已有可作答的问答卡片 → answer（优先于 terminalGuide 与 working）
+  assert.equal(
+    resolveMirrorActivity({ ...base, needsAttention: true, hasAnswerableQuestion: true }),
+    'answer',
+  );
+  assert.equal(
+    resolveMirrorActivity({ ...base, needsAttention: false, hasAnswerableQuestion: true }),
+    'answer',
+  );
+
+  // 正常工作中 / 空闲
+  assert.equal(resolveMirrorActivity({ ...base, paneStatus: 'ai-working' }), 'working');
+  assert.equal(resolveMirrorActivity(base), null);
 });

@@ -30,48 +30,46 @@ import { useT } from './i18n';
 import { RenameSheet } from './RenameSheet';
 import { isAtBottom, MirrorRowList, MirrorSkeleton } from './MirrorContent';
 import { TerminalView } from './TerminalView';
-import { buildMirrorRows, hasActiveQuestion, type MirrorRow } from './mirrorRows';
+import {
+  buildMirrorRows,
+  hasAnswerableQuestion,
+  resolveMirrorActivity,
+  type MirrorRow,
+} from './mirrorRows';
 import type { MirrorMessage, MobileSkillItem } from './protocol';
 
-/** 镜像页尾部的状态指示:working = AI 工作中;attention = 等你处理;answer = 等你作答上方提问 */
-type Indicator = 'working' | 'attention' | 'answer';
+/** 镜像滚动区尾部的轻量状态指示:working = AI 工作中;answer = 等你作答上方提问 */
+type ScrollIndicator = 'working' | 'answer';
 
 /**
- * 当前镜像 pane 的活动状态,取自会话列表的结构快照。
- *
- * 只返回标量,store 每次推送 projects 时结果没变就不触发重渲染。
- * 镜像已结束、桌面端离线(此时状态是断线前的残影)、pane 不在列表里、
- * 出错(PTY 已死,桌面端 error 优先于黄灯)都返回 null。
- * 黄灯优先于工作中,与会话列表同口径:用户此刻该做的事比 AI 在不在跑重要。
+ * 当前镜像 pane 的状态字符串与待处理位,取自会话列表结构快照。
+ * 拆成两个标量 selector,store 每次推送 projects 时值没变就不触发重渲染。
  */
-function selectActivity(
-  s: ReturnType<typeof useRelayStore.getState>,
-): 'working' | 'attention' | null {
+function selectPaneStatus(s: ReturnType<typeof useRelayStore.getState>): string | null {
   const m = s.mirror;
-  if (!m || m.closed || s.desktopOnline === false) return null;
+  if (!m) return null;
   for (const project of s.projects) {
     const pane = project.panes.find((p) => p.paneId === m.paneId);
-    if (!pane) continue;
-    if (pane.status === 'error') return null;
-    if (pane.needsAttention === true) return 'attention';
-    return pane.status === 'ai-working' ? 'working' : null;
+    if (pane) return pane.status;
   }
   return null;
+}
+
+function selectPaneAttention(s: ReturnType<typeof useRelayStore.getState>): boolean {
+  const m = s.mirror;
+  if (!m) return false;
+  for (const project of s.projects) {
+    const pane = project.panes.find((p) => p.paneId === m.paneId);
+    if (pane) return pane.needsAttention === true;
+  }
+  return false;
 }
 
 /**
  * 尾部状态行。按状态换 key 重新挂载,每次切换都自下而上滑入——方向性位移,
  * 不做从透明起播的淡入(深色背景上读起来像闪烁)。
  */
-const ActivityIndicator = memo(function ActivityIndicator({
-  kind,
-  canOpenTerminal = false,
-  onOpenTerminal,
-}: {
-  kind: Indicator;
-  canOpenTerminal?: boolean;
-  onOpenTerminal?: () => void;
-}) {
+const ActivityIndicator = memo(function ActivityIndicator({ kind }: { kind: ScrollIndicator }) {
   const t = useT();
   if (kind === 'working') {
     return (
@@ -85,29 +83,97 @@ const ActivityIndicator = memo(function ActivityIndicator({
       </div>
     );
   }
-  if (kind === 'answer') {
-    // 已有一张可作答的卡片:卡片本身就是醒目的黄框,这里只轻声指个路,不再抢眼
-    return (
-      <div className="mirror-activity is-answer" role="status">
-        <span aria-hidden="true">↑</span>
-        <span>{t('mirror.activity.answerQuestion')}</span>
-      </div>
-    );
-  }
+  // 已有一张可作答的卡片:卡片本身就是醒目的黄框,这里只轻声指个路,不再抢眼
   return (
-    <div className="mirror-activity is-attention" role="status">
+    <div className="mirror-activity is-answer" role="status">
+      <span aria-hidden="true">↑</span>
+      <span>{t('mirror.activity.answerQuestion')}</span>
+    </div>
+  );
+});
+
+/**
+ * 输入区上方常驻引导卡:AI 处于待确认/授权状态且无法映射到问答卡片时,
+ * 固定悬浮在消息区与输入框之间(不随消息滚动消失),一键引导至「终端」回答。
+ */
+const TerminalGuideBanner = memo(function TerminalGuideBanner({
+  canOpenTerminal,
+  onOpenTerminal,
+}: {
+  canOpenTerminal: boolean;
+  onOpenTerminal: () => void;
+}) {
+  const t = useT();
+  const content = (
+    <>
       <span className="activity-badge" aria-hidden="true">
         !
       </span>
       <span className="activity-text">
         <span className="activity-title">{t('mirror.activity.attention')}</span>
-        <span className="activity-hint">{t('mirror.activity.attentionHint')}</span>
+        <span className="activity-hint">
+          {t(
+            canOpenTerminal
+              ? 'mirror.activity.attentionHint'
+              : 'mirror.activity.attentionDesktopHint',
+          )}
+        </span>
       </span>
-      {canOpenTerminal && onOpenTerminal && (
-        <button type="button" className="activity-action" onClick={onOpenTerminal}>
-          {t('mirror.activity.openTerminal')}
-        </button>
+      {canOpenTerminal && (
+        <span className="terminal-guide-cta">
+          {t('mirror.activity.openTerminal')} <span aria-hidden="true">›</span>
+        </span>
       )}
+    </>
+  );
+
+  return (
+    <div className="terminal-guide-bar" role="status">
+      {canOpenTerminal ? (
+        <button type="button" className="terminal-guide-card is-clickable" onClick={onOpenTerminal}>
+          {content}
+        </button>
+      ) : (
+        <div className="terminal-guide-card">{content}</div>
+      )}
+    </div>
+  );
+});
+
+/**
+ * 空对话态的居中引导卡:无会话记录(如 opencode / SSH 远程 / 首轮待授权)且 AI 等待确认/授权时,
+ * 替代冷冰冰的「暂无消息记录」,直接说明并引导前往「终端」回答。
+ */
+const TerminalGuideEmptyCard = memo(function TerminalGuideEmptyCard({
+  canOpenTerminal,
+  onOpenTerminal,
+}: {
+  canOpenTerminal: boolean;
+  onOpenTerminal: () => void;
+}) {
+  const t = useT();
+  return (
+    <div className="terminal-guide-empty" role="status">
+      <div className="terminal-guide-empty-card">
+        <span className="terminal-guide-empty-badge" aria-hidden="true">
+          !
+        </span>
+        <div className="terminal-guide-empty-title">
+          {t('mirror.activity.emptyAttentionTitle')}
+        </div>
+        <div className="terminal-guide-empty-hint">
+          {t(
+            canOpenTerminal
+              ? 'mirror.activity.emptyAttentionHint'
+              : 'mirror.activity.emptyAttentionDesktopHint',
+          )}
+        </div>
+        {canOpenTerminal && (
+          <button type="button" className="terminal-guide-empty-btn" onClick={onOpenTerminal}>
+            {t('mirror.activity.emptyOpenTerminal')}
+          </button>
+        )}
+      </div>
     </div>
   );
 });
@@ -625,9 +691,11 @@ export function MirrorView() {
   const messages = useRelayStore((s) => s.mirror?.messages ?? EMPTY_MESSAGES);
   const viewMode = useRelayStore((s) => s.mirror?.viewMode ?? 'chat');
   const supportsTerminalView = useRelayStore((s) => s.supportsTerminalView);
+  const supportsQuestionBatch = useRelayStore((s) => s.supportsQuestionBatch);
   const desktopOnline = useRelayStore((s) => s.desktopOnline);
   const linkDown = useRelayStore(selectLinkDown);
-  const activity = useRelayStore(selectActivity);
+  const paneStatus = useRelayStore(selectPaneStatus);
+  const paneNeedsAttention = useRelayStore(selectPaneAttention);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   // 加载更早历史的补偿锚点:head = 请求时的首条消息对象,height = 插入前的 scrollHeight
@@ -638,12 +706,26 @@ export function MirrorView() {
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<number>>(() => new Set());
 
   const rows = useMemo(() => buildMirrorRows(messages, rowsCache.current), [messages]);
-  const answerPending = useMemo(() => hasActiveQuestion(rows), [rows]);
-  const indicator: Indicator | null = !loaded
-    ? null
-    : activity === 'attention' && answerPending
-      ? 'answer'
-      : activity;
+  const answerableQuestion = useMemo(
+    () => hasAnswerableQuestion(rows, supportsQuestionBatch),
+    [rows, supportsQuestionBatch],
+  );
+  const activity = resolveMirrorActivity({
+    loaded,
+    closed,
+    desktopOffline: desktopOnline === false,
+    paneStatus,
+    needsAttention: paneNeedsAttention,
+    hasAnswerableQuestion: answerableQuestion,
+  });
+  const isTerminalGuide = activity === 'terminalGuide';
+  const canOpenTerminal = supportsTerminalView && !closed;
+  const showTerminalDot = viewMode === 'chat' && isTerminalGuide && canOpenTerminal;
+  const showEmptyTerminalGuide = loaded && rows.length === 0 && isTerminalGuide;
+  const showPinnedTerminalGuide = viewMode === 'chat' && isTerminalGuide && !showEmptyTerminalGuide;
+  const scrollIndicator: ScrollIndicator | null =
+    activity === 'working' || activity === 'answer' ? activity : null;
+  const openTerminalView = useCallback(() => setMirrorViewMode('terminal'), []);
 
   useLayoutEffect(() => {
     rowsCache.current = rows;
@@ -726,11 +808,11 @@ export function MirrorView() {
         anchor.height = el.scrollHeight;
       }
     }
-    // 新消息到达 / 状态行出现或消失时,若此前贴着底部则继续贴底(阅读历史时不打扰)
+    // 新消息到达 / 状态行或底部常驻引导卡出现或消失时,若此前贴着底部则继续贴底(阅读历史时不打扰)
     if (stickToBottom.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, loaded, loadingOlder, indicator]);
+  }, [messages, loaded, loadingOlder, scrollIndicator, showPinnedTerminalGuide]);
 
   useLayoutEffect(() => {
     const key = lastToggledTools.current;
@@ -779,10 +861,11 @@ export function MirrorView() {
               type="button"
               role="tab"
               aria-selected={viewMode === 'terminal'}
-              className={`mirror-mode-btn${viewMode === 'terminal' ? ' is-active' : ''}`}
-              onClick={() => setMirrorViewMode('terminal')}
+              className={`mirror-mode-btn${viewMode === 'terminal' ? ' is-active' : ''}${showTerminalDot ? ' is-attention' : ''}`}
+              onClick={openTerminalView}
             >
-              {t('mirror.view.terminal')}
+              <span>{t('mirror.view.terminal')}</span>
+              {showTerminalDot && <span className="mirror-mode-dot" aria-hidden="true" />}
             </button>
           </div>
         )}
@@ -810,38 +893,48 @@ export function MirrorView() {
       {viewMode === 'terminal' ? (
         <TerminalView />
       ) : (
-        <div className="mirror-scroll" ref={scrollRef} onScroll={onScroll}>
-          {hasMore && (
-            <button
-              className="mirror-load-older"
-              onClick={requestOlder}
-              disabled={loadingOlder || linkDown}
-            >
-              {loadingOlder ? t('mirror.loading') : t('mirror.loadOlder')}
-            </button>
-          )}
-          {!loaded ? (
-            // 骨架屏而不是一行「加载中…」：首屏要拉整段会话记录，纯文字会让人以为卡住了
-            <MirrorSkeleton label={t('mirror.loading')} />
-          ) : rows.length === 0 ? (
-            <div className="mirror-empty">{t('mirror.empty')}</div>
-          ) : (
-            <MirrorRowList
-              rows={rows}
-              expandedTools={expandedTools}
-              onToggleTools={toggleTools}
-              onUserResize={syncStick}
+        <>
+          <div className="mirror-scroll" ref={scrollRef} onScroll={onScroll}>
+            {hasMore && (
+              <button
+                className="mirror-load-older"
+                onClick={requestOlder}
+                disabled={loadingOlder || linkDown}
+              >
+                {loadingOlder ? t('mirror.loading') : t('mirror.loadOlder')}
+              </button>
+            )}
+            {!loaded ? (
+              // 骨架屏而不是一行「加载中…」：首屏要拉整段会话记录，纯文字会让人以为卡住了
+              <MirrorSkeleton label={t('mirror.loading')} />
+            ) : rows.length === 0 ? (
+              showEmptyTerminalGuide ? (
+                <TerminalGuideEmptyCard
+                  canOpenTerminal={canOpenTerminal}
+                  onOpenTerminal={openTerminalView}
+                />
+              ) : (
+                <div className="mirror-empty">{t('mirror.empty')}</div>
+              )
+            ) : (
+              <MirrorRowList
+                rows={rows}
+                expandedTools={expandedTools}
+                onToggleTools={toggleTools}
+                onUserResize={syncStick}
+              />
+            )}
+            {scrollIndicator && (
+              <ActivityIndicator key={scrollIndicator} kind={scrollIndicator} />
+            )}
+          </div>
+          {showPinnedTerminalGuide && (
+            <TerminalGuideBanner
+              canOpenTerminal={canOpenTerminal}
+              onOpenTerminal={openTerminalView}
             />
           )}
-          {indicator && (
-            <ActivityIndicator
-              key={indicator}
-              kind={indicator}
-              canOpenTerminal={supportsTerminalView && !closed}
-              onOpenTerminal={() => setMirrorViewMode('terminal')}
-            />
-          )}
-        </div>
+        </>
       )}
 
       {/* key = paneId:深链连调 closeMirror + openMirror 时 React 可能批处理成同一次渲染,

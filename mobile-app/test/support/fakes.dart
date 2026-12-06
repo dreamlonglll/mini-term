@@ -17,8 +17,14 @@ class FakeRelayClient implements MobileRelayClient {
   final StreamController<UiState> states = StreamController<UiState>.broadcast();
   final List<String> pairedLinks = [];
   final List<List<UiSavedDesktop>> bootstraps = [];
+  final List<UiMirrorViewMode> viewModeCalls = [];
 
   void push(UiState state) => states.add(state);
+
+  @override
+  void setMirrorViewMode({required UiMirrorViewMode mode}) {
+    viewModeCalls.add(mode);
+  }
 
   @override
   Stream<UiState> subscribeState() => states.stream;
@@ -388,6 +394,10 @@ UiMirrorState mirrorState({
   bool rowsUnchanged = false,
   String paneId = 'pane-1',
   bool hasMore = false,
+  bool loaded = true,
+  bool closed = false,
+  bool hasActiveQuestion = false,
+  UiMirrorViewMode viewMode = UiMirrorViewMode.chat,
 }) =>
     UiMirrorState(
       paneId: paneId,
@@ -395,13 +405,13 @@ UiMirrorState mirrorState({
       rows: rows,
       rowsUnchanged: rowsUnchanged,
       hasMore: hasMore,
-      loaded: true,
+      loaded: loaded,
       loadingOlder: false,
-      closed: false,
-      hasActiveQuestion: false,
+      closed: closed,
+      hasActiveQuestion: hasActiveQuestion,
       // 每次都是新 Map（模拟 FRB 每次推送重新解码）
       answeredProgress: <int, int>{},
-      viewMode: UiMirrorViewMode.chat,
+      viewMode: viewMode,
       terminalLoaded: false,
     );
 
@@ -421,6 +431,10 @@ UiAttachment uploadingAttachment(int sentBytes) => UiAttachment(
 /// 一份已连接的状态快照。所有列表都是新实例（模拟 FRB 每次推送重新解码出的对象）。
 UiState connectedState({
   String paneStatus = 'ai-idle',
+  bool needsAttention = false,
+  bool desktopOnline = true,
+  bool supportsTerminalView = false,
+  bool supportsQuestionBatch = true,
   UiMirrorState? mirror,
   Map<String, List<UiAttachment>>? attachments,
   UiAssistState? assist,
@@ -437,12 +451,12 @@ UiState connectedState({
     establishedDesktopKey: testDesktopKey,
     savedDesktops: saved ?? [savedDesktop()],
     savedDesktopsRev: 0,
-    desktopOnline: true,
+    desktopOnline: desktopOnline,
     supportsHistory: true,
-    supportsTerminalView: false,
+    supportsTerminalView: supportsTerminalView,
     supportsInputAssist: true,
     supportsAttachments: true,
-    supportsQuestionBatch: true,
+    supportsQuestionBatch: supportsQuestionBatch,
     projects: [
       UiProject(
         projectId: 'p1',
@@ -452,7 +466,7 @@ UiState connectedState({
             paneId: 'pane-1',
             title: 'Claude',
             status: paneStatus,
-            needsAttention: false,
+            needsAttention: needsAttention,
           ),
         ],
         canStartSession: true,

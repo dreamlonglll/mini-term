@@ -144,3 +144,61 @@ export function hasActiveQuestion(rows: readonly MirrorRow[]): boolean {
   }
   return false;
 }
+
+/**
+ * 当前有没有一张**能在对话页直接作答提交**的活跃提问卡片。
+ *
+ * 比 `hasActiveQuestion` 更严格:提问消息必须具备稳定 questionId、至少一道题、
+ * 每道题都有可选选项,且在旧桌面/旧中转降级模式下(`supportsQuestionBatch === false`)
+ * 不能包含无法直提交的多选题。满足这些条件时对话页的提问卡片就能完成作答;
+ * 否则即使有 `question` 行也算「无法映射到可作答的问答」,待确认/授权时需引导至终端。
+ */
+export function hasAnswerableQuestion(
+  rows: readonly MirrorRow[],
+  supportsQuestionBatch: boolean,
+): boolean {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (r.kind === 'tools') continue;
+    if (r.kind !== 'question' || !r.active || r.marker !== null) return false;
+    const msg = r.msg;
+    if (!msg.questionId || !msg.questionId.trim()) return false;
+    const items = msg.questions;
+    if (!items || items.length === 0) return false;
+    for (const item of items) {
+      if (!item.options || item.options.length === 0) return false;
+      if (!supportsQuestionBatch && item.multiSelect === true) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** 对话页活动与引导状态 */
+export type MirrorActivity = 'working' | 'answer' | 'terminalGuide';
+
+export interface MirrorActivityInput {
+  loaded: boolean;
+  closed: boolean;
+  desktopOffline: boolean;
+  paneStatus: string | null;
+  needsAttention: boolean;
+  hasAnswerableQuestion: boolean;
+}
+
+/**
+ * 计算对话页的活动与引导状态:
+ * - `answer`: 存在可在对话页直接作答提交的活跃提问卡片;
+ * - `terminalGuide`: AI 处于待确认/授权状态,但无法映射到可作答的问答卡片,需引导至终端回答;
+ * - `working`: AI 工作中;
+ * - `null`: 未加载完毕 / 已结束 / 桌面离线 / 出错 / 空闲。
+ */
+export function resolveMirrorActivity(input: MirrorActivityInput): MirrorActivity | null {
+  if (!input.loaded || input.closed || input.desktopOffline || input.paneStatus === 'error') {
+    return null;
+  }
+  if (input.hasAnswerableQuestion) return 'answer';
+  if (input.needsAttention) return 'terminalGuide';
+  if (input.paneStatus === 'ai-working') return 'working';
+  return null;
+}

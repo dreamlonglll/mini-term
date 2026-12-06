@@ -10,6 +10,7 @@ import '../../rust/api/types.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/input_assist.dart';
+import '../../utils/mirror_guidance.dart';
 import '../widgets/assist_popover.dart';
 import '../widgets/attachment_strip.dart';
 import '../widgets/mirror_widgets.dart';
@@ -329,6 +330,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
   }
 
   void _switchToTerminal() {
+    HapticFeedback.selectionClick();
     _inputFocus.unfocus();
     widget.controller.setMirrorViewMode(UiMirrorViewMode.terminal);
   }
@@ -382,6 +384,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
     required bool sending,
     required bool supportsTerminalView,
     required bool supportsQuestionBatch,
+    required bool showEmptyTerminalGuide,
   }) {
     final inputs = _ChatListInputs(
       rows: mirror.rows,
@@ -395,6 +398,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
       sending: sending,
       supportsTerminalView: supportsTerminalView,
       supportsQuestionBatch: supportsQuestionBatch,
+      showEmptyTerminalGuide: showEmptyTerminalGuide,
       lang: s.lang,
       colors: c,
       anchorKey: _anchorRowKey,
@@ -416,6 +420,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
       sending: sending,
       supportsTerminalView: supportsTerminalView,
       supportsQuestionBatch: supportsQuestionBatch,
+      showEmptyTerminalGuide: showEmptyTerminalGuide,
     );
     // 构建时可能刚立 / 换了锚点（_anchorRowKey 在构建中更新）：按构建后的锚点记忆，
     // 下一次同样的输入才能命中。
@@ -433,6 +438,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
     required bool sending,
     required bool supportsTerminalView,
     required bool supportsQuestionBatch,
+    required bool showEmptyTerminalGuide,
   }) {
     assert(() {
       MirrorScreen.debugChatListBuildCount++;
@@ -443,6 +449,13 @@ class _MirrorScreenState extends State<MirrorScreen> {
       return _MirrorSkeleton(label: s.mirrorLoading);
     }
     if (mirror.rows.isEmpty) {
+      if (showEmptyTerminalGuide) {
+        return _TerminalGuideEmptyCard(
+          strings: s,
+          canOpenTerminal: supportsTerminalView && !mirror.closed,
+          onOpenTerminal: _switchToTerminal,
+        );
+      }
       return Center(
         child: Text(
           s.mirrorEmpty,
@@ -564,6 +577,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
         final pane = widget.controller.findPane(mirror.paneId);
         final status = pane?.status ?? (mirror.closed ? 'error' : 'ai-idle');
         final needsAttention = pane?.needsAttention ?? false;
+        final effectiveAttention = status != 'error' && needsAttention;
         final lightKind = paneLightFromState(status, needsAttention);
 
         final linkDown = widget.controller.linkDown;
@@ -578,6 +592,27 @@ class _MirrorScreenState extends State<MirrorScreen> {
             attachments.any((a) => a.state == UiAttachmentState.queued);
         final isTerminal = mirror.viewMode == UiMirrorViewMode.terminal &&
             st.supportsTerminalView;
+
+        final answerableQuestion = hasAnswerableQuestion(
+          mirror.rows,
+          supportsQuestionBatch: st.supportsQuestionBatch,
+        );
+        final activity = resolveMirrorActivity(
+          loaded: mirror.loaded,
+          closed: mirror.closed,
+          desktopOffline: offline,
+          paneStatus: pane?.status ?? (mirror.closed ? 'error' : null),
+          needsAttention: needsAttention,
+          hasAnswerableQuestion: answerableQuestion,
+        );
+        final isTerminalGuide = activity == MirrorActivityKind.terminalGuide;
+        final canOpenTerminal = st.supportsTerminalView && !mirror.closed;
+        final showTerminalDot =
+            !isTerminal && isTerminalGuide && canOpenTerminal;
+        final showEmptyTerminalGuide =
+            mirror.loaded && mirror.rows.isEmpty && isTerminalGuide;
+        final showPinnedTerminalGuide =
+            !isTerminal && isTerminalGuide && !showEmptyTerminalGuide;
 
         final placeholder = mirror.closed
             ? s.inputClosedPlaceholder
@@ -631,12 +666,13 @@ class _MirrorScreenState extends State<MirrorScreen> {
                           StatusDot(kind: lightKind, size: 7),
                           const SizedBox(width: 6),
                           Text(
-                            s.statusLabel(status, needsAttention),
+                            s.statusLabel(status, effectiveAttention),
                             style: TextStyle(
                               fontSize: 11.5,
-                              color:
-                                  needsAttention ? c.attention : c.textMuted,
-                              fontWeight: needsAttention
+                              color: effectiveAttention
+                                  ? c.attention
+                                  : c.textMuted,
+                              fontWeight: effectiveAttention
                                   ? FontWeight.w600
                                   : FontWeight.w400,
                             ),
@@ -656,6 +692,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
                         chatLabel: s.mirrorViewChat,
                         terminalLabel: s.mirrorViewTerminal,
                         isTerminal: isTerminal,
+                        terminalNeedsAttention: showTerminalDot,
                         onSelect: (mode) {
                           if (mode == UiMirrorViewMode.terminal) {
                             _inputFocus.unfocus();
@@ -756,6 +793,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
                             sending: sending,
                             supportsTerminalView: st.supportsTerminalView,
                             supportsQuestionBatch: st.supportsQuestionBatch,
+                            showEmptyTerminalGuide: showEmptyTerminalGuide,
                           ),
                         ),
                         // 上翻阅读历史时浮现的「回到底部」胶囊
@@ -804,12 +842,16 @@ class _MirrorScreenState extends State<MirrorScreen> {
                     ),
                   ),
 
-                  // 活动提示条（工作中 / 等待作答 / 待处理一键进终端）
-                  if (!mirror.closed &&
-                      !offline &&
-                      (needsAttention ||
-                          mirror.hasActiveQuestion ||
-                          status == 'ai-working'))
+                  // 待确认/授权且无法映射到问答：醒目常驻引导卡（不随滚动消失），一键前往终端回答
+                  if (showPinnedTerminalGuide)
+                    _TerminalGuideBanner(
+                      strings: s,
+                      canOpenTerminal: canOpenTerminal,
+                      onOpenTerminal: _switchToTerminal,
+                    )
+                  // 常规活动提示条（工作中 / 等待作答上方卡片）
+                  else if (activity == MirrorActivityKind.answer ||
+                      activity == MirrorActivityKind.working)
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(
@@ -825,7 +867,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
                       child: Row(
                         children: [
                           StatusDot(
-                            kind: needsAttention || mirror.hasActiveQuestion
+                            kind: activity == MirrorActivityKind.answer
                                 ? PaneLightKind.attention
                                 : PaneLightKind.working,
                             size: 7,
@@ -833,40 +875,18 @@ class _MirrorScreenState extends State<MirrorScreen> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              mirror.hasActiveQuestion
+                              activity == MirrorActivityKind.answer
                                   ? s.activityAnswerAbove
-                                  : needsAttention
-                                      ? s.activityAttention
-                                      : s.activityWorking,
+                                  : s.activityWorking,
                               style: TextStyle(
                                 fontSize: 12.5,
-                                color:
-                                    needsAttention || mirror.hasActiveQuestion
-                                        ? c.attention
-                                        : c.textSecondary,
+                                color: activity == MirrorActivityKind.answer
+                                    ? c.attention
+                                    : c.textSecondary,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
                           ),
-                          if (needsAttention &&
-                              !mirror.hasActiveQuestion &&
-                              st.supportsTerminalView)
-                            TextButton.icon(
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 2,
-                                ),
-                                minimumSize: Size.zero,
-                              ),
-                              onPressed: _switchToTerminal,
-                              icon: const Icon(Icons.terminal_rounded, size: 15),
-                              label: Text(
-                                s.openTerminalAction,
-                                style: const TextStyle(fontSize: 12.5),
-                              ),
-                            ),
                         ],
                       ),
                     ),
@@ -1086,6 +1106,7 @@ class _ChatListInputs {
     required this.sending,
     required this.supportsTerminalView,
     required this.supportsQuestionBatch,
+    required this.showEmptyTerminalGuide,
     required this.lang,
     required this.colors,
     required this.anchorKey,
@@ -1106,6 +1127,7 @@ class _ChatListInputs {
   final bool sending;
   final bool supportsTerminalView;
   final bool supportsQuestionBatch;
+  final bool showEmptyTerminalGuide;
   final AppLang lang;
 
   /// 主题色板（亮 / 暗切换或主题动画插值时实例会变）。
@@ -1125,6 +1147,7 @@ class _ChatListInputs {
         sending: sending,
         supportsTerminalView: supportsTerminalView,
         supportsQuestionBatch: supportsQuestionBatch,
+        showEmptyTerminalGuide: showEmptyTerminalGuide,
         lang: lang,
         colors: colors,
         anchorKey: key,
@@ -1142,6 +1165,7 @@ class _ChatListInputs {
       sending == o.sending &&
       supportsTerminalView == o.supportsTerminalView &&
       supportsQuestionBatch == o.supportsQuestionBatch &&
+      showEmptyTerminalGuide == o.showEmptyTerminalGuide &&
       lang == o.lang &&
       identical(colors, o.colors) &&
       anchorKey == o.anchorKey &&
@@ -1155,33 +1179,63 @@ class _ViewModePill extends StatelessWidget {
     required this.terminalLabel,
     required this.isTerminal,
     required this.onSelect,
+    this.terminalNeedsAttention = false,
   });
 
   final String chatLabel;
   final String terminalLabel;
   final bool isTerminal;
   final ValueChanged<UiMirrorViewMode> onSelect;
+  final bool terminalNeedsAttention;
 
   @override
   Widget build(BuildContext context) {
     final c = context.appColors;
-    Widget item(String label, bool active, UiMirrorViewMode target) {
+    Widget item(
+      String label,
+      bool active,
+      UiMirrorViewMode target, {
+      bool attentionHint = false,
+    }) {
       return InkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: () => onSelect(target),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            color: active ? c.accentSoft : Colors.transparent,
+            color: active
+                ? c.accentSoft
+                : attentionHint
+                    ? c.attention.withValues(alpha: 0.16)
+                    : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
           ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-              color: active ? c.accent : c.textSecondary,
-            ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: active || attentionHint
+                      ? FontWeight.w700
+                      : FontWeight.w500,
+                  color: active
+                      ? c.accent
+                      : attentionHint
+                          ? c.attention
+                          : c.textSecondary,
+                ),
+              ),
+              if (attentionHint) ...[
+                const SizedBox(width: 5),
+                const StatusDot(
+                  key: ValueKey('terminal-mode-attention-dot'),
+                  kind: PaneLightKind.attention,
+                  size: 6.5,
+                ),
+              ],
+            ],
           ),
         ),
       );
@@ -1192,14 +1246,263 @@ class _ViewModePill extends StatelessWidget {
       decoration: BoxDecoration(
         color: c.bgBase,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: c.borderSubtle, width: 0.8),
+        border: Border.all(
+          color: terminalNeedsAttention && !isTerminal
+              ? c.attention.withValues(alpha: 0.5)
+              : c.borderSubtle,
+          width: 0.8,
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           item(chatLabel, !isTerminal, UiMirrorViewMode.chat),
-          item(terminalLabel, isTerminal, UiMirrorViewMode.terminal),
+          item(
+            terminalLabel,
+            isTerminal,
+            UiMirrorViewMode.terminal,
+            attentionHint: terminalNeedsAttention && !isTerminal,
+          ),
         ],
+      ),
+    );
+  }
+}
+
+/// 输入区上方常驻引导卡：AI 待确认/授权且无法映射到对话问答时固定展示，不随消息滚动消失。
+class _TerminalGuideBanner extends StatelessWidget {
+  const _TerminalGuideBanner({
+    required this.strings,
+    required this.canOpenTerminal,
+    required this.onOpenTerminal,
+  });
+
+  final AppStrings strings;
+  final bool canOpenTerminal;
+  final VoidCallback onOpenTerminal;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    const onAttention = Color(0xFF1A1A1A);
+    final body = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: [
+          Container(
+            width: 26,
+            height: 26,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: c.attention,
+            ),
+            child: const Text(
+              '!',
+              style: TextStyle(
+                color: onAttention,
+                fontSize: 15,
+                fontWeight: FontWeight.w800,
+                height: 1.0,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  strings.activityAttention,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    color: c.attention,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  canOpenTerminal
+                      ? strings.activityAttentionHint
+                      : strings.activityAttentionDesktopHint,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: c.textSecondary,
+                    height: 1.35,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (canOpenTerminal) ...[
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+              decoration: BoxDecoration(
+                color: c.attention,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.terminal_rounded,
+                    size: 14.5,
+                    color: onAttention,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    strings.openTerminalAction,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: onAttention,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    return Container(
+      key: const ValueKey('terminal-guide-banner'),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+      decoration: BoxDecoration(
+        color: c.bgBase,
+        border: Border(
+          top: BorderSide(
+            color: c.attention.withValues(alpha: 0.35),
+            width: 0.85,
+          ),
+        ),
+      ),
+      child: Material(
+        color: c.attention.withValues(alpha: 0.14),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: c.attention.withValues(alpha: 0.6),
+            width: 1.1,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: canOpenTerminal
+            ? InkWell(onTap: onOpenTerminal, child: body)
+            : body,
+      ),
+    );
+  }
+}
+
+/// 空对话态居中引导卡：会话暂无消息但 AI 正等待确认/授权时，直接引导前往终端回答。
+class _TerminalGuideEmptyCard extends StatelessWidget {
+  const _TerminalGuideEmptyCard({
+    required this.strings,
+    required this.canOpenTerminal,
+    required this.onOpenTerminal,
+  });
+
+  final AppStrings strings;
+  final bool canOpenTerminal;
+  final VoidCallback onOpenTerminal;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    const onAttention = Color(0xFF1A1A1A);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 340),
+          child: Container(
+            key: const ValueKey('terminal-guide-empty-card'),
+            padding: const EdgeInsets.fromLTRB(20, 22, 20, 20),
+            decoration: BoxDecoration(
+              color: c.attention.withValues(alpha: 0.11),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: c.attention.withValues(alpha: 0.5),
+                width: 1.1,
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: c.attention,
+                  ),
+                  child: const Text(
+                    '!',
+                    style: TextStyle(
+                      color: onAttention,
+                      fontSize: 21,
+                      fontWeight: FontWeight.w800,
+                      height: 1.0,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  strings.emptyAttentionTitle,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: c.attention,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  canOpenTerminal
+                      ? strings.emptyAttentionHint
+                      : strings.emptyAttentionDesktopHint,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    color: c.textSecondary,
+                    height: 1.5,
+                  ),
+                ),
+                if (canOpenTerminal) ...[
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 42,
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.attention,
+                        foregroundColor: onAttention,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                      ),
+                      onPressed: onOpenTerminal,
+                      icon: const Icon(Icons.terminal_rounded, size: 18),
+                      label: Text(
+                        strings.emptyOpenTerminalAction,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

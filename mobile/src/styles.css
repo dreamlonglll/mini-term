@@ -933,13 +933,6 @@ body {
   color: var(--text-secondary);
 }
 
-.mirror-activity.is-attention {
-  align-self: stretch;
-  padding: 12px 16px;
-  background: rgba(224, 169, 60, 0.14);
-  border: 1px solid rgba(224, 169, 60, 0.55);
-}
-
 /* 已有可作答的提问卡片时只轻声指路:卡片本身已是醒目的黄框 */
 .mirror-activity.is-answer {
   align-self: flex-start;
@@ -947,6 +940,118 @@ body {
   border: 1px dashed rgba(224, 169, 60, 0.45);
   color: var(--color-attention);
   font-size: 13px;
+}
+
+/* ── 输入区上方常驻引导卡 & 空对话态引导卡(待确认/授权无法映射到问答 → 引导去终端回答) ── */
+
+.terminal-guide-bar {
+  flex-shrink: 0;
+  padding: 8px 12px 6px;
+  background: var(--bg-base);
+  border-top: 1px solid rgba(224, 169, 60, 0.35);
+  animation: activityEnter 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.terminal-guide-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(224, 169, 60, 0.14);
+  border: 1px solid rgba(224, 169, 60, 0.6);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.terminal-guide-card.is-clickable {
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.terminal-guide-card.is-clickable:active {
+  background: rgba(224, 169, 60, 0.24);
+  border-color: rgba(224, 169, 60, 0.85);
+}
+
+.terminal-guide-cta {
+  flex-shrink: 0;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--color-attention);
+  color: #1a1a1a;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.terminal-guide-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 8px;
+}
+
+.terminal-guide-empty-card {
+  width: 100%;
+  max-width: 340px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 22px 18px;
+  border-radius: 16px;
+  background: rgba(224, 169, 60, 0.1);
+  border: 1px solid rgba(224, 169, 60, 0.5);
+  animation: activityEnter 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.terminal-guide-empty-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--color-attention);
+  color: #1a1a1a;
+  font-size: 20px;
+  font-weight: 800;
+  line-height: 38px;
+  text-align: center;
+}
+
+.terminal-guide-empty-title {
+  color: var(--color-attention);
+  font-size: 15.5px;
+  font-weight: 700;
+}
+
+.terminal-guide-empty-hint {
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.terminal-guide-empty-btn {
+  margin-top: 4px;
+  width: 100%;
+  padding: 10px 16px;
+  border: none;
+  border-radius: 10px;
+  background: var(--color-attention);
+  color: #1a1a1a;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.terminal-guide-empty-btn:active {
+  filter: brightness(0.92);
 }
 
 .activity-badge {
@@ -968,24 +1073,6 @@ body {
   gap: 2px;
   min-width: 0;
   flex: 1;
-}
-
-.activity-action {
-  flex-shrink: 0;
-  padding: 6px 12px;
-  border-radius: 8px;
-  border: 1px solid rgba(224, 169, 60, 0.7);
-  background: rgba(224, 169, 60, 0.2);
-  color: var(--color-attention);
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  touch-action: manipulation;
-  white-space: nowrap;
-}
-
-.activity-action:active {
-  background: rgba(224, 169, 60, 0.34);
 }
 
 .activity-title {
@@ -2355,6 +2442,9 @@ body {
 }
 
 .mirror-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -2371,6 +2461,26 @@ body {
   background: rgba(74, 158, 255, 0.2);
   color: var(--accent);
   font-weight: 600;
+}
+
+.mirror-mode-btn.is-attention {
+  background: rgba(224, 169, 60, 0.16);
+  color: var(--color-attention);
+  font-weight: 600;
+}
+
+.mirror-mode-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--color-attention);
+  box-shadow: 0 0 0 2px rgba(224, 169, 60, 0.28);
+  animation: terminalDotPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes terminalDotPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.22); }
 }
 
 /* ===== 移动端实时终端视图 ===== */
@@ -3034,6 +3144,11 @@ body {
     transition: none;
   }
   .attach-card.is-finalizing .attach-progress span {
+    animation: none;
+  }
+  .mirror-mode-dot,
+  .terminal-guide-bar,
+  .terminal-guide-empty-card {
     animation: none;
   }
 }

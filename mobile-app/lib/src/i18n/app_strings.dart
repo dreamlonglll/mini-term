@@ -443,7 +443,24 @@ class AppStrings {
   String get interruptedLabel => isZh ? '已打断' : 'Interrupted';
 
   String get activityWorking => isZh ? 'AI 工作中' : 'AI working';
-  String get activityAttention => isZh ? '等待你的处理' : 'Waiting for your input';
+  String get activityAttention =>
+      isZh ? '等待确认或授权' : 'Waiting for confirmation';
+  String get activityAttentionHint => isZh
+      ? '当前操作无法在对话中直接作答，请前往终端回答'
+      : "Can't be answered in chat — respond in Terminal";
+  String get activityAttentionDesktopHint => isZh
+      ? '当前操作无法在对话中直接作答，请回到桌面端终端处理'
+      : "Can't be answered in chat — handle it in the desktop terminal";
+  String get emptyAttentionTitle =>
+      isZh ? '等待确认或授权' : 'Waiting for confirmation';
+  String get emptyAttentionHint => isZh
+      ? '该会话当前等待确认或授权，无法映射到对话问答，请前往终端查看并回答'
+      : "This prompt can't be mapped to a chat card. Switch to Terminal to view and respond.";
+  String get emptyAttentionDesktopHint => isZh
+      ? '该会话当前等待确认或授权，无法映射到对话问答，请回到桌面端终端处理'
+      : "This prompt can't be mapped to a chat card. Handle it in the desktop terminal.";
+  String get emptyOpenTerminalAction =>
+      isZh ? '前往终端回答' : 'Open Terminal to Answer';
   String get activityAnswerAbove =>
       isZh ? '请在上方提问卡片选择并提交作答' : 'Select and submit your answer in the card above';
 
@@ -495,7 +512,7 @@ class AppStrings {
   // ── 实时终端视图（阶段 2） ──
   String get mirrorViewChat => isZh ? '对话' : 'Chat';
   String get mirrorViewTerminal => isZh ? '终端' : 'Terminal';
-  String get openTerminalAction => isZh ? '查看终端' : 'Open Terminal';
+  String get openTerminalAction => isZh ? '去终端回答' : 'Answer in Terminal';
   String get questionMultiSelectTerminalHint => isZh
       ? '多选题请切换到终端视图使用方向键与空格作答'
       : 'Switch to Terminal view to answer multi-select questions';
