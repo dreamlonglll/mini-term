@@ -5,6 +5,7 @@
   "scripts": {
     "build-sidecars": "node scripts/stage-sidecars.mjs",
     "stage-conpty": "node scripts/stage-conpty.mjs",
+    "generate-icons": "node scripts/generate-icons.mjs",
     "test:conpty": "node --test tests/conptyBundle.test.cjs && cargo test -p mt-pty conpty",
     "test:crypto": "node --test tests/rustCryptoFeatures.test.cjs"
   }

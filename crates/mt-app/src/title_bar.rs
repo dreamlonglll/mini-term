@@ -165,30 +165,45 @@ pub const ICON_CLOSE: &[Shape] = &[
     ),
 ];
 
-/// 品牌 logo。原版 viewBox 16 / strokeWidth 1.3:
-/// `<rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/>` +
-/// `<path d="M4.5 6.5L6.5 8l-2 1.5M8.5 10h3"/>`(终端窗口 + 提示符 + 光标横线)。
+/// 品牌 logo（与主图标「光缝棱镜 · Split Cursor」同构）。
+/// viewBox 16：圆角终端外框 + 中央分屏竖线 + 左翼 `>` 提示符 + 右翼状态点与光标横线。
 pub const ICON_LOGO: &[Shape] = &[
     Shape::line(
         Ink::Current,
         1.3 / 16.0,
         Geom::Rect {
             x: 1.5 / 16.0,
-            y: 2.5 / 16.0,
+            y: 2.0 / 16.0,
             w: 13.0 / 16.0,
-            h: 11.0 / 16.0,
-            round: 1.5 / 16.0,
+            h: 12.0 / 16.0,
+            round: 2.2 / 16.0,
+        },
+    ),
+    Shape::line(
+        Ink::CurrentAlpha(0.72),
+        1.15 / 16.0,
+        Geom::Polyline(&[(8.8 / 16.0, 2.2 / 16.0), (8.8 / 16.0, 13.8 / 16.0)]),
+    ),
+    Shape::line(
+        Ink::Current,
+        1.35 / 16.0,
+        Geom::Polyline(&[
+            (4.0 / 16.0, 5.7 / 16.0),
+            (6.7 / 16.0, 8.0 / 16.0),
+            (4.0 / 16.0, 10.3 / 16.0),
+        ]),
+    ),
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (11.7 / 16.0, 5.4 / 16.0),
+            r: 0.95 / 16.0,
         },
     ),
     Shape::line(
         Ink::Current,
-        1.3 / 16.0,
-        Geom::Polyline(&[(4.5 / 16.0, 6.5 / 16.0), (6.5 / 16.0, 8.0 / 16.0), (4.5 / 16.0, 9.5 / 16.0)]),
-    ),
-    Shape::line(
-        Ink::Current,
-        1.3 / 16.0,
-        Geom::Polyline(&[(8.5 / 16.0, 10.0 / 16.0), (11.5 / 16.0, 10.0 / 16.0)]),
+        1.35 / 16.0,
+        Geom::Polyline(&[(10.6 / 16.0, 10.3 / 16.0), (12.8 / 16.0, 10.3 / 16.0)]),
     ),
 ];
 
