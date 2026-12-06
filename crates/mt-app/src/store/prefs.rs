@@ -149,6 +149,10 @@ impl AppStore {
         self.background_art = applied.background;
         self.terminal_theme = applied.terminal.clone();
 
+        let palette = applied.terminal.to_palette();
+        for session in self.sessions.values() {
+            session.set_palette(palette);
+        }
         let entities: Vec<Entity<TerminalPane>> = self.terminals.values().cloned().collect();
         for entity in entities {
             let theme = applied.terminal.clone();
@@ -306,6 +310,10 @@ impl AppStore {
         self.config.clear_invalid_remote_git_permissions();
         crate::git::backend::sync_remote_git_permissions(&self.config);
         drop(source_change);
+        let (osc52_write, osc52_read) = (self.config.osc52_write, self.config.osc52_read);
+        for session in self.sessions.values() {
+            session.set_osc52_policy(osc52_write, osc52_read);
+        }
         self.save_config_soon(cx);
         // 「启用动画」管全部动画:改了就同步两道闸(mt-ui 总开关 + gpui 那道),
         // 再刷一遍窗口 —— 闪烁类动画的挂 / 摘只发生在 render 里
@@ -393,6 +401,9 @@ impl AppStore {
             return;
         }
         self.config.terminal_scrollback = lines;
+        for session in self.sessions.values() {
+            session.set_scrollback(lines as usize);
+        }
         let entities: Vec<Entity<TerminalPane>> = self.terminals.values().cloned().collect();
         for entity in entities {
             entity.update(cx, |pane, cx| pane.set_scrollback(lines as usize, cx));
@@ -692,10 +703,10 @@ impl AppStore {
     pub fn pane_spawn_settled(
         &self,
         pty_id: u32,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> futures::channel::oneshot::Receiver<bool> {
-        match self.terminals.get(&pty_id) {
-            Some(entity) => entity.update(cx, |pane, _| pane.spawn_settled()),
+        match self.sessions.get(&pty_id) {
+            Some(session) => session.spawn_settled(),
             None => {
                 let (tx, rx) = futures::channel::oneshot::channel();
                 let _ = tx.send(false);

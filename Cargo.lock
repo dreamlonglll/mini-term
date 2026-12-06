@@ -5415,6 +5415,7 @@ dependencies = [
  "mt-relay",
  "mt-remote",
  "mt-secret",
+ "mt-service",
  "mt-syntax-pack",
  "mt-syntax-pack-abi",
  "mt-terminal",
@@ -5628,6 +5629,38 @@ dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "mt-service"
+version = "1.14.16"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "mt-ai",
+ "mt-app-core",
+ "mt-config",
+ "mt-core",
+ "mt-extensions",
+ "mt-i18n",
+ "mt-layout",
+ "mt-project",
+ "mt-pty",
+ "mt-relay",
+ "mt-remote",
+ "mt-secret",
+ "mt-terminal",
+ "mt-usage",
+ "parking_lot",
+ "qrcode",
+ "ring",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "unicode-segmentation",
+ "windows 0.62.2",
+ "zed-reqwest",
 ]
 
 [[package]]

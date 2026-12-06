@@ -38,6 +38,21 @@ pub struct TerminalTheme {
     pub ansi: [Hsla; 16],
 }
 
+impl TerminalTheme {
+    /// 转为无 GPUI 依赖的纯 RGB 调色板,供无头终端会话应答 OSC 4/10/11/12 查询。
+    pub fn to_palette(&self) -> mt_terminal::TerminalPalette {
+        use super::colors::to_rgb;
+        mt_terminal::TerminalPalette {
+            background: to_rgb(self.background),
+            foreground: to_rgb(self.foreground),
+            bright_foreground: to_rgb(self.bright_foreground),
+            dim_foreground: to_rgb(self.dim_foreground),
+            cursor: to_rgb(self.cursor),
+            ansi: self.ansi.map(to_rgb),
+        }
+    }
+}
+
 impl Default for TerminalTheme {
     /// 对齐现有 xterm.js 侧的暗色配色(`src/utils/terminalCache.ts`)。
     fn default() -> Self {

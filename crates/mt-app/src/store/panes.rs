@@ -4,9 +4,13 @@
 //! 从 `store.rs` 原样搬来的几段(`// === 终端 ===` / `// === pane 拖拽移动 ===` /
 //! `// === 双击最大化 ===`),段注释随代码走,逻辑一行未改。
 
-use gpui::{App, AppContext, Context, Focusable, Window};
+use std::sync::Arc;
+
+use futures::StreamExt as _;
+use gpui::{App, AppContext, ClipboardItem, Context, Focusable, Window};
 use mt_config::{AiLauncher, ProjectConfig, ShellConfig};
 use mt_pty::PtySpawn;
+use mt_service::terminal_session::{SessionConfig, SessionEvent, TerminalSession};
 use mt_ui::{DwellConfig, TerminalStyle};
 
 use crate::pane::{PaneEvent, PaneStart, PreparedLaunch, ResumeCwd, TerminalPane};
@@ -134,7 +138,7 @@ impl AppStore {
     ) -> Option<String> {
         let project = self.project(project_id)?.clone();
         let shell = shell.or_else(|| self.resolve_shell(None))?;
-        let pane = self.spawn_pane(&project, &shell, cwd, window, cx)?;
+        let pane = self.spawn_pane(&project, &shell, cwd, cx)?;
         let pane_id = pane.id.clone();
 
         // 缺省锚点与快捷键取目标同一条回落链(`active_pane_id`)
@@ -194,7 +198,7 @@ impl AppStore {
         let (shell, inherited_cwd) = self.inherited_launch(project_id, pane_id)?;
         let source_cwd = cwd.or(inherited_cwd);
 
-        let pane = self.spawn_pane(&project, &shell, source_cwd, window, cx)?;
+        let pane = self.spawn_pane(&project, &shell, source_cwd, cx)?;
         let new_pane_id = pane.id.clone();
         let new_leaf = SplitNode::leaf(pane);
 
@@ -209,7 +213,7 @@ impl AppStore {
             // 目标 pane 在起 PTY 期间被关掉了 —— 新 PTY 无处安放,显式回收,
             // 否则后端留一个谁也看不见、谁也杀不掉的孤儿子进程。
             let orphan: Vec<u32> = self
-                .terminals
+                .sessions
                 .keys()
                 .copied()
                 .filter(|id| !self.pty_in_any_layout(*id))
@@ -730,24 +734,23 @@ impl AppStore {
     }
 
     /// 应用退出:关掉全部终端里的内置 SSH 会话(远程项目 pane 的基底、右键「SSH 连接」的
-    /// 接管层),不画、不报。关闭序列入队即返回,见 `TerminalPane::close_ssh_sessions`。
-    pub fn close_ssh_sessions(&mut self, cx: &mut Context<Self>) {
-        for terminal in self.terminals.values() {
-            terminal.update(cx, |pane, _| pane.close_ssh_sessions());
+    /// 接管层),不画、不报。关闭序列入队即返回,见 `TerminalSession::close_ssh_sessions`。
+    pub fn close_ssh_sessions(&mut self, _cx: &mut Context<Self>) {
+        for session in self.sessions.values() {
+            session.close_ssh_sessions();
         }
     }
 
     /// 把一段文本当作用户键入写进某个 pane。
     ///
-    /// 走 `TerminalPane::write` 而不是裸 PTY 写,是为了保住 AI 输入检测那一路 ——
-    /// 与用户自己敲这条命令完全同一条链路,pane 因此能正常进入 AI 会话状态
-    /// (旧版 `writePtyInput` 的同一条红线)。
+    /// 直接走无 GPUI 的 `TerminalSession::write`：即使当前无窗口/无视图也能正常写入并保留
+    /// AI 输入旁路与接管路由。
     pub fn write_to_pane(
         &mut self,
         project_id: &str,
         pane_id: &str,
         text: &str,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> bool {
         let Some(pty_id) = self
             .project_states
@@ -757,11 +760,10 @@ impl AppStore {
         else {
             return false;
         };
-        let Some(entity) = self.terminals.get(&pty_id).cloned() else {
+        let Some(session) = self.sessions.get(&pty_id).cloned() else {
             return false;
         };
-        let bytes = text.as_bytes().to_vec();
-        entity.update(cx, |pane, cx| pane.write(&bytes, cx));
+        session.write(text.as_bytes());
         true
     }
 
@@ -933,7 +935,6 @@ impl AppStore {
         project: &ProjectConfig,
         shell: &ShellConfig,
         cwd_override: Option<String>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneState> {
         let pty_id = self.start_pty(project, shell, cwd_override.as_deref(), cx);
@@ -1106,54 +1107,111 @@ impl AppStore {
             merge_terminal_env(&self.config.terminal_env_vars, &project.env_vars)
         };
 
-        let style = self.terminal_style();
-        let theme = self.terminal_theme.clone();
-        let dwell = self.selection_dwell();
         // 回滚行数在**建终端时**就要喂进 alacritty 的 `term::Config` ——
         // 它决定 grid 的历史容量,晚一步只能靠 `set_options` 补(见 `apply_scrollback`)
         let scrollback = resolve_scrollback(self.config.terminal_scrollback as f64) as usize;
         let ai = self.ai.clone();
-        let entity = cx.new(|cx| {
-            TerminalPane::new(
-                pty_id, start, user_env, style, theme, dwell, scrollback, ai, cx,
-            )
-            // 远程 pane 退出后不出本地那条「重新启动」,断线重连归 terminal_area 的遮罩
-            .with_remote(is_remote)
+        let palette = self.terminal_theme.to_palette();
+        let (osc52_write, osc52_read) = (self.config.osc52_write, self.config.osc52_read);
+
+        let (session, mut events) = TerminalSession::start(SessionConfig {
+            pty_id,
+            start,
+            user_env,
+            scrollback,
+            remote: is_remote,
+            palette,
+            osc52_write,
+            osc52_read,
+            ai,
         });
 
-        // 子进程退出 → pane 状态 error(与旧版 pty-exit 同语义);PTY 没起来同样落 error;
-        // 用户键入 → 清 attention 黄灯(与旧版 clearPaneAttentionByPty 同语义)
+        // App 级会话事件泵（不绑定任何 Window）：窗口销毁时仍继续处理退出、AI 标记、
+        // OSC 标题、续接目录写回与右键 SSH 状态变化。
+        let session_for_pump = session.clone();
+        let pump = cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let ok = this.update(cx, |store, cx| {
+                    store.apply_session_event(pty_id, &session_for_pump, event, cx);
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+        });
+        self.sessions.insert(pty_id, session.clone());
+        self.session_pumps.insert(pty_id, pump);
+        self.attach_terminal_view(pty_id, session, cx);
+        pty_id
+    }
+
+    /// 为一个活着的 [`TerminalSession`] 挂载 GPUI 终端视图（`TerminalPane`）并登记焦点订阅。
+    pub(super) fn attach_terminal_view(
+        &mut self,
+        pty_id: u32,
+        session: Arc<TerminalSession>,
+        cx: &mut Context<Self>,
+    ) {
+        let style = self.terminal_style();
+        let theme = self.terminal_theme.clone();
+        let dwell = self.selection_dwell();
+        let entity = cx.new(|cx| TerminalPane::attach(session, style, theme, dwell, cx));
         let sub = cx.subscribe(&entity, move |store, _entity, event: &PaneEvent, cx| {
             match event {
-                PaneEvent::Exited(code) => store.on_pty_exit(pty_id, *code, cx),
-                PaneEvent::SpawnFailed => store.on_pty_spawn_failed(pty_id, cx),
-                PaneEvent::UserInput => store.clear_pane_attention_by_pty(pty_id, cx),
-                // AI 任务标记。**必须走事件而不是在 write 里直接 update store** ——
-                // `write_to_pane` 是在 `store.update` 里调 `pane.write` 的,那里再去
-                // `AppStore::global(cx).update` 就是同一实体的嵌套 update(gpui 直接 panic)。
-                // `cx.emit` 是延后派发的,天然绕开。
-                PaneEvent::AiMarks(batch) => store.add_markers(pty_id, batch.clone(), cx),
-                // OSC 0/2 标题。pane 侧已按 250ms 窗口合并过(见
-                // `pane::OSC_TITLE_PERIOD`),这里到的就是那一窗的最新值。
-                PaneEvent::Title(title) => {
-                    store.set_pane_osc_title_by_pty(pty_id, title.clone(), cx)
-                }
-                // 启动恢复的续接反查结果,随 PTY 回填一起回来
-                PaneEvent::ResumeCwd(found) => store.apply_resume_cwd(pty_id, found, cx),
-                // 鼠标右键「SSH 连接」的已连接状态变化(独立于 AI 状态)
-                PaneEvent::SshConnected(name) => {
-                    store.set_pane_ssh_connected_by_pty(pty_id, name.clone(), cx)
-                }
-                // 键盘焦点进了这个终端:逻辑焦点跟上(多分屏的焦点组、快捷键的目标都看它)
                 PaneEvent::Focused => store.note_terminal_focused(pty_id, cx),
             }
         });
-        self.pane_subs.insert(pty_id, sub);
-        // 刚建出来、谁也没在 update 它,此刻读得到(理由见 `terminal_focus` 字段注释)
         let focus = entity.read(cx).focus_handle(cx).downgrade();
+        self.pane_subs.insert(pty_id, sub);
         self.terminal_focus.insert(pty_id, focus);
         self.terminals.insert(pty_id, entity);
-        pty_id
+    }
+
+    /// 处理无头 [`TerminalSession`] 推送上来的服务事件。
+    fn apply_session_event(
+        &mut self,
+        pty_id: u32,
+        session: &Arc<TerminalSession>,
+        event: SessionEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SessionEvent::Exited(code) => self.on_pty_exit(pty_id, code, cx),
+            SessionEvent::SpawnFailed(_) => self.on_pty_spawn_failed(pty_id, cx),
+            SessionEvent::WslOverride { distro, unix_path } => {
+                crate::toast::push_wsl_override(&distro, &unix_path, cx);
+            }
+            SessionEvent::UserInput => self.clear_pane_attention_by_pty(pty_id, cx),
+            SessionEvent::AiMarks(batch) => self.add_markers(pty_id, batch, cx),
+            SessionEvent::Title(title) => self.set_pane_osc_title_by_pty(pty_id, title, cx),
+            SessionEvent::ResumeCwd(found) => self.apply_resume_cwd(pty_id, &found, cx),
+            SessionEvent::SshConnected(name) => {
+                self.set_pane_ssh_connected_by_pty(pty_id, name, cx)
+            }
+            SessionEvent::TakeoverToast { kind, message } => {
+                let (project_id, project_name) = self
+                    .pane_of_pty(pty_id)
+                    .and_then(|(pid, _)| self.project(&pid))
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .unwrap_or_default();
+                crate::toast::push_message(kind, project_id, project_name, message, cx);
+            }
+            SessionEvent::ClipboardStore(text) => {
+                if self.config.osc52_write {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            SessionEvent::ClipboardLoad { format } => {
+                if self.config.osc52_read {
+                    let text = cx.read_from_clipboard().and_then(|it| it.text());
+                    let text = text.as_deref().unwrap_or("");
+                    if mt_terminal::osc52::allow_clipboard_load(text) {
+                        let payload = format(text);
+                        session.write_raw(payload.as_bytes());
+                    }
+                }
+            }
+        }
     }
 
     /// 续接反查所得的会话 cwd 随身份写回并落盘,下次重启直达不再查。

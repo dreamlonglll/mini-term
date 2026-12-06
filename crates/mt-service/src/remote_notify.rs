@@ -27,7 +27,7 @@ use std::time::Duration;
 use mt_config::RemoteNotifyConfig;
 use serde_json::{Value, json};
 
-use crate::i18n::{t, tr};
+use mt_i18n::{t, tr};
 use crate::notify::ToastKind;
 
 /// 官方 Bark 服务器(`bark.server` 留空时用)。

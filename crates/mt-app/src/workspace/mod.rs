@@ -18,7 +18,7 @@ use crate::git::{diff as git_diff, history as git_history, panel as git_panel};
 use crate::i18n::{t, tr};
 use crate::project_list::ProjectList;
 use crate::session_panel::SessionPanel;
-use crate::store::{AppStore, DoneScope, PendingAlert, StoreEvent};
+use crate::store::{AppStore, DoneScope, StoreEvent};
 use crate::terminal_area::TerminalArea;
 use crate::title_bar::TitleBar;
 use crate::tray::{Tray, TrayEvent};
@@ -31,12 +31,11 @@ use crate::{
     OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
     ResizeSplitDown, ResizeSplitLeft, ResizeSplitRight, ResizeSplitUp, SelectPane, SplitDown,
     SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleGit, ToggleMaximizePane,
-    ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, activity_bar, ai,
-    app_data_dir, dialog_host, file_tree, frost, hook_hint, menu, mobile_panel, mobile_relay,
-    modal, motion, motion_kit, native_view, notify, overlay, overlay_motion, pane_actions,
-    project_list, project_switcher, prompt, quick_open, redraw, remote_notify, search_modal,
-    settings, ssh_panel, store, terminals_panel, toast, tray, ui, update_check, update_dialog,
-    workbench_area,
+    ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, activity_bar,
+    app_data_dir, dialog_host, file_tree, frost, menu, mobile_panel, modal, motion, motion_kit,
+    native_view, notify, overlay, overlay_motion, pane_actions, project_list, project_switcher,
+    prompt, quick_open, redraw, search_modal, settings, ssh_panel, store, terminals_panel, toast,
+    tray, ui, update_check, update_dialog, workbench_area,
 };
 
 mod actions;
@@ -429,10 +428,6 @@ pub(crate) struct Workspace {
     tray: Tray,
     /// 启动版本自检的那条任务(丢了句柄它就被取消)。
     _update_check: Task<()>,
-    _ai_pump: Task<()>,
-    /// 移动端中转桥(泵 + store 观察者 + 去抖同步靠它的生命周期保活,
-    /// 与 [`Self::_ai_pump`] 同一种分工)。见 [`mobile_relay`]。
-    _relay: Entity<mobile_relay::RelayBridge>,
     _tray_pump: Task<()>,
     _activation: Subscription,
     /// 窗口大小/位置的观察者 —— 拖动缩放期间每帧回调,由 store 那边的防抖收口。
@@ -449,10 +444,11 @@ impl Drop for Workspace {
 impl Workspace {
     pub(crate) fn new(
         store: Entity<AppStore>,
-        ai_events: futures::channel::mpsc::UnboundedReceiver<ai::AiEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // 若后台已有存活的终端会话（例如关窗后重新开窗），在此无损补挂 GPUI 视图。
+        store.update(cx, |store, cx| store.attach_terminal_views(cx));
         // 根视图按 `touches_workspace` 细粒度订阅:三栏几何、活动项目、状态灯、未读数、
         // 外观与设置变化才重画;屏蔽 OSC 标题 / 焦点 pane / 文件树展开等高频无关事件。
         cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
@@ -461,6 +457,18 @@ impl Workspace {
             }
         })
         .detach();
+        // 订阅 App 级提醒中心的任务栏闪烁信号：声音、Toast 与远程推送已在 App 级后台
+        // 独立兑现，窗口层只负责需要 HWND / Window 的任务栏闪烁。
+        if let Some(hub) = notify::alert_hub(cx) {
+            cx.subscribe_in(
+                &hub,
+                window,
+                |_, _, _: &notify::FlashRequested, window, _| {
+                    notify::flash_taskbar(window);
+                },
+            )
+            .detach();
+        }
         // 子视图挂起的整窗覆盖物(如 Markdown 预览里的 ImageLightbox)改完覆盖物栈后
         // 推进 OverlayRevision,这里必须收到通知以同步抓拍 / 释放毛玻璃快照。
         overlay::observe_in(cx);
@@ -535,31 +543,6 @@ impl Workspace {
             let geometry = current_window_geometry(window);
             store_for_bounds.update(cx, |store, cx| store.set_window_geometry(geometry, cx));
         });
-
-        // AI 状态泵:后台线程(hook server / 500ms 轮询)→ channel → 这里改 store。
-        // 提醒(提示音/闪任务栏/toast)要碰 Window,所以走 spawn_in 拿到窗口上下文。
-        let ai_store = store.clone();
-        let mut ai_events = ai_events;
-        let ai_pump = cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = ai_events.next().await {
-                let alert = ai_store.update(cx, |store, cx| store.apply_ai_event(event, cx));
-                if let Some(alert) = alert
-                    && this
-                        .update_in(cx, |workspace, window, cx| {
-                            workspace.deliver_alert(alert, window, cx)
-                        })
-                        .is_err()
-                {
-                    return;
-                }
-            }
-        });
-
-        // 移动端中转:建桥 + 登记全局 + 按配置建连一次。放在这里(而不是 `main`)
-        // 是因为泵要 `spawn_in` 拿窗口 —— 移动端发起会话得建 pane、弹 toast。
-        let relay = mobile_relay::install(store.clone(), window, cx);
-        // 「注册 Hook 状态更准」的一次性提示:只订阅 store 事件,判据见 `hook_hint`
-        hook_hint::install(store.clone(), cx);
 
         // 系统托盘:图标住在另一条线程上(自己的隐藏窗口 + 消息循环),
         // 交互经 channel 回到这里 —— 与 AI 状态泵同一套路数。
@@ -670,8 +653,6 @@ impl Workspace {
             last_close_hotkey: None,
             tray,
             _update_check: update_check,
-            _ai_pump: ai_pump,
-            _relay: relay,
             _tray_pump: tray_pump,
             _activation: activation,
             _window_bounds: window_bounds,
@@ -827,32 +808,6 @@ impl Workspace {
         // 跳过去的项目在「项目」块里也得看得见(折叠组里 / 可视区外)
         project_list::reveal(&project_id, cx);
         true
-    }
-
-    /// 兑现一次提醒:提示音 / 任务栏闪烁 / 远程通知 / toast。
-    ///
-    /// toast 走自建的 [`toast`] 层。当初记的是 gpui-component `Notification` 的
-    /// 四条**结构性**缺口(没有悬停暂停、上限写死 10 条、× 只在 hover 时显形且
-    /// 图标走 `IconName` 渲染成空白、去重是「替换」而原版是「忽略」)外加右上角
-    /// 448px 的位置尺寸;**2026-09-19 对照 0.6.2 复核后只剩两条** —— 去重仍是
-    /// 「替换」、× 仍靠 `group_hover`(悬停暂停 / 条数 / 位置尺寸都已可配,图标
-    /// 那条随入口挂上 `gpui_kit_assets::Assets` 作废),逐条见 `toast.rs` 模块
-    /// 注释。跳转与去重语义一并搬进那一层,这里只剩「推一条」。
-    fn deliver_alert(&mut self, alert: PendingAlert, window: &mut Window, cx: &mut Context<Self>) {
-        if alert.plan.sound {
-            notify::play_sound(alert.sound_path.as_deref());
-        }
-        if alert.plan.flash {
-            notify::flash_taskbar(window);
-        }
-        // 远程通知:几次 HTTPS 往返(每个渠道限时 10s),经共享异步运行时后台发送;失败只记日志
-        if let Some(remote) = alert.remote {
-            cx.background_executor()
-                .spawn(async move { remote_notify::deliver(remote).await })
-                .detach();
-        }
-        let Some(kind) = alert.plan.toast else { return };
-        toast::push_alert(kind, alert.project_id, alert.project_name, cx);
     }
 
     /// 当前该操作哪个 pane。键盘焦点在不在终端上(文件树、项目列表里按快捷键)都按同一条

@@ -113,6 +113,7 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 # 就是编好的字节,原样写盘)。
 image = { version = "0.25", default-features = false, features = ["png"] }
 mt-ui.workspace = true
+mt-service.workspace = true
 mt-app-core.workspace = true
 mt-terminal.workspace = true
 mt-pty.workspace = true
@@ -173,11 +174,7 @@ iana-time-zone = "0.1"
 # 不再开启 `blocking` feature(省掉其自带的额外同步运行时线程):异步 `reqwest::Client`
 # 经 `mt_remote::run_on_shared_runtime` 复跑在共享的 `mt-async-io` tokio 运行时上,
 # mt-app 仍不直接依赖 tokio,且弱网请求不再占满 GPUI 后台线程池。
-reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = [
-    "rustls-tls-native-roots",
-    "charset",
-    "http2",
-] }
+reqwest.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
