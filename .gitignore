@@ -48,3 +48,5 @@ tmp/
 
 # GPUI 迁移主会话独立复核用的 target 目录
 target-verify/
+# Playwright CLI output (may contain credentials)
+.playwright-cli/
