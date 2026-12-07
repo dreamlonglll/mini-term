@@ -24,9 +24,9 @@
 //!
 //! # 为什么「旋转黄色」预缓存帧而不每帧重建
 //!
-//! `SetOverlayIcon` 只接受静态 `HICON`。这里按当前 DPI 一次预生成 12 帧旋转弧
-//! `HICON` 缓存在线程里，仅在 `Working` 态开定时器轮换句柄、离开 `Working` 立刻停表：
-//! 零逐帧 GDI 分配、零句柄泄漏、静止态零后台唤醒。
+//! `SetOverlayIcon` 只接受静态 `HICON`。这里按当前 DPI 一次预生成 36 帧（每帧 10°）
+//! 旋转弧 `HICON` 缓存在线程里，仅在 `Working` 态开定时器并按墙钟相位轮换句柄、
+//! 离开 `Working` 立刻停表：零逐帧 GDI 分配、零句柄泄漏、静止态零后台唤醒。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -113,29 +113,46 @@ fn is_suppressed_by_external_summon(now_ms: u64, last_ms: u64) -> bool {
 
 // ─── 图形渲染（纯函数，4×4 超采样抗锯齿，跨平台可测） ─────────
 
-/// 旋转黄色角标的预渲染帧数（每帧顺时针转 30°）。
+/// 旋转黄色角标的预渲染帧数（每帧顺时针转 10°，兼顾高流畅度与极低 GDI 占用）。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const SPIN_FRAMES: usize = 12;
+pub(crate) const SPIN_FRAMES: usize = 36;
 
-/// 正常帧间隔（ms）：12 帧 × 100ms = 1.2s 一圈（10 FPS）。
+/// 正常模式转一圈的周期（ms，约 0.96s，与主窗口 StatusDot 0.9s 接近）。
 #[cfg_attr(not(windows), allow(dead_code))]
-const SPIN_INTERVAL_MS: u32 = 100;
+const SPIN_PERIOD_MS: u64 = 960;
 
-/// 减弱动效下的帧间隔（ms）：12 帧 × 200ms = 2.4s 一圈（5 FPS，与 StatusDot 一致不停转）。
+/// 减弱动效下转一圈的周期（ms）：适度放慢转速，但仍保持流畅帧率而非低帧率卡顿。
 #[cfg_attr(not(windows), allow(dead_code))]
-const SPIN_INTERVAL_REDUCED_MS: u32 = 200;
+const SPIN_PERIOD_REDUCED_MS: u64 = 1500;
+
+/// 正常模式定时器唤醒间隔（ms，约 32 FPS，配合墙钟相位查表消除时钟抖动）。
+#[cfg_attr(not(windows), allow(dead_code))]
+const SPIN_INTERVAL_MS: u32 = 30;
+
+/// 减弱动效下定时器唤醒间隔（ms，约 25 FPS，每帧 10° 柔和顺滑慢转）。
+#[cfg_attr(not(windows), allow(dead_code))]
+const SPIN_INTERVAL_REDUCED_MS: u32 = 40;
+
+/// 根据旋转已耗时与周期，计算当前墙钟相位对应的帧序号（`0..SPIN_FRAMES`）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn spin_frame_for_elapsed(elapsed_ms: u128, period_ms: u64) -> usize {
+    let period = period_ms.max(1) as u128;
+    (((elapsed_ms % period) * SPIN_FRAMES as u128) / period) as usize % SPIN_FRAMES
+}
 
 /// 任务栏 Overlay Icon 的默认逻辑尺寸（100% DPI 下 16×16）。
 #[cfg_attr(not(windows), allow(dead_code))]
 const BASE_OVERLAY_PX: u32 = 16;
 
-// 色板（对齐托盘 YELLOW/GREEN 与 StatusDot 黄色弧，加高对比描边/字形）
+// 色板（感叹号对齐终端 tab 的琥珀金圆 + 白叹号，其余对齐托盘与 StatusDot）
 #[cfg_attr(not(windows), allow(dead_code))]
-const ATTENTION_FILL: [f32; 3] = [1.0, 0xCC as f32 / 255.0, 0.0]; // #FFCC00
+const ATTENTION_FILL: [f32; 3] = [
+    0xD4 as f32 / 255.0,
+    0x9A as f32 / 255.0,
+    0x1A as f32 / 255.0,
+]; // #D49A1A
 #[cfg_attr(not(windows), allow(dead_code))]
-const ATTENTION_RING: [f32; 3] = [0x26 as f32 / 255.0, 0x1C as f32 / 255.0, 0x06 as f32 / 255.0];
-#[cfg_attr(not(windows), allow(dead_code))]
-const ATTENTION_MARK: [f32; 3] = [0x1A as f32 / 255.0, 0x13 as f32 / 255.0, 0x04 as f32 / 255.0];
+const ATTENTION_MARK: [f32; 3] = [1.0, 1.0, 1.0]; // #FFFFFF
 
 #[cfg_attr(not(windows), allow(dead_code))]
 const WORKING_BG: [f32; 3] = [0x1C as f32 / 255.0, 0x19 as f32 / 255.0, 0x14 as f32 / 255.0];
@@ -250,21 +267,18 @@ fn render_ssaa(size: u32, sample: impl Fn(f32, f32) -> [f32; 4]) -> Vec<u8> {
     out
 }
 
-/// 绘制「感叹号黄色」角标（深色外描边 + 亮黄实心圆 + 深色粗感叹号）。
+/// 绘制「感叹号黄色」角标（对齐终端 tab 的 StatusDot(Attention)：琥珀金实心圆 + 白色感叹号）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn compose_attention_rgba(size: u32) -> Vec<u8> {
     render_ssaa(size, |x, y| {
         let dist_c = (x - 0.5).hypot(y - 0.5);
         let mut col = [0.0f32; 4];
-        if dist_c <= 0.48 {
-            col = over(col, ATTENTION_RING, 0.92);
-        }
-        if dist_c <= 0.42 {
+        if dist_c <= 0.46 {
             col = over(col, ATTENTION_FILL, 1.0);
         }
-        // 感叹号竖杠 + 底部圆点（留出清晰黄缝，16×16 上也不粘连）
-        let stem = dist_segment(x, y, 0.50, 0.23, 0.50, 0.51) <= 0.068;
-        let dot = (x - 0.50).hypot(y - 0.755) <= 0.072;
+        // 感叹号竖杠 + 底部圆点（比例对齐 mt-ui StatusDot::ATTENTION，16×16 上留出清晰金黄缝隙）
+        let stem = dist_segment(x, y, 0.50, 0.245, 0.50, 0.525) <= 0.068;
+        let dot = (x - 0.50).hypot(y - 0.745) <= 0.072;
         if stem || dot {
             col = over(col, ATTENTION_MARK, 1.0);
         }
@@ -407,7 +421,7 @@ mod platform {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use futures::channel::mpsc::UnboundedSender;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -440,9 +454,10 @@ mod platform {
 
     use super::{
         LAST_EXTERNAL_SUMMON_MS, SPIN_FRAMES, SPIN_INTERVAL_MS, SPIN_INTERVAL_REDUCED_MS,
-        TaskbarBadge, TaskbarBadgeEvent, compose_attention_rgba, compose_done_rgba,
-        compose_working_rgba, is_suppressed_by_external_summon, is_taskbar_click_activation,
-        monotonic_ms, overlay_size_for_dpi,
+        SPIN_PERIOD_MS, SPIN_PERIOD_REDUCED_MS, TaskbarBadge, TaskbarBadgeEvent,
+        compose_attention_rgba, compose_done_rgba, compose_working_rgba,
+        is_suppressed_by_external_summon, is_taskbar_click_activation, monotonic_ms,
+        overlay_size_for_dpi, spin_frame_for_elapsed,
     };
 
     /// 主窗口子类化唯一 ID（"MTTB"），不与 `native_view.rs` 冲突。
@@ -816,6 +831,7 @@ mod platform {
             badge: TaskbarBadge::None,
             reduced_motion,
             spin_frame: 0,
+            spin_started: Instant::now(),
             spin_ticks: 0,
             spin_timer_ms: None,
             retry_left: 0,
@@ -908,6 +924,7 @@ mod platform {
         badge: TaskbarBadge,
         reduced_motion: bool,
         spin_frame: usize,
+        spin_started: Instant,
         spin_ticks: u64,
         spin_timer_ms: Option<u32>,
         retry_left: u8,
@@ -932,6 +949,7 @@ mod platform {
                             self.badge = badge;
                             if badge == TaskbarBadge::Working {
                                 self.spin_frame = 0;
+                                self.spin_started = Instant::now();
                                 self.spin_ticks = 0;
                             }
                             need_apply = true;
@@ -1032,7 +1050,16 @@ mod platform {
                 self.sync_timer(hwnd);
                 return;
             }
-            self.spin_frame = (self.spin_frame + 1) % SPIN_FRAMES;
+            let period_ms = if self.reduced_motion {
+                SPIN_PERIOD_REDUCED_MS
+            } else {
+                SPIN_PERIOD_MS
+            };
+            let next_frame = spin_frame_for_elapsed(self.spin_started.elapsed().as_millis(), period_ms);
+            if next_frame == self.spin_frame {
+                return;
+            }
+            self.spin_frame = next_frame;
             self.spin_ticks = self.spin_ticks.saturating_add(1);
             let _ = self.apply_overlay(hwnd, false);
         }
@@ -1392,28 +1419,28 @@ mod tests {
                 assert_eq!(buf[bytes - 1], 0, "右下角应透明 size={size}");
             }
 
-            // 感叹号黄色：主体应有大量亮黄像素，中心线处竖杠/圆点应有深色像素，且两者之间有亮黄缝隙
+            // 感叹号黄色（终端 tab 同款琥珀金圆 + 白色感叹号）：主体应有大量琥珀黄像素、白色感叹号及中间金黄缝隙
             let yellow_pixels = att
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|p| p[3] > 200 && p[0] > 210 && p[1] > 160 && p[2] < 60)
+                .filter(|p| p[3] > 200 && p[0] > 180 && p[1] > 120 && p[2] < 60)
                 .count();
-            assert!(yellow_pixels > (size as usize), "感叹号角标应有明显黄色面积");
-            let dark_mark_pixels = att
+            assert!(yellow_pixels > (size as usize), "感叹号角标应有明显琥珀黄面积");
+            let white_mark_pixels = att
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|p| p[3] > 200 && p[0] < 80 && p[1] < 80 && p[2] < 80)
+                .filter(|p| p[3] > 200 && p[0] > 220 && p[1] > 220 && p[2] > 220)
                 .count();
-            assert!(dark_mark_pixels >= 4, "感叹号角标应含高对比深色感叹号");
-            // 中心列 y≈0.635 处落在竖杠与圆点之间的缝隙，应当保持明显亮黄色
+            assert!(white_mark_pixels >= 4, "感叹号角标应含清晰白色感叹号");
+            // 中心列 y≈0.635 处落在竖杠与圆点之间的缝隙，应当保持琥珀金色（非白色）
             let mid_x = size / 2;
             let gap_y = ((size as f32) * 0.635).floor() as u32;
             let gap_idx = ((gap_y * size + mid_x) * 4) as usize;
             assert!(
-                att[gap_idx] > 180 && att[gap_idx + 1] > 140,
-                "16px 下感叹号竖杠与圆点之间应保留亮黄缝隙 size={size}, px={:?}",
+                att[gap_idx] > 170 && att[gap_idx + 1] > 110 && att[gap_idx + 2] < 120,
+                "16px 下感叹号竖杠与圆点之间应保留琥珀黄缝隙 size={size}, px={:?}",
                 &att[gap_idx..gap_idx + 4]
             );
 
@@ -1463,12 +1490,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn 墙钟相位映射平滑单调且正确回绕() {
+        assert_eq!(spin_frame_for_elapsed(0, 960), 0);
+        assert_eq!(spin_frame_for_elapsed(480, 960), SPIN_FRAMES / 2);
+        assert_eq!(spin_frame_for_elapsed(960, 960), 0);
+        assert_eq!(spin_frame_for_elapsed(960 + 240, 960), SPIN_FRAMES / 4);
+        // 半周期内应单调不减
+        let mut prev = 0;
+        for ms in (0..960).step_by(10) {
+            let f = spin_frame_for_elapsed(ms, 960);
+            assert!(f >= prev && f < SPIN_FRAMES, "ms={ms} prev={prev} f={f}");
+            prev = f;
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn win32_hicon_缓存构建与销毁() {
         for size in [16u32, 24, 32] {
             let cache = platform::build_icon_cache_for_test(size);
-            assert!(cache, "size={size} 应成功创建全部 14 个非空 HICON 并正常释放");
+            assert!(
+                cache,
+                "size={size} 应成功创建全部 {} 个非空 HICON 并正常释放",
+                SPIN_FRAMES + 2
+            );
         }
     }
 }
