@@ -71,6 +71,7 @@ pub fn badge_from_projects(projects: &AiProjects) -> TaskbarBadge {
 pub enum TaskbarBadgeEvent {
     /// 用户左键点击任务栏图标将窗口从后台唤起。
     /// 主线程按 `tray_click_focus` 决定是否顺带跳到最优先待办 pane。
+    #[cfg_attr(not(windows), allow(dead_code))]
     Clicked,
 }
 
