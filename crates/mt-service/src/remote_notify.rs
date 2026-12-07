@@ -85,7 +85,7 @@ impl Channel {
     }
 }
 
-/// 三处凭据(配置里是信封,写入走 [`crate::store::AppStore::set_remote_notify_secret`])。
+/// 三处凭据(配置里是信封,写入走 mt-app 的 `AppStore::set_remote_notify_secret`)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PushSecret {
     BarkKey,

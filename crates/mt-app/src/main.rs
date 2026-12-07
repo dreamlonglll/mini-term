@@ -563,14 +563,21 @@ fn main() {
         })
         .detach();
 
-        // 最后一个窗口关闭时优雅卸载 GPUI 终端视图（底层 `TerminalSession`、AI 泵与移动端中转
-        // 均独立于窗口存活，如需关窗驻留重开窗只需再次构建 `Workspace` 即可自动重挂视图）。
-        // macOS 上按既定「关窗即退出」语义退出事件循环，避免无菜单栏进入僵尸驻留。
-        let store_for_close = store.clone();
-        cx.on_window_closed(move |cx, _closed| {
+        // 「关窗 = 关应用」。Windows / Linux 上 gpui 的 `QuitMode::Default` 在最后一个窗口
+        // 关闭后自己 `quit()`;macOS 的 NSApplication **不随最后一个窗口关闭而退出**,
+        // 关窗后进程还活着、Dock 里还挂着图标,而点它没有任何反应:本仓没注册 `on_reopen`,
+        // `menu.rs` 又是右键菜单不是菜单栏,没有任何入口能把窗口叫回来 —— 应用变成一个
+        // 点不开也退不掉的僵尸。所以这里只在 macOS 补一道退出。
+        //
+        // 不做「关窗驻留、再开窗」:AI 泵与移动端中转虽已挪到 App 级,托盘仍归 Workspace
+        // 持有(drop 即摘图标),`title_bar::finish_close` 与关窗确认框的措辞(「关掉会丢失
+        // 这些 AI 会话」)也都是「关窗 = 关应用」的语义。退出时的会话回收在上面的
+        // `on_app_quit` 里(`shutdown_all_sessions`),与窗口无关。
+        //
+        // 只在 macOS 挂:另外两家 gpui 自己就会退,多这一道只会在主力平台上引入变数。
+        #[cfg(target_os = "macos")]
+        cx.on_window_closed(|cx, _closed| {
             if cx.windows().is_empty() {
-                store_for_close.update(cx, |store, _| store.detach_terminal_views());
-                #[cfg(target_os = "macos")]
                 cx.quit();
             }
         })

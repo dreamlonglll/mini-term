@@ -4,7 +4,7 @@
 //!
 //! - **本机那一半**在 [`mt_extensions`]:清单解析、查找、校验安装、删除、GC、离线导入。
 //!   进程级的那一份是 [`mt_extensions::global`],mt-remote 的 helper 部署、mt-ai 的 SSH CLI
-//!   定位与宿主语法包加载器 [`crate::syntax_pack`] 共用。
+//!   定位与宿主语法包加载器(mt-app 的 `syntax_pack`)共用。
 //! - **这里**:下载那一跳(共享 HTTP 客户端 [`crate::http`] 流式写盘)、每个扩展的状态表
 //!   (下载中 x% / 校验中 / 失败原因)、同一扩展并发 [`ensure`] 去重、通知 UI(设置页实时
 //!   刷新、自动触发的下载推原地更新的 toast、安装后触发 SKILL.md 校正与语法包热加载),

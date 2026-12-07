@@ -1001,7 +1001,8 @@ impl AppStore {
         }
         // SSH 交互浮层的抄送地址(`127.0.0.1:<port>/<nonce>`,每个 PTY 一个 nonce)。只给
         // 本地 pane:远程 SSH 项目的 pane 里 AI 跑在远端,够不着本机端口。监听没起来时不注入。
-        // nonce 在 PTY 退出 / 关闭 / 重启换 PTY 时注销(`store::ai`)。
+        // nonce 在 PTY 退出 / 起不来时由 `store::ai` 注销,关闭 / 重启换 PTY 时由
+        // `TerminalSession::shutdown` 注销。
         if project.ssh_connection_id.is_none()
             && let Some(feed) = crate::ssh_activity::feed_env(pty_id)
         {

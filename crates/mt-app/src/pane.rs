@@ -3,10 +3,12 @@
 //! 全部非 GPUI 后端运行时（PTY / 内置 SSH / 接管层 / 输出闸 / VT 状态机 / AI 旁路 /
 //! 应答与定时驱动）已下沉至 [`mt_service::terminal_session::TerminalSession`]：
 //!
-//! - 本视图仅持有 `Arc<TerminalSession>` 并订阅重绘信号（`subscribe_redraw`）；
-//! - 视图销毁（例如关闭窗口）**不终止**底层 `TerminalSession`（仅清理查找条与覆盖物登记），
-//!   重新开窗可通过 [`TerminalPane::attach`] 无损重新挂载正在运行的会话；
-//! - 显式关闭终端 / 删项目 / 应用退出时由 `AppStore::dispose_terminal` 调 `session.shutdown()`。
+//! - 本视图仅持有 `Arc<TerminalSession>` 并订阅重绘信号（`subscribe_redraw`），由
+//!   `AppStore::attach_terminal_view` 在会话建好时用 [`TerminalPane::attach`] 建出；
+//! - 视图销毁**不终止**底层 `TerminalSession`（仅清理查找条与覆盖物登记）。会话只在两处收场：
+//!   显式关闭终端 / 删项目 / 重启换 PTY 时由 `AppStore::dispose_terminal` 调 `session.shutdown()`，
+//!   应用退出时由 `AppStore::shutdown_all_sessions` 统一回收。mt-app 是「关窗 = 关应用」，
+//!   不做关窗驻留（见 `main.rs` 的 `on_window_closed` 段）。
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -609,8 +611,9 @@ impl TerminalPane {
             .update(cx, |view, cx| view.set_selection_dwell(dwell, cx));
     }
 
-    pub fn set_scrollback(&mut self, lines: usize, cx: &mut Context<Self>) {
-        self.session.set_scrollback(lines);
+    /// 回滚行数变了之后重画。新值已由 store 下发给全部会话(`TerminalSession::set_scrollback`,
+    /// 没挂视图的会话也要改),这里只管视图:调小时历史当场被裁,滚动条与回看位置要跟着变。
+    pub fn on_scrollback_changed(&mut self, cx: &mut Context<Self>) {
         self.notify_view(cx);
         cx.notify();
     }

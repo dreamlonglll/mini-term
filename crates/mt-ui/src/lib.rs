@@ -112,31 +112,14 @@ pub use terminal::{
     PasteAction, PreeditText, ScrollbarStyle, SearchBarEvent, SearchBarLabels, SearchColors,
     SearchDirection,
     SearchHighlights, SearchLimits, SearchMatch, SearchOptions, TerminalElement, TerminalSearch,
-    TerminalSearchBar, TerminalStyle, TerminalTheme, TerminalView, color_request_rgb,
-    is_text_input_key, keystroke_to_bytes, paste_to_bytes, rgb8,
+    TerminalSearchBar, TerminalStyle, TerminalTheme, TerminalView, is_text_input_key,
+    keystroke_to_bytes, paste_to_bytes, rgb8,
 };
 pub use theme_bridge::{
     Appearance, AppliedThemePack, BackgroundArt, ThemePackColors, ThemePackDef, ThemeTokens,
     switch_to_builtin, switch_to_theme_pack,
 };
 
-/// OSC 调色板查询的应答色(`TermEvent::ColorRequest` 的处理)。
-///
-/// 宿主的 `drain_term_events` 里那句
-/// `TermEvent::ColorRequest(index, format) => write(format(rgb))`,
-/// `rgb` 就从这里取。两件事自己写容易漏:
-///
-/// 1. index **不是** 0..16,256/257/258 是前景/背景/光标;按 `theme.ansi.get(index)`
-///    取、越界回前景,会让「查背景色」答成前景色 —— 程序算出对比度 1.0,
-///    多半会把终端判成纯黑并切一套错误的配色;
-/// 2. OSC 4 改过的调色板要优先于主题(程序自己刚设过的色,查回去必须是那个),
-///    所以这里要读 **live 的** `term.colors()` 而不是一张空表。
-///
-/// 详见 [`terminal::colors::color_request_rgb`]。
-pub fn terminal_color_rgb(
-    emulator: &mt_terminal::TerminalEmulator,
-    theme: &TerminalTheme,
-    index: usize,
-) -> mt_terminal::alacritty_terminal::vte::ansi::Rgb {
-    emulator.with_term(|term| color_request_rgb(index, term.colors(), theme))
-}
+// OSC 4/10/11/12 调色板查询的应答不在渲染层:由会话层(`mt-service` 的 `TerminalSession`)
+// 用 `mt_terminal::emulator_color_rgb` 答,GUI 换主题时经 `TerminalTheme::to_palette` 把纯
+// RGB 调色板推过去。无头运行时也要能答,所以这件事不能依赖 gpui 的颜色类型。

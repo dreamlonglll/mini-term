@@ -2,14 +2,48 @@
 //!
 //! 这是原 `mt-app::pane` 的后端半场。将它从 GPUI `Entity` 中剥离之后：
 //!
-//! 1. **生命周期脱离窗口**：会话由 `Arc<TerminalSession>` 持有，关闭/销毁 GUI 窗口只释放
-//!    前端 `TerminalPane` 视图，绝不杀死底层 PTY / SSH 进程；重开窗口可无损重新附着；
+//! 1. **生命周期脱离视图**：会话由 `Arc<TerminalSession>` 持有，释放前端 `TerminalPane` 视图
+//!    不会杀死底层 PTY / SSH 进程，之后可无损重新附着（`tests/headless_service_smoke.rs` 钉着）。
+//!    ⚠️ mt-app 本身仍是「关窗 = 关应用」，不做关窗驻留：会话在 `on_app_quit` 里由
+//!    `AppStore::shutdown_all_sessions` 统一回收，单个 pane 关闭 / 重启时由 `shutdown()` 回收；
 //! 2. **全部后台驱动跑在共享 tokio 运行时上**（`mt_remote::shared_runtime_handle()`）：
 //!    PTY spawn、16ms 信号合并唤醒循环、内置 SSH 链路、接管等首屏、子进程树探测、
 //!    AI 标记定锚、OSC 标题限流、同步块超时释放均不再依赖 GPUI 主线程与 `cx.spawn`；
 //! 3. **零 IPC 性能保留**：`emulator()` 直接暴露进程内 `Arc<TerminalEmulator>` 供 `mt-ui`
 //!    渲染，维持零序列化、零拷贝的直喂架构；
 //! 4. **纯无头可测**：不初始化 GPUI 即可在单测里起真实 PTY、驱动状态机、验证所有服务语义。
+//!
+//! # 后端：基底 + 可选的 SSH 接管层
+//!
+//! 会话的**基底**（`SessionBase`，由 [`SessionStart`] 决定）二选一：
+//!
+//! - **本地 PTY**：本地 shell，或系统 OpenSSH 回退的远程项目 pane（连接勾了「终端使用系统
+//!   OpenSSH」：PTY 里直接跑 ssh.exe，密码走 `SshAutofill`）。PTY 在后台起，起好前的写入 /
+//!   resize / 退出通知怎么攒、回填时按什么顺序交出去，全在 [`mt_app_core::pty_slot`]；
+//! - **内置 SSH**（远程项目 pane 的默认形态）：mt-ssh 的 `ShellSession` 直接开 pty + `exec` 远端
+//!   登录命令，远端字节直接进 emulator，不经 ssh.exe、不经 ConPTY。生命周期（连接中 → 在跑 →
+//!   结束）在 [`mt_app_core::shell_link`]。
+//!
+//! 右键「SSH 连接」（连接没勾系统 OpenSSH）= **接管**（子模块 `ssh` 的 `Takeover`）：在基底上叠
+//! 一条内置 SSH 会话。基底不杀、它的输出关闸丢弃（不进 emulator / AI 感知 / git 观察），终端交给
+//! 叠加会话；叠加会话收场后屏幕还原成接管前的样子（`TerminalEmulator::begin_takeover` /
+//! `end_takeover`，远端内容留在回看里），再开闸。不给基底发任何字节。三种基底都能被接管。写入 /
+//! 应答 / resize / 基底退出按接管阶段路由，路由表在 [`mt_app_core::ssh_takeover`]。
+//!
+//! ```text
+//! 本地 PTY reader 线程 ─→ 基底闸 ─┬─(放行)→ emulator + AI 输出旁路 + git 观察 + quick_ssh
+//! 内置 SSH 输出线程   ─→ 链路闸 ─┘  (接管期间基底闸丢弃;链路闸在建连提示画完前暂扣)
+//! 用户写入 ─→ 路由 ─┬→ 基底(PtySlot 排队 / 内置 SSH 链路)
+//!                  └→ 叠加层(连接中:行编辑 / 预输入 / Ctrl+C 取消;在跑:旁路后写会话)
+//! ```
+//!
+//! 每条内置 SSH 链路一条后台驱动任务（子模块 `ssh` 的 `spawn_link`，跑在共享 tokio 运行时），
+//! **严格按序**处理：建连提示（读到提示流结束）→ 建连结果 → 远端退出。远端输出在链路闸后暂扣，
+//! 处理完建连结果才放行 —— 所以主机密钥提问、`Permanently added`、banner 这些一定先于 motd
+//! 画出来。建连期间要用户答的（主机密钥 / 密码 / OTP / 私钥口令）在终端里读一行，按键**只**喂
+//! 行编辑器，不进 AI 输入旁路、不发 `UserInput`、不进移动端；口径见 [`mt_app_core::shell_link`]
+//! 模块注释。链路回调、接管的开始 / 收场这些 SSH 胶水在子模块 `ssh`，本文件只留路由的入口
+//! （写入 / 应答 / resize / 退出）。
 
 mod ssh;
 

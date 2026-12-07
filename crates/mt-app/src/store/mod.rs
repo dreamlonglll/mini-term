@@ -457,26 +457,6 @@ impl AppStore {
         self.terminals.get(&pty_id)
     }
 
-    /// 卸载全部终端 GPUI 视图（例如关闭主窗口进入后台驻留），底层 `sessions` 与事件泵继续存活。
-    pub fn detach_terminal_views(&mut self) {
-        self.terminals.clear();
-        self.terminal_focus.clear();
-        self.pane_subs.clear();
-    }
-
-    /// 为当前全部活着的后端 `sessions` 补建 GPUI 视图（例如从托盘重新打开主窗口时）。
-    pub fn attach_terminal_views(&mut self, cx: &mut Context<Self>) {
-        let live: Vec<(u32, Arc<TerminalSession>)> = self
-            .sessions
-            .iter()
-            .filter(|(id, _)| !self.terminals.contains_key(id))
-            .map(|(id, session)| (*id, session.clone()))
-            .collect();
-        for (pty_id, session) in live {
-            self.attach_terminal_view(pty_id, session, cx);
-        }
-    }
-
     /// 进程退出时终止全部后端终端会话与事件泵，避免残留子进程或 SSH 连接。
     pub fn shutdown_all_sessions(&mut self) {
         self.session_pumps.clear();

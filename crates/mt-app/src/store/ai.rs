@@ -216,9 +216,10 @@ impl AppStore {
         // 退出登记同理:留着会让复用同一编号的新 PTY 一开就顶着「已断开」遮罩
         self.exited_ptys.remove(&pty_id);
         self.terminal_focus.remove(&pty_id);
-        // SSH 交互浮层:nonce 注销(之后用它连上来的一律断开),记录随 pane 一起清掉。
-        // 重启换 PTY 也走这里 —— 新 PTY 拿新 nonce、新视图从空开始
-        crate::ssh_activity::forget_pty(pty_id);
+        // SSH 交互浮层:nonce 由下面的 `session.shutdown()` 注销(之后用它连上来的一律断开),
+        // 记录随 pane 一起清掉(`clear_ssh_activity`)。重启换 PTY 也走这里 —— 新 PTY 拿新
+        // nonce、新视图从空开始。nonce 只在 `start_pty_with` 里登记,同一处当场把会话放进
+        // `sessions`,所以有 nonce 就一定有会话可 shutdown
         self.session_pumps.remove(&pty_id);
         if let Some(session) = self.sessions.remove(&pty_id) {
             session.shutdown();

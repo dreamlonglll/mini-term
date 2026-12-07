@@ -1,6 +1,6 @@
 //! 进程级共享的异步 HTTP 客户端单例(`zed-reqwest` async)。
 //!
-//! 文件预览外链图片([`crate::file_viewer::http`])、远程通知([`crate::remote_notify`])、
+//! 文件预览外链图片(mt-app 的 `file_viewer::http`)、远程通知([`crate::remote_notify`])、
 //! 模型价格表([`crate::pricing`])与版本自检([`crate::update_check`])共用同一个
 //! [`reqwest::Client`],共享连接池与 TLS 会话缓存;超时与请求头由各调用方按单次请求
 //! `.timeout(...)` / `.header(...)` 各自指定。

@@ -9,7 +9,7 @@
 //! | `isAttentionRise` | [`is_attention_rise`] |
 //! | `unreadDonePaneIds` / `aiDoneOrder` | [`DoneTracker`](另加页签绿点用的 `unseen`) |
 //! | `pickAttentionTarget`(attentionTarget.ts) | [`pick_attention_target`] |
-//! | `playNotificationSound` / `requestUserAttention` | [`play_sound`] / [`flash_taskbar`] |
+//! | `playNotificationSound` / `requestUserAttention` | mt-app 的 `notify::play_sound` / `notify::flash_taskbar` |
 //!
 //! **托盘不做**(交付范围里明确排除),于是 `syncTrayStatus` / `collectAiProjects`
 //! 没有搬。`unreadDonePaneIds` 的消费方因此从「托盘绿灯」改成了壳内的未读计数
@@ -86,7 +86,7 @@ pub struct NotifyPrefs {
 /// (旧版 `kind` 缺省即 [`Completion`](Self::Completion),`store.ts:1035` 的判据
 /// 显式把 `undefined` 算进完成态);末两种是 GPUI 版加的通用档(Git 面板的结果 toast)。
 ///
-/// [`AlertPlan`] 只会产出前两种 —— 其余由别处直接推(见 [`crate::toast`])。
+/// [`AlertPlan`] 只会产出前两种 —— 其余由别处直接推(见 mt-app 的 `toast`)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     /// AI 任务完成。
@@ -332,7 +332,7 @@ impl DoneTracker {
 /// 挑目标用的一条 pane 快照。
 ///
 /// `Copy` 是给「一份 `Vec<PaneRef>` 喂给多个聚合器」用的(见
-/// [`AppStore::title_bar_snapshot`](crate::store::AppStore::title_bar_snapshot)):
+/// mt-app 的 `AppStore::title_bar_snapshot`):
 /// 字段全是 `&str` 与 Copy 标量,复制一条就是几个字长。
 #[derive(Clone, Copy)]
 pub struct PaneRef<'a> {

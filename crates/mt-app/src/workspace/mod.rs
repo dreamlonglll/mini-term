@@ -447,8 +447,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 若后台已有存活的终端会话（例如关窗后重新开窗），在此无损补挂 GPUI 视图。
-        store.update(cx, |store, cx| store.attach_terminal_views(cx));
         // 根视图按 `touches_workspace` 细粒度订阅:三栏几何、活动项目、状态灯、未读数、
         // 外观与设置变化才重画;屏蔽 OSC 标题 / 焦点 pane / 文件树展开等高频无关事件。
         cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {

@@ -401,12 +401,13 @@ impl AppStore {
             return;
         }
         self.config.terminal_scrollback = lines;
+        // 改会话(含没挂视图的),再让挂着的视图重画 —— 视图那头不再改一遍值
         for session in self.sessions.values() {
             session.set_scrollback(lines as usize);
         }
         let entities: Vec<Entity<TerminalPane>> = self.terminals.values().cloned().collect();
         for entity in entities {
-            entity.update(cx, |pane, cx| pane.set_scrollback(lines as usize, cx));
+            entity.update(cx, |pane, cx| pane.on_scrollback_changed(cx));
         }
         self.save_config_soon(cx);
         cx.changed(StoreEvent::Config(ConfigSection::Terminal));
