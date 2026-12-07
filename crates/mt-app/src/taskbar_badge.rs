@@ -514,6 +514,20 @@ mod platform {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn build_icon_cache_for_test(size: u32) -> bool {
+        let cache = IconCache::build(size);
+        let ok = cache.attention.as_ref().is_some_and(|i| !i.0.is_invalid())
+            && cache.done.as_ref().is_some_and(|i| !i.0.is_invalid())
+            && cache.working.len() == SPIN_FRAMES
+            && cache
+                .working
+                .iter()
+                .all(|slot| slot.as_ref().is_some_and(|i| !i.0.is_invalid()));
+        drop(cache);
+        ok
+    }
+
     /// 挂在主窗口子类化 `dwRefData` 里的轻上下文（在 UI 线程创建与释放）。
     struct SubclassCtx {
         tx: Sender<Command>,
@@ -683,6 +697,7 @@ mod platform {
                 } else if msg == WM_ACTIVATE {
                     let active_kind = (wparam.0 & 0xFFFF) as u32;
                     if active_kind == WA_ACTIVE && detect_taskbar_click() {
+                        tracing::info!("[taskbar] click detected on taskbar, requesting focus jump");
                         let _ = (*ctx).events.unbounded_send(TaskbarBadgeEvent::Clicked);
                     }
                 }
@@ -786,15 +801,22 @@ mod platform {
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let initial_size = current_overlay_size(main);
 
+        let taskbar = create_taskbar_list();
+        tracing::info!(
+            "[taskbar] worker started size={} com_ready={}",
+            initial_size,
+            taskbar.is_some()
+        );
         let mut state = Box::new(WorkerThread {
             rx,
             main_hwnd: main,
             taskbar_created,
-            taskbar: create_taskbar_list(),
+            taskbar,
             cache: IconCache::build(initial_size),
             badge: TaskbarBadge::None,
             reduced_motion,
             spin_frame: 0,
+            spin_ticks: 0,
             spin_timer_ms: None,
             retry_left: 0,
         });
@@ -886,6 +908,7 @@ mod platform {
         badge: TaskbarBadge,
         reduced_motion: bool,
         spin_frame: usize,
+        spin_ticks: u64,
         spin_timer_ms: Option<u32>,
         retry_left: u8,
     }
@@ -896,6 +919,8 @@ mod platform {
             let mut need_apply = false;
             let mut need_rebuild = false;
             let mut need_dpi = false;
+            let prev_badge = self.badge;
+            let prev_spin_ticks = self.spin_ticks;
 
             while let Ok(cmd) = self.rx.try_recv() {
                 match cmd {
@@ -907,6 +932,7 @@ mod platform {
                             self.badge = badge;
                             if badge == TaskbarBadge::Working {
                                 self.spin_frame = 0;
+                                self.spin_ticks = 0;
                             }
                             need_apply = true;
                         }
@@ -940,7 +966,31 @@ mod platform {
             }
             self.sync_timer(hwnd);
             if need_apply {
-                self.apply_overlay(hwnd, true);
+                let ok = self.apply_overlay(hwnd, true);
+                if prev_badge != self.badge {
+                    tracing::info!(
+                        "[taskbar] badge {:?} -> {:?} size={} spin_ticks={} ok={}",
+                        prev_badge,
+                        self.badge,
+                        self.cache.size,
+                        if prev_badge == TaskbarBadge::Working {
+                            prev_spin_ticks
+                        } else {
+                            0
+                        },
+                        ok
+                    );
+                } else if need_rebuild || need_dpi {
+                    tracing::info!(
+                        "[taskbar] refresh rebuild={} dpi={} badge={:?} size={} com_ready={} ok={}",
+                        need_rebuild,
+                        need_dpi,
+                        self.badge,
+                        self.cache.size,
+                        self.taskbar.is_some(),
+                        ok
+                    );
+                }
             }
             false
         }
@@ -983,7 +1033,8 @@ mod platform {
                 return;
             }
             self.spin_frame = (self.spin_frame + 1) % SPIN_FRAMES;
-            self.apply_overlay(hwnd, false);
+            self.spin_ticks = self.spin_ticks.saturating_add(1);
+            let _ = self.apply_overlay(hwnd, false);
         }
 
         fn on_retry_timer(&mut self, hwnd: HWND) {
@@ -1008,8 +1059,8 @@ mod platform {
             }
         }
 
-        fn apply_overlay(&mut self, hwnd: HWND, allow_retry: bool) {
-            if self.taskbar.is_none() {
+        fn apply_overlay(&mut self, hwnd: HWND, allow_retry: bool) -> bool {
+            if allow_retry && self.taskbar.is_none() {
                 self.taskbar = create_taskbar_list();
             }
             if self.apply_overlay_once() {
@@ -1020,12 +1071,16 @@ mod platform {
                         let _ = KillTimer(Some(hwnd), RETRY_TIMER_ID);
                     }
                 }
-            } else if allow_retry && self.badge != TaskbarBadge::None {
-                self.retry_left = MAX_RETRY_ATTEMPTS;
-                // SAFETY: 同上。
-                unsafe {
-                    let _ = SetTimer(Some(hwnd), RETRY_TIMER_ID, RETRY_INTERVAL_MS, None);
+                true
+            } else {
+                if allow_retry && self.badge != TaskbarBadge::None {
+                    self.retry_left = MAX_RETRY_ATTEMPTS;
+                    // SAFETY: 同上。
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), RETRY_TIMER_ID, RETRY_INTERVAL_MS, None);
+                    }
                 }
+                false
             }
         }
 
@@ -1119,7 +1174,13 @@ mod platform {
                 }
                 other if other != 0 && other == (*ptr).taskbar_created => {
                     (*ptr).taskbar = create_taskbar_list();
-                    (*ptr).apply_overlay(hwnd, true);
+                    let ok = (*ptr).apply_overlay(hwnd, true);
+                    tracing::info!(
+                        "[taskbar] TaskbarCreated rebuilt com_ready={} badge={:?} ok={}",
+                        (*ptr).taskbar.is_some(),
+                        (*ptr).badge,
+                        ok
+                    );
                     LRESULT(0)
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1399,6 +1460,15 @@ mod tests {
                     "相邻旋转帧 {f} 不应重合 size={size}"
                 );
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_hicon_缓存构建与销毁() {
+        for size in [16u32, 24, 32] {
+            let cache = platform::build_icon_cache_for_test(size);
+            assert!(cache, "size={size} 应成功创建全部 14 个非空 HICON 并正常释放");
         }
     }
 }
