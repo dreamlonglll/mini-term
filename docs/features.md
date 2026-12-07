@@ -277,7 +277,7 @@ The whole application is **native Rust** (the earlier Tauri + React build was re
 | Git / files | git2 (libgit2) · notify + ignore |
 | Usage stats | rusqlite local ledger · hand-drawn trend charts |
 | Mobile relay | axum + tokio WebSocket (`relay-server/`) · React + Vite PWA (`mobile/`) · Flutter + `flutter_rust_bridge` native app (`mobile-app/`) |
-| Tests | **4,422 Rust tests** (54 test targets) + relay-server protocol boundary tests |
+| Tests | **4,437 Rust tests** (57 test targets) + relay-server protocol boundary tests |
 
 ## Getting Started
 
@@ -450,7 +450,7 @@ Issues and PRs are welcome. External contributions are merged after functional v
 Before submitting, please run:
 
 ```bash
-# Workspace-wide Rust tests (54 test targets, 4,422 cases)
+# Workspace-wide Rust tests (57 test targets, 4,437 cases)
 cargo test --workspace
 
 # Node-side tests (just 2 files: ConPTY bundling / vendored-openssl guard)
