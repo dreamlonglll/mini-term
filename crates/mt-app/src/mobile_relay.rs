@@ -397,7 +397,8 @@ impl RelayBridge {
                             .into_iter()
                             .map(|pane| PaneFacet {
                                 id: pane.id.clone(),
-                                title: pane.label().to_string(),
+                                // 身份段:远程项目的 pane 叫连接名(与桌面页签一致)
+                                title: store.pane_primary_label(&project.id, pane),
                                 status: pane.status,
                                 pty_id: pane.pty_id,
                                 attention: pane.attention,

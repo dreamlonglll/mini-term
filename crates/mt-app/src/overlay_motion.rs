@@ -17,7 +17,8 @@
 //! # 口径(用户定稿)
 //!
 //! - 不做透明度淡入淡出:方向性展开,从触发它的那个点 / 边长出来;
-//! - 有进场就有退场:收起时反向播完再卸;退场中不接鼠标(框体上盖一块拦鼠标的 hitbox),
+//! - 有进场就有退场:收起时反向播完再卸;退场中不接鼠标(框体上盖一块拦鼠标的 hitbox;
+//!   右键菜单的内置面板只拦主键、放右键过去,见 [`RevealBox::pass_secondary_clicks`]),
 //!   焦点在退场开始时就由各浮层自己还回去;
 //! - 只在动画进行中要帧,播完就停。
 
@@ -26,10 +27,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Bounds, ContentMask, Div, Element, ElementId, Entity,
-    Global, GlobalElementId, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    ParentElement, Pixels, Point, Refineable as _, Render, Size, Style, Styled, Window, div, point,
-    px, size,
+    AnyElement, AnyView, App, AppContext, Bounds, ContentMask, DispatchPhase, Div, Element,
+    ElementId, Entity, Global, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Refineable as _, Render, ScrollEvent, Size, Style, Styled,
+    Window, div, point, px, size,
 };
 use mt_ui::motion::{TransitionSpec, animations_enabled, ease};
 
@@ -237,6 +239,7 @@ pub struct RevealBox {
     start: (f32, f32),
     chrome: Option<Style>,
     interactive: bool,
+    pass_secondary: bool,
     occlude_native: bool,
 }
 
@@ -250,6 +253,7 @@ pub fn reveal_box(child: impl IntoElement, progress: f32) -> RevealBox {
         start: (0.10, 0.0),
         chrome: None,
         interactive: true,
+        pass_secondary: false,
         occlude_native: false,
     }
 }
@@ -280,6 +284,20 @@ impl RevealBox {
         self
     }
 
+    /// 退场中(`interactive(false)`)只拦主键,**右键放过去**。只影响退场,可交互时不起作用。
+    ///
+    /// 缺省(`false`)退场时整块全拦:正在收的内容不再接悬停与点击,底下的元素也收不到 ——
+    /// 双击菜单项时第二下落在还没收完的菜单上,不至于穿透下去点到底下的项目行 / 终端。代价是
+    /// 退场那一小段时间里在原处再右键会被吃掉,要再弹一个菜单的人弹不出来。设 `true`:右键的
+    /// 按下 / 抬起照常落到底下的元素上;左键 / 中键 / 移动 / 滚轮仍在框体内吞掉。
+    ///
+    /// ⚠️ 只给**内容本身退场时不挂监听**的浮层用(右键菜单的内置面板):为了让右键穿过去,
+    /// 框体上那块 hitbox 换成了不挡后面的那种,框体里的内容若自己挂着右键监听,也会收到这一下。
+    pub fn pass_secondary_clicks(mut self, pass: bool) -> Self {
+        self.pass_secondary = pass;
+        self
+    }
+
     /// `true` = 这一帧画出来的框体矩形登记成 HTML 预览 WebView 之上的不透明浮层
     /// ([`crate::native_view::occlude_rect`]):这块从网页的点击区域里让出来。菜单 /
     /// 日期选择器这类浮在网页上的浮层全程要它。
@@ -294,6 +312,42 @@ pub struct RevealBoxPrepaint {
     frame: Bounds<Pixels>,
     /// `None` = 全开静止:不另加裁剪,与不包这一层逐像素相同。
     mask: Option<Bounds<Pixels>>,
+    /// 退场中且放行右键([`RevealBox::pass_secondary_clicks`])时盖在框体上的那块 hitbox
+    /// (不挡后面的那种),paint 时据它挂「只吞主键」的监听。
+    secondary_passthrough: Option<Hitbox>,
+}
+
+/// 退场中放行右键的那块框体:框体内的左键 / 中键 / 移动 / 滚轮在 capture 阶段吞掉,右键不管。
+///
+/// 等价于 `HitboxBehavior::BlockMouse` 对这些事件的作用(gpui 对它的说明就是「hover 时在
+/// capture 阶段 `stop_propagation`」),只是把右键的按下 / 抬起剔了出去。`hitbox` 本身是
+/// `Normal`:不挡后面,底下的元素照常算 hover,右键才落得下去。
+fn swallow_all_but_secondary(hitbox: &Hitbox, window: &mut Window) {
+    fn swallow(hitbox: &Hitbox, phase: DispatchPhase, window: &Window, cx: &mut App) {
+        if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+            cx.stop_propagation();
+        }
+    }
+    let h = hitbox.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if event.button != MouseButton::Right {
+            swallow(&h, phase, window, cx);
+        }
+    });
+    let h = hitbox.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+        if event.button != MouseButton::Right {
+            swallow(&h, phase, window, cx);
+        }
+    });
+    let h = hitbox.clone();
+    window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+        swallow(&h, phase, window, cx);
+    });
+    let h = hitbox.clone();
+    window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+        swallow(&h, phase, window, cx);
+    });
 }
 
 impl Element for RevealBox {
@@ -367,14 +421,24 @@ impl Element for RevealBox {
                 self.child.prepaint(window, cx);
             }
         }
+        let mut secondary_passthrough = None;
         if !self.interactive {
-            // 盖在内容上面:正在收的浮层不再接任何悬停与点击
-            window.insert_hitbox(frame, HitboxBehavior::BlockMouse);
+            // 盖在内容上面:正在收的浮层不再接任何悬停与点击。放行右键时换成不挡后面的那种,
+            // 主键由 paint 里挂的监听吞掉(见 `swallow_all_but_secondary`)
+            if self.pass_secondary {
+                secondary_passthrough = Some(window.insert_hitbox(frame, HitboxBehavior::Normal));
+            } else {
+                window.insert_hitbox(frame, HitboxBehavior::BlockMouse);
+            }
         }
         if self.occlude_native {
             crate::native_view::occlude_rect(frame, cx);
         }
-        RevealBoxPrepaint { frame, mask }
+        RevealBoxPrepaint {
+            frame,
+            mask,
+            secondary_passthrough,
+        }
     }
 
     fn paint(
@@ -387,6 +451,9 @@ impl Element for RevealBox {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(hitbox) = prepaint.secondary_passthrough.as_ref() {
+            swallow_all_but_secondary(hitbox, window);
+        }
         let mask = prepaint.mask;
         let child = &mut self.child;
         let mut paint_child = |window: &mut Window, cx: &mut App| match mask {
@@ -801,5 +868,82 @@ mod tests {
             assert!(cur >= prev, "下滑必须单调向 0 收敛: {prev} -> {cur}");
             prev = cur;
         }
+    }
+
+    /// 退场中的框体压在一块铺满窗口的「底下的元素」上,两边都挂左右键的按下监听,记下谁收到了。
+    struct ExitingOverBase {
+        pass_secondary: bool,
+        hits: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for ExitingOverBase {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use gpui::InteractiveElement as _;
+            let hit = |name: &'static str| {
+                let hits = self.hits.clone();
+                move |_: &MouseDownEvent, _: &mut Window, _: &mut App| hits.borrow_mut().push(name)
+            };
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .on_mouse_down(MouseButton::Left, hit("base-left"))
+                        .on_mouse_down(MouseButton::Right, hit("base-right")),
+                )
+                .child(
+                    div().absolute().top(px(20.0)).left(px(20.0)).size(px(100.0)).child(
+                        reveal_box(
+                            div()
+                                .size_full()
+                                .on_mouse_down(MouseButton::Left, hit("panel-left")),
+                            1.0,
+                        )
+                        .interactive(false)
+                        .pass_secondary_clicks(self.pass_secondary),
+                    ),
+                )
+        }
+    }
+
+    fn click_exiting_box(
+        cx: &mut gpui::TestAppContext,
+        pass_secondary: bool,
+        button: MouseButton,
+    ) -> Vec<&'static str> {
+        let hits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let host = ExitingOverBase {
+            pass_secondary,
+            hits: hits.clone(),
+        };
+        let (_, cx) = cx.add_window_view(|_, _| host);
+        cx.run_until_parked();
+        let inside = point(px(70.0), px(70.0));
+        cx.simulate_mouse_move(inside, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(inside, button, gpui::Modifiers::none());
+        cx.simulate_mouse_up(inside, button, gpui::Modifiers::none());
+        hits.take()
+    }
+
+    /// 缺省退场整块全拦:左右键都落不到底下,框体里的内容也收不到(问题清单「点完菜单项
+    /// 约 120ms 内再右键弹不出菜单」的成因)。
+    #[gpui::test]
+    fn 退场框体缺省左右键全拦(cx: &mut gpui::TestAppContext) {
+        assert!(click_exiting_box(cx, false, MouseButton::Right).is_empty());
+        assert!(click_exiting_box(cx, false, MouseButton::Left).is_empty());
+    }
+
+    /// 放行右键:右键落到底下的元素上(在原处再右键能弹出新菜单);左键照旧吞掉 ——
+    /// 双击菜单项的第二下不能穿透下去点到底下的东西,框体里的内容也收不到。
+    #[gpui::test]
+    fn 退场框体放行右键只吞主键(cx: &mut gpui::TestAppContext) {
+        assert_eq!(click_exiting_box(cx, true, MouseButton::Right), vec!["base-right"]);
+        assert!(click_exiting_box(cx, true, MouseButton::Left).is_empty());
     }
 }

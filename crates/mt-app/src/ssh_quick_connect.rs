@@ -30,8 +30,9 @@
 //! # 焦点与键盘
 //!
 //! 菜单基件的焦点只有菜单容器一个(见 [`crate::menu`] 模块注释),本面板是**借走
-//! 焦点**的那一类自绘子面板:每次画出来都把焦点交给搜索框([`SshQuickPanel::claim_focus`]),
-//! 输入法才有落点。借走之后的分工:
+//! 焦点**的那一类自绘子面板:接交互时每次画出来都把焦点交给搜索框([`SshQuickPanel::claim_focus`]),
+//! 输入法才有落点;收起途中与菜单退场时不借(否则关掉菜单后约 140ms 内的按键全丢)。
+//! 借走之后的分工:
 //!
 //! - ↑ / ↓ 走 action(`SshQuickPrev/Next`,谓词 `"SshQuickConnect > Input"`,
 //!   为什么必须与 `Input` 同深度见 `project_switcher` 模块注释);
@@ -204,7 +205,7 @@ fn build_menu_entry(
 ) -> menu::MenuEntry {
     let cached: RefCell<Option<Entity<SshQuickPanel>>> = RefCell::new(None);
     menu::MenuItem::new(label)
-        .submenu_element(move |window, cx| {
+        .submenu_element(move |live, window, cx| {
             let panel = cached
                 .borrow_mut()
                 .get_or_insert_with(|| {
@@ -213,7 +214,10 @@ fn build_menu_entry(
                     cx.new(|cx| SshQuickPanel::new(store, pty_id, mode, window, cx))
                 })
                 .clone();
-            SshQuickPanel::claim_focus(&panel, window, cx);
+            // 收起途中 / 菜单退场时照样画,但不再借焦点(见 `menu::SubmenuRender`)
+            if live {
+                SshQuickPanel::claim_focus(&panel, window, cx);
+            }
             panel.into_any_element()
         })
         .into()
@@ -516,12 +520,16 @@ impl SshQuickPanel {
         }
     }
 
-    /// 面板每次被画出来都调一次:焦点不在搜索框上就排一手聚焦。
+    /// 面板**接交互时**每画一次都调一次:焦点不在搜索框上就排一手聚焦。
     ///
     /// 必须**每次**判而不是只在建实体时聚焦一次:悬停到别的菜单项时面板收起、
     /// 菜单把焦点收回容器(`menu.rs` 的 `reclaim_focus`),再悬停回来时面板复用
     /// 同一个实体,得重新把焦点要回来。聚焦排到 `defer` 里:这会儿正在画菜单,
     /// 画到一半改焦点没有必要冒这个险(`prompt::autofocus` 同一手法)。
+    ///
+    /// ⚠️ 收起途中与整个菜单退场时(`live = false`)**不许调**:菜单关闭那一刻已把焦点
+    /// 还给终端,退场动画还要画这块面板 140ms,每帧借一次就把焦点又抢回搜索框 —— 点完
+    /// 连接或按 Esc 之后紧接着敲的字(含取消建连的 Ctrl+C)全进了正在消失的输入框。
     ///
     /// 一条连接都没有时不画搜索框,焦点留在菜单容器上(Esc 照样管用)。
     fn claim_focus(panel: &Entity<Self>, window: &mut Window, cx: &mut App) {

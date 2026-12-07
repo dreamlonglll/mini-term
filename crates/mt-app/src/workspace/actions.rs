@@ -222,13 +222,15 @@ impl Workspace {
         let Some((project_id, pane_id)) = self.target_pane(cx) else {
             return;
         };
-        let current = self
-            .store
-            .read(cx)
-            .active_layout()
-            .and_then(|l| l.pane(&pane_id))
-            .map(|p| p.label().to_string())
-            .unwrap_or_default();
+        // 预填身份段,与 tab 右键「重命名」/ 双击 tab 同一口径(远程项目的 pane 是连接名)
+        let current = {
+            let store = self.store.read(cx);
+            store
+                .active_layout()
+                .and_then(|l| l.pane(&pane_id))
+                .map(|p| store.pane_primary_label(&project_id, p))
+                .unwrap_or_default()
+        };
         modal::open_rename_pane(self.store.clone(), project_id, pane_id, current, window, cx);
     }
 

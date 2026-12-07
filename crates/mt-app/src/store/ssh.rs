@@ -365,6 +365,20 @@ impl AppStore {
         )
     }
 
+    /// 只要 pane 的**身份段**(`pane_title_parts` 的主段):自定义名 > 远程连接名 > shell 名。
+    ///
+    /// 给「点名」用的地方:关闭 / 关窗确认框里的名字、改名弹窗的预填、移动端快照的标题。
+    /// 这些地方此前直接取 `PaneState::label()`(自定义名 > shell 名),远程项目的 pane 于是
+    /// 被叫成「cmd」/「pwsh」,而页签上写的是连接名。不拼副段:终端自报的标题随每条命令
+    /// 变,点名时用不上,快照里带上它还会让移动端跟着频繁重发。
+    pub fn pane_primary_label(&self, project_id: &str, pane: &PaneState) -> String {
+        super::pure::pane_primary_label_of(
+            self.project(project_id),
+            &self.config.ssh_connections,
+            pane,
+        )
+    }
+
     /// [`Self::pane_title_parts`] 拼成一行:`主段` 或 `主段 · 副段`。
     ///
     /// 菜单项、拖影、预览浮层这些「只有一行文本可用」的地方走这条。
