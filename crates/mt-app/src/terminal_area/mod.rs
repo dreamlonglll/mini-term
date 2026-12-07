@@ -346,6 +346,16 @@ impl TerminalArea {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_area_bounds(&self) -> (gpui::Point<Pixels>, Size<Pixels>) {
+        (self.area_origin, self.area_size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tab_rect(&self, pane_id: &str) -> Option<Bounds<Pixels>> {
+        self.tab_rects.get(pane_id).copied()
+    }
+
     /// 键盘焦点落空(拿着焦点的终端 / 页签被关掉、弹窗把焦点还给了已经关掉的终端)之后接回来。
     /// Workspace 的 `on_focus_lost` 转过来,终端页与覆盖物两条判据由它带进来,去处见
     /// [`lost_focus_handoff`]:活动项目里该操作的那个终端,一个都不剩就落到 [`Self::focus_sink`]

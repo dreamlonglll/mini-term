@@ -3,6 +3,10 @@
 //! 页签是纯运行时状态，不进入 `SplitNode`、PTY 映射或布局数据库。切到页签页只是
 //! 不渲染 [`TerminalArea`]，终端实体及其全部后台会话仍由 `AppStore` 保活。
 //!
+//! 页签条由 [`WorkbenchTabBar`] 独立承载并嵌入顶部自绘标题栏中段（见 `title_bar`）：
+//! 无论是否打开文件 / diff 页签，[`WorkbenchArea`] 始终只渲染当前活动页内容，
+//! 顶部紧贴标题栏下缘，底部的终端 tab 栏位置保持不变、不因开合文件而上下跳动。
+//!
 //! # 两种页签
 //!
 //! - **文件页签**([`FileViewer`]):文件树 / 搜索 / 快速打开 / Markdown 链接打开的文件,
@@ -921,16 +925,11 @@ pub struct WorkbenchArea {
     /// 会再激活一次新页(见 [`Self::render`] 里 `page_changed` 那段),换到的正是它时那次
     /// 激活也得静默,不然焦点照样被文件页抢走。每次 render 开头取走,不跨帧留着。
     quiet_page: Option<TabKey>,
-    /// 页签条的横向滚动位置。**全项目共用一份**：切项目时页签整条重建，
-    /// 上一个项目的偏移留着也无意义，切完那一帧的 `scroll_to_item` 会把活动页
-    /// 拉回视野。只跟**文档页签**那段滚动区走，常驻终端页在滚动区之外。
+    /// 页签条的横向滚动位置（由嵌入标题栏的 [`WorkbenchTabBar`] 绑定并驱动）。
+    /// **全项目共用一份**：切项目时页签整条重建，上一个项目的偏移留着也无意义，
+    /// 切完那一帧的 `scroll_to_item` 会把活动页拉回视野。只跟**文档页签**那段滚动区走，
+    /// 常驻终端页在滚动区之外。
     tab_scroll: ScrollHandle,
-    /// 鼠标是否落在文档页签那段滚动区里。横向滚动条只在「溢出 + 悬停」时现身，
-    /// 判据见 [`Self::render`]。
-    tabs_hovered: bool,
-    /// 正在拖页签滚动条：按下那一刻的 (鼠标 x, 滚动偏移 x)。换算见
-    /// [`tab_drag_offset`]；拖动期间即使鼠标滑出页签条也保持滚动条可见。
-    tab_drag: Option<(gpui::Pixels, gpui::Pixels)>,
     /// 被顶掉留下的页签另起身份用的序号(见 [`DocumentKey::replaced`])。
     next_replaced: u64,
     /// 正在重开已关闭的页签(后台在探文件还在不在):这一趟没回来之前再点不另起一趟。
@@ -995,8 +994,6 @@ impl WorkbenchArea {
             last_rendered_page: None,
             quiet_page: None,
             tab_scroll: ScrollHandle::new(),
-            tabs_hovered: false,
-            tab_drag: None,
             next_replaced: 0,
             reopening: false,
             notice: None,
@@ -1004,41 +1001,21 @@ impl WorkbenchArea {
         }
     }
 
-    /// 拖页签滚动条时把鼠标位移换成新的滚动偏移。
-    ///
-    /// 挂在**工作区根容器**上而不是 thumb 自己:gpui 的 `on_mouse_move` 只在
-    /// 元素 hover 时触发,挂在那条 4px 的 thumb 上,鼠标一垂直抖出去拖动就断了。
-    fn on_tab_scroll_drag(
-        &mut self,
-        event: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((anchor_x, anchor_offset)) = self.tab_drag else {
-            return;
-        };
-        // 在页签条外松开的左键收不到 mouse_up,靠这一步收尾
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.tab_drag = None;
-            cx.notify();
-            return;
-        }
-        let offset = tab_drag_offset(
-            f32::from(self.tab_scroll.bounds().size.width),
-            f32::from(self.tab_scroll.max_offset().x),
-            f32::from(anchor_offset),
-            f32::from(event.position.x - anchor_x),
-        );
-        self.tab_scroll
-            .set_offset(point(px(offset), self.tab_scroll.offset().y));
-        cx.notify();
-    }
-
     pub fn is_terminal_active(&self, cx: &App) -> bool {
         let Some(project_id) = self.store.read(cx).active_project_id.clone() else {
             return true;
         };
         self.is_terminal_page_for_project(&project_id, cx)
+    }
+
+    /// 当前活动项目是否至少打开了一个文件 / diff 页签。
+    pub(crate) fn has_active_tabs(&self, cx: &App) -> bool {
+        let Some(project_id) = self.store.read(cx).active_project_id.as_deref() else {
+            return false;
+        };
+        self.projects
+            .get(project_id)
+            .is_some_and(|project| !project.tabs.is_empty())
     }
 
     /// 判定给定 `pty_id` 当前是否在终端页的可见槽位(或切出动画)中。
@@ -2344,10 +2321,150 @@ impl Render for WorkbenchArea {
             }
         }
 
-        // 尚未打开页签时保持原终端区的尺寸与结构，一旦有页签才出现工作区页签条。
-        if tabs.is_empty() {
-            return div().size_full().child(self.terminal_area.clone());
+        // 页签条已上移至顶部自绘标题栏([`WorkbenchTabBar`])，主工作区只渲染正文，
+        // 打开 / 关闭文件页签不会把底部的终端 tab 栏往下推。
+        let body = match &active {
+            WorkbenchPage::Terminal => self.terminal_area.clone().into_any_element(),
+            WorkbenchPage::Tab(key) => tabs
+                .iter()
+                .find(|tab| &tab.key == key)
+                .map(|tab| tab.content.view())
+                .unwrap_or_else(|| self.terminal_area.clone().into_any_element()),
+        };
+
+        div().size_full().overflow_hidden().child(body)
+    }
+}
+
+/// 嵌入顶部自绘标题栏中段的工作区页签条（「终端」常驻页签 + 文件/diff 页签 + 剩余拖拽区）。
+///
+/// 拆成独立子视图：
+/// - 打开 / 关闭 / 切换页签、脏标变化、悬停显示滚动条或拖动 thumb 都只重绘本条，
+///   不唤醒 `TitleBar` 重跑全 pane 快照，也不重跑 `WorkbenchArea` 主体渲染；
+/// - 尚无任何文件 / diff 页签时退化为整段标题栏拖拽区，与原标题栏完全一致；
+/// - 有页签时：左侧竖分隔线与右侧弹性留白都走 [`crate::title_bar::drag_area`]（正列声明，
+///   不包住任何可点页签），页签溢出时仍为窗口拖拽保底留出 [`TITLEBAR_DRAG_MIN_W`]。
+pub struct WorkbenchTabBar {
+    area: Entity<WorkbenchArea>,
+    /// 鼠标是否落在文档页签那段滚动区里。横向滚动条只在「溢出 + 悬停」时现身。
+    tabs_hovered: bool,
+    /// 正在拖页签滚动条：按下那一刻的 (鼠标 x, 滚动偏移 x)。换算见
+    /// [`tab_drag_offset`]；拖动期间即使鼠标滑出标题栏也保持滚动条可见。
+    tab_drag: Option<(gpui::Pixels, gpui::Pixels)>,
+    #[cfg(test)]
+    test_terminal_tab_left: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+}
+
+impl WorkbenchTabBar {
+    pub fn new(area: Entity<WorkbenchArea>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&area, |_, _, cx| cx.notify()).detach();
+        Self {
+            area,
+            tabs_hovered: false,
+            tab_drag: None,
+            #[cfg(test)]
+            test_terminal_tab_left: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
+    }
+
+    pub(crate) fn area(&self) -> &Entity<WorkbenchArea> {
+        &self.area
+    }
+
+    pub(crate) fn has_active_tabs(&self, cx: &App) -> bool {
+        self.area.read(cx).has_active_tabs(cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_terminal_tab_left(&self) -> Option<f32> {
+        self.test_terminal_tab_left.get()
+    }
+
+    /// 拖页签滚动条时把鼠标位移换成新的滚动偏移（由窗口级 [`tab_scroll_drag_listener`] 回调）。
+    fn on_tab_scroll_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((anchor_x, anchor_offset)) = self.tab_drag else {
+            return;
+        };
+        // 在窗口外松开的左键收不到 mouse_up,靠这一步收尾
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.tab_drag = None;
+            cx.notify();
+            return;
+        }
+        let tab_scroll = self.area.read(cx).tab_scroll.clone();
+        let offset = tab_drag_offset(
+            f32::from(tab_scroll.bounds().size.width),
+            f32::from(tab_scroll.max_offset().x),
+            f32::from(anchor_offset),
+            f32::from(event.position.x - anchor_x),
+        );
+        tab_scroll.set_offset(point(px(offset), tab_scroll.offset().y));
+        cx.notify();
+    }
+
+    fn end_tab_scroll_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tab_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+/// 页签滚动条拖拽期间的窗口级鼠标监听（只在拖拽中挂）。
+///
+/// 标题栏只有 32px 高，thumb 贴在最底缘，只挂元素级 `on_mouse_move` 鼠标稍微向下滑出
+/// 标题栏拖动就断了；走捕获相 `window.on_mouse_event`（同 `workspace::edge_drag_listener`），
+/// 跨过正文 / 终端 / 编辑器照样跟手不中断。
+fn tab_scroll_drag_listener(this: gpui::WeakEntity<WorkbenchTabBar>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let moved = this.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase.capture() {
+                    let _ = moved.update(cx, |this, cx| this.on_tab_scroll_drag(event, cx));
+                }
+            });
+            let released = this.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase.capture() && event.button == MouseButton::Left {
+                    let _ = released.update(cx, |this, cx| this.end_tab_scroll_drag(cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+impl Render for WorkbenchTabBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (snapshot, tab_scroll, notice) = {
+            let area = self.area.read(cx);
+            (
+                area.active_snapshot(cx),
+                area.tab_scroll.clone(),
+                area.notice.clone(),
+            )
+        };
+
+        // 尚未打开文件 / diff 页签时，标题栏中段保持整段纯拖拽区。
+        let Some((project_id, active, tabs)) = snapshot.filter(|(_, _, tabs)| !tabs.is_empty())
+        else {
+            self.tabs_hovered = false;
+            self.tab_drag = None;
+            return crate::title_bar::drag_area()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full();
+        };
+
+        // 与正文区中栏/终端区垂直分隔线同色同宽(1px 通高)的竖线：
+        // 中栏展开时精确落在 divider_x 上，与下方竖线上下贯通；中栏收起时紧贴左段拖拽留白。
+        let leading_sep = crate::title_bar::drag_area()
+            .w(px(1.0))
+            .h_full()
+            .flex_none()
+            .bg(ui::border_default());
 
         let terminal_active = active == WorkbenchPage::Terminal;
         let terminal_menu_project = project_id.clone();
@@ -2355,15 +2472,15 @@ impl Render for WorkbenchArea {
         // 挤出视野后要先横向滚回去才点得到。
         let terminal_tab = div()
             .id("workbench-tab-terminal")
+            .relative()
             .h_full()
             .flex_none()
-            .min_w(px(110.0))
+            .min_w(px(TERMINAL_TAB_MIN_W))
             .px(px(12.0))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            // 13 而不是 12:这是「页」的一层,要压得住下面那条终端 tab 栏
             .text_size(ui::font_px(TAB_FONT))
             .when(terminal_active, |el| {
                 el.bg(ui::bg_terminal())
@@ -2378,40 +2495,52 @@ impl Render for WorkbenchArea {
                         a: 0.0,
                         ..ui::accent()
                     })
+                    .hover(|el| {
+                        el.bg(ui::with_alpha(ui::text_muted(), 0.08))
+                            .text_color(ui::text_secondary())
+                    })
             })
-            .child(t("terminalArea", "terminal"))
-            .on_click(cx.listener(|this, _event, window, cx| this.activate_terminal(window, cx)))
+            .child(t("terminalArea", "terminal"));
+        #[cfg(test)]
+        let terminal_tab = {
+            let slot = self.test_terminal_tab_left.clone();
+            terminal_tab.child(
+                gpui::canvas(
+                    move |bounds, _, _| slot.set(Some(f32::from(bounds.origin.x))),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+        };
+        let terminal_tab = terminal_tab
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.area
+                    .update(cx, |area, cx| area.activate_terminal(window, cx));
+            }))
             // 右键菜单:关闭所有页签(文件与 diff)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    let entries = this.terminal_tab_menu(&terminal_menu_project, cx);
+                    let entries = this.area.update(cx, |area, cx| {
+                        area.terminal_tab_menu(&terminal_menu_project, cx)
+                    });
                     menu::show(event.position, entries, window, cx);
                 }),
             );
 
-        // 页签横向滚动区(与终端 tab 栏同一套):页签**不压缩**,溢出即可横向滚。
-        //
-        // 垂直滚轮不必自己映射 —— gpui 只在 `overflow.x == Scroll && overflow.y
-        // != Scroll` 且 `restrict_scroll_to_axis == false`(默认)时把 `delta.y`
-        // 记到 x 上(gpui-0.2.2 `elements/div.rs`)。`track_scroll` 是为了能主动
-        // 把活动页拉进视野。
+        // 页签横向滚动区(与终端 tab 栏同一套):不设 w_full / flex_1,页签少时按内容宽紧缩,
+        // 把多出来的宽度让给右侧拖拽区;溢出时靠 min_w(0) 收缩并横向滚动。
+        // 垂直滚轮由 gpui 自动映射到横向滚动。
         let mut doc_tabs = div()
             .id("workbench-tabs")
-            .size_full()
+            .h_full()
+            .min_w(px(0.0))
             .flex()
             .items_center()
             .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll)
-            // 悬停即出滚动条(下面那道 `tabs_hovered` 判据)。只记一个 bool、
-            // 不回读实体,不碰 cx.listener 内禁止再 update 自身那条铁律。
-            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                if this.tabs_hovered != *hovered {
-                    this.tabs_hovered = *hovered;
-                    cx.notify();
-                }
-            }));
+            .track_scroll(&tab_scroll);
 
         for tab in &tabs {
             let TabSnapshot {
@@ -2448,8 +2577,8 @@ impl Render for WorkbenchArea {
                     )))
                     .h_full()
                     .flex_none()
-                    .min_w(px(120.0))
-                    .max_w(px(220.0))
+                    .min_w(px(DOC_TAB_MIN_W))
+                    .max_w(px(DOC_TAB_MAX_W))
                     .px(px(10.0))
                     .flex()
                     .items_center()
@@ -2458,7 +2587,7 @@ impl Render for WorkbenchArea {
                     .text_size(ui::font_px(TAB_FONT))
                     .when(selected, |el| {
                         // 与文档页容器同色:背景图皮肤下随内容区一起半透明,
-                        // 不透明的 bg_base 会在半透明页签条上凸成一块实色
+                        // 不透明的 bg_base 会在半透明标题栏上凸成一块实色
                         el.bg(ui::bg_document())
                             .text_color(ui::text_primary())
                             .border_t_2()
@@ -2470,6 +2599,10 @@ impl Render for WorkbenchArea {
                             .border_color(gpui::Hsla {
                                 a: 0.0,
                                 ..ui::accent()
+                            })
+                            .hover(|el| {
+                                el.bg(ui::with_alpha(ui::text_muted(), 0.08))
+                                    .text_color(ui::text_secondary())
                             })
                     })
                     .child(icon)
@@ -2515,28 +2648,34 @@ impl Render for WorkbenchArea {
                             .child("×")
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
-                                this.request_close_document(
-                                    close_project.clone(),
-                                    close_key.clone(),
-                                    window,
-                                    cx,
-                                );
+                                this.area.update(cx, |area, cx| {
+                                    area.request_close_document(
+                                        close_project.clone(),
+                                        close_key.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
                             })),
                     )
                     .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.activate_document(&click_project, &tab_key, window, cx)
+                        this.area.update(cx, |area, cx| {
+                            area.activate_document(&click_project, &tab_key, window, cx)
+                        });
                     }))
                     // 中键关闭(浏览器 / IDE 的惯例,松开时关;与 × 同一条路,脏页签照样确认)
                     .on_mouse_up(
                         MouseButton::Middle,
                         cx.listener(move |this, _event: &MouseUpEvent, window, cx| {
                             cx.stop_propagation();
-                            this.request_close_document(
-                                middle_project.clone(),
-                                middle_key.clone(),
-                                window,
-                                cx,
-                            );
+                            this.area.update(cx, |area, cx| {
+                                area.request_close_document(
+                                    middle_project.clone(),
+                                    middle_key.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
                         }),
                     )
                     // 页签右键菜单:关闭 / 关闭其他 / 关闭右边 / 关闭左边。
@@ -2545,7 +2684,9 @@ impl Render for WorkbenchArea {
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            let entries = this.document_tab_menu(&menu_project, &menu_key, cx);
+                            let entries = this.area.update(cx, |area, cx| {
+                                area.document_tab_menu(&menu_project, &menu_key, cx)
+                            });
                             menu::show(event.position, entries, window, cx);
                         }),
                     ),
@@ -2554,120 +2695,106 @@ impl Render for WorkbenchArea {
 
         // 横向滚动条:悬停(或正在拖)且**真溢出**时才画。几何全部来自上一帧量的
         // `bounds`/`max_offset`(首帧为零 → 不画,下一帧补上)。
-        //
-        // 自绘而不用 `gpui_component::scroll::Scrollbar`:那颗的 thumb 粗细与内衬
-        // 是 crate 内部常量(8px thumb + 上下各 4px = 16px 高的一整条带,还自带
-        // 轨道底色),压在 34px 高的页签条上占掉半层。这里只要一根细 thumb。
         let dragging = self.tab_drag.is_some();
         let thumb = (self.tabs_hovered || dragging)
             .then(|| {
                 tab_thumb_geometry(
-                    f32::from(self.tab_scroll.bounds().size.width),
-                    f32::from(self.tab_scroll.max_offset().x),
-                    f32::from(self.tab_scroll.offset().x),
+                    f32::from(tab_scroll.bounds().size.width),
+                    f32::from(tab_scroll.max_offset().x),
+                    f32::from(tab_scroll.offset().x),
                 )
             })
             .flatten();
-        let tab_bar = div()
-            .h(px(TAB_BAR_H))
-            .flex_none()
+
+        let notice_el = notice
+            .filter(|(notice_project, _)| *notice_project == project_id)
+            .map(|(_, text)| {
+                div()
+                    .flex_none()
+                    .max_w(px(280.0))
+                    .px(px(10.0))
+                    .truncate()
+                    .text_size(ui::font_px(12.0))
+                    .text_color(ui::text_muted())
+                    .child(text)
+            });
+
+        // 悬停判定挂在外壳 `workbench-tabs-wrap` 上：鼠标移到 thumb 上时依然保持悬停，不闪烁。
+        let doc_tabs_wrap = div()
+            .id("workbench-tabs-wrap")
+            .relative()
+            .min_w(px(0.0))
+            .h_full()
             .flex()
             .items_center()
-            .bg(ui::bg_elevated())
-            .border_b_1()
-            .border_color(ui::border_subtle())
-            .child(terminal_tab)
-            .child(
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if this.tabs_hovered != *hovered {
+                    this.tabs_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(doc_tabs)
+            .children(thumb.map(|(width, left)| {
+                // 外层是拖拽热区(10px),可见的那根只有 3px —— 直接给
+                // thumb 3px 高会难以按中。热区透明,不挡页签的点击:
+                // 它只贴在底缘,页签的文字与关闭按钮都在其上方。
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .child(doc_tabs)
-                    .children(thumb.map(|(width, left)| {
-                        // 外层是拖拽热区(10px),可见的那根只有 4px —— 直接给
-                        // thumb 4px 高会难以按中。热区透明,不挡页签的点击:
-                        // 它只贴在底缘,页签的文字与关闭按钮都在其上方。
+                    .id("workbench-tabs-thumb")
+                    .absolute()
+                    .bottom_0()
+                    .left(px(left))
+                    .w(px(width))
+                    .h(px(TAB_THUMB_HIT_HEIGHT))
+                    .flex()
+                    .items_end()
+                    .pb(px(1.5))
+                    .cursor_pointer()
+                    .child(
                         div()
-                            .id("workbench-tabs-thumb")
-                            .absolute()
-                            .bottom_0()
-                            .left(px(left))
-                            .w(px(width))
-                            .h(px(TAB_THUMB_HIT_HEIGHT))
-                            .flex()
-                            .items_end()
-                            .pb(px(2.0))
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(TAB_THUMB_HEIGHT))
-                                    .rounded(px(TAB_THUMB_HEIGHT / 2.0))
-                                    .bg(ui::with_alpha(
-                                        ui::text_muted(),
-                                        if dragging {
-                                            TAB_THUMB_ALPHA_DRAG
-                                        } else {
-                                            TAB_THUMB_ALPHA
-                                        },
-                                    )),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.tab_drag =
-                                        Some((event.position.x, this.tab_scroll.offset().x));
-                                    cx.notify();
-                                }),
-                            )
-                    })),
-            )
-            // 就地提示(重开时已关闭的文件都不在了):贴在页签条右端,几秒后自己收
-            .children(
-                self.notice
-                    .as_ref()
-                    .filter(|(notice_project, _)| *notice_project == project_id)
-                    .map(|(_, text)| {
-                        div()
-                            .flex_none()
-                            .max_w(px(360.0))
-                            .px(px(12.0))
-                            .truncate()
-                            .text_size(ui::font_px(12.0))
-                            .text_color(ui::text_muted())
-                            .child(text.clone())
-                    }),
-            );
-
-        let body = match &active {
-            WorkbenchPage::Terminal => self.terminal_area.clone().into_any_element(),
-            WorkbenchPage::Tab(key) => tabs
-                .iter()
-                .find(|tab| &tab.key == key)
-                .map(|tab| tab.content.view())
-                .unwrap_or_else(|| self.terminal_area.clone().into_any_element()),
-        };
+                            .w_full()
+                            .h(px(TAB_THUMB_HEIGHT))
+                            .rounded(px(TAB_THUMB_HEIGHT / 2.0))
+                            .bg(ui::with_alpha(
+                                ui::text_muted(),
+                                if dragging {
+                                    TAB_THUMB_ALPHA_DRAG
+                                } else {
+                                    TAB_THUMB_ALPHA
+                                },
+                            )),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            let offset_x = this.area.read(cx).tab_scroll.offset().x;
+                            this.tab_drag = Some((event.position.x, offset_x));
+                            cx.notify();
+                        }),
+                    )
+            }));
 
         div()
-            .size_full()
-            .flex()
-            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
             .overflow_hidden()
-            // 页签滚动条的拖拽在**根容器**上收尾:thumb 只有几像素高,鼠标一抖
-            // 就滑出去了,监听挂在它身上会拖两下断一次(理由见 on_tab_scroll_drag)
-            .on_mouse_move(cx.listener(Self::on_tab_scroll_drag))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    if this.tab_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
+            .flex()
+            .items_center()
+            .when(dragging, |el| {
+                el.child(tab_scroll_drag_listener(cx.weak_entity()))
+            })
+            .child(leading_sep)
+            .child(terminal_tab)
+            .child(doc_tabs_wrap)
+            .children(notice_el)
+            // 右侧剩余留白继续作为标题栏拖拽区（页签溢出时保底留出最小抓手宽）
+            .child(
+                crate::title_bar::drag_area()
+                    .flex_1()
+                    .min_w(px(TITLEBAR_DRAG_MIN_W))
+                    .h_full(),
             )
-            .child(tab_bar)
-            .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
     }
 }
 
@@ -2675,17 +2802,18 @@ impl Render for WorkbenchArea {
 /// 内容刚好填满时 `max_offset` 常残一丝亚像素，按 0 判会让滚动条无谓地闪出来。
 const SCROLLBAR_EPSILON: f32 = 0.5;
 
-/// 工作台页签条的高度 = 左栏「项目」标题行的高度(`ui::PANEL_HEADER_H`):
-/// 两者并排在同一水平线上,不一样高时底边线在分栏处会断成两截。
-///
-/// 这一层是「页」(终端页 / 各个文档页),它下面还叠着终端自己的叶子 tab 栏;
-/// 层级靠字号(13 对 12)与形态(顶线页签对圆角胶囊)拉开,不靠高度。
-const TAB_BAR_H: f32 = ui::PANEL_HEADER_H;
-/// 工作台页签的字号。比叶子 tab 栏的 12 大一档,理由同 [`TAB_BAR_H`]。
-const TAB_FONT: f32 = 13.0;
+/// 标题栏中段工作区页签的字号：与标题栏品牌文字、项目切换胶囊同档（12px）。
+const TAB_FONT: f32 = 12.0;
+/// 常驻「终端」页签最小宽度（中英文都舒展，又为标题栏里的文档页签与拖拽区留空间）。
+const TERMINAL_TAB_MIN_W: f32 = 80.0;
+/// 文档 / diff 页签宽度范围。
+const DOC_TAB_MIN_W: f32 = 110.0;
+const DOC_TAB_MAX_W: f32 = 210.0;
+/// 页签溢出时标题栏右侧至少保留的窗口拖拽抓手宽度。
+const TITLEBAR_DRAG_MIN_W: f32 = 36.0;
 
-/// 可见 thumb 的粗细。页签条统共 36px 高，再粗就压掉一层。
-const TAB_THUMB_HEIGHT: f32 = 4.0;
+/// 可见 thumb 的粗细。标题栏统共 32px 高，细条不压页签文字。
+const TAB_THUMB_HEIGHT: f32 = 3.0;
 /// thumb 的拖拽热区高度（外层透明壳）。4px 的可见条太难按中。
 const TAB_THUMB_HIT_HEIGHT: f32 = 10.0;
 /// thumb 再短也要够得着。
@@ -3180,5 +3308,340 @@ mod tests {
             assert_eq!(recent.len(), 3, "只差大小写与分隔符的是同一个文件");
             assert_eq!(recent[0], PathBuf::from(r"\P\A.RS"));
         }
+    }
+
+    /// 页签条上移进标题栏后的端到端布局验证：
+    /// 1. 打开文件页签再切回终端页，底部终端区与终端 tab chip 的窗口坐标一像素不变；
+    /// 2. 文档页签渲染在标题栏高度范围（0..title_bar::HEIGHT）内；
+    /// 3. 单个页签时不溢出；大量页签时滚动区自动收缩并横向溢出，右侧仍保留拖拽抓手与窗口控制键空间。
+    #[gpui::test]
+    fn 页签条移入标题栏后底部终端tab位置不变且溢出可滚(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "mini-term-titlebar-tabs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root_dir);
+        let root_str = root_dir.to_string_lossy().into_owned();
+
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new("p1", "mini-term", &root_str)],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+
+        let pane = crate::tree::PaneState::new("pwsh");
+        let pane_id = pane.id.clone();
+        store.update(cx, |store, cx| {
+            store.set_test_layout("p1", crate::tree::SplitNode::leaf(pane), cx);
+        });
+
+        let terminal_area = cx.new(|cx| TerminalArea::new(store.clone(), cx));
+        let workbench_area =
+            cx.new(|cx| WorkbenchArea::new(store.clone(), terminal_area.clone(), cx));
+        cx.update(|cx| install(workbench_area.clone(), cx));
+        let workbench_tab_bar = cx.new(|cx| WorkbenchTabBar::new(workbench_area.clone(), cx));
+        let title_bar =
+            cx.new(|cx| crate::title_bar::TitleBar::new(store.clone(), workbench_tab_bar.clone(), cx));
+
+        struct Shell {
+            title_bar: Entity<crate::title_bar::TitleBar>,
+            workbench_area: Entity<WorkbenchArea>,
+        }
+        impl Render for Shell {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.title_bar.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(self.workbench_area.clone()),
+                    )
+            }
+        }
+
+        let (shell_view, visual_cx) = cx.add_window_view(|_, _| Shell {
+            title_bar: title_bar.clone(),
+            workbench_area: workbench_area.clone(),
+        });
+        let _ = &shell_view;
+        // 首帧量出 TerminalArea 尺寸，下一帧铺开叶子与终端 tab 栏
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| {
+            window.refresh();
+            let _ = cx;
+        });
+        visual_cx.run_until_parked();
+
+        let (before_origin, before_size) =
+            terminal_area.read_with(&*visual_cx, |area, _| area.test_area_bounds());
+        let before_tab = terminal_area
+            .read_with(&*visual_cx, |area, _| area.test_tab_rect(&pane_id))
+            .expect("打开文件前应已量到终端 tab 矩形");
+        assert_eq!(
+            before_origin.y,
+            px(crate::title_bar::HEIGHT),
+            "终端区顶边应紧贴标题栏下缘"
+        );
+        assert!(
+            before_tab.origin.y >= px(crate::title_bar::HEIGHT),
+            "终端 tab 应位于标题栏下方"
+        );
+
+        let open_file = |name: &str, visual_cx: &mut gpui::VisualTestContext| {
+            let path = root_dir.join(name);
+            let _ = std::fs::write(&path, "hello\n");
+            let source = DocumentSource::Local {
+                project_id: "p1".into(),
+                project_root: root_dir.clone(),
+                path,
+            };
+            visual_cx.update(|window, cx| {
+                workbench_area.update(cx, |area, cx| {
+                    area.open_document(source, None, false, window, cx)
+                });
+            });
+            visual_cx.run_until_parked();
+        };
+
+        // 1. 打开单个文件页签，再切回终端页：底部终端区与终端 tab 位置不变
+        open_file("scheduled_tasks.log", visual_cx);
+        visual_cx.update(|window, cx| {
+            workbench_area.update(cx, |area, cx| area.activate_terminal(window, cx));
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, _| window.refresh());
+        visual_cx.run_until_parked();
+
+        let (after_origin, after_size) =
+            terminal_area.read_with(&*visual_cx, |area, _| area.test_area_bounds());
+        let after_tab = terminal_area
+            .read_with(&*visual_cx, |area, _| area.test_tab_rect(&pane_id))
+            .expect("打开文件并切回终端后应仍量到终端 tab 矩形");
+        assert_eq!(after_origin, before_origin, "终端区原点不能被文件页签下推");
+        assert_eq!(after_size, before_size, "终端区尺寸不能因文件页签改变");
+        assert_eq!(after_tab, before_tab, "底部终端 tab 位置必须保持不变");
+
+        // 2. 文档页签确实画在标题栏高度内，单个页签时不溢出
+        let (scroll_bounds, max_offset) = workbench_area.read_with(&*visual_cx, |area, _| {
+            (area.tab_scroll.bounds(), area.tab_scroll.max_offset())
+        });
+        assert!(
+            scroll_bounds.origin.y < px(crate::title_bar::HEIGHT)
+                && scroll_bounds.bottom() <= px(crate::title_bar::HEIGHT),
+            "文档页签应位于标题栏内: {scroll_bounds:?}"
+        );
+        assert!(scroll_bounds.size.width > px(0.0), "文档页签区应有非零宽度");
+        assert!(
+            f32::from(max_offset.x) <= SCROLLBAR_EPSILON,
+            "单个文件页签不应触发横向溢出: max_offset={max_offset:?}"
+        );
+
+        // 3. 打开大量文件页签：文档滚动区收缩并溢出，右侧仍保留拖拽抓手与窗口控制键空间
+        for i in 0..16 {
+            open_file(&format!("long_document_name_{i:02}.rs"), visual_cx);
+        }
+        visual_cx.update(|window, _| window.refresh());
+        visual_cx.run_until_parked();
+
+        let viewport_w = visual_cx.update(|window, _| window.viewport_size().width);
+        let (overflow_bounds, overflow_max) = workbench_area.read_with(&*visual_cx, |area, _| {
+            (area.tab_scroll.bounds(), area.tab_scroll.max_offset())
+        });
+        assert!(
+            overflow_bounds.size.width > px(0.0),
+            "溢出时文档页签区仍保持正宽度"
+        );
+        assert!(
+            f32::from(overflow_max.x) > SCROLLBAR_EPSILON,
+            "大量文件页签应触发横向滚动溢出: max_offset={overflow_max:?}, bounds={overflow_bounds:?}"
+        );
+        // 右侧窗口三键（非 macOS：3 × 46px）+ 最小拖拽抓手必须留在视口内
+        let right_reserve = if cfg!(target_os = "macos") {
+            TITLEBAR_DRAG_MIN_W
+        } else {
+            TITLEBAR_DRAG_MIN_W + 3.0 * 46.0
+        };
+        assert!(
+            overflow_bounds.right() + px(right_reserve) <= viewport_w + px(1.0),
+            "页签溢出不应挤占右侧拖拽区与窗口三键: right={:?}, reserve={right_reserve}, viewport_w={viewport_w:?}",
+            overflow_bounds.right()
+        );
+
+        // 4. 关光所有文件页签后清理悬停态且终端位置仍不变
+        workbench_tab_bar.update(visual_cx, |bar, _| {
+            bar.tabs_hovered = true;
+        });
+        visual_cx.update(|window, cx| {
+            workbench_area.update(cx, |area, cx| {
+                area.request_close_all("p1".into(), window, cx)
+            });
+        });
+        visual_cx.run_until_parked();
+        let (hovered, dragging) = workbench_tab_bar.read_with(&*visual_cx, |bar, _| {
+            (bar.tabs_hovered, bar.tab_drag.is_some())
+        });
+        assert!(!hovered && !dragging, "无页签时应清理悬停与滚动拖拽残留态");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    /// 回归测试：标题栏里的「终端」页签左缘与正文区中栏/终端区垂直分隔线精确对齐，
+    /// 拖拽改宽即时跟随、长项目名自动收缩胶囊不顶偏、中栏收起时自然贴在胶囊右侧。
+    #[gpui::test]
+    fn 标题栏终端页签左缘与中栏分隔线精确对齐(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "mini-term-titlebar-align-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root_dir);
+        let root_str = root_dir.to_string_lossy().into_owned();
+
+        // 故意用超长项目名，验证胶囊会在中栏较窄时收缩截断而不顶偏「终端」页签
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new(
+                "p1",
+                "very-long-workspace-project-name-for-alignment-check",
+                &root_str,
+            )],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+
+        let terminal_area = cx.new(|cx| TerminalArea::new(store.clone(), cx));
+        let workbench_area =
+            cx.new(|cx| WorkbenchArea::new(store.clone(), terminal_area.clone(), cx));
+        cx.update(|cx| install(workbench_area.clone(), cx));
+        let workbench_tab_bar = cx.new(|cx| WorkbenchTabBar::new(workbench_area.clone(), cx));
+        let title_bar = cx.new(|cx| {
+            crate::title_bar::TitleBar::new(store.clone(), workbench_tab_bar.clone(), cx)
+        });
+
+        struct AlignShell {
+            title_bar: Entity<crate::title_bar::TitleBar>,
+            workbench_area: Entity<WorkbenchArea>,
+        }
+        impl Render for AlignShell {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.title_bar.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(self.workbench_area.clone()),
+                    )
+            }
+        }
+
+        let (_shell_view, visual_cx) = cx.add_window_view(|_, _| AlignShell {
+            title_bar: title_bar.clone(),
+            workbench_area: workbench_area.clone(),
+        });
+        visual_cx.run_until_parked();
+
+        // 打开一个文件页签使标题栏页签条展开
+        let path = root_dir.join("main.rs");
+        let _ = std::fs::write(&path, "fn main() {}\n");
+        let source = DocumentSource::Local {
+            project_id: "p1".into(),
+            project_root: root_dir.clone(),
+            path,
+        };
+        visual_cx.update(|window, cx| {
+            workbench_area.update(cx, |area, cx| {
+                area.open_document(source, None, false, window, cx)
+            });
+        });
+        visual_cx.run_until_parked();
+
+        // 1. 常规宽中栏：divider_x = 380 → 1px 竖线占 x=380，「终端」左缘落在 x=381
+        title_bar.update(visual_cx, |bar, cx| {
+            bar.set_workbench_divider_x(Some(380.0), cx);
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, _| window.refresh());
+        visual_cx.run_until_parked();
+        let left_380 = workbench_tab_bar
+            .read_with(&*visual_cx, |bar, _| bar.test_terminal_tab_left())
+            .expect("应量到终端页签左缘");
+        assert!(
+            (left_380 - 381.0).abs() <= 0.5,
+            "divider_x=380 时终端页签左缘应为 381.0，实际 {left_380}"
+        );
+
+        // 2. 拖拽拉宽中栏：divider_x = 460 → 「终端」即时跟到 x=461
+        title_bar.update(visual_cx, |bar, cx| {
+            bar.set_workbench_divider_x(Some(460.0), cx);
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, _| window.refresh());
+        visual_cx.run_until_parked();
+        let left_460 = workbench_tab_bar
+            .read_with(&*visual_cx, |bar, _| bar.test_terminal_tab_left())
+            .expect("应量到终端页签左缘");
+        assert!(
+            (left_460 - 461.0).abs() <= 0.5,
+            "divider_x=460 时终端页签左缘应为 461.0，实际 {left_460}"
+        );
+
+        // 3. 长项目名 + 较窄中栏：divider_x = 304（小于品牌 + 220px 满宽胶囊），胶囊应自动收缩，
+        //    「终端」仍精确对齐到 x=305
+        title_bar.update(visual_cx, |bar, cx| {
+            bar.set_workbench_divider_x(Some(304.0), cx);
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, _| window.refresh());
+        visual_cx.run_until_parked();
+        let left_304 = workbench_tab_bar
+            .read_with(&*visual_cx, |bar, _| bar.test_terminal_tab_left())
+            .expect("应量到终端页签左缘");
+        assert!(
+            (left_304 - 305.0).abs() <= 0.5,
+            "长项目名下 divider_x=304 时终端页签左缘应仍为 305.0，实际 {left_304}"
+        );
+
+        // 4. 中栏收起：divider_x = None → 胶囊恢复自然宽度，「终端」自然排在胶囊右侧
+        title_bar.update(visual_cx, |bar, cx| {
+            bar.set_workbench_divider_x(None, cx);
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, _| window.refresh());
+        visual_cx.run_until_parked();
+        let left_collapsed = workbench_tab_bar
+            .read_with(&*visual_cx, |bar, _| bar.test_terminal_tab_left())
+            .expect("应量到终端页签左缘");
+        assert!(
+            left_collapsed > left_304,
+            "中栏收起后超长项目名胶囊应恢复自然宽（不再被 304 挤压）: collapsed={left_collapsed}, narrow={left_304}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

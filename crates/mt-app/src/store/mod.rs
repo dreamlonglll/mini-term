@@ -390,6 +390,21 @@ impl AppStore {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_layout(
+        &mut self,
+        project_id: &str,
+        layout: crate::tree::SplitNode,
+        cx: &mut Context<Self>,
+    ) {
+        use self::events::StoreChanged as _;
+        let panel = crate::tree::ProjectPanel::new(layout);
+        let state = self.project_states.entry(project_id.to_string()).or_default();
+        state.active_panel_id = Some(panel.id.clone());
+        state.panels = vec![panel];
+        cx.changed(StoreEvent::LayoutChanged);
+    }
+
     // === 全局取用 ===
 
     pub fn set_global(store: Entity<AppStore>, cx: &mut App) {

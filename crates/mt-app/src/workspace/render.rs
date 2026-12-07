@@ -879,6 +879,28 @@ impl Render for Workspace {
         let middle_target_w = middle_target_width(columns[0], viewport_w);
         let (middle_in_layout, middle_content, middle_track, occupied_middle_w) =
             self.render_middle_column(&middle, middle_target_w, middle_visible, window, cx);
+        // 同步正文区「中栏 / 终端区」垂直分隔线的窗口 x 坐标给标题栏，让标题栏里的
+        // 「终端」页签左缘与下方竖线对齐（动画逐帧同步，拖拽分栏由下方 on_resize 实时推送）。
+        let workbench_divider_x = if middle_track.is_some() {
+            Some(activity_bar::WIDTH + (occupied_middle_w - 1.0).max(0.0))
+        } else if middle_in_layout {
+            let live_middle_w = self
+                .columns_state
+                .read(cx)
+                .sizes()
+                .first()
+                .copied()
+                .map(f32::from)
+                .filter(|w| *w >= MIDDLE_MIN_WIDTH - 1.0)
+                .unwrap_or(middle_target_w);
+            Some(activity_bar::WIDTH + live_middle_w)
+        } else {
+            None
+        };
+        self.title_bar.update(cx, |bar, cx| {
+            bar.set_workbench_divider_x(workbench_divider_x, cx);
+        });
+        let title_bar_for_columns = self.title_bar.clone();
         let doc_panel_width = viewport_w - activity_bar::WIDTH - occupied_middle_w;
         let squeeze = drawer_squeeze(
             terminal_page_active,
@@ -965,6 +987,12 @@ impl Render for Workspace {
                     // layoutSizes 恒为两项 —— 磁盘格式与装机版共用,不许长出第三项
                     store.set_layout_sizes(columns, cx);
                 });
+                if middle_in_layout && let Some(w) = sizes.first() {
+                    let divider_x = activity_bar::WIDTH + *w as f32;
+                    title_bar_for_columns.update(cx, |bar, cx| {
+                        bar.set_workbench_divider_x(Some(divider_x), cx);
+                    });
+                }
             });
 
         let toggle_strip =

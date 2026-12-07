@@ -1,11 +1,14 @@
 //! 自绘标题栏(对应 `src/components/TitleBar.tsx`,审计缺口 #20)。
 //!
 //! ```text
-//! ┌─ 32px ─────────────────────────────────────────────────────────────────┐
-//! │ [mac 交通灯占位] logo Mini-Term v0.13.1 │ ●项目名 ▾ │    拖拽   │ ─ □ ✕ │
-//! │ └──────── Drag ────────┘                 胶囊      └─Drag─┘  └Min/Max/Close┘
-//! └────────────────────────────────────────────────────────────────────────┘
+//! ┌─ 32px ───────────────────────────────────────────────────────────────────────────┐
+//! │ [mac 交通灯占位] logo Mini-Term v0.13.1 │ ●项目名 ▾ │ [终端][文件×…]  拖拽 │ ─ □ ✕ │
+//! │ └──────── Drag ────────┘                 胶囊       └─WorkbenchTabBar─┘  └Min/Max/Close┘
+//! └──────────────────────────────────────────────────────────────────────────────────┘
 //! ```
+//!
+//! 中段由 [`crate::workbench_area::WorkbenchTabBar`] 承载:没有打开文件 / diff 页签时
+//! 退化为整段 `Drag` 留白;有页签时左侧为常驻「终端」与文档页签、右侧留白继续挂 `Drag`。
 //!
 //! 胶囊右边原本还有一颗**全局 AI 状态灯**(所有项目取最紧急的一档,点它跳到
 //! 「下一件该我做的事」)。2026-09-04 按用户要求撤掉 —— 胶囊自己左侧那颗点已经
@@ -90,6 +93,20 @@ const BUTTON_WIDTH: f32 = 46.0;
 /// 关闭键 hover 的**Windows 系统红**。原版就是写死的 `#c42b1c` 字面量而不是
 /// CSS 变量 —— 它不属于配色主题,换主题包也不该变。
 const CLOSE_HOVER_BG: (u8, u8, u8) = (0xc4, 0x2b, 0x1c);
+
+/// 品牌段首帧测量前的估算宽（logo + `Mini-Term` + 版本号 + 内边距）。
+const BRAND_FALLBACK_W: f32 = 176.0;
+/// 项目切换胶囊前的分隔线与间距（`mx(4) + w(1) + mx(4) + gap(6)`）。
+const SWITCHER_SEP_W: f32 = 15.0;
+/// 对齐中栏竖线时，项目切换胶囊保底可读宽度（点 + 截断项目名 + 箭头）。
+const SWITCHER_MIN_W: f32 = 64.0;
+/// 项目切换胶囊与工作区页签条左缘竖线之间的最小拖拽留白。
+const LEFT_TRAILING_GAP: f32 = 8.0;
+/// 中栏收起（无竖线可对齐）时，胶囊与工作区页签条之间的拖拽留白。
+const COLLAPSED_TRAILING_GAP: f32 = 10.0;
+/// 为中段工作区页签条保留的最低安全宽度（1px 竖线 + 80px 终端页签 + 36px 拖拽抓手），
+/// 防止极端窄窗下把右侧三键挤出视口。
+const MIN_WORKBENCH_TAB_BAR_W: f32 = 117.0;
 
 // ─── 图形 ────────────────────────────────────────────────────
 //
@@ -325,6 +342,39 @@ pub fn merge_switcher_entries(
     out
 }
 
+/// 标题栏左段（交通灯 + 品牌 + 项目胶囊保底宽 + 尾部最小留白）的最小安全宽度。
+fn left_zone_min_width(is_mac: bool, brand_width: Option<f32>, has_active_project: bool) -> f32 {
+    let mac_w = if is_mac { MAC_TRAFFIC_LIGHT_WIDTH } else { 0.0 };
+    let brand_w = brand_width.unwrap_or(BRAND_FALLBACK_W);
+    let switcher_w = if has_active_project {
+        SWITCHER_SEP_W + SWITCHER_MIN_W
+    } else {
+        0.0
+    };
+    mac_w + brand_w + switcher_w + LEFT_TRAILING_GAP
+}
+
+/// 标题栏左段在工作区页签条展开时的目标对齐宽度。
+///
+/// - 返回 `Some(w)`：左段定宽为 `w`，使 `WorkbenchTabBar` 左侧 1px 竖线与正文区
+///   「中栏 / 终端区」垂直分隔线精确对齐；同时按 `left_min_w` 兜底不压坏品牌与胶囊，
+///   按 `viewport_w - controls_w - MIN_WORKBENCH_TAB_BAR_W` 封顶不挤掉窗口三键。
+/// - 返回 `None`：无文档页签、或中栏已收起没有垂直分隔线可对齐，左段保持自然宽度。
+fn aligned_left_width(
+    has_workbench_tabs: bool,
+    workbench_divider_x: Option<f32>,
+    left_min_w: f32,
+    viewport_w: f32,
+    controls_w: f32,
+) -> Option<f32> {
+    if !has_workbench_tabs {
+        return None;
+    }
+    let divider_x = workbench_divider_x?;
+    let max_left = (viewport_w - controls_w - MIN_WORKBENCH_TAB_BAR_W).max(left_min_w);
+    Some(divider_x.clamp(left_min_w, max_left))
+}
+
 /// 0.8s 一轮的「呼吸」进度:`0 → 1 → 0` 的三角波再抹平成 ease-in-out。
 ///
 /// 对应 `styles.css` 的 `@keyframes alertBlink`
@@ -536,7 +586,7 @@ pub fn request_close_window(window: &mut Window, cx: &mut App) {
 /// (`gpui-pre-windows-0.3.5/src/events.rs:1078-1083`),停了就
 /// 不交 `DefWindowProc`,窗口拖不动、双击也不再最大化。选区层是 `Root` 的首个
 /// 子元素,冒泡相最后跑,看得到这里立的标记。
-fn drag_area() -> Div {
+pub(crate) fn drag_area() -> Div {
     div()
         .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -600,6 +650,14 @@ enum Control {
 
 pub struct TitleBar {
     store: Entity<AppStore>,
+    /// 中段工作区页签条(无文档页签时退化为整段拖拽区,有页签时承载页签 + 右侧拖拽区)。
+    workbench_tab_bar: Entity<crate::workbench_area::WorkbenchTabBar>,
+    /// 当前活动项目是否至少打开了一个文件 / diff 页签（仅 0 ↔ ≥1 翻转时唤醒标题栏重排）。
+    has_workbench_tabs: bool,
+    /// 正文区「中栏 / 终端区」垂直分隔线的窗口 x 坐标；中栏收起（无分隔线可对齐）时为 `None`。
+    workbench_divider_x: Option<f32>,
+    /// 品牌段实测宽度（供窄中栏下限兜底，避免品牌段被压坏）。
+    brand_width: Option<f32>,
     /// 项目切换胶囊的下拉是否展开。
     switcher_open: bool,
     /// 下拉的开合动画(从胶囊水平中心往下长,收起反向播完才卸;原点由胶囊上的探针报)。
@@ -615,21 +673,66 @@ pub struct TitleBar {
 }
 
 impl TitleBar {
-    pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<AppStore>,
+        workbench_tab_bar: Entity<crate::workbench_area::WorkbenchTabBar>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.subscribe(&store, |_, _, event: &crate::store::StoreEvent, cx| {
             if event.touches_title_bar() {
                 cx.notify();
             }
         })
         .detach();
+        let workbench_area = workbench_tab_bar.read(cx).area().clone();
+        let has_workbench_tabs = workbench_area.read(cx).has_active_tabs(cx);
+        cx.observe(&workbench_area, |this, area, cx| {
+            let has_tabs = area.read(cx).has_active_tabs(cx);
+            if this.has_workbench_tabs != has_tabs {
+                this.has_workbench_tabs = has_tabs;
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             store,
+            workbench_tab_bar,
+            has_workbench_tabs,
+            workbench_divider_x: None,
+            brand_width: None,
             switcher_open: false,
             switcher_reveal: RevealState::new(),
             focus: cx.focus_handle(),
             prev_focus: None,
             hovered_control: None,
         }
+    }
+
+    /// 同步正文区「中栏 / 终端区」垂直分隔线的窗口 x 坐标（由 `Workspace` 在渲染、中栏开合动画
+    /// 与拖拽 `h_resizable` 回调里推送）。值真变了才 notify，稳态零重绘。
+    pub fn set_workbench_divider_x(&mut self, x: Option<f32>, cx: &mut Context<Self>) {
+        let changed = match (self.workbench_divider_x, x) {
+            (Some(a), Some(b)) => (a - b).abs() > 0.25,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.workbench_divider_x = x;
+            cx.notify();
+        }
+    }
+
+    fn note_brand_width(&mut self, width: f32) -> bool {
+        if width <= 0.0 {
+            return false;
+        }
+        let changed = self
+            .brand_width
+            .is_none_or(|prev| (prev - width).abs() > 0.5);
+        if changed {
+            self.brand_width = Some(width);
+        }
+        changed
     }
 
     fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -736,7 +839,10 @@ impl TitleBar {
             .flex()
             .items_center()
             .gap(px(6.0))
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
             .max_w(px(220.0))
+            .overflow_hidden()
             .h(px(22.0))
             .pl(px(8.0))
             .pr(px(6.0))
@@ -771,6 +877,7 @@ impl TitleBar {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .overflow_hidden()
                     .child(div().truncate().child(project_name)),
             )
@@ -784,7 +891,13 @@ impl TitleBar {
                 ),
             );
 
-        let mut container = div().relative().flex_none().child(button);
+        let mut container = div()
+            .relative()
+            .flex()
+            .items_center()
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
+            .child(button);
         // 遮罩只在开着时挂:收起那几帧不吞点击
         if open {
             container = container.child(self.switcher_backdrop(window, cx));
@@ -1014,45 +1127,63 @@ impl Render for TitleBar {
         // Windows 上挂了会与系统动作**双双触发**(见模块注释)
         let click_fallback = cfg!(target_os = "linux");
 
-        div()
-            .w_full()
-            .h(px(HEIGHT))
+        // 切项目时当前项目的页签有无可能瞬变，render 里再核一次保证同帧准确
+        let has_workbench_tabs = self.workbench_tab_bar.read(cx).has_active_tabs(cx);
+        self.has_workbench_tabs = has_workbench_tabs;
+        let left_min_w = left_zone_min_width(is_mac, self.brand_width, active_project.is_some());
+        let controls_w = if is_mac { 0.0 } else { BUTTON_WIDTH * 3.0 };
+        let viewport_w = f32::from(window.viewport_size().width);
+        let aligned_left = aligned_left_width(
+            has_workbench_tabs,
+            self.workbench_divider_x,
+            left_min_w,
+            viewport_w,
+            controls_w,
+        );
+
+        // 品牌段 —— 拖拽区之一。⚠️ 挂了 Drag 之后里面不能再放可点元素（anchor_probe 无 hitbox）
+        let brand = drag_area()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .pl(px(12.0))
+            .pr(px(6.0))
+            .flex_none()
+            .child(anchor_probe(cx.entity(), |this: &mut Self, bounds| {
+                this.note_brand_width(f32::from(bounds.size.width))
+            }))
+            .child(VectorIcon::new(ICON_LOGO, px(14.0)).ink(ui::text_muted()))
+            .child(
+                div()
+                    .text_size(ui::font_px(12.0))
+                    .text_color(ui::text_secondary())
+                    .child("Mini-Term"),
+            )
+            .child(
+                div()
+                    .text_size(ui::font_px(11.0))
+                    .text_color(ui::text_muted())
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            );
+
+        let mut left_zone = div()
+            .h_full()
             .flex_none()
             .flex()
-            .bg(ui::bg_surface())
-            .border_b_1()
-            .border_color(ui::border_subtle())
+            .items_center()
             // macOS 把左上角让给系统交通灯
-            .when(is_mac, |el| el.child(div().w(px(MAC_TRAFFIC_LIGHT_WIDTH)).flex_none()))
-            // 品牌段 —— 拖拽区之一。⚠️ 挂了 Drag 之后里面不能再放可点元素
-            .child(
-                drag_area()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .pl(px(12.0))
-                    .pr(px(6.0))
-                    .flex_none()
-                    .child(VectorIcon::new(ICON_LOGO, px(14.0)).ink(ui::text_muted()))
-                    .child(
-                        div()
-                            .text_size(ui::font_px(12.0))
-                            .text_color(ui::text_secondary())
-                            .child("Mini-Term"),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui::font_px(11.0))
-                            .text_color(ui::text_muted())
-                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                    ),
-            )
+            .when(is_mac, |el| {
+                el.child(div().w(px(MAC_TRAFFIC_LIGHT_WIDTH)).flex_none())
+            })
+            .child(brand)
             // 项目切换胶囊。**没有项目时整块(含竖分隔线)都不渲染**
             .children(active_project.map(|name| {
                 div()
                     .flex()
                     .items_center()
-                    .flex_none()
+                    .min_w(px(0.0))
+                    .flex_shrink(1.0)
                     // 原版这几件同在品牌容器的 `gap-1.5` 里,分隔线自己再带 `mx-1`
                     // —— 两侧各 10px。拆成两段之后靠 `gap` + `mx` 还原同一间距。
                     .gap(px(6.0))
@@ -1073,9 +1204,38 @@ impl Render for TitleBar {
                         window,
                         cx,
                     ))
-            }))
-            // 中段留白 —— 主要的拖拽区
-            .child(drag_area().flex_1().h_full())
+            }));
+
+        if let Some(target_w) = aligned_left {
+            // 中栏可见（或开合动画中）且有页签：左段定宽到分隔线位置，胶囊右侧空隙填拖拽区，
+            // 让工作区页签条左侧 1px 竖线与正文区「中栏 / 终端区」垂直分隔线上下贯通。
+            left_zone = left_zone.w(px(target_w)).child(
+                drag_area()
+                    .flex_1()
+                    .min_w(px(LEFT_TRAILING_GAP))
+                    .h_full(),
+            );
+        } else if has_workbench_tabs {
+            // 中栏已收起但有页签：左段按自然宽度渲染，胶囊右侧留一小段拖拽区后接页签条。
+            left_zone = left_zone.child(
+                drag_area()
+                    .w(px(COLLAPSED_TRAILING_GAP))
+                    .flex_none()
+                    .h_full(),
+            );
+        }
+
+        div()
+            .w_full()
+            .h(px(HEIGHT))
+            .flex_none()
+            .flex()
+            .bg(ui::bg_surface())
+            .border_b_1()
+            .border_color(ui::border_subtle())
+            .child(left_zone)
+            // 中段:无文件 / diff 页签时是纯拖拽留白,有页签时承载工作区页签条 + 右侧拖拽留白
+            .child(self.workbench_tab_bar.clone())
             // 窗口控制 —— macOS 用系统交通灯,这里不画(两套并存会撞在一起)
             .when(!is_mac, |el| {
                 el.child(
@@ -1290,6 +1450,34 @@ mod tests {
         assert_eq!(
             switcher_status_key(SwitcherKind::SshConnected),
             "titleBar.sshConnected"
+        );
+    }
+
+    #[test]
+    fn 标题栏左段对齐宽度按中栏分隔线与边界钳位() {
+        let min_w = left_zone_min_width(false, Some(168.0), true);
+        assert_eq!(min_w, 168.0 + SWITCHER_SEP_W + SWITCHER_MIN_W + LEFT_TRAILING_GAP);
+
+        // 无文档页签 / 中栏已收起 → 不固定宽度
+        assert_eq!(aligned_left_width(false, Some(364.0), min_w, 1440.0, 138.0), None);
+        assert_eq!(aligned_left_width(true, None, min_w, 1440.0, 138.0), None);
+
+        // 常规中栏宽度 → 精确等于分隔线 x
+        assert_eq!(
+            aligned_left_width(true, Some(364.0), min_w, 1440.0, 138.0),
+            Some(364.0)
+        );
+
+        // 中栏拖得很窄（小于左段保底宽）→ 停在 min_w，不压坏品牌与胶囊
+        assert_eq!(
+            aligned_left_width(true, Some(224.0), min_w, 1440.0, 138.0),
+            Some(min_w)
+        );
+
+        // 极端窄窗 + 极宽中栏 → 保底留出右侧页签条与三键
+        assert_eq!(
+            aligned_left_width(true, Some(544.0), min_w, 700.0, 138.0),
+            Some(700.0 - 138.0 - MIN_WORKBENCH_TAB_BAR_W)
         );
     }
 }

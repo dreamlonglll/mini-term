@@ -24,7 +24,7 @@ use crate::title_bar::TitleBar;
 use crate::tray::{Tray, TrayEvent};
 use crate::tree::SplitDirection;
 use crate::usage_panel::UsagePanel;
-use crate::workbench_area::WorkbenchArea;
+use crate::workbench_area::{WorkbenchArea, WorkbenchTabBar};
 use crate::{
     ClosePane, CloseTerminalTab, FocusDown, FocusLeft, FocusRight, FocusUp, GlobalSearch,
     JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewTerminal, NextPane,
@@ -487,7 +487,6 @@ impl Workspace {
         })
         .detach();
 
-        let title_bar = cx.new(|cx| TitleBar::new(store.clone(), cx));
         let project_list = cx.new(|cx| ProjectList::new(store.clone(), cx));
         // 列表之外的切项目入口(标题栏 / 托盘 / toast …)经它在列表里揭示新项目
         project_list::install(project_list.clone(), cx);
@@ -507,6 +506,8 @@ impl Workspace {
         let workbench_area =
             cx.new(|cx| WorkbenchArea::new(store.clone(), terminal_area.clone(), cx));
         workbench_area::install(workbench_area.clone(), cx);
+        let workbench_tab_bar = cx.new(|cx| WorkbenchTabBar::new(workbench_area.clone(), cx));
+        let title_bar = cx.new(|cx| TitleBar::new(store.clone(), workbench_tab_bar, cx));
         // 文件树高亮当前文件页签那一行:工作区换了活动页签要叫它重画(文件树先建,这里补订阅)
         file_tree.update(cx, |tree, cx| tree.observe_workbench(&workbench_area, cx));
         let terminals_panel = cx.new(|cx| terminals_panel::TerminalsPanel::new(store.clone(), cx));
