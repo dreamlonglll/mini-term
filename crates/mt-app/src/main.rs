@@ -71,7 +71,6 @@ mod git;
 mod height_reveal;
 mod hook_hint;
 mod hotkeys;
-mod http;
 mod i18n;
 mod image_lightbox;
 mod logfile;
@@ -91,14 +90,12 @@ mod pane;
 mod pane_actions;
 mod pane_preview;
 mod popover_reveal;
-mod pricing;
 mod project_list;
 mod project_switcher;
 mod prompt;
 mod quick_open;
 mod redraw;
 mod remote_directory_picker;
-mod remote_notify;
 mod remote_project;
 mod search_modal;
 mod secrets;
@@ -109,7 +106,6 @@ mod spin_dot;
 mod ssh_activity;
 mod ssh_assoc;
 mod ssh_panel;
-mod ssh_process;
 mod ssh_quick_connect;
 mod store;
 mod syntax_languages;
@@ -123,7 +119,6 @@ mod title_bar;
 mod toast;
 mod tray;
 mod ui;
-mod update_check;
 mod update_dialog;
 mod updater;
 mod usage_panel;
@@ -133,12 +128,15 @@ mod workspace;
 // 下沉到非 GPUI 应用域核心 crate(`mt-app-core`)的模块，在壳层原路径再导出以保持调用点稳定。
 pub(crate) use mt_app_core::{
     ai, cli, file_ops, focus_nav, kitty_graphics, markers, osc7501, persist, project_tree,
-    pty_slot, session_branch, shell_ops, ssh_conn, startup_trace, tree,
+    session_branch, shell_ops, ssh_conn, startup_trace, tree,
 };
+// 下沉到非 GPUI 服务运行时 crate(`mt-service`)的模块，在壳层原路径再导出以保持调用点稳定。
+pub(crate) use mt_service::{http, pricing, remote_notify, update_check};
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use gpui::{App, AppContext, Styled as _, TitlebarOptions, WindowOptions, actions, px};
 use gpui_component::Root;
 
@@ -488,6 +486,27 @@ fn main() {
         // 事件泵要拿 store,所以排在 `set_global` 之后。绑不上只记日志,功能整体关闭。
         ssh_activity::start(cx);
 
+        // App 级后台服务生命周期（与 GUI 窗口彻底解耦）：
+        // 1. 提醒广播中心 + AI 状态泵（声音、Toast、远程推送均不依赖窗口存活；仅任务栏闪烁经 AlertHub 广播给活窗口）；
+        // 2. 移动端中转桥（建连、快照同步、移动端发起/恢复会话均不依赖窗口存在）；
+        // 3. Hook 注册引导一次性提示。
+        notify::init_alert_hub(cx);
+        let store_for_ai = store.clone();
+        let mut ai_events = ai_events;
+        cx.spawn(async move |cx| {
+            while let Some(event) = ai_events.next().await {
+                cx.update(|cx| {
+                    let alert = store_for_ai.update(cx, |store, cx| store.apply_ai_event(event, cx));
+                    if let Some(alert) = alert {
+                        notify::deliver_app_alert(alert, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+        let _relay = mobile_relay::install(store.clone(), cx);
+        hook_hint::install(store.clone(), cx);
+
         // 按需扩展(远程 Git helper 等):同步下载源、起事件泵、给 mt-remote 注入缺 helper 时的
         // 补齐器,并在后台清掉不属于当前清单的旧版本。要读配置里的下载源,排在 store 之后;
         // 必须早于任何托管 Git 部署(远程项目的 Git 面板要等首帧之后才会动)
@@ -528,12 +547,14 @@ fn main() {
         let active = store.read(cx).active_project_id.clone();
         startup_trace::mark("setup: config applied (layout restored)");
 
-        // 退出前把配置刷下去(不等 500ms 防抖),顺手收掉 hook server 的端口文件
+        // 退出前把配置刷下去(不等 500ms 防抖),顺手收掉内置 SSH / 终端会话与 hook server 端口文件
         let store_for_quit = store.clone();
         cx.on_app_quit(move |cx| {
             store_for_quit.update(cx, |store, _| store.save_config_now());
             // 终端里的内置 SSH 会话(远程项目 pane / 右键「SSH 连接」接管)发关闭序列,不留连接
             store_for_quit.update(cx, |store, cx| store.close_ssh_sessions(cx));
+            // 统一回收全部后端终端会话与事件泵
+            store_for_quit.update(cx, |store, _| store.shutdown_all_sessions());
             ai_for_quit.shutdown();
             // SSH 会话池优雅断开(对齐装机版 `RunEvent::Exit` 里的那一调)。
             // 池没建过时是 no-op,不会为此现起 tokio 运行时。
@@ -542,16 +563,16 @@ fn main() {
         })
         .detach();
 
-        // macOS 的 NSApplication **不随最后一个窗口关闭而退出**(Windows / Linux 的
-        // gpui 会结束事件循环),于是关窗后进程还活着、Dock 里还挂着图标,而点它没有
-        // 任何反应:本仓没注册 `on_reopen`,`menu.rs` 又是右键菜单不是菜单栏,没有
-        // 任何入口能把窗口叫回来 —— 应用变成一个点不开也退不掉的僵尸。
+        // 「关窗 = 关应用」。Windows / Linux 上 gpui 的 `QuitMode::Default` 在最后一个窗口
+        // 关闭后自己 `quit()`;macOS 的 NSApplication **不随最后一个窗口关闭而退出**,
+        // 关窗后进程还活着、Dock 里还挂着图标,而点它没有任何反应:本仓没注册 `on_reopen`,
+        // `menu.rs` 又是右键菜单不是菜单栏,没有任何入口能把窗口叫回来 —— 应用变成一个
+        // 点不开也退不掉的僵尸。所以这里只在 macOS 补一道退出。
         //
-        // 收敛成「关窗即退出」而不是重开窗口:`Workspace::new` 吃掉的 `ai_events` 是
-        // 一次性的 `UnboundedReceiver`,重建窗口得先把 AI 事件泵与 Workspace 的生命
-        // 周期解耦;而 `title_bar::finish_close` 的注释(「那条管进程退出,这条管窗口
-        // 关闭」)与关窗确认框的措辞(「关掉会丢失这些 AI 会话」)本来就是
-        // 「关窗 = 关应用」的语义。
+        // 不做「关窗驻留、再开窗」:AI 泵与移动端中转虽已挪到 App 级,托盘仍归 Workspace
+        // 持有(drop 即摘图标),`title_bar::finish_close` 与关窗确认框的措辞(「关掉会丢失
+        // 这些 AI 会话」)也都是「关窗 = 关应用」的语义。退出时的会话回收在上面的
+        // `on_app_quit` 里(`shutdown_all_sessions`),与窗口无关。
         //
         // 只在 macOS 挂:另外两家 gpui 自己就会退,多这一道只会在主力平台上引入变数。
         #[cfg(target_os = "macos")]
@@ -599,8 +620,7 @@ fn main() {
                 window.on_window_should_close(cx, title_bar::allow_close);
                 // 窗口的第一层必须是 gpui_component::Root:Dialog / 通知 / Input
                 // 的焦点登记都挂在它身上(Root::update 取不到就直接 panic)。
-                let workspace =
-                    cx.new(|cx| Workspace::new(store_for_window, ai_events, window, cx));
+                let workspace = cx.new(|cx| Workspace::new(store_for_window, window, cx));
                 // Root 自己那层整窗底色(`tokens.background`)压在 HTML 预览 WebView 的
                 // 洞底下、绕不开,关掉它;窗口底色改由 Workspace 根上的
                 // `native_view::root_bg` 画(同一个 bg_base,不透明,观感不变)

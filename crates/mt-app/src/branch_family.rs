@@ -143,7 +143,7 @@ pub fn view_branches_menu_item(
     let store = store.clone();
     let cached: RefCell<Option<Entity<BranchFamilyPanel>>> = RefCell::new(None);
     menu::MenuItem::new(t("paneGroup", "viewSessionBranches"))
-        .submenu_element(move |_window, cx| {
+        .submenu_element(move |_live, _window, cx| {
             let mut slot = cached.borrow_mut();
             let panel = slot.get_or_insert_with(|| {
                 let store = store.clone();

@@ -42,7 +42,11 @@
 //! 走 [`crate::overlay_motion::reveal_box`](裁剪窗展开,不做透明度):根面板从**光标点**
 //! 那个角长出来(贴边收拢后光标不在角上时,原点钳进面板 —— 原点跟着换角),子面板从父项
 //! 那一侧**横向**展开。收起反向播完才卸:点菜单项时动作立即执行、菜单自己播退场,退场中
-//! 不接鼠标,焦点在退场开始时就还。子面板逐层各有一条在场度([`OpenMenu::panels`]):
+//! 不接鼠标,焦点在退场开始时就还。「不接鼠标」对内置面板只拦主键:左键 / 中键 / 移动 /
+//! 滚轮在框体内吞掉(双击菜单项的第二下不至于穿透下去点到底下的项目行 / 终端),**右键放过去**
+//! —— 点完一项紧接着在原处再右键,要的是再弹一个菜单,退场那 140ms 里整块拦着就弹不出来
+//! ([`crate::overlay_motion::RevealBox::pass_secondary_clicks`])。自绘子面板的内容自己挂着
+//! 监听,退场时照旧全拦。子面板逐层各有一条在场度([`OpenMenu::panels`]):
 //! 悬停换了父项时,刚收起的那层**连同它里面展开着的更深几层**一起反向收回去;上一层还没
 //! 长全就展开下一层时,上一层照常长完;子面板的父项在另一层子面板里时,它贴着那层的
 //! 裁剪窗右缘走([`submenu_anchor_x`])。
@@ -94,7 +98,10 @@
 //! 容器上时容器的按键处理**只认 Esc**(其余键是那个输入框的 —— 否则空格 / ↵ 会被
 //! 当成「点选中项」吃掉,见 [`ContextMenu::owns_focus`]);悬停让展开路径一变就把
 //! 焦点收回容器([`ContextMenu::reclaim_focus`]),面板一收起焦点不至于落在没人画
-//! 的元素上、Esc 冒不到菜单。面板要借就在每次画出来时自己再借。
+//! 的元素上、Esc 冒不到菜单。面板要借就在每次画出来时自己再借,**但只在 `live` 时借**
+//! ([`SubmenuRender`] 的第一个参数):收起途中与整个菜单退场时面板照样要画,那时再借,
+//! 就把菜单关闭时刚还给终端的焦点又抢回一个正在消失的输入框 —— 关掉菜单后约 140ms 内
+//! 敲的字(含 Ctrl+C)全丢。
 //!
 //! # 焦点与键盘导航
 //!
@@ -173,7 +180,12 @@ pub type MenuHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// 子菜单展开期间**每次菜单重绘都会调一遍**,所以里面别做重活 —— 有状态的面板
 /// (要拉数据那种)在闭包里懒建一次 `Entity` 缓存起来,之后只
 /// `clone().into_any_element()`。
-pub type SubmenuRender = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+///
+/// 第一个参数 `live`:这一层此刻接不接交互。收起途中(悬停换了父项)与整个菜单退场时
+/// 是 `false` —— 面板照常画(退场动画要它),但**不许借焦点**:菜单关闭时已把焦点还给
+/// 打开前的元素,退场那 140ms 里再借走,用户紧接着敲的字就进了一个正在消失的输入框
+/// (见模块注释「借焦点的面板」)。
+pub type SubmenuRender = Rc<dyn Fn(bool, &mut Window, &mut App) -> AnyElement>;
 
 /// 菜单项左侧的领位图标构造器。
 ///
@@ -284,11 +296,13 @@ impl MenuItem {
     ///
     /// ```ignore
     /// let panel = cx.new(|cx| BranchFamilyPanel::new(..., cx));
-    /// MenuItem::new(label).submenu_element(move |_window, _cx| panel.clone().into_any_element())
+    /// MenuItem::new(label).submenu_element(move |_live, _window, _cx| panel.clone().into_any_element())
     /// ```
+    ///
+    /// `live` 的含义与纪律见 [`SubmenuRender`]。
     pub fn submenu_element(
         mut self,
-        render: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+        render: impl Fn(bool, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         self.submenu_element = Some(Rc::new(render));
         self
@@ -1320,7 +1334,7 @@ impl ContextMenu {
                     let (progress, live) = panel_motion(menu, &child_path, interactive, window);
                     // 自绘子面板与普通子菜单共用同一套外框(底色/边框/阴影随裁剪窗同步长出)
                     // 并抠出 WebView2 区域,避免展开途中右边框被裁切或被网页盖住
-                    reveal_box(render(window, cx), progress)
+                    reveal_box(render(live, window, cx), progress)
                         .origin(RevealOrigin::Fraction(0.0, 0.5))
                         .start(SUBMENU_REVEAL_START.0, SUBMENU_REVEAL_START.1)
                         .chrome(panel_chrome())
@@ -1439,6 +1453,10 @@ fn reveal_panel(
         .start(start_w, start_h)
         .chrome(panel_chrome())
         .interactive(interactive)
+        // 内置面板收起时一个监听都不挂(`render_item` 全按 `live` 判),右键放过去没有
+        // 自己人会接:退场那一下在原处再右键,弹得出新菜单(见模块注释「开合动画」)。
+        // 自绘面板不走这里 —— 它的内容自己挂着监听,退场时照旧全拦
+        .pass_secondary_clicks(true)
         .occlude_native(true)
         .into_any_element()
 }
@@ -1598,7 +1616,7 @@ mod tests {
     #[test]
     fn 自绘子菜单与普通子菜单父项语义一致() {
         let plain = MenuItem::new("a").submenu(vec![separator()]);
-        let custom = MenuItem::new("a").submenu_element(|_, _| div().into_any_element());
+        let custom = MenuItem::new("a").submenu_element(|_, _, _| div().into_any_element());
         assert!(plain.has_submenu());
         assert!(custom.has_submenu(), "自绘面板也算子菜单父项");
         assert!(!MenuItem::new("a").has_submenu());
@@ -1606,7 +1624,7 @@ mod tests {
         // 挂了动作也点不动 —— 悬停展开的项点自己不该触发动作
         let custom = MenuItem::new("a")
             .on_click(|_, _| {})
-            .submenu_element(|_, _| div().into_any_element());
+            .submenu_element(|_, _, _| div().into_any_element());
         assert!(!custom.is_actionable());
 
         // 展开路径的计算对两种父项同一套(`has_submenu` 是唯一入参)
@@ -1799,7 +1817,7 @@ mod tests {
                 ])
                 .into(),
             MenuItem::new("custom")
-                .submenu_element(|_, _| div().into_any_element())
+                .submenu_element(|_, _, _| div().into_any_element())
                 .into(),
         ];
         assert_eq!(entries_at(&entries, &[]).map(<[MenuEntry]>::len), Some(3));
@@ -1832,7 +1850,7 @@ mod tests {
 
         let with_custom = vec![
             MenuItem::new("custom")
-                .submenu_element(|_, _| div().into_any_element())
+                .submenu_element(|_, _, _| div().into_any_element())
                 .into(),
         ];
         assert!(!is_scrollable(&with_custom), "自绘子菜单父项同样挡住滚动");
@@ -1929,5 +1947,136 @@ mod tests {
 
         let mixed = vec![item("plain", |_, _| {}), separator(), with_icon.into()];
         assert!(level_has_icons(&mixed));
+    }
+
+    /// 宿主:一块铺满窗口、能拿焦点的「终端」(记下落到它身上的左右键)+ 菜单层。
+    struct MenuHost {
+        menu: Entity<ContextMenu>,
+        term: FocusHandle,
+        hits: Rc<RefCell<Vec<MouseButton>>>,
+    }
+
+    impl Render for MenuHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let hit = |button: MouseButton| {
+                let hits = self.hits.clone();
+                move |_: &MouseDownEvent, _: &mut Window, _: &mut App| {
+                    hits.borrow_mut().push(button)
+                }
+            };
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .track_focus(&self.term)
+                        .on_mouse_down(MouseButton::Left, hit(MouseButton::Left))
+                        .on_mouse_down(MouseButton::Right, hit(MouseButton::Right)),
+                )
+                .child(self.menu.clone())
+        }
+    }
+
+    /// 关掉菜单后的退场期间:
+    /// - 自绘子面板照样画,但拿到的 `live` 是 `false` —— 按「只在 live 时借焦点」的纪律,
+    ///   菜单关闭时还给终端的焦点留在终端上(SSH 快速连接面板曾每帧把它抢回搜索框,
+    ///   关掉菜单后约 140ms 内敲的字全丢);
+    /// - 在根面板原处右键,落得到底下的终端上(再弹一个菜单);左键照旧吞掉。
+    ///
+    /// 退场时长手动拉到 600 秒,免得测试赶真实时钟的 140ms。
+    #[gpui::test]
+    fn 退场中自绘面板不借焦点且根面板放行右键(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+        use mt_ui::motion::{Easing, TransitionSpec};
+        use std::time::Duration;
+
+        let slow = TransitionSpec::exempt(Duration::from_secs(600), Easing::Linear);
+        let opened = || {
+            let mut presence = Presence::hidden(slow, slow);
+            presence.retarget(1.0, Instant::now(), false);
+            presence
+        };
+        let hits = Rc::new(RefCell::new(Vec::new()));
+        let lives = Rc::new(RefCell::new(Vec::new()));
+        let (host, cx) = cx.add_window_view(|_, cx| MenuHost {
+            menu: cx.new(|_| ContextMenu::default()),
+            term: cx.focus_handle(),
+            hits: hits.clone(),
+        });
+        let (menu, term) = host.update(cx, |host, _| (host.menu.clone(), host.term.clone()));
+        let panel_focus = cx.update(|_, cx| cx.focus_handle());
+
+        let entries: Vec<MenuEntry> = {
+            let (lives, panel_focus) = (lives.clone(), panel_focus.clone());
+            vec![
+                MenuItem::new("ssh")
+                    .submenu_element(move |live, window, cx| {
+                        lives.borrow_mut().push(live);
+                        // 与 `SshQuickPanel::claim_focus` 同一手法:接交互时每画一次排一手聚焦
+                        if live && !panel_focus.is_focused(window) {
+                            let handle = panel_focus.clone();
+                            window.defer(cx, move |window, cx| window.focus(&handle, cx));
+                        }
+                        div()
+                            .track_focus(&panel_focus)
+                            .w(px(80.0))
+                            .h(px(24.0))
+                            .into_any_element()
+                    })
+                    .into(),
+            ]
+        };
+        cx.update(|window, cx| {
+            window.focus(&term, cx);
+            menu.update(cx, |menu, cx| {
+                menu.open = Some(OpenMenu {
+                    position: point(px(40.0), px(40.0)),
+                    options: MenuOptions::default(),
+                    entries,
+                    open_path: vec![0],
+                    active: None,
+                    prev_focus: Some(term.clone()),
+                    focus: cx.focus_handle(),
+                    reveal: opened(),
+                    panels: HashMap::from([(vec![0], opened())]),
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(lives.borrow().last(), Some(&true));
+        cx.update(|window, _| {
+            assert!(panel_focus.is_focused(window), "接交互时面板照常借焦点");
+        });
+
+        cx.update(|window, cx| menu.update(cx, |menu, cx| menu.dismiss(window, cx)));
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        assert!(
+            menu.update(cx, |menu, _| menu.open.is_none() && menu.closing.is_some()),
+            "还在退场"
+        );
+        assert_eq!(lives.borrow().last(), Some(&false), "退场中画面板时 live = false");
+        cx.update(|window, _| {
+            assert!(term.is_focused(window), "焦点留在终端上,没被退场中的面板抢回去");
+        });
+
+        // 根面板贴着 (40, 40) 往右下长,(50, 50) 落在它里面
+        let in_root = point(px(50.0), px(50.0));
+        cx.simulate_mouse_move(in_root, None, Modifiers::none());
+        for button in [MouseButton::Left, MouseButton::Right] {
+            cx.simulate_mouse_down(in_root, button, Modifiers::none());
+            cx.simulate_mouse_up(in_root, button, Modifiers::none());
+        }
+        assert_eq!(
+            *hits.borrow(),
+            vec![MouseButton::Right],
+            "退场中的根面板只放右键过去"
+        );
     }
 }

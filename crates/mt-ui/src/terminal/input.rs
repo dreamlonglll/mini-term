@@ -273,27 +273,9 @@ fn win32_input_bytes_inner(keystroke: &Keystroke) -> Option<Vec<u8>> {
 /// 同字节的键才不会漏。VK / Sc 按美式布局写死,其他布局上读控制台记录的程序看到的
 /// VK 可能与实际键位不符。
 ///
-/// 移动端应急按键(`mt-app::mobile_relay` 的 `terminal_key_payload`)也查这张表:
-/// 它拿到的就是传统字节,开着 win32-input-mode 时同样要换成记录,全仓只此一份。
-pub fn held_prefix_record(legacy: &[u8]) -> Option<&'static [u8]> {
-    let record: &'static [u8] = match legacy {
-        // VK_ESCAPE / Sc 0x01 / Uc ESC / 无修饰。
-        b"\x1b" => b"\x1b[27;1;27;1;0;1_",
-        // 以下都带 LEFT_ALT(Cs=2),要按 Shift 才打得出的再加 SHIFT(Cs=18)。
-        b"\x1b[" => b"\x1b[219;26;91;1;2;1_",
-        b"\x1b]" => b"\x1b[221;27;93;1;2;1_",
-        b"\x1b\\" => b"\x1b[220;43;92;1;2;1_",
-        b"\x1bO" => b"\x1b[79;24;79;1;18;1_",
-        b"\x1bP" => b"\x1b[80;25;80;1;18;1_",
-        b"\x1bX" => b"\x1b[88;45;88;1;18;1_",
-        b"\x1b^" => b"\x1b[54;7;94;1;18;1_",
-        b"\x1b_" => b"\x1b[189;12;95;1;18;1_",
-        // Alt+Backspace:Uc 与真实键盘一样是 BS,conhost 自己翻成 `ESC DEL`。
-        b"\x1b\x7f" => b"\x1b[8;14;8;1;2;1_",
-        _ => return None,
-    };
-    Some(record)
-}
+/// 移动端应急按键(`mt-service::relay` 的 `terminal_key_payload`)也查这张表:
+/// 它拿到的就是传统字节,开着 win32-input-mode 时同样要换成记录,全仓只此一份(本体下沉至 `mt-terminal`)。
+pub use mt_terminal::held_prefix_record;
 
 /// 一个方向键。见 [`arrow_bytes`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

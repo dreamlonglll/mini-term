@@ -106,18 +106,12 @@
 //! 容器一层(mt-app 是 TerminalArea 根),宿主/视图再刷就是透明度叠乘把图盖死
 //! (原版 `themePackManager.ts:294` 的单层口径)。
 //!
-//! ## 4. OSC 调色板应答改成一行
+//! ## 4. OSC 调色板应答不归视图
 //!
-//! ```ignore
-//! TermEvent::ColorRequest(index, format) => {
-//!     let rgb = mt_ui::terminal_color_rgb(&self.emulator, &self.theme, index);
-//!     self.write_raw(format(rgb).as_bytes());
-//! }
-//! ```
-//!
-//! 原来的 `theme_color_rgb` 可以删 —— 它按 `theme.ansi.get(index)` 取,而
-//! index 256/257/258 是前景/背景/光标,越界一律回前景,等于把「查背景色」
-//! 答成前景色。
+//! `TermEvent::ColorRequest` 由会话层(`mt-service` 的 `TerminalSession`)用
+//! `mt_terminal::emulator_color_rgb` 答;宿主换主题时把 `theme.to_palette()` 推给会话
+//! (`TerminalSession::set_palette`)。别按 `theme.ansi.get(index)` 自己答:index
+//! 256/257/258 是前景/背景/光标,越界回前景等于把「查背景色」答成前景色。
 //!
 //! ## 换主题时
 //!

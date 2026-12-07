@@ -28,7 +28,7 @@ use super::*;
 /// - **焦点切换 / 窗口激活 / 缩放与 DPI**:gpui 走 `window.refresh()`,全窗缓存作废;
 /// - **主题 / 字号 / 语言 / 减弱动效**:`set_theme` / `set_style` 自己 notify,
 ///   界面字号与语言走 `refresh_windows`,亮暗切换经 `Theme::change(window)` 刷新;
-/// - **回滚行数 / 跳标记**:`set_scrollback` 与 `scroll_to_marker` 改了回看却可能
+/// - **回滚行数 / 跳标记**:`on_scrollback_changed` 与 `scroll_to_marker` 改了回看却可能
 ///   不触发任何 notify,两处已补上显式 notify;
 /// - **pane 尺寸变化 / tab 推入推出动画**:bounds 变,缓存自然未命中。
 ///

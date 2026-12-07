@@ -226,11 +226,17 @@ pub fn new_terminal_menu_entries(
 }
 
 /// 盘点一组 pane 里活着的 AI 会话,返回它们的显示名(顺序同 tab 顺序)。
-pub fn ai_session_labels(panes: &[PaneState]) -> Vec<String> {
+///
+/// 名字由 `label_of` 给 —— 调用方传 [`AppStore::pane_primary_label`](远程项目的 pane 叫
+/// 连接名,与页签一致);这里不直接取 `PaneState::label()`,那条口径不认远程连接名。
+pub fn ai_session_labels(
+    panes: &[PaneState],
+    label_of: impl Fn(&PaneState) -> String,
+) -> Vec<String> {
     panes
         .iter()
         .filter(|p| is_ai_alive(p.status))
-        .map(|p| p.label().to_string())
+        .map(label_of)
         .collect()
 }
 
@@ -244,12 +250,12 @@ pub fn counts_for_window_close(pane: &PaneState) -> bool {
 }
 
 /// 关窗确认正文里的一行:`· {项目名} / {标签}`;项目名为空时退成 `· {标签}`
-/// (`App.tsx:62-63` 一字不差)。
-pub fn window_close_line(project_name: &str, pane: &PaneState) -> String {
+/// (`App.tsx:62-63` 一字不差)。标签是 pane 的身份段([`AppStore::pane_primary_label`])。
+pub fn window_close_line(project_name: &str, label: &str) -> String {
     if project_name.is_empty() {
-        format!("· {}", pane.label())
+        format!("· {label}")
     } else {
-        format!("· {project_name} / {}", pane.label())
+        format!("· {project_name} / {label}")
     }
 }
 
@@ -266,11 +272,19 @@ pub fn collect_live_ai_panes(store: &AppStore) -> Vec<String> {
         };
         for pane in state.all_panes() {
             if counts_for_window_close(pane) {
-                names.push(window_close_line(&project.name, pane));
+                let label = store.pane_primary_label(&project.id, pane);
+                names.push(window_close_line(&project.name, &label));
             }
         }
     }
     names
+}
+
+/// 关一个叶子(整组)的确认文案,AI 名单按 [`AppStore::pane_primary_label`] 点名。
+fn leaf_close_prompt(store: &AppStore, project_id: &str, leaf_id: &str) -> Option<ClosePrompt> {
+    group_close_prompt(&leaf_panes(store, project_id, leaf_id), |p| {
+        store.pane_primary_label(project_id, p)
+    })
 }
 
 /// 取一个叶子里的全部 pane(拷贝一份,免得确认框开着的时候借用还挂在 store 上)。
@@ -373,8 +387,10 @@ struct ClosePrompt {
 }
 
 /// 关一个 tab 的文案:带 pane 名,有活着的 AI 时换成「关闭 AI 对话」那一档。
-fn pane_close_prompt(pane: &PaneState) -> ClosePrompt {
-    let label = pane.label().to_string();
+///
+/// 名字由 `label_of` 给,口径同 [`ai_session_labels`]。
+fn pane_close_prompt(pane: &PaneState, label_of: impl Fn(&PaneState) -> String) -> ClosePrompt {
+    let label = label_of(pane);
     let (title, message) = if is_ai_alive(pane.status) {
         (
             t("paneGroup", "closeAiTitle"),
@@ -399,11 +415,14 @@ fn pane_close_prompt(pane: &PaneState) -> ClosePrompt {
 ///
 /// 名字列在灰色补充行里 —— 正文的口径(个数)与原版一字不差,
 /// 「哪几个会被杀」是关整组时最想知道的,不改文案也能给出来。
-fn group_close_prompt(panes: &[PaneState]) -> Option<ClosePrompt> {
+fn group_close_prompt(
+    panes: &[PaneState],
+    label_of: impl Fn(&PaneState) -> String,
+) -> Option<ClosePrompt> {
     if panes.is_empty() {
         return None;
     }
-    let detail = ai_session_labels(panes);
+    let detail = ai_session_labels(panes, label_of);
     let (title, message) = if detail.is_empty() {
         (
             t("paneGroup", "closeTerminalTitle"),
@@ -429,8 +448,11 @@ fn group_close_prompt(panes: &[PaneState]) -> Option<ClosePrompt> {
 /// 盘点、标题、补充行、两条免确认判据都与关整组同一份([`group_close_prompt`]),
 /// 只有正文换掉:「该区域内所有终端」不对 —— 右键的那个留着。AI 那一档同时给出总数与
 /// AI 个数,一眼看得出「关掉的大半是普通 shell」还是「几乎全是 AI」。
-fn batch_close_prompt(panes: &[PaneState]) -> Option<ClosePrompt> {
-    let mut prompt = group_close_prompt(panes)?;
+fn batch_close_prompt(
+    panes: &[PaneState],
+    label_of: impl Fn(&PaneState) -> String,
+) -> Option<ClosePrompt> {
+    let mut prompt = group_close_prompt(panes, label_of)?;
     prompt.message = if prompt.detail.is_empty() {
         tr!("paneGroup", "closeSomeMessage", count = panes.len())
     } else {
@@ -500,7 +522,9 @@ pub fn close_tabs(
     cx: &mut App,
 ) {
     let targets = tab_close_targets(store.read(cx), &project_id, &pane_id, scope);
-    let Some(prompt) = batch_close_prompt(&targets) else {
+    let Some(prompt) = batch_close_prompt(&targets, |p| {
+        store.read(cx).pane_primary_label(&project_id, p)
+    }) else {
         return;
     };
     let ids: Vec<String> = targets.into_iter().map(|p| p.id).collect();
@@ -619,12 +643,13 @@ pub fn close_pane(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(prompt) = store
-        .read(cx)
-        .project_state(&project_id)
-        .and_then(|s| s.pane(&pane_id))
-        .map(pane_close_prompt)
-    else {
+    let prompt = {
+        let s = store.read(cx);
+        s.project_state(&project_id)
+            .and_then(|state| state.pane(&pane_id))
+            .map(|pane| pane_close_prompt(pane, |p| s.pane_primary_label(&project_id, p)))
+    };
+    let Some(prompt) = prompt else {
         return;
     };
     close_after_prompt(
@@ -657,8 +682,7 @@ pub fn close_leaf_of_pane(
     else {
         return;
     };
-    let Some(prompt) = group_close_prompt(&leaf_panes(store.read(cx), &project_id, &leaf_id))
-    else {
+    let Some(prompt) = leaf_close_prompt(store.read(cx), &project_id, &leaf_id) else {
         return;
     };
     close_after_prompt(
@@ -684,8 +708,7 @@ pub fn close_leaf(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(prompt) = group_close_prompt(&leaf_panes(store.read(cx), &project_id, &leaf_id))
-    else {
+    let Some(prompt) = leaf_close_prompt(store.read(cx), &project_id, &leaf_id) else {
         return;
     };
     close_after_prompt(
@@ -719,7 +742,9 @@ pub fn close_panel(
         .and_then(|s| s.panels.iter().find(|p| p.id == panel_id))
         .map(|p| p.layout.panes().into_iter().cloned().collect())
         .unwrap_or_default();
-    let Some(prompt) = group_close_prompt(&panes) else {
+    let Some(prompt) = group_close_prompt(&panes, |p| {
+        store.read(cx).pane_primary_label(&project_id, p)
+    }) else {
         return;
     };
     close_after_prompt(
@@ -853,6 +878,12 @@ mod tests {
         p
     }
 
+    /// 本地 pane 的点名口径(自定义名 > shell 名)。生产代码传的是
+    /// `AppStore::pane_primary_label`,对本地项目与它逐字相同。
+    fn shell(p: &PaneState) -> String {
+        p.label().to_string()
+    }
+
     fn opted_out_config() -> AppConfig {
         AppConfig {
             confirm_terminal_close: false,
@@ -880,7 +911,7 @@ mod tests {
         assert!(!close_needs_prompt(&confirming, false, true));
 
         let crashed = pane("pwsh", PaneStatus::Error);
-        let prompt = pane_close_prompt(&crashed);
+        let prompt = pane_close_prompt(&crashed, shell);
         assert!(prompt.dead);
         assert!(!close_needs_prompt(
             &confirming,
@@ -890,10 +921,10 @@ mod tests {
 
         let mut clean = pane("pwsh", PaneStatus::Error);
         clean.clean_exit = true;
-        assert!(pane_close_prompt(&clean).dead, "灰灯也是死的");
+        assert!(pane_close_prompt(&clean, shell).dead, "灰灯也是死的");
 
         // 活着的照旧问
-        let alive = pane_close_prompt(&pane("pwsh", PaneStatus::Idle));
+        let alive = pane_close_prompt(&pane("pwsh", PaneStatus::Idle), shell);
         assert!(!alive.dead);
         assert!(close_needs_prompt(&confirming, alive.ai_busy, alive.dead));
     }
@@ -901,10 +932,13 @@ mod tests {
     /// 关整组:组内**全部**已退出才免确认,混着一个活的就照常问。
     #[test]
     fn 整组全部已退出才免确认() {
-        let all = group_close_prompt(&[
-            pane("bash", PaneStatus::Error),
-            pane("cmd", PaneStatus::Error),
-        ])
+        let all = group_close_prompt(
+            &[
+                pane("bash", PaneStatus::Error),
+                pane("cmd", PaneStatus::Error),
+            ],
+            shell,
+        )
         .unwrap();
         assert!(all.dead);
         assert!(!close_needs_prompt(
@@ -913,10 +947,13 @@ mod tests {
             all.dead
         ));
 
-        let mixed = group_close_prompt(&[
-            pane("bash", PaneStatus::Error),
-            pane("pwsh", PaneStatus::Idle),
-        ])
+        let mixed = group_close_prompt(
+            &[
+                pane("bash", PaneStatus::Error),
+                pane("pwsh", PaneStatus::Idle),
+            ],
+            shell,
+        )
         .unwrap();
         assert!(!mixed.dead);
         assert!(close_needs_prompt(
@@ -952,7 +989,7 @@ mod tests {
             let mut p = pane("pi", status);
             p.attention = attention;
             assert_eq!(
-                pane_close_prompt(&p).ai_busy,
+                pane_close_prompt(&p, shell).ai_busy,
                 expect,
                 "{status:?} attention={attention}"
             );
@@ -962,24 +999,33 @@ mod tests {
     /// 关整组 / 关面板:组里只要有一个 AI 手上有事就算,否则它会被一并杀掉而没人问。
     #[test]
     fn 整组里有一个_ai_手上有事就算() {
-        let working = group_close_prompt(&[
-            pane("bash", PaneStatus::Idle),
-            pane("pi", PaneStatus::AiWorking),
-        ])
+        let working = group_close_prompt(
+            &[
+                pane("bash", PaneStatus::Idle),
+                pane("pi", PaneStatus::AiWorking),
+            ],
+            shell,
+        )
         .unwrap();
         assert!(working.ai_busy);
 
-        let waiting = group_close_prompt(&[
-            pane("bash", PaneStatus::Idle),
-            attention_pane("claude", PaneStatus::AiIdle),
-        ])
+        let waiting = group_close_prompt(
+            &[
+                pane("bash", PaneStatus::Idle),
+                attention_pane("claude", PaneStatus::AiIdle),
+            ],
+            shell,
+        )
         .unwrap();
         assert!(waiting.ai_busy);
 
-        let idle = group_close_prompt(&[
-            pane("bash", PaneStatus::Idle),
-            pane("codex", PaneStatus::AiIdle),
-        ])
+        let idle = group_close_prompt(
+            &[
+                pane("bash", PaneStatus::Idle),
+                pane("codex", PaneStatus::AiIdle),
+            ],
+            shell,
+        )
         .unwrap();
         assert!(!idle.ai_busy);
     }
@@ -987,34 +1033,65 @@ mod tests {
     /// 单个 tab 的文案分档跟着 AI 判据走,偏好没有掺和进去。
     #[test]
     fn 单个_tab_的文案按_ai_分档() {
-        let ai = pane_close_prompt(&pane("pwsh", PaneStatus::AiWorking));
+        let ai = pane_close_prompt(&pane("pwsh", PaneStatus::AiWorking), shell);
         assert_eq!(ai.title, t("paneGroup", "closeAiTitle"));
         assert!(ai.message.contains("pwsh"));
         assert!(ai.detail.is_empty());
 
-        let plain = pane_close_prompt(&pane("pwsh", PaneStatus::Idle));
+        let plain = pane_close_prompt(&pane("pwsh", PaneStatus::Idle), shell);
         assert_eq!(plain.title, t("paneGroup", "closeTerminalTitle"));
         assert!(plain.message.contains("pwsh"));
 
         // 输入检测认出的 AI 同样是 ai-idle,不要求 hook 身份
-        let idle_ai = pane_close_prompt(&pane("bash", PaneStatus::AiIdle));
+        let idle_ai = pane_close_prompt(&pane("bash", PaneStatus::AiIdle), shell);
         assert_eq!(idle_ai.title, t("paneGroup", "closeAiTitle"));
+    }
+
+    /// 点名口径由调用方给(生产代码是 `AppStore::pane_primary_label`):远程项目的 pane 在
+    /// 单个 tab 的确认框、整组 / 批量的 AI 名单、关窗清单里都叫连接名,与页签上写的一致,
+    /// 不再是 shell 名「cmd」。
+    #[test]
+    fn 确认框按调用方给的身份段点名() {
+        let connection = |_: &PaneState| "e2e-silent".to_string();
+
+        let single = pane_close_prompt(&pane("cmd", PaneStatus::Idle), connection);
+        assert!(single.message.contains("e2e-silent"), "{}", single.message);
+        assert!(!single.message.contains("cmd"), "{}", single.message);
+
+        let group = group_close_prompt(
+            &[
+                pane("cmd", PaneStatus::AiWorking),
+                pane("cmd", PaneStatus::Idle),
+            ],
+            connection,
+        )
+        .unwrap();
+        assert_eq!(group.detail, vec!["e2e-silent".to_string()]);
+
+        let batch = batch_close_prompt(&[pane("cmd", PaneStatus::AiIdle)], connection).unwrap();
+        assert_eq!(batch.detail, vec!["e2e-silent".to_string()]);
+
+        let label = connection(&pane("cmd", PaneStatus::AiWorking));
+        assert_eq!(window_close_line("remote", &label), "· remote / e2e-silent");
     }
 
     /// 整组汇总成一个确认框:AI 终端的个数进正文、名字进补充行;空组什么都不做。
     #[test]
     fn 整组汇总成一个确认框() {
-        assert_eq!(group_close_prompt(&[]), None);
+        assert_eq!(group_close_prompt(&[], shell), None);
 
-        let plain = group_close_prompt(&[pane("bash", PaneStatus::Idle)]).unwrap();
+        let plain = group_close_prompt(&[pane("bash", PaneStatus::Idle)], shell).unwrap();
         assert_eq!(plain.title, t("paneGroup", "closeTerminalTitle"));
         assert!(plain.detail.is_empty());
 
-        let mixed = group_close_prompt(&[
-            pane("bash", PaneStatus::Idle),
-            pane("pi", PaneStatus::AiWorking),
-            pane("codex", PaneStatus::AiIdle),
-        ])
+        let mixed = group_close_prompt(
+            &[
+                pane("bash", PaneStatus::Idle),
+                pane("pi", PaneStatus::AiWorking),
+                pane("codex", PaneStatus::AiIdle),
+            ],
+            shell,
+        )
         .unwrap();
         assert_eq!(mixed.title, t("paneGroup", "closeAiTitle"));
         assert!(mixed.message.contains('2'));
@@ -1060,12 +1137,15 @@ mod tests {
     /// 批量关闭只弹一个框:标题、AI 名单、两条免确认判据与关整组同一份,正文说的是「这几个」。
     #[test]
     fn 批量关闭汇总成一个确认框() {
-        assert_eq!(batch_close_prompt(&[]), None);
+        assert_eq!(batch_close_prompt(&[], shell), None);
 
-        let plain = batch_close_prompt(&[
-            pane("bash", PaneStatus::Idle),
-            pane("cmd", PaneStatus::Idle),
-        ])
+        let plain = batch_close_prompt(
+            &[
+                pane("bash", PaneStatus::Idle),
+                pane("cmd", PaneStatus::Idle),
+            ],
+            shell,
+        )
         .unwrap();
         assert_eq!(plain.title, t("paneGroup", "closeTerminalTitle"));
         assert!(plain.message.contains('2'));
@@ -1076,21 +1156,27 @@ mod tests {
         );
         assert!(plain.detail.is_empty());
 
-        let mixed = batch_close_prompt(&[
-            pane("bash", PaneStatus::Idle),
-            pane("pi", PaneStatus::AiWorking),
-            pane("cmd", PaneStatus::Idle),
-        ])
+        let mixed = batch_close_prompt(
+            &[
+                pane("bash", PaneStatus::Idle),
+                pane("pi", PaneStatus::AiWorking),
+                pane("cmd", PaneStatus::Idle),
+            ],
+            shell,
+        )
         .unwrap();
         assert_eq!(mixed.title, t("paneGroup", "closeAiTitle"));
         assert!(mixed.message.contains('3') && mixed.message.contains('1'));
         assert_eq!(mixed.detail, vec!["pi".to_string()]);
         assert!(mixed.ai_busy, "AI 正在干活:偏好关着也要问");
 
-        let dead = batch_close_prompt(&[
-            pane("bash", PaneStatus::Error),
-            pane("cmd", PaneStatus::Error),
-        ])
+        let dead = batch_close_prompt(
+            &[
+                pane("bash", PaneStatus::Error),
+                pane("cmd", PaneStatus::Error),
+            ],
+            shell,
+        )
         .unwrap();
         assert!(dead.dead, "全部已退出:免确认");
         assert!(!close_needs_prompt(
@@ -1224,7 +1310,7 @@ mod tests {
             pane("pwsh", PaneStatus::AiIdle),
         ];
         assert_eq!(
-            ai_session_labels(&panes),
+            ai_session_labels(&panes, shell),
             vec!["codex 跑测试".to_string(), "pwsh".to_string()]
         );
     }
@@ -1233,7 +1319,7 @@ mod tests {
     #[test]
     fn 没有_ai_时盘点为空() {
         let panes = vec![pane("bash", PaneStatus::Idle), pane("cmd", PaneStatus::Error)];
-        assert!(ai_session_labels(&panes).is_empty());
+        assert!(ai_session_labels(&panes, shell).is_empty());
     }
 
     /// 关窗口径**比关 tab 多一条 pty_id**:恢复出来还没起进程的 pane 关掉不损失
@@ -1273,12 +1359,12 @@ mod tests {
     fn 关窗清单每行的拼串() {
         let mut p = pane("pwsh", PaneStatus::AiWorking);
         p.pty_id = Some(1);
-        assert_eq!(window_close_line("mini-term", &p), "· mini-term / pwsh");
-        assert_eq!(window_close_line("", &p), "· pwsh");
+        assert_eq!(window_close_line("mini-term", p.label()), "· mini-term / pwsh");
+        assert_eq!(window_close_line("", p.label()), "· pwsh");
 
         p.custom_title = Some("codex 跑测试".into());
         assert_eq!(
-            window_close_line("mini-term", &p),
+            window_close_line("mini-term", p.label()),
             "· mini-term / codex 跑测试"
         );
     }

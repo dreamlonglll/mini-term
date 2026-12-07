@@ -1,6 +1,6 @@
 //! 进程级共享的异步 HTTP 客户端单例(`zed-reqwest` async)。
 //!
-//! 文件预览外链图片([`crate::file_viewer::http`])、远程通知([`crate::remote_notify`])、
+//! 文件预览外链图片(mt-app 的 `file_viewer::http`)、远程通知([`crate::remote_notify`])、
 //! 模型价格表([`crate::pricing`])与版本自检([`crate::update_check`])共用同一个
 //! [`reqwest::Client`],共享连接池与 TLS 会话缓存;超时与请求头由各调用方按单次请求
 //! `.timeout(...)` / `.header(...)` 各自指定。
@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 /// 与此前各调用方各自 `Client::builder().build()` 的行为一致。
 ///
 /// ⚠️ 应在 [`run_async`] 内部调用,确保首次构造与网络请求均处于共享 tokio 运行时中。
-pub(crate) fn try_client() -> Result<&'static reqwest::Client, reqwest::Error> {
+pub fn try_client() -> Result<&'static reqwest::Client, reqwest::Error> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client);
@@ -32,7 +32,7 @@ pub(crate) fn try_client() -> Result<&'static reqwest::Client, reqwest::Error> {
 
 /// 进程级共享异步客户端的兜底入口:构建失败时退回 `Client::default()`。
 /// 用于预览器等不把客户端构建失败单独暴露为 `reqwest::Error` 的路径。
-pub(crate) fn client() -> &'static reqwest::Client {
+pub fn client() -> &'static reqwest::Client {
     try_client().unwrap_or_else(|err| {
         tracing::warn!(
             "[http] 初始化共享客户端失败,回落默认实例: {}",
@@ -44,7 +44,7 @@ pub(crate) fn client() -> &'static reqwest::Client {
 }
 
 /// 在进程级共享 tokio 运行时(`mt-async-io`)上执行一段异步 HTTP future。
-pub(crate) async fn run_async<F, T>(fut: F) -> Result<T, String>
+pub async fn run_async<F, T>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,

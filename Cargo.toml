@@ -118,6 +118,12 @@ toml_edit = "0.22"
 # 结构化日志门面与订阅器(已在 gpui / tokio 依赖树里锁死同版本,净新增 crate = 0)。
 tracing = "0.1"
 tracing-subscriber = "0.3"
+# 跨多个工作区 crate 共用的异步 HTTP 客户端(zed-reqwest,零新增 crate)。
+reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = [
+    "rustls-tls-native-roots",
+    "charset",
+    "http2",
+] }
 # SQLite:config.db(mt-config)/ layout.db(mt-layout)/ usage.db(mt-usage) 三家共用。
 #
 # ⚠️ **版本必须三家一致**:同一棵依赖树里出现两个 rusqlite 会连带两份
@@ -164,6 +170,9 @@ mt-relay = { path = "crates/mt-relay" }
 # 位置在 mt-core 之上、mt-config / mt-ssh / mt-app 之下;经 mt-ssh 进入三个 sidecar,
 # 所以它自己的依赖表也只许有 ring / base64 / serde / zeroize 这一级(见其 Cargo.toml)。
 mt-secret = { path = "crates/mt-secret" }
+# 进程内无 GPUI 服务运行时(终端会话 / 应用核心服务 / 移动端中转 / 远程通知 / 扩展下载等)。
+# **铁律**:绝不依赖 gpui / mt-ui(由 tests/layers.test.cjs 守门)。
+mt-service = { path = "crates/mt-service" }
 # 共享 SSH 通信层(russh 持久会话池 + SFTP 原语),收尾-1 批自 `src-tauri/mt-ssh`
 # 移入;BB 批(SSH 全套 UI)接线用。
 mt-ssh = { path = "crates/mt-ssh" }

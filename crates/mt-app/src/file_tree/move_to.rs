@@ -144,7 +144,7 @@ pub(super) fn move_to_menu_item(
 ) -> MenuEntry {
     let cached: RefCell<Option<Entity<MoveToPanel>>> = RefCell::new(None);
     MenuItem::new(t("fileTree", "menu.moveTo"))
-        .submenu_element(move |_window, cx| {
+        .submenu_element(move |_live, _window, cx| {
             let mut slot = cached.borrow_mut();
             let panel = slot.get_or_insert_with(|| {
                 let (tree, context, connection, source) = (

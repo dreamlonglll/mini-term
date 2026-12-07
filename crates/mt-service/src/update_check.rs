@@ -7,7 +7,7 @@
 //! 网络调用([`fetch_releases`] / [`fetch_latest_release`])经共享异步 HTTP 客户端
 //! 跑在 `mt-async-io` 运行时上,调用方在后台任务中 `.await` 即可。
 
-use crate::i18n::{t, tr};
+use mt_i18n::{t, tr};
 
 /// 语义版本比较(原版 `src/utils/updateChecker.ts:11-19` 只做主干数值比较;
 /// v1.0.0-beta 起 tag 带预发布段,这里按 SemVer 补齐精度):
@@ -303,7 +303,7 @@ pub fn pick_latest(releases: Vec<ReleaseInfo>, current: &str) -> Option<ReleaseI
 }
 
 /// 拉列表 + 频道过滤后的「最新 release」,about 页手动检查用。
-pub(crate) async fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+pub async fn fetch_latest_release() -> Result<ReleaseInfo, String> {
     pick_latest(fetch_releases().await?, env!("CARGO_PKG_VERSION"))
         .ok_or_else(|| t("updateChecker", "noRelease").to_string())
 }

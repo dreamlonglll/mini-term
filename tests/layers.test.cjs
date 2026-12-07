@@ -113,6 +113,12 @@ const CLOSURE_BANS = [
     rule: 'mt-app-core 不许依赖 gpui / mt-ui / mt-remote',
     source: 'AGENTS.md crate 表 mt-app-core 行「不依赖 gpui」+ crates/mt-app-core/Cargo.toml',
   },
+  {
+    crate: 'mt-service',
+    ban: ['gpui-pre', 'gpui-fast', 'mt-ui'],
+    rule: 'mt-service 不许依赖 gpui / mt-ui',
+    source: 'AGENTS.md crate 表 mt-service 行 + 「服务层与 GUI 分离」节 + crates/mt-service/Cargo.toml',
+  },
 ];
 
 /**

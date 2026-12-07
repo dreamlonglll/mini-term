@@ -47,10 +47,9 @@ impl AppStore {
         project_id: &str,
         shell: ShellConfig,
         custom_title: Option<String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        self.append_pane_background_with_cwd(project_id, shell, custom_title, None, window, cx)
+        self.append_pane_background_with_cwd(project_id, shell, custom_title, None, cx)
     }
 
     /// 移动端发起/恢复会话时挂后台 pane,支持显式指定启动目录(Claude 子目录会话
@@ -62,11 +61,10 @@ impl AppStore {
         shell: ShellConfig,
         custom_title: Option<String>,
         cwd: Option<String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let project = self.project(project_id)?.clone();
-        let mut pane = self.spawn_pane(&project, &shell, cwd, window, cx)?;
+        let mut pane = self.spawn_pane(&project, &shell, cwd, cx)?;
         pane.custom_title = custom_title;
         let pane_id = pane.id.clone();
         let pty_id = pane.pty_id;
@@ -170,7 +168,7 @@ impl AppStore {
     ) -> Option<String> {
         let project = self.project(project_id)?.clone();
         let shell = shell.or_else(|| self.resolve_shell(None))?;
-        let pane = self.spawn_pane(&project, &shell, None, window, cx)?;
+        let pane = self.spawn_pane(&project, &shell, None, cx)?;
         let pane_id = pane.id.clone();
 
         let state = self.project_states.get_mut(project_id)?;

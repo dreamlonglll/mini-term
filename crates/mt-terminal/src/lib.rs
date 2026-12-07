@@ -44,13 +44,17 @@ pub mod kitty;
 pub mod links;
 pub mod osc52;
 pub mod osc7501;
+pub mod palette;
 pub mod screen;
 mod takeover;
 pub mod width;
+pub mod win32_input;
 
 pub use osc7501::{BlockedKind, ProgramState, ProgramStatus};
+pub use palette::{TerminalPalette, color_request_rgb, emulator_color_rgb};
 pub use screen::{ScreenLine, ScreenSnapshot, ScreenSpan};
 pub use takeover::TakeoverSnapshot;
+pub use win32_input::held_prefix_record;
 use width::{Scratch, WidthOverride};
 
 /// 把 alacritty 整个重新导出。渲染层(`mt-ui`)要用 `Cell` / `Flags` / `Color` /

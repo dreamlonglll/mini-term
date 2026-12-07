@@ -83,22 +83,22 @@ impl AppStore {
     ///
     /// 跑的时机:新增标记时、跳转前、下拉打开时 —— **一律不在渲染路径上**
     /// (见 [`crate::markers`] 模块注释)。
-    fn refresh_markers(&mut self, pty_id: u32, cx: &mut Context<Self>) -> bool {
-        let Some(entity) = self.terminals.get(&pty_id).cloned() else {
+    fn refresh_markers(&mut self, pty_id: u32, _cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.sessions.get(&pty_id).cloned() else {
             return false;
         };
-        let pane = entity.read(cx);
-        let (history, max) = pane.scrollback_state();
+        let (history, max) = session.scrollback_state();
         // alt screen 期间读的是备用 grid,校验会把整份标记误杀、回扫也扫不到主屏
-        let probe_ok = pane.can_probe_lines();
-        let (bottom, viewport) = pane.scan_bounds();
+        let probe_ok = session.can_probe_lines();
+        let (bottom, viewport) = session.scan_bounds();
         let Some(list) = self.markers_by_pty.get_mut(&pty_id) else {
             return false;
         };
         let mut changed = markers::prune(list, history, max);
         if probe_ok {
-            changed |= markers::prune_stale(list, |anchor| pane.line_fingerprint(anchor));
-            changed |= markers::relocate_pending(list, bottom, viewport, |row| pane.line_text(row));
+            changed |= markers::prune_stale(list, |anchor| session.line_fingerprint(anchor));
+            changed |=
+                markers::relocate_pending(list, bottom, viewport, |row| session.line_text(row));
         }
         let empty = list.is_empty();
         if empty {
@@ -216,16 +216,21 @@ impl AppStore {
         // 退出登记同理:留着会让复用同一编号的新 PTY 一开就顶着「已断开」遮罩
         self.exited_ptys.remove(&pty_id);
         self.terminal_focus.remove(&pty_id);
-        // SSH 交互浮层:nonce 注销(之后用它连上来的一律断开),记录随 pane 一起清掉。
-        // 重启换 PTY 也走这里 —— 新 PTY 拿新 nonce、新视图从空开始
-        crate::ssh_activity::forget_pty(pty_id);
+        // SSH 交互浮层:nonce 由下面的 `session.shutdown()` 注销(之后用它连上来的一律断开),
+        // 记录随 pane 一起清掉(`clear_ssh_activity`)。重启换 PTY 也走这里 —— 新 PTY 拿新
+        // nonce、新视图从空开始。nonce 只在 `start_pty_with` 里登记,同一处当场把会话放进
+        // `sessions`,所以有 nonce 就一定有会话可 shutdown
+        self.session_pumps.remove(&pty_id);
+        if let Some(session) = self.sessions.remove(&pty_id) {
+            session.shutdown();
+        }
         if let Some(entity) = self.terminals.remove(&pty_id) {
             // 组合中关 pane:先把预编辑收掉,免得 IME 还挂在一个即将消失的
             // 输入宿主上(marked range 不收回,下一次按键会被 IME 永久劫持)
             entity.update(cx, |pane, cx| {
                 pane.clear_preedit(cx);
                 pane.clear_ssh_activity(cx);
-                pane.shutdown();
+                pane.close_search_state();
             });
         }
         self.pane_subs.remove(&pty_id);

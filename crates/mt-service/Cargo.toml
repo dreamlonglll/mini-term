@@ -1,0 +1,47 @@
+[package]
+name = "mt-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+# mini-term 进程内无 GPUI 服务运行时：
+# 承载终端会话运行时、应用核心状态服务、移动端中转桥接、远程通知、
+# 版本检查、扩展下载引擎、SSH 活动抄送服务等全部与 GUI 窗口无关的后端编排。
+#
+# **铁律**:绝不依赖 gpui / gpui-component / mt-ui（由 tests/layers.test.cjs 守门），
+# 自动进入 .github/scripts/non_gpui_packages.mjs 的跨平台快速测试集合。
+
+[dependencies]
+mt-ai.workspace = true
+mt-app-core.workspace = true
+mt-config.workspace = true
+mt-core.workspace = true
+mt-extensions.workspace = true
+mt-i18n.workspace = true
+mt-layout.workspace = true
+mt-project.workspace = true
+mt-pty.workspace = true
+mt-relay.workspace = true
+mt-remote.workspace = true
+mt-secret.workspace = true
+mt-terminal.workspace = true
+mt-usage.workspace = true
+
+anyhow.workspace = true
+chrono.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+qrcode.workspace = true
+reqwest.workspace = true
+ring = "0.17"
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-segmentation.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
