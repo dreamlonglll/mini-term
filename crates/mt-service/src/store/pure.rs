@@ -198,11 +198,7 @@ pub fn next_maximized(current: Option<&str>, requested: Option<&str>) -> Option<
 }
 
 /// 目标 pane 是不是被最大化折掉了：别的组正铺满，它所在的组缩在折叠条里。
-pub fn folded_by_maximize(
-    layout: &SplitNode,
-    maximized: Option<&str>,
-    pane_id: &str,
-) -> bool {
+pub fn folded_by_maximize(layout: &SplitNode, maximized: Option<&str>, pane_id: &str) -> bool {
     let Some(max_leaf) = maximized.and_then(|id| layout.leaf_of_pane(id)) else {
         return false;
     };
@@ -375,11 +371,7 @@ pub fn decide_resume_cwd(
 }
 
 /// 把后台反查所得的会话 cwd 写回 pane 的会话身份。返回「真改了」。
-pub fn apply_resolved_session_cwd(
-    session: &mut AiSessionRef,
-    session_id: &str,
-    cwd: &str,
-) -> bool {
+pub fn apply_resolved_session_cwd(session: &mut AiSessionRef, session_id: &str, cwd: &str) -> bool {
     if session.session_id != session_id || session.cwd.as_deref() == Some(cwd) {
         return false;
     }
@@ -667,7 +659,11 @@ mod tests {
 
     #[test]
     fn ai项目入选只看有没有_ai会话() {
-        let projects = [project("p1", "一"), project("p2", "二"), project("p3", "三")];
+        let projects = [
+            project("p1", "一"),
+            project("p2", "二"),
+            project("p3", "三"),
+        ];
         let panes = vec![
             pane("p1", "a", PaneStatus::Idle, false),
             pane("p2", "b", PaneStatus::AiIdle, false),
@@ -779,7 +775,10 @@ mod tests {
     #[test]
     fn 状态灯取最紧急一档() {
         let done = |id: &str| id == "d";
-        assert_eq!(compute_title_bar_light(Vec::new(), done), TitleBarLight::Idle);
+        assert_eq!(
+            compute_title_bar_light(Vec::new(), done),
+            TitleBarLight::Idle
+        );
         assert_eq!(
             compute_title_bar_light(vec![pane("p", "d", PaneStatus::Idle, false)], done),
             TitleBarLight::Done
@@ -1027,7 +1026,16 @@ mod tests {
 
     #[test]
     fn 自动续接的_id_白名单() {
-        for bad in ["a b", "a;rm -rf /", "a|b", "a\nb", "a$(x)", "a`x`", "a'b", ""] {
+        for bad in [
+            "a b",
+            "a;rm -rf /",
+            "a|b",
+            "a\nb",
+            "a$(x)",
+            "a`x`",
+            "a'b",
+            "",
+        ] {
             let s = session(Some("claude"), bad);
             assert!(
                 resolve_auto_resume_command(true, true, Some(&s), false).is_none(),
@@ -1260,10 +1268,15 @@ mod tests {
         assert!(
             resolve_fork_edge(&pending("claude", "p"), &identity(Some("codex"), "c")).is_none()
         );
-        assert!(resolve_fork_edge(&pending("claude", "p"), &identity(Some("claude"), "")).is_none());
         assert!(
-            resolve_fork_edge(&pending("claude", "same"), &identity(Some("claude"), "same"))
-                .is_none()
+            resolve_fork_edge(&pending("claude", "p"), &identity(Some("claude"), "")).is_none()
+        );
+        assert!(
+            resolve_fork_edge(
+                &pending("claude", "same"),
+                &identity(Some("claude"), "same")
+            )
+            .is_none()
         );
     }
 
@@ -1306,10 +1319,9 @@ mod tests {
             r#"{"agent":"claude","sessionId":"child-1","parentSessionId":"parent-1","forkPointUuid":"m1"}"#
         );
 
-        let parsed: mt_config::SavedLineageEdge = serde_json::from_str(
-            r#"{"agent":"codex","sessionId":"c","parentSessionId":"p"}"#,
-        )
-        .unwrap();
+        let parsed: mt_config::SavedLineageEdge =
+            serde_json::from_str(r#"{"agent":"codex","sessionId":"c","parentSessionId":"p"}"#)
+                .unwrap();
         assert_eq!(parsed.agent, "codex");
         assert_eq!(parsed.session_id, "c");
         assert_eq!(parsed.parent_session_id, "p");
@@ -1340,7 +1352,10 @@ mod tests {
     fn 最大化开关三态() {
         assert_eq!(next_maximized(None, Some("p1")).as_deref(), Some("p1"));
         assert_eq!(next_maximized(Some("p1"), Some("p1")), None);
-        assert_eq!(next_maximized(Some("p1"), Some("p2")).as_deref(), Some("p2"));
+        assert_eq!(
+            next_maximized(Some("p1"), Some("p2")).as_deref(),
+            Some("p2")
+        );
         assert_eq!(next_maximized(Some("p1"), None), None);
         assert_eq!(next_maximized(None, None), None);
     }

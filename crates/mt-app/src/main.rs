@@ -496,7 +496,8 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Some(event) = ai_events.next().await {
                 cx.update(|cx| {
-                    let alert = store_for_ai.update(cx, |store, cx| store.apply_ai_event(event, cx));
+                    let alert =
+                        store_for_ai.update(cx, |store, cx| store.apply_ai_event(event, cx));
                     if let Some(alert) = alert {
                         notify::deliver_app_alert(alert, cx);
                     }

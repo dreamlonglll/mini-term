@@ -376,7 +376,6 @@ pub fn pick_attention_target<'a>(
         .or(working)
 }
 
-
 #[cfg(test)]
 mod toast_kind_tests {
     use super::*;
@@ -459,13 +458,25 @@ mod tests {
     #[test]
     fn 完成判据只认下降沿与_stop() {
         use PaneStatus::*;
-        assert!(is_completion(AiWorking, AiIdle, None), "无 hook 的降级路径必须放行");
+        assert!(
+            is_completion(AiWorking, AiIdle, None),
+            "无 hook 的降级路径必须放行"
+        );
         assert!(is_completion(AiWorking, AiIdle, Some("Stop")));
         assert!(!is_completion(AiWorking, AiIdle, Some("StopFailure")));
         assert!(!is_completion(AiWorking, AiIdle, Some("PermissionRequest")));
-        assert!(!is_completion(AiWorking, AiIdle, Some("Stall")), "停摆兜底不是完成");
-        assert!(!is_completion(AiWorking, AiIdle, Some("Interrupt")), "用户打断不是完成");
-        assert!(!is_completion(AiIdle, AiIdle, Some("Stop")), "没有下降沿不算");
+        assert!(
+            !is_completion(AiWorking, AiIdle, Some("Stall")),
+            "停摆兜底不是完成"
+        );
+        assert!(
+            !is_completion(AiWorking, AiIdle, Some("Interrupt")),
+            "用户打断不是完成"
+        );
+        assert!(
+            !is_completion(AiIdle, AiIdle, Some("Stop")),
+            "没有下降沿不算"
+        );
         assert!(!is_completion(AiWorking, Idle, None));
     }
 
@@ -526,7 +537,11 @@ mod tests {
         assert_eq!(tracker.unread_count(), 1);
 
         let plan = tracker.apply(
-            &transition(PaneStatus::AiIdle, PaneStatus::AiIdle, Some("PermissionRequest")),
+            &transition(
+                PaneStatus::AiIdle,
+                PaneStatus::AiIdle,
+                Some("PermissionRequest"),
+            ),
             &prefs(),
         );
         assert_eq!(tracker.unread_count(), 0);

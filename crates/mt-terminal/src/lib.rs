@@ -54,8 +54,8 @@ pub use osc7501::{BlockedKind, ProgramState, ProgramStatus};
 pub use palette::{TerminalPalette, color_request_rgb, emulator_color_rgb};
 pub use screen::{ScreenLine, ScreenSnapshot, ScreenSpan};
 pub use takeover::TakeoverSnapshot;
-pub use win32_input::held_prefix_record;
 use width::{Scratch, WidthOverride};
+pub use win32_input::held_prefix_record;
 
 /// 把 alacritty 整个重新导出。渲染层(`mt-ui`)要用 `Cell` / `Flags` / `Color` /
 /// `TermMode` / `Selection` 这些类型,统一从这里取,避免各 crate 各自写一份

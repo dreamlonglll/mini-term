@@ -10,7 +10,9 @@ use futures::channel::{mpsc, oneshot};
 use mt_app_core::ai::AiBridge;
 use mt_app_core::output_gate::{GateState, OutputGate};
 use mt_app_core::quick_ssh::{QuickSshOutcome, QuickSshTracker};
-use mt_app_core::shell_link::{self, Feed, FeedAction, LinkPhase, PromptEvent, SessionEnd, ShellLink, ShellPort};
+use mt_app_core::shell_link::{
+    self, Feed, FeedAction, LinkPhase, PromptEvent, SessionEnd, ShellLink, ShellPort,
+};
 use mt_app_core::ssh_takeover::{self, Admission, BaseExit, FirstScreen, TakeoverState};
 use mt_config::SshConnection;
 use mt_i18n::{t, tr};
@@ -109,8 +111,12 @@ pub(super) struct Takeover {
 }
 
 pub(super) enum TakeoverStage {
-    Waiting { timer: Option<AbortOnDrop> },
-    Active { snapshot: Option<Box<TakeoverSnapshot>> },
+    Waiting {
+        timer: Option<AbortOnDrop>,
+    },
+    Active {
+        snapshot: Option<Box<TakeoverSnapshot>>,
+    },
 }
 
 pub(super) enum DeferredExit {
@@ -119,7 +125,10 @@ pub(super) enum DeferredExit {
 }
 
 enum TakeoverEnd {
-    Ended { notice: String, lost: Option<String> },
+    Ended {
+        notice: String,
+        lost: Option<String>,
+    },
     Failed(String),
     Cancelled(String),
     Disconnected(String),
@@ -291,7 +300,12 @@ impl TerminalSession {
         self.apply_feed(LinkRole::Overlay, bytes, feed);
     }
 
-    pub(super) fn apply_feed(self: &Arc<Self>, role: LinkRole, bytes: &[u8], feed: Feed<PromptReply>) {
+    pub(super) fn apply_feed(
+        self: &Arc<Self>,
+        role: LinkRole,
+        bytes: &[u8],
+        feed: Feed<PromptReply>,
+    ) {
         if !feed.show.is_empty() {
             self.show(&feed.show);
         }
@@ -878,7 +892,9 @@ impl OutputSink {
                 if next.is_none() {
                     watching.store(false, Ordering::Relaxed);
                 }
-                let _ = self.signal.unbounded_send(SessionSignal::SshConnected(next));
+                let _ = self
+                    .signal
+                    .unbounded_send(SessionSignal::SshConnected(next));
             }
         }
         let _ = self.signal.unbounded_send(SessionSignal::Output);
@@ -1104,13 +1120,18 @@ mod tests {
         assert!(s.in_ssh_takeover(), "代数对不上的收场什么都不动");
         assert_eq!(s.base_gate.state(), GateState::Drop);
 
-        s.finish_takeover(id, TakeoverEnd::Disconnected("Connection to h closed.".into()));
+        s.finish_takeover(
+            id,
+            TakeoverEnd::Disconnected("Connection to h closed.".into()),
+        );
         assert!(!s.in_ssh_takeover());
         assert_eq!(s.base_gate.state(), GateState::Pass);
         assert!(local_modes_intact(s), "收场还原本地模式位");
         let visible = s.emulator.visible_lines();
         assert!(
-            visible.first().is_some_and(|line| line.starts_with("local $")),
+            visible
+                .first()
+                .is_some_and(|line| line.starts_with("local $")),
             "本地屏幕写回可见区: {visible:?}"
         );
     }

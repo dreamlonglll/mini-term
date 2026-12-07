@@ -363,4 +363,3 @@ mod wave_tests {
         assert_eq!(a, build_notification_wave().as_slice());
     }
 }
-

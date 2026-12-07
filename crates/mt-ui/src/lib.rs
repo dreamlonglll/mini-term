@@ -108,12 +108,10 @@ pub use motion::{Transition, TransitionSpec, TweenMap, reduce_motion, set_reduce
 pub use terminal::{
     CopiedTip, DamageStats, DwellConfig, FlashLine, FrameGeometry, HighlightKind, HighlightSpan,
     InstallInputHandler, MINI_REFRESH_MS, MiniTerminalElement, OnGridResize, OnInput, OnPaste,
-    OnSearchClose, OnSelectionCopied,
-    PasteAction, PreeditText, ScrollbarStyle, SearchBarEvent, SearchBarLabels, SearchColors,
-    SearchDirection,
-    SearchHighlights, SearchLimits, SearchMatch, SearchOptions, TerminalElement, TerminalSearch,
-    TerminalSearchBar, TerminalStyle, TerminalTheme, TerminalView, is_text_input_key,
-    keystroke_to_bytes, paste_to_bytes, rgb8,
+    OnSearchClose, OnSelectionCopied, PasteAction, PreeditText, ScrollbarStyle, SearchBarEvent,
+    SearchBarLabels, SearchColors, SearchDirection, SearchHighlights, SearchLimits, SearchMatch,
+    SearchOptions, TerminalElement, TerminalSearch, TerminalSearchBar, TerminalStyle,
+    TerminalTheme, TerminalView, is_text_input_key, keystroke_to_bytes, paste_to_bytes, rgb8,
 };
 pub use theme_bridge::{
     Appearance, AppliedThemePack, BackgroundArt, ThemePackColors, ThemePackDef, ThemeTokens,

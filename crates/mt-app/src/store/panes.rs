@@ -1157,11 +1157,12 @@ impl AppStore {
         let theme = self.terminal_theme.clone();
         let dwell = self.selection_dwell();
         let entity = cx.new(|cx| TerminalPane::attach(session, style, theme, dwell, cx));
-        let sub = cx.subscribe(&entity, move |store, _entity, event: &PaneEvent, cx| {
-            match event {
+        let sub = cx.subscribe(
+            &entity,
+            move |store, _entity, event: &PaneEvent, cx| match event {
                 PaneEvent::Focused => store.note_terminal_focused(pty_id, cx),
-            }
-        });
+            },
+        );
         let focus = entity.read(cx).focus_handle(cx).downgrade();
         self.pane_subs.insert(pty_id, sub);
         self.terminal_focus.insert(pty_id, focus);

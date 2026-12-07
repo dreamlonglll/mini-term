@@ -2061,9 +2061,16 @@ mod tests {
             menu.update(cx, |menu, _| menu.open.is_none() && menu.closing.is_some()),
             "还在退场"
         );
-        assert_eq!(lives.borrow().last(), Some(&false), "退场中画面板时 live = false");
+        assert_eq!(
+            lives.borrow().last(),
+            Some(&false),
+            "退场中画面板时 live = false"
+        );
         cx.update(|window, _| {
-            assert!(term.is_focused(window), "焦点留在终端上,没被退场中的面板抢回去");
+            assert!(
+                term.is_focused(window),
+                "焦点留在终端上,没被退场中的面板抢回去"
+            );
         });
 
         // 根面板贴着 (40, 40) 往右下长,(50, 50) 落在它里面

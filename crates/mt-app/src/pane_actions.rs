@@ -1359,7 +1359,10 @@ mod tests {
     fn 关窗清单每行的拼串() {
         let mut p = pane("pwsh", PaneStatus::AiWorking);
         p.pty_id = Some(1);
-        assert_eq!(window_close_line("mini-term", p.label()), "· mini-term / pwsh");
+        assert_eq!(
+            window_close_line("mini-term", p.label()),
+            "· mini-term / pwsh"
+        );
         assert_eq!(window_close_line("", p.label()), "· pwsh");
 
         p.custom_title = Some("codex 跑测试".into());

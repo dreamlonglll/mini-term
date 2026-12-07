@@ -661,7 +661,6 @@ pub fn component_name(id: ComponentId) -> String {
     }
 }
 
-
 /// 失败原因的界面文案(本地化短语 + 技术细节)。
 pub fn describe(error: &DownloadError) -> String {
     match error {

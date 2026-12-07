@@ -35,8 +35,14 @@ mod tests {
 
     #[test]
     fn 裸_esc_与会挂起的前缀命中记录其余放行() {
-        assert_eq!(held_prefix_record(b"\x1b"), Some(&b"\x1b[27;1;27;1;0;1_"[..]));
-        assert_eq!(held_prefix_record(b"\x1b\x7f"), Some(&b"\x1b[8;14;8;1;2;1_"[..]));
+        assert_eq!(
+            held_prefix_record(b"\x1b"),
+            Some(&b"\x1b[27;1;27;1;0;1_"[..])
+        );
+        assert_eq!(
+            held_prefix_record(b"\x1b\x7f"),
+            Some(&b"\x1b[8;14;8;1;2;1_"[..])
+        );
         assert_eq!(held_prefix_record(b"\x1b[A"), None);
         assert_eq!(held_prefix_record(b"a"), None);
     }

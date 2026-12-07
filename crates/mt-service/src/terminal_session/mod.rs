@@ -376,14 +376,15 @@ impl TerminalSession {
             ),
             scrollback,
         );
-        let emulator = Arc::new(emulator.with_kitty_graphics(mt_app_core::kitty_graphics::active()));
+        let emulator =
+            Arc::new(emulator.with_kitty_graphics(mt_app_core::kitty_graphics::active()));
 
         let (signal_tx, signal_rx) = mpsc::unbounded::<SessionSignal>();
         let (events_tx, events_rx) = mpsc::unbounded::<SessionEvent>();
         let quick_ssh = Arc::new(Mutex::new(QuickSshTracker::new()));
         let quick_ssh_watching = Arc::new(AtomicBool::new(false));
-        let osc52_bits =
-            (if osc52_write { OSC52_WRITE_BIT } else { 0 }) | (if osc52_read { OSC52_READ_BIT } else { 0 });
+        let osc52_bits = (if osc52_write { OSC52_WRITE_BIT } else { 0 })
+            | (if osc52_read { OSC52_READ_BIT } else { 0 });
 
         let (base_gate, initial_base, next_link_id, pending_start) = match start {
             SessionStart::Pty(launch) => {
@@ -753,7 +754,8 @@ impl TerminalSession {
             ClearBufferPlan::ScrollbackOnly => self.emulator.clear_scrollback(),
             ClearBufferPlan::ShellRedraw => {
                 self.emulator.clear_scrollback();
-                self.inner.lock().scrollback_purge_until = Some(Instant::now() + CLEAR_REDRAW_WINDOW);
+                self.inner.lock().scrollback_purge_until =
+                    Some(Instant::now() + CLEAR_REDRAW_WINDOW);
                 self.write(b"\x0c");
             }
         }
@@ -1389,7 +1391,8 @@ async fn run_wake_loop(
                 _ => None,
             }
         };
-        let exited = exit_code.is_some_and(|code| session.report_base_exit(DeferredExit::Pty(code)));
+        let exited =
+            exit_code.is_some_and(|code| session.report_base_exit(DeferredExit::Pty(code)));
         if !exited && output {
             session.notify_redraw(RedrawKind::Output);
         }

@@ -680,8 +680,8 @@ pub fn qr_module_px(width: usize, canvas_px: f32, quiet: usize) -> (f32, f32) {
 
 /// 编码一段文本成二维码。纠错等级 **M**。
 pub fn encode_qr(text: &str) -> Option<QrMatrix> {
-    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
-        .ok()?;
+    let code =
+        qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
     let width = code.width();
     let dark = code
         .to_colors()
@@ -884,10 +884,22 @@ mod tests {
 
     #[test]
     fn 中转地址转网页地址的四种前缀() {
-        assert_eq!(relay_http_base("wss://r.example.com"), "https://r.example.com");
-        assert_eq!(relay_http_base("ws://r.example.com"), "http://r.example.com");
-        assert_eq!(relay_http_base("https://r.example.com"), "https://r.example.com");
-        assert_eq!(relay_http_base("http://r.example.com"), "http://r.example.com");
+        assert_eq!(
+            relay_http_base("wss://r.example.com"),
+            "https://r.example.com"
+        );
+        assert_eq!(
+            relay_http_base("ws://r.example.com"),
+            "http://r.example.com"
+        );
+        assert_eq!(
+            relay_http_base("https://r.example.com"),
+            "https://r.example.com"
+        );
+        assert_eq!(
+            relay_http_base("http://r.example.com"),
+            "http://r.example.com"
+        );
         assert_eq!(relay_http_base("r.example.com"), "https://r.example.com");
     }
 
@@ -979,7 +991,10 @@ mod tests {
 
     #[test]
     fn 启动器副行有_shell_时才带前缀() {
-        assert_eq!(launcher_subtitle(Some("pwsh"), "claude"), "pwsh \u{203a} claude");
+        assert_eq!(
+            launcher_subtitle(Some("pwsh"), "claude"),
+            "pwsh \u{203a} claude"
+        );
         assert_eq!(launcher_subtitle(None, "claude"), "claude");
         assert_eq!(launcher_subtitle(Some(""), "claude"), "claude");
     }
@@ -1079,7 +1094,10 @@ mod tests {
             project_tree: None,
             ..Default::default()
         };
-        let ids: Vec<String> = ordered_projects(&config).into_iter().map(|p| p.id).collect();
+        let ids: Vec<String> = ordered_projects(&config)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         assert_eq!(ids, ["a", "b"]);
     }
 
@@ -1116,13 +1134,20 @@ mod tests {
         let snapshot = build_snapshot(&projects, &panes, &mut ai_pane_ids);
         assert_eq!(snapshot.len(), 2);
         assert_eq!(snapshot[1].panes.len(), 0);
-        let ids: Vec<&str> = snapshot[0].panes.iter().map(|p| p.pane_id.as_str()).collect();
+        let ids: Vec<&str> = snapshot[0]
+            .panes
+            .iter()
+            .map(|p| p.pane_id.as_str())
+            .collect();
         assert_eq!(ids, ["p1", "p2"]);
         assert_eq!(snapshot[0].panes[0].status, "ai-working");
         assert_eq!(snapshot[0].panes[0].pty_id, Some(7));
         assert_eq!(snapshot[0].panes[1].pty_id, None);
         assert_eq!(snapshot[0].group_path, ["组"]);
-        assert_eq!(ai_pane_ids, HashSet::from(["p1".to_string(), "p2".to_string()]));
+        assert_eq!(
+            ai_pane_ids,
+            HashSet::from(["p1".to_string(), "p2".to_string()])
+        );
     }
 
     #[test]
@@ -1194,11 +1219,17 @@ mod tests {
         let mut ai_pane_ids = HashSet::new();
 
         let mut panes = HashMap::new();
-        panes.insert("a".to_string(), vec![pane("p1", PaneStatus::AiWorking, Some(1))]);
+        panes.insert(
+            "a".to_string(),
+            vec![pane("p1", PaneStatus::AiWorking, Some(1))],
+        );
         let first = build_snapshot(&projects, &panes, &mut ai_pane_ids);
         assert_eq!(first[0].panes.len(), 1);
 
-        panes.insert("a".to_string(), vec![pane("p1", PaneStatus::Error, Some(1))]);
+        panes.insert(
+            "a".to_string(),
+            vec![pane("p1", PaneStatus::Error, Some(1))],
+        );
         let second = build_snapshot(&projects, &panes, &mut ai_pane_ids);
         assert_eq!(second[0].panes.len(), 1);
         assert_eq!(second[0].panes[0].status, "error");
@@ -1219,7 +1250,10 @@ mod tests {
             group_path: vec![],
         }];
         let mut panes = HashMap::new();
-        panes.insert("a".to_string(), vec![pane("p1", PaneStatus::AiIdle, Some(1))]);
+        panes.insert(
+            "a".to_string(),
+            vec![pane("p1", PaneStatus::AiIdle, Some(1))],
+        );
 
         let mut ids_a = HashSet::new();
         let mut ids_b = HashSet::new();
@@ -1227,16 +1261,19 @@ mod tests {
             build_snapshot(&projects, &panes, &mut ids_a),
             build_snapshot(&projects, &panes, &mut ids_b)
         );
-        panes.insert("a".to_string(), vec![pane("p1", PaneStatus::AiWorking, Some(1))]);
-        assert_ne!(
-            build_snapshot(&projects, &panes, &mut ids_a),
-            {
-                let mut ids = HashSet::new();
-                let mut old = HashMap::new();
-                old.insert("a".to_string(), vec![pane("p1", PaneStatus::AiIdle, Some(1))]);
-                build_snapshot(&projects, &old, &mut ids)
-            }
+        panes.insert(
+            "a".to_string(),
+            vec![pane("p1", PaneStatus::AiWorking, Some(1))],
         );
+        assert_ne!(build_snapshot(&projects, &panes, &mut ids_a), {
+            let mut ids = HashSet::new();
+            let mut old = HashMap::new();
+            old.insert(
+                "a".to_string(),
+                vec![pane("p1", PaneStatus::AiIdle, Some(1))],
+            );
+            build_snapshot(&projects, &old, &mut ids)
+        });
     }
 
     #[test]

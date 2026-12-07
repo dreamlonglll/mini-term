@@ -898,16 +898,21 @@ mod tests {
                         .on_mouse_down(MouseButton::Right, hit("base-right")),
                 )
                 .child(
-                    div().absolute().top(px(20.0)).left(px(20.0)).size(px(100.0)).child(
-                        reveal_box(
-                            div()
-                                .size_full()
-                                .on_mouse_down(MouseButton::Left, hit("panel-left")),
-                            1.0,
-                        )
-                        .interactive(false)
-                        .pass_secondary_clicks(self.pass_secondary),
-                    ),
+                    div()
+                        .absolute()
+                        .top(px(20.0))
+                        .left(px(20.0))
+                        .size(px(100.0))
+                        .child(
+                            reveal_box(
+                                div()
+                                    .size_full()
+                                    .on_mouse_down(MouseButton::Left, hit("panel-left")),
+                                1.0,
+                            )
+                            .interactive(false)
+                            .pass_secondary_clicks(self.pass_secondary),
+                        ),
                 )
         }
     }
@@ -943,7 +948,10 @@ mod tests {
     /// 双击菜单项的第二下不能穿透下去点到底下的东西,框体里的内容也收不到。
     #[gpui::test]
     fn 退场框体放行右键只吞主键(cx: &mut gpui::TestAppContext) {
-        assert_eq!(click_exiting_box(cx, true, MouseButton::Right), vec!["base-right"]);
+        assert_eq!(
+            click_exiting_box(cx, true, MouseButton::Right),
+            vec!["base-right"]
+        );
         assert!(click_exiting_box(cx, true, MouseButton::Left).is_empty());
     }
 }

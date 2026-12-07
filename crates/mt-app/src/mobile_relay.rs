@@ -137,10 +137,11 @@ impl RelayBridge {
                 })
                 .detach();
             }
-            Err(reason) => self
-                .engine
-                .manager()
-                .start_session_result(request_id, false, None, Some(reason)),
+            Err(reason) => {
+                self.engine
+                    .manager()
+                    .start_session_result(request_id, false, None, Some(reason))
+            }
         }
     }
 
@@ -235,10 +236,11 @@ impl RelayBridge {
                 })
                 .detach();
             }
-            Err(reason) => self
-                .engine
-                .manager()
-                .start_session_result(request_id, false, None, Some(reason)),
+            Err(reason) => {
+                self.engine
+                    .manager()
+                    .start_session_result(request_id, false, None, Some(reason))
+            }
         }
     }
 

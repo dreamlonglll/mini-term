@@ -366,12 +366,27 @@ mod tests {
         assert_eq!(compare_versions("1.0.0-beta", "1.0.0"), Ordering::Less);
         assert_eq!(compare_versions("v1.0.0", "v1.0.0-beta"), Ordering::Greater);
         // beta < beta.2 < beta.10 < rc:数字标识符按数值,且小于字母数字标识符
-        assert_eq!(compare_versions("1.0.0-beta", "1.0.0-beta.2"), Ordering::Less);
-        assert_eq!(compare_versions("1.0.0-beta.2", "1.0.0-beta.10"), Ordering::Less);
-        assert_eq!(compare_versions("1.0.0-beta.10", "1.0.0-rc"), Ordering::Less);
-        assert_eq!(compare_versions("1.0.0-alpha", "1.0.0-beta"), Ordering::Less);
+        assert_eq!(
+            compare_versions("1.0.0-beta", "1.0.0-beta.2"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("1.0.0-beta.2", "1.0.0-beta.10"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("1.0.0-beta.10", "1.0.0-rc"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("1.0.0-alpha", "1.0.0-beta"),
+            Ordering::Less
+        );
         assert_eq!(compare_versions("1.0.0-1", "1.0.0-alpha"), Ordering::Less);
-        assert_eq!(compare_versions("v1.0.0-beta", "1.0.0-beta"), Ordering::Equal);
+        assert_eq!(
+            compare_versions("v1.0.0-beta", "1.0.0-beta"),
+            Ordering::Equal
+        );
         // build metadata 不参与排序
         assert_eq!(compare_versions("1.0.0+5", "1.0.0"), Ordering::Equal);
         // 预发布判定入口
@@ -435,8 +450,11 @@ mod tests {
         );
         // beta 用户遇到转正 stable:stable 胜出
         assert_eq!(
-            pick_latest(vec![release("v1.0.0-beta"), release("v1.0.0")], "1.0.0-beta")
-                .map(|r| r.version),
+            pick_latest(
+                vec![release("v1.0.0-beta"), release("v1.0.0")],
+                "1.0.0-beta"
+            )
+            .map(|r| r.version),
             Some("v1.0.0".to_string())
         );
         assert!(pick_latest(vec![], "1.0.0-beta").is_none());

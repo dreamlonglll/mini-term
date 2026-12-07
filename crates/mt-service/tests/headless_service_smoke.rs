@@ -17,8 +17,7 @@ use mt_config::{AppConfig, ProjectConfig};
 use mt_pty::PtySpawn;
 use mt_service::notify::{DoneTracker, NotifyPrefs, StatusTransition, ToastKind};
 use mt_service::relay::{
-    HostMirror, PaneFacet, RelayEngine, collect_active_sessions, ordered_projects,
-    to_relay_project,
+    HostMirror, PaneFacet, RelayEngine, collect_active_sessions, ordered_projects, to_relay_project,
 };
 use mt_service::store::{ConfigSection, ProjectState, StoreEvent};
 use mt_service::terminal_session::{
