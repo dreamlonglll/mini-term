@@ -1209,12 +1209,9 @@ impl Render for TitleBar {
         if let Some(target_w) = aligned_left {
             // 中栏可见（或开合动画中）且有页签：左段定宽到分隔线位置，胶囊右侧空隙填拖拽区，
             // 让工作区页签条左侧 1px 竖线与正文区「中栏 / 终端区」垂直分隔线上下贯通。
-            left_zone = left_zone.w(px(target_w)).child(
-                drag_area()
-                    .flex_1()
-                    .min_w(px(LEFT_TRAILING_GAP))
-                    .h_full(),
-            );
+            left_zone = left_zone
+                .w(px(target_w))
+                .child(drag_area().flex_1().min_w(px(LEFT_TRAILING_GAP)).h_full());
         } else if has_workbench_tabs {
             // 中栏已收起但有页签：左段按自然宽度渲染，胶囊右侧留一小段拖拽区后接页签条。
             left_zone = left_zone.child(
@@ -1456,10 +1453,16 @@ mod tests {
     #[test]
     fn 标题栏左段对齐宽度按中栏分隔线与边界钳位() {
         let min_w = left_zone_min_width(false, Some(168.0), true);
-        assert_eq!(min_w, 168.0 + SWITCHER_SEP_W + SWITCHER_MIN_W + LEFT_TRAILING_GAP);
+        assert_eq!(
+            min_w,
+            168.0 + SWITCHER_SEP_W + SWITCHER_MIN_W + LEFT_TRAILING_GAP
+        );
 
         // 无文档页签 / 中栏已收起 → 不固定宽度
-        assert_eq!(aligned_left_width(false, Some(364.0), min_w, 1440.0, 138.0), None);
+        assert_eq!(
+            aligned_left_width(false, Some(364.0), min_w, 1440.0, 138.0),
+            None
+        );
         assert_eq!(aligned_left_width(true, None, min_w, 1440.0, 138.0), None);
 
         // 常规中栏宽度 → 精确等于分隔线 x

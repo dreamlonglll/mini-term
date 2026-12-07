@@ -155,14 +155,26 @@ const ATTENTION_FILL: [f32; 3] = [
 const ATTENTION_MARK: [f32; 3] = [1.0, 1.0, 1.0]; // #FFFFFF
 
 #[cfg_attr(not(windows), allow(dead_code))]
-const WORKING_BG: [f32; 3] = [0x1C as f32 / 255.0, 0x19 as f32 / 255.0, 0x14 as f32 / 255.0];
+const WORKING_BG: [f32; 3] = [
+    0x1C as f32 / 255.0,
+    0x19 as f32 / 255.0,
+    0x14 as f32 / 255.0,
+];
 #[cfg_attr(not(windows), allow(dead_code))]
 const WORKING_ARC: [f32; 3] = [1.0, 0xD0 as f32 / 255.0, 0x26 as f32 / 255.0]; // #FFD026
 
 #[cfg_attr(not(windows), allow(dead_code))]
-const DONE_FILL: [f32; 3] = [0x2E as f32 / 255.0, 0xC9 as f32 / 255.0, 0x56 as f32 / 255.0]; // #2EC956
+const DONE_FILL: [f32; 3] = [
+    0x2E as f32 / 255.0,
+    0xC9 as f32 / 255.0,
+    0x56 as f32 / 255.0,
+]; // #2EC956
 #[cfg_attr(not(windows), allow(dead_code))]
-const DONE_RING: [f32; 3] = [0x0E as f32 / 255.0, 0x26 as f32 / 255.0, 0x16 as f32 / 255.0];
+const DONE_RING: [f32; 3] = [
+    0x0E as f32 / 255.0,
+    0x26 as f32 / 255.0,
+    0x16 as f32 / 255.0,
+];
 #[cfg_attr(not(windows), allow(dead_code))]
 const DONE_CHECK: [f32; 3] = [1.0, 1.0, 1.0];
 
@@ -647,8 +659,7 @@ mod platform {
 
         // 在主窗口挂轻量子类化：接 `TaskbarButtonCreated` / `WM_DPICHANGED` / `WM_ACTIVATE`。
         // SAFETY: `start` 在 GPUI 主线程调用，与主窗口创建线程一致。
-        let taskbar_button_created =
-            unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+        let taskbar_button_created = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
         let ctx_ptr = Box::into_raw(Box::new(SubclassCtx {
             tx: tx.clone(),
             worker_hwnd,
@@ -712,7 +723,9 @@ mod platform {
                 } else if msg == WM_ACTIVATE {
                     let active_kind = (wparam.0 & 0xFFFF) as u32;
                     if active_kind == WA_ACTIVE && detect_taskbar_click() {
-                        tracing::info!("[taskbar] click detected on taskbar, requesting focus jump");
+                        tracing::info!(
+                            "[taskbar] click detected on taskbar, requesting focus jump"
+                        );
                         let _ = (*ctx).events.unbounded_send(TaskbarBadgeEvent::Clicked);
                     }
                 }
@@ -730,8 +743,10 @@ mod platform {
         // SAFETY: 纯只读 Win32 状态查询，无窗口修改副作用。
         unsafe {
             let key_down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
-            let keyboard_switch =
-                key_down(VK_MENU.0) || key_down(VK_TAB.0) || key_down(VK_LWIN.0) || key_down(VK_RWIN.0);
+            let keyboard_switch = key_down(VK_MENU.0)
+                || key_down(VK_TAB.0)
+                || key_down(VK_LWIN.0)
+                || key_down(VK_RWIN.0);
 
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_err() {
@@ -769,7 +784,9 @@ mod platform {
             let cls = window_class_name(hwnd);
             if matches!(
                 cls.as_str(),
-                "TrayNotifyWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+                "TrayNotifyWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
             ) {
                 return true;
             }
@@ -1055,7 +1072,8 @@ mod platform {
             } else {
                 SPIN_PERIOD_MS
             };
-            let next_frame = spin_frame_for_elapsed(self.spin_started.elapsed().as_millis(), period_ms);
+            let next_frame =
+                spin_frame_for_elapsed(self.spin_started.elapsed().as_millis(), period_ms);
             if next_frame == self.spin_frame {
                 return;
             }
@@ -1156,7 +1174,8 @@ mod platform {
             if let Some(taskbar) = self.taskbar.as_ref() {
                 // SAFETY: 退出前尝试清空残留角标；主窗口已销毁时返回错误并忽略。
                 unsafe {
-                    let _ = taskbar.SetOverlayIcon(self.main_hwnd, HICON::default(), PCWSTR::null());
+                    let _ =
+                        taskbar.SetOverlayIcon(self.main_hwnd, HICON::default(), PCWSTR::null());
                 }
             }
             self.taskbar = None;
@@ -1239,9 +1258,8 @@ mod platform {
         // SAFETY: 仅读写刚创建的 DIBSection 与 1bpp 掩码位图。
         unsafe {
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let color_bitmap = OwnedBitmap(
-                CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?,
-            );
+            let color_bitmap =
+                OwnedBitmap(CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?);
             if bits.is_null() {
                 return None;
             }
@@ -1262,7 +1280,13 @@ mod platform {
 
             let mask_stride = (((size_i + 31) / 32) * 4) as usize;
             let mask_bits = vec![0u8; mask_stride * size as usize];
-            let mask = CreateBitmap(size_i, size_i, 1, 1, Some(mask_bits.as_ptr() as *const c_void));
+            let mask = CreateBitmap(
+                size_i,
+                size_i,
+                1,
+                1,
+                Some(mask_bits.as_ptr() as *const c_void),
+            );
             if mask.is_invalid() {
                 return None;
             }
@@ -1426,7 +1450,10 @@ mod tests {
                 .iter()
                 .filter(|p| p[3] > 200 && p[0] > 180 && p[1] > 120 && p[2] < 60)
                 .count();
-            assert!(yellow_pixels > (size as usize), "感叹号角标应有明显琥珀黄面积");
+            assert!(
+                yellow_pixels > (size as usize),
+                "感叹号角标应有明显琥珀黄面积"
+            );
             let white_mark_pixels = att
                 .as_chunks::<4>()
                 .0

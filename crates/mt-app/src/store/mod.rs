@@ -399,7 +399,10 @@ impl AppStore {
     ) {
         use self::events::StoreChanged as _;
         let panel = crate::tree::ProjectPanel::new(layout);
-        let state = self.project_states.entry(project_id.to_string()).or_default();
+        let state = self
+            .project_states
+            .entry(project_id.to_string())
+            .or_default();
         state.active_panel_id = Some(panel.id.clone());
         state.panels = vec![panel];
         cx.changed(StoreEvent::LayoutChanged);

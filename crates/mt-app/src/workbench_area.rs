@@ -3315,7 +3315,9 @@ mod tests {
     /// 2. 文档页签渲染在标题栏高度范围（0..title_bar::HEIGHT）内；
     /// 3. 单个页签时不溢出；大量页签时滚动区自动收缩并横向溢出，右侧仍保留拖拽抓手与窗口控制键空间。
     #[gpui::test]
-    fn 页签条移入标题栏后底部终端tab位置不变且溢出可滚(cx: &mut gpui::TestAppContext) {
+    fn 页签条移入标题栏后底部终端tab位置不变且溢出可滚(
+        cx: &mut gpui::TestAppContext,
+    ) {
         cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
 
@@ -3349,15 +3351,20 @@ mod tests {
             cx.new(|cx| WorkbenchArea::new(store.clone(), terminal_area.clone(), cx));
         cx.update(|cx| install(workbench_area.clone(), cx));
         let workbench_tab_bar = cx.new(|cx| WorkbenchTabBar::new(workbench_area.clone(), cx));
-        let title_bar =
-            cx.new(|cx| crate::title_bar::TitleBar::new(store.clone(), workbench_tab_bar.clone(), cx));
+        let title_bar = cx.new(|cx| {
+            crate::title_bar::TitleBar::new(store.clone(), workbench_tab_bar.clone(), cx)
+        });
 
         struct Shell {
             title_bar: Entity<crate::title_bar::TitleBar>,
             workbench_area: Entity<WorkbenchArea>,
         }
         impl Render for Shell {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 div()
                     .size_full()
                     .flex()
@@ -3544,7 +3551,11 @@ mod tests {
             workbench_area: Entity<WorkbenchArea>,
         }
         impl Render for AlignShell {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 div()
                     .size_full()
                     .flex()
