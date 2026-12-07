@@ -19,6 +19,7 @@ use crate::i18n::{t, tr};
 use crate::project_list::ProjectList;
 use crate::session_panel::SessionPanel;
 use crate::store::{AppStore, DoneScope, StoreEvent};
+use crate::taskbar_badge::{TaskbarBadgeController, TaskbarBadgeEvent};
 use crate::terminal_area::TerminalArea;
 use crate::title_bar::TitleBar;
 use crate::tray::{Tray, TrayEvent};
@@ -34,8 +35,8 @@ use crate::{
     ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, activity_bar,
     app_data_dir, dialog_host, file_tree, frost, menu, mobile_panel, modal, motion, motion_kit,
     native_view, notify, overlay, overlay_motion, pane_actions, project_list, project_switcher,
-    prompt, quick_open, redraw, search_modal, settings, ssh_panel, store, terminals_panel, toast,
-    tray, ui, update_check, update_dialog, workbench_area,
+    prompt, quick_open, redraw, search_modal, settings, ssh_panel, store, taskbar_badge,
+    terminals_panel, toast, tray, ui, update_check, update_dialog, workbench_area,
 };
 
 mod actions;
@@ -426,9 +427,13 @@ pub(crate) struct Workspace {
     /// 系统托盘(状态灯 + 项目菜单)。**drop 即摘图标**,所以必须由 Workspace
     /// 持有而不是丢进全局:窗口没了托盘也就该没了。
     tray: Tray,
+    /// Windows 任务栏图标角标(感叹号黄色 / 旋转黄色 / 绿色 / 无)与点击定位。
+    /// 与系统托盘同源聚合,**drop 即摘角标与子类化**。
+    taskbar_badge: TaskbarBadgeController,
     /// 启动版本自检的那条任务(丢了句柄它就被取消)。
     _update_check: Task<()>,
     _tray_pump: Task<()>,
+    _taskbar_pump: Task<()>,
     _activation: Subscription,
     /// 窗口大小/位置的观察者 —— 拖动缩放期间每帧回调,由 store 那边的防抖收口。
     _window_bounds: Subscription,
@@ -523,13 +528,14 @@ impl Workspace {
         let store_for_focus = store.clone();
         let activation = cx.observe_window_activation(window, move |_, window, cx| {
             let active = window.is_window_active();
+            // 先重探一次「减少动画」,再推进焦点事件触发托盘 / 任务栏角标同步,
+            // 保证切回窗口时旋转角标节拍立即跟着新设置走。
+            let motion_changed = active && motion::refresh(cx);
             store_for_focus.update(cx, |store, cx| store.set_window_focused(active, cx));
             // 终端重绘的节拍跟着前后台切档:后台默认按 5fps 画就够了,挂着 AI 跑、
             // 人切去别的窗口时按满帧重绘整窗是纯浪费。见 `crate::redraw`。
             redraw::set_window_active(active, cx);
-            // 顺手重探一次「减少动画」:用户多半是切到系统设置里改完再切回来的。
-            // 变了才刷窗口(闪烁类动画的挂/摘只发生在 render 里)。
-            if active && motion::refresh(cx) {
+            if motion_changed {
                 cx.refresh_windows();
             }
         });
@@ -550,6 +556,21 @@ impl Workspace {
                 if this
                     .update_in(cx, |workspace, window, cx| {
                         workspace.on_tray_event(event, window, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+
+        // Windows 任务栏图标角标 + 左键点击定位(与系统托盘左键同逻辑)。
+        let (taskbar_badge, mut taskbar_events) = TaskbarBadgeController::start(window);
+        let taskbar_pump = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = taskbar_events.next().await {
+                if this
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.on_taskbar_badge_event(event, window, cx)
                     })
                     .is_err()
                 {
@@ -650,8 +671,10 @@ impl Workspace {
             update_release: None,
             last_close_hotkey: None,
             tray,
+            taskbar_badge,
             _update_check: update_check,
             _tray_pump: tray_pump,
+            _taskbar_pump: taskbar_pump,
             _activation: activation,
             _window_bounds: window_bounds,
         };
@@ -731,22 +754,49 @@ impl Workspace {
         }
     }
 
-    /// 把 store 的当前状态压成一份托盘快照推下去(`store.ts::syncTrayStatus`)。
+    /// 把 store 的当前状态压成一份托盘快照 + 任务栏角标推下去(`store.ts::syncTrayStatus`)。
     ///
     /// done 判据取 [`DoneScope::Unread`] —— 与标题栏胶囊的 `All` **有意不同**:
-    /// 托盘绿灯是「有你还没看过的回答」,窗口一聚焦就该灭;标题栏那颗灯不看焦点。
+    /// 托盘绿灯与任务栏绿标都是「有你还没看过的回答」,窗口一聚焦就该灭;标题栏那颗灯不看焦点。
     fn sync_tray(&mut self, cx: &mut App) {
-        let snapshot = {
+        let (snapshot, badge) = {
             let store = self.store.read(cx);
             let config = store.config();
-            tray::build_snapshot(
+            let projects = store.ai_projects(DoneScope::Unread);
+            let snapshot = tray::build_snapshot(
                 config.tray_status_enabled.unwrap_or(true),
                 store.window_focused(),
-                &store.ai_projects(DoneScope::Unread),
+                &projects,
                 config.tray_max_projects.unwrap_or(5) as usize,
-            )
+            );
+            let badge = taskbar_badge::badge_from_projects(&projects);
+            (snapshot, badge)
         };
         self.tray.push(snapshot);
+        self.taskbar_badge.push(badge);
+    }
+
+    /// 任务栏图标左键从后台唤起窗口时的点击定位（与系统托盘左键同一逻辑）。
+    fn on_taskbar_badge_event(
+        &mut self,
+        event: TaskbarBadgeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TaskbarBadgeEvent::Clicked => {
+                if !self
+                    .store
+                    .read(cx)
+                    .config()
+                    .tray_click_focus
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                self.focus_attention_target(None, window, cx);
+            }
+        }
     }
 
     /// 托盘上的一次交互。
