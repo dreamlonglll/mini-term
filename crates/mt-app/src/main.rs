@@ -111,6 +111,7 @@ mod store;
 mod syntax_languages;
 mod syntax_pack;
 mod tab_expansion;
+mod taskbar_badge;
 mod terminal_area;
 mod terminal_links;
 mod terminals_panel;

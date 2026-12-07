@@ -355,7 +355,7 @@ impl Tray {
 /// 方法(返回 `AnyWindowHandle`),写成 `window.window_handle()` 会静默拿错东西
 /// —— 与 `notify::flash_taskbar` 同一个坑,同一条注释。
 #[cfg(windows)]
-fn main_window_handle(window: &gpui::Window) -> Option<isize> {
+pub(crate) fn main_window_handle(window: &gpui::Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -366,7 +366,7 @@ fn main_window_handle(window: &gpui::Window) -> Option<isize> {
 }
 
 #[cfg(not(windows))]
-fn main_window_handle(_window: &gpui::Window) -> Option<isize> {
+pub(crate) fn main_window_handle(_window: &gpui::Window) -> Option<isize> {
     None
 }
 
@@ -901,6 +901,8 @@ mod platform {
     /// 在**托盘线程**里做:点托盘图标的这一刻 shell 给了本进程抢前台的许可,
     /// 绕一圈回主线程再调 `SetForegroundWindow` 就只会闪任务栏图标了。
     fn focus_main_window(main_hwnd: HWND) {
+        // 标记「由托盘主动唤窗」，防止随后到达的 WM_ACTIVATE 被任务栏点击检测重复处理
+        crate::taskbar_badge::note_external_summon();
         // SAFETY: main_hwnd 来自 gpui 主窗口,窗口已关时这些调用只是返回 false
         unsafe {
             let _ = ShowWindow(main_hwnd, SW_SHOW);
