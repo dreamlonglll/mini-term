@@ -190,6 +190,52 @@ impl SessionInner {
             *timer = None;
         }
     }
+
+    /// 按链路代数认「还在等首屏」的那一条接管。
+    ///
+    /// 等首屏的计时器与接管切换跑在后台线程上,与界面线程上的 Ctrl+C / 「断开 SSH」/
+    /// 新一次「SSH 连接」并发:只看 `takeover.is_some()` 的话,旧计时器 / 旧切换会落到
+    /// 作罢之后新建的那一条接管上。
+    fn waiting_takeover(&self, id: u64) -> bool {
+        self.takeover.as_ref().is_some_and(|takeover| {
+            takeover.slot.id == id && matches!(takeover.stage, TakeoverStage::Waiting { .. })
+        })
+    }
+
+    fn waiting_takeover_mut(&mut self, id: u64) -> Option<&mut Takeover> {
+        self.takeover.as_mut().filter(|takeover| {
+            takeover.slot.id == id && matches!(takeover.stage, TakeoverStage::Waiting { .. })
+        })
+    }
+
+    /// 一次接管切换作罢时基底闸该回到的状态 —— 取**此刻**的真实状态,不是切换前记下的那个:
+    /// 另一条接管已经接上 → 关着;本地 PTY 或还在跑的内置 SSH 基底 → 放行;内置 SSH 基底
+    /// 已经结束 → 关着(那是它收场时自己关的闸,回滚不能把它重新打开)。
+    fn base_gate_at_rest(&self) -> GateState {
+        if matches!(
+            self.takeover,
+            Some(Takeover {
+                stage: TakeoverStage::Active { .. },
+                ..
+            })
+        ) {
+            return GateState::Drop;
+        }
+        match &self.base {
+            SessionBase::Pty(_) => GateState::Pass,
+            SessionBase::Shell(slot) if !slot.closed && slot.link.phase() == LinkPhase::Running => {
+                GateState::Pass
+            }
+            SessionBase::Shell(_) => GateState::Drop,
+        }
+    }
+}
+
+/// 接管切换成功后起建连要的料(切换在锁里做完,建连在锁外起)。
+struct TakeoverLaunch {
+    conn: SshConnection,
+    request: mt_remote::ShellRequest,
+    gate: Arc<OutputGate>,
 }
 
 impl TerminalSession {
@@ -301,7 +347,7 @@ impl TerminalSession {
     }
 
     fn cancel_link(self: &Arc<Self>, role: LinkRole) {
-        let message = {
+        let (id, message) = {
             let mut inner = self.inner.lock();
             let Some(slot) = inner.slot_mut(role) else {
                 return;
@@ -309,11 +355,11 @@ impl TerminalSession {
             slot.task = None;
             drop(slot.link.end());
             slot.gate.set(GateState::Drop);
-            cancelled_message(&slot.target)
+            (slot.id, cancelled_message(&slot.target))
         };
         match role {
             LinkRole::Base => self.fail_base_link(&message),
-            LinkRole::Overlay => self.finish_takeover(TakeoverEnd::Cancelled(message)),
+            LinkRole::Overlay => self.finish_takeover(id, TakeoverEnd::Cancelled(message)),
         }
     }
 
@@ -389,7 +435,7 @@ impl TerminalSession {
                 } else {
                     TakeoverEnd::Failed(error.message)
                 };
-                self.finish_takeover(end);
+                self.finish_takeover(id, end);
             }
         }
         false
@@ -462,14 +508,14 @@ impl TerminalSession {
                     SessionEnd::Lost(reason) => Some(reason),
                     SessionEnd::Closed => None,
                 };
-                self.finish_takeover(TakeoverEnd::Ended { notice, lost });
+                self.finish_takeover(id, TakeoverEnd::Ended { notice, lost });
             }
         }
     }
 
     /// 右键「SSH 连接」（内置客户端）：在基底上叠一条内置 SSH 会话。
     pub fn request_takeover(self: &Arc<Self>, conn: SshConnection) -> Result<(), Admission> {
-        {
+        let id = {
             let mut inner = self.inner.lock();
             match ssh_takeover::admit(inner.base_state(), inner.takeover.is_some()) {
                 Admission::Wait => {}
@@ -498,21 +544,18 @@ impl TerminalSession {
                 saved_title: None,
                 base_exit: None,
             });
-        }
-        self.poll_first_screen();
+            id
+        };
+        self.poll_first_screen(id);
         Ok(())
     }
 
-    fn poll_first_screen(self: &Arc<Self>) {
+    /// 等首屏:能接就接,不能就过一会儿再看(计时器回调也走这里)。`id` 是这条接管的链路代数,
+    /// 只认它 —— 作罢之后新建的接管有自己的计时器。
+    fn poll_first_screen(self: &Arc<Self>, id: u64) {
         let step = {
             let inner = self.inner.lock();
-            if !matches!(
-                inner.takeover,
-                Some(Takeover {
-                    stage: TakeoverStage::Waiting { .. },
-                    ..
-                })
-            ) {
+            if !inner.waiting_takeover(id) {
                 return;
             }
             let prompt_drawn = self
@@ -527,29 +570,29 @@ impl TerminalSession {
             )
         };
         match step {
-            FirstScreen::Ready => {
-                self.inner.lock().release_waiting_timer();
-                self.begin_takeover();
-            }
+            FirstScreen::Ready => self.begin_takeover(id),
             FirstScreen::Abandon => {
                 let mut inner = self.inner.lock();
-                inner.release_waiting_timer();
-                inner.drop_takeover();
+                if inner.waiting_takeover(id) {
+                    inner.release_waiting_timer();
+                    inner.drop_takeover();
+                }
             }
             FirstScreen::Wait(delay) => {
                 let weak = Arc::downgrade(self);
                 let timer = AbortOnDrop::new(runtime_handle().spawn(async move {
                     tokio::time::sleep(delay).await;
                     if let Some(session) = weak.upgrade() {
-                        session.poll_first_screen();
+                        session.poll_first_screen(id);
                     }
                 }));
                 let mut inner = self.inner.lock();
                 if let Some(Takeover {
                     stage: TakeoverStage::Waiting { timer: slot },
                     ..
-                }) = inner.takeover.as_mut()
+                }) = inner.waiting_takeover_mut(id)
                 {
+                    // 旧的多半就是正在回调的这一个:放开句柄,不在运行中的任务里中止自己
                     if let Some(old) = slot.as_mut() {
                         old.release();
                     }
@@ -559,68 +602,120 @@ impl TerminalSession {
         }
     }
 
-    fn begin_takeover(self: &Arc<Self>) {
-        if self.inner.lock().takeover.is_none() {
+    /// 接管开始:基底关闸 → 收掉基底留下的应答 / 标题 → 拍快照 → 换行 + 「正在连接」→ 起建连。
+    ///
+    /// 改造前这一整段在 GPUI 主线程上一口气跑完;现在它跑在等首屏计时器的后台线程上,
+    /// 关闸与收应答又必须在会话锁外做(收应答要往基底回写,自己要加锁)。这期间界面线程上
+    /// 可能按了 Ctrl+C / 点了「断开 SSH」(等首屏期间都是直接作罢这条接管),基底也可能恰好
+    /// 退出,甚至已经开始了新的一次「SSH 连接」。所以分成两段:
+    ///
+    /// 1. [`Self::quiesce_base_for_takeover`](锁外):核对、关闸、收应答;
+    /// 2. [`Self::switch_to_takeover`](一段锁里做完):**按链路代数重新核对**,对上了才拍快照、
+    ///    切到「已接管」、上「正在连接」那一行;没对上就按此刻的真实状态还原基底闸,屏幕一个
+    ///    字节都不动。
+    ///
+    /// 两段之间没有这次核对的话,接管作罢后基底闸停在丢弃、emulator 停在接管态、快照丢失,
+    /// 这个终端从此不再显示输出。
+    fn begin_takeover(self: &Arc<Self>, id: u64) {
+        if !self.quiesce_base_for_takeover(id) {
             return;
         }
-        self.base_gate.set(GateState::Drop);
-        self.drain_term_events();
-        let snapshot = self.emulator.begin_takeover();
-        self.ai.perception().pane_closed(self.pty_id);
-        let sink = self.output_sink(false);
-
-        let (id, conn, request, gate, notice) = {
-            let mut inner = self.inner.lock();
-            let saved_title = inner.osc_title.clone();
-            let Some(takeover) = inner.takeover.as_mut() else {
-                return;
-            };
-            takeover.saved_title = saved_title;
-            takeover.stage = TakeoverStage::Active {
-                snapshot: Some(Box::new(snapshot)),
-            };
-            let size = self.emulator.term_size();
-            let (rows, cols) = takeover
-                .slot
-                .link
-                .request_size()
-                .unwrap_or((size.screen_lines as u16, size.columns as u16));
-            let request = mt_remote::login_shell_request(rows, cols);
-            let notice = shell_link::connecting_notice(&takeover.slot.target);
-            (
-                takeover.slot.id,
-                takeover.conn.clone(),
-                request,
-                takeover.slot.gate.clone(),
-                notice,
-            )
+        let Some(launch) = self.switch_to_takeover(id) else {
+            return;
         };
-
-        self.show(b"\r\n");
-        self.show(notice.as_bytes());
-        let task = spawn_link(Arc::downgrade(self), id, conn, request, sink.callback(gate));
-        if let Some(takeover) = self.inner.lock().takeover.as_mut() {
-            takeover.slot.task = Some(task);
+        let sink = self.output_sink(false);
+        let task = spawn_link(
+            Arc::downgrade(self),
+            id,
+            launch.conn,
+            launch.request,
+            sink.callback(launch.gate),
+        );
+        {
+            let mut inner = self.inner.lock();
+            // 建连是在锁外起的:那期间这条接管已经收场的话,任务随句柄丢弃而中止
+            if let Some(takeover) = inner.takeover.as_mut()
+                && takeover.slot.id == id
+            {
+                takeover.slot.task = Some(task);
+            }
         }
         self.notify_redraw(RedrawKind::Immediate);
     }
 
-    fn finish_takeover(self: &Arc<Self>, end: TakeoverEnd) {
+    /// 接管切换的前半段(锁外):核对还在等首屏 → 收掉等首屏的计时器 → 基底关闸 → 收应答。
+    ///
+    /// 返回 `false` = 这条接管已经不在等首屏了,什么都没动。
+    fn quiesce_base_for_takeover(self: &Arc<Self>, id: u64) -> bool {
+        {
+            let mut inner = self.inner.lock();
+            if !inner.waiting_takeover(id) {
+                return false;
+            }
+            inner.release_waiting_timer();
+        }
+        // 返回时没有在途的基底输出(它在闸锁里推进)。C 批的约定:先停转发,再 begin_takeover
+        self.base_gate.set(GateState::Drop);
+        // 此刻路由仍是「等首屏」:基底留下的应答照给基底,标题记下来
+        self.drain_term_events();
+        true
+    }
+
+    /// 接管切换的后半段,整段在会话锁里:按链路代数重新核对 → 拍快照、切到「已接管」、上
+    /// 「正在连接」那一行。没对上(前半段之后被作罢 / 被换成了新的一条)就还原基底闸,返回 `None`。
+    fn switch_to_takeover(&self, id: u64) -> Option<TakeoverLaunch> {
+        let mut inner = self.inner.lock();
+        let saved_title = inner.osc_title.clone();
+        let at_rest = inner.base_gate_at_rest();
+        let Some(takeover) = inner.waiting_takeover_mut(id) else {
+            self.base_gate.set(at_rest);
+            return None;
+        };
+        // 前半段关的闸可能被一次并发作罢的回滚重新打开过:在锁里再关一次
+        self.base_gate.set(GateState::Drop);
+        let snapshot = self.emulator.begin_takeover();
+        // 本地 shell 那半行输入不该跟远端敲的拼在一起认 AI 命令
+        self.ai.perception().pane_closed(self.pty_id);
+        takeover.saved_title = saved_title;
+        takeover.stage = TakeoverStage::Active {
+            snapshot: Some(Box::new(snapshot)),
+        };
+        let size = self.emulator.term_size();
+        let (rows, cols) = takeover
+            .slot
+            .link
+            .request_size()
+            .unwrap_or((size.screen_lines as u16, size.columns as u16));
+        let notice = shell_link::connecting_notice(&takeover.slot.target);
+        let launch = TakeoverLaunch {
+            conn: takeover.conn.clone(),
+            request: mt_remote::login_shell_request(rows, cols),
+            gate: takeover.slot.gate.clone(),
+        };
+        // 光标还停在本地提示符后面:先换行(C 批的约定)。在锁里上屏 —— 出了锁这条接管就可能
+        // 已经收场、屏幕已经还原,再写就写进了本地屏幕
+        self.show(b"\r\n");
+        self.show(notice.as_bytes());
+        Some(launch)
+    }
+
+    /// 接管收场:关叠加层的闸 → 收掉远端留下的应答 / 标题 → 收场那一行进远端屏 → 还原屏幕与标题
+    /// → 基底开闸 → 「SSH 已连接」归还 → 补报挂起的基底退出 → 提示。`id` 是要收的那条接管的
+    /// 链路代数。
+    ///
+    /// 取走接管与还原屏幕、开闸在**同一段锁里**做完:收场路径(远端退出 / 建连失败 / 取消 /
+    /// 「断开 SSH」)分别跑在后台与界面线程上,出了锁再还原的话,中间那一下新开的「SSH 连接」
+    /// 会把远端屏幕当快照拍走,基底闸也会在它接管期间被打开。
+    fn finish_takeover(self: &Arc<Self>, id: u64, end: TakeoverEnd) {
         {
             let inner = self.inner.lock();
-            let Some(takeover) = inner.takeover.as_ref() else {
+            let Some(takeover) = inner.takeover.as_ref().filter(|t| t.slot.id == id) else {
                 return;
             };
             takeover.slot.gate.set(GateState::Drop);
         }
+        // 叠加层此时已结束,路由把应答丢掉 —— 绝不能落到基底上
         self.drain_term_events();
-        let Some(mut takeover) = self.inner.lock().takeover.take() else {
-            return;
-        };
-        let snapshot = match &mut takeover.stage {
-            TakeoverStage::Active { snapshot } => snapshot.take(),
-            TakeoverStage::Waiting { .. } => None,
-        };
         let (line, toast) = match end {
             TakeoverEnd::Ended { notice, lost } => (
                 notice,
@@ -645,15 +740,29 @@ impl TerminalSession {
             ),
             TakeoverEnd::Disconnected(notice) => (notice, None),
         };
-        if let Some(snapshot) = snapshot {
-            self.show_line(&line);
-            self.emulator.end_takeover(*snapshot);
-            let saved = takeover.saved_title.take();
-            self.emulator.with_term_mut(|term| term.set_title(saved));
-            self.drain_term_events();
-            self.base_gate.set(GateState::Pass);
-            self.ai.perception().pane_closed(self.pty_id);
-        }
+        let mut takeover = {
+            let mut inner = self.inner.lock();
+            // 锁外那段时间里,另一条收场路径可能已经收过这一条(之后甚至开了新的一条)
+            let Some(mut takeover) = inner.takeover.take_if(|t| t.slot.id == id) else {
+                return;
+            };
+            if let TakeoverStage::Active { snapshot } = &mut takeover.stage
+                && let Some(snapshot) = snapshot.take()
+            {
+                // 收场那一行留在远端内容末尾,随它一起进回看
+                self.show_line(&line);
+                self.emulator.end_takeover(*snapshot);
+                // 标题还原成接管前的:经 Term 设,之后 `set_options` 重发的也是它
+                let saved = takeover.saved_title.take();
+                self.emulator.with_term_mut(|term| term.set_title(saved));
+                self.base_gate.set(GateState::Pass);
+                // 远端会话里认出来的 AI 状态随会话一起作废,monitor 下一轮落回本地 shell 的样子
+                self.ai.perception().pane_closed(self.pty_id);
+            }
+            takeover
+        };
+        // 还原时 Term 发出的标题 / 应答:路由已回到基底
+        self.drain_term_events();
         let quick = self.quick_ssh.lock().connected_name().map(str::to_string);
         self.emit(SessionEvent::SshConnected(quick));
         let base_exit = takeover.base_exit.take();
@@ -669,7 +778,7 @@ impl TerminalSession {
 
     /// 右键「断开 SSH」。
     pub fn disconnect_takeover(self: &Arc<Self>) {
-        let notice = {
+        let (id, notice) = {
             let mut inner = self.inner.lock();
             let Some(takeover) = inner.takeover.as_mut() else {
                 return;
@@ -686,9 +795,9 @@ impl TerminalSession {
             takeover.slot.gate.set(GateState::Drop);
             drop(takeover.slot.link.end());
             takeover.slot.task = None;
-            notice
+            (takeover.slot.id, notice)
         };
-        self.finish_takeover(TakeoverEnd::Disconnected(notice));
+        self.finish_takeover(id, TakeoverEnd::Disconnected(notice));
     }
 
     /// 应用退出：关掉内置 SSH 会话（基底与接管层），不画、不报。
@@ -844,6 +953,167 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_session::{SessionConfig, SessionStart};
+    use mt_terminal::TerminalPalette;
+    use mt_terminal::alacritty_terminal::term::TermMode;
+
+    /// 基底停在「起 PTY 中」的会话。准入对它放行、等首屏对它一直是 Wait,所以接管会稳稳停在
+    /// 等首屏 —— 不起进程、不联网,接管切换的两段之间想插什么就插什么。启动预案阻塞到
+    /// `release` 被丢弃为止,随后以失败收场。
+    struct Harness {
+        session: Arc<TerminalSession>,
+        _release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.session.shutdown();
+        }
+    }
+
+    fn starting_session(pty_id: u32) -> Harness {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (session, _events) = TerminalSession::start(SessionConfig {
+            pty_id,
+            start: SessionStart::Pty(Box::new(move || {
+                let _ = released.recv();
+                Err("test: launch released".into())
+            })),
+            user_env: Vec::new(),
+            scrollback: 100,
+            remote: false,
+            palette: TerminalPalette::default(),
+            osc52_write: false,
+            osc52_read: false,
+            ai: AiBridge::for_git_test(std::env::temp_dir()),
+        });
+        // 本地屏幕:一行提示符 + 开着 bracketed paste。接管开始会把模式位复位、收场再还原,
+        // 拿它判断 emulator 有没有进过接管态
+        session.show(b"\x1b[?2004hlocal $ ");
+        Harness {
+            session,
+            _release: release,
+        }
+    }
+
+    fn conn() -> SshConnection {
+        SshConnection {
+            id: "c1".into(),
+            name: "test".into(),
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "u".into(),
+            password: None,
+            identity_file: None,
+            group: None,
+            use_system_ssh: false,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn takeover_id(session: &TerminalSession) -> u64 {
+        session
+            .inner
+            .lock()
+            .takeover
+            .as_ref()
+            .map(|t| t.slot.id)
+            .expect("应当有一条接管")
+    }
+
+    fn local_modes_intact(session: &TerminalSession) -> bool {
+        session.emulator.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// 复现 begin_takeover 的竞态:等首屏判定可以接管、前半段已经关了基底闸,这时界面线程上
+    /// 按了 Ctrl+C 作罢。后半段必须核对出接管已经不在、把基底闸还原,emulator 一个字节都不动
+    /// —— 否则基底闸停在丢弃、emulator 停在接管态,这个终端从此不再显示输出。
+    #[test]
+    fn 两段切换之间被_ctrl_c_作罢时还原基底闸且不动屏幕() {
+        let h = starting_session(9101);
+        let s = &h.session;
+        s.request_takeover(conn()).expect("起 PTY 中的基底允许接管");
+        let id = takeover_id(s);
+
+        assert!(s.quiesce_base_for_takeover(id));
+        assert_eq!(s.base_gate.state(), GateState::Drop);
+        let generation = s.emulator.generation();
+        let screen = s.emulator.buffer_text();
+
+        // 界面线程上的 Ctrl+C:等首屏期间直接作罢这条接管
+        s.write(b"\x03");
+        assert!(!s.in_ssh_takeover());
+
+        assert!(s.switch_to_takeover(id).is_none());
+        assert_eq!(
+            s.base_gate.state(),
+            GateState::Pass,
+            "基底闸必须还原,否则终端从此没有输出"
+        );
+        assert!(local_modes_intact(s), "emulator 不该进过接管态");
+        assert_eq!(s.emulator.generation(), generation, "屏幕不该被碰过");
+        assert_eq!(s.emulator.buffer_text(), screen);
+    }
+
+    /// 同一个窗口里,作罢之后又开了新的一次「SSH 连接」:旧那次切换的后半段、旧计时器的回调
+    /// 都只认自己的链路代数,不能把新接管提前切成「已接管」。
+    #[test]
+    fn 作罢后换成新接管时旧切换与旧计时器都不碰新接管() {
+        let h = starting_session(9102);
+        let s = &h.session;
+        s.request_takeover(conn()).expect("准入");
+        let old = takeover_id(s);
+        assert!(s.quiesce_base_for_takeover(old));
+        s.disconnect_takeover();
+        s.request_takeover(conn()).expect("作罢之后可以再接");
+        let new = takeover_id(s);
+        assert_ne!(old, new);
+        let generation = s.emulator.generation();
+
+        assert!(s.switch_to_takeover(old).is_none());
+        s.poll_first_screen(old);
+        s.begin_takeover(old);
+
+        assert!(s.inner.lock().waiting_takeover(new), "新接管原样停在等首屏");
+        assert_eq!(s.base_gate.state(), GateState::Pass);
+        assert!(local_modes_intact(s));
+        assert_eq!(s.emulator.generation(), generation);
+    }
+
+    /// 正常路径:切换成功 → 快照在手、基底闸关着、「正在连接」上屏;收场只认自己的链路代数,
+    /// 对上了才还原本地屏幕、模式位并开闸。
+    #[test]
+    fn 切换成功后只有对上代数的收场才还原屏幕并开闸() {
+        let h = starting_session(9103);
+        let s = &h.session;
+        s.request_takeover(conn()).expect("准入");
+        let id = takeover_id(s);
+
+        assert!(s.quiesce_base_for_takeover(id));
+        let launch = s.switch_to_takeover(id).expect("还在等首屏,切换应当成功");
+        drop(launch); // 不起建连:这里只验切换本身
+        assert_eq!(s.base_gate.state(), GateState::Drop);
+        assert!(!local_modes_intact(s), "远端从基线模式位起步");
+        assert!(s.emulator.buffer_text().contains("Connecting to"));
+        assert!(matches!(
+            s.inner.lock().takeover.as_ref().map(|t| &t.stage),
+            Some(TakeoverStage::Active { snapshot: Some(_) })
+        ));
+
+        s.finish_takeover(id + 1000, TakeoverEnd::Disconnected("stale".into()));
+        assert!(s.in_ssh_takeover(), "代数对不上的收场什么都不动");
+        assert_eq!(s.base_gate.state(), GateState::Drop);
+
+        s.finish_takeover(id, TakeoverEnd::Disconnected("Connection to h closed.".into()));
+        assert!(!s.in_ssh_takeover());
+        assert_eq!(s.base_gate.state(), GateState::Pass);
+        assert!(local_modes_intact(s), "收场还原本地模式位");
+        let visible = s.emulator.visible_lines();
+        assert!(
+            visible.first().is_some_and(|line| line.starts_with("local $")),
+            "本地屏幕写回可见区: {visible:?}"
+        );
+    }
 
     #[test]
     fn 内置_ssh_收场的退出码与说法() {
