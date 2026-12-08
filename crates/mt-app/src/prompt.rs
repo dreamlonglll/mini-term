@@ -685,10 +685,12 @@ pub fn show_file_conflict_choice(
                 } else {
                     ui::ghost_button(id, label)
                 };
-                el.on_click(move |_: &ClickEvent, window, cx| {
-                    close_guarded(kind::FILE_CONFLICT, window, cx);
-                    on_choice(strategy, window, cx);
-                })
+                el.debug_selector(move || id.to_string()).on_click(
+                    move |_: &ClickEvent, window, cx| {
+                        close_guarded(kind::FILE_CONFLICT, window, cx);
+                        on_choice(strategy, window, cx);
+                    },
+                )
             };
             dialog
                 .title(t("fileTree", "conflict.title"))

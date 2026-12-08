@@ -1,5 +1,5 @@
 //! 文件树的文件操作自由函数(从 `file_tree` 平移):preflight 三件套、
-//! [`spawn_tree_op`]、应用内文件剪贴板的复制/粘贴、上传/下载全套、
+//! [`spawn_tree_op`]、应用内文件剪贴板的复制/粘贴、外部拖入导入与上传/下载全套、
 //! 在终端打开、新建文件/文件夹、重命名 / 删除(右键菜单与行上的 F2 / Delete 共用)、
 //! 移动(拖拽落点与「移动到」菜单共用)。
 
@@ -527,6 +527,166 @@ fn run_upload(
         window,
         cx,
     );
+}
+
+fn to_local_external_copy_strategy(
+    strategy: mt_remote::FileConflictStrategy,
+) -> mt_project::fs::ExternalCopyStrategy {
+    match strategy {
+        mt_remote::FileConflictStrategy::Skip => mt_project::fs::ExternalCopyStrategy::Skip,
+        mt_remote::FileConflictStrategy::KeepBoth => mt_project::fs::ExternalCopyStrategy::KeepBoth,
+        mt_remote::FileConflictStrategy::Overwrite => {
+            mt_project::fs::ExternalCopyStrategy::Overwrite
+        }
+    }
+}
+
+fn run_local_external_copy(
+    tree: Entity<FileTree>,
+    context: FileOperationContext,
+    target_dir: PathBuf,
+    local_paths: Vec<PathBuf>,
+    strategy: mt_remote::FileConflictStrategy,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let root = context.root.clone();
+    let target = target_dir.clone();
+    let policy = to_local_external_copy_strategy(strategy);
+    spawn_tree_op(
+        tree,
+        context,
+        Some(target_dir),
+        true,
+        None,
+        t("fileTree", "operation.copying").into(),
+        move || {
+            mt_project::fs::copy_external_entries(&root, &target, &local_paths, policy)
+                .map(|_| None)
+                .map_err(|e| format!("{e:#}"))
+        },
+        window,
+        cx,
+    );
+}
+
+fn start_local_external_copy(
+    tree: Entity<FileTree>,
+    context: FileOperationContext,
+    target_dir: PathBuf,
+    local_paths: Vec<PathBuf>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if local_paths.is_empty() {
+        return;
+    }
+    if tree.read(cx).operation_context(cx).as_ref() != Some(&context) {
+        return;
+    }
+    if !matches!(&context.backend, FileBackendIdentity::Local) {
+        return;
+    }
+    if !begin_tree_preflight(
+        &tree,
+        &context,
+        t("fileTree", "operation.checkingConflicts").into(),
+        window,
+        cx,
+    ) {
+        return;
+    }
+    let root = context.root.clone();
+    let target = target_dir.clone();
+    let scan_paths = local_paths.clone();
+    let task = cx.background_executor().spawn(async move {
+        mt_project::fs::external_copy_conflicts(&root, &target, &scan_paths)
+            .map_err(|e| format!("{e:#}"))
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(conflicts) if conflicts.is_empty() => {
+                    if finish_tree_preflight(&tree, &context, cx) != Some(true) {
+                        return;
+                    }
+                    run_local_external_copy(
+                        tree.clone(),
+                        context.clone(),
+                        target_dir.clone(),
+                        local_paths.clone(),
+                        mt_remote::FileConflictStrategy::KeepBoth,
+                        window,
+                        cx,
+                    );
+                }
+                Ok(conflicts) => {
+                    if !retain_tree_preflight_for_choice(&tree, &context, cx) {
+                        return;
+                    }
+                    let choice_tree = tree.clone();
+                    let choice_context = context.clone();
+                    let cancel_tree = tree.clone();
+                    let cancel_context = context.clone();
+                    show_file_conflict_choice(
+                        conflicts,
+                        move |strategy, window, cx| {
+                            if finish_tree_preflight(&choice_tree, &choice_context, cx)
+                                != Some(true)
+                            {
+                                return;
+                            }
+                            run_local_external_copy(
+                                choice_tree.clone(),
+                                choice_context.clone(),
+                                target_dir.clone(),
+                                local_paths.clone(),
+                                strategy,
+                                window,
+                                cx,
+                            );
+                        },
+                        move |_window, cx| {
+                            finish_tree_preflight(&cancel_tree, &cancel_context, cx);
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    if finish_tree_preflight(&tree, &context, cx).is_some() {
+                        show_alert(
+                            t("fileTree", "operation.failedTitle"),
+                            tr!("fileTree", "operation.failedMessage", error = error),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+}
+
+/// 外部文件/文件夹拖入文件树:本地项目按复制导入,远程项目走 SFTP 上传,两边共用冲突检测与弹窗。
+pub(super) fn start_external_drop(
+    tree: Entity<FileTree>,
+    context: FileOperationContext,
+    target_dir: PathBuf,
+    local_paths: Vec<PathBuf>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match &context.backend {
+        FileBackendIdentity::Local => {
+            start_local_external_copy(tree, context, target_dir, local_paths, window, cx);
+        }
+        FileBackendIdentity::Remote { .. } => {
+            start_upload(tree, context, target_dir, local_paths, window, cx);
+        }
+        FileBackendIdentity::BrokenRemote => {}
+    }
 }
 
 pub(super) fn start_upload(

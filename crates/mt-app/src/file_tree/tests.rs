@@ -1,3 +1,5 @@
+use gpui::AppContext as _;
+
 use super::menu::FileMenuAction::*;
 use super::menu::file_menu_actions;
 use super::*;
@@ -1335,5 +1337,757 @@ fn 定位逐层找通向目标的行() {
             reveal_step(&local, &target, false),
             RevealStep::Descend(PathBuf::from(r"D:\Proj\src"))
         );
+    }
+}
+
+fn make_local_drop_fixture(tag: &str) -> (PathBuf, PathBuf) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = std::env::temp_dir().join(format!(
+        "mini-term-file-tree-drop-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let root = base.join("project");
+    let ext = base.join("external");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&ext).unwrap();
+    (root, ext)
+}
+
+#[gpui::test]
+fn 本地外部拖入无冲突时直接后台复制并展开刷新目标目录(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, ext) = make_local_drop_fixture("clean");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let ext_file = ext.join("note.txt");
+    std::fs::write(&ext_file, "hello").unwrap();
+    let ext_dir = ext.join("folder");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(ext_dir.join("inner.txt"), "world").unwrap();
+
+    let mut config = mt_config::AppConfig::default();
+    let project = project_config("p1", &root.to_string_lossy());
+    config.last_active_project_id = Some(project.id.clone());
+    config.projects = vec![project];
+
+    cx.background_executor.allow_parking();
+    cx.skip_drawing();
+    cx.update(gpui_component::init);
+    let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+    let window = cx.add_window(|window, cx| {
+        let empty = cx.new(|_| gpui::Empty);
+        gpui_component::Root::new(empty, window, cx)
+    });
+    let tree = cx.new(|cx| FileTree::new(store.clone(), cx));
+    cx.run_until_parked();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let sub_canon = mt_core::path::canonicalize(&sub).unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        let context = tree.read(cx).operation_context(cx).unwrap();
+        start_external_drop(
+            tree.clone(),
+            context,
+            sub_canon.clone(),
+            vec![ext_file.clone(), ext_dir.clone()],
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    assert!(!crate::prompt::is_open(crate::prompt::kind::ALERT));
+    assert_eq!(
+        std::fs::read_to_string(sub_canon.join("note.txt")).unwrap(),
+        "hello"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sub_canon.join("folder").join("inner.txt")).unwrap(),
+        "world"
+    );
+    cx.read(|cx| {
+        let tree_ref = tree.read(cx);
+        assert!(!tree_ref.operation_busy);
+        assert!(
+            store
+                .read(cx)
+                .is_dir_expanded("p1", &sub_canon.to_string_lossy()),
+            "目标子目录在复制完成后应自动展开"
+        );
+        let names: Vec<&str> = tree_ref
+            .entries
+            .get(&sub_canon)
+            .expect("目标子目录应已重列")
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["folder", "note.txt"]);
+    });
+
+    tree.update(cx, |tree, _| tree.detach_subtree(&root_canon));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+#[gpui::test]
+fn 本地外部拖入遇同名冲突弹出选择框且取消释放忙碌态(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct DialogHost;
+    impl gpui::Render for DialogHost {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(crate::dialog_host::render_layer(window, cx))
+        }
+    }
+
+    let (root, ext) = make_local_drop_fixture("conflict");
+    std::fs::write(root.join("clash.txt"), "original").unwrap();
+    let ext_clash = ext.join("clash.txt");
+    std::fs::write(&ext_clash, "incoming").unwrap();
+
+    let mut config = mt_config::AppConfig::default();
+    let project = project_config("p1", &root.to_string_lossy());
+    config.last_active_project_id = Some(project.id.clone());
+    config.projects = vec![project];
+
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+    let (_root_view, cx) = cx.add_window_view(|window, cx| {
+        let host = cx.new(|_| DialogHost);
+        gpui_component::Root::new(host, window, cx)
+    });
+    let tree = cx.update(|_, cx| cx.new(|cx| FileTree::new(store, cx)));
+    cx.run_until_parked();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    cx.update(|window, cx| {
+        let context = tree.read(cx).operation_context(cx).unwrap();
+        start_external_drop(
+            tree.clone(),
+            context,
+            root_canon.clone(),
+            vec![ext_clash],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert!(crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    cx.update(|_, cx| assert!(tree.read(cx).operation_busy));
+
+    cx.dispatch_action(gpui_component::dialog::Cancel);
+    cx.run_until_parked();
+
+    assert!(!crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    cx.update(|_, cx| assert!(!tree.read(cx).operation_busy));
+    assert_eq!(
+        std::fs::read_to_string(root_canon.join("clash.txt")).unwrap(),
+        "original"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+#[gpui::test]
+fn 本地外部拖入非法落点弹出错误且零写入并释放忙碌态(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, ext) = make_local_drop_fixture("invalid");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let ext_ok = ext.join("ok.txt");
+    std::fs::write(&ext_ok, "ok").unwrap();
+
+    let mut config = mt_config::AppConfig::default();
+    let project = project_config("p1", &root.to_string_lossy());
+    config.last_active_project_id = Some(project.id.clone());
+    config.projects = vec![project];
+
+    cx.background_executor.allow_parking();
+    cx.skip_drawing();
+    cx.update(gpui_component::init);
+    let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+    let window = cx.add_window(|window, cx| {
+        let empty = cx.new(|_| gpui::Empty);
+        gpui_component::Root::new(empty, window, cx)
+    });
+    let tree = cx.new(|cx| FileTree::new(store, cx));
+    cx.run_until_parked();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let sub_canon = mt_core::path::canonicalize(&sub).unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        let context = tree.read(cx).operation_context(cx).unwrap();
+        // 把项目根目录连同合法外部文件一起拖进子目录
+        start_external_drop(
+            tree.clone(),
+            context,
+            sub_canon.clone(),
+            vec![ext_ok, root_canon.clone()],
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    assert!(crate::prompt::is_open(crate::prompt::kind::ALERT));
+    cx.read(|cx| assert!(!tree.read(cx).operation_busy));
+    assert!(!sub_canon.join("ok.txt").exists());
+
+    cx.update_window(window.into(), |_, window, cx| {
+        crate::prompt::close_guarded(crate::prompt::kind::ALERT, window, cx);
+    })
+    .unwrap();
+
+    tree.update(cx, |tree, _| tree.detach_subtree(&root_canon));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+struct FileTreeE2eHost {
+    tree: Entity<FileTree>,
+}
+
+impl gpui::Render for FileTreeE2eHost {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(div().w(px(320.0)).h_full().child(self.tree.clone()))
+            .children(crate::dialog_host::render_layer(window, cx))
+    }
+}
+
+fn open_file_tree_e2e<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    root: &Path,
+    expanded_dirs: Vec<PathBuf>,
+) -> (
+    Entity<AppStore>,
+    Entity<FileTree>,
+    &'a mut gpui::VisualTestContext,
+) {
+    let mut config = mt_config::AppConfig::default();
+    let mut project = project_config("p1", &root.to_string_lossy());
+    project.expanded_dirs = expanded_dirs
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    config.last_active_project_id = Some(project.id.clone());
+    config.projects = vec![project];
+
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+    let tree = cx.new(|cx| FileTree::new(store.clone(), cx));
+    let tree_for_host = tree.clone();
+    let (_root_view, vcx) = cx.add_window_view(move |window, cx| {
+        let host = cx.new(|_| FileTreeE2eHost {
+            tree: tree_for_host,
+        });
+        gpui_component::Root::new(host, window, cx)
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    (store, tree, vcx)
+}
+
+fn simulate_external_drop(
+    cx: &mut gpui::VisualTestContext,
+    position: gpui::Point<gpui::Pixels>,
+    paths: Vec<PathBuf>,
+) {
+    cx.simulate_event(gpui::FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(paths.into_iter().collect()),
+    });
+    cx.simulate_event(gpui::FileDropEvent::Pending { position });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn click_debug_element(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    std::thread::sleep(Duration::from_millis(220));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("未找到元素 {selector}"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn 端到端_真实拖放事件悬停高亮与离场清理(cx: &mut gpui::TestAppContext) {
+    let (root, ext) = make_local_drop_fixture("e2e-hover");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let inside = sub.join("inside.txt");
+    std::fs::write(&inside, "in").unwrap();
+    let ext_file = ext.join("drag.txt");
+    std::fs::write(&ext_file, "drag").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let sub_canon = mt_core::path::canonicalize(&sub).unwrap();
+    let (_, tree, cx) = open_file_tree_e2e(cx, &root_canon, vec![sub_canon.clone()]);
+
+    let sub_bounds = cx
+        .debug_bounds("file-tree-row:sub")
+        .expect("应渲染 sub 目录行");
+    let inside_bounds = cx
+        .debug_bounds("file-tree-row:inside.txt")
+        .expect("应渲染 sub/inside.txt 文件行");
+    let bg_bounds = cx
+        .debug_bounds("file-tree-background")
+        .expect("应渲染空白落点区");
+
+    // 悬停在目录行 sub 上 → 目标是 sub 本身
+    cx.simulate_event(gpui::FileDropEvent::Entered {
+        position: sub_bounds.center(),
+        paths: ExternalPaths(vec![ext_file].into_iter().collect()),
+    });
+    cx.update(|_, cx| {
+        let target = tree.read(cx).drop_target.clone().expect("目录行应亮起");
+        assert_eq!(target.target_dir, sub_canon);
+        assert!(target.hit_id.starts_with("row:"));
+    });
+
+    // 移到文件行 inside.txt 上 → 目标落到其父目录 sub
+    cx.simulate_event(gpui::FileDropEvent::Pending {
+        position: inside_bounds.center(),
+    });
+    cx.update(|_, cx| {
+        let target = tree.read(cx).drop_target.clone().expect("文件行应亮起");
+        assert_eq!(target.target_dir, sub_canon);
+        assert!(target.hit_id.contains("inside.txt"));
+    });
+
+    // 移到空白处 → 目标切回项目根目录
+    cx.simulate_event(gpui::FileDropEvent::Pending {
+        position: bg_bounds.center(),
+    });
+    cx.update(|_, cx| {
+        let target = tree.read(cx).drop_target.clone().expect("空白处应亮起");
+        assert_eq!(target.hit_id, "background");
+        assert_eq!(target.target_dir, root_canon);
+    });
+
+    // 拖出窗口 Exited → active_drag 与高亮一起清掉
+    cx.simulate_event(gpui::FileDropEvent::Exited);
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!cx.has_active_drag());
+        assert!(tree.read(cx).drop_target.is_none());
+    });
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+#[gpui::test]
+fn 端到端_真实拖放命中目录行_文件行父目录_压缩链与空白区(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, ext) = make_local_drop_fixture("e2e-targets");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("inside.txt"), "existing").unwrap();
+    let chain_leaf = root.join("chain").join("mid").join("leaf");
+    std::fs::create_dir_all(&chain_leaf).unwrap();
+
+    let f_dir = ext.join("to-dir.txt");
+    let d_dir = ext.join("bundle");
+    std::fs::create_dir_all(d_dir.join("nested")).unwrap();
+    std::fs::write(&f_dir, "into-dir").unwrap();
+    std::fs::write(d_dir.join("nested").join("deep.txt"), "deep").unwrap();
+
+    let f_parent = ext.join("to-parent.txt");
+    std::fs::write(&f_parent, "into-parent").unwrap();
+
+    let f_chain = ext.join("to-chain.txt");
+    std::fs::write(&f_chain, "into-chain").unwrap();
+
+    let f_root = ext.join("to-root.txt");
+    std::fs::write(&f_root, "into-root").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let sub_canon = mt_core::path::canonicalize(&sub).unwrap();
+    let chain_canon = mt_core::path::canonicalize(&chain_leaf).unwrap();
+    let (store, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    // 1. 拖到折叠的目录行 `sub` → 复制文件+嵌套文件夹并自动展开刷新
+    let sub_bounds = cx
+        .debug_bounds("file-tree-row:sub")
+        .expect("应渲染折叠的 sub 目录行");
+    simulate_external_drop(cx, sub_bounds.center(), vec![f_dir, d_dir]);
+    assert_eq!(
+        std::fs::read_to_string(sub_canon.join("to-dir.txt")).unwrap(),
+        "into-dir"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sub_canon.join("bundle").join("nested").join("deep.txt")).unwrap(),
+        "deep"
+    );
+    cx.update(|_, cx| {
+        assert!(
+            store
+                .read(cx)
+                .is_dir_expanded("p1", &sub_canon.to_string_lossy()),
+            "拖入折叠目录后应自动展开"
+        );
+    });
+
+    // 2. 此时 sub 已展开，拖到文件行 `inside.txt` → 应落到其父目录 sub
+    let inside_bounds = cx
+        .debug_bounds("file-tree-row:inside.txt")
+        .expect("展开后应渲染 inside.txt 行");
+    simulate_external_drop(cx, inside_bounds.center(), vec![f_parent]);
+    assert_eq!(
+        std::fs::read_to_string(sub_canon.join("to-parent.txt")).unwrap(),
+        "into-parent"
+    );
+    assert!(!root_canon.join("to-parent.txt").exists());
+
+    // 3. 拖到单链压缩目录行 `chain/mid/leaf` → 应落到链尾真实目录
+    let chain_bounds = cx
+        .debug_bounds("file-tree-row:chain/mid/leaf")
+        .expect("单链目录应压缩成一行 chain/mid/leaf");
+    simulate_external_drop(cx, chain_bounds.center(), vec![f_chain]);
+    assert_eq!(
+        std::fs::read_to_string(chain_canon.join("to-chain.txt")).unwrap(),
+        "into-chain"
+    );
+
+    // 4. 拖到列表下方空白处 `#file-tree-background` → 应落到项目根目录
+    let bg_bounds = cx
+        .debug_bounds("file-tree-background")
+        .expect("应渲染空白落点区");
+    simulate_external_drop(cx, bg_bounds.center(), vec![f_root]);
+    assert_eq!(
+        std::fs::read_to_string(root_canon.join("to-root.txt")).unwrap(),
+        "into-root"
+    );
+    assert!(
+        cx.debug_bounds("file-tree-row:to-root.txt").is_some(),
+        "复制到根目录后文件树应渲染出新行"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+#[gpui::test]
+fn 端到端_空项目拖入空白区成功落盘并渲染(cx: &mut gpui::TestAppContext) {
+    let (root, ext) = make_local_drop_fixture("e2e-empty-project");
+    let ext_file = ext.join("first.md");
+    std::fs::write(&ext_file, "# first").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let (_, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    let bg_bounds = cx
+        .debug_bounds("file-tree-background")
+        .expect("空项目也必须渲染空白落点区");
+    simulate_external_drop(cx, bg_bounds.center(), vec![ext_file]);
+
+    assert_eq!(
+        std::fs::read_to_string(root_canon.join("first.md")).unwrap(),
+        "# first"
+    );
+    assert!(
+        cx.debug_bounds("file-tree-row:first.md").is_some(),
+        "空项目拖入后应立即出现该文件行"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+#[gpui::test]
+fn 端到端_冲突弹窗点击跳过_保留两者_覆盖三种按钮全流程(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, ext) = make_local_drop_fixture("e2e-conflict-buttons");
+    let dir_skip = root.join("case-skip");
+    let dir_keep = root.join("case-keep");
+    let dir_over = root.join("case-over");
+    for d in [&dir_skip, &dir_keep, &dir_over] {
+        std::fs::create_dir_all(d.join("shared")).unwrap();
+        std::fs::write(d.join("clash.txt"), "old-file").unwrap();
+        std::fs::write(d.join("shared").join("same.txt"), "old-same").unwrap();
+        std::fs::write(d.join("shared").join("dest-only.txt"), "keep-me").unwrap();
+    }
+
+    let src_clash = ext.join("clash.txt");
+    let src_fresh = ext.join("fresh.txt");
+    let src_shared = ext.join("shared");
+    std::fs::create_dir_all(&src_shared).unwrap();
+    std::fs::write(&src_clash, "new-file").unwrap();
+    std::fs::write(&src_fresh, "fresh-data").unwrap();
+    std::fs::write(src_shared.join("same.txt"), "new-same").unwrap();
+    std::fs::write(src_shared.join("added.txt"), "new-added").unwrap();
+    let batch = vec![src_clash, src_shared, src_fresh];
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let (_, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    // 1. 点击「跳过」
+    let skip_row = cx
+        .debug_bounds("file-tree-row:case-skip")
+        .expect("应渲染 case-skip");
+    simulate_external_drop(cx, skip_row.center(), batch.clone());
+    assert!(crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    click_debug_element(cx, "file-conflict-skip");
+    assert!(!crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    assert_eq!(
+        std::fs::read_to_string(dir_skip.join("clash.txt")).unwrap(),
+        "old-file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_skip.join("shared").join("same.txt")).unwrap(),
+        "old-same"
+    );
+    assert!(!dir_skip.join("shared").join("added.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir_skip.join("fresh.txt")).unwrap(),
+        "fresh-data",
+        "跳过策略下非冲突文件仍应复制"
+    );
+
+    // 2. 点击「保留两者」
+    let keep_row = cx
+        .debug_bounds("file-tree-row:case-keep")
+        .expect("应渲染 case-keep");
+    simulate_external_drop(cx, keep_row.center(), batch.clone());
+    assert!(crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    click_debug_element(cx, "file-conflict-keep-both");
+    assert!(!crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    assert_eq!(
+        std::fs::read_to_string(dir_keep.join("clash.txt")).unwrap(),
+        "old-file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_keep.join("clash copy.txt")).unwrap(),
+        "new-file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_keep.join("shared").join("same.txt")).unwrap(),
+        "old-same"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_keep.join("shared copy").join("same.txt")).unwrap(),
+        "new-same"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_keep.join("shared copy").join("added.txt")).unwrap(),
+        "new-added"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_keep.join("fresh.txt")).unwrap(),
+        "fresh-data"
+    );
+
+    // 3. 点击「覆盖」（目录递归合并并保留目标独有文件）
+    let over_row = cx
+        .debug_bounds("file-tree-row:case-over")
+        .expect("应渲染 case-over");
+    simulate_external_drop(cx, over_row.center(), batch);
+    assert!(crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    click_debug_element(cx, "file-conflict-overwrite");
+    assert!(!crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    assert_eq!(
+        std::fs::read_to_string(dir_over.join("clash.txt")).unwrap(),
+        "new-file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_over.join("shared").join("same.txt")).unwrap(),
+        "new-same"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_over.join("shared").join("added.txt")).unwrap(),
+        "new-added"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_over.join("shared").join("dest-only.txt")).unwrap(),
+        "keep-me",
+        "目录覆盖合并时必须保留目标独有旧文件"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir_over.join("fresh.txt")).unwrap(),
+        "fresh-data"
+    );
+    cx.update(|_, cx| assert!(!tree.read(cx).operation_busy));
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+#[gpui::test]
+fn 端到端_同目录自覆盖被拒且原文件完好_忙碌态并发拖入被拦截(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, ext) = make_local_drop_fixture("e2e-self-and-busy");
+    let self_file = root.join("self.txt");
+    std::fs::write(&self_file, "precious").unwrap();
+    let other = ext.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let self_canon = mt_core::path::canonicalize(&self_file).unwrap();
+    let (_, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    // 1. 从资源管理器把项目里的 self.txt 拖回同一目录并选「覆盖」→ 报错且原内容不被破坏
+    let bg_bounds = cx
+        .debug_bounds("file-tree-background")
+        .expect("应渲染空白落点区");
+    simulate_external_drop(cx, bg_bounds.center(), vec![self_canon.clone()]);
+    assert!(crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    click_debug_element(cx, "file-conflict-overwrite");
+    assert!(!crate::prompt::is_open(crate::prompt::kind::FILE_CONFLICT));
+    assert!(crate::prompt::is_open(crate::prompt::kind::ALERT));
+    assert_eq!(
+        std::fs::read_to_string(&self_canon).unwrap(),
+        "precious",
+        "自覆盖被拒后原文件必须完好"
+    );
+    cx.update(|window, cx| {
+        crate::prompt::close_guarded(crate::prompt::kind::ALERT, window, cx);
+        assert!(!tree.read(cx).operation_busy);
+    });
+    cx.run_until_parked();
+
+    // 2. 忙碌态下再发起一次外部拖入 → 弹忙碌提示且不写入磁盘
+    cx.update(|window, cx| {
+        let context = tree.read(cx).operation_context(cx).unwrap();
+        tree.update(cx, |tree, _| {
+            tree.operation_busy = true;
+            tree.active_operation_context = Some(context.clone());
+        });
+        start_external_drop(
+            tree.clone(),
+            context,
+            root_canon.clone(),
+            vec![other],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(crate::prompt::is_open(crate::prompt::kind::ALERT));
+    assert!(!root_canon.join("other.txt").exists());
+    cx.update(|window, cx| {
+        crate::prompt::close_guarded(crate::prompt::kind::ALERT, window, cx);
+        tree.update(cx, |tree, _| {
+            tree.operation_busy = false;
+            tree.active_operation_context = None;
+            tree.detach_subtree(&root_canon);
+        });
+    });
+
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+#[gpui::test]
+fn 端到端_树内拖拽移动回归不受外部拖放影响(cx: &mut gpui::TestAppContext) {
+    let (root, _ext) = make_local_drop_fixture("e2e-internal-move");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let movable = root.join("move-me.txt");
+    std::fs::write(&movable, "payload").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let sub_canon = mt_core::path::canonicalize(&sub).unwrap();
+    let (_, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    let src_bounds = cx
+        .debug_bounds("file-tree-row:move-me.txt")
+        .expect("应渲染 move-me.txt");
+    let dst_bounds = cx
+        .debug_bounds("file-tree-row:sub")
+        .expect("应渲染 sub 目录行");
+
+    cx.simulate_mouse_down(
+        src_bounds.center(),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    // 第一发超过 2px 阈值起拖，第二发在目标行上派发 DragMoveEvent
+    cx.simulate_mouse_move(
+        gpui::point(src_bounds.center().x + px(4.0), src_bounds.center().y),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        dst_bounds.center(),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.update(|_, cx| {
+        let target = tree
+            .read(cx)
+            .drop_target
+            .clone()
+            .expect("树内拖到 sub 时应亮起");
+        assert_eq!(target.target_dir, sub_canon);
+    });
+    cx.simulate_mouse_up(
+        dst_bounds.center(),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    assert!(
+        crate::prompt::is_open(crate::prompt::kind::CONFIRM),
+        "树内拖拽松手仍应弹出移动确认框"
+    );
+    cx.dispatch_action(gpui_component::dialog::Confirm { secondary: false });
+    cx.run_until_parked();
+
+    assert!(!root_canon.join("move-me.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(sub_canon.join("move-me.txt")).unwrap(),
+        "payload"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
     }
 }

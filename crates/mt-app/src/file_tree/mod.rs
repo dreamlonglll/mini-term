@@ -172,10 +172,10 @@ use menu::{FileMenuAction, background_menu, file_menu, row_key_action_available}
 use move_to::MoveSource;
 use ops::{
     EntryTarget, confirm_delete_entry, confirm_move, rename_entry_prompt, start_download,
-    start_upload,
+    start_external_drop,
 };
 
-/// 拖拽悬停命中的落点(高亮用)。资源管理器拖进来的上传与树内拖拽移动共用:
+/// 拖拽悬停命中的落点(高亮用)。资源管理器拖进来的导入/上传与树内拖拽移动共用:
 /// 同一时刻只可能有一种拖拽在飞,`hit_id` 是行 / 空白处的标识。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DropTarget {
@@ -378,7 +378,7 @@ pub struct FileTree {
     /// 监听注册虽在后台线程做，unwatch 却是当场改期望表、摘路由：脱挂前还在排队的
     /// 注册回来认领不到就作废，不会把子树「复活」；新的 watch 由各入口查本表挡住。
     suppressed_subtrees: HashSet<PathBuf>,
-    /// 拖放当前命中的目标目录(外部文件上传 / 树内移动)。
+    /// 拖放当前命中的目标目录(外部文件拖入 / 树内移动)。
     drop_target: Option<DropTarget>,
     /// git 状态表 + 目录汇总表(相对项目根的 `/` 分隔路径 → 状态字母)。
     git: GitLabels,
@@ -3344,6 +3344,7 @@ impl Render for FileTree {
         list = list.child(
             div()
                 .id("file-tree-background")
+                .debug_selector(|| "file-tree-background".into())
                 .flex_1()
                 .min_h(px(LIST_TAIL_MIN_HEIGHT))
                 .when(background_highlight, |el| {
@@ -3380,35 +3381,36 @@ impl Render for FileTree {
                         crate::menu::show(event.position, entries, window, cx);
                     }),
                 )
-                .when(is_remote, |el| {
+                // 外部文件/文件夹拖入空白处 = 导入项目根(本地复制 / 远程 SFTP 上传)
+                .on_drag_move({
                     let move_target = background_target.clone();
-                    let drop_target = background_target.clone();
                     let move_id = background_drop_id.clone();
-                    let drop_context = background_context.clone();
-                    el.on_drag_move(cx.listener(
+                    cx.listener(
                         move |this, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
                             this.note_external_drop_target(&move_id, &move_target, event, cx);
                         },
-                    ))
-                    .on_drop(cx.listener(
-                        move |this, paths: &ExternalPaths, window, cx| {
-                            this.drop_target = None;
-                            cx.notify();
-                            let Some(context) = drop_context.clone() else {
-                                return;
-                            };
-                            // listener 里 FileTree 正被 update,start_upload 一进门就
-                            // tree.read 会 double-lease panic;且此刻栈在 OLE Drop 的
-                            // COM 回调上,panic 不可展开、整个进程直接 abort。defer 到
-                            // 租约释放后再跑。
-                            let tree = cx.entity();
-                            let target = drop_target.clone();
-                            let paths = paths.paths().to_vec();
-                            window.defer(cx, move |window, cx| {
-                                start_upload(tree, context, target, paths, window, cx);
-                            });
-                        },
-                    ))
+                    )
+                })
+                .on_drop({
+                    let drop_target = background_target.clone();
+                    let drop_context = background_context.clone();
+                    cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                        this.drop_target = None;
+                        cx.notify();
+                        let Some(context) = drop_context.clone() else {
+                            return;
+                        };
+                        // listener 里 FileTree 正被 update,start_external_drop 一进门就
+                        // tree.read 会 double-lease panic;且此刻栈在 OLE Drop 的
+                        // COM 回调上,panic 不可展开、整个进程直接 abort。defer 到
+                        // 租约释放后再跑。
+                        let tree = cx.entity();
+                        let target = drop_target.clone();
+                        let paths = paths.paths().to_vec();
+                        window.defer(cx, move |window, cx| {
+                            start_external_drop(tree, context, target, paths, window, cx);
+                        });
+                    })
                 }),
         );
 
@@ -3768,7 +3770,7 @@ impl FileTree {
         let click_context = row_context.clone();
         let drop_context = row_context.clone();
         // 这一行当落点时收进哪个目录:目录行是自身,文件行是它的父目录。
-        // 远程行按 POSIX 切父目录,本地按平台切(上传只有远程有,移动两边都有)
+        // 远程行按 POSIX 切父目录,本地按平台切(外部拖入与树内移动本地/远程都有)
         let entry_target = if row.is_dir {
             row.path.clone()
         } else if remote {
@@ -3781,7 +3783,7 @@ impl FileTree {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.project_root(cx).unwrap_or_else(|| row.path.clone()))
         };
-        let upload_target = entry_target.clone();
+        let external_drop_target = entry_target.clone();
         let row_drop_id = format!("row:{}", row.path.display());
         let drop_highlight = self
             .drop_target
@@ -3794,8 +3796,10 @@ impl FileTree {
         // 叠层上,不占行的尺寸 —— 焦点挪来挪去,行不跟着胖瘦
         let is_focused = self.focused_row.as_ref() == Some(&row.path);
 
+        let debug_row_name = row.name.clone();
         div()
             .id(SharedString::from(format!("fs-{}", row.path.display())))
+            .debug_selector(move || format!("file-tree-row:{debug_row_name}"))
             .relative()
             // 行级焦点 + tab 停靠点(原版每行 `tabIndex={0}` + `role=treeitem`)
             .when_some(focus, |el, focus| el.track_focus(&focus).tab_index(0))
@@ -3900,33 +3904,32 @@ impl FileTree {
             .on_drop(cx.listener(move |this, item: &DragFilePath, window, cx| {
                 this.drop_move(item, move_drop_target.clone(), window, cx);
             }))
-            .when(remote, |el| {
-                let move_target = upload_target.clone();
-                let drop_target = upload_target.clone();
+            .on_drag_move({
+                let move_target = external_drop_target.clone();
                 let move_id = row_drop_id.clone();
-                let drop_context = drop_context.clone();
-                el.on_drag_move(cx.listener(
+                cx.listener(
                     move |this, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
                         this.note_external_drop_target(&move_id, &move_target, event, cx);
                     },
-                ))
-                .on_drop(cx.listener(
-                    move |this, paths: &ExternalPaths, window, cx| {
-                        this.drop_target = None;
-                        cx.notify();
-                        let Some(context) = drop_context.clone() else {
-                            return;
-                        };
-                        // 同背景落点:实体租约未释放前不能进 start_upload(double-lease
-                        // 会在 COM 拖放栈上 abort),defer 一拍。
-                        let tree = cx.entity();
-                        let target = drop_target.clone();
-                        let paths = paths.paths().to_vec();
-                        window.defer(cx, move |window, cx| {
-                            start_upload(tree, context, target, paths, window, cx);
-                        });
-                    },
-                ))
+                )
+            })
+            .on_drop({
+                let drop_target = external_drop_target;
+                cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                    this.drop_target = None;
+                    cx.notify();
+                    let Some(context) = drop_context.clone() else {
+                        return;
+                    };
+                    // 同背景落点:实体租约未释放前不能进 start_external_drop(double-lease
+                    // 会在 COM 拖放栈上 abort),defer 一拍。
+                    let tree = cx.entity();
+                    let target = drop_target.clone();
+                    let paths = paths.paths().to_vec();
+                    window.defer(cx, move |window, cx| {
+                        start_external_drop(tree, context, target, paths, window, cx);
+                    });
+                })
             })
             // 行的右键菜单。**必须 stop_propagation** —— 否则会连带触发列表容器
             // 那个「空白处右键 = 新建」的菜单(原版靠 `e.stopPropagation()` 同理)

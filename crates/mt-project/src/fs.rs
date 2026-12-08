@@ -589,6 +589,14 @@ pub enum CopyConflictPolicy {
     Overwrite,
 }
 
+/// 外部拖入等批量复制遇到同名目标时的冲突策略。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExternalCopyStrategy {
+    Skip,
+    KeepBoth,
+    Overwrite,
+}
+
 /// 为文件或目录生成第一个尚未占用的 VS Code 风格副本路径。
 ///
 /// 文件只把后缀插入最后一个扩展名前:`a.tar.gz` → `a.tar copy.gz`;
@@ -642,44 +650,247 @@ pub fn copy_entry(
     }
 
     let requested_target = verify_under_project_root(project_root, destination, false)?;
-    let requested_exists = path_entry_exists(&requested_target)?;
     ensure_copyable_tree(&source, &source_meta)?;
+    copy_verified_entry(&root, &source, &source_meta, &requested_target, policy)
+}
+
+struct PreparedExternalSource {
+    source: PathBuf,
+    meta: fs::Metadata,
+    name: OsString,
+}
+
+fn prepare_external_copy_batch(
+    project_root: &Path,
+    target_dir: &Path,
+    sources: &[PathBuf],
+) -> Result<(PathBuf, PathBuf, Vec<PreparedExternalSource>)> {
+    let root = mt_core::path::canonicalize(project_root)
+        .map_err(|e| anyhow!("项目根目录无效: {}: {}", project_root.display(), e))?;
+    let target_dir_canon = verify_followed_under_project_root(project_root, target_dir)?;
+    if !target_dir_canon.is_dir() {
+        bail!("目标不是目录: {}", target_dir.display());
+    }
+
+    let mut prepared = Vec::with_capacity(sources.len());
+    for raw_source in sources {
+        let raw_name = raw_source
+            .file_name()
+            .ok_or_else(|| anyhow!("缺少文件名: {}", raw_source.display()))?;
+        let parent = raw_source
+            .parent()
+            .ok_or_else(|| anyhow!("无法获取父目录: {}", raw_source.display()))?;
+        let parent_canon = mt_core::path::canonicalize(parent)
+            .map_err(|e| anyhow!("源父目录不可访问: {}: {}", parent.display(), e))?;
+        let clean_leaf = parent_canon.join(raw_name);
+        let raw_meta = fs::symlink_metadata(&clean_leaf)
+            .with_context(|| format!("读取源条目失败: {}", raw_source.display()))?;
+        if raw_meta.file_type().is_symlink() {
+            bail!("不支持复制符号链接: {}", raw_source.display());
+        }
+        if !raw_meta.is_dir() && !raw_meta.is_file() {
+            bail!("不支持复制特殊文件: {}", raw_source.display());
+        }
+
+        // 确认叶子不是符号链接后再做物理规范化,统一 Windows 盘上的真实大小写
+        // 以防大小写不一致绕过 `starts_with` 自包含检查;随后复核父目录未跳转、
+        // 元数据未在竞态窗口内变成符号链接。
+        let source_canon = mt_core::path::canonicalize(&clean_leaf)
+            .with_context(|| format!("源路径不可访问: {}", raw_source.display()))?;
+        let meta = fs::symlink_metadata(&source_canon)
+            .with_context(|| format!("读取源条目失败: {}", raw_source.display()))?;
+        ensure_entry_unchanged(&clean_leaf, &raw_meta, &meta)?;
+        if source_canon.parent() != Some(parent_canon.as_path()) {
+            bail!(
+                "文件操作期间条目发生变化或变为符号链接: {}",
+                raw_source.display()
+            );
+        }
+        if source_canon == root {
+            bail!("不能复制项目根目录: {}", raw_source.display());
+        }
+        if meta.is_dir() && target_dir_canon.starts_with(&source_canon) {
+            bail!(
+                "不能把目录复制到自身或其子目录: {} → {}",
+                raw_source.display(),
+                target_dir.display()
+            );
+        }
+        ensure_copyable_tree(&source_canon, &meta)?;
+        let name = source_canon
+            .file_name()
+            .ok_or_else(|| anyhow!("缺少文件名: {}", raw_source.display()))?
+            .to_os_string();
+        prepared.push(PreparedExternalSource {
+            source: source_canon,
+            meta,
+            name,
+        });
+    }
+
+    Ok((root, target_dir_canon, prepared))
+}
+
+fn batch_conflict_key(target_dir: &Path, name: &OsStr) -> OsString {
+    let case_insensitive = (cfg!(windows)
+        && mt_core::parse_wsl_unc(&target_dir.to_string_lossy()).is_none())
+        || cfg!(target_os = "macos");
+    if case_insensitive && let Some(s) = name.to_str() {
+        OsString::from(s.to_lowercase())
+    } else {
+        name.to_os_string()
+    }
+}
+
+/// 扫描一批外部源路径复制到本地项目目录时的顶层同名冲突(含同批次重名),并在弹窗前
+/// 先完成整批源与落点的合法性预检(拒绝符号链接、特殊文件、项目根或祖先目录拖入自身子树)。
+pub fn external_copy_conflicts(
+    project_root: &Path,
+    target_dir: &Path,
+    sources: &[PathBuf],
+) -> Result<Vec<String>> {
+    use std::collections::HashSet;
+
+    let (_root, target_dir_canon, prepared) =
+        prepare_external_copy_batch(project_root, target_dir, sources)?;
+    let mut seen = HashSet::with_capacity(prepared.len());
+    let mut reported = HashSet::new();
+    let mut conflicts = Vec::new();
+    for item in &prepared {
+        let key = batch_conflict_key(&target_dir_canon, &item.name);
+        let repeated_in_batch = !seen.insert(key.clone());
+        let exists_on_disk = path_entry_exists(&target_dir_canon.join(&item.name))?;
+        if (exists_on_disk || repeated_in_batch) && reported.insert(key) {
+            conflicts.push(item.name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(conflicts)
+}
+
+/// 将一批外部文件或文件夹递归复制到项目内的 `target_dir`,返回实际落盘的顶层目标路径。
+///
+/// 写盘前先对整批条目完成合法性预检(符号链接、特殊文件、自包含、Overwrite 下的同源覆盖),
+/// 任一条目预检不过即在零写入状态下直接报错。
+pub fn copy_external_entries(
+    project_root: &Path,
+    target_dir: &Path,
+    sources: &[PathBuf],
+    strategy: ExternalCopyStrategy,
+) -> Result<Vec<PathBuf>> {
+    let (root, target_dir_canon, prepared) =
+        prepare_external_copy_batch(project_root, target_dir, sources)?;
+
+    if strategy == ExternalCopyStrategy::Overwrite {
+        for item in &prepared {
+            let requested_target = target_dir_canon.join(&item.name);
+            validate_overwrite_target(&root, &item.source, item.meta.is_dir(), &requested_target)?;
+        }
+    }
+
+    let mut copied = Vec::with_capacity(prepared.len());
+    for item in &prepared {
+        let requested_target = target_dir_canon.join(&item.name);
+        match strategy {
+            ExternalCopyStrategy::Skip => {
+                if path_entry_exists(&requested_target)? {
+                    continue;
+                }
+                validate_copy_target(&root, &item.source, item.meta.is_dir(), &requested_target)?;
+                match copy_entry_to_new(&item.source, &item.meta, &requested_target) {
+                    Ok(()) => copied.push(requested_target),
+                    Err(e) if error_is_already_exists(&e) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            ExternalCopyStrategy::KeepBoth => {
+                let actual = copy_verified_entry(
+                    &root,
+                    &item.source,
+                    &item.meta,
+                    &requested_target,
+                    CopyConflictPolicy::KeepBoth,
+                )?;
+                copied.push(actual);
+            }
+            ExternalCopyStrategy::Overwrite => {
+                let actual = copy_verified_entry(
+                    &root,
+                    &item.source,
+                    &item.meta,
+                    &requested_target,
+                    CopyConflictPolicy::Overwrite,
+                )?;
+                copied.push(actual);
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn copy_verified_entry(
+    root: &Path,
+    source: &Path,
+    source_meta: &fs::Metadata,
+    requested_target: &Path,
+    policy: CopyConflictPolicy,
+) -> Result<PathBuf> {
+    let requested_exists = path_entry_exists(requested_target)?;
 
     if policy == CopyConflictPolicy::KeepBoth {
         let mut target = if requested_exists {
-            keep_both_path(&requested_target, source_meta.is_dir())?
+            keep_both_path(requested_target, source_meta.is_dir())?
         } else {
-            requested_target.clone()
+            requested_target.to_path_buf()
         };
         loop {
-            validate_copy_target(&root, &source, source_meta.is_dir(), &target)?;
-            match copy_entry_to_new(&source, &source_meta, &target) {
+            validate_copy_target(root, source, source_meta.is_dir(), &target)?;
+            match copy_entry_to_new(source, source_meta, &target) {
                 Ok(()) => return Ok(target),
                 Err(e) if error_is_already_exists(&e) => {
                     // 列目录/选名之后的竞态由排他创建裁决;被抢占就重新生成
                     // 下一后缀,不能把并发者的条目静默覆盖掉。
-                    target = keep_both_path(&requested_target, source_meta.is_dir())?;
+                    target = keep_both_path(requested_target, source_meta.is_dir())?;
                 }
                 Err(e) => return Err(e),
             }
         }
     }
 
-    validate_copy_target(&root, &source, source_meta.is_dir(), &requested_target)?;
-    if path_entry_exists(&requested_target)? {
-        overwrite_entry(&source, &source_meta, &requested_target)?;
+    validate_overwrite_target(root, source, source_meta.is_dir(), requested_target)?;
+    if path_entry_exists(requested_target)? {
+        overwrite_entry(source, source_meta, requested_target)?;
     } else {
-        match copy_entry_to_new(&source, &source_meta, &requested_target) {
+        match copy_entry_to_new(source, source_meta, requested_target) {
             Ok(()) => {}
             Err(e) if error_is_already_exists(&e) => {
                 // 预检后出现的新冲突仍遵循 Overwrite,而不是随机报
                 // AlreadyExists。
-                overwrite_entry(&source, &source_meta, &requested_target)?;
+                validate_overwrite_target(root, source, source_meta.is_dir(), requested_target)?;
+                overwrite_entry(source, source_meta, requested_target)?;
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(requested_target)
+    Ok(requested_target.to_path_buf())
+}
+
+fn validate_overwrite_target(
+    root: &Path,
+    source: &Path,
+    source_is_dir: bool,
+    requested_target: &Path,
+) -> Result<()> {
+    validate_copy_target(root, source, source_is_dir, requested_target)?;
+    // 大小写不敏感盘上若目标已存在但大小写与源叶子名不同(如磁盘上是 `SUB`,源是
+    // `SUB/nested/sub`),字面量 `Path::starts_with` 认不出包含关系;对非链接既有目标
+    // 取物理规范化路径再核一次。
+    if let Ok(meta) = fs::symlink_metadata(requested_target)
+        && !meta.file_type().is_symlink()
+        && let Ok(existing_canon) = mt_core::path::canonicalize(requested_target)
+    {
+        validate_copy_target(root, source, source_is_dir, &existing_canon)?;
+    }
+    Ok(())
 }
 
 fn validate_copy_target(
@@ -2343,5 +2554,285 @@ mod tests {
         assert!(!parent.join(&stray).exists());
         assert!(!root.join("gone").exists(), "被拒的那次不留半截目录");
         fs::remove_dir_all(&root).ok();
+    }
+
+    fn make_external_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mini-term-ext-copy-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn try_create_symlink(target: &Path, link: &Path, is_dir: bool) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        {
+            let res = if is_dir {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            };
+            res.is_ok()
+        }
+    }
+
+    #[test]
+    fn 外部混拖文件与文件夹递归复制到项目子目录() {
+        let (root, _) = make_test_project();
+        let ext = make_external_dir("mixed");
+        let target_dir = root.join("assets");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let ext_file = ext.join("logo.svg");
+        fs::write(&ext_file, "<svg/>").unwrap();
+        let ext_folder = ext.join("icons");
+        fs::create_dir_all(ext_folder.join("dark")).unwrap();
+        fs::write(ext_folder.join("home.png"), "home").unwrap();
+        fs::write(ext_folder.join("dark").join("moon.png"), "moon").unwrap();
+
+        let sources = vec![ext_file.clone(), ext_folder.clone()];
+        assert!(
+            external_copy_conflicts(&root, &target_dir, &sources)
+                .unwrap()
+                .is_empty()
+        );
+
+        let copied =
+            copy_external_entries(&root, &target_dir, &sources, ExternalCopyStrategy::KeepBoth)
+                .unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(
+            fs::read_to_string(target_dir.join("logo.svg")).unwrap(),
+            "<svg/>"
+        );
+        assert_eq!(
+            fs::read_to_string(target_dir.join("icons").join("home.png")).unwrap(),
+            "home"
+        );
+        assert_eq!(
+            fs::read_to_string(target_dir.join("icons").join("dark").join("moon.png")).unwrap(),
+            "moon"
+        );
+        // 外部源保持不动(按复制处理,不移动)
+        assert!(ext_file.exists());
+        assert!(ext_folder.join("dark").join("moon.png").exists());
+        assert!(operation_artifacts(&root).is_empty());
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&ext).ok();
+    }
+
+    #[test]
+    fn 外部复制冲突检测同时识别磁盘既有同名与同批次重名() {
+        let (root, _) = make_test_project();
+        let ext = make_external_dir("conflicts");
+        fs::create_dir_all(ext.join("a")).unwrap();
+        fs::create_dir_all(ext.join("b")).unwrap();
+
+        let clash_existing = ext.join("inside.txt");
+        fs::write(&clash_existing, "new-inside").unwrap();
+        let dup_1 = ext.join("a").join("dup.json");
+        let dup_2 = ext.join("b").join("dup.json");
+        fs::write(&dup_1, "{}").unwrap();
+        fs::write(&dup_2, "{\"v\":2}").unwrap();
+        let fresh = ext.join("fresh.md");
+        fs::write(&fresh, "# hi").unwrap();
+
+        let sources = vec![clash_existing, dup_1, dup_2, fresh];
+        let conflicts = external_copy_conflicts(&root, &root, &sources).unwrap();
+        assert_eq!(conflicts, vec!["inside.txt", "dup.json"]);
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&ext).ok();
+    }
+
+    #[test]
+    fn 外部复制三种冲突策略_skip_keep_both_overwrite() {
+        let (root, _) = make_test_project();
+        let ext = make_external_dir("strategies");
+        fs::create_dir_all(ext.join("d1")).unwrap();
+        fs::create_dir_all(ext.join("d2")).unwrap();
+
+        // 目标预置:文件 `note.txt` 与目录 `pkg`(含 `shared.txt` + `local-only.txt`)
+        fs::write(root.join("note.txt"), "old-note").unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg").join("shared.txt"), "old-shared").unwrap();
+        fs::write(root.join("pkg").join("local-only.txt"), "keep-me").unwrap();
+
+        // 外部源:`note.txt`、`pkg`(含 `shared.txt` + `ext-only.txt`)、同批次重名 `dup.txt` × 2
+        let src_note = ext.join("note.txt");
+        fs::write(&src_note, "new-note").unwrap();
+        let src_pkg = ext.join("pkg");
+        fs::create_dir_all(&src_pkg).unwrap();
+        fs::write(src_pkg.join("shared.txt"), "new-shared").unwrap();
+        fs::write(src_pkg.join("ext-only.txt"), "from-ext").unwrap();
+        let dup_a = ext.join("d1").join("dup.txt");
+        let dup_b = ext.join("d2").join("dup.txt");
+        fs::write(&dup_a, "first-dup").unwrap();
+        fs::write(&dup_b, "second-dup").unwrap();
+
+        let sources = vec![
+            src_note.clone(),
+            src_pkg.clone(),
+            dup_a.clone(),
+            dup_b.clone(),
+        ];
+
+        // 1) Skip:既有 `note.txt` / `pkg` 不动;批次内第一个 `dup.txt` 落盘、第二个跳过(不造 copy)
+        copy_external_entries(&root, &root, &sources, ExternalCopyStrategy::Skip).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("note.txt")).unwrap(),
+            "old-note"
+        );
+        assert!(!root.join("pkg").join("ext-only.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("dup.txt")).unwrap(),
+            "first-dup"
+        );
+        assert!(!root.join("dup copy.txt").exists());
+
+        // 2) KeepBoth:全部生成 ` copy` / ` copy 2` 副本,既有文件丝毫无损
+        fs::remove_file(root.join("dup.txt")).unwrap();
+        copy_external_entries(&root, &root, &sources, ExternalCopyStrategy::KeepBoth).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("note.txt")).unwrap(),
+            "old-note"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("note copy.txt")).unwrap(),
+            "new-note"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg copy").join("ext-only.txt")).unwrap(),
+            "from-ext"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dup.txt")).unwrap(),
+            "first-dup"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dup copy.txt")).unwrap(),
+            "second-dup"
+        );
+
+        // 3) Overwrite:覆盖同名文件、递归合并同名目录并保留目标独有项
+        copy_external_entries(&root, &root, &sources, ExternalCopyStrategy::Overwrite).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("note.txt")).unwrap(),
+            "new-note"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg").join("shared.txt")).unwrap(),
+            "new-shared"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg").join("ext-only.txt")).unwrap(),
+            "from-ext"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg").join("local-only.txt")).unwrap(),
+            "keep-me"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dup.txt")).unwrap(),
+            "second-dup"
+        );
+        assert!(operation_artifacts(&root).is_empty());
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&ext).ok();
+    }
+
+    #[test]
+    fn 外部复制整批预检拦截自包含与非法条目且零写入() {
+        let outer = make_external_dir("self-contain");
+        let root = outer.join("project");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let valid_ext = outer.join("ok.txt");
+        fs::write(&valid_ext, "valid").unwrap();
+
+        // 1) 把项目根目录连同合法外部文件一起拖进子目录:整批拒绝,ok.txt 也不得落盘
+        let batch_root = vec![valid_ext.clone(), root.clone()];
+        assert!(external_copy_conflicts(&root, &sub, &batch_root).is_err());
+        assert!(
+            copy_external_entries(&root, &sub, &batch_root, ExternalCopyStrategy::KeepBoth)
+                .is_err()
+        );
+        assert!(!sub.join("ok.txt").exists(), "预检失败不得写入半个结果");
+
+        // 2) 把项目根的父目录(祖先目录)拖进项目内:同样整批拒绝
+        let batch_ancestor = vec![valid_ext.clone(), outer.clone()];
+        assert!(external_copy_conflicts(&root, &sub, &batch_ancestor).is_err());
+        assert!(
+            copy_external_entries(&root, &sub, &batch_ancestor, ExternalCopyStrategy::KeepBoth)
+                .is_err()
+        );
+        assert!(!sub.join("ok.txt").exists());
+
+        // 3) 把项目内目录 `sub` 拖进它自己的子目录 `sub/deep`
+        let deep = sub.join("deep");
+        fs::create_dir_all(&deep).unwrap();
+        let batch_sub = vec![valid_ext.clone(), sub.clone()];
+        assert!(external_copy_conflicts(&root, &deep, &batch_sub).is_err());
+        assert!(!deep.join("ok.txt").exists());
+
+        // 4) 同目录文件拖回原目录:KeepBoth 生成副本、Skip 跳过、Overwrite 拒绝自覆盖且不丢原文件
+        let same_file = sub.join("self.txt");
+        fs::write(&same_file, "keep-intact").unwrap();
+        assert_eq!(
+            external_copy_conflicts(&root, &sub, std::slice::from_ref(&same_file)).unwrap(),
+            vec!["self.txt"]
+        );
+        assert!(
+            copy_external_entries(
+                &root,
+                &sub,
+                &[valid_ext.clone(), same_file.clone()],
+                ExternalCopyStrategy::Overwrite
+            )
+            .is_err()
+        );
+        assert!(
+            !sub.join("ok.txt").exists(),
+            "Overwrite 预检不过时整批零写入"
+        );
+        assert_eq!(fs::read_to_string(&same_file).unwrap(), "keep-intact");
+
+        // 5) 符号链接(叶子与嵌套)整批拒绝且零写入
+        let link_leaf = outer.join("leaf-link.txt");
+        if try_create_symlink(&valid_ext, &link_leaf, false) {
+            let batch_link = vec![valid_ext.clone(), link_leaf];
+            let err = external_copy_conflicts(&root, &sub, &batch_link)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("符号链接"), "{err}");
+            assert!(
+                copy_external_entries(&root, &sub, &batch_link, ExternalCopyStrategy::KeepBoth)
+                    .is_err()
+            );
+            assert!(!sub.join("ok.txt").exists());
+
+            let dir_with_link = outer.join("dir-with-link");
+            fs::create_dir_all(&dir_with_link).unwrap();
+            fs::write(dir_with_link.join("a.txt"), "a").unwrap();
+            if try_create_symlink(&valid_ext, &dir_with_link.join("inner-link"), false) {
+                let batch_nested = vec![valid_ext.clone(), dir_with_link];
+                assert!(external_copy_conflicts(&root, &sub, &batch_nested).is_err());
+                assert!(!sub.join("ok.txt").exists());
+                assert!(!sub.join("dir-with-link").exists());
+            }
+        }
+
+        fs::remove_dir_all(&outer).ok();
     }
 }
