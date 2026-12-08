@@ -1,28 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 状态栏 / 通知小图标：纯白剪影（系统按 alpha 着色），与「光缝棱镜」分屏终端主标同构。 -->
+<!-- 状态栏 / 通知小图标：纯白线条剪影（系统按 alpha 着色），与「断笔留白 · Open Corner Brackets」主标同构。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- 外框（顺时针外轮廓 + 逆时针内孔） -->
+    <!-- 左括弧窗格 [ -->
+    <path
+        android:pathData="M10.8,3.6 H6.2 A3.2,3.2 0 0,0 3.0,6.8 V17.2 A3.2,3.2 0 0,0 6.2,20.4 H10.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round" />
+    <!-- 右括弧上横线（右上角断笔留口） -->
+    <path
+        android:pathData="M13.6,3.6 H16.6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round" />
+    <!-- 右括弧下折线 ] -->
+    <path
+        android:pathData="M21.0,8.6 V17.2 A3.2,3.2 0 0,1 17.8,20.4 H13.6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round" />
+    <!-- 右上断口悬停状态点 -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M5,3 H19 A3,3 0 0,1 22,6 V18 A3,3 0 0,1 19,21 H5 A3,3 0 0,1 2,18 V6 A3,3 0 0,1 5,3 Z M5.2,5 A1.2,1.2 0 0,0 4,6.2 V17.8 A1.2,1.2 0 0,0 5.2,19 H18.8 A1.2,1.2 0 0,0 20,17.8 V6.2 A1.2,1.2 0 0,0 18.8,5 Z" />
-    <!-- 中央分屏竖柱 -->
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M12.5,5 H14.1 V19 H12.5 Z" />
+        android:pathData="M17.95,4.9 A1.65,1.65 0 1,1 21.25,4.9 A1.65,1.65 0 1,1 17.95,4.9 Z" />
     <!-- 左翼提示符 > -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M6.7,8.0 L11.1,12.0 L6.7,16.0 L5.4,14.6 L8.3,12.0 L5.4,9.4 Z" />
-    <!-- 右翼右上状态点 -->
+        android:pathData="M6.6,9.0 L10.0,12.0 L6.6,15.0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- 右翼光标横线 -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M15.6,8.5 A1.45,1.45 0 1,1 18.5,8.5 A1.45,1.45 0 1,1 15.6,8.5 Z" />
-    <!-- 右翼下方光标横条 -->
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M16.4,14.2 H17.7 A1,1 0 0,1 17.7,16.2 H16.4 A1,1 0 0,1 16.4,14.2 Z" />
+        android:pathData="M14.8,15.0 H18.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round" />
 </vector>

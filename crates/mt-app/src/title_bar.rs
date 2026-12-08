@@ -182,45 +182,52 @@ pub const ICON_CLOSE: &[Shape] = &[
     ),
 ];
 
-/// 品牌 logo（与主图标「光缝棱镜 · Split Cursor」同构）。
-/// viewBox 16：圆角终端外框 + 中央分屏竖线 + 左翼 `>` 提示符 + 右翼状态点与光标横线。
+/// 品牌 logo（与主图标「断笔留白 · Open Corner Brackets」同构）。
+/// viewBox 16：开放式对置圆角括号 `[ ]` + 右上断笔状态点 + 左翼 `>` 提示符 + 右翼光标横线。
 pub const ICON_LOGO: &[Shape] = &[
     Shape::line(
         Ink::Current,
         1.3 / 16.0,
-        Geom::Rect {
-            x: 1.5 / 16.0,
-            y: 2.0 / 16.0,
-            w: 13.0 / 16.0,
-            h: 12.0 / 16.0,
-            round: 2.2 / 16.0,
+        Geom::Path {
+            d: "M7.3 2.0 H3.9 A2.3 2.3 0 0 0 1.6 4.3 V11.7 A2.3 2.3 0 0 0 3.9 14.0 H7.3",
+            view: (0.0, 0.0, 16.0),
+            even_odd: false,
         },
     ),
     Shape::line(
-        Ink::CurrentAlpha(0.72),
-        1.15 / 16.0,
-        Geom::Polyline(&[(8.8 / 16.0, 2.2 / 16.0), (8.8 / 16.0, 13.8 / 16.0)]),
+        Ink::Current,
+        1.3 / 16.0,
+        Geom::Polyline(&[(9.3 / 16.0, 2.0 / 16.0), (11.3 / 16.0, 2.0 / 16.0)]),
+    ),
+    Shape::line(
+        Ink::Current,
+        1.3 / 16.0,
+        Geom::Path {
+            d: "M14.4 5.5 V11.7 A2.3 2.3 0 0 1 12.1 14.0 H9.3",
+            view: (0.0, 0.0, 16.0),
+            even_odd: false,
+        },
+    ),
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (13.5 / 16.0, 2.9 / 16.0),
+            r: 1.05 / 16.0,
+        },
     ),
     Shape::line(
         Ink::Current,
         1.35 / 16.0,
         Geom::Polyline(&[
-            (4.0 / 16.0, 5.7 / 16.0),
-            (6.7 / 16.0, 8.0 / 16.0),
-            (4.0 / 16.0, 10.3 / 16.0),
+            (4.0 / 16.0, 5.8 / 16.0),
+            (6.5 / 16.0, 8.0 / 16.0),
+            (4.0 / 16.0, 10.2 / 16.0),
         ]),
-    ),
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (11.7 / 16.0, 5.4 / 16.0),
-            r: 0.95 / 16.0,
-        },
     ),
     Shape::line(
         Ink::Current,
         1.35 / 16.0,
-        Geom::Polyline(&[(10.6 / 16.0, 10.3 / 16.0), (12.8 / 16.0, 10.3 / 16.0)]),
+        Geom::Polyline(&[(10.2 / 16.0, 10.2 / 16.0), (12.5 / 16.0, 10.2 / 16.0)]),
     ),
 ];
 
