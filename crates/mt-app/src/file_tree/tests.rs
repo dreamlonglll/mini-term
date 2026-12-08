@@ -1563,8 +1563,74 @@ fn 本地外部拖入非法落点弹出错误且零写入并释放忙碌态(
     }
 }
 
+/// 按过键(键盘输入模态)之后,不挂 `dnd::restore_pointer_modality` 的外部拖入落空。
+///
+/// 这是 gpui-fast 0.1.17 的原始行为:`FileDrop` 不切输入模态,而 `on_drop` 要求命中区
+/// 悬停,键盘模态下悬停一律为假。**哨兵**:哪天升级后 gpui 修了这一点,本测试会失败,
+/// 那时可以连同 Workspace 根上那道兜底一起删掉。
+#[gpui::test]
+fn 键盘模态下外部拖入_不兜底时落空_gpui_行为哨兵(cx: &mut gpui::TestAppContext) {
+    let (root, ext) = make_local_drop_fixture("modality-canary");
+    let ext_file = ext.join("after-key.txt");
+    std::fs::write(&ext_file, "after key").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let (_, tree, cx) = open_file_tree_e2e_with(cx, &root_canon, Vec::new(), false);
+
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, _| assert!(window.last_input_was_keyboard()));
+    let bg_bounds = cx.debug_bounds("file-tree-background").unwrap();
+    simulate_external_drop(cx, bg_bounds.center(), vec![ext_file]);
+
+    assert!(
+        !root_canon.join("after-key.txt").exists(),
+        "gpui-fast 已经把 FileDrop 算作鼠标输入了:删掉 dnd::restore_pointer_modality 及本哨兵"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+/// 按过键之后从资源管理器拖进来照样落盘(Workspace 根上的 `restore_pointer_modality`):
+/// 真实场景是 Alt+Tab 切过来敲几个字、鼠标停在窗外直接拖,或 Esc 关掉冲突弹窗后接着拖。
+#[gpui::test]
+fn 端到端_按过键之后外部拖入仍能落盘(cx: &mut gpui::TestAppContext) {
+    let (root, ext) = make_local_drop_fixture("modality-restored");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let ext_file = ext.join("after-key.txt");
+    std::fs::write(&ext_file, "after key").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let (_, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, _| assert!(window.last_input_was_keyboard()));
+    let sub_bounds = cx.debug_bounds("file-tree-row:sub").unwrap();
+    simulate_external_drop(cx, sub_bounds.center(), vec![ext_file]);
+
+    assert_eq!(
+        std::fs::read_to_string(root_canon.join("sub").join("after-key.txt")).unwrap(),
+        "after key"
+    );
+    cx.update(|window, _| assert!(!window.last_input_was_keyboard(), "拖入期间模态已拨回鼠标"));
+    assert!(
+        cx.debug_bounds("file-tree-row:after-key.txt").is_some(),
+        "目标目录展开并显示新文件"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
 struct FileTreeE2eHost {
     tree: Entity<FileTree>,
+    /// 与 Workspace 根一样挂 `dnd::restore_pointer_modality`。只有「不挂时 gpui 的原始
+    /// 行为」那条哨兵测试关掉它。
+    restore_modality: bool,
 }
 
 impl gpui::Render for FileTreeE2eHost {
@@ -1572,6 +1638,11 @@ impl gpui::Render for FileTreeE2eHost {
         div()
             .size_full()
             .flex()
+            .when(self.restore_modality, |el| {
+                el.on_drag_move(|event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    crate::dnd::restore_pointer_modality(event, window, cx);
+                })
+            })
             .child(div().w(px(320.0)).h_full().child(self.tree.clone()))
             .children(crate::dialog_host::render_layer(window, cx))
     }
@@ -1581,6 +1652,19 @@ fn open_file_tree_e2e<'a>(
     cx: &'a mut gpui::TestAppContext,
     root: &Path,
     expanded_dirs: Vec<PathBuf>,
+) -> (
+    Entity<AppStore>,
+    Entity<FileTree>,
+    &'a mut gpui::VisualTestContext,
+) {
+    open_file_tree_e2e_with(cx, root, expanded_dirs, true)
+}
+
+fn open_file_tree_e2e_with<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    root: &Path,
+    expanded_dirs: Vec<PathBuf>,
+    restore_modality: bool,
 ) -> (
     Entity<AppStore>,
     Entity<FileTree>,
@@ -1603,6 +1687,7 @@ fn open_file_tree_e2e<'a>(
     let (_root_view, vcx) = cx.add_window_view(move |window, cx| {
         let host = cx.new(|_| FileTreeE2eHost {
             tree: tree_for_host,
+            restore_modality,
         });
         gpui_component::Root::new(host, window, cx)
     });

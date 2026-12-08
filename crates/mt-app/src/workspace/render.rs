@@ -1059,6 +1059,15 @@ impl Render for Workspace {
             .when_some(background, |el, art| el.child(native_view::hole_art(art)))
             // 窗口级选区丢了 MouseUp 的兜底(见该函数注释)。不登记 hitbox,不挡点击
             .child(text_selection_release_guard())
+            // 资源管理器拖进来时把输入模态拨回鼠标:否则按过键之后的第一次拖入在
+            // `on_drop` 的悬停判定上静默落空(gpui-fast 不把 FileDrop 算鼠标输入)。
+            // 挂在根上,项目列表 / 文件树 / 终端三个外部落点一并兜住,见
+            // `dnd::restore_pointer_modality`
+            .on_drag_move(
+                |event: &gpui::DragMoveEvent<gpui::ExternalPaths>, window, cx| {
+                    crate::dnd::restore_pointer_modality(event, window, cx);
+                },
+            )
             .key_context("Workspace")
             // Esc 中途取消**任何**内部拖拽(pane 拖拽 / 文件树行拖向终端或树内移动 /
             // 项目列表排序)。原版 `fileDragState.ts` / `paneDragState.ts` 各挂一句

@@ -49,6 +49,9 @@
 //!   上只对 pane 拖拽有效 —— 从文件树起拖时焦点在文件树行上,终端区不在派发路径上。
 //!   资源管理器拖进来的 `ExternalPaths` 不走这条:OLE 拖拽期间 Esc 由拖源处理,
 //!   gpui 收到 `FileDropEvent::Exited` 时自己清 active_drag。
+//! - **按过键之后的外部拖入**:gpui-fast 不把 `FileDrop` 算作鼠标输入,键盘模态下
+//!   `on_drop` 被悬停判定挡掉。Workspace 根上挂 [`restore_pointer_modality`] 兜住,
+//!   理由见该函数注释。
 //! - **grabbing 光标**:Windows 上**拿不到**。`CursorStyle::ClosedHand` 在
 //!   gpui 0.2.2 的 `platform/windows/util.rs::load_cursor` 里落进 `_ => IDC_ARROW`,
 //!   强行设过去反而从「手形」退化成「箭头」。而 gpui 拖拽期间本来就会把**拖源元素**
@@ -59,8 +62,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, AppContext, Bounds, Context, IntoElement, ParentElement, Pixels, Point, Render,
-    SharedString, Styled, Window, div, px,
+    App, AppContext, Bounds, Context, DragMoveEvent, ExternalPaths, IntoElement, MouseButton,
+    MouseMoveEvent, ParentElement, Pixels, PlatformInput, Point, Render, SharedString, Styled,
+    Window, div, px,
 };
 use mt_project::project_kind::ProjectKind;
 use mt_ui::icons::vector::{Geom, Ink, Shape, VectorIcon};
@@ -215,6 +219,50 @@ pub fn quote_paths(paths: &[PathBuf]) -> String {
 /// 单条路径版(文件树那一路)。
 pub fn quote_path(path: &Path) -> String {
     format!("'{}'", path.display())
+}
+
+// ─── 外部拖入的输入模态 ───────────────────────────────────────
+
+/// 资源管理器拖进来时,把窗口的输入模态拨回「鼠标」。挂在 Workspace 根上,外部拖入的
+/// 三个落点(项目列表 / 文件树 / 终端 pane)共用这一处。
+///
+/// gpui-fast 0.1.17 的 `Window::dispatch_event` 按**原始** `PlatformInput` 记输入模态:
+/// `KeyDown` 记键盘,`MouseMove` / `MouseDown` 记鼠标,`FileDrop(_)` 落进 `_ =>` 沿用
+/// 旧值,之后才被改写成 `MouseMove` / `MouseUp`。键盘模态下 `Hitbox::is_hovered` 一律
+/// 为假,而 `on_drop` 的分发正要它(`elements/div.rs` 的 `drop_listeners`)。于是
+/// 「按过键、鼠标还没在窗口上动过」时整段 OLE 拖入都停在键盘模态:悬停高亮照亮
+/// (`on_drag_move` 不判悬停),抬手却静默落空。OLE 拖拽期间目标窗口收不到
+/// `WM_MOUSEMOVE`,自己切不回来。真实场景:Alt+Tab 切过来敲几个字、鼠标停在旁边的
+/// 资源管理器上,直接拖文件进来;或者用 Esc 关掉冲突弹窗后接着拖。
+///
+/// 这里在拖拽移动里发现还是键盘模态,就 defer 一拍补投一次同位置、左键按下的
+/// `MouseMove`,与 `FileDropEvent::Pending` 改写出来的那条一模一样,只是从入口进来,
+/// 模态随之记成鼠标。OLE 的每次回调各自一轮 `update`,defer 必在下一次回调(`Drop`)
+/// 之前跑完。补投的这条会再触发一次本监听,那时已是鼠标模态,不会递归。
+pub fn restore_pointer_modality(
+    event: &DragMoveEvent<ExternalPaths>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !window.last_input_was_keyboard() {
+        return;
+    }
+    let position = event.event.position;
+    let modifiers = event.event.modifiers;
+    window.defer(cx, move |window, cx| {
+        // 这一拍之间拖拽可能已经结束(`Exited`),或者模态已被真实输入改回来
+        if !cx.has_active_drag() || !window.last_input_was_keyboard() {
+            return;
+        }
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+    });
 }
 
 // ─── 外部目录拖入项目列表的三态 ───────────────────────────────
