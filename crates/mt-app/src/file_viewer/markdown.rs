@@ -502,7 +502,11 @@ pub(super) fn markdown_image_from_node(
         MarkdownNode::Image(image) => (image.url.clone(), image.alt.clone(), image.title.clone()),
         MarkdownNode::ImageReference(image) => {
             let (url, title) = defs?.get(&image.identifier)?;
-            (url.to_string(), image.alt.clone(), title.map(str::to_string))
+            (
+                url.to_string(),
+                image.alt.clone(),
+                title.map(str::to_string),
+            )
         }
         _ => return None,
     };

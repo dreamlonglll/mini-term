@@ -453,12 +453,18 @@ mod markdown_image_lightbox {
         vcx.simulate_keystrokes("ctrl-1");
         pump(vcx);
         let (actual, fitted) = zoom_of(vcx);
-        assert!(!fitted && (actual - 1.0).abs() < 1e-3, "Ctrl+1 应回 100%: {actual}");
+        assert!(
+            !fitted && (actual - 1.0).abs() < 1e-3,
+            "Ctrl+1 应回 100%: {actual}"
+        );
 
         vcx.simulate_keystrokes("0");
         pump(vcx);
         let (back, fitted) = zoom_of(vcx);
-        assert!(fitted && (back - fit_zoom).abs() < 1e-3, "0 应回适应窗口: {back}");
+        assert!(
+            fitted && (back - fit_zoom).abs() < 1e-3,
+            "0 应回适应窗口: {back}"
+        );
     }
 
     #[gpui::test]

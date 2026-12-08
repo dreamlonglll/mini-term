@@ -479,8 +479,7 @@ impl MarkdownPlugin for MdImageInlinePlugin {
         let image = match node {
             markdown_ast::Node::Html(html) => parse_single_html_img(&html.value)?,
             _ => {
-                let defs =
-                    image_needs_definitions(node).then(|| self.defs.for_source(cx.source()));
+                let defs = image_needs_definitions(node).then(|| self.defs.for_source(cx.source()));
                 markdown_image_from_node(node, defs.as_deref())?
             }
         };
