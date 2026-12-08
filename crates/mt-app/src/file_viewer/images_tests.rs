@@ -72,9 +72,7 @@ fn 换代去抖_只认最后一张票() {
 fn md_图片资源_与渲染时的_key_同一口径() {
     let image = |url: &str| MdImage {
         url: url.to_string(),
-        alt: String::new(),
-        title: None,
-        link: None,
+        ..Default::default()
     };
     let base = Path::new("D:/proj/docs");
     let blocks = vec![
@@ -86,19 +84,42 @@ fn md_图片资源_与渲染时的_key_同一口径() {
                 image("data:image/png;base64,AAAA"),
             ]),
         ),
-        // 交给 TextView 的段里的内联图片不归这里管(走组件自己的 img)
-        (0.0, MdBlock::Text("![c](inline.png)".into())),
+        // 本地 Markdown 下 Text / Table 里的图片经 TextView 插件走 ViewerImage 账本;
+        // 远程 Markdown 已清洗且不挂插件,不计入
+        (
+            0.0,
+            MdBlock::Text(
+                "- ![c](inline.png)\n\n<p align=\"center\"><img src=\"logo.png\" width=\"64\"></p>"
+                    .into(),
+            ),
+        ),
+        (
+            0.0,
+            MdBlock::Table(crate::file_viewer::markdown::MdTable {
+                header: vec!["预览".into()],
+                aligns: vec![crate::file_viewer::markdown::MdAlign::Left],
+                rows: vec![vec!["![t](table.png)".into()]],
+            }),
+        ),
         (0.0, MdBlock::Images(vec![image("shots/main.png")])),
     ];
-    let live = md_image_resources(&blocks, base);
+    let live_local = md_image_resources(&blocks, base, true);
     assert_eq!(
-        live.len(),
-        2,
-        "同一张图出现两次只算一个 key,data: 不加载没有 key"
+        live_local.len(),
+        5,
+        "同一张图出现两次只算一个 key,data: 不加载没有 key,本地正文/表格/纯 HTML img 均入账"
     );
     // 与 render_md_local_image / render_md_remote_image 构 key 的函数逐字一致,
     // 否则重切分块时会把还在文档里的图当成过期的放掉
-    assert!(live.contains(&local_image_resource(&base.join("shots/main.png"))));
-    assert!(live.contains(&remote_image_resource("https://img.shields.io/badge/x.svg")));
-    assert!(!live.contains(&local_image_resource(&base.join("inline.png"))));
+    assert!(live_local.contains(&local_image_resource(&base.join("shots/main.png"))));
+    assert!(live_local.contains(&remote_image_resource("https://img.shields.io/badge/x.svg")));
+    assert!(live_local.contains(&local_image_resource(&base.join("inline.png"))));
+    assert!(live_local.contains(&local_image_resource(&base.join("logo.png"))));
+    assert!(live_local.contains(&local_image_resource(&base.join("table.png"))));
+
+    let live_remote = md_image_resources(&blocks, base, false);
+    assert_eq!(live_remote.len(), 2, "远程文档只数顶层 MdBlock::Images");
+    assert!(!live_remote.contains(&local_image_resource(&base.join("inline.png"))));
+    assert!(!live_remote.contains(&local_image_resource(&base.join("logo.png"))));
+    assert!(!live_remote.contains(&local_image_resource(&base.join("table.png"))));
 }

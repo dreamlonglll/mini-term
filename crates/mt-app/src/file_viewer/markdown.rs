@@ -53,7 +53,8 @@ pub(super) struct MdTable {
     pub(super) rows: Vec<Vec<String>>,
 }
 
-/// markdown 里的一张图片。纯图片段落由 AST 确认后拆出来自绘。
+/// markdown 里的一张图片。纯图片段落由 AST 确认后拆出来自绘,容器 / 行内 / 纯 HTML `<img>`
+/// 经 `TextView` 插件走同一套渲染与点击放大浮层。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct MdImage {
     /// 原文里的目标,**未解码也未解析** —— 落地在 [`resolve_image_src`]
@@ -63,6 +64,17 @@ pub(super) struct MdImage {
     pub(super) title: Option<String>,
     /// `[![alt](img)](link)` 外层链接:点图开外链(徽章行的写法)
     pub(super) link: Option<String>,
+    /// HTML `<img width="…">` 给的逻辑像素宽(Markdown 语法无此项,为 `None`)
+    pub(super) html_width: Option<u32>,
+    /// HTML `<img height="…">` 给的逻辑像素高(同上)
+    pub(super) html_height: Option<u32>,
+}
+
+/// 纯 HTML `<img>` 块(如 `<p align="center"><img src="…" width="128"></p>`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HtmlImageBlock {
+    pub(super) align: Option<MdAlign>,
+    pub(super) images: Vec<MdImage>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -379,13 +391,15 @@ fn parse_table_block(source: &str) -> Option<MdTable> {
     })
 }
 
-fn markdown_image_from_node(node: &MarkdownNode) -> Option<MdImage> {
+pub(super) fn markdown_image_from_node(node: &MarkdownNode) -> Option<MdImage> {
     match node {
         MarkdownNode::Image(image) if !image.url.trim().is_empty() => Some(MdImage {
             url: image.url.clone(),
             alt: image.alt.clone(),
             title: image.title.clone(),
             link: None,
+            html_width: None,
+            html_height: None,
         }),
         MarkdownNode::Link(link) if link.children.len() == 1 => {
             let MarkdownNode::Image(image) = &link.children[0] else {
@@ -399,13 +413,15 @@ fn markdown_image_from_node(node: &MarkdownNode) -> Option<MdImage> {
                 alt: image.alt.clone(),
                 title: image.title.clone(),
                 link: (!link.url.is_empty()).then(|| link.url.clone()),
+                html_width: None,
+                html_height: None,
             })
         }
         _ => None,
     }
 }
 
-fn split_top_level_image_paragraph(node: &MarkdownNode) -> Option<Vec<MdSegment>> {
+pub(super) fn split_top_level_image_paragraph(node: &MarkdownNode) -> Option<Vec<MdSegment>> {
     let MarkdownNode::Paragraph(paragraph) = node else {
         return None;
     };
@@ -992,6 +1008,259 @@ pub(super) fn is_plain_cell(s: &str) -> bool {
         }
     }
     true
+}
+
+/// 解析一段**只包含 `<img>` 标签**的 HTML 块(可套一层 `<p>` / `<div>`,如 GitHub README 常见的
+/// `<p align="center"><img src="docs/icon.png" width="128" height="128"></p>`)。
+///
+/// 只要出现任何其它标签(`<a>` / `<br>` / 注释等)或非空白文字就返回 `None`,交回 `TextView`
+/// 原样渲染,绝不截断链接或丢失排版。只用于**本地可信 Markdown**(远程 Markdown 的原始 HTML
+/// 在进渲染前已被 `sanitize_remote_markdown` 全部转义)。
+pub(super) fn parse_pure_html_images(html: &str) -> Option<HtmlImageBlock> {
+    let trimmed = html.trim();
+    let (align, inner) = unwrap_html_image_container(trimmed)?;
+    let mut rest = inner;
+    let mut images = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let (image, after) = parse_leading_html_img(rest)?;
+        images.push(image);
+        rest = after;
+    }
+    (!images.is_empty()).then_some(HtmlImageBlock { align, images })
+}
+
+/// 解析单个行内 `<img ...>` 标签(不包 `<p>` / `<div>`,前后不能有其它文字或标签)。
+pub(super) fn parse_single_html_img(html: &str) -> Option<MdImage> {
+    let trimmed = html.trim();
+    let (image, rest) = parse_leading_html_img(trimmed)?;
+    rest.trim().is_empty().then_some(image)
+}
+
+/// 从 `MdBlock::Text` / `MdBlock::Table` 的本地源码里收集所有会经 `TextView` 图片插件交给
+/// `ViewerImage` 的图片 URL,供资源持有账本对账([`super::images::md_image_resources`])。
+pub(super) fn collect_markdown_image_urls(source: &str, out: &mut Vec<String>) {
+    let Ok(ast) = markdown::to_mdast(source, &ParseOptions::gfm()) else {
+        return;
+    };
+    collect_markdown_image_urls_in_node(&ast, out);
+}
+
+fn collect_markdown_image_urls_in_node(node: &MarkdownNode, out: &mut Vec<String>) {
+    match node {
+        MarkdownNode::Image(image) if !image.url.trim().is_empty() => {
+            out.push(image.url.clone());
+            return;
+        }
+        MarkdownNode::Html(html) => {
+            if let Some(block) = parse_pure_html_images(&html.value) {
+                out.extend(block.images.into_iter().map(|img| img.url));
+            } else if let Some(img) = parse_single_html_img(&html.value) {
+                out.push(img.url);
+            }
+            return;
+        }
+        _ => {}
+    }
+    if let Some(children) = node.children() {
+        for child in children {
+            collect_markdown_image_urls_in_node(child, out);
+        }
+    }
+}
+
+fn unwrap_html_image_container(s: &str) -> Option<(Option<MdAlign>, &str)> {
+    let after_lt = s.strip_prefix('<')?;
+    let name_len = after_lt
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    let tag = &after_lt[..name_len];
+    if tag.eq_ignore_ascii_case("img") {
+        return Some((None, s));
+    }
+    if !(tag.eq_ignore_ascii_case("p") || tag.eq_ignore_ascii_case("div")) {
+        return None;
+    }
+    let after_name = &after_lt[name_len..];
+    if !after_name
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        return None;
+    }
+    let parsed = parse_html_tag_attrs(after_name)?;
+    if parsed.self_closing {
+        return None;
+    }
+    let mut align = None;
+    for (k, v) in parsed.attrs {
+        if k.eq_ignore_ascii_case("align") {
+            align = match v.trim().to_ascii_lowercase().as_str() {
+                "center" => Some(MdAlign::Center),
+                "right" => Some(MdAlign::Right),
+                "left" => Some(MdAlign::Left),
+                _ => None,
+            };
+        }
+    }
+    let rest = parsed.rest;
+    // 末尾必须正好是对应的闭合标签(`</p>` / `</div>`)
+    let close_start = rest.rfind("</")?;
+    let close_tail = rest[close_start + 2..].trim_end();
+    let close_inner = close_tail.strip_suffix('>')?.trim();
+    if !close_inner.eq_ignore_ascii_case(tag) {
+        return None;
+    }
+    Some((align, &rest[..close_start]))
+}
+
+fn parse_leading_html_img(s: &str) -> Option<(MdImage, &str)> {
+    let after_lt = s.strip_prefix('<')?;
+    let name_len = after_lt
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if !after_lt[..name_len].eq_ignore_ascii_case("img") {
+        return None;
+    }
+    let after_name = &after_lt[name_len..];
+    if !after_name
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+    {
+        return None;
+    }
+    let parsed = parse_html_tag_attrs(after_name)?;
+    let mut url = String::new();
+    let mut alt = String::new();
+    let mut title = None;
+    let mut html_width = None;
+    let mut html_height = None;
+    for (k, v) in parsed.attrs {
+        let decoded = decode_basic_html_entities(&v);
+        if k.eq_ignore_ascii_case("src") {
+            url = decoded;
+        } else if k.eq_ignore_ascii_case("alt") {
+            alt = decoded;
+        } else if k.eq_ignore_ascii_case("title") {
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                title = Some(trimmed.to_string());
+            }
+        } else if k.eq_ignore_ascii_case("width") {
+            html_width = parse_html_px(&decoded);
+        } else if k.eq_ignore_ascii_case("height") {
+            html_height = parse_html_px(&decoded);
+        }
+    }
+    if url.trim().is_empty() {
+        return None;
+    }
+    Some((
+        MdImage {
+            url,
+            alt,
+            title,
+            link: None,
+            html_width,
+            html_height,
+        },
+        parsed.rest,
+    ))
+}
+
+struct ParsedHtmlTag<'a> {
+    attrs: Vec<(&'a str, String)>,
+    self_closing: bool,
+    rest: &'a str,
+}
+
+fn parse_html_tag_attrs(mut s: &str) -> Option<ParsedHtmlTag<'_>> {
+    let mut attrs = Vec::new();
+    let mut self_closing = false;
+    loop {
+        s = s.trim_start();
+        let first = *s.as_bytes().first()?;
+        if first == b'>' {
+            return Some(ParsedHtmlTag {
+                attrs,
+                self_closing,
+                rest: &s[1..],
+            });
+        }
+        if first == b'/' {
+            if s.as_bytes().get(1) == Some(&b'>') {
+                self_closing = true;
+                return Some(ParsedHtmlTag {
+                    attrs,
+                    self_closing,
+                    rest: &s[2..],
+                });
+            }
+            s = &s[1..];
+            continue;
+        }
+        let name_end = s
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '/' | '>' | '"' | '\'' | '<'))
+            .unwrap_or(s.len());
+        if name_end == 0 {
+            return None;
+        }
+        let name = &s[..name_end];
+        s = s[name_end..].trim_start();
+        let value = if let Some(after_eq) = s.strip_prefix('=') {
+            s = after_eq.trim_start();
+            match s.as_bytes().first().copied()? {
+                quote @ (b'"' | b'\'') => {
+                    let inner = &s[1..];
+                    let end = inner.find(quote as char)?;
+                    let val = inner[..end].to_string();
+                    s = &inner[end + 1..];
+                    val
+                }
+                _ => {
+                    let end = s
+                        .find(|c: char| c.is_whitespace() || matches!(c, '>' | '<'))
+                        .unwrap_or(s.len());
+                    let val = s[..end].to_string();
+                    s = &s[end..];
+                    val
+                }
+            }
+        } else {
+            String::new()
+        };
+        attrs.push((name, value));
+    }
+}
+
+fn parse_html_px(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let numeric = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed)
+        .trim();
+    numeric.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn decode_basic_html_entities(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    value
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
 }
 
 #[cfg(test)]

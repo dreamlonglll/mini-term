@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui::{App, ImageAssetLoader, Resource, Window};
 
-use super::markdown::{MdBlock, MdImageSrc, resolve_image_src};
+use super::markdown::{MdBlock, MdImageSrc, collect_markdown_image_urls, resolve_image_src};
 
 // ─── 图片(看图页签 / md 预览):进程级缓存按视图计数释放 ─────────────
 
@@ -59,16 +59,50 @@ fn md_image_resource(src: &MdImageSrc) -> Option<Resource> {
 
 /// 分块里还引用着的图片资源。远程文档里没获准加载的也算在内 —— 这里只用来判
 /// 「哪些已经不在文档里了」,多算一个不会多加载一张。
-pub(super) fn md_image_resources(blocks: &[(f32, MdBlock)], base_dir: &Path) -> HashSet<Resource> {
-    blocks
-        .iter()
-        .filter_map(|(_, block)| match block {
-            MdBlock::Images(images) => Some(images),
-            _ => None,
-        })
-        .flatten()
-        .filter_map(|image| md_image_resource(&resolve_image_src(&image.url, base_dir)))
-        .collect()
+///
+/// 本地文档(`local_resources == true`)下,`MdBlock::Text` / `MdBlock::Table` 里的图片
+/// 也经 `TextView` 图片插件走 `ViewerImage` 账本,因此一并计入存活集合;远程文档的正文与
+/// 表格已清洗且不挂图片插件,只数 `MdBlock::Images`。
+pub(super) fn md_image_resources(
+    blocks: &[(f32, MdBlock)],
+    base_dir: &Path,
+    local_resources: bool,
+) -> HashSet<Resource> {
+    let mut live = HashSet::new();
+    let mut urls = Vec::new();
+    for (_, block) in blocks {
+        match block {
+            MdBlock::Images(images) => {
+                for image in images {
+                    if let Some(res) = md_image_resource(&resolve_image_src(&image.url, base_dir)) {
+                        live.insert(res);
+                    }
+                }
+            }
+            MdBlock::Text(text) if local_resources => {
+                urls.clear();
+                collect_markdown_image_urls(text, &mut urls);
+                for url in &urls {
+                    if let Some(res) = md_image_resource(&resolve_image_src(url, base_dir)) {
+                        live.insert(res);
+                    }
+                }
+            }
+            MdBlock::Table(table) if local_resources => {
+                for cell in table.header.iter().chain(table.rows.iter().flatten()) {
+                    urls.clear();
+                    collect_markdown_image_urls(cell, &mut urls);
+                    for url in &urls {
+                        if let Some(res) = md_image_resource(&resolve_image_src(url, base_dir)) {
+                            live.insert(res);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    live
 }
 
 /// 「一个 key 此刻被几个视图用着」的账本,外加最近一次取到的值(对位图是

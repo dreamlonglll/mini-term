@@ -1,4 +1,5 @@
-//! 看图页签放大后「按像素格画」(最近邻)。
+//! 放大后「按像素格画」(最近邻),由看图页签(`image_view`)与图片放大浮层
+//! (`crate::image_lightbox`)共用。
 //!
 //! gpui 画图一律走渲染器里那个全局线性采样器(gpui-fast-windows `directx_renderer.rs`
 //! 建的是 `D3D11_FILTER_MIN_MAG_MIP_LINEAR`,wgpu / Metal 后端同理),没有按图切换最近邻的
@@ -37,7 +38,7 @@ use gpui::{
 use super::FileViewer;
 
 /// 原图一个像素占到这么多逻辑像素才按像素格画(见模块注释)。
-pub(super) const PIXELATE_FROM: f32 = 3.0;
+pub(crate) const PIXELATE_FROM: f32 = 3.0;
 /// 贴图在可见区域四周多做的余量,按视口宽 / 高的比例。
 const MARGIN: f32 = 0.25;
 /// 贴图像素上限(BGRA 64 MB)。正常只有视口的 1.5² 倍,远到不了;防视口异常大。
@@ -67,22 +68,22 @@ pub(super) struct TilePlan {
 
 /// 这一帧画面上图的几何:决定要不要、要哪一片贴图。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct FrameGeom {
+pub(crate) struct FrameGeom {
     /// 原图像素尺寸
-    pub(super) image: (u32, u32),
+    pub(crate) image: (u32, u32),
     /// 原图一个像素占几个逻辑像素
-    pub(super) k: f32,
+    pub(crate) k: f32,
     /// 窗口缩放比
-    pub(super) scale: f32,
+    pub(crate) scale: f32,
     /// 可见区域在原图里的范围(原图像素,浮点):`[x0, y0, x1, y1]`
-    pub(super) visible: [f32; 4],
+    pub(crate) visible: [f32; 4],
     /// 视口尺寸(逻辑像素)
-    pub(super) view: Size<f32>,
+    pub(crate) view: Size<f32>,
 }
 
 /// 可见的那一片在原图里的范围(原图像素)。`origin`:图左上角相对视口左上角(逻辑像素)。
 /// 整张都在视口外时 `None`。
-pub(super) fn visible_src(
+pub(crate) fn visible_src(
     image: (u32, u32),
     k: f32,
     origin: Point<f32>,
@@ -233,10 +234,10 @@ struct Tile {
     data: Arc<RenderImage>,
 }
 
-/// 看图页签的像素格贴图(见模块注释)。挂在 [`FileViewer`] 上,`RefCell` 的理由同
-/// `image_view`(render 只拿得到 `&self`)。
+/// 放大后的像素格贴图(见模块注释)。看图页签挂在 [`FileViewer`] 上(`RefCell`,render 只拿得到
+/// `&self`),图片放大浮层直接挂在 `ImageLightbox` 上。
 #[derive(Default)]
-pub(super) struct PixelTiles {
+pub(crate) struct PixelTiles {
     /// 正在画的那张(画过就进了图集,换下来要 `drop_image`)
     shown: Option<Tile>,
     /// 后台做好、下一帧换上的(还没画过)
@@ -249,87 +250,69 @@ pub(super) struct PixelTiles {
 }
 
 impl PixelTiles {
-    /// 页签关闭:画过的贴图交给调用方放纹理,其余直接丢。
-    pub(super) fn release_all(&mut self) -> Option<Arc<RenderImage>> {
+    /// 宿主关闭:画过的贴图交给调用方放纹理,其余直接丢。
+    pub(crate) fn release_all(&mut self) -> Option<Arc<RenderImage>> {
         self.ready = None;
         self.pending = None;
         self.task = None;
         self.shown.take().map(|tile| tile.data)
     }
-}
 
-/// 换下来的贴图:在绘制里放纹理(带当前窗口 —— 此刻它不在 `App.windows` 里,
-/// 同 `release_mermaid_assets` 的注释);这一帧的场景已经不画它了。
-fn retire(tile: Option<Tile>, window: &mut Window, cx: &mut App) {
-    if let Some(tile) = tile {
-        cx.drop_image(tile.data, Some(window));
-    }
-}
-
-/// 这一帧画哪张贴图、它对应原图的哪一块。
-pub(super) struct TileDraw {
-    pub(super) data: Arc<RenderImage>,
-    pub(super) plan: TilePlan,
-    /// 贴图正是按这一帧的倍率做的(设备像素 1:1);否则是缩放途中留着的旧贴图,拉伸着画
-    pub(super) exact: bool,
-}
-
-impl FileViewer {
     /// 每帧画图之前对一次账:换上后台做好的贴图、放掉换下来的纹理、该重做的排进后台。
-    /// `geom` 为 `None` = 这一帧不按像素格画(svg / 动图 / 倍率不够 / 视口还没量到)。
+    /// `geom` 为 `None` = 这一帧不按像素格画(svg / 动图 / 倍率不够 / 视口还没量到 / 动画途中)。
     /// 返回这一帧能画的贴图(同一张图、同一倍率;未必盖满可见区域,缺的由原图补)。
-    pub(super) fn pixel_tile_for_frame(
-        &self,
+    pub(crate) fn sync_for_frame<V: 'static>(
+        &mut self,
         data: &Arc<RenderImage>,
         geom: Option<FrameGeom>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Context<V>,
+        mut access: impl FnMut(&mut V) -> &mut PixelTiles + 'static,
     ) -> Option<TileDraw> {
-        let mut tiles = self.pixel_tiles.borrow_mut();
-        if let Some(ready) = tiles.ready.take()
+        if let Some(ready) = self.ready.take()
             && ready.image == data.id
         {
-            let old = tiles.shown.replace(ready);
+            let old = self.shown.replace(ready);
             retire(old, window, cx);
         }
         let Some(geom) = geom else {
-            tiles.pending = None;
-            tiles.task = None;
-            let old = tiles.shown.take();
+            self.pending = None;
+            self.task = None;
+            let old = self.shown.take();
             retire(old, window, cx);
             return None;
         };
         let cell = geom.k * geom.scale;
         // 换了图(磁盘上改写了)的贴图作废;只是倍率变了的先留着,按新倍率拉伸着画
         // (仍比双线性的原图清楚),新贴图做好再换 —— 否则每缩放一下都先糊一下
-        if tiles
+        if self
             .shown
             .as_ref()
             .is_some_and(|tile| tile.image != data.id)
         {
-            let old = tiles.shown.take();
+            let old = self.shown.take();
             retire(old, window, cx);
         }
-        let covered = tiles
+        let covered = self
             .shown
             .as_ref()
             .is_some_and(|tile| covers(&tile.plan, cell, geom.visible));
         if covered {
-            tiles.pending = None;
-            tiles.task = None;
+            self.pending = None;
+            self.task = None;
         } else if let Some(plan) = plan_tile(&geom) {
             let want = (data.id, plan);
-            if tiles.pending != Some(want) && tiles.failed != Some(want) {
-                tiles.pending = Some(want);
+            if self.pending != Some(want) && self.failed != Some(want) {
+                self.pending = Some(want);
                 let source = data.clone();
-                tiles.task = Some(cx.spawn(async move |this, cx| {
+                self.task = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(SETTLE).await;
                     let built = cx
                         .background_executor()
                         .spawn(async move { build_tile(&source, &plan) })
                         .await;
-                    let _ = this.update(cx, |this: &mut FileViewer, cx| {
-                        let tiles = this.pixel_tiles.get_mut();
+                    let _ = this.update(cx, |view: &mut V, cx| {
+                        let tiles = access(view);
                         if tiles.pending != Some(want) {
                             return;
                         }
@@ -349,11 +332,42 @@ impl FileViewer {
                 }));
             }
         }
-        tiles.shown.as_ref().map(|tile| TileDraw {
+        self.shown.as_ref().map(|tile| TileDraw {
             data: tile.data.clone(),
             plan: tile.plan,
             exact: same_cell(tile.plan.cell, cell),
         })
+    }
+}
+
+/// 换下来的贴图:在绘制里放纹理(带当前窗口 —— 此刻它不在 `App.windows` 里,
+/// 同 `release_mermaid_assets` 的注释);这一帧的场景已经不画它了。
+fn retire(tile: Option<Tile>, window: &mut Window, cx: &mut App) {
+    if let Some(tile) = tile {
+        cx.drop_image(tile.data, Some(window));
+    }
+}
+
+/// 这一帧画哪张贴图、它对应原图的哪一块。
+pub(crate) struct TileDraw {
+    pub(super) data: Arc<RenderImage>,
+    pub(super) plan: TilePlan,
+    /// 贴图正是按这一帧的倍率做的(设备像素 1:1);否则是缩放途中留着的旧贴图,拉伸着画
+    pub(super) exact: bool,
+}
+
+impl FileViewer {
+    /// 看图页签的每帧贴图对账(见 [`PixelTiles::sync_for_frame`])。
+    pub(super) fn pixel_tile_for_frame(
+        &self,
+        data: &Arc<RenderImage>,
+        geom: Option<FrameGeom>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<TileDraw> {
+        self.pixel_tiles
+            .borrow_mut()
+            .sync_for_frame(data, geom, window, cx, |this| this.pixel_tiles.get_mut())
     }
 }
 
@@ -362,7 +376,7 @@ impl FileViewer {
 ///
 /// 贴图左上角吸附到设备像素;倍率对得上时按贴图本身的设备尺寸画(1:1 不插值),缩放途中
 /// 的旧贴图按它那块在新倍率下的大小拉伸。
-pub(super) fn paint_with_tile(
+pub(crate) fn paint_with_tile(
     bounds: Bounds<Pixels>,
     base: &Arc<RenderImage>,
     image: (u32, u32),

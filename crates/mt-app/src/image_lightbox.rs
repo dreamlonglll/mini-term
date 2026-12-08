@@ -1,7 +1,7 @@
-//! 图片放大浮层(lightbox)。Markdown 预览里的 Mermaid 图表按列宽缩到 860px
-//! 以内,大一点的架构图整张缩成一条、字全糊在一起(用户截图反馈)。点一下在
-//! 整窗遮罩上原样放大:滚轮 / 触控板捏合缩放(以光标为中心)、按住拖动平移、
-//! 双击回到「适应窗口」、Esc / 右上 × / 点遮罩空白关闭。
+//! 图片放大浮层(lightbox)。Markdown 预览里的普通图片与 Mermaid 图表按列宽缩到
+//! 860px 以内,截图与大架构图缩进正文后小字容易看不清。点一下在整窗遮罩上放大查看:
+//! 滚轮 / 触控板捏合缩放(以光标为中心)、按住拖动平移、双击在适应窗口与原始大小间切换、
+//! Esc / 右上 × / 点遮罩空白关闭。
 //!
 //! # 层级
 //!
@@ -19,9 +19,9 @@
 //! ([`clamp_offset`])。缩放围绕光标:先算光标落在图上的哪一点,换倍率后让那一点
 //! 仍在光标下,再夹一次偏移([`zoom_about`])。
 //!
-//! 位图是预览那条路已经栅格好的同一份(mermaid 走 2× 栅格),**不为放大重新
-//! 渲染** —— 一份 4× 的架构图动辄几十 MB 显存(见 GPU 性能档案的「尺寸悬崖」),
-//! 而 2× 在 150% 缩放下放到 1.33× 仍是逐像素的,再往上是 GPU 双线性放大,读图足够。
+//! 位图复用预览那条路已经解码 / 栅格好的同一份(svg 与 mermaid 走 2× 栅格),**不为放大
+//! 重新解码** —— 单帧位图放大到 ≥ 300% 时复用看图页签的最近邻像素格贴图
+//! (`file_viewer::image_pixels`),小字与像素图不糊;svg / 动图沿用双线性采样。
 //!
 //! # 开合
 //!
@@ -36,14 +36,18 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement,
-    Styled, StyledImage as _, Window, anchored, deferred, div, img, point, prelude::FluentBuilder,
-    px, size,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window, anchored, canvas, deferred, div,
+    img, point, prelude::FluentBuilder, px, size,
 };
 use mt_ui::motion::{OVERLAY_IN, OVERLAY_OUT};
 use mt_ui::tooltip::TooltipExt as _;
 
+use crate::file_viewer::{
+    FrameGeom, PIXELATE_FROM, PixelTiles, format_dimensions, format_zoom, paint_with_tile,
+    step_zoom, visible_src,
+};
 use crate::i18n::t;
 use crate::overlay;
 use crate::overlay_motion::{self, Presence};
@@ -64,10 +68,12 @@ const WHEEL_NOTCH_PX: f32 = 60.0;
 /// 首次打开的「适应窗口」最多放到原始尺寸的几倍:小图撑满整窗只是一团模糊的大字,
 /// 2× 正好用尽 2× 栅格的像素;用户要更大可以自己滚。
 const MAX_INITIAL_ZOOM: f32 = 2.0;
-/// 手动缩放的绝对上下限(相对原始尺寸)。下限另与「适应窗口」取小 —— 超大图的
-/// fit 本身就可能低于 0.25。
-const MIN_ZOOM: f32 = 0.25;
-const MAX_ZOOM: f32 = 8.0;
+/// 手动缩放的绝对上下限(相对原始尺寸,与看图页签一致)。下限另与「适应窗口」取小 ——
+/// 超大图的 fit 本身就可能低于 0.1。
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 32.0;
+/// 认作「就是 100%」的误差(滚轮的连续倍率很难恰好回到 1.0)。
+const ACTUAL_EPS: f32 = 1e-3;
 /// 按下到松开之间移动不超过这么多像素算「点了一下」(点遮罩空白关闭),超过算拖。
 const CLICK_SLOP: f32 = 4.0;
 
@@ -94,6 +100,10 @@ pub struct ImageLightbox {
     /// 图片原始逻辑尺寸(svg 那条路已把 `SMOOTH_SVG_SCALE_FACTOR` 除回去,
     /// 与预览里 `image_display_width` 同一口径)。
     natural: Size<f32>,
+    /// 放大到 ≥ 300% 时要不要按像素格画(单帧位图开启;svg / mermaid / 动图关闭)。
+    pixelate: bool,
+    /// 放大后的像素格贴图状态(实体释放时在 `on_release` 放纹理)。
+    pixel_tiles: PixelTiles,
     /// 显示尺寸 / 原始尺寸。
     zoom: f32,
     /// 图片左上角在视口里的位置(逻辑像素)。
@@ -120,7 +130,8 @@ pub struct ImageLightbox {
 impl EventEmitter<ImageLightboxEvent> for ImageLightbox {}
 
 impl ImageLightbox {
-    /// `natural` 是图片的原始逻辑尺寸。首帧按当前视口「适应窗口」
+    /// `natural` 是图片的原始逻辑尺寸,`pixelate` 控制放大到 ≥ 300% 时是否按像素格画
+    /// (单帧位图传 `true`,svg / mermaid / 动图传 `false`)。首帧按当前视口「适应窗口」
     /// (最多放到 [`MAX_INITIAL_ZOOM`] 倍)。
     ///
     /// ⚠️ 宿主换浮层时必须先把旧实体清掉再建新的(`self.lightbox = None;` 单独
@@ -129,6 +140,7 @@ impl ImageLightbox {
     pub fn new(
         image: Arc<gpui::RenderImage>,
         natural: Size<f32>,
+        pixelate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -143,9 +155,18 @@ impl ImageLightbox {
         let at = window.mouse_position();
         let mut presence = Presence::hidden(OVERLAY_IN, OVERLAY_OUT);
         presence.show(Instant::now());
+        // 实体被 drop 时把已上传到图集的像素格贴图一并放掉
+        cx.on_release(|this: &mut Self, cx: &mut App| {
+            if let Some(tile) = this.pixel_tiles.release_all() {
+                cx.drop_image(tile, None);
+            }
+        })
+        .detach();
         let mut this = Self {
             image,
             natural,
+            pixelate,
+            pixel_tiles: PixelTiles::default(),
             zoom: 1.0,
             offset: point(0.0, 0.0),
             fitted: true,
@@ -195,6 +216,29 @@ impl ImageLightbox {
         zoom_bounds(self.fit_zoom())
     }
 
+    fn is_actual(&self) -> bool {
+        !self.fitted && (self.zoom - 1.0).abs() < ACTUAL_EPS
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_fitted(&self) -> bool {
+        self.fitted
+    }
+
+    fn can_zoom(&self, zoom_in: bool) -> bool {
+        let (lo, hi) = self.zoom_bounds();
+        if zoom_in {
+            self.zoom < hi * (1.0 - ACTUAL_EPS)
+        } else {
+            self.zoom > lo * (1.0 + ACTUAL_EPS)
+        }
+    }
+
     /// 回到「适应窗口」:倍率取 fit 与 [`MAX_INITIAL_ZOOM`] 的小者,图居中。
     fn fit(&mut self) {
         self.zoom = self.fit_zoom().min(MAX_INITIAL_ZOOM);
@@ -204,16 +248,44 @@ impl ImageLightbox {
 
     /// 以 `cursor`(窗口坐标)为中心换到 `zoom` 倍。
     fn zoom_to(&mut self, zoom: f32, cursor: Point<f32>, cx: &mut Context<Self>) {
+        if !zoom.is_finite() {
+            return;
+        }
         let (lo, hi) = self.zoom_bounds();
         let zoom = zoom.clamp(lo, hi);
+        let was_fitted = std::mem::replace(&mut self.fitted, false);
         if (zoom - self.zoom).abs() < f32::EPSILON {
+            if was_fitted {
+                cx.notify();
+            }
             return;
         }
         let offset = zoom_about(cursor, self.offset, self.zoom, zoom);
         self.zoom = zoom;
-        self.fitted = false;
         self.offset = clamp_offset(offset, self.display_size(), self.view_size());
         cx.notify();
+    }
+
+    /// 工具栏 − / + 与键盘:跳到相邻档位(与看图页签同一档位表),围绕视口中心。
+    fn step(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        self.zoom_to(step_zoom(self.zoom, zoom_in), self.view_center(), cx);
+    }
+
+    /// 回到原始大小(100%),围绕 `cursor`。
+    fn actual_size(&mut self, cursor: Point<f32>, cx: &mut Context<Self>) {
+        self.zoom_to(1.0, cursor, cx);
+    }
+
+    /// 双击图面:适应窗口时切到 100%(若适应窗口本身就是 ~100%,放大到 200%);
+    /// 其余任意倍率回到适应窗口。
+    fn toggle_fit_actual(&mut self, cursor: Point<f32>, cx: &mut Context<Self>) {
+        match double_click_target_zoom(self.fitted, self.zoom) {
+            Some(target) => self.zoom_to(target, cursor, cx),
+            None => {
+                self.fit();
+                cx.notify();
+            }
+        }
     }
 
     /// 视口中心(工具栏 / 按钮触发的缩放围绕它)。
@@ -290,26 +362,19 @@ impl ImageLightbox {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        match ks.key.as_str() {
-            "escape" => {
-                cx.stop_propagation();
-                self.dismiss(window, cx);
-            }
-            // 与浏览器 / 图片查看器同款:+ / = 放大,- 缩小,0 适应
-            "=" | "+" | "plus" => {
-                cx.stop_propagation();
-                self.zoom_to(self.zoom * ZOOM_STEP, self.view_center(), cx);
-            }
-            "-" | "minus" => {
-                cx.stop_propagation();
-                self.zoom_to(self.zoom / ZOOM_STEP, self.view_center(), cx);
-            }
-            "0" => {
-                cx.stop_propagation();
+        let Some(action) = lightbox_key_action(&ks.key, &ks.modifiers) else {
+            return;
+        };
+        cx.stop_propagation();
+        match action {
+            LightboxKey::Dismiss => self.dismiss(window, cx),
+            LightboxKey::ZoomIn => self.step(true, cx),
+            LightboxKey::ZoomOut => self.step(false, cx),
+            LightboxKey::Fit => {
                 self.fit();
                 cx.notify();
             }
-            _ => {}
+            LightboxKey::ActualSize => self.actual_size(self.view_center(), cx),
         }
     }
 
@@ -341,10 +406,9 @@ impl ImageLightbox {
         let at = point(f32::from(event.position.x), f32::from(event.position.y));
         let on_image = self.image_bounds().contains(&at);
         if event.click_count == 2 && on_image {
-            // 双击回到适应窗口;这一下不算拖动的开始
+            // 双击在「适应窗口」与「原始大小(100%)」间切换;这一下不算拖动的开始
             self.drag = None;
-            self.fit();
-            cx.notify();
+            self.toggle_fit_actual(at, cx);
             return;
         }
         self.drag = Some(Drag {
@@ -400,33 +464,82 @@ impl ImageLightbox {
 
     // ─── 绘制 ─────────────────────────────────────────────────
 
-    /// 工具栏按钮:26×26 的圆角方块,悬停提亮。`on_click` 收 `cx.listener`。
+    /// 工具栏图标按钮:26×26 的圆角方块,悬停提亮。`on_click` 收 `cx.listener`。
     fn tool_button(
         id: &'static str,
         label: &'static str,
         tip: &'static str,
+        enabled: bool,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
             .id(id)
+            .debug_selector(move || id.to_string())
             .flex()
             .items_center()
             .justify_center()
             .w(px(26.0))
             .h(px(26.0))
             .rounded(px(4.0))
-            .cursor_pointer()
             .text_size(ui::font_px(15.0))
-            .text_color(ui::text_secondary())
-            .hover(|el| el.bg(ui::border_subtle()).text_color(ui::text_primary()))
+            .text_color(if enabled {
+                ui::text_secondary()
+            } else {
+                ui::with_alpha(ui::text_muted(), 0.4)
+            })
             .tip(tip)
             // 按下不冒泡到遮罩:否则一点按钮就顺手起了一次拖动 / 关闭
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|el| el.bg(ui::border_subtle()).text_color(ui::text_primary()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        // 退场中不接点击(工具栏正往顶边外滑)
+                        if this.closing {
+                            return;
+                        }
+                        on_click(this, window, cx);
+                    }))
+            })
+            .child(label)
+            .into_any_element()
+    }
+
+    /// 工具栏文字模式按钮(适应窗口 / 原始大小):当前态染 accent。
+    fn mode_button(
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .px(px(8.0))
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_size(ui::font_px(12.0))
+            .text_color(if active {
+                ui::accent()
+            } else {
+                ui::text_secondary()
+            })
+            .when(active, |el| el.bg(ui::accent_subtle()))
+            .when(!active, |el| {
+                el.hover(|el| el.bg(ui::border_subtle()).text_color(ui::text_primary()))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                // 退场中不接点击(工具栏正往顶边外滑)
                 if this.closing {
                     return;
                 }
@@ -436,9 +549,21 @@ impl ImageLightbox {
             .into_any_element()
     }
 
-    /// 工具栏。`slide` = 往上收进顶边外的距离(开合动画,全开时 0)。
+    fn toolbar_divider() -> AnyElement {
+        div()
+            .w(px(1.0))
+            .h(px(16.0))
+            .mx(px(3.0))
+            .bg(ui::border_default())
+            .into_any_element()
+    }
+
+    /// 工具栏:原始尺寸 · − 百分比 + · 适应窗口 · 原始大小 · ×。
+    /// `slide` = 往上收进顶边外的距离(开合动画,全开时 0)。
     fn render_toolbar(&self, slide: f32, cx: &mut Context<Self>) -> AnyElement {
-        let percent = format!("{}%", (self.zoom * 100.0).round() as i32);
+        let percent = format_zoom(self.zoom);
+        let dimensions = format_dimensions(self.natural);
+        let (can_out, can_in) = (self.can_zoom(false), self.can_zoom(true));
         div()
             .absolute()
             .top(px(8.0 - slide))
@@ -451,58 +576,70 @@ impl ImageLightbox {
             .border_1()
             .border_color(ui::border_default())
             .bg(ui::bg_overlay())
+            // 工具栏底板自己也截住鼠标事件:点到尺寸文字或按钮缝隙不误关浮层
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(6.0))
+                    .text_size(ui::font_px(12.0))
+                    .text_color(ui::text_muted())
+                    .child(dimensions),
+            )
+            .child(Self::toolbar_divider())
             .child(Self::tool_button(
                 "lightbox-zoom-out",
                 "−",
                 t("fileViewer", "lightboxZoomOut"),
-                |this, _window, cx| this.zoom_to(this.zoom / ZOOM_STEP, this.view_center(), cx),
+                can_out,
+                |this, _window, cx| this.step(false, cx),
                 cx,
             ))
             .child(
                 div()
-                    .id("lightbox-fit")
+                    .id("lightbox-zoom-percent")
                     .min_w(px(48.0))
                     .px(px(4.0))
                     .h(px(26.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
                     .text_size(ui::font_px(12.0))
                     .text_color(ui::text_secondary())
-                    .hover(|el| el.bg(ui::border_subtle()).text_color(ui::text_primary()))
-                    .tip(t("fileViewer", "lightboxFit"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        cx.stop_propagation();
-                        if this.closing {
-                            return;
-                        }
-                        this.fit();
-                        cx.notify();
-                    }))
                     .child(percent),
             )
             .child(Self::tool_button(
                 "lightbox-zoom-in",
                 "+",
                 t("fileViewer", "lightboxZoomIn"),
-                |this, _window, cx| this.zoom_to(this.zoom * ZOOM_STEP, this.view_center(), cx),
+                can_in,
+                |this, _window, cx| this.step(true, cx),
                 cx,
             ))
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .mx(px(3.0))
-                    .bg(ui::border_default()),
-            )
+            .child(Self::toolbar_divider())
+            .child(Self::mode_button(
+                "lightbox-fit",
+                t("fileViewer", "lightboxFit"),
+                self.fitted,
+                |this, _window, cx| {
+                    this.fit();
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(Self::mode_button(
+                "lightbox-actual",
+                t("fileViewer", "imageActualSize"),
+                self.is_actual(),
+                |this, _window, cx| this.actual_size(this.view_center(), cx),
+                cx,
+            ))
+            .child(Self::toolbar_divider())
             .child(Self::tool_button(
                 "lightbox-close",
                 "×",
                 t("fileViewer", "lightboxClose"),
+                true,
                 |this, window, cx| this.dismiss(window, cx),
                 cx,
             ))
@@ -526,6 +663,8 @@ impl ImageLightbox {
                     .bg(ui::with_alpha(ui::bg_overlay(), 0.85))
                     .text_size(ui::font_px(11.5))
                     .text_color(ui::text_muted())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(t("fileViewer", "lightboxHint")),
             )
             .into_any_element()
@@ -566,11 +705,64 @@ impl Render for ImageLightbox {
             shadow.color.a *= shadow_alpha;
         }
 
+        let src = self.image.size(0);
+        let image_px = (src.width.0.max(0) as u32, src.height.0.max(0) as u32);
+        // 动画进行中沿用双线性 img;静止且倍率 ≥ 300% 时给单帧位图上最近邻像素格贴图
+        let geom = (interactive && self.pixelate && progress >= 1.0)
+            .then(|| {
+                lightbox_pixel_geom(
+                    image_px,
+                    frame.size,
+                    frame.origin,
+                    self.view_size(),
+                    window.scale_factor(),
+                )
+            })
+            .flatten();
+        let tile = self
+            .pixel_tiles
+            .sync_for_frame(&self.image, geom, window, cx, |this| &mut this.pixel_tiles);
+        let picture = match tile {
+            None => img(self.image.clone())
+                // 挂上稳定 id 才会有 ImgState,多帧 GIF / WebP 动图在浮层里才会推进帧
+                .id(("image-lightbox-img", self.image.id.0))
+                .absolute()
+                .left(px(frame.origin.x))
+                .top(px(frame.origin.y))
+                .w(px(frame.size.width))
+                .h(px(frame.size.height))
+                .rounded(px(6.0))
+                .shadow(img_shadows)
+                .object_fit(gpui::ObjectFit::Fill)
+                .into_any_element(),
+            Some(draw) => {
+                let image = self.image.clone();
+                div()
+                    .absolute()
+                    .left(px(frame.origin.x))
+                    .top(px(frame.origin.y))
+                    .w(px(frame.size.width))
+                    .h(px(frame.size.height))
+                    .shadow(img_shadows)
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, _| {
+                                paint_with_tile(bounds, &image, image_px, &draw, window);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .into_any_element()
+            }
+        };
+
         div().child(
             deferred(
                 anchored().position(point(px(0.0), px(0.0))).child(
                     div()
                         .id("image-lightbox")
+                        .debug_selector(|| "image-lightbox".into())
                         .w(viewport.width)
                         .h(viewport.height)
                         // 遮罩压暗随开合渐变(不是内容闪现);图片本身不淡入
@@ -589,17 +781,7 @@ impl Render for ImageLightbox {
                         })
                         .when(pannable && !dragging, |el| el.cursor_grab())
                         .when(dragging, |el| el.cursor_grabbing())
-                        .child(
-                            img(self.image.clone())
-                                .absolute()
-                                .left(px(frame.origin.x))
-                                .top(px(frame.origin.y))
-                                .w(px(frame.size.width))
-                                .h(px(frame.size.height))
-                                .rounded(px(6.0))
-                                .shadow(img_shadows)
-                                .object_fit(gpui::ObjectFit::Fill),
-                        )
+                        .child(picture)
                         .child(toolbar)
                         .child(hint),
                 ),
@@ -643,9 +825,76 @@ pub(crate) fn fit_zoom(natural: Size<f32>, avail: Size<f32>) -> f32 {
 }
 
 /// 手动缩放的 `(下限, 上限)`:下限取 [`MIN_ZOOM`] 与 fit 的小者(超大图的 fit 本身
-/// 就可能低于 0.25,得让它缩得回去),上限取 [`MAX_ZOOM`] 与 fit 的大者。
+/// 就可能低于 0.1,得让它缩得回去),上限取 [`MAX_ZOOM`] 与 fit 的大者。
 fn zoom_bounds(fit: f32) -> (f32, f32) {
     (MIN_ZOOM.min(fit), MAX_ZOOM.max(fit))
+}
+
+/// 浮层里双击图面后的目标倍率:`Some(z)` = 缩放到 `z`;`None` = 回到「适应窗口」。
+/// 处于适应窗口时切到 100%(原始大小);若适应窗口本身就已经是 ~100%,放大到 200%,
+/// 保证双击总有反馈。
+fn double_click_target_zoom(fitted: bool, zoom: f32) -> Option<f32> {
+    if !fitted {
+        return None;
+    }
+    Some(if (zoom - 1.0).abs() < ACTUAL_EPS {
+        2.0
+    } else {
+        1.0
+    })
+}
+
+/// 浮层认的按键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LightboxKey {
+    Dismiss,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    ActualSize,
+}
+
+/// `Esc` 关闭;`+`/`=` 放大、`-` 缩小、`0` 适应窗口、`1` 原始大小(可带 Ctrl/⌘,带 Alt 不认)。
+fn lightbox_key_action(key: &str, mods: &Modifiers) -> Option<LightboxKey> {
+    if key == "escape" {
+        return Some(LightboxKey::Dismiss);
+    }
+    if mods.alt || mods.function {
+        return None;
+    }
+    match key {
+        "=" | "+" | "plus" => Some(LightboxKey::ZoomIn),
+        "-" | "minus" => Some(LightboxKey::ZoomOut),
+        "0" => Some(LightboxKey::Fit),
+        "1" => Some(LightboxKey::ActualSize),
+        _ => None,
+    }
+}
+
+/// 浮层这一帧要不要按像素格画、可见的是原图哪一片(口径同 `image_view::pixel_geom`,
+/// 只是这里 `origin` 本来就是图左上角相对视口左上角)。
+fn lightbox_pixel_geom(
+    image: (u32, u32),
+    display: Size<f32>,
+    origin: Point<f32>,
+    view: Size<f32>,
+    scale: f32,
+) -> Option<FrameGeom> {
+    if image.0 == 0 || image.1 == 0 {
+        return None;
+    }
+    let k = display.width / image.0 as f32;
+    if k.is_nan() || k < PIXELATE_FROM {
+        return None;
+    }
+    let visible = visible_src(image, k, origin, view)?;
+    Some(FrameGeom {
+        image,
+        k,
+        scale,
+        visible,
+        view,
+    })
 }
 
 /// 单轴夹偏移:图比视口小 → 居中(偏移唯一);比视口大 → 边缘不许离开视口。
@@ -790,9 +1039,72 @@ mod tests {
     fn 缩放上下限随适应倍率放宽() {
         assert_eq!(zoom_bounds(1.0), (MIN_ZOOM, MAX_ZOOM));
         // 超大图:fit 低于下限,下限跟着放低,否则缩不回适应
-        assert_eq!(zoom_bounds(0.1), (0.1, MAX_ZOOM));
+        assert_eq!(zoom_bounds(0.05), (0.05, MAX_ZOOM));
         // 极小图:fit 高于上限,上限跟着放高
-        assert_eq!(zoom_bounds(12.0), (MIN_ZOOM, 12.0));
+        assert_eq!(zoom_bounds(40.0), (MIN_ZOOM, 40.0));
+    }
+
+    #[test]
+    fn 双击在适应窗口与原始大小间切换() {
+        // 大图适应窗口(65%) → 双击到 100%
+        assert_eq!(double_click_target_zoom(true, 0.65), Some(1.0));
+        // 适应窗口刚好 100% → 双击放大到 200%,不至于毫无反应
+        assert_eq!(double_click_target_zoom(true, 1.0), Some(2.0));
+        // 手动缩放或 100% 态 → 双击回到适应窗口
+        assert_eq!(double_click_target_zoom(false, 1.0), None);
+        assert_eq!(double_click_target_zoom(false, 2.5), None);
+    }
+
+    #[test]
+    fn 浮层快捷键_带_ctrl_照认_带_alt_让路() {
+        let plain = Modifiers::default();
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            lightbox_key_action("escape", &plain),
+            Some(LightboxKey::Dismiss)
+        );
+        assert_eq!(lightbox_key_action("+", &plain), Some(LightboxKey::ZoomIn));
+        assert_eq!(lightbox_key_action("=", &ctrl), Some(LightboxKey::ZoomIn));
+        assert_eq!(lightbox_key_action("-", &ctrl), Some(LightboxKey::ZoomOut));
+        assert_eq!(lightbox_key_action("0", &plain), Some(LightboxKey::Fit));
+        assert_eq!(
+            lightbox_key_action("1", &ctrl),
+            Some(LightboxKey::ActualSize)
+        );
+        assert_eq!(lightbox_key_action("+", &alt), None);
+        assert_eq!(lightbox_key_action("1", &alt), None);
+    }
+
+    #[test]
+    fn 浮层像素格几何_三倍起启用() {
+        assert!(
+            lightbox_pixel_geom(
+                (100, 100),
+                size(299.0, 299.0),
+                point(0.0, 0.0),
+                size(800.0, 600.0),
+                1.0
+            )
+            .is_none()
+        );
+        let geom = lightbox_pixel_geom(
+            (100, 100),
+            size(400.0, 400.0),
+            point(-40.0, -20.0),
+            size(200.0, 100.0),
+            1.5,
+        )
+        .expect("4 倍应启用像素格");
+        assert!(close(geom.k, 4.0));
+        assert!(close(geom.scale, 1.5));
+        assert_eq!(geom.visible, [10.0, 5.0, 60.0, 30.0]);
     }
 
     #[test]

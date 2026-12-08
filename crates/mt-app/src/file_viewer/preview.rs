@@ -9,13 +9,16 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use gpui::{
-    App, AppContext, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Resource,
-    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, list,
-    prelude::FluentBuilder as _, px,
+    App, AppContext, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Resource, StatefulInteractiveElement, Styled, StyledImage as _, WeakEntity,
+    Window, div, img, list, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::scroll::Scrollbar;
-use gpui_component::text::{MarkdownExtensions, TextView, TextViewStyle};
+use gpui_component::text::{
+    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+    MarkdownPlugin, TextView, TextViewStyle, markdown_ast,
+};
 use mt_ui::tooltip::TooltipExt as _;
 
 use super::code_copy::{code_copy_actions, reserve_code_actions_space};
@@ -27,7 +30,8 @@ use super::images::{
 use super::markdown::{
     LinkAction, MdAlign, MdBlock, MdHeading, MdImage, MdImageSrc, MdSegment, MdTable,
     block_has_anchor, block_top_margin, classify_link, column_weights, is_plain_cell,
-    resolve_image_src, rewrite_md_image_urls, split_md_document,
+    markdown_image_from_node, parse_pure_html_images, parse_single_html_img, resolve_image_src,
+    rewrite_md_image_urls, split_md_document, split_top_level_image_paragraph,
 };
 use super::mermaid::{MermaidAsset, MermaidError, MermaidKey, release_mermaid_assets};
 use super::sanitize::sanitize_remote_markdown;
@@ -68,10 +72,8 @@ const MD_OUTLINE_WIDTH: f32 = 248.0;
 
 /// 目录栏开着没有(配置里的跨页签开关,缺省开)。
 pub(super) fn md_outline_visible(cx: &App) -> bool {
-    crate::store::AppStore::global(cx)
-        .read(cx)
-        .config()
-        .md_outline_visible
+    crate::store::AppStore::try_global(cx)
+        .and_then(|store| store.read(cx).config().md_outline_visible)
         .unwrap_or(true)
 }
 
@@ -90,12 +92,14 @@ fn is_primary_link_click(event: &ClickEvent) -> bool {
 }
 
 /// 一个格子的内容元素:纯文字走快路,其余仍逐格按 markdown 渲染。
+#[allow(clippy::too_many_arguments)]
 fn render_md_cell(
     seg_ix: usize,
     row_ix: usize,
     col_ix: usize,
     cell: &str,
     style: &TextViewStyle,
+    md_extensions: Option<&MarkdownExtensions>,
     _window: &mut Window,
     _cx: &mut App,
 ) -> gpui::AnyElement {
@@ -119,6 +123,7 @@ fn render_md_cell(
     }
     TextView::markdown(id, cell.to_string())
         .style(style.clone())
+        .when_some(md_extensions, |el, ext| el.markdown_extensions(ext.clone()))
         .into_any_element()
 }
 
@@ -130,6 +135,7 @@ fn render_md_table(
     seg_ix: usize,
     table: &MdTable,
     style: &TextViewStyle,
+    md_extensions: Option<&MarkdownExtensions>,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::AnyElement {
@@ -159,7 +165,14 @@ fn render_md_table(
                     // 带标记的格子仍按 markdown 渲染(行内 code 胶囊/加粗/链接不丢),
                     // 纯文字的走快路 —— 理由见 [`is_plain_cell`]
                     .child(render_md_cell(
-                        seg_ix, row_ix, col_ix, cell, style, window, cx,
+                        seg_ix,
+                        row_ix,
+                        col_ix,
+                        cell,
+                        style,
+                        md_extensions,
+                        window,
+                        cx,
                     ))
                     .into_any_element(),
             );
@@ -264,6 +277,225 @@ fn markdown_image_can_load(is_remote_document: bool, approved: bool) -> bool {
     !is_remote_document || approved
 }
 
+/// 图片是不是套了可点击的外链(`[![alt](img)](https://...)`,如 README 徽章)。
+/// 有外链时点击仍开外链,不劫持进放大浮层;没有外链的普通图片点开放大浮层。
+pub(super) fn external_image_link(image: &MdImage) -> Option<&str> {
+    let link = image.link.as_deref()?.trim();
+    let lower = link.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")).then_some(link)
+}
+
+/// 图片悬停提示:有 title 时附在「点击放大查看」上方。
+fn md_image_tooltip(title: Option<&str>) -> String {
+    let open = t("fileViewer", "lightboxOpen");
+    match title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(title) => format!("{title}\n{open}"),
+        None => open.to_string(),
+    }
+}
+
+/// 图片在正文里的`(显示宽, 宽高比)`:HTML `<img>` 显式给了 `width` / `height` 时尊重它
+/// (且宽不超过 `avail_w`),否则按原尺寸与 `avail_w` 取小;点开浮层时仍按真实原始分辨率展示。
+fn md_image_display_size(
+    data: &gpui::RenderImage,
+    is_svg: bool,
+    image: &MdImage,
+    avail_w: f32,
+) -> (f32, f32) {
+    let avail_w = avail_w.max(1.0);
+    let nat_ratio = image_aspect_ratio(data);
+    match (image.html_width, image.html_height) {
+        (Some(w), Some(h)) => {
+            let ratio = (w.max(1) as f32) / (h.max(1) as f32);
+            ((w as f32).clamp(1.0, avail_w), ratio)
+        }
+        (Some(w), None) => ((w as f32).clamp(1.0, avail_w), nat_ratio),
+        (None, Some(h)) => (((h as f32) * nat_ratio).clamp(1.0, avail_w), nat_ratio),
+        (None, None) => (image_display_width(data, is_svg, avail_w), nat_ratio),
+    }
+}
+
+/// 传给本地 Markdown `TextView` 的图片插件集(在 `FileViewer::new` 里建一次、跨帧复用):
+///
+/// - **块插件**(`MdImageBlockPlugin`):接管列表 / 引用 / 表格格子 / 引用定义文档里的纯图片段落,
+///   以及 `<img ...>` / `<p align="center"><img ...></p>` 这类纯 HTML 图片块;走 `ViewerImage`
+///   账本 + 响应式 `max_w_full` + 点击打开放大浮层。
+/// - **行内插件**(`MdImageInlinePlugin`):接管「文字 + 图片」混合段落里的行内图片与单个行内
+///   `<img ...>`,同样走 `ViewerImage` 并支持点击打开放大浮层。
+pub(super) fn md_image_extensions(viewer: WeakEntity<FileViewer>) -> MarkdownExtensions {
+    MarkdownExtensions::default()
+        .plugin(MdImageBlockPlugin {
+            viewer: viewer.clone(),
+        })
+        .plugin(MdImageInlinePlugin { viewer })
+}
+
+struct MdImageBlockData {
+    rows: Vec<Vec<MdImage>>,
+    align: Option<MdAlign>,
+    offset: usize,
+}
+
+struct MdImageBlockPlugin {
+    viewer: WeakEntity<FileViewer>,
+}
+
+impl MarkdownPlugin for MdImageBlockPlugin {
+    fn is_block(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        "mt-md-image-block"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let offset = node.position().map_or(0, |p| p.start.offset);
+        let (rows, align) = match node {
+            markdown_ast::Node::Paragraph(_) => {
+                let segs = split_top_level_image_paragraph(node)?;
+                let rows: Vec<Vec<MdImage>> = segs
+                    .into_iter()
+                    .filter_map(|seg| match seg {
+                        MdSegment::Images(images) => Some(images),
+                        _ => None,
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    return None;
+                }
+                (rows, None)
+            }
+            markdown_ast::Node::Html(html) => {
+                let block = parse_pure_html_images(&html.value)?;
+                (vec![block.images], block.align)
+            }
+            _ => return None,
+        };
+        let alt_text = rows
+            .iter()
+            .flatten()
+            .filter_map(|img| (!img.alt.is_empty()).then_some(img.alt.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = cx.node_source(node).unwrap_or_default();
+        Some(
+            MarkdownNode::new(
+                self.name(),
+                MdImageBlockData {
+                    rows,
+                    align,
+                    offset,
+                },
+            )
+            .text(alt_text)
+            .markdown(source.to_string()),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::overlay::observe_changes(cx);
+        let Some(data) = node.data::<MdImageBlockData>() else {
+            return div().into_any_element();
+        };
+        let Some(viewer) = self.viewer.upgrade() else {
+            return div().into_any_element();
+        };
+        viewer.update(cx, |this, cx| {
+            if data.rows.len() == 1 {
+                return this.render_md_images_with_prefix(
+                    &format!("md-blk-img-{}", data.offset),
+                    &data.rows[0],
+                    data.align,
+                    MARKDOWN_CONTENT_MAX_WIDTH,
+                    window,
+                    cx,
+                );
+            }
+            let children: Vec<_> = data
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(row_ix, row)| {
+                    this.render_md_images_with_prefix(
+                        &format!("md-blk-img-{}-{row_ix}", data.offset),
+                        row,
+                        data.align,
+                        MARKDOWN_CONTENT_MAX_WIDTH,
+                        window,
+                        cx,
+                    )
+                })
+                .collect();
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .children(children)
+                .into_any_element()
+        })
+    }
+}
+
+struct MdImageInlineData {
+    image: MdImage,
+    offset: usize,
+}
+
+struct MdImageInlinePlugin {
+    viewer: WeakEntity<FileViewer>,
+}
+
+impl MarkdownPlugin for MdImageInlinePlugin {
+    fn is_block(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        "mt-md-image-inline"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let image = match node {
+            markdown_ast::Node::Html(html) => parse_single_html_img(&html.value)?,
+            _ => markdown_image_from_node(node)?,
+        };
+        let offset = node.position().map_or(0, |p| p.start.offset);
+        let alt = image.alt.clone();
+        let source = cx.node_source(node).unwrap_or_default();
+        Some(
+            MarkdownNode::new(self.name(), MdImageInlineData { image, offset })
+                .text(alt)
+                .markdown(source.to_string()),
+        )
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        _context: &InlineRenderContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        crate::overlay::observe_changes(cx);
+        let data = node.data::<MdImageInlineData>()?;
+        let viewer = self.viewer.upgrade()?;
+        Some(viewer.update(cx, |this, cx| {
+            this.render_md_inline_image(data.offset, &data.image, window, cx)
+        }))
+    }
+}
+
 /// 图片画不出来时的占位:一枚描边小卡片,写 alt(没有就写文件名)。
 ///
 /// 三种情况共用 —— 还在取(读盘 / 拉网)、取不到(文件不在、格式解不了、403、
@@ -303,13 +535,15 @@ fn md_image_placeholder(
 }
 
 impl FileViewer {
-    /// 自绘一行 md 图片(纯图片段落由 [`super::markdown`] 的
-    /// `split_top_level_image_paragraph` 拆出)。
+    /// 自绘一行 md 图片(顶层纯图片段落由 [`super::markdown`] 的
+    /// `split_top_level_image_paragraph` 拆出,容器 / 表格 / 纯 HTML 图片块由
+    /// [`MdImageBlockPlugin`] 转调本方法)。
     ///
     /// TextView 那条路把图片目标一律当**网络 URI**(见 [`super::markdown`] 开头
     /// 「markdown 分段」一节),于是 README 里 `![主界面](docs/screenshots/main.png)`
     /// 这种相对路径在预览里什么都不出 —— 原版是 `convertFileSrc(fileDir + '/' + src)`。
-    /// 这里按当前文件所在目录解析成 `Resource::Path` 自己画。
+    /// 这里按当前文件所在目录解析成 `Resource::Path` 自己画;点非外链图片打开
+    /// [`ImageLightbox`] 支持滚轮缩放、拖动平移与原始大小切换。
     ///
     /// 远程图片先画不触网的占位；用户明确点击后才把 `Resource::Uri` 交给
     /// [`super::PreviewHttpClient`]。本地 Markdown 维持原来的自动加载行为。
@@ -324,96 +558,30 @@ impl FileViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let base_dir = self.preview_base_dir();
+        self.render_md_images_with_prefix(
+            &format!("file-viewer-md-img-{seg_ix}"),
+            images,
+            None,
+            avail_w,
+            window,
+            cx,
+        )
+    }
+
+    fn render_md_images_with_prefix(
+        &self,
+        id_prefix: &str,
+        images: &[MdImage],
+        align: Option<MdAlign>,
+        avail_w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         // 并排多张(徽章行)时按张数分宽;单张吃满
         let each_w = (avail_w / images.len().max(1) as f32 - 8.0).max(24.0);
         let mut els = Vec::with_capacity(images.len());
         for (ix, image) in images.iter().enumerate() {
-            let id = gpui::SharedString::from(format!("file-viewer-md-img-{seg_ix}-{ix}"));
-            let label_text = if image.alt.is_empty() {
-                file_name_of(&image.url).to_string()
-            } else {
-                image.alt.clone()
-            };
-            let label = gpui::SharedString::from(label_text.clone());
-            let source = resolve_image_src(&image.url, &base_dir);
-            let el = if self.source.is_remote() {
-                match source {
-                    MdImageSrc::Remote(url)
-                        if markdown_image_can_load(
-                            true,
-                            self.approved_remote_images.contains(&url),
-                        ) =>
-                    {
-                        self.render_md_remote_image(id, label, &url, each_w, window, cx)
-                    }
-                    MdImageSrc::Remote(url) => {
-                        let consent_id = gpui::SharedString::from(format!(
-                            "file-viewer-md-img-consent-{seg_ix}-{ix}"
-                        ));
-                        let approved_url = url.clone();
-                        let prompt = t("fileViewer", "remoteImageClickToLoad");
-                        let placeholder_label =
-                            gpui::SharedString::from(format!("{label_text} · {prompt}"));
-                        div()
-                            .id(consent_id)
-                            .max_w_full()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.approved_remote_images.insert(approved_url.clone());
-                                cx.notify();
-                            }))
-                            .child(md_image_placeholder(
-                                id,
-                                placeholder_label,
-                                Some(format!("{prompt}\n{url}")),
-                                None,
-                            ))
-                            .into_any_element()
-                    }
-                    MdImageSrc::Local(_) | MdImageSrc::Unsupported => md_image_placeholder(
-                        id,
-                        label,
-                        Some(t("fileViewer", "remoteRelativeImage").to_string()),
-                        None,
-                    ),
-                }
-            } else {
-                match source {
-                    MdImageSrc::Local(path) => {
-                        self.render_md_local_image(id, label, &path, each_w, window, cx)
-                    }
-                    MdImageSrc::Remote(url) => {
-                        self.render_md_remote_image(id, label, &url, each_w, window, cx)
-                    }
-                    MdImageSrc::Unsupported => {
-                        md_image_placeholder(id, label, Some(image.url.clone()), None)
-                    }
-                }
-            };
-            // 外层链接(`[![alt](img)](link)`):点图开外链。只认 http(s) ——
-            // 本地目标要走「页内跳转」,而那条路整条不做(见 `file_viewer` 模块注释偏差 1)
-            let el = match image.link.as_deref().map(str::trim) {
-                Some(link) if link.starts_with("http://") || link.starts_with("https://") => {
-                    let url = link.to_string();
-                    let tip = link.to_string();
-                    div()
-                        .id(gpui::SharedString::from(format!(
-                            "file-viewer-md-img-link-{seg_ix}-{ix}"
-                        )))
-                        .max_w_full()
-                        .min_w_0()
-                        .cursor_pointer()
-                        .tip(tip)
-                        .on_click(move |_: &ClickEvent, _window, cx| cx.open_url(&url))
-                        .child(el)
-                        .into_any_element()
-                }
-                _ => el,
-            };
-            els.push(el);
+            els.push(self.render_md_single_image(id_prefix, ix, image, each_w, false, window, cx));
         }
         div()
             .w_full()
@@ -422,18 +590,244 @@ impl FileViewer {
             .flex()
             .flex_wrap()
             .items_center()
+            .when(align == Some(MdAlign::Center), |el| el.justify_center())
+            .when(align == Some(MdAlign::Right), |el| el.justify_end())
             .gap(px(8.0))
             .children(els)
             .into_any_element()
     }
 
+    /// 混合段落里的单张行内图片([`MdImageInlinePlugin`]):`InlineObject` 按 `MaxContent`
+    /// 量尺寸、`max_w_full` 不会自动收缩,所以这里按列表当前视口宽算好显式宽高。
+    fn render_md_inline_image(
+        &self,
+        offset: usize,
+        image: &MdImage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> InlineElement {
+        let avail_w = self.md_inline_image_max_width();
+        let el = self.render_md_single_image(
+            &format!("md-inline-img-{offset}"),
+            0,
+            image,
+            avail_w,
+            true,
+            window,
+            cx,
+        );
+        InlineElement::new(el)
+    }
+
+    /// 行内图片的可用最大宽:读 `md_list_sync` 缓存的上一帧列表视口宽(不能在这里调
+    /// `self.md_list.viewport_bounds()`,本方法在 `gpui::list` prepaint 途中被插件调到,
+    /// 此时列表内部 `RefCell` 正被可变借用),首帧未量到时回落列宽上限。
+    fn md_inline_image_max_width(&self) -> f32 {
+        let (_, width) = self.md_list_sync.get();
+        let vp = f32::from(width);
+        if vp > 0.0 {
+            (vp - 88.0).clamp(120.0, MARKDOWN_CONTENT_MAX_WIDTH - 40.0)
+        } else {
+            MARKDOWN_CONTENT_MAX_WIDTH - 40.0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_md_single_image(
+        &self,
+        id_prefix: &str,
+        ix: usize,
+        image: &MdImage,
+        avail_w: f32,
+        explicit_height: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let base_dir = self.preview_base_dir();
+        let id = gpui::SharedString::from(format!("{id_prefix}-{ix}"));
+        let label_text = if image.alt.is_empty() {
+            file_name_of(&image.url).to_string()
+        } else {
+            image.alt.clone()
+        };
+        let label = gpui::SharedString::from(label_text.clone());
+        let external_link = external_image_link(image);
+        let clickable_lightbox = external_link.is_none();
+        let lightbox_open = self.lightbox.is_some();
+        let source = resolve_image_src(&image.url, &base_dir);
+        let el = if self.source.is_remote() {
+            match source {
+                MdImageSrc::Remote(url)
+                    if markdown_image_can_load(
+                        true,
+                        self.approved_remote_images.contains(&url),
+                    ) =>
+                {
+                    self.render_md_remote_image(
+                        id,
+                        label,
+                        &url,
+                        image,
+                        avail_w,
+                        clickable_lightbox,
+                        explicit_height,
+                        window,
+                        cx,
+                    )
+                }
+                MdImageSrc::Remote(url) => {
+                    let consent_id = gpui::SharedString::from(format!("{id_prefix}-consent-{ix}"));
+                    let approved_url = url.clone();
+                    let prompt = t("fileViewer", "remoteImageClickToLoad");
+                    let placeholder_label =
+                        gpui::SharedString::from(format!("{label_text} · {prompt}"));
+                    div()
+                        .id(consent_id)
+                        .max_w_full()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.approved_remote_images.insert(approved_url.clone());
+                            cx.notify();
+                        }))
+                        .child(md_image_placeholder(
+                            id,
+                            placeholder_label,
+                            Some(format!("{prompt}\n{url}")),
+                            None,
+                        ))
+                        .into_any_element()
+                }
+                MdImageSrc::Local(_) | MdImageSrc::Unsupported => md_image_placeholder(
+                    id,
+                    label,
+                    Some(t("fileViewer", "remoteRelativeImage").to_string()),
+                    None,
+                ),
+            }
+        } else {
+            match source {
+                MdImageSrc::Local(path) => self.render_md_local_image(
+                    id,
+                    label,
+                    &path,
+                    image,
+                    avail_w,
+                    clickable_lightbox,
+                    explicit_height,
+                    window,
+                    cx,
+                ),
+                MdImageSrc::Remote(url) => self.render_md_remote_image(
+                    id,
+                    label,
+                    &url,
+                    image,
+                    avail_w,
+                    clickable_lightbox,
+                    explicit_height,
+                    window,
+                    cx,
+                ),
+                MdImageSrc::Unsupported => {
+                    md_image_placeholder(id, label, Some(image.url.clone()), None)
+                }
+            }
+        };
+        // 外层链接(`[![alt](img)](link)`):点图开外链。只认 http(s) ——
+        // 本地目标不截流,交由上面的放大浮层处理
+        match external_link {
+            Some(link) => {
+                let url = link.to_string();
+                let tip = link.to_string();
+                let link_id = gpui::SharedString::from(format!("{id_prefix}-link-{ix}"));
+                let link_debug_id = link_id.clone();
+                div()
+                    .id(link_id)
+                    .debug_selector(move || link_debug_id.to_string())
+                    .max_w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .when(!lightbox_open, |el| el.tip(tip))
+                    .on_click(move |_: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    })
+                    .child(el)
+                    .into_any_element()
+            }
+            None => el,
+        }
+    }
+
+    /// 渲染一张已加载完成的 Markdown 图片(本地 / 网络共用)。
+    #[allow(clippy::too_many_arguments)]
+    fn render_md_image_frame(
+        &self,
+        id: gpui::SharedString,
+        data: Arc<gpui::RenderImage>,
+        is_svg: bool,
+        image: &MdImage,
+        avail_w: f32,
+        clickable_lightbox: bool,
+        explicit_height: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        // ImgState 会按 element id 跨帧保存 GIF/WebP 的 frame_index。资源换代
+        // 后必须换 id，否则旧动画帧下标可能越过新图片的 frame_count。
+        let image_id = gpui::SharedString::from(format!("{id}-{}", data.id.0));
+        let (width, ratio) = md_image_display_size(&data, is_svg, image, avail_w);
+        let natural = image_natural_size(&data, is_svg);
+        let pixelate = !is_svg && data.frame_count() == 1;
+        let lightbox_open = self.lightbox.is_some();
+        let tip = md_image_tooltip(image.title.as_deref());
+        let mut frame = div();
+        if explicit_height {
+            frame = frame.w(px(width)).h(px((width / ratio).max(1.0)));
+        } else {
+            frame.style().aspect_ratio = Some(ratio);
+            frame = frame.w(px(width)).max_w_full().min_w_0();
+        }
+        let img_el = img(data.clone())
+            .id(image_id)
+            .size_full()
+            .object_fit(gpui::ObjectFit::Contain);
+        if clickable_lightbox {
+            let image_for_click = data;
+            let debug_id = id.clone();
+            frame
+                .id(id)
+                .debug_selector(move || debug_id.to_string())
+                .cursor_pointer()
+                // 浮层开着时把提示摘掉(理由见 `render_md_mermaid` 注释)
+                .when(!lightbox_open, |el| el.tip(tip))
+                // 阻断左键按下冒泡:图片嵌在 `TextView::selectable(true)` 内时,
+                // 若不拦住 MouseDown,父级文本选区层会把它当成选区起点并把周围
+                // 文字拖选高亮(对齐 gpui-base `text_view.rs` 插件控件范例)。
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_lightbox(image_for_click.clone(), natural, pixelate, window, cx);
+                }))
+                .child(img_el)
+                .into_any_element()
+        } else {
+            frame.child(img_el).into_any_element()
+        }
+    }
+
     /// 一张本地图片:读得出来画图,读不出来 / 还在读画占位。
+    #[allow(clippy::too_many_arguments)]
     fn render_md_local_image(
         &self,
         id: gpui::SharedString,
         label: gpui::SharedString,
         path: &Path,
+        image: &MdImage,
         avail_w: f32,
+        clickable_lightbox: bool,
+        explicit_height: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -441,29 +835,24 @@ impl FileViewer {
         let hint = path.to_string_lossy().to_string();
         match self.use_viewer_image(&resource, window, cx) {
             // 还在读 / 读不出来(文件不在、格式解不了)都给占位,不留白
-            None | Some(Err(_)) => md_image_placeholder(id, label, Some(hint), None),
-            Some(Ok(data)) => {
-                // ImgState 会按 element id 跨帧保存 GIF/WebP 的 frame_index。资源换代
-                // 后必须换 id，否则旧动画帧下标可能越过新图片的 frame_count。
-                let image_id = gpui::SharedString::from(format!("{id}-{}", data.id.0));
-                let mut frame = div();
-                frame.style().aspect_ratio = Some(image_aspect_ratio(&data));
-                frame
-                    .w(px(image_display_width(
-                        &data,
-                        is_svg_target(&hint),
-                        avail_w,
-                    )))
-                    .max_w_full()
-                    .min_w_0()
-                    .child(
-                        img(data.clone())
-                            .id(image_id)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain),
-                    )
-                    .into_any_element()
+            None | Some(Err(_)) => {
+                let card = md_image_placeholder(id, label, Some(hint), None);
+                if explicit_height {
+                    div().max_w(px(avail_w)).child(card).into_any_element()
+                } else {
+                    card
+                }
             }
+            Some(Ok(data)) => self.render_md_image_frame(
+                id,
+                data,
+                is_svg_target(&hint),
+                image,
+                avail_w,
+                clickable_lightbox,
+                explicit_height,
+                cx,
+            ),
         }
     }
 
@@ -472,38 +861,40 @@ impl FileViewer {
     ///
     /// 拉不动(离线 / 403 / 超时)时占位**可点**,用系统浏览器打开原图:总比
     /// 一个死框强。还在拉的时候也是占位,拿到字节后自然换成图。
+    #[allow(clippy::too_many_arguments)]
     fn render_md_remote_image(
         &self,
         id: gpui::SharedString,
         label: gpui::SharedString,
         url: &str,
+        image: &MdImage,
         avail_w: f32,
+        clickable_lightbox: bool,
+        explicit_height: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let resource = remote_image_resource(url);
         match self.use_viewer_image(&resource, window, cx) {
             None | Some(Err(_)) => {
-                md_image_placeholder(id, label, Some(url.to_string()), Some(url.to_string()))
+                let card =
+                    md_image_placeholder(id, label, Some(url.to_string()), Some(url.to_string()));
+                if explicit_height {
+                    div().max_w(px(avail_w)).child(card).into_any_element()
+                } else {
+                    card
+                }
             }
-            Some(Ok(data)) => {
-                // 同一槽位换成另一份 RenderImage 时重置动画状态；同一资源跨帧的
-                // ImageId 保持稳定，因此 GIF/WebP 仍能连续播放。
-                let image_id = gpui::SharedString::from(format!("{id}-{}", data.id.0));
-                let mut frame = div();
-                frame.style().aspect_ratio = Some(image_aspect_ratio(&data));
-                frame
-                    .w(px(image_display_width(&data, is_svg_target(url), avail_w)))
-                    .max_w_full()
-                    .min_w_0()
-                    .child(
-                        img(data.clone())
-                            .id(image_id)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain),
-                    )
-                    .into_any_element()
-            }
+            Some(Ok(data)) => self.render_md_image_frame(
+                id,
+                data,
+                is_svg_target(url),
+                image,
+                avail_w,
+                clickable_lightbox,
+                explicit_height,
+                cx,
+            ),
         }
     }
 
@@ -603,7 +994,7 @@ impl FileViewer {
                     .when(!lightbox_open, |el| el.tip(t("fileViewer", "lightboxOpen")))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.open_lightbox(image.clone(), natural, window, cx);
+                        this.open_lightbox(image.clone(), natural, false, window, cx);
                     }))
                     .child(
                         img(data.clone())
@@ -622,12 +1013,13 @@ impl FileViewer {
         &mut self,
         image: Arc<gpui::RenderImage>,
         natural: gpui::Size<f32>,
+        pixelate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.lightbox = None;
         self._lightbox_sub = None;
-        let lightbox = cx.new(|cx| ImageLightbox::new(image, natural, window, cx));
+        let lightbox = cx.new(|cx| ImageLightbox::new(image, natural, pixelate, window, cx));
         self._lightbox_sub = Some(cx.subscribe_in(
             &lightbox,
             window,
@@ -976,7 +1368,7 @@ impl FileViewer {
             .collect();
 
         self.release_stale_mermaid(&blocks, window, cx);
-        self.release_stale_images(&blocks, base_dir, window, cx);
+        self.release_stale_images(&blocks, base_dir, local_resources, window, cx);
 
         let blocks = Rc::new(blocks);
         *self.md_cache.borrow_mut() = Some(MdCache {
@@ -1026,6 +1418,7 @@ impl FileViewer {
         &self,
         blocks: &[(f32, MdBlock)],
         base_dir: &Path,
+        local_resources: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1034,7 +1427,7 @@ impl FileViewer {
             if requested.is_empty() {
                 return;
             }
-            let live = md_image_resources(blocks, base_dir);
+            let live = md_image_resources(blocks, base_dir, local_resources);
             requested.extract_if(|key| !live.contains(key)).collect()
         };
         release_viewer_images(stale, cx, Some(window));
@@ -1329,6 +1722,7 @@ impl FileViewer {
             return div().into_any_element();
         };
         let style = self.preview_text_style(cx);
+        let md_extensions = (!self.source.is_remote()).then_some(&self.md_image_extensions);
         // 块间距按原版纵向节奏由这里统一给(em 基准,随 uiFontSize 缩放),
         // TextView 内部的 paragraph_gap 在非虚拟化路径上是坏的(见 split_md_document
         // 注释)
@@ -1340,6 +1734,7 @@ impl FileViewer {
             .style(style.clone())
             .selectable(true)
             .on_link_click(self.preview_link_handler(cx))
+            .when_some(md_extensions, |el, ext| el.markdown_extensions(ext.clone()))
             // 围栏代码块右上角的复制按钮(见 code_copy 模块注释);mermaid 围栏
             // 在分块时已拆成 MdBlock::Mermaid、画成图,不走这里
             .code_block_actions(code_copy_actions(&self.code_copy, ix))
@@ -1354,7 +1749,7 @@ impl FileViewer {
             .selectable(true)
             .code_block_actions(code_copy_actions(&self.code_copy, ix))
             .into_any_element(),
-            MdBlock::Table(table) => render_md_table(ix, table, &style, window, cx),
+            MdBlock::Table(table) => render_md_table(ix, table, &style, md_extensions, window, cx),
             MdBlock::Images(images) => {
                 self.render_md_images(ix, images, MARKDOWN_CONTENT_MAX_WIDTH, window, cx)
             }

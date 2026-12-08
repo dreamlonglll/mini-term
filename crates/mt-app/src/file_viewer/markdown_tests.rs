@@ -927,3 +927,74 @@ fn 整篇交回_text_view_时_frontmatter_仍单独成块() {
     assert!(!rest.contains("title:"));
     assert!(doc.outline.is_empty());
 }
+
+// ─── 纯 HTML <img> 块与行内解析 ─────────────────────────────────
+
+#[test]
+fn 纯_html_图片块_支持居中和宽高与多张并排() {
+    let readme_logo = r#"<p align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="Mini-Term Logo">
+</p>"#;
+    let block = parse_pure_html_images(readme_logo).expect("应识别纯 img 段落");
+    assert_eq!(block.align, Some(MdAlign::Center));
+    assert_eq!(block.images.len(), 1);
+    assert_eq!(block.images[0].url, "docs/icon.png");
+    assert_eq!(block.images[0].alt, "Mini-Term Logo");
+    assert_eq!(block.images[0].html_width, Some(128));
+    assert_eq!(block.images[0].html_height, Some(128));
+
+    let standalone = r#"<img src='shots/a.png?x=1&amp;y=2' width="600px" title="主界面" />"#;
+    let block = parse_pure_html_images(standalone).expect("单个 img 应识别");
+    assert_eq!(block.align, None);
+    assert_eq!(block.images[0].url, "shots/a.png?x=1&y=2");
+    assert_eq!(block.images[0].title.as_deref(), Some("主界面"));
+    assert_eq!(block.images[0].html_width, Some(600));
+    assert_eq!(block.images[0].html_height, None);
+
+    let multi = r#"<div align="right"><img src=a.png><img src="b.png" width="50%"></div>"#;
+    let block = parse_pure_html_images(multi).expect("多张 img 应识别");
+    assert_eq!(block.align, Some(MdAlign::Right));
+    assert_eq!(block.images.len(), 2);
+    assert_eq!(block.images[0].url, "a.png");
+    assert_eq!(block.images[1].url, "b.png");
+    assert_eq!(block.images[1].html_width, None, "百分比宽不按像素强解析");
+}
+
+#[test]
+fn 纯_html_图片块_含链接或文字或其它标签时交回_textview() {
+    for html in [
+        r#"<p align="center"><a href="https://x.y"><img src="a.png"></a></p>"#,
+        r#"<p><img src="a.png"> 附带说明</p>"#,
+        r#"<p><img src="a.png"><br></p>"#,
+        r#"<!-- <img src="a.png"> -->"#,
+        r#"<img alt="缺 src">"#,
+        r#"<p><img src="a.png"></div>"#,
+        r#"<p><img src="a.png""#,
+    ] {
+        assert!(
+            parse_pure_html_images(html).is_none(),
+            "含其它结构或残缺标签必须退回 TextView: {html}"
+        );
+    }
+
+    assert!(parse_single_html_img(r#"<img src="a.png" width="32">"#).is_some());
+    assert!(parse_single_html_img(r#"<p><img src="a.png"></p>"#).is_none());
+    assert!(parse_single_html_img(r#"<img src="a.png"><img src="b.png">"#).is_none());
+}
+
+#[test]
+fn 收集_markdown_图片_url_覆盖行内与纯_html_忽略代码块() {
+    let src = concat!(
+        "- 列表 ![a](one.png)\n",
+        "> 引用 ![b](https://x.y/two.png)\n",
+        "\n",
+        "<p align=\"center\"><img src=\"three.png\"></p>\n",
+        "\n",
+        "```md\n",
+        "![code](ignored.png)\n",
+        "```\n",
+    );
+    let mut urls = Vec::new();
+    collect_markdown_image_urls(src, &mut urls);
+    assert_eq!(urls, vec!["one.png", "https://x.y/two.png", "three.png"]);
+}

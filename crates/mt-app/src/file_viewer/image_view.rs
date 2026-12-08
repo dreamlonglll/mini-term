@@ -357,7 +357,7 @@ fn zoom_bounds(fit: Option<f32>) -> (f32, f32) {
 
 /// 下一档倍率:严格大于(放大)/ 小于(缩小)当前值的最近一档;档位之外按
 /// [`ZOOM_STEP`] 乘除。不夹上下限 —— 调用方随后按 [`zoom_bounds`] 夹。
-pub(super) fn step_zoom(current: f32, zoom_in: bool) -> f32 {
+pub(crate) fn step_zoom(current: f32, zoom_in: bool) -> f32 {
     if zoom_in {
         ZOOM_LEVELS
             .iter()
@@ -455,7 +455,7 @@ pub(super) fn image_key_action(key: &str, mods: &Modifiers) -> Option<ImageKey> 
 }
 
 /// 工具栏上的百分比:10% 以下留一位小数(超大图适应窗口时会到这一段),其余取整。
-pub(super) fn format_zoom(zoom: f32) -> String {
+pub(crate) fn format_zoom(zoom: f32) -> String {
     let percent = zoom * 100.0;
     if percent < 10.0 {
         format!("{percent:.1}%")
@@ -496,7 +496,7 @@ pub(super) fn pixel_geom(
 }
 
 /// 工具栏上的原始尺寸「宽 × 高」。
-pub(super) fn format_dimensions(natural: Size<f32>) -> String {
+pub(crate) fn format_dimensions(natural: Size<f32>) -> String {
     format!(
         "{} × {}",
         natural.width.round() as i64,

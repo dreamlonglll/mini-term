@@ -142,6 +142,8 @@ pub use document::{LineEnding, normalize_to_lf, restore_line_ending};
 pub use file_kind::language_for;
 pub use git_gutter::git_change_key_bindings;
 pub use http::PreviewHttpClient;
+pub(crate) use image_pixels::{FrameGeom, PIXELATE_FROM, PixelTiles, paint_with_tile, visible_src};
+pub(crate) use image_view::{format_dimensions, format_zoom, step_zoom};
 pub use reveal::LineTarget;
 pub use sanitize::sanitize_session_markdown;
 
@@ -497,7 +499,11 @@ pub struct FileViewer {
     /// 看图页签放大后的像素格贴图(见 [`image_pixels`])。`RefCell` 的理由同上;
     /// 画过的贴图纹理在换下时与页签关闭时(`on_release`)放。
     pixel_tiles: RefCell<image_pixels::PixelTiles>,
-    /// 点开的 mermaid 图表放大浮层(见 [`crate::image_lightbox`])。整窗遮罩由
+    /// 本地 Markdown `TextView` 用的图片插件(列表 / 引用 / 表格 / 内联图与纯 HTML `<img>`
+    /// 统一走 `ViewerImage` 并支持点击打开放大浮层)。在 `new` 里只建一份,跨帧克隆修订号
+    /// 不变,`TextView` 不会每帧重解析。远程 Markdown 不挂它。
+    md_image_extensions: gpui_component::text::MarkdownExtensions,
+    /// 点开的 Markdown 图片 / Mermaid 图表放大浮层(见 [`crate::image_lightbox`])。整窗遮罩由
     /// 它自己 `deferred` 画,这里只持有实体、在根上 `child` 出来;关闭 = 丢实体。
     lightbox: Option<Entity<ImageLightbox>>,
     _lightbox_sub: Option<Subscription>,
@@ -628,6 +634,7 @@ impl FileViewer {
             _image_reload_task: None,
             image_view: RefCell::new(ImageView::default()),
             pixel_tiles: RefCell::default(),
+            md_image_extensions: preview::md_image_extensions(cx.weak_entity()),
             lightbox: None,
             _lightbox_sub: None,
             preview_scroll: ScrollHandle::new(),
@@ -1544,6 +1551,10 @@ impl FileViewer {
     /// 平移都管不住它。程序切换(搜索跳行、Ctrl+F 先露源码)两样都直接到位。
     fn set_preview(&mut self, preview: bool, animate: bool) {
         self.preview = preview;
+        if !preview {
+            self.lightbox = None;
+            self._lightbox_sub = None;
+        }
         if !animate {
             self.preview_seg = seg_tween(preview);
             self.preview_strip = strip_tween(preview);
