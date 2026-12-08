@@ -28,10 +28,11 @@ use super::images::{
     local_image_resource, md_image_resources, release_viewer_images, remote_image_resource,
 };
 use super::markdown::{
-    LinkAction, MdAlign, MdBlock, MdHeading, MdImage, MdImageSrc, MdSegment, MdTable,
-    block_has_anchor, block_top_margin, classify_link, column_weights, is_plain_cell,
-    markdown_image_from_node, parse_pure_html_images, parse_single_html_img, resolve_image_src,
-    rewrite_md_image_urls, split_md_document, split_top_level_image_paragraph,
+    LinkAction, MdAlign, MdBlock, MdDefinitionsCache, MdHeading, MdImage, MdImageSrc, MdSegment,
+    MdTable, block_has_anchor, block_top_margin, classify_link, column_weights,
+    image_needs_definitions, is_plain_cell, markdown_image_from_node, parse_pure_html_images,
+    parse_single_html_img, resolve_image_src, rewrite_md_image_urls, split_md_document,
+    split_top_level_image_paragraph,
 };
 use super::mermaid::{MermaidAsset, MermaidError, MermaidKey, release_mermaid_assets};
 use super::sanitize::sanitize_remote_markdown;
@@ -322,12 +323,18 @@ fn md_image_display_size(
 ///   账本 + 响应式 `max_w_full` + 点击打开放大浮层。
 /// - **行内插件**(`MdImageInlinePlugin`):接管「文字 + 图片」混合段落里的行内图片与单个行内
 ///   `<img ...>`,同样走 `ViewerImage` 并支持点击打开放大浮层。
+///
+/// 引用式写法(`![alt][id]` + `[id]: img/a.png`)两个插件都认:文档里一有引用就整篇交给
+/// 一个 TextView(见 [`split_md_document`]),`parse` 收到的源码就是全文,定义表从这里取
+/// ([`MdDefinitionsCache`],两个插件共用一份)。
 pub(super) fn md_image_extensions(viewer: WeakEntity<FileViewer>) -> MarkdownExtensions {
+    let defs = Arc::new(MdDefinitionsCache::default());
     MarkdownExtensions::default()
         .plugin(MdImageBlockPlugin {
             viewer: viewer.clone(),
+            defs: Arc::clone(&defs),
         })
-        .plugin(MdImageInlinePlugin { viewer })
+        .plugin(MdImageInlinePlugin { viewer, defs })
 }
 
 struct MdImageBlockData {
@@ -338,6 +345,7 @@ struct MdImageBlockData {
 
 struct MdImageBlockPlugin {
     viewer: WeakEntity<FileViewer>,
+    defs: Arc<MdDefinitionsCache>,
 }
 
 impl MarkdownPlugin for MdImageBlockPlugin {
@@ -357,7 +365,8 @@ impl MarkdownPlugin for MdImageBlockPlugin {
         let offset = node.position().map_or(0, |p| p.start.offset);
         let (rows, align) = match node {
             markdown_ast::Node::Paragraph(_) => {
-                let segs = split_top_level_image_paragraph(node)?;
+                let defs = image_needs_definitions(node).then(|| self.defs.for_source(cx.source()));
+                let segs = split_top_level_image_paragraph(node, defs.as_deref())?;
                 let rows: Vec<Vec<MdImage>> = segs
                     .into_iter()
                     .filter_map(|seg| match seg {
@@ -450,6 +459,7 @@ struct MdImageInlineData {
 
 struct MdImageInlinePlugin {
     viewer: WeakEntity<FileViewer>,
+    defs: Arc<MdDefinitionsCache>,
 }
 
 impl MarkdownPlugin for MdImageInlinePlugin {
@@ -468,7 +478,11 @@ impl MarkdownPlugin for MdImageInlinePlugin {
     ) -> Option<MarkdownNode> {
         let image = match node {
             markdown_ast::Node::Html(html) => parse_single_html_img(&html.value)?,
-            _ => markdown_image_from_node(node)?,
+            _ => {
+                let defs =
+                    image_needs_definitions(node).then(|| self.defs.for_source(cx.source()));
+                markdown_image_from_node(node, defs.as_deref())?
+            }
         };
         let offset = node.position().map_or(0, |p| p.start.offset);
         let alt = image.alt.clone();

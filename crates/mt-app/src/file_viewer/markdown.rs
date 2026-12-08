@@ -2,8 +2,9 @@
 //! 与锚点、自绘表格的排版参数。渲染在 [`super::preview`],不可信输入的清洗在
 //! [`super::sanitize`]。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::http_client::Url;
 use markdown::{ParseOptions, mdast::Node as MarkdownNode};
@@ -270,7 +271,8 @@ pub(super) fn split_md_document(source: &str) -> MdDocument {
             MarkdownNode::Table(_) => {
                 parse_table_block(raw).map(|table| vec![MdSegment::Table(table)])
             }
-            MarkdownNode::Paragraph(_) => split_top_level_image_paragraph(node),
+            // 走到这里的文档没有引用式写法(有就整篇交回 TextView,见上),不需要定义表
+            MarkdownNode::Paragraph(_) => split_top_level_image_paragraph(node, None),
             // 只认顶层围栏:列表 / 引用里的 mermaid 围栏随容器整块交给 TextView,
             // 与表格、图片同一口径(容器拆开会把外层结构拆散)
             MarkdownNode::Code(code) if is_mermaid_fence(code.lang.as_deref()) => {
@@ -391,44 +393,144 @@ fn parse_table_block(source: &str) -> Option<MdTable> {
     })
 }
 
-pub(super) fn markdown_image_from_node(node: &MarkdownNode) -> Option<MdImage> {
-    match node {
-        MarkdownNode::Image(image) if !image.url.trim().is_empty() => Some(MdImage {
-            url: image.url.clone(),
-            alt: image.alt.clone(),
-            title: image.title.clone(),
-            link: None,
-            html_width: None,
-            html_height: None,
-        }),
-        MarkdownNode::Link(link) if link.children.len() == 1 => {
-            let MarkdownNode::Image(image) = &link.children[0] else {
-                return None;
-            };
-            if image.url.trim().is_empty() {
-                return None;
+/// 引用式图片 / 链接的定义表(`[id]: url "title"`)。
+///
+/// 键是 mdast 规范化后的 `identifier`(与 `ImageReference` / `LinkReference` 的
+/// `identifier` 同一口径),同名取第一条(CommonMark;gpui-base 的 `collect_definitions`
+/// 也是这样)。TextView 自己也按定义表把 `![alt][id]` 解析成图片,但它把 URL 一律当网络
+/// URI,`[id]: img/a.png` 这种相对路径于是什么都画不出来;图片插件
+/// ([`super::preview::md_image_extensions`])拿这张表把引用式图片也接进 `ViewerImage`
+/// 与放大浮层。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct MdDefinitions(HashMap<String, (String, Option<String>)>);
+
+impl MdDefinitions {
+    pub(super) fn from_source(source: &str) -> Self {
+        markdown::to_mdast(source, &ParseOptions::gfm())
+            .map(|ast| Self::from_ast(&ast))
+            .unwrap_or_default()
+    }
+
+    fn from_ast(node: &MarkdownNode) -> Self {
+        fn collect(node: &MarkdownNode, map: &mut HashMap<String, (String, Option<String>)>) {
+            if let MarkdownNode::Definition(def) = node {
+                map.entry(def.identifier.clone())
+                    .or_insert_with(|| (def.url.clone(), def.title.clone()));
             }
-            Some(MdImage {
-                url: image.url.clone(),
-                alt: image.alt.clone(),
-                title: image.title.clone(),
-                link: (!link.url.is_empty()).then(|| link.url.clone()),
-                html_width: None,
-                html_height: None,
-            })
+            for child in node.children().into_iter().flatten() {
+                collect(child, map);
+            }
         }
-        _ => None,
+        let mut map = HashMap::new();
+        collect(node, &mut map);
+        Self(map)
+    }
+
+    /// `(url, title)`。
+    fn get(&self, identifier: &str) -> Option<(&str, Option<&str>)> {
+        self.0
+            .get(identifier)
+            .map(|(url, title)| (url.as_str(), title.as_deref()))
     }
 }
 
-pub(super) fn split_top_level_image_paragraph(node: &MarkdownNode) -> Option<Vec<MdSegment>> {
+/// [`MdDefinitions`] 的单槽缓存:插件的 `parse` 每遇到一个引用式图片节点都要一次定义表,
+/// 而同一篇文档只该解析一回。按源码全文认同一篇(比较是一次 memcmp,比重解析便宜得多)。
+#[derive(Default)]
+pub(super) struct MdDefinitionsCache(Mutex<Option<(String, Arc<MdDefinitions>)>>);
+
+impl MdDefinitionsCache {
+    pub(super) fn for_source(&self, source: &str) -> Arc<MdDefinitions> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cached, defs)) = slot.as_ref()
+            && cached == source
+        {
+            return Arc::clone(defs);
+        }
+        let defs = Arc::new(MdDefinitions::from_source(source));
+        *slot = Some((source.to_string(), Arc::clone(&defs)));
+        defs
+    }
+}
+
+/// 认出这个节点的图片目标要不要查定义表:引用式图片 `![alt][id]`、链接包引用式图片
+/// `[![alt][id]](url)`、引用式链接包图片 `[![alt](img)][id]`;段落看它的直接子节点。
+/// 插件只在这时才去取全文的定义表([`MdDefinitionsCache`])。
+pub(super) fn image_needs_definitions(node: &MarkdownNode) -> bool {
+    fn wants(node: &MarkdownNode) -> bool {
+        match node {
+            MarkdownNode::ImageReference(_) => true,
+            MarkdownNode::Link(link) => {
+                matches!(link.children.as_slice(), [MarkdownNode::ImageReference(_)])
+            }
+            MarkdownNode::LinkReference(link) => matches!(
+                link.children.as_slice(),
+                [MarkdownNode::Image(_) | MarkdownNode::ImageReference(_)]
+            ),
+            _ => false,
+        }
+    }
+    match node {
+        MarkdownNode::Paragraph(paragraph) => paragraph.children.iter().any(wants),
+        other => wants(other),
+    }
+}
+
+/// 一张图片(可外包一层链接)节点 → [`MdImage`]。引用式写法(`![alt][id]` /
+/// `[![alt](img)][id]`)要 `defs` 才认得出目标;没给或定义里找不到就不认,交回 TextView。
+pub(super) fn markdown_image_from_node(
+    node: &MarkdownNode,
+    defs: Option<&MdDefinitions>,
+) -> Option<MdImage> {
+    let (target, link) = match node {
+        MarkdownNode::Link(link) => {
+            let [child] = link.children.as_slice() else {
+                return None;
+            };
+            (child, Some(link.url.clone()))
+        }
+        MarkdownNode::LinkReference(link) => {
+            let [child] = link.children.as_slice() else {
+                return None;
+            };
+            let (url, _) = defs?.get(&link.identifier)?;
+            (child, Some(url.to_string()))
+        }
+        other => (other, None),
+    };
+    let (url, alt, title) = match target {
+        MarkdownNode::Image(image) => (image.url.clone(), image.alt.clone(), image.title.clone()),
+        MarkdownNode::ImageReference(image) => {
+            let (url, title) = defs?.get(&image.identifier)?;
+            (url.to_string(), image.alt.clone(), title.map(str::to_string))
+        }
+        _ => return None,
+    };
+    if url.trim().is_empty() {
+        return None;
+    }
+    Some(MdImage {
+        url,
+        alt,
+        title,
+        link: link.filter(|url| !url.is_empty()),
+        html_width: None,
+        html_height: None,
+    })
+}
+
+/// 纯图片段落拆成一行行图片;`defs` 见 [`markdown_image_from_node`]。
+pub(super) fn split_top_level_image_paragraph(
+    node: &MarkdownNode,
+    defs: Option<&MdDefinitions>,
+) -> Option<Vec<MdSegment>> {
     let MarkdownNode::Paragraph(paragraph) = node else {
         return None;
     };
     let mut segs = Vec::new();
     let mut images = Vec::new();
     for child in &paragraph.children {
-        if let Some(image) = markdown_image_from_node(child) {
+        if let Some(image) = markdown_image_from_node(child, defs) {
             images.push(image);
             continue;
         }
@@ -1046,13 +1148,27 @@ pub(super) fn collect_markdown_image_urls(source: &str, out: &mut Vec<String>) {
     let Ok(ast) = markdown::to_mdast(source, &ParseOptions::gfm()) else {
         return;
     };
-    collect_markdown_image_urls_in_node(&ast, out);
+    let defs = MdDefinitions::from_ast(&ast);
+    collect_markdown_image_urls_in_node(&ast, &defs, out);
 }
 
-fn collect_markdown_image_urls_in_node(node: &MarkdownNode, out: &mut Vec<String>) {
+fn collect_markdown_image_urls_in_node(
+    node: &MarkdownNode,
+    defs: &MdDefinitions,
+    out: &mut Vec<String>,
+) {
     match node {
         MarkdownNode::Image(image) if !image.url.trim().is_empty() => {
             out.push(image.url.clone());
+            return;
+        }
+        // 与插件同一口径:按定义表落到目标 URL(见 `markdown_image_from_node`)
+        MarkdownNode::ImageReference(image) => {
+            if let Some((url, _)) = defs.get(&image.identifier)
+                && !url.trim().is_empty()
+            {
+                out.push(url.to_string());
+            }
             return;
         }
         MarkdownNode::Html(html) => {
@@ -1067,7 +1183,7 @@ fn collect_markdown_image_urls_in_node(node: &MarkdownNode, out: &mut Vec<String
     }
     if let Some(children) = node.children() {
         for child in children {
-            collect_markdown_image_urls_in_node(child, out);
+            collect_markdown_image_urls_in_node(child, defs, out);
         }
     }
 }

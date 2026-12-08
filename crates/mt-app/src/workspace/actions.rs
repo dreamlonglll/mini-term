@@ -96,6 +96,12 @@ impl Workspace {
         });
     }
 
+    /// Ctrl+1…9:切到当前组的第 N 个 tab。
+    ///
+    /// **让路就放行**(`propagate`),理由与 [`Self::focus_adjacent`] 相同:gpui 先派发
+    /// action、处理器没放行就吞掉按键。覆盖物压着时这组键得原样落到焦点所在处 ——
+    /// 图片放大浮层([`crate::image_lightbox`])拿 Ctrl+1 做「原始大小」,吞掉就废了;
+    /// 不在终端页 / 没有目标 pane 时同理。
     pub(super) fn on_select_pane(
         &mut self,
         action: &SelectPane,
@@ -103,9 +109,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if yields_to_overlay(window, cx) || !self.terminal_page_active(cx) {
+            cx.propagate();
             return;
         }
         let Some((project_id, pane_id)) = self.target_pane(cx) else {
+            cx.propagate();
             return;
         };
         let index = action.0;

@@ -394,6 +394,17 @@ mod markdown_image_lightbox {
                 "<p align=\"center\"><img src=\"shot.png\" width=\"64\" height=\"40\" alt=\"Logo\"></p>\n",
                 "md-blk-img-0-0",
             ),
+            // 有引用就整篇交给一个 TextView,定义表从插件收到的全文里取
+            (
+                "引用式图片",
+                "![引用式][shot]\n\n[shot]: shot.png\n",
+                "md-blk-img-0-0",
+            ),
+            (
+                "行内引用式图片",
+                "说明文字 ![行内][Shot] 后续\n\n[shot]: shot.png\n",
+                "md-inline-img-13-0",
+            ),
         ];
         for (name, md, elem_id) in cases {
             let doc = write_test_doc(md);
@@ -413,6 +424,41 @@ mod markdown_image_lightbox {
                 "{name}: 按 Esc 应关闭浮层"
             );
         }
+    }
+
+    /// 浮层快捷键:`=` 放大、Ctrl+1 原始大小、`0` 回适应窗口。真窗口里 Ctrl+1 还要
+    /// Workspace 的 `selectPaneN` 让路放行(`Workspace::on_select_pane`),这里没有
+    /// Workspace,只钉住浮层自己认这组键。
+    #[gpui::test]
+    fn 浮层快捷键_ctrl_1_回原始大小(cx: &mut TestAppContext) {
+        let doc = write_test_doc("![主界面](shot.png)\n");
+        let (viewer, vcx) = open_viewer(cx, &doc);
+        let img_bounds = wait_bounds(vcx, "file-viewer-md-img-0-0").expect("图片应渲染");
+        vcx.simulate_click(img_bounds.center(), Modifiers::default());
+        pump(vcx);
+        let zoom_of = |vcx: &mut VisualTestContext| {
+            viewer.read_with(vcx, |v, cx| {
+                let lb = v.lightbox.as_ref().expect("浮层开着").read(cx);
+                (lb.current_zoom(), lb.is_fitted())
+            })
+        };
+        let (fit_zoom, fitted) = zoom_of(vcx);
+        assert!(fitted);
+
+        vcx.simulate_keystrokes("=");
+        pump(vcx);
+        let (zoomed, fitted) = zoom_of(vcx);
+        assert!(!fitted && zoomed > fit_zoom + 0.1, "= 应放大: {zoomed}");
+
+        vcx.simulate_keystrokes("ctrl-1");
+        pump(vcx);
+        let (actual, fitted) = zoom_of(vcx);
+        assert!(!fitted && (actual - 1.0).abs() < 1e-3, "Ctrl+1 应回 100%: {actual}");
+
+        vcx.simulate_keystrokes("0");
+        pump(vcx);
+        let (back, fitted) = zoom_of(vcx);
+        assert!(fitted && (back - fit_zoom).abs() < 1e-3, "0 应回适应窗口: {back}");
     }
 
     #[gpui::test]
