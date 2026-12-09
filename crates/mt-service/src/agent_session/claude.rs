@@ -55,12 +55,15 @@ pub struct ClaudeInitResult {
 }
 
 impl ClaudeSessionProcess {
+    /// `resume_at`：只续到这条 assistant transcript 条目为止（`--resume-session-at`，需配合
+    /// `--resume`；「回到此处」用，总是同时 `--fork-session`，原会话不被改写）。
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_and_initialize(
         binary_override: Option<&Path>,
         cwd: &Path,
         resume_session_id: Option<&str>,
         fork_session: bool,
+        resume_at: Option<&str>,
         model: Option<&str>,
         effort: Option<&str>,
         permission_mode: PermissionMode,
@@ -81,13 +84,7 @@ impl ClaudeSessionProcess {
             "stdio".to_string(),
             "--forward-subagent-text".to_string(),
         ];
-        if let Some(sid) = resume_session_id.filter(|s| !s.is_empty()) {
-            args.push("--resume".to_string());
-            args.push(sid.to_string());
-            if fork_session {
-                args.push("--fork-session".to_string());
-            }
-        }
+        args.extend(claude_resume_args(resume_session_id, fork_session, resume_at));
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             args.push("--model".to_string());
             args.push(m.to_string());
@@ -610,6 +607,11 @@ impl ClaudeSessionProcess {
                     .get("parent_tool_use_id")
                     .and_then(Value::as_str)
                     .map(String::from);
+                if parent_id.is_none()
+                    && let Some(uuid) = msg.get("uuid").and_then(Value::as_str).filter(|u| !u.is_empty())
+                {
+                    stream_state.last_main_assistant_uuid = Some(uuid.to_string());
+                }
                 if let Some(usage) = msg.get("message").and_then(|m| m.get("usage")) {
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
@@ -766,6 +768,10 @@ impl ClaudeSessionProcess {
                     });
                 }
 
+                // 先把本回合的截断锚点落到回合上，再收尾（「回到此处」靠它 `--resume-session-at`）
+                if let Some(anchor) = stream_state.last_main_assistant_uuid.take() {
+                    let _ = tx.send(DriverEvent::TurnAnchor { anchor });
+                }
                 stream_state.reset_for_next_turn();
                 let _ = tx.send(DriverEvent::TurnCompleted {
                     outcome,
@@ -779,6 +785,28 @@ impl ClaudeSessionProcess {
     }
 }
 
+/// 续接相关的启动参数。`resume_at` 只在有 `--resume` 时生效，且总是带上 `--fork-session`：
+/// 截断式续接不能改写原会话的 transcript。
+fn claude_resume_args(
+    resume_session_id: Option<&str>,
+    fork_session: bool,
+    resume_at: Option<&str>,
+) -> Vec<String> {
+    let Some(sid) = resume_session_id.filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let resume_at = resume_at.filter(|s| !s.is_empty());
+    let mut args = vec!["--resume".to_string(), sid.to_string()];
+    if fork_session || resume_at.is_some() {
+        args.push("--fork-session".to_string());
+    }
+    if let Some(at) = resume_at {
+        args.push("--resume-session-at".to_string());
+        args.push(at.to_string());
+    }
+    args
+}
+
 /// 跟踪单个 Claude 回合内的 `stream_event` 内容块序号与文本/思考 ID 对账。
 #[derive(Default)]
 struct ClaudeStreamParser {
@@ -788,6 +816,8 @@ struct ClaudeStreamParser {
     last_text_id: Option<String>,
     last_thinking_id: Option<String>,
     saw_user_interrupt: bool,
+    /// 本回合最后一条主线（非子代理）assistant transcript 条目的 `uuid`。
+    last_main_assistant_uuid: Option<String>,
 }
 
 impl ClaudeStreamParser {
@@ -816,6 +846,7 @@ impl ClaudeStreamParser {
         self.last_text_id = None;
         self.last_thinking_id = None;
         self.saw_user_interrupt = false;
+        self.last_main_assistant_uuid = None;
     }
 
     fn on_stream_event(
@@ -1477,6 +1508,21 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_args_truncating_resume_always_forks() {
+        assert!(claude_resume_args(None, true, Some("u-1")).is_empty());
+        assert_eq!(claude_resume_args(Some("s-1"), false, None), ["--resume", "s-1"]);
+        assert_eq!(
+            claude_resume_args(Some("s-1"), true, None),
+            ["--resume", "s-1", "--fork-session"]
+        );
+        assert_eq!(
+            claude_resume_args(Some("s-1"), false, Some("u-9")),
+            ["--resume", "s-1", "--fork-session", "--resume-session-at", "u-9"]
+        );
+        assert_eq!(claude_resume_args(Some("s-1"), false, Some("")), ["--resume", "s-1"]);
+    }
 
     #[test]
     fn build_claude_user_content_expands_leading_and_inline_skills() {

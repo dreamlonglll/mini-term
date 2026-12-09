@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2358;
+pub const ZH_ENTRY_COUNT: usize = 2359;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2358;
+pub const EN_ENTRY_COUNT: usize = 2359;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -162,6 +162,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("rewindFailed", "回滚失败：{err}"),
     ("rewindHereDesc", "将丢弃此消息及之后的全部对话，并将原文回填到输入框。"),
     ("rewindHereDone", "已回到所选消息并将原文填回输入框"),
+    ("rewindHereDoneContextReset", "已回到所选消息。该会话无法从这里续接 agent 上下文，下一条消息会开启新的上下文：agent 不会记得上面保留的对话"),
     ("rewindHereOk", "确认回退"),
     ("rewindHereTitle", "回到此处？"),
     ("rewindNoCheckpointHint", "该回合未记录工作区快照，仅回退对话"),
@@ -386,6 +387,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("rewindFailed", "Rewind failed: {err}"),
     ("rewindHereDesc", "Discard this message and everything after it, and restore the prompt to the input box."),
     ("rewindHereDone", "Rewound to selected message and restored prompt"),
+    ("rewindHereDoneContextReset", "Rewound to selected message. This session can't resume the agent's context from here, so your next message starts a fresh context: the agent won't remember the conversation kept above"),
     ("rewindHereOk", "Rewind"),
     ("rewindHereTitle", "Rewind to here?"),
     ("rewindNoCheckpointHint", "No workspace checkpoint recorded for this turn; conversation only"),

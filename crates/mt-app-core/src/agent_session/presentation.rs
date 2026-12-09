@@ -658,6 +658,7 @@ mod tests {
                 }],
                 turn_diff: None,
                 cost_usd: None,
+                cli_anchor: None,
             },
             AgentTurn {
                 id: "t2".into(),
@@ -700,6 +701,7 @@ mod tests {
                 ],
                 turn_diff: None,
                 cost_usd: None,
+                cli_anchor: None,
             },
         ];
         assert_eq!(collect_edit_touched_paths(&turns, 2), vec!["new.rs"]);

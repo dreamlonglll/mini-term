@@ -256,7 +256,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             skills,
         } => {
             if let Some(sid) = cli_session_id.filter(|s| !s.is_empty()) {
-                state.cli_session_id = Some(sid);
+                adopt_cli_session_id(state, sid);
             }
             if let Some(m) = model.filter(|s| !s.is_empty()) {
                 state.model = Some(m);
@@ -355,7 +355,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             cli_session_id,
             turns,
         } => {
-            state.cli_session_id = Some(cli_session_id);
+            adopt_cli_session_id(state, cli_session_id);
             if !turns.is_empty() {
                 let pending_optimistic = state
                     .turns
@@ -366,8 +366,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     .cloned();
                 let historical_len =
                     state.turns.len().saturating_sub(usize::from(pending_optimistic.is_some()));
-                // 仅在本地还没有回合或历史更长时替换，避免覆盖更新的内存态
-                if historical_len <= turns.len() {
+                if should_adopt_driver_history(state, historical_len, turns.len()) {
                     state.turns = turns;
                     if let Some(mut opt) = pending_optimistic {
                         opt.seq = state.turns.last().map(|t| t.seq + 1).unwrap_or(1);
@@ -385,6 +384,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             effects.content_changed = true;
             effects.persist_delta.thread_meta = true;
             effects.persist_delta.flush_immediately = true;
+        }
+        DriverEvent::TurnAnchor { anchor } => {
+            if let Some(last) = state.turns.last_mut()
+                && last.cli_anchor.as_deref() != Some(anchor.as_str())
+            {
+                last.cli_anchor = Some(anchor);
+                effects.persist_delta.mark_turn(last.seq);
+            }
         }
         DriverEvent::TurnStarted {
             turn_id,
@@ -467,6 +474,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     items,
                     turn_diff: None,
                     cost_usd: None,
+                    cli_anchor: None,
                 });
                 effects.persist_delta.mark_turn(seq);
                 if has_user {
@@ -1257,6 +1265,7 @@ fn ensure_active_turn(state: &mut AgentThreadState) -> (&mut AgentTurn, bool) {
             items: Vec::new(),
             turn_diff: None,
             cost_usd: None,
+            cli_anchor: None,
         });
         created = true;
     }
@@ -1272,6 +1281,46 @@ fn find_item_mut<'a>(
         .enumerate()
         .rev()
         .find(|(_, it)| it.id() == item_id)
+}
+
+/// 记下驱动回报的 CLI 会话 id。换成了一个**不同**的 id，说明「回到此处」留下的续接意图
+/// （fork 出新会话 / 开新上下文）已经兑现，清掉它。
+///
+/// 不在连接成功那一刻清：Claude 的 fork 要等第一条消息才产生新会话 id（`system/init`），
+/// 在那之前关掉应用的话，下次启动必须重新 fork，而不是接回含被丢弃回合的旧会话。
+fn adopt_cli_session_id(state: &mut AgentThreadState, sid: String) {
+    if state.cli_session_id.as_deref() != Some(sid.as_str()) {
+        state.pending_rewind = None;
+    }
+    state.cli_session_id = Some(sid);
+}
+
+/// 本地回合的 id 前缀：续接外部历史时由本机历史阅读器回放出的首屏占位回合（只有用户与助手正文）。
+pub const PREVIEW_TURN_ID_PREFIX: &str = "hist-";
+
+/// 驱动回推的历史（Codex `thread/resume` / `thread/fork`）要不要整段顶替本地回合。
+///
+/// 本地回合来自 `agent_sessions.db`，带完整的工具输出；驱动历史是有损的（Codex 官方说明不保存
+/// 命令执行等条目）。所以只有本地确实缺东西时才顶替：
+/// - 内存里还有没载入的更早历史（`has_older_turns`）时，内存回合数说明不了什么，一律不顶替——
+///   否则整段替换会把库里没载入的那部分历史连同富信息一起删掉；
+/// - 本地只有首屏占位回合时顶替（驱动历史至少不比占位更差）；
+/// - 否则只在驱动历史严格更长时顶替（例如该会话在终端里接着跑过几轮）。
+fn should_adopt_driver_history(
+    state: &AgentThreadState,
+    local_historical_len: usize,
+    driver_len: usize,
+) -> bool {
+    if state.has_older_turns {
+        return false;
+    }
+    let local_is_preview_only = local_historical_len > 0
+        && state
+            .turns
+            .iter()
+            .take(local_historical_len)
+            .all(|t| t.id.starts_with(PREVIEW_TURN_ID_PREFIX));
+    local_is_preview_only || local_historical_len < driver_len
 }
 
 fn first_user_title(turns: &[AgentTurn]) -> Option<String> {
@@ -1475,6 +1524,103 @@ mod tests {
             None,
             1000,
         )
+    }
+
+    fn plain_turn(id: &str, seq: u64) -> AgentTurn {
+        AgentTurn {
+            id: id.into(),
+            seq,
+            status: TurnStatus::Completed,
+            items: vec![TimelineItem::AssistantText {
+                id: format!("a-{seq}"),
+                markdown: format!("local rich turn {seq}"),
+                finished: true,
+            }],
+            ..AgentTurn::default()
+        }
+    }
+
+    fn history_loaded(turns: Vec<AgentTurn>) -> DriverEvent {
+        DriverEvent::HistoryLoaded {
+            cli_session_id: "thr-1".into(),
+            turns,
+        }
+    }
+
+    /// 本地库里还有没载入内存的更早历史时，驱动回推的（有损）历史一律不顶替本地回合，
+    /// 也不能要求整段重写——那会把没载入的更早历史从库里删掉。
+    #[test]
+    fn driver_history_never_replaces_paged_local_turns() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        st.turns = vec![plain_turn("t-40", 40), plain_turn("t-41", 41)];
+        st.has_older_turns = true;
+        let remote: Vec<_> = (1..=41).map(|s| plain_turn(&format!("t-{s}"), s)).collect();
+        let fx = reduce_event(&mut st, history_loaded(remote));
+        assert_eq!(st.turns.len(), 2);
+        assert_eq!(st.turns[0].seq, 40);
+        assert!(!fx.persist_delta.replace_all_turns);
+        assert_eq!(st.cli_session_id.as_deref(), Some("thr-1"));
+    }
+
+    /// 全部在内存时：本地回合不比驱动少就保留本地（富信息），驱动历史严格更长才顶替。
+    #[test]
+    fn driver_history_replaces_only_when_strictly_longer_or_local_is_preview() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        st.turns = vec![plain_turn("t-1", 1), plain_turn("t-2", 2)];
+        let remote = vec![plain_turn("t-1", 1), plain_turn("t-2", 2)];
+        let fx = reduce_event(&mut st, history_loaded(remote));
+        assert!(!fx.persist_delta.replace_all_turns, "等长时保留本地富信息");
+        assert_eq!(st.turns[0].items.len(), 1);
+
+        let remote = (1..=3).map(|s| plain_turn(&format!("t-{s}"), s)).collect();
+        let fx = reduce_event(&mut st, history_loaded(remote));
+        assert!(fx.persist_delta.replace_all_turns);
+        assert_eq!(st.turns.len(), 3);
+
+        // 首屏占位回合（hist-*）总是让位给驱动历史
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        st.turns = vec![plain_turn("hist-1", 1), plain_turn("hist-2", 2)];
+        let remote = vec![plain_turn("t-1", 1), plain_turn("t-2", 2)];
+        let fx = reduce_event(&mut st, history_loaded(remote));
+        assert!(fx.persist_delta.replace_all_turns);
+        assert_eq!(st.turns[1].id, "t-2");
+    }
+
+    #[test]
+    fn turn_anchor_lands_on_last_turn_and_is_persisted() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        st.turns = vec![plain_turn("optimistic-1", 1), plain_turn("optimistic-2", 2)];
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::TurnAnchor {
+                anchor: "uuid-2".into(),
+            },
+        );
+        assert_eq!(st.turns[1].cli_anchor.as_deref(), Some("uuid-2"));
+        assert_eq!(st.turns[0].cli_anchor, None);
+        assert_eq!(fx.persist_delta.dirty_turns, vec![2]);
+        // 同值重复不再标脏
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::TurnAnchor {
+                anchor: "uuid-2".into(),
+            },
+        );
+        assert!(fx.persist_delta.dirty_turns.is_empty());
+    }
+
+    #[test]
+    fn fork_anchor_per_driver() {
+        let mut t = plain_turn("turn-abc", 3);
+        assert_eq!(t.fork_anchor(AgentDriverKind::CodexAppServer), Some("turn-abc"));
+        assert_eq!(t.fork_anchor(AgentDriverKind::ClaudeStream), None);
+        t.cli_anchor = Some("uuid-3".into());
+        assert_eq!(t.fork_anchor(AgentDriverKind::ClaudeStream), Some("uuid-3"));
+        assert_eq!(t.fork_anchor(AgentDriverKind::AgyAcp), None);
+        for placeholder in ["optimistic-3", "hist-3", ""] {
+            t.id = placeholder.into();
+            assert_eq!(t.fork_anchor(AgentDriverKind::CodexAppServer), None);
+        }
     }
 
     #[test]
@@ -1935,6 +2081,7 @@ mod tests {
                 }],
                 turn_diff: None,
                 cost_usd: None,
+                cli_anchor: None,
             });
         }
         reduce_event(

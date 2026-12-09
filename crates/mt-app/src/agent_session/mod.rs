@@ -1080,6 +1080,9 @@ impl AgentSessionView {
     }
 
     /// 执行「回到此处」：截断对话、可选安全回滚文件、把原文与附件回填主输入框。
+    ///
+    /// 回滚文件要跑 git（快照差异 + 检出，大仓库可能好几秒），整段丢到后台线程，不卡 GUI 主线程
+    /// （`docs/gpui-migration-progress.md`：mt-project 的阻塞调用由 mt-app 自己丢 background executor）。
     pub(super) fn execute_rewind_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dlg) = self.rewind_dialog.take() else {
             return;
@@ -1088,41 +1091,53 @@ impl AgentSessionView {
             .snapshot(cx)
             .map(|s| (s.project_id, s.title))
             .unwrap_or_default();
-        let mgr = self.store.read(cx).agent_manager();
-        match mgr.rewind_to_turn(&self.id, dlg.turn_seq, dlg.has_checkpoint && dlg.restore_files) {
-            Ok(res) => {
-                self.attachments = res.restored_attachments;
-                self.reply_quote = res.restored_reply_to;
-                self.new_divider_after_key = None;
-                self.suppress_history_exit = true;
-                self.composer_input.update(cx, |inp, cx| {
-                    let end = res.restored_text.len();
-                    inp.set_value(res.restored_text, window, cx);
-                    inp.set_selected_range(end..end, cx);
-                });
-                self.suppress_history_exit = false;
-                self.schedule_draft_save(cx);
-                self.refresh_rows_now(cx);
-                self.focus_composer(window, cx);
-                toast::push_message(
-                    ToastKind::Info,
-                    pid,
-                    pname,
-                    t("agentSession", "rewindHereDone").to_string(),
-                    cx,
-                );
-            }
-            Err(err) => {
-                toast::push_message(
-                    ToastKind::Error,
-                    pid,
-                    pname,
-                    tr!("agentSession", "rewindFailed", err = format!("{err:#}")),
-                    cx,
-                );
-            }
-        }
+        let mgr = Arc::clone(&self.manager);
+        let sid = self.id.clone();
+        let restore_files = dlg.has_checkpoint && dlg.restore_files;
+        let bg = cx
+            .background_executor()
+            .spawn(async move { mgr.rewind_to_turn(&sid, dlg.turn_seq, restore_files) });
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok(res) => {
+                        this.attachments = res.restored_attachments;
+                        this.reply_quote = res.restored_reply_to;
+                        this.new_divider_after_key = None;
+                        this.suppress_history_exit = true;
+                        this.composer_input.update(cx, |inp, cx| {
+                            let end = res.restored_text.len();
+                            inp.set_value(res.restored_text, window, cx);
+                            inp.set_selected_range(end..end, cx);
+                        });
+                        this.suppress_history_exit = false;
+                        this.schedule_draft_save(cx);
+                        this.refresh_rows_now(cx);
+                        this.focus_composer(window, cx);
+                        // 驱动没法从截断点续接时，agent 会忘掉保留下来的对话：必须说清楚
+                        let msg = if res.context_reset {
+                            t("agentSession", "rewindHereDoneContextReset")
+                        } else {
+                            t("agentSession", "rewindHereDone")
+                        };
+                        toast::push_message(ToastKind::Info, pid, pname, msg.to_string(), cx);
+                    }
+                    Err(err) => {
+                        toast::push_message(
+                            ToastKind::Error,
+                            pid,
+                            pname,
+                            tr!("agentSession", "rewindFailed", err = format!("{err:#}")),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 打开面板内会话查找条（Ctrl+F / Cmd+F 或右键菜单「在聊天中查找」）。
@@ -3006,25 +3021,25 @@ impl AgentSessionView {
             cx.notify();
             return;
         }
-        let mgr = self.store.read(cx).agent_manager();
-        match mgr.turn_unified_diff(&self.id, turn_seq) {
-            Ok(patch) if !patch.trim().is_empty() => {
-                self.turn_diff_preview = Some((turn_seq, patch));
-            }
-            Ok(_) => {
-                self.turn_diff_preview = Some((
-                    turn_seq,
-                    t("agentSession", "emptyTurnDiff").to_string(),
-                ));
-            }
-            Err(err) => {
-                self.turn_diff_preview = Some((
-                    turn_seq,
-                    tr!("agentSession", "diffReadFailed", err = format!("{err:#}")),
-                ));
-            }
-        }
-        cx.notify();
+        // 比对 checkpoint 树要跑 git diff，放后台线程，算完再回主线程展示
+        let mgr = Arc::clone(&self.manager);
+        let sid = self.id.clone();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { mgr.turn_unified_diff(&sid, turn_seq) });
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                let text = match outcome {
+                    Ok(patch) if !patch.trim().is_empty() => patch,
+                    Ok(_) => t("agentSession", "emptyTurnDiff").to_string(),
+                    Err(err) => tr!("agentSession", "diffReadFailed", err = format!("{err:#}")),
+                };
+                this.turn_diff_preview = Some((turn_seq, text));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn confirm_rewind_turn(
@@ -3033,7 +3048,7 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mgr = self.store.read(cx).agent_manager();
+        let mgr = Arc::clone(&self.manager);
         let sid = self.id.clone();
         let (pid, pname) = self
             .snapshot(cx)
@@ -3050,25 +3065,28 @@ impl AgentSessionView {
         .ok_text(t("agentSession", "rewindConfirmOk"))
         .danger()
         .open(
-            move |_window, cx| match mgr.rewind_turn(&sid, turn_seq) {
-                Ok(_) => {
-                    toast::push_message(
-                        ToastKind::Info,
-                        pid.clone(),
-                        pname.clone(),
-                        t("agentSession", "rewindSuccess").to_string(),
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    toast::push_message(
-                        ToastKind::Error,
-                        pid.clone(),
-                        pname.clone(),
-                        tr!("agentSession", "rewindFailed", err = format!("{err:#}")),
-                        cx,
-                    );
-                }
+            move |_window, cx| {
+                // 回滚工作区文件要跑 git 检出，放后台线程，完成后再回主线程出 toast
+                let mgr = Arc::clone(&mgr);
+                let sid = sid.clone();
+                let (pid, pname) = (pid.clone(), pname.clone());
+                let bg = cx
+                    .background_executor()
+                    .spawn(async move { mgr.rewind_turn(&sid, turn_seq) });
+                cx.spawn(async move |cx| {
+                    let outcome = bg.await;
+                    cx.update(|cx| {
+                        let (kind, msg) = match outcome {
+                            Ok(_) => (ToastKind::Info, t("agentSession", "rewindSuccess").to_string()),
+                            Err(err) => (
+                                ToastKind::Error,
+                                tr!("agentSession", "rewindFailed", err = format!("{err:#}")),
+                            ),
+                        };
+                        toast::push_message(kind, pid, pname, msg, cx);
+                    });
+                })
+                .detach();
             },
             window,
             cx,
@@ -7260,6 +7278,10 @@ mod tests {
             view.update(cx, |v, cx| {
                 v.execute_rewind_here(window, cx);
             });
+        });
+        // 截断（可能带 git 回滚）在 background executor 上跑，结果再回主线程回填输入框
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
             let _ = window.draw(cx);
         });
         assert_eq!(mgr.snapshot(&created.id).unwrap().turns.len(), 1);

@@ -13,11 +13,12 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ComposerDraft, ComposerSubmission, DriverEvent, InteractionReply,
-    MessageAttachment, NoticeLevel, PendingInteraction, PermissionMode, ReplyQuote, SkillOption,
-    StatusChangeNotice, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
+    MessageAttachment, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode, ReplyQuote,
+    SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
     collect_edit_touched_paths, is_skill_reload_command, reconcile_interrupted_on_load,
     reduce_events_batch,
 };
+use mt_project::git::{CheckpointNamespace, CheckpointPhase};
 use parking_lot::RwLock;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -35,7 +36,16 @@ pub struct RewindResult {
     pub restored_attachments: Vec<MessageAttachment>,
     pub restored_reply_to: Option<ReplyQuote>,
     pub restored_files_count: usize,
+    /// 截断点之前还有回合，但驱动没法从截断点续接（Antigravity，或拿不到锚点），
+    /// 下一条消息会开全新上下文：agent 不记得保留下来的那些回合。UI 需明确提示。
+    pub context_reset: bool,
 }
+
+/// 「回到此处」时截断点之前的回合不在内存里（分页没载入）时，从库里补载的一页大小（视觉行预算）。
+const REWIND_BACKFILL_ROWS: usize = 200;
+
+/// 关页签时等待驱动中断当前回合的上限：超时也照常脱离 / 关闭，不卡住收尾任务。
+const CLOSE_INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// 各驱动的可执行路径覆写（生产默认 `None` 自动探测；单测/高级配置可指定路径）。
 #[derive(Clone, Debug, Default)]
@@ -96,6 +106,13 @@ struct PendingCheckpoint {
     skipped_large_files: Vec<String>,
 }
 
+/// 回滚工作区文件所需的全部信息：回到 `before_tree`，只动 `paths`，跳过 `skipped_large_files`。
+struct RollbackPlan {
+    before_tree: String,
+    paths: Vec<String>,
+    skipped_large_files: Vec<String>,
+}
+
 struct SessionSlot {
     state: RwLock<AgentThreadState>,
     /// 单调递增内容/结构版本号，供 UI 视图零拷贝判重跳过无关刷新（P0-1）。
@@ -147,6 +164,9 @@ pub struct AgentSessionManager {
     events_tx: mpsc::UnboundedSender<AgentManagerEvent>,
     events_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<AgentManagerEvent>>>,
     runtime: Handle,
+    /// 本实例的 checkpoint 引用命名空间（由数据目录派生）：同一仓库被装机版与 dev 隔离实例
+    /// 同时使用时，孤儿清扫只碰自己的引用。
+    checkpoint_ns: CheckpointNamespace,
 }
 
 impl AgentSessionManager {
@@ -154,26 +174,27 @@ impl AgentSessionManager {
     pub fn open(data_dir: &Path, binaries: DriverBinaryConfig) -> Arc<Self> {
         let db = Arc::new(AgentSessionDb::open_or_fallback(data_dir));
         let runtime = crate::terminal_session::runtime_handle();
-        Self::from_parts(db, binaries, runtime)
+        Self::from_parts(db, binaries, runtime, CheckpointNamespace::for_data_dir(data_dir))
     }
 
     /// 测试/只读入口：使用内存 SQLite 库并复跑在共享 tokio 运行时上（调用方无需依赖 `tokio`）。
     pub fn open_in_memory_shared(binaries: DriverBinaryConfig) -> Arc<Self> {
         let db = Arc::new(AgentSessionDb::open_in_memory().expect("in-memory sqlite"));
         let runtime = crate::terminal_session::runtime_handle();
-        Self::from_parts(db, binaries, runtime)
+        Self::from_parts(db, binaries, runtime, random_checkpoint_ns())
     }
 
     /// 无头测试入口：使用内存 SQLite 库与调用方提供的 tokio 运行时句柄。
     pub fn open_in_memory(binaries: DriverBinaryConfig, runtime: Handle) -> Result<Arc<Self>> {
         let db = Arc::new(AgentSessionDb::open_in_memory()?);
-        Ok(Self::from_parts(db, binaries, runtime))
+        Ok(Self::from_parts(db, binaries, runtime, random_checkpoint_ns()))
     }
 
     fn from_parts(
         db: Arc<AgentSessionDb>,
         binaries: DriverBinaryConfig,
         runtime: Handle,
+        checkpoint_ns: CheckpointNamespace,
     ) -> Arc<Self> {
         let persist = AgentPersistWriter::spawn(Arc::clone(&db));
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -190,9 +211,15 @@ impl AgentSessionManager {
             events_tx,
             events_rx: parking_lot::Mutex::new(Some(events_rx)),
             runtime,
+            checkpoint_ns,
         });
         mgr.restore_persisted_open_tabs();
         mgr
+    }
+
+    /// 本实例的 checkpoint 引用命名空间（供无头测试核对引用位置）。
+    pub fn checkpoint_namespace(&self) -> &CheckpointNamespace {
+        &self.checkpoint_ns
     }
 
     /// 阻塞等待所有排队中的 SQLite 持久化补丁落盘完成（供退出收尾与单测使用）。
@@ -261,13 +288,14 @@ impl AgentSessionManager {
         for sid in ids {
             self.refresh_skills(&sid);
         }
-        // P0-6：启动时后台扫一遍各工作区仓库中的孤儿 checkpoint 引用
+        // P0-6：启动时后台扫一遍各工作区仓库中本实例命名空间下的孤儿 checkpoint 引用
         if !cwds.is_empty() {
             let live_ids = self.db.list_all_thread_ids().unwrap_or(live_id_set);
+            let ns = self.checkpoint_ns.clone();
             self.runtime.spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
                     for cwd in cwds {
-                        let _ = mt_project::git::cleanup_orphan_checkpoints(&cwd, &live_ids);
+                        let _ = mt_project::git::cleanup_orphan_checkpoints(&cwd, &ns, &live_ids);
                     }
                 })
                 .await;
@@ -621,23 +649,35 @@ impl AgentSessionManager {
                 return None;
             }
             let cp_cwd = cwd.clone();
-            let cp_ref = format!(
-                "refs/miniterm/checkpoints/{}/turn-{next_seq}-before",
-                id.as_str()
-            );
-            let cp_ref_clone = cp_ref.clone();
-            tokio::task::spawn_blocking(move || {
-                mt_project::git::create_checkpoint_snapshot_detailed(&cp_cwd, &cp_ref_clone)
+            let ns = self.checkpoint_ns.clone();
+            let sid = id.as_str().to_string();
+            let snap = tokio::task::spawn_blocking(move || {
+                mt_project::git::create_checkpoint_snapshot(
+                    &cp_cwd,
+                    &ns,
+                    &sid,
+                    next_seq,
+                    CheckpointPhase::Before,
+                )
             })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|snap| PendingCheckpoint {
-                turn_seq: next_seq,
-                before_ref: cp_ref,
-                before_tree: snap.tree_oid,
-                skipped_large_files: snap.skipped_large_files,
-            })
+            .await;
+            match snap {
+                Ok(Ok(snap)) => Some(PendingCheckpoint {
+                    turn_seq: next_seq,
+                    before_ref: snap.ref_name,
+                    before_tree: snap.tree_oid,
+                    skipped_large_files: snap.skipped_large_files,
+                }),
+                // 不在 Git 仓库、变更过多等都会走到这里：本回合没有可回滚的 checkpoint，记一笔即可
+                Ok(Err(err)) => {
+                    tracing::debug!(session = %id, error = %err, "回合前 checkpoint 未拍成");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(session = %id, error = %err, "回合前 checkpoint 任务异常结束");
+                    None
+                }
+            }
         };
 
         let (connect_res, cp_opt) = tokio::join!(self.ensure_connected(id), cp_future);
@@ -1398,8 +1438,9 @@ impl AgentSessionManager {
         target_id: &AgentSessionId,
         target_cwd: &Path,
     ) -> Result<()> {
-        let target_root = mt_project::git::git_workdir_root(target_cwd)
-            .unwrap_or_else(|| std::fs::canonicalize(target_cwd).unwrap_or_else(|_| target_cwd.to_path_buf()));
+        let target_root = mt_project::git::git_workdir_root(target_cwd).unwrap_or_else(|| {
+            mt_core::path::canonicalize(target_cwd).unwrap_or_else(|_| target_cwd.to_path_buf())
+        });
         let sessions = self.sessions.read();
         for (other_id, other_slot) in sessions.iter() {
             if other_id == target_id {
@@ -1413,8 +1454,9 @@ impl AgentSessionManager {
             if !active {
                 continue;
             }
-            let other_root = mt_project::git::git_workdir_root(&ost.cwd)
-                .unwrap_or_else(|| std::fs::canonicalize(&ost.cwd).unwrap_or_else(|_| ost.cwd.clone()));
+            let other_root = mt_project::git::git_workdir_root(&ost.cwd).unwrap_or_else(|| {
+                mt_core::path::canonicalize(&ost.cwd).unwrap_or_else(|_| ost.cwd.clone())
+            });
             if other_root == target_root {
                 anyhow::bail!(
                     "同工作区存在正在运行的会话「{}」，为保护并发修改已拒绝文件回滚",
@@ -1425,7 +1467,7 @@ impl AgentSessionManager {
         Ok(())
     }
 
-    /// 回滚工作区至某回合执行前的隐式 Checkpoint（P0-6 安全路径：保护暂存区、大文件与无关新增文件）。
+    /// 回滚工作区至某回合执行前的隐式 Checkpoint（P0-6 安全路径：保护暂存区、大文件与范围外的文件）。
     pub fn rewind_turn(&self, id: &AgentSessionId, turn_seq: u64) -> Result<usize> {
         let slot = self
             .sessions
@@ -1433,49 +1475,29 @@ impl AgentSessionManager {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("会话不存在"))?;
-        let (cwd, before_tree, after_tree, touched, skipped) = {
+        let (cwd, tail_turns) = {
             let st = slot.state.read();
-            let turn = st
-                .turns
-                .iter()
-                .find(|t| t.seq == turn_seq)
-                .ok_or_else(|| anyhow!("回合不存在"))?;
-            let Some(TurnDiffRef::GitCheckpoint {
-                before_tree,
-                after_tree,
-                skipped_large_files,
-                ..
-            }) = &turn.turn_diff
-            else {
-                anyhow::bail!("该回合没有可回滚的 Git Checkpoint");
-            };
-            let touched = collect_edit_touched_paths(&st.turns, turn_seq);
-            (
-                st.cwd.clone(),
-                before_tree.clone(),
-                after_tree.clone(),
-                touched,
-                skipped_large_files.clone(),
-            )
+            (st.cwd.clone(), turns_from(&st.turns, turn_seq))
         };
         self.ensure_no_concurrent_active_session_in_same_repo(id, &cwd)?;
+        let plan = rollback_plan(&cwd, &tail_turns, turn_seq)?;
         mt_project::git::restore_checkpoint_safe(
             &cwd,
-            &before_tree,
-            after_tree.as_deref(),
-            if touched.is_empty() {
-                None
-            } else {
-                Some(touched.as_slice())
-            },
-            &skipped,
+            &plan.before_tree,
+            &plan.paths,
+            &plan.skipped_large_files,
         )
     }
 
     /// §5.2「回到此处（Rewind）」：
     /// 1. 提取目标回合的用户消息原文与附件以便回填输入框；
-    /// 2. 可选按 P0-6 安全策略回滚工作区文件（检查同目录并发会话、不改暂存区、不覆盖大文件、仅删编辑触及的新增文件）；
-    /// 3. 截断目标回合及之后的全部对话，脱离旧底层进程（重开干净会话上下文）并立即落盘。
+    /// 2. 可选按 P0-6 安全策略回滚工作区文件（检查同目录并发会话、不改暂存区、不覆盖大文件、
+    ///    只动被丢弃各回合实际改过的路径）；
+    /// 3. 截断目标回合及之后的全部对话（库里只删这一段，更早的历史不动），脱离旧底层进程，
+    ///    并留下续接意图 [`PendingRewind`]：下次连接时从保留下来的最后一个回合 fork 出新的 CLI 会话，
+    ///    agent 的上下文与界面上保留的对话一致；驱动做不到时开新上下文并经 `context_reset` 告知 UI。
+    ///
+    /// 含同步 git 操作，调用方（GUI）须放到后台线程执行。
     pub fn rewind_to_turn(
         self: &Arc<Self>,
         id: &AgentSessionId,
@@ -1489,7 +1511,7 @@ impl AgentSessionManager {
             .cloned()
             .ok_or_else(|| anyhow!("会话不存在"))?;
 
-        let (cwd, restored_text, restored_attachments, restored_reply_to, checkpoint_opt, touched) = {
+        let (cwd, driver, restored_text, restored_attachments, restored_reply_to, tail_turns, kept_last, has_older) = {
             let st = slot.state.read();
             if matches!(st.status, AgentRunStatus::Working | AgentRunStatus::Stopping) {
                 anyhow::bail!("请先停止当前正在运行的回合再执行回退");
@@ -1512,86 +1534,71 @@ impl AgentSessionManager {
                     _ => None,
                 })
                 .unwrap_or_default();
-            let cp = match &turn.turn_diff {
-                Some(TurnDiffRef::GitCheckpoint {
-                    before_tree,
-                    after_tree,
-                    skipped_large_files,
-                    ..
-                }) => Some((
-                    before_tree.clone(),
-                    after_tree.clone(),
-                    skipped_large_files.clone(),
-                )),
-                _ => None,
-            };
-            let touched = collect_edit_touched_paths(&st.turns, turn_seq);
-            (st.cwd.clone(), text, attachments, reply_to, cp, touched)
+            let kept_last = st.turns.iter().rev().find(|t| t.seq < turn_seq).cloned();
+            (
+                st.cwd.clone(),
+                st.driver,
+                text,
+                attachments,
+                reply_to,
+                turns_from(&st.turns, turn_seq),
+                kept_last,
+                st.has_older_turns,
+            )
         };
+
+        // 截断点之前的回合一个都没载入内存（分页）时，从库里补载截断点前的一页：既要拿到续接锚点，
+        // 也要让内存里留有回合——否则下一回合会从 seq 1 重新编号，覆盖库里的旧回合。
+        let backfill = if kept_last.is_none() && has_older {
+            Some(self.db.load_turns_page(id, Some(turn_seq), REWIND_BACKFILL_ROWS)?)
+        } else {
+            None
+        };
+        let kept_last = kept_last.or_else(|| backfill.as_ref().and_then(|p| p.turns.last().cloned()));
 
         let mut restored_files_count = 0usize;
         if restore_files {
             self.ensure_no_concurrent_active_session_in_same_repo(id, &cwd)?;
-            let Some((before_tree, after_tree, skipped)) = checkpoint_opt else {
-                anyhow::bail!("该回合没有可回滚的工作区 Checkpoint 快照");
-            };
+            let plan = rollback_plan(&cwd, &tail_turns, turn_seq)?;
             restored_files_count = mt_project::git::restore_checkpoint_safe(
                 &cwd,
-                &before_tree,
-                after_tree.as_deref(),
-                if touched.is_empty() {
-                    None
-                } else {
-                    Some(touched.as_slice())
-                },
-                &skipped,
+                &plan.before_tree,
+                &plan.paths,
+                &plan.skipped_large_files,
             )?;
         }
 
-        // 截断时间线、重置交互与队列，并把驱动会话设为 Detached 以便下次发送从截断点干净重连
-        let (project_id, full_patch) = {
+        let pending = PendingRewind::after_truncation(driver, kept_last.as_ref());
+        let context_reset = pending.loses_kept_context(kept_last.is_some());
+
+        // 截断时间线、重置交互与队列，把驱动会话设为 Detached，下次发送按续接意图重新连接
+        let (project_id, patch) = {
             let mut st = slot.state.write();
             st.turns.retain(|t| t.seq < turn_seq);
+            if st.turns.is_empty()
+                && let Some(page) = backfill
+            {
+                st.turns = page.turns;
+                st.has_older_turns = page.has_more;
+            }
             st.pending_interactions.clear();
             st.queued_prompts.clear();
             st.queue_paused = false;
             st.rate_limit_banner = None;
             st.last_error = None;
             st.status = AgentRunStatus::Detached;
-            // 截断后底层旧 CLI 会话仍保留被丢弃的上下文，清空 cli_session_id 使下轮干净开启新上下文
-            st.cli_session_id = None;
+            st.pending_rewind = Some(pending);
             st.updated_at_ms = chrono::Utc::now().timestamp_millis();
             slot.bump_revision();
             let patch = (!slot.ephemeral)
-                .then(|| ThreadWritePatch::full_snapshot(&st, true, slot.tab_order));
+                .then(|| ThreadWritePatch::truncate_from(&st, turn_seq, true, slot.tab_order));
             (st.project_id.clone(), patch)
         };
         *slot.active_checkpoint.write() = None;
 
-        // 脱离并关闭旧底层进程句柄
-        if let Some(abort) = slot.pump_abort.lock().take() {
-            abort.abort();
-        }
-        let slot_detach = Arc::clone(&slot);
-        let codex_pool = Arc::clone(&self.codex_pool);
-        let agy_pool = Arc::clone(&self.agy_pool);
-        self.runtime.spawn(async move {
-            let mut guard = slot_detach.driver_handle.lock().await;
-            match std::mem::replace(&mut *guard, ActiveDriverHandle::None) {
-                ActiveDriverHandle::Codex { thread_id } => {
-                    codex_pool.detach_thread(&thread_id).await;
-                }
-                ActiveDriverHandle::Claude(proc_arc) => {
-                    proc_arc.shutdown().await;
-                }
-                ActiveDriverHandle::Agy { session_id } => {
-                    agy_pool.detach_session(&session_id).await;
-                }
-                ActiveDriverHandle::None => {}
-            }
-        });
+        self.spawn_detach_driver(Arc::clone(&slot), false);
 
-        if let Some(patch) = full_patch {
+        if let Some(patch) = patch {
             self.persist.enqueue(patch, true);
         }
         self.emit_structural(id, &project_id, None);
@@ -1601,6 +1608,7 @@ impl AgentSessionManager {
             restored_attachments,
             restored_reply_to,
             restored_files_count,
+            context_reset,
         })
     }
 
@@ -1642,27 +1650,101 @@ impl AgentSessionManager {
         });
     }
 
-    /// 关闭一个 GUI 会话页签（停止活动进程并标记 `is_open_tab = false`，历史快照保留）。
+    /// 关闭一个 GUI 会话页签（中止进行中的回合、停止活动进程并标记 `is_open_tab = false`，历史快照保留）。
+    ///
+    /// 回合还在跑（或卡在审批 / 提问上）时先让驱动中断它：Codex / Antigravity 是共享进程，
+    /// 只退订不中断的话回合会在后台继续改文件；Claude 只关 stdin 也会先把当前回合跑完。
     pub fn close_tab(self: &Arc<Self>, id: &AgentSessionId) {
         let removed = self.sessions.write().remove(id);
         self.persist.set_tab_open(id.clone(), false);
         let Some(slot) = removed else {
             return;
         };
-        let (project_id, cwd) = {
+        let (project_id, cwd, busy) = {
             let st = slot.state.read();
-            (st.project_id.clone(), st.cwd.clone())
+            let busy = matches!(
+                st.status,
+                AgentRunStatus::Working | AgentRunStatus::Stopping | AgentRunStatus::Connecting
+            ) || st.needs_attention();
+            (st.project_id.clone(), st.cwd.clone(), busy)
         };
-        let is_ephemeral = slot.ephemeral;
-        let sid_str = id.as_str().to_string();
+        let cleanup = (!slot.ephemeral).then(|| (cwd, id.as_str().to_string()));
+        let detach = self.detach_driver(slot, busy);
+        let ns = self.checkpoint_ns.clone();
+        self.runtime.spawn(async move {
+            detach.await;
+            if let Some((cwd, sid)) = cleanup {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = mt_project::git::cleanup_session_checkpoints(&cwd, &ns, &sid);
+                })
+                .await;
+            }
+        });
+        self.emit_structural(id, &project_id, None);
+    }
+
+    /// 在后台脱离并关闭会话的底层驱动句柄。
+    fn spawn_detach_driver(&self, slot: Arc<SessionSlot>, interrupt_first: bool) {
+        let fut = self.detach_driver(slot, interrupt_first);
+        self.runtime.spawn(fut);
+    }
+
+    /// 脱离并关闭会话的底层驱动句柄：Codex 退订线程、Antigravity 关闭会话、Claude 关闭进程。
+    /// `interrupt_first`：先让驱动中断进行中的回合（最多等 [`CLOSE_INTERRUPT_TIMEOUT`]）。
+    fn detach_driver(
+        &self,
+        slot: Arc<SessionSlot>,
+        interrupt_first: bool,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         if let Some(abort) = slot.pump_abort.lock().take() {
             abort.abort();
         }
+        // 能当场拿到锁就当场摘下句柄：后台收尾任务晚于下一次 `ensure_connected` 执行时，
+        // 既不能让新连接误用旧进程（跳过「回到此处」的 fork），也不能反过来把新装上的句柄关掉。
+        let taken = slot
+            .driver_handle
+            .try_lock()
+            .ok()
+            .map(|mut guard| std::mem::replace(&mut *guard, ActiveDriverHandle::None));
         let codex_pool = Arc::clone(&self.codex_pool);
         let agy_pool = Arc::clone(&self.agy_pool);
-        self.runtime.spawn(async move {
-            let mut guard = slot.driver_handle.lock().await;
-            match std::mem::replace(&mut *guard, ActiveDriverHandle::None) {
+        async move {
+            let (cwd, turn_id) = {
+                let st = slot.state.read();
+                (st.cwd.clone(), st.turns.last().map(|t| t.id.clone()))
+            };
+            let handle = match taken {
+                Some(handle) => handle,
+                None => {
+                    let mut guard = slot.driver_handle.lock().await;
+                    std::mem::replace(&mut *guard, ActiveDriverHandle::None)
+                }
+            };
+            if interrupt_first {
+                let interrupted = tokio::time::timeout(CLOSE_INTERRUPT_TIMEOUT, async {
+                    match &handle {
+                        ActiveDriverHandle::Codex { thread_id } => match turn_id
+                            .as_deref()
+                            .filter(|t| !t.starts_with("optimistic-"))
+                        {
+                            Some(tid) => codex_pool.interrupt_turn(&cwd, thread_id, tid).await,
+                            None => Ok(()),
+                        },
+                        ActiveDriverHandle::Claude(proc_arc) => proc_arc.interrupt().await,
+                        ActiveDriverHandle::Agy { session_id } => {
+                            agy_pool.cancel_turn(&cwd, session_id).await
+                        }
+                        ActiveDriverHandle::None => Ok(()),
+                    }
+                })
+                .await;
+                match interrupted {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => tracing::warn!(error = %err, "关闭页签时中断回合失败"),
+                    Err(_) => tracing::warn!("关闭页签时中断回合超时"),
+                }
+            }
+            match handle {
                 ActiveDriverHandle::Codex { thread_id } => {
                     codex_pool.detach_thread(&thread_id).await;
                 }
@@ -1674,15 +1756,7 @@ impl AgentSessionManager {
                 }
                 ActiveDriverHandle::None => {}
             }
-            drop(guard);
-            if !is_ephemeral {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = mt_project::git::cleanup_session_checkpoints(&cwd, &sid_str);
-                })
-                .await;
-            }
-        });
-        self.emit_structural(id, &project_id, None);
+        }
     }
 
     /// 项目被删除时一并回收其 GUI 会话与持久化行。
@@ -1745,7 +1819,7 @@ impl AgentSessionManager {
             _ => {}
         }
 
-        let (driver, cwd, resume_id, model, effort, mode) = {
+        let (driver, cwd, resume_id, model, effort, mode, pending_rewind) = {
             let st = slot.state.read();
             (
                 st.driver,
@@ -1754,13 +1828,24 @@ impl AgentSessionManager {
                 st.model.clone(),
                 st.reasoning_effort.clone(),
                 st.permission_mode,
+                st.pending_rewind.clone(),
             )
         };
-        let fork = {
+        let pending_fork = {
             let mut pf = slot.pending_fork.write();
             let v = *pf;
             *pf = false;
             v
+        };
+        // 「回到此处」留下的续接意图优先：fork 到截断点，或开全新上下文。
+        // 意图在拿到新的 CLI 会话 id 时才清掉（见 reducer 的 `adopt_cli_session_id`）。
+        let (resume_id, fork, fork_at) = match pending_rewind {
+            None => (resume_id, pending_fork, None),
+            Some(PendingRewind::Fresh) => (None, false, None),
+            Some(PendingRewind::Fork { anchor }) => match resume_id {
+                Some(rid) => (Some(rid), true, Some(anchor)),
+                None => (None, false, None),
+            },
         };
 
         self.apply_driver_event(id, DriverEvent::Connecting);
@@ -1787,119 +1872,165 @@ impl AgentSessionManager {
             old_abort.abort();
         }
 
+        let attached = self
+            .attach_driver(
+                driver,
+                slot.ephemeral,
+                &cwd,
+                resume_id.as_deref(),
+                fork,
+                fork_at.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+                mode,
+                drv_tx.clone(),
+            )
+            .await;
+        let (handle, post_events, fallback_notice) = match attached {
+            Ok((handle, events)) => (handle, events, None),
+            // 从截断点 fork 失败（锚点已失效、CLI 不支持等）：退回全新上下文，并在时间线里说清楚
+            Err(err) if fork_at.is_some() => {
+                tracing::warn!(session = %id, error = %format!("{err:#}"), "从截断点续接失败，改开新上下文");
+                let (handle, events) = self
+                    .attach_driver(
+                        driver,
+                        slot.ephemeral,
+                        &cwd,
+                        None,
+                        false,
+                        None,
+                        model.as_deref(),
+                        effort.as_deref(),
+                        mode,
+                        drv_tx.clone(),
+                    )
+                    .await?;
+                let notice = format!(
+                    "无法从「回到此处」的截断点续接 {} 会话（{err:#}），已改为开启新的上下文：agent 不记得此前的对话。",
+                    driver.label()
+                );
+                (handle, events, Some(notice))
+            }
+            Err(err) => return Err(err),
+        };
+        drop(drv_tx);
+        *handle_guard = handle;
+        drop(handle_guard);
+
+        for ev in post_events {
+            self.apply_driver_event(id, ev);
+        }
+        if let Some(text) = fallback_notice {
+            self.apply_driver_event(
+                id,
+                DriverEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text,
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    /// 按驱动种类连接底层会话，返回驱动句柄与连上后要归约的事件（历史回灌、`Initialized`）。
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_driver(
+        &self,
+        driver: AgentDriverKind,
+        ephemeral: bool,
+        cwd: &Path,
+        resume_id: Option<&str>,
+        fork: bool,
+        fork_at: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        mode: PermissionMode,
+        drv_tx: mpsc::UnboundedSender<DriverEvent>,
+    ) -> Result<(ActiveDriverHandle, Vec<DriverEvent>)> {
         match driver {
             AgentDriverKind::CodexAppServer => {
                 let res = self
                     .codex_pool
-                    .attach_thread(
-                        &cwd,
-                        resume_id.as_deref(),
-                        fork,
-                        model.as_deref(),
-                        mode,
-                        slot.ephemeral,
-                        drv_tx,
-                    )
+                    .attach_thread(cwd, resume_id, fork, fork_at, model, mode, ephemeral, drv_tx)
                     .await
                     .context("连接 Codex app-server 失败")?;
-
-                *handle_guard = ActiveDriverHandle::Codex {
-                    thread_id: res.thread_id.clone(),
-                };
-                drop(handle_guard);
-
+                let mut events = Vec::with_capacity(2);
                 if !res.history_turns.is_empty() {
-                    self.apply_driver_event(
-                        id,
-                        DriverEvent::HistoryLoaded {
-                            cli_session_id: res.thread_id.clone(),
-                            turns: res.history_turns,
-                        },
-                    );
+                    events.push(DriverEvent::HistoryLoaded {
+                        cli_session_id: res.thread_id.clone(),
+                        turns: res.history_turns,
+                    });
                 }
-                self.apply_driver_event(
-                    id,
-                    DriverEvent::Initialized {
-                        cli_session_id: Some(res.thread_id),
-                        model: res.model,
-                        effort: res.effort,
-                        permission_mode: res.permission_mode,
-                        models: res.models,
-                        efforts: Vec::new(),
-                        commands: res.commands,
-                        skills: res.skills,
+                events.push(DriverEvent::Initialized {
+                    cli_session_id: Some(res.thread_id.clone()),
+                    model: res.model,
+                    effort: res.effort,
+                    permission_mode: res.permission_mode,
+                    models: res.models,
+                    efforts: Vec::new(),
+                    commands: res.commands,
+                    skills: res.skills,
+                });
+                Ok((
+                    ActiveDriverHandle::Codex {
+                        thread_id: res.thread_id,
                     },
-                );
+                    events,
+                ))
             }
             AgentDriverKind::ClaudeStream => {
                 let claude_bin = self.binaries.read().claude_path.clone();
                 let res = ClaudeSessionProcess::spawn_and_initialize(
                     claude_bin.as_deref(),
-                    &cwd,
-                    resume_id.as_deref(),
+                    cwd,
+                    resume_id,
                     fork,
-                    model.as_deref(),
-                    effort.as_deref(),
+                    fork_at,
+                    model,
+                    effort,
                     mode,
                     drv_tx,
                 )
                 .await
                 .context("启动 Claude Code 失败")?;
-
-                *handle_guard = ActiveDriverHandle::Claude(res.process);
-                drop(handle_guard);
-
-                self.apply_driver_event(
-                    id,
-                    DriverEvent::Initialized {
-                        cli_session_id: resume_id,
-                        model: None,
-                        effort: None,
-                        permission_mode: res.permission_mode,
-                        models: res.models,
-                        efforts: Vec::new(),
-                        commands: res.commands,
-                        skills: res.skills,
-                    },
-                );
+                // fork 出的新会话 id 要等第一条消息的 `system/init` 才回报，这里先沿用续接源的 id
+                let events = vec![DriverEvent::Initialized {
+                    cli_session_id: resume_id.map(String::from),
+                    model: None,
+                    effort: None,
+                    permission_mode: res.permission_mode,
+                    models: res.models,
+                    efforts: Vec::new(),
+                    commands: res.commands,
+                    skills: res.skills,
+                }];
+                Ok((ActiveDriverHandle::Claude(res.process), events))
             }
             AgentDriverKind::AgyAcp => {
                 let res = self
                     .agy_pool
-                    .attach_session(
-                        &cwd,
-                        resume_id.as_deref(),
-                        fork,
-                        model.as_deref(),
-                        effort.as_deref(),
-                        mode,
-                        drv_tx,
-                    )
+                    .attach_session(cwd, resume_id, fork, model, effort, mode, drv_tx)
                     .await
                     .context("连接 Antigravity (agy acp) 失败")?;
-
-                *handle_guard = ActiveDriverHandle::Agy {
-                    session_id: res.session_id.clone(),
-                };
-                drop(handle_guard);
-
-                self.apply_driver_event(
-                    id,
-                    DriverEvent::Initialized {
-                        cli_session_id: Some(res.session_id),
-                        model: res.model,
-                        effort: res.effort,
-                        permission_mode: res.permission_mode,
-                        models: res.models,
-                        efforts: res.efforts,
-                        commands: res.commands,
-                        skills: res.skills,
+                let events = vec![DriverEvent::Initialized {
+                    cli_session_id: Some(res.session_id.clone()),
+                    model: res.model,
+                    effort: res.effort,
+                    permission_mode: res.permission_mode,
+                    models: res.models,
+                    efforts: res.efforts,
+                    commands: res.commands,
+                    skills: res.skills,
+                }];
+                Ok((
+                    ActiveDriverHandle::Agy {
+                        session_id: res.session_id,
                     },
-                );
+                    events,
+                ))
             }
         }
-
-        Ok(())
     }
 
     /// 批量归约驱动事件（供单会话事件泵与测试使用）：一次写锁合并全部相邻 delta 并增量入队写盘。
@@ -1948,60 +2079,70 @@ impl AgentSessionManager {
         }
 
         // 回合结束时补拍 after Git checkpoint（若本回合未由 Codex 原生提供 diff）
-        if is_turn_completed {
-            if let Some(cp) = slot.active_checkpoint.write().take() {
-                let cwd = slot.state.read().cwd.clone();
-                let mgr = Arc::clone(self);
-                let sid = id.clone();
-                self.runtime.spawn(async move {
-                    let after_ref = format!(
-                        "refs/miniterm/checkpoints/{}/turn-{}-after",
-                        sid.as_str(),
-                        cp.turn_seq
-                    );
-                    let after_ref_clone = after_ref.clone();
-                    let cwd_clone = cwd.clone();
-                    if let Ok(Ok(after_snap)) = tokio::task::spawn_blocking(move || {
-                        mt_project::git::create_checkpoint_snapshot_detailed(&cwd_clone, &after_ref_clone)
-                    })
-                    .await
-                    {
-                        if after_snap.tree_oid != cp.before_tree {
-                            let should_set = mgr
-                                .sessions
-                                .read()
-                                .get(&sid)
-                                .map(|s| {
-                                    s.state
-                                        .read()
-                                        .turns
-                                        .iter()
-                                        .find(|t| t.seq == cp.turn_seq)
-                                        .is_some_and(|t| t.turn_diff.is_none())
-                                })
-                                .unwrap_or(false);
-                            if should_set {
-                                let mut skipped = cp.skipped_large_files;
-                                skipped.extend(after_snap.skipped_large_files);
-                                skipped.sort();
-                                skipped.dedup();
-                                mgr.apply_driver_event(
-                                    &sid,
-                                    DriverEvent::TurnDiffUpdated {
-                                        diff: TurnDiffRef::GitCheckpoint {
-                                            before_ref: cp.before_ref,
-                                            after_ref: Some(after_ref),
-                                            before_tree: cp.before_tree,
-                                            after_tree: Some(after_snap.tree_oid),
-                                            skipped_large_files: skipped,
-                                        },
-                                    },
-                                );
-                            }
-                        }
+        if is_turn_completed && let Some(cp) = slot.active_checkpoint.write().take() {
+            let cwd = slot.state.read().cwd.clone();
+            let mgr = Arc::clone(self);
+            let sid = id.clone();
+            let ns = self.checkpoint_ns.clone();
+            self.runtime.spawn(async move {
+                let sid_str = sid.as_str().to_string();
+                let turn_seq = cp.turn_seq;
+                let after = tokio::task::spawn_blocking(move || {
+                    mt_project::git::create_checkpoint_snapshot(
+                        &cwd,
+                        &ns,
+                        &sid_str,
+                        turn_seq,
+                        CheckpointPhase::After,
+                    )
+                })
+                .await;
+                let after_snap = match after {
+                    Ok(Ok(snap)) => snap,
+                    Ok(Err(err)) => {
+                        tracing::warn!(session = %sid, error = %err, "回合后 checkpoint 未拍成，本回合不可回滚");
+                        return;
                     }
-                });
-            }
+                    Err(err) => {
+                        tracing::warn!(session = %sid, error = %err, "回合后 checkpoint 任务异常结束");
+                        return;
+                    }
+                };
+                if after_snap.tree_oid == cp.before_tree {
+                    return;
+                }
+                let should_set = mgr
+                    .sessions
+                    .read()
+                    .get(&sid)
+                    .map(|s| {
+                        s.state
+                            .read()
+                            .turns
+                            .iter()
+                            .find(|t| t.seq == cp.turn_seq)
+                            .is_some_and(|t| t.turn_diff.is_none())
+                    })
+                    .unwrap_or(false);
+                if should_set {
+                    let mut skipped = cp.skipped_large_files;
+                    skipped.extend(after_snap.skipped_large_files);
+                    skipped.sort();
+                    skipped.dedup();
+                    mgr.apply_driver_event(
+                        &sid,
+                        DriverEvent::TurnDiffUpdated {
+                            diff: TurnDiffRef::GitCheckpoint {
+                                before_ref: cp.before_ref,
+                                after_ref: Some(after_snap.ref_name),
+                                before_tree: cp.before_tree,
+                                after_tree: Some(after_snap.tree_oid),
+                                skipped_large_files: skipped,
+                            },
+                        },
+                    );
+                }
+            });
         }
 
         if is_process_exited {
@@ -2066,6 +2207,64 @@ impl AgentSessionManager {
     }
 }
 
+/// 内存库 / 无头测试用的随机 checkpoint 命名空间（不与任何真实数据目录的命名空间相撞）。
+fn random_checkpoint_ns() -> CheckpointNamespace {
+    CheckpointNamespace::from_key(&format!("in-memory-{}", Uuid::new_v4()))
+}
+
+/// 克隆 `seq >= from_seq` 的回合（回滚只看这一段；克隆后释放会话读锁，再做 git 操作）。
+fn turns_from(turns: &[mt_app_core::agent_session::AgentTurn], from_seq: u64) -> Vec<mt_app_core::agent_session::AgentTurn> {
+    turns.iter().filter(|t| t.seq >= from_seq).cloned().collect()
+}
+
+/// 「把工作区回滚到 `turn_seq` 执行前」的计划：回到目标回合的回合前快照，回滚范围逐回合确定——
+/// - 回合里有编辑类工具记录：只取这些工具触及的路径（P0-6：用户在回合进行中自己新建 / 改动的
+///   无关文件不受影响）；
+/// - 回合里没有任何编辑类工具记录（例如只用 Bash 改了文件）：退而取该回合前后快照的差异路径。
+///
+/// 范围只按 agent 的回合算，绝不按「工作区相对回合前快照的全部差异」回滚：用户在回合结束之后的
+/// 手改、手建文件都不在其中。`tail_turns` 只需包含 `seq >= turn_seq` 的回合。含 git 读操作。
+fn rollback_plan(
+    cwd: &Path,
+    tail_turns: &[mt_app_core::agent_session::AgentTurn],
+    turn_seq: u64,
+) -> Result<RollbackPlan> {
+    let target = tail_turns
+        .iter()
+        .find(|t| t.seq == turn_seq)
+        .ok_or_else(|| anyhow!("回合不存在"))?;
+    let Some(TurnDiffRef::GitCheckpoint { before_tree, .. }) = &target.turn_diff else {
+        anyhow::bail!("该回合没有可回滚的 Git Checkpoint");
+    };
+    let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut skipped: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for turn in tail_turns.iter().filter(|t| t.seq >= turn_seq) {
+        let touched = collect_edit_touched_paths(std::slice::from_ref(turn), turn.seq);
+        let checkpoint = match &turn.turn_diff {
+            Some(TurnDiffRef::GitCheckpoint {
+                before_tree: before,
+                after_tree,
+                skipped_large_files,
+                ..
+            }) => {
+                skipped.extend(skipped_large_files.iter().cloned());
+                after_tree.as_deref().map(|after| (before.as_str(), after))
+            }
+            _ => None,
+        };
+        if !touched.is_empty() {
+            paths.extend(touched);
+        } else if let Some((before, after)) = checkpoint {
+            paths.extend(mt_project::git::changed_paths_between(cwd, before, after)?);
+        }
+    }
+    Ok(RollbackPlan {
+        before_tree: before_tree.clone(),
+        paths: paths.into_iter().collect(),
+        skipped_large_files: skipped.into_iter().collect(),
+    })
+}
+
 /// 复用 `mt-ai` 现有本机历史正文读取器，为刚打开的历史续接页签提供首屏内容回放。
 fn load_local_preview_turns(
     driver: AgentDriverKind,
@@ -2105,6 +2304,7 @@ fn load_local_preview_turns(
                 }],
                 turn_diff: None,
                 cost_usd: None,
+                cli_anchor: None,
             });
         } else {
             if turns.is_empty() {
@@ -2118,6 +2318,7 @@ fn load_local_preview_turns(
                     items: Vec::new(),
                     turn_diff: None,
                     cost_usd: None,
+                    cli_anchor: None,
                 });
             }
             if let Some(last) = turns.last_mut() {

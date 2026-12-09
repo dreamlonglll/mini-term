@@ -337,6 +337,9 @@ impl CodexProcess {
 pub struct CodexServerPool {
     binary_override: Mutex<Option<PathBuf>>,
     proc: AsyncMutex<Option<Arc<CodexProcess>>>,
+    /// 各线程建立时服务端回报的 sandbox 策略（已合入用户 `config.toml` 的可写目录 / 网络等设置），
+    /// 离开 Plan 恢复写权限时原样下发，不用默认值覆盖用户配置。
+    thread_sandbox: Mutex<HashMap<String, Value>>,
 }
 
 impl CodexServerPool {
@@ -344,6 +347,7 @@ impl CodexServerPool {
         Self {
             binary_override: Mutex::new(binary_override),
             proc: AsyncMutex::new(None),
+            thread_sandbox: Mutex::new(HashMap::new()),
         }
     }
 
@@ -365,11 +369,16 @@ impl CodexServerPool {
     }
 
     /// 新建或恢复/Fork 一条 Codex 线程，并返回 `(thread_id, Initialized 事件, 可选历史回合)`。
+    ///
+    /// `fork_last_turn_id`：fork 时只带到这个回合为止（含），之后的回合不进新线程
+    /// （「回到此处」用；`thread/rollback` 已被官方标为弃用）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_thread(
         &self,
         cwd: &Path,
         resume_thread_id: Option<&str>,
         fork: bool,
+        fork_last_turn_id: Option<&str>,
         model: Option<&str>,
         mode: PermissionMode,
         ephemeral: bool,
@@ -379,20 +388,19 @@ impl CodexServerPool {
         let approval = mode.as_codex_approval_policy();
         let sandbox = mode.as_codex_sandbox();
 
-        let (thread_id, resolved_model, resolved_effort, resolved_mode, history_turns) =
+        let (thread_id, resolved_model, resolved_effort, resolved_mode, history_turns, thread_sandbox) =
             if let Some(existing_id) = resume_thread_id {
                 let res = if fork {
-                    proc_arc
-                        .request(
-                            "thread/fork",
-                            json!({
-                                "threadId": existing_id,
-                                "cwd": cwd.to_string_lossy(),
-                                "approvalPolicy": approval,
-                                "sandbox": sandbox,
-                            }),
-                        )
-                        .await?
+                    let mut params = json!({
+                        "threadId": existing_id,
+                        "cwd": cwd.to_string_lossy(),
+                        "approvalPolicy": approval,
+                        "sandbox": sandbox,
+                    });
+                    if let Some(last) = fork_last_turn_id.filter(|s| !s.is_empty()) {
+                        params["lastTurnId"] = Value::String(last.to_string());
+                    }
+                    proc_arc.request("thread/fork", params).await?
                 } else {
                     proc_arc
                         .request(
@@ -427,7 +435,7 @@ impl CodexServerPool {
                     .and_then(Value::as_array)
                     .map(|arr| parse_codex_history_turns(arr))
                     .unwrap_or_default();
-                (tid, m, ef, pm, turns)
+                (tid, m, ef, pm, turns, res.get("sandbox").cloned())
             } else {
                 let mut params = json!({
                     "cwd": cwd.to_string_lossy(),
@@ -455,9 +463,12 @@ impl CodexServerPool {
                             .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
                         PermissionMode::from_codex_wire(ap, sb)
                     });
-                (tid, m, ef, pm, Vec::new())
+                (tid, m, ef, pm, Vec::new(), res.get("sandbox").cloned())
             };
 
+        if let Some(policy) = thread_sandbox.filter(Value::is_object) {
+            self.thread_sandbox.lock().insert(thread_id.clone(), policy);
+        }
         proc_arc.subscribe(&thread_id, tx);
 
         // 顺带拉取当前工作目录的 skills（优先走 Codex 原生 `skills/list`，空或失败时回落本地磁盘扫描）
@@ -515,11 +526,16 @@ impl CodexServerPool {
     ) -> Result<String> {
         let proc_arc = self.ensure_process(cwd).await?;
         let input = encode_codex_user_inputs(submission);
+        let sandbox_policy =
+            codex_turn_sandbox_policy(mode, self.thread_sandbox.lock().get(thread_id));
+        // sandbox 与审批策略都逐回合下发：sandbox 只在建线程时定一次的话，会话中途切到 Plan
+        // 仍是 workspace-write（Plan 与 AcceptEdits 的审批策略同为 on-request），AI 照样能写文件。
         let mut params = json!({
             "threadId": thread_id,
             "cwd": cwd.to_string_lossy(),
             "input": input,
             "approvalPolicy": mode.as_codex_approval_policy(),
+            "sandboxPolicy": sandbox_policy,
         });
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             params["model"] = Value::String(m.to_string());
@@ -608,6 +624,7 @@ impl CodexServerPool {
     }
 
     pub async fn detach_thread(&self, thread_id: &str) {
+        self.thread_sandbox.lock().remove(thread_id);
         let proc_opt = self.proc.lock().await.clone();
         if let Some(proc_arc) = proc_opt {
             proc_arc.unsubscribe(thread_id);
@@ -632,6 +649,25 @@ impl CodexServerPool {
         if let Some(proc_arc) = proc_opt {
             proc_arc.shutdown().await;
         }
+    }
+}
+
+/// `turn/start.sandboxPolicy`：Plan 一律只读；其余模式用该线程建立时服务端回报的写入策略
+/// （带着用户配置的可写目录 / 网络开关），线程是以只读建的、或没拿到策略时才用默认的 workspaceWrite。
+fn codex_turn_sandbox_policy(mode: PermissionMode, thread_sandbox: Option<&Value>) -> Value {
+    if mode == PermissionMode::Plan {
+        return json!({ "type": "readOnly" });
+    }
+    match thread_sandbox {
+        Some(policy)
+            if policy
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != "readOnly") =>
+        {
+            policy.clone()
+        }
+        _ => json!({ "type": "workspaceWrite" }),
     }
 }
 
@@ -1737,7 +1773,52 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
             items,
             turn_diff: None,
             cost_usd: None,
+            cli_anchor: None,
         });
     }
     out
+}
+
+#[cfg(test)]
+mod sandbox_policy_tests {
+    use super::*;
+
+    /// 中途切到 Plan：不论线程建立时是什么写入策略，这一回合都必须只读。
+    #[test]
+    fn plan_is_always_read_only() {
+        let write = json!({ "type": "workspaceWrite", "networkAccess": true });
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::Plan, Some(&write)),
+            json!({ "type": "readOnly" })
+        );
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::Plan, None),
+            json!({ "type": "readOnly" })
+        );
+    }
+
+    /// 离开 Plan：沿用线程建立时服务端回报的写入策略（保住用户配置的网络 / 可写目录）。
+    #[test]
+    fn write_modes_keep_the_threads_own_write_policy() {
+        let write = json!({
+            "type": "workspaceWrite",
+            "networkAccess": true,
+            "writableRoots": ["D:/extra"],
+        });
+        for mode in [PermissionMode::Manual, PermissionMode::AcceptEdits, PermissionMode::Auto] {
+            assert_eq!(codex_turn_sandbox_policy(mode, Some(&write)), write);
+        }
+    }
+
+    /// 线程是以只读（Plan）建立的、或没拿到策略：恢复写权限时用默认 workspaceWrite。
+    #[test]
+    fn read_only_or_unknown_thread_falls_back_to_default_write() {
+        let ro = json!({ "type": "readOnly" });
+        let default_write = json!({ "type": "workspaceWrite" });
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::AcceptEdits, Some(&ro)),
+            default_write
+        );
+        assert_eq!(codex_turn_sandbox_policy(PermissionMode::Manual, None), default_write);
+    }
 }

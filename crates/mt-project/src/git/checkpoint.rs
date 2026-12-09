@@ -1,12 +1,23 @@
-//! 非侵入式回合 Git Checkpoint（纯内存 `git2::Index` + 指向 commit 的隐式 `refs/miniterm/checkpoints/...`）。
+//! 非侵入式回合 Git Checkpoint（纯内存 `git2::Index` + 指向 commit 的隐式
+//! `refs/miniterm/checkpoints/<命名空间>/<会话>/turn-<seq>-{before,after}`）。
 //!
 //! # P0-6 安全不变量
 //! 1. **永不改写用户暂存区**：拍快照走纯内存 `git2::Index::new()`，回滚强制 `CheckoutBuilder::update_index(false)`；
 //! 2. **保护大文件（>16 MiB）**：拍照时记录跳过的大文件列表且不把旧版大文件留在快照树中，回滚时显式排除，避免把工作区大文件覆盖回 HEAD；
-//! 3. **删除范围收窄**：回滚仅删除既在 `before_tree` 中不存在、又命中本回合（及之后被回滚回合）编辑类工具触及路径列表的文件，绝不误删用户同期新建的无关文件；
-//! 4. **Ref 指向 commit 并治理生命周期**：引用指向孤立 commit（满足 Git GC 可达性），每会话上限 30 回合，关闭/删除会话时清理，启动时清理孤儿引用。
+//! 3. **回滚范围收窄**：回滚只动调用方给出的路径集合（mt-service 逐回合确定：有编辑类工具记录的回合取其
+//!    触及路径，没有的回合取其前后快照差异，见 [`changed_paths_between`]），集合之外的文件——用户回合中途
+//!    或之后的手改、新建——一律不碰；不存在「不给范围就按整个工作区差异回滚」的兜底；
+//! 4. **Ref 指向 commit 并治理生命周期**：引用指向孤立 commit（满足 Git GC 可达性），每会话上限 30 回合，
+//!    关闭/删除会话时清理，启动时清理孤儿引用。写 ref 失败即整次快照失败，不留「快照在、ref 不在」的半成品。
+//!
+//! # 命名空间
+//! 同一个仓库可能同时被多个 mini-term 实例使用（装机版 + `MT_APP_DATA_DIR` 隔离的 dev 实例），
+//! 它们的会话库互不相识。所以 ref 多一层**实例命名空间**（由数据目录派生，见
+//! [`CheckpointNamespace::for_data_dir`]），孤儿清扫只扫本实例自己的命名空间，不会删掉别的实例的引用。
+//! 早期未发布版本写下的无命名空间旧 ref（`refs/miniterm/checkpoints/<会话 uuid>/…`）不认领也不清扫：
+//! 它们可能属于任何一个实例，且每会话最多 30 个。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -24,9 +35,73 @@ pub const MAX_CHECKPOINTS_PER_SESSION: usize = 30;
 
 const CHECKPOINT_REF_PREFIX: &str = "refs/miniterm/checkpoints/";
 
+/// 一个 mini-term 实例独占的 checkpoint 引用命名空间（16 位小写 hex）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CheckpointNamespace(String);
+
+impl CheckpointNamespace {
+    /// 由实例数据目录派生：同一数据目录每次启动得到同一个命名空间（会话库重建后仍能认领并清扫
+    /// 自己的孤儿引用），不同数据目录（装机版 / dev 隔离实例）互不相同。
+    ///
+    /// 哈希用 FNV-1a 64：实现钉死在这里，不随 Rust 版本变化（`DefaultHasher` 的算法不保证稳定）。
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        let resolved = mt_core::path::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let mut key = resolved.to_string_lossy().replace('\\', "/");
+        while key.len() > 1 && key.ends_with('/') {
+            key.pop();
+        }
+        if cfg!(windows) {
+            key = key.to_lowercase();
+        }
+        Self::from_key(&key)
+    }
+
+    /// 由任意字符串派生（内存库 / 测试传随机串）。
+    pub fn from_key(key: &str) -> Self {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = FNV_OFFSET;
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        Self(format!("{hash:016x}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn root_prefix(&self) -> String {
+        format!("{CHECKPOINT_REF_PREFIX}{}/", self.0)
+    }
+
+    fn session_prefix(&self, session_id: &str) -> String {
+        format!("{CHECKPOINT_REF_PREFIX}{}/{session_id}/", self.0)
+    }
+
+    /// 某会话某回合的 checkpoint 引用名。
+    pub fn turn_ref(&self, session_id: &str, turn_seq: u64, phase: CheckpointPhase) -> String {
+        let phase = match phase {
+            CheckpointPhase::Before => "before",
+            CheckpointPhase::After => "after",
+        };
+        format!("{}turn-{turn_seq}-{phase}", self.session_prefix(session_id))
+    }
+}
+
+/// checkpoint 拍在回合的哪一端。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointPhase {
+    Before,
+    After,
+}
+
 /// 一次非侵入式快照的完整元数据。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointSnapshot {
+    /// 挂住该快照的引用名。
+    pub ref_name: String,
     /// 快照树 OID（hex）。
     pub tree_oid: String,
     /// 指向该树的孤立 commit OID（hex），用于隐式 ref 挂载。
@@ -39,27 +114,40 @@ pub struct CheckpointSnapshot {
 pub fn git_workdir_root(cwd: &Path) -> Option<PathBuf> {
     let repo = Repository::discover(cwd).ok()?;
     let wd = repo.workdir()?;
-    Some(std::fs::canonicalize(wd).unwrap_or_else(|_| wd.to_path_buf()))
+    Some(mt_core::path::canonicalize(wd).unwrap_or_else(|_| wd.to_path_buf()))
 }
 
-/// 兼容薄包装：拍快照并返回 tree OID hex。
-pub fn create_checkpoint_snapshot(cwd: &Path, ref_name: &str) -> Result<String> {
-    Ok(create_checkpoint_snapshot_detailed(cwd, ref_name)?.tree_oid)
-}
-
-/// 为当前工作区拍一份非侵入式快照（ref 指向 commit），并返回跳过的大文件列表。
-pub fn create_checkpoint_snapshot_detailed(
+/// 为当前工作区拍一份非侵入式快照，挂到 `namespace` 下该会话该回合的引用上，
+/// 并按每会话上限裁剪最旧的引用。
+pub fn create_checkpoint_snapshot(
     cwd: &Path,
-    ref_name: &str,
+    namespace: &CheckpointNamespace,
+    session_id: &str,
+    turn_seq: u64,
+    phase: CheckpointPhase,
 ) -> Result<CheckpointSnapshot> {
-    create_checkpoint_snapshot_with_limit(cwd, ref_name, MAX_CHECKPOINT_BLOB_BYTES)
+    create_checkpoint_snapshot_with_limit(
+        cwd,
+        namespace,
+        session_id,
+        turn_seq,
+        phase,
+        MAX_CHECKPOINT_BLOB_BYTES,
+    )
 }
 
 fn create_checkpoint_snapshot_with_limit(
     cwd: &Path,
-    ref_name: &str,
+    namespace: &CheckpointNamespace,
+    session_id: &str,
+    turn_seq: u64,
+    phase: CheckpointPhase,
     max_blob_bytes: u64,
 ) -> Result<CheckpointSnapshot> {
+    if session_id.is_empty() || session_id.contains('/') {
+        anyhow::bail!("非法的 checkpoint 会话 id: {session_id:?}");
+    }
+    let ref_name = namespace.turn_ref(session_id, turn_seq, phase);
     let repo = Repository::discover(cwd).context("当前目录不在 Git 仓库中")?;
     let workdir = repo
         .workdir()
@@ -159,19 +247,23 @@ fn create_checkpoint_snapshot_with_limit(
     // 使用 update_ref = None 写入孤立 commit 对象，再把隐式 ref 指到该 commit（满足 Git GC）
     let commit_oid = repo.commit(None, &sig, &sig, "mini-term turn checkpoint", &tree, &[])?;
 
-    if let Some(rest) = ref_name.strip_prefix(CHECKPOINT_REF_PREFIX) {
-        let _ = repo.reference(ref_name, commit_oid, true, "mini-term turn checkpoint");
-        if let Some((session_id, _)) = rest.split_once('/')
-            && !session_id.is_empty()
-        {
-            let _ = prune_session_checkpoints_in_repo(&repo, session_id, MAX_CHECKPOINTS_PER_SESSION);
-        }
+    // ref 写不上就整次失败：没有 ref 挂着的孤立 commit 会被 git gc 回收，
+    // 之后按 OID 做 diff / 回滚时才发现对象没了，比当场失败更糟。
+    repo.reference(&ref_name, commit_oid, true, "mini-term turn checkpoint")
+        .with_context(|| format!("写入 checkpoint 引用 {ref_name} 失败"))?;
+    if let Err(err) = prune_session_checkpoints_in_repo(
+        &repo,
+        &namespace.session_prefix(session_id),
+        MAX_CHECKPOINTS_PER_SESSION,
+    ) {
+        tracing::warn!(error = %err, "裁剪超额 checkpoint 引用失败");
     }
 
     skipped_large_files.sort();
     skipped_large_files.dedup();
 
     Ok(CheckpointSnapshot {
+        ref_name,
         tree_oid: tree_oid.to_string(),
         commit_oid: commit_oid.to_string(),
         skipped_large_files,
@@ -200,16 +292,36 @@ pub fn diff_checkpoint_trees(cwd: &Path, before_hex: &str, after_hex: &str) -> R
     Ok(out)
 }
 
-/// P0-6 安全回滚：
+/// 列出两棵 checkpoint 树之间增 / 删 / 改 / 改名涉及的全部相对路径（改名的新旧路径都算），
+/// 供回滚时确定「这几个回合里到底动过哪些文件」。
+pub fn changed_paths_between(cwd: &Path, before_hex: &str, after_hex: &str) -> Result<Vec<String>> {
+    let repo = Repository::discover(cwd)?;
+    let before = resolve_oid_to_tree(&repo, before_hex)?;
+    let after = resolve_oid_to_tree(&repo, after_hex)?;
+    let diff = repo.diff_tree_to_tree(Some(&before), Some(&after), None)?;
+    let mut out = BTreeSet::new();
+    for delta in diff.deltas() {
+        for file in [delta.old_file(), delta.new_file()] {
+            if let Some(p) = file.path() {
+                let rel = normalize_rel_path(&p.to_string_lossy());
+                if !rel.is_empty() {
+                    out.insert(rel);
+                }
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// P0-6 安全回滚：把 `paths` 里的文件恢复成 `before_tree` 中的样子。
 /// - `update_index(false)`：绝不改写用户 `.git/index` 暂存区；
 /// - `skipped_large_files`：跳过的大文件绝不被覆盖或删除；
-/// - `touched_paths`：新增文件的删除范围严格限制在编辑类工具实际触及的路径集合内（当 `touched_paths` 非空时）；
-///   仅当传 `None`（旧兼容调用）时才退回按 `before..after` diff 删除新增文件。
+/// - `paths`：回滚范围，`before_tree` 里有的检出恢复、没有的（被回滚回合新建的）删除；
+///   范围之外的文件一律不碰。`paths` 为空就什么也不做。
 pub fn restore_checkpoint_safe(
     cwd: &Path,
     before_tree_hex: &str,
-    after_tree_hex: Option<&str>,
-    touched_paths: Option<&[String]>,
+    paths: &[String],
     skipped_large_files: &[String],
 ) -> Result<usize> {
     let repo = Repository::discover(cwd)?;
@@ -225,76 +337,20 @@ pub fn restore_checkpoint_safe(
         .collect();
 
     let mut restored = 0usize;
-
-    // 1. 删除本回合编辑类工具新建的文件（严格限定在 touched_paths ∩ !in_before_tree ∩ !skip_set）
-    match touched_paths {
-        Some(paths) => {
-            let mut seen = HashSet::new();
-            for raw in paths {
-                let rel = normalize_path_against_workdir(raw, &workdir);
-                if rel.is_empty() || !seen.insert(rel.clone()) || skip_set.contains(&rel) {
-                    continue;
-                }
-                // 仅当 before_tree 中不存在该路径时，它才是本回合新建文件，需要删除
-                if before_tree.get_path(Path::new(&rel)).is_err() {
-                    let target = workdir.join(&rel);
-                    if target.is_file() && std::fs::remove_file(&target).is_ok() {
-                        restored += 1;
-                    }
-                }
-            }
-        }
-        None => {
-            if let Some(after_hex) = after_tree_hex
-                && let Ok(after_tree) = resolve_oid_to_tree(&repo, after_hex)
-                && let Ok(diff) = repo.diff_tree_to_tree(Some(&before_tree), Some(&after_tree), None)
-            {
-                for delta in diff.deltas() {
-                    if delta.status() == git2::Delta::Added
-                        && let Some(rel_p) = delta.new_file().path()
-                    {
-                        let rel = normalize_rel_path(&rel_p.to_string_lossy());
-                        if skip_set.contains(&rel) {
-                            continue;
-                        }
-                        let target = workdir.join(rel_p);
-                        if target.is_file() && std::fs::remove_file(&target).is_ok() {
-                            restored += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. 找出工作区相对 before_tree 存在差异（修改/删除）且不在 skip_set 中的路径
-    //    若传入 touched_paths，也仅恢复 touched_paths 中在 before_tree 存在的文件，
-    //    避免把用户并行手改的无关文件一起覆盖掉！
     let mut paths_to_checkout: Vec<String> = Vec::new();
-    match touched_paths {
-        Some(paths) => {
-            let mut seen = HashSet::new();
-            for raw in paths {
-                let rel = normalize_path_against_workdir(raw, &workdir);
-                if rel.is_empty() || !seen.insert(rel.clone()) || skip_set.contains(&rel) {
-                    continue;
-                }
-                if before_tree.get_path(Path::new(&rel)).is_ok() {
-                    paths_to_checkout.push(rel);
-                }
-            }
+    let mut seen = HashSet::new();
+    for raw in paths {
+        let rel = normalize_path_against_workdir(raw, &workdir);
+        if rel.is_empty() || !seen.insert(rel.clone()) || skip_set.contains(&rel) {
+            continue;
         }
-        None => {
-            let mut diff_opts = DiffOptions::new();
-            diff_opts.include_untracked(false);
-            let diff = repo.diff_tree_to_workdir(Some(&before_tree), Some(&mut diff_opts))?;
-            for delta in diff.deltas() {
-                if let Some(rel_p) = delta.old_file().path() {
-                    let rel = normalize_rel_path(&rel_p.to_string_lossy());
-                    if !rel.is_empty() && !skip_set.contains(&rel) {
-                        paths_to_checkout.push(rel);
-                    }
-                }
+        if before_tree.get_path(Path::new(&rel)).is_ok() {
+            paths_to_checkout.push(rel);
+        } else {
+            // before_tree 里没有 → 是被回滚的回合新建的文件，删掉
+            let target = workdir.join(&rel);
+            if target.is_file() && std::fs::remove_file(&target).is_ok() {
+                restored += 1;
             }
         }
     }
@@ -312,62 +368,69 @@ pub fn restore_checkpoint_safe(
     Ok(restored)
 }
 
-/// 兼容旧入口：内部走 `restore_checkpoint_safe`（已启用 `update_index(false)`）。
-pub fn restore_checkpoint_tree(
-    cwd: &Path,
-    before_tree_hex: &str,
-    after_tree_hex: Option<&str>,
-) -> Result<usize> {
-    restore_checkpoint_safe(cwd, before_tree_hex, after_tree_hex, None, &[])
-}
-
-/// 裁剪单会话超额的 checkpoint 引用，仅保留最新 `max_turns` 个回合。
-pub fn prune_session_checkpoints(cwd: &Path, session_id: &str, max_turns: usize) -> Result<usize> {
-    let repo = Repository::discover(cwd)?;
-    prune_session_checkpoints_in_repo(&repo, session_id, max_turns)
-}
-
 fn prune_session_checkpoints_in_repo(
     repo: &Repository,
-    session_id: &str,
+    session_prefix: &str,
     max_turns: usize,
 ) -> Result<usize> {
-    let prefix = format!("{CHECKPOINT_REF_PREFIX}{session_id}/");
     let mut by_turn: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for r in repo.references_glob(&format!("{prefix}*"))?.flatten() {
+    for r in repo.references_glob(&format!("{session_prefix}*"))?.flatten() {
         let Some(name) = r.name().map(String::from) else {
             continue;
         };
-        let seq = parse_turn_seq_from_ref(&name, &prefix).unwrap_or(0);
+        let seq = parse_turn_seq_from_ref(&name, session_prefix).unwrap_or(0);
         by_turn.entry(seq).or_default().push(name);
     }
     if by_turn.len() <= max_turns {
         return Ok(0);
     }
     let excess = by_turn.len() - max_turns;
-    let mut removed = 0usize;
-    for (_, refs) in by_turn.into_iter().take(excess) {
-        for name in refs {
-            if let Ok(mut reference) = repo.find_reference(&name)
-                && reference.delete().is_ok()
-            {
-                removed += 1;
-            }
-        }
-    }
-    Ok(removed)
+    let names: Vec<String> = by_turn.into_iter().take(excess).flat_map(|(_, refs)| refs).collect();
+    Ok(delete_refs(repo, names))
 }
 
-/// 删除单个会话的全部 `refs/miniterm/checkpoints/{session_id}/*` 引用（关闭/删除会话时调用）。
-pub fn cleanup_session_checkpoints(cwd: &Path, session_id: &str) -> Result<usize> {
+/// 删除本实例命名空间下单个会话的全部 checkpoint 引用（关闭/删除会话时调用）。
+pub fn cleanup_session_checkpoints(
+    cwd: &Path,
+    namespace: &CheckpointNamespace,
+    session_id: &str,
+) -> Result<usize> {
     let repo = Repository::discover(cwd)?;
-    let pattern = format!("{CHECKPOINT_REF_PREFIX}{session_id}/*");
-    let mut names = Vec::new();
-    for r in repo.references_glob(&pattern)?.flatten() {
-        if let Some(n) = r.name() {
-            names.push(n.to_string());
+    let pattern = format!("{}*", namespace.session_prefix(session_id));
+    let names: Vec<String> = repo
+        .references_glob(&pattern)?
+        .flatten()
+        .filter_map(|r| r.name().map(String::from))
+        .collect();
+    Ok(delete_refs(&repo, names))
+}
+
+/// 清理本实例命名空间下所有不属于 `live_session_ids` 的孤儿 checkpoint 引用（启动恢复后调用）。
+/// 别的实例的命名空间、无命名空间的旧 ref 一概不碰。
+pub fn cleanup_orphan_checkpoints(
+    cwd: &Path,
+    namespace: &CheckpointNamespace,
+    live_session_ids: &HashSet<String>,
+) -> Result<usize> {
+    let repo = Repository::discover(cwd)?;
+    let root = namespace.root_prefix();
+    let mut orphans = Vec::new();
+    for r in repo.references_glob(&format!("{root}*"))?.flatten() {
+        let Some(name) = r.name() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(root.as_str()) else {
+            continue;
+        };
+        let sid = rest.split('/').next().unwrap_or("");
+        if !sid.is_empty() && !live_session_ids.contains(sid) {
+            orphans.push(name.to_string());
         }
     }
+    Ok(delete_refs(&repo, orphans))
+}
+
+fn delete_refs(repo: &Repository, names: Vec<String>) -> usize {
     let mut removed = 0usize;
     for name in names {
         if let Ok(mut reference) = repo.find_reference(&name)
@@ -376,38 +439,7 @@ pub fn cleanup_session_checkpoints(cwd: &Path, session_id: &str) -> Result<usize
             removed += 1;
         }
     }
-    Ok(removed)
-}
-
-/// 扫描并清理仓库中所有不属于 `live_session_ids` 的孤儿 checkpoint 引用（启动恢复后调用）。
-pub fn cleanup_orphan_checkpoints(
-    cwd: &Path,
-    live_session_ids: &HashSet<String>,
-) -> Result<usize> {
-    let repo = Repository::discover(cwd)?;
-    let pattern = format!("{CHECKPOINT_REF_PREFIX}*");
-    let mut orphans = Vec::new();
-    for r in repo.references_glob(&pattern)?.flatten() {
-        let Some(name) = r.name() else {
-            continue;
-        };
-        let Some(rest) = name.strip_prefix(CHECKPOINT_REF_PREFIX) else {
-            continue;
-        };
-        let sid = rest.split('/').next().unwrap_or("");
-        if !sid.is_empty() && !live_session_ids.contains(sid) {
-            orphans.push(name.to_string());
-        }
-    }
-    let mut removed = 0usize;
-    for name in orphans {
-        if let Ok(mut reference) = repo.find_reference(&name)
-            && reference.delete().is_ok()
-        {
-            removed += 1;
-        }
-    }
-    Ok(removed)
+    removed
 }
 
 fn resolve_oid_to_tree<'r>(repo: &'r Repository, hex: &str) -> Result<Tree<'r>> {
@@ -437,7 +469,7 @@ fn normalize_path_against_workdir(raw: &str, workdir: &Path) -> String {
         if let Ok(rel) = p.strip_prefix(workdir) {
             return normalize_rel_path(&rel.to_string_lossy());
         }
-        if let (Ok(cp), Ok(cw)) = (std::fs::canonicalize(p), std::fs::canonicalize(workdir))
+        if let (Ok(cp), Ok(cw)) = (mt_core::path::canonicalize(p), mt_core::path::canonicalize(workdir))
             && let Ok(rel) = cp.strip_prefix(&cw)
         {
             return normalize_rel_path(&rel.to_string_lossy());
@@ -492,35 +524,42 @@ mod tests {
         (dir, repo)
     }
 
+
+    fn ns() -> CheckpointNamespace {
+        CheckpointNamespace::from_key("test-instance")
+    }
+
+    fn snap(dir: &Path, sid: &str, seq: u64, phase: CheckpointPhase) -> CheckpointSnapshot {
+        create_checkpoint_snapshot(dir, &ns(), sid, seq, phase).unwrap()
+    }
+
     #[test]
     fn snapshot_diff_and_restore_without_touching_main_index() {
         let (dir, repo) = init_test_repo("basic");
         let f1 = dir.join("hello.txt");
 
-        let before = create_checkpoint_snapshot_detailed(
-            &dir,
-            "refs/miniterm/checkpoints/s1/turn-1-before",
-        )
-        .unwrap();
-        // P0-6：ref 指向 commit 对象，而非裸 tree
-        let r = repo
-            .find_reference("refs/miniterm/checkpoints/s1/turn-1-before")
-            .unwrap();
+        let before = snap(&dir, "s1", 1, CheckpointPhase::Before);
+        // P0-6：ref 挂在本实例命名空间下，指向 commit 对象而非裸 tree
+        assert_eq!(
+            before.ref_name,
+            format!("refs/miniterm/checkpoints/{}/s1/turn-1-before", ns().as_str())
+        );
+        let r = repo.find_reference(&before.ref_name).unwrap();
         assert_eq!(r.target(), Some(Oid::from_str(&before.commit_oid).unwrap()));
         assert!(repo.find_commit(r.target().unwrap()).is_ok());
 
         std::fs::write(&f1, "v2\n").unwrap();
         std::fs::write(dir.join("added.txt"), "new file\n").unwrap();
 
-        let after = create_checkpoint_snapshot_detailed(
-            &dir,
-            "refs/miniterm/checkpoints/s1/turn-1-after",
-        )
-        .unwrap();
+        let after = snap(&dir, "s1", 1, CheckpointPhase::After);
         let patch = diff_checkpoint_trees(&dir, &before.tree_oid, &after.tree_oid).unwrap();
         assert!(patch.contains("-v1"));
         assert!(patch.contains("+v2"));
         assert!(patch.contains("added.txt"));
+        assert_eq!(
+            changed_paths_between(&dir, &before.tree_oid, &after.tree_oid).unwrap(),
+            vec!["added.txt".to_string(), "hello.txt".to_string()]
+        );
 
         // 主 index 未被污染（added.txt 仍是未跟踪状态）
         let statuses = repo.statuses(None).unwrap();
@@ -530,7 +569,8 @@ mod tests {
                 .any(|s| s.path() == Some("added.txt") && s.status().contains(Status::WT_NEW))
         );
 
-        restore_checkpoint_tree(&dir, &before.tree_oid, Some(&after.tree_oid)).unwrap();
+        let paths = changed_paths_between(&dir, &before.tree_oid, &after.tree_oid).unwrap();
+        restore_checkpoint_safe(&dir, &before.tree_oid, &paths, &[]).unwrap();
         assert_eq!(std::fs::read_to_string(&f1).unwrap().trim(), "v1");
         assert!(!dir.join("added.txt").exists());
 
@@ -572,7 +612,10 @@ mod tests {
         // 拍 before 快照（阈值设 1024 字节，big.bin 应被记录到 skipped_large_files）
         let before = create_checkpoint_snapshot_with_limit(
             &dir,
-            "refs/miniterm/checkpoints/s-safe/turn-1-before",
+            &ns(),
+            "s-safe",
+            1,
+            CheckpointPhase::Before,
             1024,
         )
         .unwrap();
@@ -583,23 +626,10 @@ mod tests {
         std::fs::write(dir.join("ai_created.txt"), "by ai\n").unwrap();
         std::fs::write(dir.join("user_note.txt"), "by user\n").unwrap();
 
-        let after = create_checkpoint_snapshot_with_limit(
-            &dir,
-            "refs/miniterm/checkpoints/s-safe/turn-1-after",
-            1024,
-        )
-        .unwrap();
-
-        // 执行 P0-6 安全回滚：只把 AI 触及的 hello.txt 与 ai_created.txt 传进 touched_paths
+        // 执行 P0-6 安全回滚：只把 AI 触及的 hello.txt 与 ai_created.txt 传进回滚范围
         let touched = vec!["hello.txt".to_string(), "ai_created.txt".to_string()];
-        restore_checkpoint_safe(
-            &dir,
-            &before.tree_oid,
-            Some(&after.tree_oid),
-            Some(&touched),
-            &before.skipped_large_files,
-        )
-        .unwrap();
+        restore_checkpoint_safe(&dir, &before.tree_oid, &touched, &before.skipped_large_files)
+            .unwrap();
 
         // 1. AI 改的文件恢复、AI 新建的文件删除
         assert_eq!(
@@ -628,56 +658,146 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 回合里只有 Bash 之类的非编辑工具改了文件（编辑类触及路径为空）：回滚范围取前后快照差异，
+    /// 用户在回合结束之后才手改的文件、手建的文件都不能被还原 / 删除。
+    #[test]
+    fn restore_scope_from_turn_diff_spares_files_changed_after_the_turn() {
+        let (dir, repo) = init_test_repo("scope-after-turn");
+        std::fs::write(dir.join("notes.md"), "base notes\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("notes.md")).unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let sig = Signature::now("test", "test@example.com").unwrap();
+            let parent = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "notes", &tree, &[&parent])
+                .unwrap();
+        }
+
+        let before = snap(&dir, "s-bash", 1, CheckpointPhase::Before);
+        // 回合里：AI 用 Bash 改了 hello.txt、生成了 gen.txt
+        std::fs::write(dir.join("hello.txt"), "bash-modified\n").unwrap();
+        std::fs::write(dir.join("gen.txt"), "generated\n").unwrap();
+        let after = snap(&dir, "s-bash", 1, CheckpointPhase::After);
+        // 回合结束后：用户手改 notes.md、手建 later.txt
+        std::fs::write(dir.join("notes.md"), "user edited later\n").unwrap();
+        std::fs::write(dir.join("later.txt"), "user file\n").unwrap();
+
+        let paths = changed_paths_between(&dir, &before.tree_oid, &after.tree_oid).unwrap();
+        let restored = restore_checkpoint_safe(&dir, &before.tree_oid, &paths, &[]).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(std::fs::read_to_string(dir.join("hello.txt")).unwrap().trim(), "v1");
+        assert!(!dir.join("gen.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.md")).unwrap(),
+            "user edited later\n"
+        );
+        assert!(dir.join("later.txt").exists());
+
+        // 空范围什么也不做
+        assert_eq!(restore_checkpoint_safe(&dir, &before.tree_oid, &[], &[]).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn p0_6_ref_pruning_session_cleanup_and_orphan_sweep() {
         let (dir, repo) = init_test_repo("p0-6-gc");
+        let sess_a_prefix = format!("refs/miniterm/checkpoints/{}/sess-a/", ns().as_str());
 
         // 连续创建 35 个回合快照，应自动裁剪到每会话上限 30 个回合
         for seq in 1..=35u64 {
-            let ref_name = format!("refs/miniterm/checkpoints/sess-a/turn-{seq}-before");
-            create_checkpoint_snapshot_detailed(&dir, &ref_name).unwrap();
+            snap(&dir, "sess-a", seq, CheckpointPhase::Before);
         }
         let remaining_a: Vec<_> = repo
-            .references_glob("refs/miniterm/checkpoints/sess-a/*")
+            .references_glob(&format!("{sess_a_prefix}*"))
             .unwrap()
             .flatten()
             .collect();
         assert_eq!(remaining_a.len(), MAX_CHECKPOINTS_PER_SESSION);
         assert!(
-            repo.find_reference("refs/miniterm/checkpoints/sess-a/turn-1-before")
+            repo.find_reference(&format!("{sess_a_prefix}turn-1-before"))
                 .is_err(),
             "最旧的 turn-1 应已被裁剪"
         );
         assert!(
-            repo.find_reference("refs/miniterm/checkpoints/sess-a/turn-35-before")
+            repo.find_reference(&format!("{sess_a_prefix}turn-35-before"))
                 .is_ok()
         );
 
-        // 另一个孤儿会话 sess-orphan
-        create_checkpoint_snapshot_detailed(
-            &dir,
-            "refs/miniterm/checkpoints/sess-orphan/turn-1-before",
-        )
-        .unwrap();
+        // 本实例命名空间下的孤儿会话 sess-orphan
+        let orphan = snap(&dir, "sess-orphan", 1, CheckpointPhase::Before);
 
         let live: HashSet<String> = ["sess-a".to_string()].into_iter().collect();
-        let swept = cleanup_orphan_checkpoints(&dir, &live).unwrap();
+        let swept = cleanup_orphan_checkpoints(&dir, &ns(), &live).unwrap();
         assert_eq!(swept, 1);
-        assert!(
-            repo.find_reference("refs/miniterm/checkpoints/sess-orphan/turn-1-before")
-                .is_err()
-        );
+        assert!(repo.find_reference(&orphan.ref_name).is_err());
 
         // 关闭会话时清理 sess-a 全部引用
-        let cleaned = cleanup_session_checkpoints(&dir, "sess-a").unwrap();
+        let cleaned = cleanup_session_checkpoints(&dir, &ns(), "sess-a").unwrap();
         assert_eq!(cleaned, MAX_CHECKPOINTS_PER_SESSION);
         assert_eq!(
-            repo.references_glob("refs/miniterm/checkpoints/sess-a/*")
+            repo.references_glob(&format!("{sess_a_prefix}*"))
                 .unwrap()
                 .count(),
             0
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 装机版与 dev 隔离实例共用一个仓库：各自的孤儿清扫只碰自己的命名空间，
+    /// 也不碰早期无命名空间的旧 ref。
+    #[test]
+    fn orphan_sweep_never_touches_other_instances_or_legacy_refs() {
+        let (dir, repo) = init_test_repo("ns-isolation");
+        let installed = CheckpointNamespace::from_key("installed");
+        let dev = CheckpointNamespace::from_key("dev");
+        assert_ne!(installed, dev);
+
+        let theirs =
+            create_checkpoint_snapshot(&dir, &dev, "dev-sess", 1, CheckpointPhase::Before).unwrap();
+        let commit = Oid::from_str(&theirs.commit_oid).unwrap();
+        let legacy = "refs/miniterm/checkpoints/legacy-sess/turn-1-before";
+        repo.reference(legacy, commit, true, "legacy").unwrap();
+
+        // 装机版启动：它的库里不认识 dev-sess，也不认识 legacy-sess
+        let swept = cleanup_orphan_checkpoints(&dir, &installed, &HashSet::new()).unwrap();
+        assert_eq!(swept, 0);
+        assert!(repo.find_reference(&theirs.ref_name).is_ok());
+        assert!(repo.find_reference(legacy).is_ok());
+
+        // dev 实例自己清扫时才会删掉它的孤儿
+        assert_eq!(cleanup_orphan_checkpoints(&dir, &dev, &HashSet::new()).unwrap(), 1);
+        assert!(repo.find_reference(legacy).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn namespace_is_stable_per_data_dir_and_distinct_across_dirs() {
+        let a = std::env::temp_dir().join("mt-ns-a");
+        let b = std::env::temp_dir().join("mt-ns-b");
+        assert_eq!(
+            CheckpointNamespace::for_data_dir(&a),
+            CheckpointNamespace::for_data_dir(&a)
+        );
+        assert_ne!(
+            CheckpointNamespace::for_data_dir(&a),
+            CheckpointNamespace::for_data_dir(&b)
+        );
+        // FNV-1a 64 的实现钉死：空串是标准偏移基
+        assert_eq!(CheckpointNamespace::from_key("").as_str(), "cbf29ce484222325");
+        assert_eq!(CheckpointNamespace::from_key("x").as_str().len(), 16);
+    }
+
+    #[test]
+    fn snapshot_rejects_session_ids_that_would_escape_the_namespace() {
+        let (dir, _repo) = init_test_repo("bad-sid");
+        assert!(create_checkpoint_snapshot(&dir, &ns(), "", 1, CheckpointPhase::Before).is_err());
+        assert!(create_checkpoint_snapshot(&dir, &ns(), "a/b", 1, CheckpointPhase::Before).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

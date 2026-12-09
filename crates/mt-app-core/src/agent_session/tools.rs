@@ -1262,6 +1262,7 @@ mod tests {
             ],
             turn_diff: None,
             cost_usd: None,
+            cli_anchor: None,
         };
 
         let agg = aggregate_turn_diffs(&turn).expect("aggregated turn diff");

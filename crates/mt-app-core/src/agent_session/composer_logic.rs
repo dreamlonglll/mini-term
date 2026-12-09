@@ -600,6 +600,7 @@ mod tests {
             }],
             turn_diff: None,
             cost_usd: None,
+            cli_anchor: None,
         };
         let turns = vec![
             mk_turn(1, "first"),

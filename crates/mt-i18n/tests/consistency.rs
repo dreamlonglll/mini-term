@@ -364,8 +364,10 @@ use mt_i18n::{
 /// 2288 → 2336：M4 完整 Composer（占位符、补全分组、排队卡管理、粘贴/拖放/图片预览、上下文窗口环、模型·effort 合并弹窗、权限模式说明、运行中 Enter 语义）共补 48 条文案。
 /// 2336 → 2357：M5 第二档能力（历史分页加载、NEW 分隔线、引用与右键菜单、「回到此处」弹窗、会话内查找条与右侧消息导航 rail）共补 21 条文案。
 /// 2357 → 2358：M6 收尾补齐新建会话 Worktree 创建失败报错的国际化文案（`agentSession.worktreeCreateFailed`）。
+///
+/// 2358 → 2359：「回到此处」后驱动无法从截断点续接上下文时的提示（`agentSession.rewindHereDoneContextReset`）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2358;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2359;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

@@ -755,6 +755,55 @@ pub struct AgentTurn {
     pub items: Vec<TimelineItem>,
     pub turn_diff: Option<TurnDiffRef>,
     pub cost_usd: Option<f64>,
+    /// 驱动侧「截断到本回合为止」的锚点（Claude：本回合最后一条主线 assistant 消息的 transcript
+    /// uuid，交给 `--resume-session-at`）。Codex 直接用 [`Self::id`]（`thread/fork` 的 `lastTurnId`），
+    /// Antigravity 没有截断能力，二者都不填。
+    pub cli_anchor: Option<String>,
+}
+
+/// 「回到此处」截断对话后，下次连接驱动时怎么续上下文。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PendingRewind {
+    /// 从保留下来的最后一个回合 fork 出新的 CLI 会话（Codex `thread/fork` + `lastTurnId`，
+    /// Claude `--resume --fork-session --resume-session-at`）。原会话不动。
+    Fork { anchor: String },
+    /// 开全新的 CLI 会话：截断点之前没有回合，或驱动不支持按回合截断（Antigravity）、
+    /// 或拿不到锚点。
+    Fresh,
+}
+
+impl PendingRewind {
+    /// 截断到 `kept_last` 为止（`None` = 一个回合都不留）时应留下的续接意图。
+    pub fn after_truncation(driver: AgentDriverKind, kept_last: Option<&AgentTurn>) -> Self {
+        match kept_last.and_then(|t| t.fork_anchor(driver)) {
+            Some(anchor) => Self::Fork {
+                anchor: anchor.to_string(),
+            },
+            None => Self::Fresh,
+        }
+    }
+
+    /// 截断点之前还有回合，却只能开新上下文——agent 会忘掉保留下来的那些回合，需要明确告诉用户。
+    pub fn loses_kept_context(&self, kept_any: bool) -> bool {
+        kept_any && matches!(self, Self::Fresh)
+    }
+}
+
+impl AgentTurn {
+    /// 让驱动「从本回合结束处」续上上下文所需的锚点；拿不到就只能开新上下文。
+    /// - Codex：真实回合 id（宿主乐观占位的 `optimistic-*`、首屏回放的 `hist-*` 都不是 Codex 认的 id）；
+    /// - Claude：[`Self::cli_anchor`]；
+    /// - Antigravity：ACP 没有按回合截断的能力，恒为 `None`。
+    pub fn fork_anchor(&self, driver: AgentDriverKind) -> Option<&str> {
+        match driver {
+            AgentDriverKind::CodexAppServer => Some(self.id.as_str()).filter(|id| {
+                !id.is_empty() && !id.starts_with("optimistic-") && !id.starts_with("hist-")
+            }),
+            AgentDriverKind::ClaudeStream => self.cli_anchor.as_deref().filter(|a| !a.is_empty()),
+            AgentDriverKind::AgyAcp => None,
+        }
+    }
 }
 
 /// 权限审批请求携带的展示载荷。
@@ -957,6 +1006,10 @@ pub struct AgentThreadState {
     pub usage: ThreadUsageSummary,
     #[serde(default)]
     pub last_error: Option<AgentErrorInfo>,
+    /// 「回到此处」留下的续接意图，下次连接驱动时兑现、连上后清空。随会话落盘——
+    /// 用户回退完直接关掉应用，重启后也不能接回包含被丢弃回合的旧会话。
+    #[serde(default)]
+    pub pending_rewind: Option<PendingRewind>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -999,6 +1052,7 @@ impl AgentThreadState {
             queue_paused: false,
             usage: ThreadUsageSummary::default(),
             last_error: None,
+            pending_rewind: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -1113,6 +1167,10 @@ pub enum DriverEvent {
     HistoryLoaded {
         cli_session_id: String,
         turns: Vec<AgentTurn>,
+    },
+    /// 记录当前（最后一个）回合的驱动侧截断锚点，见 [`AgentTurn::cli_anchor`]。
+    TurnAnchor {
+        anchor: String,
     },
     TurnStarted {
         turn_id: String,

@@ -3503,6 +3503,7 @@ mod tests {
             ],
             turn_diff: None,
             cost_usd: Some(0.12),
+            cli_anchor: None,
         });
 
         // 1. 默认态（expanded_turns 空）：工作过程折叠在 TurnStatusBar 下，只露最终答案与操作行

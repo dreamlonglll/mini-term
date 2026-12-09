@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, ApprovalDecision, ComposerSubmission, InteractionReply,
-    PendingInteraction, PermissionMode, TimelineItem, TurnDiffRef,
+    PendingInteraction, PendingRewind, PermissionMode, TimelineItem, TurnDiffRef,
 };
 use mt_service::agent_session::{
     AgentSessionManager, CreateSessionRequest, DriverBinaryConfig,
@@ -1224,6 +1224,7 @@ fn p0_4_restart_reconciles_interrupted_turn_and_stopping_queues_messages() {
             ],
             turn_diff: None,
             cost_usd: None,
+            cli_anchor: None,
         });
         db.save_thread(&st, true, 0).unwrap();
     }
@@ -1424,7 +1425,8 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
     run_git(&["config", "user.name", "test"]);
     run_git(&["config", "user.email", "t@t.local"]);
     fs::write(repo_dir.join("app.rs"), "fn v1() {}\n").unwrap();
-    run_git(&["add", "app.rs"]);
+    fs::write(repo_dir.join("README.md"), "readme\n").unwrap();
+    run_git(&["add", "app.rs", "README.md"]);
     run_git(&["commit", "-m", "init"]);
 
     let mgr = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
@@ -1474,18 +1476,27 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
         ],
     );
 
-    let before_cp = mt_project::git::create_checkpoint_snapshot_detailed(
+    let ns = mgr.checkpoint_namespace().clone();
+    let before_cp = mt_project::git::create_checkpoint_snapshot(
         &repo_dir,
-        &format!("refs/miniterm/checkpoints/{}/turn-2-before", s1.id.as_str()),
+        &ns,
+        s1.id.as_str(),
+        2,
+        mt_project::git::CheckpointPhase::Before,
     )
     .unwrap();
     fs::write(repo_dir.join("app.rs"), "fn v2_by_ai() {}\n").unwrap();
     fs::write(repo_dir.join("keep_me.txt"), "user scratch\n").unwrap();
-    let after_cp = mt_project::git::create_checkpoint_snapshot_detailed(
+    let after_cp = mt_project::git::create_checkpoint_snapshot(
         &repo_dir,
-        &format!("refs/miniterm/checkpoints/{}/turn-2-after", s1.id.as_str()),
+        &ns,
+        s1.id.as_str(),
+        2,
+        mt_project::git::CheckpointPhase::After,
     )
     .unwrap();
+    // 回合结束之后用户又手改了一个回合里没动过的已跟踪文件：回滚不能把它还原
+    fs::write(repo_dir.join("README.md"), "later edit by user\n").unwrap();
 
     mgr.apply_driver_events_batch(
         &s1.id,
@@ -1525,11 +1536,8 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
             },
             DriverEvent::TurnDiffUpdated {
                 diff: TurnDiffRef::GitCheckpoint {
-                    before_ref: format!("refs/miniterm/checkpoints/{}/turn-2-before", s1.id.as_str()),
-                    after_ref: Some(format!(
-                        "refs/miniterm/checkpoints/{}/turn-2-after",
-                        s1.id.as_str()
-                    )),
+                    before_ref: before_cp.ref_name.clone(),
+                    after_ref: Some(after_cp.ref_name.clone()),
                     before_tree: before_cp.tree_oid,
                     after_tree: Some(after_cp.tree_oid),
                     skipped_large_files: before_cp.skipped_large_files,
@@ -1568,7 +1576,16 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
     );
     let res = mgr.rewind_to_turn(&s1.id, 2, true).unwrap();
     assert_eq!(res.restored_text, "把 app.rs 改成 v2");
-    assert_eq!(mgr.snapshot(&s1.id).unwrap().turns.len(), 1);
+    let after_rewind = mgr.snapshot(&s1.id).unwrap();
+    assert_eq!(after_rewind.turns.len(), 1);
+    // 保留下来的回合 1 没有 Claude 截断锚点（本测没跑真驱动）：只能开新上下文，且须告知 UI
+    assert!(res.context_reset);
+    assert_eq!(after_rewind.pending_rewind, Some(PendingRewind::Fresh));
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("README.md")).unwrap(),
+        "later edit by user\n",
+        "回滚范围外（回合结束后才手改）的文件不能被还原"
+    );
     assert_eq!(
         fs::read_to_string(repo_dir.join("app.rs")).unwrap().trim(),
         "fn v1() {}"
@@ -1612,6 +1629,8 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
 
     let mgr2 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
     let initial = mgr2.snapshot(&sid).unwrap();
+    // 「回到此处」的续接意图随会话落盘：重启后仍在，下次连接不会接回旧会话
+    assert_eq!(initial.pending_rewind, Some(PendingRewind::Fresh));
     assert!(initial.has_older_turns, "90 回合首屏 300 行预算应只载入尾部并标 has_older_turns");
     assert!(initial.turns.len() < 90);
     assert_eq!(initial.turns.last().unwrap().seq, 90);
@@ -1627,6 +1646,567 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
 
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&repo_dir);
+}
+
+/// 长会话（库里有没载入内存的更早历史）的两条整段改写路径都不能删掉更早的历史：
+/// 1. 运行中关应用 → 重启收尾中断回合（`reconcile_interrupted_on_load` 后整段写回已载入的尾部）；
+/// 2. 「回到此处」截断到已载入的第一个回合（内存里一个回合都不剩，需从库里补载截断点前的一页，
+///    下一回合也不能从 seq 1 重新编号）。
+#[test]
+fn paged_history_survives_restart_repair_and_rewind_into_unloaded_range() {
+    use mt_app_core::agent_session::{DriverEvent, TurnOutcome, TurnStatus};
+
+    let data_dir = make_temp_dir("agent-paged-data");
+    let cwd = make_temp_dir("agent-paged-cwd");
+    let total = 90u64;
+
+    let push_turn = |mgr: &std::sync::Arc<AgentSessionManager>,
+                     sid: &mt_app_core::agent_session::AgentSessionId,
+                     i: u64,
+                     complete: bool| {
+        let mut events = vec![
+            DriverEvent::TurnStarted {
+                turn_id: format!("t-{i}"),
+                user_submission: Some(ComposerSubmission {
+                    text: format!("q {i}"),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: (i as i64) * 1000,
+            },
+            DriverEvent::TextDelta {
+                item_id: format!("a-{i}"),
+                delta: format!("answer {i}"),
+            },
+        ];
+        if complete {
+            events.push(DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: (i as i64) * 1000 + 200,
+            });
+        }
+        mgr.apply_driver_events_batch(sid, events);
+    };
+    let load_all = |mgr: &std::sync::Arc<AgentSessionManager>,
+                    sid: &mt_app_core::agent_session::AgentSessionId| {
+        while mgr.snapshot(sid).unwrap().has_older_turns {
+            mgr.load_older_turns(sid, 200).unwrap();
+        }
+        mgr.snapshot(sid).unwrap()
+    };
+
+    let mgr = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let s = mgr.create_session(CreateSessionRequest {
+        project_id: "p-paged".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: cwd.clone(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: false,
+    });
+    let sid = s.id.clone();
+    for i in 1..total {
+        push_turn(&mgr, &sid, i, true);
+    }
+    // 最后一轮还在跑时「关应用」
+    push_turn(&mgr, &sid, total, false);
+    mgr.flush_persistence();
+    mgr.shutdown_all();
+
+    // 1. 重启：只载入尾部一页，收尾中断回合并整段写回已载入的部分
+    let mgr2 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let paged = mgr2.snapshot(&sid).unwrap();
+    assert!(paged.has_older_turns);
+    assert_eq!(paged.turns.last().unwrap().status, TurnStatus::Interrupted);
+    mgr2.flush_persistence();
+    mgr2.shutdown_all();
+
+    let mgr3 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let full = load_all(&mgr3, &sid);
+    assert_eq!(full.turns.len() as u64, total, "重启收尾不能删掉没载入的更早历史");
+    assert_eq!(full.turns.first().unwrap().seq, 1);
+    assert_eq!(full.turns.last().unwrap().status, TurnStatus::Interrupted);
+    mgr3.shutdown_all();
+
+    // 2. 重启后在分页状态下「回到此处」到已载入的第一个回合
+    let mgr4 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let paged = mgr4.snapshot(&sid).unwrap();
+    assert!(paged.has_older_turns);
+    let cut = paged.turns.first().unwrap().seq;
+    assert!(cut > 1);
+    let res = mgr4.rewind_to_turn(&sid, cut, false).unwrap();
+    assert_eq!(res.restored_text, format!("q {cut}"));
+    let after = mgr4.snapshot(&sid).unwrap();
+    assert!(!after.turns.is_empty(), "截断后应从库里补载截断点前的一页");
+    assert_eq!(after.turns.last().unwrap().seq, cut - 1);
+    // 下一回合接着编号，而不是从 1 开始覆盖库里的旧回合
+    push_turn(&mgr4, &sid, cut, true);
+    assert_eq!(mgr4.snapshot(&sid).unwrap().turns.last().unwrap().seq, cut);
+    mgr4.flush_persistence();
+    mgr4.shutdown_all();
+
+    let mgr5 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let full = load_all(&mgr5, &sid);
+    assert_eq!(full.turns.len() as u64, cut, "截断只删截断点及之后的回合");
+    assert_eq!(full.turns.first().unwrap().seq, 1);
+    assert_eq!(full.turns.first().unwrap().id, "t-1");
+    assert_eq!(full.turns.last().unwrap().id, format!("t-{cut}"));
+    mgr5.shutdown_all();
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+/// 回合里只有 Bash 之类的非编辑工具（没有编辑类触及路径）：回滚范围退而取该回合前后快照的差异，
+/// 用户在回合结束之后才手改 / 手建的文件不受影响（此前会按整个工作区差异强制 checkout）。
+#[test]
+fn rewind_with_bash_only_turn_spares_files_changed_after_the_turn() {
+    use mt_app_core::agent_session::{DriverEvent, ToolStatus, TurnOutcome};
+    use mt_project::git::CheckpointPhase;
+
+    let data_dir = make_temp_dir("agent-bash-data");
+    let repo_dir = make_temp_dir("agent-bash-repo");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "test"]);
+    run_git(&["config", "user.email", "t@t.local"]);
+    fs::write(repo_dir.join("build.cfg"), "opt=1\n").unwrap();
+    fs::write(repo_dir.join("notes.md"), "notes\n").unwrap();
+    run_git(&["add", "build.cfg", "notes.md"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let mgr = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let s = mgr.create_session(CreateSessionRequest {
+        project_id: "p-bash".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: repo_dir.clone(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: false,
+    });
+    let ns = mgr.checkpoint_namespace().clone();
+    let before = mt_project::git::create_checkpoint_snapshot(&repo_dir, &ns, s.id.as_str(), 1, CheckpointPhase::Before).unwrap();
+    // 回合里：AI 跑脚本改了 build.cfg、生成了 out.log
+    fs::write(repo_dir.join("build.cfg"), "opt=2\n").unwrap();
+    fs::write(repo_dir.join("out.log"), "log\n").unwrap();
+    let after = mt_project::git::create_checkpoint_snapshot(&repo_dir, &ns, s.id.as_str(), 1, CheckpointPhase::After).unwrap();
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "跑一下构建脚本".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 1000,
+            },
+            DriverEvent::ToolStarted {
+                item_id: "bash-1".into(),
+                name: "Bash".into(),
+                summary: "./build.sh".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(1100),
+                parent_tool_use_id: None,
+            },
+            DriverEvent::ToolCompleted {
+                item_id: "bash-1".into(),
+                output_text: Some("ok".into()),
+                file_diff: None,
+                status: ToolStatus::Completed,
+                exit_code: Some(0),
+                duration_ms: Some(10),
+            },
+            DriverEvent::TurnDiffUpdated {
+                diff: TurnDiffRef::GitCheckpoint {
+                    before_ref: before.ref_name.clone(),
+                    after_ref: Some(after.ref_name.clone()),
+                    before_tree: before.tree_oid.clone(),
+                    after_tree: Some(after.tree_oid.clone()),
+                    skipped_large_files: vec![],
+                },
+            },
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        ],
+    );
+    // 回合结束后：用户手改 notes.md、手建 mine.txt
+    fs::write(repo_dir.join("notes.md"), "user edited later\n").unwrap();
+    fs::write(repo_dir.join("mine.txt"), "mine\n").unwrap();
+
+    let restored = mgr.rewind_turn(&s.id, 1).unwrap();
+    assert_eq!(restored, 2);
+    assert_eq!(fs::read_to_string(repo_dir.join("build.cfg")).unwrap().trim(), "opt=1");
+    assert!(!repo_dir.join("out.log").exists());
+    assert_eq!(fs::read_to_string(repo_dir.join("notes.md")).unwrap(), "user edited later\n");
+    assert!(repo_dir.join("mine.txt").exists());
+
+    mgr.shutdown_all();
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&repo_dir);
+}
+
+/// 「回到此处」协议验收用的 Claude mock：每条用户消息回一条主线 assistant（带 transcript uuid）、
+/// 一条子代理 assistant（不应被当成锚点）和 result；启动参数逐行记进 `argv.log`。
+const MOCK_CLAUDE_REWIND_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+fs.appendFileSync(path.join(here, 'argv.log'), JSON.stringify(argv) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const ri = argv.indexOf('--resume');
+const sid = argv.includes('--fork-session') ? 'claude-forked' : (ri >= 0 ? argv[ri + 1] : 'claude-orig');
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    n += 1;
+    send({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-opus-5-5', permissionMode: 'default' });
+    send({ type: 'assistant', uuid: `${sid}-asst-${n}`, message: { content: [{ type: 'text', text: `answer ${n}` }] } });
+    send({ type: 'assistant', uuid: `${sid}-sub-${n}`, parent_tool_use_id: 'toolu_sub', message: { content: [{ type: 'text', text: 'sub' }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// 「回到此处」与 Plan 沙箱验收用的 Codex mock：`turn/start` / `thread/fork` 的参数逐行记进 `calls.log`。
+const MOCK_CODEX_REWIND_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const log = (o) => fs.appendFileSync(path.join(here, 'calls.log'), JSON.stringify(o) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const threadSandbox = { type: 'workspaceWrite', networkAccess: true, writableRoots: [] };
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const ok = (result) => send({ id: msg.id, result });
+  switch (msg.method) {
+    case 'initialize': ok({ userAgent: 'mock-codex', pid: process.pid }); break;
+    case 'model/list': ok({ data: [] }); break;
+    case 'skills/list': ok({ data: [] }); break;
+    case 'thread/start':
+      ok({ thread: { id: 'thr-orig' }, model: 'm', approvalPolicy: 'untrusted', sandbox: threadSandbox });
+      break;
+    case 'thread/fork':
+      log({ method: 'thread/fork', params: msg.params });
+      ok({
+        thread: { id: 'thr-forked', turns: [{ id: msg.params.lastTurnId, status: 'completed', items: [] }] },
+        model: 'm', approvalPolicy: 'untrusted', sandbox: threadSandbox,
+      });
+      break;
+    case 'turn/start': {
+      log({ method: 'turn/start', params: msg.params });
+      n += 1;
+      const tid = msg.params.threadId;
+      const turn = `${tid}-turn-${n}`;
+      ok({ turn: { id: turn, status: 'inProgress' } });
+      send({ method: 'turn/started', params: { threadId: tid, turn: { id: turn } } });
+      // 文本里带 hold 的回合挂着不结束，等 turn/interrupt
+      if (JSON.stringify(msg.params.input).includes('hold')) break;
+      send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: `answer ${n}` } });
+      send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
+      break;
+    }
+    case 'thread/unsubscribe': log({ method: 'thread/unsubscribe', params: msg.params }); ok({}); break;
+    case 'turn/interrupt': {
+      log({ method: 'turn/interrupt', params: msg.params });
+      ok({});
+      const p = msg.params;
+      send({ method: 'turn/completed', params: { threadId: p.threadId, turn: { id: p.turnId, status: 'interrupted' } } });
+      break;
+    }
+    default: if (msg.id !== undefined && msg.method) ok({});
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+fn read_jsonl(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+async fn send_and_wait_idle(mgr: &std::sync::Arc<AgentSessionManager>, id: &mt_app_core::agent_session::AgentSessionId, text: &str, turns: usize) {
+    mgr.send_submission_async(
+        id,
+        ComposerSubmission {
+            text: text.into(),
+            attachments: vec![],
+            steer: false,
+            reply_to: None,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = mgr.snapshot(id).unwrap();
+            if snap.status == AgentRunStatus::Idle
+                && snap.turns.len() == turns
+                && snap.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待回合「{text}」完成超时: {:?}", mgr.snapshot(id).map(|s| (s.status, s.turns.len()))));
+}
+
+/// Claude：每回合记下主线 assistant 的 transcript uuid 作为锚点（子代理的不算）；「回到此处」后
+/// 下次连接以 `--resume <原会话> --fork-session --resume-session-at <保留回合的锚点>` 启动，
+/// 拿到 fork 出的新会话 id 后续接意图清空。
+#[test]
+fn claude_rewind_forks_at_kept_turn_anchor() {
+    let dir = make_temp_dir("claude-rewind");
+    let bin = write_node_mock_bin(&dir, "mock-claude-rewind", MOCK_CLAUDE_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        send_and_wait_idle(&mgr, &s.id, "q2", 2).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("claude-orig"));
+        assert_eq!(snap.turns[0].cli_anchor.as_deref(), Some("claude-orig-asst-1"));
+        assert_eq!(snap.turns[1].cli_anchor.as_deref(), Some("claude-orig-asst-2"));
+
+        let res = mgr.rewind_to_turn(&s.id, 2, false).unwrap();
+        assert_eq!(res.restored_text, "q2");
+        assert!(!res.context_reset);
+        assert_eq!(
+            mgr.snapshot(&s.id).unwrap().pending_rewind,
+            Some(PendingRewind::Fork {
+                anchor: "claude-orig-asst-1".into()
+            })
+        );
+
+        send_and_wait_idle(&mgr, &s.id, "q2 again", 2).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        let last: Vec<String> = serde_json::from_value(argv.last().unwrap().clone()).unwrap();
+        let pos = |flag: &str| last.iter().position(|a| a == flag);
+        let resume = pos("--resume").expect("应以 --resume 启动");
+        assert_eq!(last[resume + 1], "claude-orig");
+        assert!(pos("--fork-session").is_some());
+        let at = pos("--resume-session-at").expect("应带 --resume-session-at");
+        assert_eq!(last[at + 1], "claude-orig-asst-1");
+
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("claude-forked"));
+        assert_eq!(snap.pending_rewind, None, "拿到 fork 出的新会话 id 后续接意图应清空");
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Codex：sandbox 逐回合下发（中途切 Plan 即只读，其余模式沿用线程自己的写入策略）；
+/// 「回到此处」后下次连接走 `thread/fork` + `lastTurnId = 保留回合的 id`。
+#[test]
+fn codex_plan_sandbox_per_turn_and_rewind_forks_at_last_kept_turn() {
+    let dir = make_temp_dir("codex-rewind");
+    let bin = write_node_mock_bin(&dir, "mock-codex-rewind", MOCK_CODEX_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        mgr.set_permission_mode(&s.id, PermissionMode::Plan);
+        send_and_wait_idle(&mgr, &s.id, "q2", 2).await;
+
+        let calls = read_jsonl(&dir.join("calls.log"));
+        let starts: Vec<_> = calls.iter().filter(|c| c["method"] == "turn/start").collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(
+            starts[0]["params"]["sandboxPolicy"],
+            serde_json::json!({ "type": "workspaceWrite", "networkAccess": true, "writableRoots": [] }),
+            "写入模式沿用线程自己的 sandbox 策略（保住用户配置的网络权限）"
+        );
+        assert_eq!(
+            starts[1]["params"]["sandboxPolicy"],
+            serde_json::json!({ "type": "readOnly" }),
+            "会话中途切到 Plan，下一回合必须只读"
+        );
+
+        let first_turn_id = mgr.snapshot(&s.id).unwrap().turns[0].id.clone();
+        assert_eq!(first_turn_id, "thr-orig-turn-1");
+        let res = mgr.rewind_to_turn(&s.id, 2, false).unwrap();
+        assert!(!res.context_reset);
+
+        send_and_wait_idle(&mgr, &s.id, "q2 again", 2).await;
+        let calls = read_jsonl(&dir.join("calls.log"));
+        let fork = calls
+            .iter()
+            .find(|c| c["method"] == "thread/fork")
+            .expect("回到此处后应 fork 出新线程");
+        assert_eq!(fork["params"]["threadId"], "thr-orig");
+        assert_eq!(fork["params"]["lastTurnId"], first_turn_id);
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("thr-forked"));
+        assert_eq!(snap.pending_rewind, None);
+        // fork 回推的（有损）历史与本地保留的回合等长：保留本地富信息，不整段顶替
+        assert_eq!(snap.turns[0].id, first_turn_id);
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 关闭仍在运行的页签：先 `turn/interrupt` 中断回合，再退订线程。共享进程里只退订不中断的话，
+/// 回合会在后台继续跑、继续改文件。
+#[test]
+fn closing_a_running_codex_tab_interrupts_the_turn_first() {
+    let dir = make_temp_dir("codex-close");
+    let bin = write_node_mock_bin(&dir, "mock-codex-close", MOCK_CODEX_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "hold on, long task".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.status, AgentRunStatus::Working);
+        let turn_id = snap.turns.last().unwrap().id.clone();
+
+        mgr.close_tab(&s.id);
+        let calls = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let calls = read_jsonl(&dir.join("calls.log"));
+                if calls.iter().any(|c| c["method"] == "thread/unsubscribe") {
+                    return calls;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("关闭页签后应退订线程");
+        let idx = |m: &str| calls.iter().position(|c| c["method"] == m);
+        let interrupt = idx("turn/interrupt").expect("关闭运行中的页签必须先中断回合");
+        assert!(interrupt < idx("thread/unsubscribe").unwrap());
+        assert_eq!(calls[interrupt]["params"]["turnId"], turn_id);
+    });
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

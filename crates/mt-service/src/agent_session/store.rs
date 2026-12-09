@@ -2,7 +2,7 @@
 //! 与专用后台合并写线程（[`AgentPersistWriter`]）。
 //!
 //! 严格独立于 `config.db` 与 `layout.db`：
-//! - Schema v3 采用条目级 `agent_items` 表 + 回合元数据表 `agent_turns`，单次工具事件
+//! - Schema v5 采用条目级 `agent_items` 表 + 回合元数据表 `agent_turns`，单次工具事件
 //!   只 upsert 受影响的条目，写盘量 O(1)，与会话总回合数无关（P0-2）；
 //! - 专用 OS 写线程按会话 300ms 合并增量补丁，回合结束 / 审批 / 进程退出 / 应用退出时
 //!   立即刷盘，不在 tokio 工作线程上同步写 SQLite；
@@ -19,14 +19,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
-    PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, TurnDiffRef, TurnStatus,
+    PendingRewind, PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, TurnDiffRef, TurnStatus,
     estimate_turn_visual_rows,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DB_FILE_NAME: &str = "agent_sessions.db";
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
 const SCHEMA: &str = "
@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS agent_threads (
     is_open_tab      INTEGER NOT NULL DEFAULT 1,
     tab_order        INTEGER NOT NULL DEFAULT 0,
     usage_json       TEXT,
+    pending_rewind   TEXT,
     created_at_ms    INTEGER NOT NULL,
     updated_at_ms    INTEGER NOT NULL
 );
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS agent_turns (
     items_json      TEXT NOT NULL DEFAULT '[]',
     turn_diff_json  TEXT,
     cost_usd        REAL,
+    cli_anchor      TEXT,
     PRIMARY KEY (thread_id, seq)
 );
 
@@ -157,6 +159,7 @@ pub struct ThreadMetaRow {
     pub is_open_tab: bool,
     pub tab_order: i64,
     pub usage: ThreadUsageSummary,
+    pub pending_rewind: Option<PendingRewind>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -178,6 +181,7 @@ impl ThreadMetaRow {
             is_open_tab,
             tab_order,
             usage: state.usage.clone(),
+            pending_rewind: state.pending_rewind.clone(),
             created_at_ms: state.created_at_ms,
             updated_at_ms: state.updated_at_ms,
         }
@@ -194,6 +198,7 @@ pub struct TurnMetaRow {
     pub completed_at_ms: Option<i64>,
     pub turn_diff: Option<TurnDiffRef>,
     pub cost_usd: Option<f64>,
+    pub cli_anchor: Option<String>,
 }
 
 impl TurnMetaRow {
@@ -206,7 +211,48 @@ impl TurnMetaRow {
             completed_at_ms: turn.completed_at_ms,
             turn_diff: turn.turn_diff.clone(),
             cost_usd: turn.cost_usd,
+            cli_anchor: turn.cli_anchor.clone(),
         }
+    }
+}
+
+/// 「从 `from_seq` 起整段替换」：删掉库里该会话 `seq >= from_seq` 的全部回合与条目，再写入 `turns`。
+///
+/// ⚠️ 内存里的 [`AgentThreadState::turns`] 可能只是分页载入的尾部（`has_older_turns`），
+/// 所以整段替换绝不能从 0 开始删——那会把没载入的更早历史永久删掉。起点一律经
+/// [`TurnsReplace::loaded_tail`] / [`TurnsReplace::truncate_from`] 算出。
+#[derive(Clone, Debug)]
+pub struct TurnsReplace {
+    pub from_seq: u64,
+    pub turns: Vec<AgentTurn>,
+}
+
+impl TurnsReplace {
+    /// 用内存里已载入的回合替换库里对应的那一段：全部在内存时从头替换，
+    /// 否则只从已载入的最早一个回合起替换。
+    pub fn loaded_tail(state: &AgentThreadState) -> Self {
+        let from_seq = if state.has_older_turns {
+            // 有更早历史却一个回合都没载入：没有可替换的段，什么也不删
+            state.turns.first().map_or(u64::MAX, |t| t.seq)
+        } else {
+            0
+        };
+        Self {
+            from_seq,
+            turns: state.turns.clone(),
+        }
+    }
+
+    /// 截断：删掉 `seq >= from_seq` 的回合，不写入任何回合。
+    pub fn truncate_from(from_seq: u64) -> Self {
+        Self {
+            from_seq,
+            turns: Vec::new(),
+        }
+    }
+
+    fn sql_from_seq(&self) -> i64 {
+        i64::try_from(self.from_seq).unwrap_or(i64::MAX)
     }
 }
 
@@ -215,7 +261,7 @@ impl TurnMetaRow {
 pub struct ThreadWritePatch {
     pub thread_id: AgentSessionId,
     pub thread_meta: Option<ThreadMetaRow>,
-    pub replace_turns: Option<Vec<AgentTurn>>,
+    pub replace_turns: Option<TurnsReplace>,
     pub turns: BTreeMap<u64, TurnMetaRow>,
     pub items: BTreeMap<(u64, usize), TimelineItem>,
 }
@@ -239,7 +285,7 @@ impl ThreadWritePatch {
             return Some(Self {
                 thread_id: state.id.clone(),
                 thread_meta,
-                replace_turns: Some(state.turns.clone()),
+                replace_turns: Some(TurnsReplace::loaded_tail(state)),
                 turns: BTreeMap::new(),
                 items: BTreeMap::new(),
             });
@@ -274,11 +320,28 @@ impl ThreadWritePatch {
         })
     }
 
+    /// 线程元数据 + 内存里已载入的全部回合（分页载入时只覆盖已载入的那一段，见 [`TurnsReplace`]）。
     pub fn full_snapshot(state: &AgentThreadState, is_open_tab: bool, tab_order: i64) -> Self {
         Self {
             thread_id: state.id.clone(),
             thread_meta: Some(ThreadMetaRow::from_state(state, is_open_tab, tab_order)),
-            replace_turns: Some(state.turns.clone()),
+            replace_turns: Some(TurnsReplace::loaded_tail(state)),
+            turns: BTreeMap::new(),
+            items: BTreeMap::new(),
+        }
+    }
+
+    /// 线程元数据 + 删掉 `seq >= from_seq` 的回合（「回到此处」截断）。更早的回合不动。
+    pub fn truncate_from(
+        state: &AgentThreadState,
+        from_seq: u64,
+        is_open_tab: bool,
+        tab_order: i64,
+    ) -> Self {
+        Self {
+            thread_id: state.id.clone(),
+            thread_meta: Some(ThreadMetaRow::from_state(state, is_open_tab, tab_order)),
+            replace_turns: Some(TurnsReplace::truncate_from(from_seq)),
             turns: BTreeMap::new(),
             items: BTreeMap::new(),
         }
@@ -298,10 +361,24 @@ impl ThreadWritePatch {
         if let Some(meta) = other.thread_meta {
             self.thread_meta = Some(meta);
         }
-        if let Some(all_turns) = other.replace_turns {
-            self.replace_turns = Some(all_turns);
-            self.turns.clear();
-            self.items.clear();
+        if let Some(newer) = other.replace_turns {
+            // 新的整段替换只覆盖 `seq >= newer.from_seq`：更早那部分里，旧替换写入的回合与
+            // 之后排进来的增量仍然有效，不能一并丢掉。
+            let cut = newer.from_seq;
+            self.turns.retain(|seq, _| *seq < cut);
+            self.items.retain(|(seq, _), _| *seq < cut);
+            self.replace_turns = Some(match self.replace_turns.take() {
+                Some(older) => {
+                    let mut turns: Vec<AgentTurn> =
+                        older.turns.into_iter().filter(|t| t.seq < cut).collect();
+                    turns.extend(newer.turns);
+                    TurnsReplace {
+                        from_seq: older.from_seq.min(cut),
+                        turns,
+                    }
+                }
+                None => newer,
+            });
         } else {
             for (seq, turn) in other.turns {
                 self.turns.insert(seq, turn);
@@ -395,10 +472,17 @@ impl AgentSessionDb {
                 upsert_thread_meta_tx(&tx, meta)?;
                 thread_writes += 1;
             }
-            if let Some(all_turns) = &patch.replace_turns {
-                tx.execute("DELETE FROM agent_items WHERE thread_id = ?1", params![tid])?;
-                tx.execute("DELETE FROM agent_turns WHERE thread_id = ?1", params![tid])?;
-                for turn in all_turns {
+            if let Some(replace) = &patch.replace_turns {
+                let from = replace.sql_from_seq();
+                tx.execute(
+                    "DELETE FROM agent_items WHERE thread_id = ?1 AND turn_seq >= ?2",
+                    params![tid, from],
+                )?;
+                tx.execute(
+                    "DELETE FROM agent_turns WHERE thread_id = ?1 AND seq >= ?2",
+                    params![tid, from],
+                )?;
+                for turn in &replace.turns {
                     upsert_turn_meta_tx(&tx, tid, &TurnMetaRow::from_turn(turn))?;
                     turn_writes += 1;
                     for (idx, item) in turn.items.iter().enumerate() {
@@ -475,7 +559,7 @@ impl AgentSessionDb {
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
                     title, custom_title, model, reasoning_effort, permission_mode, usage_json,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms, pending_rewind
              FROM agent_threads
              WHERE is_open_tab = 1
              ORDER BY project_id ASC, tab_order ASC, created_at_ms ASC",
@@ -531,7 +615,7 @@ impl AgentSessionDb {
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
                     title, custom_title, model, reasoning_effort, permission_mode, usage_json,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms, pending_rewind
              FROM agent_threads
              WHERE driver = ?1 AND cli_session_id = ?2
              ORDER BY updated_at_ms DESC
@@ -801,12 +885,17 @@ fn run_writer_loop(
 fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -> Result<()> {
     let usage_json = serde_json::to_string(&meta.usage).unwrap_or_default();
     let mode_str = permission_mode_to_db(meta.permission_mode);
+    let pending_rewind_json = meta
+        .pending_rewind
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     tx.execute(
         "INSERT INTO agent_threads (
             id, project_id, driver, cwd, worktree_branch, cli_session_id,
             title, custom_title, model, reasoning_effort, permission_mode, is_open_tab, tab_order,
-            usage_json, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            usage_json, created_at_ms, updated_at_ms, pending_rewind
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(id) DO UPDATE SET
             cwd = excluded.cwd,
             worktree_branch = excluded.worktree_branch,
@@ -819,7 +908,8 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
             is_open_tab = excluded.is_open_tab,
             tab_order = excluded.tab_order,
             usage_json = excluded.usage_json,
-            updated_at_ms = excluded.updated_at_ms",
+            updated_at_ms = excluded.updated_at_ms,
+            pending_rewind = excluded.pending_rewind",
         params![
             meta.id.as_str(),
             meta.project_id,
@@ -837,6 +927,7 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
             usage_json,
             meta.created_at_ms,
             meta.updated_at_ms,
+            pending_rewind_json,
         ],
     )?;
     Ok(())
@@ -856,14 +947,15 @@ fn upsert_turn_meta_tx(
     tx.execute(
         "INSERT INTO agent_turns (
             thread_id, seq, turn_id, status, started_at_ms, completed_at_ms,
-            items_json, turn_diff_json, cost_usd
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8)
+            items_json, turn_diff_json, cost_usd, cli_anchor
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9)
          ON CONFLICT(thread_id, seq) DO UPDATE SET
             turn_id = excluded.turn_id,
             status = excluded.status,
             completed_at_ms = excluded.completed_at_ms,
             turn_diff_json = excluded.turn_diff_json,
-            cost_usd = excluded.cost_usd",
+            cost_usd = excluded.cost_usd,
+            cli_anchor = excluded.cli_anchor",
         params![
             thread_id,
             turn.seq as i64,
@@ -873,6 +965,7 @@ fn upsert_turn_meta_tx(
             turn.completed_at_ms,
             turn_diff_json,
             turn.cost_usd,
+            turn.cli_anchor,
         ],
     )?;
     Ok(())
@@ -909,23 +1002,34 @@ fn init_connection(conn: &Connection) -> Result<()> {
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
     let _ = conn.pragma_update(None, "foreign_keys", "ON");
     conn.execute_batch(SCHEMA)?;
-    // 兼容 schema v1 存量库：若缺少 reasoning_effort 列则平滑补列
-    let has_effort_col = {
-        let mut stmt = conn.prepare("PRAGMA table_info(agent_threads)")?;
+    // 存量库平滑补列：v1 缺 agent_threads.reasoning_effort；v4 及以前缺 agent_turns.cli_anchor
+    // 与 agent_threads.pending_rewind
+    ensure_column(conn, "agent_threads", "reasoning_effort", "TEXT")?;
+    ensure_column(conn, "agent_turns", "cli_anchor", "TEXT")?;
+    ensure_column(conn, "agent_threads", "pending_rewind", "TEXT")?;
+    migrate_legacy_turn_items(conn)?;
+    // 只往上抬版本号：更新的版本写过的库被旧版本打开时不把版本号改回去
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+        params![SCHEMA_VERSION.to_string()],
+    )?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let exists = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let cols: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(Result::ok)
             .collect();
-        cols.iter().any(|c| c == "reasoning_effort")
+        cols.iter().any(|c| c == column)
     };
-    if !has_effort_col {
-        conn.execute("ALTER TABLE agent_threads ADD COLUMN reasoning_effort TEXT", [])?;
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
     }
-    migrate_legacy_turn_items(conn)?;
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
-        params![SCHEMA_VERSION.to_string()],
-    )?;
     Ok(())
 }
 
@@ -975,6 +1079,10 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
     let usage_json: Option<String> = row.get(11)?;
     let created_at_ms: i64 = row.get(12)?;
     let updated_at_ms: i64 = row.get(13)?;
+    let pending_rewind_raw: Option<String> = row.get(14)?;
+    let pending_rewind = pending_rewind_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<PendingRewind>(s).ok());
 
     let usage = usage_json
         .as_deref()
@@ -1008,6 +1116,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         queue_paused: false,
         usage,
         last_error: None,
+        pending_rewind,
         created_at_ms,
         updated_at_ms,
     })
@@ -1033,54 +1142,44 @@ fn load_turns(conn: &Connection, id: &AgentSessionId) -> Result<Vec<AgentTurn>> 
         }
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT seq, turn_id, status, started_at_ms, completed_at_ms,
-                items_json, turn_diff_json, cost_usd
-         FROM agent_turns
-         WHERE thread_id = ?1
-         ORDER BY seq ASC",
-    )?;
-    let rows = stmt.query_map(params![id.as_str()], |row| {
-        let seq = row.get::<_, i64>(0)? as u64;
-        let turn_id: String = row.get(1)?;
-        let status_raw: String = row.get(2)?;
-        let started_at_ms: i64 = row.get(3)?;
-        let completed_at_ms: Option<i64> = row.get(4)?;
-        let items_raw: String = row.get(5)?;
-        let diff_raw: Option<String> = row.get(6)?;
-        let cost_usd: Option<f64> = row.get(7)?;
-        Ok((
-            seq,
-            turn_id,
-            status_raw,
-            started_at_ms,
-            completed_at_ms,
-            items_raw,
-            diff_raw,
-            cost_usd,
-        ))
-    })?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TURN_COLUMNS} FROM agent_turns WHERE thread_id = ?1 ORDER BY seq ASC"
+    ))?;
+    let rows = stmt.query_map(params![id.as_str()], map_turn_row)?;
     let mut turns = Vec::new();
     for r in rows {
-        let (seq, turn_id, status_raw, started_at_ms, completed_at_ms, items_raw, diff_raw, cost_usd) = r?;
-        let items = match items_by_seq.remove(&seq) {
-            Some(list) if !list.is_empty() => list,
-            _ => serde_json::from_str(&items_raw).unwrap_or_default(),
-        };
-        let turn_diff = diff_raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
-        let status = serde_json::from_str(&status_raw).unwrap_or_default();
-        turns.push(AgentTurn {
-            id: turn_id,
-            seq,
-            status,
-            started_at_ms,
-            completed_at_ms,
-            items,
-            turn_diff,
-            cost_usd,
-        });
+        let mut turn = r?;
+        if let Some(list) = items_by_seq.remove(&turn.seq)
+            && !list.is_empty()
+        {
+            turn.items = list;
+        }
+        turns.push(turn);
     }
     Ok(turns)
+}
+
+/// `agent_turns` 的读取列，与 [`map_turn_row`] 的下标一一对应。
+const TURN_COLUMNS: &str = "seq, turn_id, status, started_at_ms, completed_at_ms,
+    items_json, turn_diff_json, cost_usd, cli_anchor";
+
+/// 读一行 `agent_turns`。条目先取 schema v1/v2 遗留的 `items_json`，调用方再用 `agent_items`
+/// 表里的条目覆盖（非空时）。
+fn map_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTurn> {
+    let items_raw: String = row.get(5)?;
+    let diff_raw: Option<String> = row.get(6)?;
+    let status_raw: String = row.get(2)?;
+    Ok(AgentTurn {
+        seq: row.get::<_, i64>(0)? as u64,
+        id: row.get(1)?,
+        status: serde_json::from_str(&status_raw).unwrap_or_default(),
+        started_at_ms: row.get(3)?,
+        completed_at_ms: row.get(4)?,
+        items: serde_json::from_str(&items_raw).unwrap_or_default(),
+        turn_diff: diff_raw.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+        cost_usd: row.get(7)?,
+        cli_anchor: row.get(8)?,
+    })
 }
 
 /// 按回合逆序分页读取 `before_seq` 之前的回合，直到累计预估行数达到 `row_budget`（至少 1 个回合）。
@@ -1100,49 +1199,24 @@ fn load_turns_page_conn(
         .max(0) as usize;
 
     let mut stmt = if before_seq.is_some() {
-        conn.prepare(
-            "SELECT seq, turn_id, status, started_at_ms, completed_at_ms,
-                    items_json, turn_diff_json, cost_usd
-             FROM agent_turns
+        conn.prepare(&format!(
+            "SELECT {TURN_COLUMNS} FROM agent_turns
              WHERE thread_id = ?1 AND seq < ?2
-             ORDER BY seq DESC",
-        )?
+             ORDER BY seq DESC"
+        ))?
     } else {
-        conn.prepare(
-            "SELECT seq, turn_id, status, started_at_ms, completed_at_ms,
-                    items_json, turn_diff_json, cost_usd
-             FROM agent_turns
+        conn.prepare(&format!(
+            "SELECT {TURN_COLUMNS} FROM agent_turns
              WHERE thread_id = ?1
-             ORDER BY seq DESC",
-        )?
+             ORDER BY seq DESC"
+        ))?
     };
 
-    let map_row = |row: &rusqlite::Row<'_>| {
-        let seq = row.get::<_, i64>(0)? as u64;
-        let turn_id: String = row.get(1)?;
-        let status_raw: String = row.get(2)?;
-        let started_at_ms: i64 = row.get(3)?;
-        let completed_at_ms: Option<i64> = row.get(4)?;
-        let items_raw: String = row.get(5)?;
-        let diff_raw: Option<String> = row.get(6)?;
-        let cost_usd: Option<f64> = row.get(7)?;
-        Ok((
-            seq,
-            turn_id,
-            status_raw,
-            started_at_ms,
-            completed_at_ms,
-            items_raw,
-            diff_raw,
-            cost_usd,
-        ))
-    };
-
-    let turn_rows: Vec<_> = if let Some(bseq) = before_seq {
-        stmt.query_map(params![tid, bseq as i64], map_row)?
+    let turn_rows: Vec<AgentTurn> = if let Some(bseq) = before_seq {
+        stmt.query_map(params![tid, bseq as i64], map_turn_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
-        stmt.query_map(params![tid], map_row)?
+        stmt.query_map(params![tid], map_turn_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
@@ -1167,36 +1241,23 @@ fn load_turns_page_conn(
     let mut est_rows = 0usize;
     let mut has_more = false;
 
-    for (idx, (seq, turn_id, status_raw, started_at_ms, completed_at_ms, items_raw, diff_raw, cost_usd)) in
-        turn_rows.iter().enumerate()
-    {
+    let total_rows = turn_rows.len();
+    for (idx, mut turn) in turn_rows.into_iter().enumerate() {
         if !picked.is_empty() && est_rows >= budget {
             has_more = true;
             break;
         }
-        let mut items: Vec<TimelineItem> = item_stmt
-            .query_map(params![tid, *seq as i64], |r| r.get::<_, String>(0))?
+        let items: Vec<TimelineItem> = item_stmt
+            .query_map(params![tid, turn.seq as i64], |r| r.get::<_, String>(0))?
             .filter_map(Result::ok)
             .filter_map(|raw| serde_json::from_str::<TimelineItem>(&raw).ok())
             .collect();
-        if items.is_empty() {
-            items = serde_json::from_str(items_raw).unwrap_or_default();
+        if !items.is_empty() {
+            turn.items = items;
         }
-        let turn_diff = diff_raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
-        let status = serde_json::from_str(status_raw).unwrap_or_default();
-        let turn = AgentTurn {
-            id: turn_id.clone(),
-            seq: *seq,
-            status,
-            started_at_ms: *started_at_ms,
-            completed_at_ms: *completed_at_ms,
-            items,
-            turn_diff,
-            cost_usd: *cost_usd,
-        };
         est_rows += estimate_turn_visual_rows(&turn);
         picked.push(turn);
-        if idx + 1 == turn_rows.len() {
+        if idx + 1 == total_rows {
             has_more = false;
         }
     }
@@ -1273,6 +1334,7 @@ mod tests {
             ],
             turn_diff: None,
             cost_usd: Some(0.03),
+            cli_anchor: None,
         });
 
         db.save_thread(&st, true, 0).unwrap();
@@ -1332,6 +1394,7 @@ mod tests {
                 ],
                 turn_diff: None,
                 cost_usd: None,
+                cli_anchor: None,
             });
         }
         db.save_thread(&st, true, 0).unwrap();
@@ -1499,6 +1562,7 @@ mod tests {
                 ],
                 turn_diff: None,
                 cost_usd: None,
+                cli_anchor: None,
             });
         }
         db.save_thread(&st, true, 0).unwrap();
