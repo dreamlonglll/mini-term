@@ -596,6 +596,8 @@ impl AppStore {
         for pty_id in pty_ids {
             self.dispose_terminal(pty_id, cx);
         }
+        self.agent_manager.remove_project_sessions(id);
+        self.sync_agent_summaries();
 
         self.project_states.remove(id);
         self.expanded_dirs.remove(id);

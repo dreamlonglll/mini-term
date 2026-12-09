@@ -1211,6 +1211,38 @@ impl Render for TitleBar {
                         window,
                         cx,
                     ))
+                    // 无工作区页签时（WorkbenchTabBar 折叠为纯拖拽留白），胶囊旁留一颗轻量 `✦` 按钮，
+                    // 作为新建 GUI AI 会话的低侵入入口；有页签时页签条末尾已有 `+✦`，这里自动收起避免重出。
+                    .when(!has_workbench_tabs, |el| {
+                        let key_label = crate::hotkeys::hotkey_label("newAgentSession");
+                        let tip = if key_label.is_empty() {
+                            t("agentSession", "newSessionTip").to_string()
+                        } else {
+                            format!("{} ({key_label})", t("agentSession", "newSessionTip"))
+                        };
+                        el.child(
+                            div()
+                                .id("titlebar-new-agent")
+                                .flex_none()
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(ui::font_px(12.0))
+                                .text_color(ui::text_muted())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(ui::bg_elevated()).text_color(ui::accent())
+                                })
+                                .tip(tip)
+                                .child("✦")
+                                .on_click(|_, window, cx| {
+                                    crate::agent_session::open_new_session_dialog(None, window, cx);
+                                }),
+                        )
+                    })
             }));
 
         if let Some(target_w) = aligned_left {

@@ -4,6 +4,7 @@
 //! 监听及 diff 算法：单测无需链接 GPUI / WebView / Direct3D，并自动归入
 //! `.github/scripts/non_gpui_packages.mjs` 的跨平台快速测试集。
 
+pub mod agent_session;
 pub mod ai;
 pub mod cli;
 pub mod config_writer;

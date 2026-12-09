@@ -45,6 +45,8 @@ pub struct ProjectState {
     pub closed_panes: Vec<ClosedPane>,
     /// 这个项目上次聚焦的 pane（纯运行时，不落盘）。
     pub last_focused_pane_id: Option<String>,
+    /// 该项目下所有已打开 GUI Agent 会话的实时状态灯快照（由 `AppStore` 同步，纯运行时）。
+    pub agent_lights: Vec<StatusLight>,
 }
 
 impl ProjectState {
@@ -137,18 +139,20 @@ impl ProjectState {
         self.layouts().flat_map(|l| l.pty_ids()).collect()
     }
 
-    /// 跨全部面板的聚合显示档位（含第五档 attention）。
+    /// 跨全部面板与 GUI 会话的聚合显示档位（含第五档 attention）。
     pub fn highest_light(&self) -> StatusLight {
         self.layouts()
             .map(SplitNode::highest_light)
+            .chain(self.agent_lights.iter().copied())
             .max()
             .unwrap_or_default()
     }
 
-    /// [`Self::highest_light`] 的逐 pane 映射版。
+    /// [`Self::highest_light`] 的逐 pane / GUI 会话映射版。
     pub fn highest_light_by(&self, map: fn(StatusLight) -> StatusLight) -> StatusLight {
         self.layouts()
             .map(|l| l.highest_light_by(map))
+            .chain(self.agent_lights.iter().copied().map(map))
             .max()
             .unwrap_or_default()
     }

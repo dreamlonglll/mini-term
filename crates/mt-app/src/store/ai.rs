@@ -517,7 +517,7 @@ impl AppStore {
         }
     }
 
-    fn notify_prefs(&self) -> NotifyPrefs {
+    pub(super) fn notify_prefs(&self) -> NotifyPrefs {
         NotifyPrefs {
             sound: self.config.ai_completion_sound,
             flash: self.config.ai_completion_taskbar_flash,
@@ -544,6 +544,9 @@ impl AppStore {
             // 其余 pane 的绿点留着 —— 回来之后得还看得出是哪几个做完了没看
             if let Some(pane_id) = self.focused_pane_id.clone() {
                 self.done.mark_seen(&pane_id);
+            }
+            if let Some(agent_id) = self.active_agent_tab_id.clone() {
+                self.done.mark_seen(&agent_id.tracker_id());
             }
         }
         cx.changed(StoreEvent::WindowFocusChanged);
@@ -582,7 +585,8 @@ impl AppStore {
     /// ⚠️ **顺序不确定**:`project_states` 是 `HashMap`,遍历顺序每次都可能不同。
     /// 消费方要么与顺序无关(取最高档),要么自己排序(见 [`collect_ai_projects`])。
     fn pane_refs(&self, only_project: Option<&str>) -> Vec<PaneRef<'_>> {
-        self.project_states
+        let mut out: Vec<PaneRef<'_>> = self
+            .project_states
             .iter()
             .filter(|(pid, _)| only_project.is_none_or(|only| only == pid.as_str()))
             .flat_map(|(pid, state)| {
@@ -595,7 +599,9 @@ impl AppStore {
                     attention: p.attention,
                 })
             })
-            .collect()
+            .collect();
+        self.append_agent_pane_refs(only_project, &mut out);
+        out
     }
 
     /// 「进入 AI agent 的项目」按项目聚合(`store.ts::collectAiProjects` 等价物)。

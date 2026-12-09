@@ -1428,6 +1428,8 @@ enum ProjectMenuAction {
     EditDescription,
     OpenInFolder,
     CopyAbsolutePath,
+    /// 新建非终端 GUI AI 会话([`crate::agent_session`])。
+    NewAgentSession,
     /// 「关联 SSH」弹窗([`crate::ssh_assoc`])。
     AssociateSsh,
     /// 项目环境变量弹窗([`crate::env_vars`])。
@@ -1451,6 +1453,7 @@ fn project_menu_actions(is_remote: bool) -> Vec<Option<ProjectMenuAction>> {
     out.push(Some(CopyAbsolutePath));
     if !is_remote {
         out.push(None);
+        out.push(Some(NewAgentSession));
         out.push(Some(AssociateSsh));
         out.push(Some(EnvVars));
         out.push(Some(Worktrees));
@@ -1780,6 +1783,15 @@ fn project_menu(
                     t("projectList", "menu.copyAbsolutePath"),
                     move |_window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                    },
+                )
+            }
+            ProjectMenuAction::NewAgentSession => {
+                let id = row.id.clone();
+                menu::item(
+                    t("projectList", "menu.newAgentSession"),
+                    move |window, cx| {
+                        crate::agent_session::open_new_session_dialog(Some(id.clone()), window, cx);
                     },
                 )
             }
@@ -6320,6 +6332,7 @@ mod tests {
                 Some(OpenInFolder),
                 Some(CopyAbsolutePath),
                 None,
+                Some(NewAgentSession),
                 Some(AssociateSsh),
                 Some(EnvVars),
                 Some(Worktrees),

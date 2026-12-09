@@ -284,6 +284,7 @@ export const settings = {
       tabsSplits: "标签与分屏",
       // 动作描述
       newTerminal: "新建终端标签",
+      newAgentSession: "新建 AI 会话（GUI 页签）",
       closePane: "关闭当前分屏区域",
       closeTab: "关闭当前终端标签",
       renamePane: "重命名当前终端",
@@ -724,6 +725,7 @@ export const settings = {
       tabsSplits: "Tabs & splits",
       // Action descriptions
       newTerminal: "New terminal tab",
+      newAgentSession: "New AI session (GUI tab)",
       closePane: "Close current pane",
       closeTab: "Close current terminal tab",
       renamePane: "Rename current terminal",

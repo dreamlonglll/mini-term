@@ -28,8 +28,8 @@ use crate::usage_panel::UsagePanel;
 use crate::workbench_area::{WorkbenchArea, WorkbenchTabBar};
 use crate::{
     ClosePane, CloseTerminalTab, FocusDown, FocusLeft, FocusRight, FocusUp, GlobalSearch,
-    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewTerminal, NextPane,
-    OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
+    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewAgentSession, NewTerminal,
+    NextPane, OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
     ResizeSplitDown, ResizeSplitLeft, ResizeSplitRight, ResizeSplitUp, SelectPane, SplitDown,
     SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleGit, ToggleMaximizePane,
     ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, activity_bar,
@@ -848,6 +848,16 @@ impl Workspace {
         else {
             return false;
         };
+        if let Some(sid) = mt_app_core::agent_session::AgentSessionId::from_tracker_id(&pane_id) {
+            self.store.update(cx, |store, cx| {
+                store.set_active_project(&project_id, cx);
+            });
+            self.workbench_area.update(cx, |area, cx| {
+                area.open_agent_session_tab(&project_id, sid, window, cx);
+            });
+            project_list::reveal(&project_id, cx);
+            return true;
+        }
         self.store.update(cx, |store, cx| {
             store.set_active_project(&project_id, cx);
             store.activate_pane(&project_id, &pane_id, window, cx);

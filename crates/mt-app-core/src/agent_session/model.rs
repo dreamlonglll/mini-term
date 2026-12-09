@@ -1,0 +1,766 @@
+//! GUI Agent Session 规范领域模型（无 GPUI / 无运行时依赖）。
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::tree::{PaneStatus, StatusLight};
+
+/// 稳定会话标识（UUID 字符串），独立于 PTY 的自增 `u32`。
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentSessionId(pub String);
+
+impl AgentSessionId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// 供 `DoneTracker` / `StatusTransition` / 托盘聚合使用的稳定键，与终端 pane id 互不碰撞。
+    pub fn tracker_id(&self) -> String {
+        format!("agent:{}", self.0)
+    }
+
+    /// 从 `tracker_id` 还原 `AgentSessionId`（终端 pane id 返回 `None`）。
+    pub fn from_tracker_id(raw: &str) -> Option<Self> {
+        raw.strip_prefix("agent:").map(|s| Self(s.to_string()))
+    }
+}
+
+impl fmt::Display for AgentSessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// 跨终端与 GUI Session 的泛化会话主键（供状态灯、提醒中心与未来移动端中转共用）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SessionKey {
+    Terminal(u32),
+    Agent(AgentSessionId),
+}
+
+/// 支持的底层结构化协议驱动种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDriverKind {
+    CodexAppServer,
+    ClaudeStream,
+}
+
+impl AgentDriverKind {
+    /// 供持久化与 `mt_ai::AgentKind` 对齐的短键名。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::CodexAppServer => "codex",
+            Self::ClaudeStream => "claude",
+        }
+    }
+
+    /// 界面展示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CodexAppServer => "Codex",
+            Self::ClaudeStream => "Claude Code",
+        }
+    }
+
+    /// 从配置 / 历史会话的 agent 标识解析（`"claude"` / `"claude-code"` / `"codex"`）。
+    pub fn from_agent_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "codex" | "codex_app_server" => Some(Self::CodexAppServer),
+            "claude" | "claude-code" | "claude_stream" => Some(Self::ClaudeStream),
+            _ => None,
+        }
+    }
+
+    pub fn default_capabilities(self) -> DriverCapabilities {
+        match self {
+            Self::CodexAppServer => DriverCapabilities {
+                can_steer: true,
+                can_switch_mode: true,
+                can_switch_model: true,
+                can_fork: true,
+                has_native_turn_diff: true,
+                supports_local_image: true,
+                supports_thinking_tokens: false,
+            },
+            Self::ClaudeStream => DriverCapabilities {
+                can_steer: false,
+                can_switch_mode: true,
+                can_switch_model: true,
+                can_fork: true,
+                has_native_turn_diff: false,
+                supports_local_image: true,
+                supports_thinking_tokens: true,
+            },
+        }
+    }
+}
+
+/// 统一的权限/交互模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionMode {
+    /// 手动审批敏感命令与编辑（Claude CLI `--permission-mode manual` ↔ `"default"`；Codex `on-request`）。
+    #[default]
+    Manual,
+    /// 自动放行文件编辑，命令执行仍询问。
+    AcceptEdits,
+    /// 规划只读模式，不直接落盘修改。
+    Plan,
+    /// 全自动放行（Codex `never`；Claude `auto`）。
+    Auto,
+}
+
+impl PermissionMode {
+    pub fn all() -> &'static [Self] {
+        &[Self::Manual, Self::AcceptEdits, Self::Plan, Self::Auto]
+    }
+
+    /// Claude CLI `--permission-mode` / `set_permission_mode` 线缆取值。
+    pub fn as_claude_cli_arg(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Claude `set_permission_mode` control_request 线缆取值（兼容 `"default"` / `"manual"`）。
+    pub fn from_claude_wire(raw: &str) -> Self {
+        match raw {
+            "acceptEdits" => Self::AcceptEdits,
+            "plan" => Self::Plan,
+            "auto" | "bypassPermissions" => Self::Auto,
+            _ => Self::Manual,
+        }
+    }
+
+    /// Codex `approvalPolicy` 线缆取值。
+    pub fn as_codex_approval_policy(self) -> &'static str {
+        match self {
+            Self::Manual => "untrusted",
+            Self::AcceptEdits => "on-request",
+            Self::Plan => "on-request",
+            Self::Auto => "never",
+        }
+    }
+
+    /// Codex `sandbox` 线缆取值。
+    pub fn as_codex_sandbox(self) -> &'static str {
+        match self {
+            Self::Plan => "read-only",
+            Self::Manual | Self::AcceptEdits | Self::Auto => "workspace-write",
+        }
+    }
+
+    pub fn from_codex_wire(approval: &str, sandbox: Option<&str>) -> Self {
+        if sandbox == Some("read-only") || sandbox == Some("readOnly") {
+            return Self::Plan;
+        }
+        match approval {
+            "never" => Self::Auto,
+            "on-request" => Self::AcceptEdits,
+            _ => Self::Manual,
+        }
+    }
+}
+
+/// 驱动器能力位表，UI 据此自适应显隐控件。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DriverCapabilities {
+    pub can_steer: bool,
+    pub can_switch_mode: bool,
+    pub can_switch_model: bool,
+    pub can_fork: bool,
+    pub has_native_turn_diff: bool,
+    pub supports_local_image: bool,
+    pub supports_thinking_tokens: bool,
+}
+
+/// 会话运行状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentRunStatus {
+    /// 尚未拉起底层进程或空闲已回收（冷态；发消息时自动热醒/resume）。
+    #[default]
+    Detached,
+    /// 正在握手或恢复会话。
+    Connecting,
+    /// 已连接空闲，等待用户输入。
+    Idle,
+    /// 回合执行中。
+    Working,
+    /// 致命错误或认证失效。
+    Error,
+}
+
+impl AgentRunStatus {
+    /// 映射到与终端 pane 统一的 `PaneStatus`，供五档状态灯与 `DoneTracker` 共用。
+    pub fn to_pane_status(self) -> PaneStatus {
+        match self {
+            Self::Detached => PaneStatus::Idle,
+            Self::Connecting | Self::Working => PaneStatus::AiWorking,
+            Self::Idle => PaneStatus::AiIdle,
+            Self::Error => PaneStatus::Error,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct SlashCommandOption {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThreadUsageSummary {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub total_cost_usd: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentErrorInfo {
+    pub code: String,
+    pub message: String,
+    /// 是否属于认证过期（如 Codex `unauthorized` / Claude `Not logged in`），UI 据此给出登录引导。
+    #[serde(default)]
+    pub auth_required: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnStatus {
+    #[default]
+    InProgress,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// 单个回合的差异来源（Codex 原生 unified diff 或本机隐式 Git Checkpoint 树对象）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum TurnDiffRef {
+    UnifiedPatch {
+        patch: String,
+    },
+    GitCheckpoint {
+        before_ref: String,
+        after_ref: Option<String>,
+        before_tree: String,
+        after_tree: Option<String>,
+    },
+}
+
+/// 用户随消息附带的上下文（图片或 `@文件` 引用）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum MessageAttachment {
+    LocalImage {
+        path: String,
+        #[serde(default)]
+        name: String,
+    },
+    FileMention {
+        path: String,
+        #[serde(default)]
+        display: String,
+    },
+}
+
+/// Composer 提交负载。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComposerSubmission {
+    pub text: String,
+    pub attachments: Vec<MessageAttachment>,
+    /// 若运行中用户选择 Steer（仅支持的驱动）则为 `true`，否则排队。
+    pub steer: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolCategory {
+    Read,
+    Search,
+    Edit,
+    Shell,
+    Mcp,
+    Subagent,
+    #[default]
+    Other,
+}
+
+impl ToolCategory {
+    /// 只读类工具在连续出现时可在 UI 自动收束成一组，避免刷屏。
+    pub fn is_collapsible_readonly(self) -> bool {
+        matches!(self, Self::Read | Self::Search)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolStatus {
+    #[default]
+    Running,
+    WaitingApproval,
+    Completed,
+    Failed,
+    Denied,
+}
+
+/// 编辑类工具抽取出的精简内联差异摘要（供卡片预览与跳 `DiffTab` / `FileViewer`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct InlineFileDiff {
+    pub file_path: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub preview_patch: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanStepStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct PlanStep {
+    pub label: String,
+    pub status: PlanStepStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeLevel {
+    Info,
+    Warning,
+    Error,
+    AuthRequired,
+}
+
+/// 时间线上的原子展示条目。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum TimelineItem {
+    UserMessage {
+        id: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<MessageAttachment>,
+    },
+    Thinking {
+        id: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        estimated_tokens: Option<u64>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        finished: bool,
+    },
+    AssistantText {
+        id: String,
+        #[serde(default)]
+        markdown: String,
+        #[serde(default)]
+        finished: bool,
+    },
+    ToolCall {
+        id: String,
+        #[serde(default)]
+        category: ToolCategory,
+        name: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        input_json: String,
+        #[serde(default)]
+        output_text: String,
+        #[serde(default)]
+        file_diff: Option<InlineFileDiff>,
+        #[serde(default)]
+        status: ToolStatus,
+    },
+    Plan {
+        id: String,
+        #[serde(default)]
+        steps: Vec<PlanStep>,
+    },
+    SystemNotice {
+        id: String,
+        level: NoticeLevel,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct AgentTurn {
+    pub id: String,
+    pub seq: u64,
+    pub status: TurnStatus,
+    pub started_at_ms: i64,
+    pub completed_at_ms: Option<i64>,
+    pub items: Vec<TimelineItem>,
+    pub turn_diff: Option<TurnDiffRef>,
+    pub cost_usd: Option<f64>,
+}
+
+/// 权限审批请求携带的展示载荷。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ApprovalDetail {
+    Command {
+        command: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    FileChange {
+        path: String,
+        #[serde(default)]
+        preview: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    Generic {
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        input_json: String,
+    },
+}
+
+/// 底层协议建议的「进阶放行策略」（如 Claude `setMode(acceptEdits)` 或 Codex `execpolicy_amendment`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalSuggestion {
+    pub label: String,
+    /// 驱动原样消费的序列化负载（JSON 字符串），避免领域层耦合各家专有字段。
+    pub payload_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct InteractiveQuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct InteractiveQuestion {
+    /// 协议侧用于回填 answers 的键（Codex 是 `id`，Claude `AskUserQuestion` 是 `question` 原文）。
+    pub key: String,
+    pub header: String,
+    pub question: String,
+    pub multi_select: bool,
+    pub options: Vec<InteractiveQuestionOption>,
+}
+
+/// 等待用户操作的挂起交互（非空时会话进入 Attention 黄灯态）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PendingInteraction {
+    ToolApproval {
+        request_id: String,
+        #[serde(default)]
+        tool_use_id: Option<String>,
+        tool_name: String,
+        title: String,
+        detail: ApprovalDetail,
+        #[serde(default)]
+        suggestions: Vec<ApprovalSuggestion>,
+    },
+    UserQuestion {
+        request_id: String,
+        #[serde(default)]
+        tool_use_id: Option<String>,
+        questions: Vec<InteractiveQuestion>,
+    },
+}
+
+impl PendingInteraction {
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::ToolApproval { request_id, .. } | Self::UserQuestion { request_id, .. } => {
+                request_id
+            }
+        }
+    }
+
+    pub fn attention_cause(&self) -> &'static str {
+        match self {
+            Self::ToolApproval { .. } => "PermissionRequest",
+            Self::UserQuestion { .. } => "Elicitation",
+        }
+    }
+}
+
+/// 用户对权限审批的决定。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowForSession,
+    /// 采用协议给出的某条建议策略（下标或序列化负载）。
+    AllowWithSuggestion {
+        payload_json: String,
+    },
+    Deny {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    CancelTurn,
+}
+
+/// 用户对交互请求的回复。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum InteractionReply {
+    Approval {
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+    QuestionAnswers {
+        request_id: String,
+        /// `question.key` -> 选中项标签（多选以 `", "` 拼装或各自驱动解析）。
+        answers: HashMap<String, String>,
+    },
+}
+
+/// 单个 GUI Agent 会话的权威状态快照。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentThreadState {
+    pub id: AgentSessionId,
+    pub project_id: String,
+    pub driver: AgentDriverKind,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub cli_session_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub custom_title: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub status: AgentRunStatus,
+    #[serde(default)]
+    pub capabilities: DriverCapabilities,
+    #[serde(default)]
+    pub available_models: Vec<ModelOption>,
+    #[serde(default)]
+    pub available_commands: Vec<SlashCommandOption>,
+    #[serde(default)]
+    pub turns: Vec<AgentTurn>,
+    #[serde(default)]
+    pub pending_interactions: Vec<PendingInteraction>,
+    #[serde(default)]
+    pub queued_prompts: Vec<ComposerSubmission>,
+    #[serde(default)]
+    pub usage: ThreadUsageSummary,
+    #[serde(default)]
+    pub last_error: Option<AgentErrorInfo>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl AgentThreadState {
+    pub fn new(
+        id: AgentSessionId,
+        project_id: String,
+        driver: AgentDriverKind,
+        cwd: PathBuf,
+        worktree_branch: Option<String>,
+        now_ms: i64,
+    ) -> Self {
+        Self {
+            id,
+            project_id,
+            driver,
+            cwd,
+            worktree_branch,
+            cli_session_id: None,
+            title: format!("{} 会话", driver.label()),
+            custom_title: false,
+            model: None,
+            permission_mode: PermissionMode::Manual,
+            status: AgentRunStatus::Detached,
+            capabilities: driver.default_capabilities(),
+            available_models: Vec::new(),
+            available_commands: Vec::new(),
+            turns: Vec::new(),
+            pending_interactions: Vec::new(),
+            queued_prompts: Vec::new(),
+            usage: ThreadUsageSummary::default(),
+            last_error: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+    }
+
+    /// 是否有挂起待办（权限审批或提问），决定五档状态灯是否点亮黄灯。
+    pub fn needs_attention(&self) -> bool {
+        !self.pending_interactions.is_empty()
+    }
+
+    /// 映射到五档 `StatusLight`（与终端页签、项目树、标题栏胶囊统一口径）。
+    pub fn status_light(&self) -> StatusLight {
+        StatusLight::of(self.status.to_pane_status(), self.needs_attention())
+    }
+
+    /// 关闭页签前是否需要二次确认（运行中或有未决审批）。
+    pub fn requires_close_confirm(&self) -> bool {
+        matches!(self.status, AgentRunStatus::Working) || self.needs_attention()
+    }
+}
+
+/// 回合收尾原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// 底层协议驱动向状态归并器发射的统一事件流。
+#[derive(Clone, Debug, PartialEq)]
+pub enum DriverEvent {
+    Connecting,
+    Initialized {
+        cli_session_id: Option<String>,
+        model: Option<String>,
+        permission_mode: Option<PermissionMode>,
+        models: Vec<ModelOption>,
+        commands: Vec<SlashCommandOption>,
+    },
+    /// 恢复历史时一次灌入历史回合（如 Codex `thread/resume` 或本地历史回放）。
+    HistoryLoaded {
+        cli_session_id: String,
+        turns: Vec<AgentTurn>,
+    },
+    TurnStarted {
+        turn_id: String,
+        user_submission: Option<ComposerSubmission>,
+        now_ms: i64,
+    },
+    ThinkingDelta {
+        item_id: String,
+        delta: String,
+    },
+    ThinkingTokens {
+        item_id: String,
+        estimated_tokens: u64,
+    },
+    ThinkingFinished {
+        item_id: String,
+        duration_ms: Option<u64>,
+    },
+    TextDelta {
+        item_id: String,
+        delta: String,
+    },
+    TextReplaced {
+        item_id: String,
+        markdown: String,
+        finished: bool,
+    },
+    ToolStarted {
+        item_id: String,
+        name: String,
+        summary: String,
+        input_json: String,
+        file_diff: Option<InlineFileDiff>,
+    },
+    ToolOutputDelta {
+        item_id: String,
+        delta: String,
+    },
+    ToolCompleted {
+        item_id: String,
+        output_text: Option<String>,
+        file_diff: Option<InlineFileDiff>,
+        status: ToolStatus,
+    },
+    PlanUpdated {
+        item_id: String,
+        steps: Vec<PlanStep>,
+    },
+    TurnDiffUpdated {
+        diff: TurnDiffRef,
+    },
+    InteractionRequested(PendingInteraction),
+    InteractionResolved {
+        request_id: String,
+        denied: bool,
+    },
+    ModeChanged(PermissionMode),
+    ModelChanged(String),
+    UsageUpdated {
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        turn_cost_usd: Option<f64>,
+        total_cost_usd: Option<f64>,
+    },
+    Notice {
+        level: NoticeLevel,
+        text: String,
+    },
+    TurnCompleted {
+        outcome: TurnOutcome,
+        error: Option<AgentErrorInfo>,
+        cost_usd: Option<f64>,
+        now_ms: i64,
+    },
+    AuthExpired {
+        message: String,
+    },
+    /// 底层进程退出。`graceful` 为 `true`（空闲回收或宿主关闭 stdin）时仅回落 `Detached`，不标错。
+    ProcessExited {
+        graceful: bool,
+        exit_code: Option<i32>,
+        stderr_tail: Option<String>,
+    },
+}

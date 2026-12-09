@@ -352,12 +352,17 @@ use mt_i18n::{
 /// 2116 → 2121：AI 状态下终端右键新增「选择 SSH 连接」粘贴当前项目已关联连接名 —— 入口、空态、
 /// 直达「关联 SSH」与底栏操作提示（`terminal.{sshSelect,sshSelectEmpty,sshSelectEmptyHint,
 /// sshAssociate,sshSelectFooterHint}` 共 5 条）。
-const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2121;
+/// 2121 → 2185（39 → 40 个命名空间）：非终端 GUI Agent 会话页签 —— 新增 `agentSession`
+/// 命名空间 60 条，项目右键「新建 AI 会话 (GUI)」1 条，历史面板「在 GUI 页签中续接 / Fork」2 条，
+/// 快捷键表「新建 AI 会话（GUI 页签）」1 条。
+/// 2185 → 2194：`agentSession` 对标 T3 Code 重构 Work Log 与复制/待办微件，新增 9 条文案。
+const EXPECTED_NAMESPACES: usize = 40;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2194;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[
+    "agentSession",
     "app",
     "commandLibrary",
     "commitDiff",

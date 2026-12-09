@@ -133,6 +133,12 @@ pub(crate) fn jump_to_session(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<()> {
+    // 优先检查是否已在某个 GUI Agent Session 页签中活跃
+    if let Some((project_id, sid, _)) = store.read(cx).find_live_agent_session(&session.id) {
+        crate::workbench_area::open_agent_session_tab(&project_id, sid, window, cx);
+        crate::project_list::reveal(&project_id, cx);
+        return Task::ready(());
+    }
     if let Some((project_id, pane_id, _)) = store.read(cx).find_live_session_pane(&session.id) {
         store.update(cx, |store, cx| {
             store.set_active_project(&project_id, cx);
@@ -1041,6 +1047,64 @@ impl SessionPanel {
         crate::workbench_area::activate_terminal_page(window, cx);
     }
 
+    /// 在 GUI 页签中续接或 Fork 一条本地 Claude / Codex 历史会话。
+    fn resume_in_gui(
+        &mut self,
+        session: AiSession,
+        driver: mt_app_core::agent_session::AgentDriverKind,
+        fork: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (project_id, fallback_cwd) = {
+            let store = self.store.read(cx);
+            let Some(pid) = store.active_project_id.clone() else {
+                return;
+            };
+            let Some(proj) = store.project(&pid) else {
+                return;
+            };
+            (pid, std::path::PathBuf::from(&proj.path))
+        };
+        let needs_cwd = mt_ai::AgentKind::parse(&session.session_type)
+            .is_some_and(|k| k.looks_up_session_cwd());
+        let cli_id = session.id.clone();
+        let title = (!session.title.trim().is_empty()).then(|| session.title.clone());
+        let store = self.store.clone();
+        let task = window.spawn(cx, async move |cx| {
+            let cwd = if needs_cwd {
+                let id_for_bg = cli_id.clone();
+                cx.background_executor()
+                    .spawn(async move { mt_ai::sessions::lookup_ai_session_cwd(id_for_bg) })
+                    .await
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or(fallback_cwd)
+            } else {
+                fallback_cwd
+            };
+            let _ = cx.update(|window, cx| {
+                let mgr = store.read(cx).agent_manager();
+                let state = mgr.resume_external_session(
+                    mt_service::agent_session::ResumeSessionRequest {
+                        project_id: project_id.clone(),
+                        driver,
+                        cli_session_id: cli_id,
+                        cwd,
+                        title,
+                        fork,
+                    },
+                );
+                store.update(cx, |store, cx| {
+                    store.sync_agent_summaries();
+                    cx.emit(StoreEvent::AgentSessionsChanged);
+                    cx.notify();
+                });
+                crate::workbench_area::open_agent_session_tab(&project_id, state.id, window, cx);
+            });
+        });
+        self._tasks.push(task);
+    }
+
     /// 会话行的右键菜单(`SessionList.tsx:378-401`,顺序照抄):
     ///
     /// ```text
@@ -1084,6 +1148,23 @@ impl SessionPanel {
                     entity.update(cx, |this, cx| this.resume(cmd, new_tab, window, cx));
                 }));
             }
+            if let Some(driver) =
+                mt_app_core::agent_session::AgentDriverKind::from_agent_key(&session.session_type)
+            {
+                for (label, fork) in [
+                    (t("sessionList", "resumeInGui"), false),
+                    (t("sessionList", "forkInGui"), true),
+                ] {
+                    let entity = entity.clone();
+                    let session = session.clone();
+                    entries.push(menu::item(label, move |window, cx: &mut App| {
+                        let session = session.clone();
+                        entity.update(cx, |this, cx| {
+                            this.resume_in_gui(session, driver, fork, window, cx);
+                        });
+                    }));
+                }
+            }
         }
         if let Some(cmd) = command {
             entries.push(menu::separator());
@@ -1118,7 +1199,10 @@ impl SessionPanel {
     /// 下一次追加就会把它重新建出来,只剩半截。
     fn running_message(&self, session_id: &str, cx: &App) -> Option<String> {
         let store = self.store.read(cx);
-        let (project_id, _, _) = store.find_live_session_pane(session_id)?;
+        let project_id = store
+            .find_live_session_pane(session_id)
+            .map(|(pid, _, _)| pid)
+            .or_else(|| store.find_live_agent_session(session_id).map(|(pid, _, _)| pid))?;
         let project = store
             .projects()
             .iter()

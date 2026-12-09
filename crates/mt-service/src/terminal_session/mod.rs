@@ -117,7 +117,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// 获取进程级共享 tokio 运行时句柄；极端情况下创建共享运行时失败时回落到局部兜底运行时。
-pub(super) fn runtime_handle() -> tokio::runtime::Handle {
+pub(crate) fn runtime_handle() -> tokio::runtime::Handle {
     if let Ok(handle) = mt_remote::shared_runtime_handle() {
         return handle;
     }

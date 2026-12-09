@@ -19,6 +19,19 @@ impl Workspace {
         });
     }
 
+    /// 新建非终端 GUI Agent Session（Ctrl+Shift+N）。
+    pub(super) fn on_new_agent_session(
+        &mut self,
+        _: &NewAgentSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if yields_to_overlay(window, cx) {
+            return;
+        }
+        crate::agent_session::open_new_session_dialog(None, window, cx);
+    }
+
     /// Ctrl+Shift+W = 关**整组**(原版 `closePane` 调的是 `closeLeaf`),
     /// 不是关当前这一个 tab —— 单个 tab 走 tab 上的 ×。
     ///

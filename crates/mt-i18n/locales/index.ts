@@ -44,6 +44,7 @@ import { usageStats } from './usageStats';
 import { commandLibrary } from './commandLibrary';
 import { gitGutter } from './gitGutter';
 import { sshActivity } from './sshActivity';
+import { agentSession } from './agentSession';
 
 type Dict = Record<string, unknown>;
 
@@ -88,6 +89,7 @@ export const dicts: { zh: Dict; en: Dict } = {
     commandLibrary: commandLibrary.zh,
     gitGutter: gitGutter.zh,
     sshActivity: sshActivity.zh,
+    agentSession: agentSession.zh,
   },
   en: {
     app: app.en,
@@ -129,5 +131,6 @@ export const dicts: { zh: Dict; en: Dict } = {
     commandLibrary: commandLibrary.en,
     gitGutter: gitGutter.en,
     sshActivity: sshActivity.en,
+    agentSession: agentSession.en,
   },
 };

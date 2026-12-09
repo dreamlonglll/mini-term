@@ -25,6 +25,7 @@ chrono.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
 ring = "0.17"
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 # `line_input`(终端内读一行):字位簇切分 / 东亚宽度与缓冲清零。三个都是依赖树里

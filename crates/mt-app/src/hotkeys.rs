@@ -87,8 +87,8 @@ use crate::git::{
 use crate::pane::{TerminalZoomIn, TerminalZoomOut, TerminalZoomReset};
 use crate::{
     ClosePane, CloseTerminalTab, FocusDown, FocusLeft, FocusRight, FocusUp, GlobalSearch,
-    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewTerminal, NextPane,
-    OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
+    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewAgentSession, NewTerminal,
+    NextPane, OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
     ResizeSplitDown, ResizeSplitLeft, ResizeSplitRight, ResizeSplitUp, SelectPane, SplitDown,
     SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleGit, ToggleMaximizePane,
     ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, command_library,
@@ -200,6 +200,14 @@ pub const HOTKEYS: &[HotkeyDef] = &[
         Cmd,
         G_TERMINAL,
         "shortcuts.newTerminal",
+    ),
+    def(
+        "newAgentSession",
+        "ctrl-shift-n",
+        Scope::Global,
+        Cmd,
+        G_TERMINAL,
+        "shortcuts.newAgentSession",
     ),
     def(
         "closePane",
@@ -1681,6 +1689,18 @@ fn internal_bindings() -> Vec<KeyBinding> {
         git_changes::GitCommitMessage,
         commit_box,
     ));
+
+    // GUI Agent Session 输入框的 Enter / Ctrl+Enter / Cmd+Enter 发送（Shift+Enter 留给 Textarea 换行）。
+    // 与 Git 提交框同一套谓词写法：挂在 `AgentSessionComposer > Input` 上才能压过组件库 Input 自带的 enter。
+    let agent_composer_box = format!("{} > Input", crate::agent_session::COMPOSER_CONTEXT);
+    let agent_composer_box = Some(agent_composer_box.as_str());
+    for keystroke in ["enter", "ctrl-enter", "cmd-enter"] {
+        bindings.push(KeyBinding::new(
+            keystroke,
+            crate::agent_session::AgentComposerSend,
+            agent_composer_box,
+        ));
+    }
     // 提交并推送(Ctrl/Cmd+Alt+Enter),同一个谓词:提交成功后打开推送对话框(预选当前
     // 分支),确认了才推 —— 与 IDEA 的 Commit and Push 一致。
     bindings.push(KeyBinding::new(
@@ -1954,6 +1974,7 @@ fn binding_for(id: &str, keystroke: &str) -> Option<KeyBinding> {
 fn binding_for_with(id: &str, keystroke: &str, cx: Option<&App>) -> Option<KeyBinding> {
     match id {
         "newTerminal" => make_binding(keystroke, NewTerminal, Some(WORKSPACE), cx),
+        "newAgentSession" => make_binding(keystroke, NewAgentSession, Some(WORKSPACE), cx),
         "closePane" => make_binding(keystroke, ClosePane, Some(WORKSPACE), cx),
         "closeTab" => make_binding(keystroke, CloseTerminalTab, Some(WORKSPACE), cx),
         "renamePane" => make_binding(keystroke, RenamePane, Some(WORKSPACE), cx),
@@ -2139,6 +2160,7 @@ mod tests {
     fn windows_linux_默认绑定与改造前逐条一致() {
         let mut expected = vec![
             KeyBinding::new("ctrl-shift-t", NewTerminal, Some(WORKSPACE)),
+            KeyBinding::new("ctrl-shift-n", NewAgentSession, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-w", ClosePane, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-x", CloseTerminalTab, Some(WORKSPACE)),
             KeyBinding::new("f2", RenamePane, Some(WORKSPACE)),
@@ -2210,6 +2232,7 @@ mod tests {
     fn mac_默认键位按表换算() {
         let expected = [
             ("newTerminal", "cmd-shift-t"),
+            ("newAgentSession", "cmd-shift-n"),
             ("closePane", "cmd-shift-w"),
             ("closeTab", "cmd-shift-x"),
             ("renamePane", "f2"),
