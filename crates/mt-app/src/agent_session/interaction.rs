@@ -261,13 +261,12 @@ pub(super) fn render_pending_interaction(
                             })),
                         )
                         .child(
-                            action_btn(
+                            ghost_action_btn(
                                 format!("approve-cancel-{rid_cancel}"),
                                 t("agentSession", "cancelTurn"),
-                                gpui::transparent_black(),
                                 ui::text_muted(),
+                                tone,
                             )
-                            .hover(move |s| s.bg(tone.hover_bg).text_color(ui::text_primary()))
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.send_interaction_reply(
                                     InteractionReply::Approval {
@@ -468,5 +467,24 @@ fn action_btn(
         .text_color(fg)
         .cursor_pointer()
         .hover(|s| s.opacity(0.9))
+        .child(label.to_string())
+}
+
+fn ghost_action_btn(
+    id: String,
+    label: &str,
+    fg: gpui::Hsla,
+    tone: SurfaceTone,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id))
+        .px(px(11.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .bg(gpui::transparent_black())
+        .text_size(ui::font_px(11.5))
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(tone.hover_bg).text_color(ui::text_primary()))
         .child(label.to_string())
 }

@@ -213,7 +213,11 @@ fn driver_pill(
         })
         .cursor_pointer()
         .hover(|s| s.border_color(ui::accent()))
-        .child(BrandIcon::new(Some(vendor)).size(px(14.0)))
+        .child(BrandIcon::new(Some(vendor)).size(px(14.0)).color(if selected {
+            ui::accent()
+        } else {
+            ui::text_primary()
+        }))
         .child(label)
         .on_click(on_click)
 }

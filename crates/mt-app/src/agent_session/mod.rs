@@ -1043,7 +1043,7 @@ impl AgentSessionView {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(BrandIcon::new(vendor).size(px(14.0)))
+            .child(BrandIcon::new(vendor).size(px(14.0)).color(ui::text_primary()))
             .child(
                 div()
                     .flex_1()
@@ -1253,7 +1253,7 @@ impl Render for AgentSessionView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(BrandIcon::new(vendor).size(px(22.0))),
+                        .child(BrandIcon::new(vendor).size(px(22.0)).color(ui::text_primary())),
                 )
                 .child(
                     div()
@@ -1840,5 +1840,82 @@ mod tests {
         assert!(view.read_with(&*visual_cx, |v, _| v.completion.is_none()));
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[gpui::test]
+    fn 审批卡与提问卡渲染不触发重复_hover_panic(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{
+            AgentDriverKind, ApprovalDetail, ApprovalSuggestion, InteractiveQuestion,
+            InteractiveQuestionOption, PendingInteraction, PermissionMode,
+        };
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        let approval = vec![PendingInteraction::ToolApproval {
+            request_id: "req-1".into(),
+            tool_use_id: Some("tu-1".into()),
+            tool_name: "run_command".into(),
+            title: "echo ok".into(),
+            detail: ApprovalDetail::Command {
+                command: "echo ok".into(),
+                cwd: Some("/tmp".into()),
+                reason: Some("test".into()),
+            },
+            suggestions: vec![ApprovalSuggestion {
+                label: "本会话允许".into(),
+                payload_json: "{}".into(),
+            }],
+        }];
+        let question = vec![PendingInteraction::UserQuestion {
+            request_id: "q-1".into(),
+            tool_use_id: None,
+            questions: vec![InteractiveQuestion {
+                key: "Create?".into(),
+                header: "Confirm".into(),
+                question: "Create?".into(),
+                multi_select: false,
+                options: vec![InteractiveQuestionOption {
+                    label: "Yes".into(),
+                    description: "Proceed".into(),
+                }],
+            }],
+        }];
+
+        visual_cx.update(|_window, cx| {
+            view.update(cx, |v, cx| {
+                let tone = icons::SurfaceTone::resolve(false);
+                assert!(
+                    interaction::render_pending_interaction(&approval, &v.question_drafts, tone, cx)
+                        .is_some()
+                );
+                assert!(
+                    interaction::render_pending_interaction(&question, &v.question_drafts, tone, cx)
+                        .is_some()
+                );
+            });
+        });
     }
 }
