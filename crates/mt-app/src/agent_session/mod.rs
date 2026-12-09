@@ -25,8 +25,11 @@ use gpui::{
 use gpui_component::input::{InputEvent, TextareaState};
 use gpui_component::scroll::Scrollbar;
 use mt_app_core::agent_session::{
-    AgentRunStatus, AgentSessionId, AgentThreadState, ComposerSubmission, InteractionReply,
-    MessageAttachment, PermissionMode,
+    AgentRunStatus, AgentSessionId, AgentThreadState, BuiltinSlashCommand, ComposerSubmission,
+    ComposerTriggerKind, InteractionReply, MessageAttachment, PermissionMode, SkillSourceKind,
+    SlashMenuItem, detect_composer_trigger, extend_replacement_range_for_trailing_space,
+    replace_text_range, resolve_skill_source_kind, search_skill_items, search_slash_menu_items,
+    skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
 };
 use mt_service::agent_session::AgentSessionManager;
 use mt_ui::icons::{AiVendor, BrandIcon, StatusDot, StatusKind};
@@ -72,19 +75,33 @@ const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 pub(super) enum CompletionKind {
     File,
     Command,
+    Skill,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CompletionAction {
+    InsertFile(String),
+    InsertText(String),
+    OpenModelPicker,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct CompletionItem {
+    /// 可选弱化前缀（如 `/` 菜单里的 `/skill:` 或 `$` 菜单里的 `$`）。
+    pub muted_prefix: Option<String>,
     pub label: String,
-    pub value: String,
     pub description: String,
+    /// 可选右侧来源徽章（如「项目」「个人」「系统」）。
+    pub badge: Option<String>,
+    pub action: CompletionAction,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct CompletionPopup {
     pub kind: CompletionKind,
     pub trigger_start_byte: usize,
+    pub trigger_end_byte: usize,
+    pub trigger_key: String,
     pub items: Vec<CompletionItem>,
     pub selected: usize,
 }
@@ -102,6 +119,7 @@ pub struct AgentSessionView {
     expanded_items: HashSet<String>,
     question_drafts: HashMap<String, HashMap<String, String>>,
     completion: Option<CompletionPopup>,
+    dismissed_trigger_key: Option<String>,
     project_files: Option<Vec<String>>,
     files_loading: bool,
     turn_diff_preview: Option<(u64, String)>,
@@ -135,13 +153,19 @@ impl AgentSessionView {
         let list_state = ListState::new(row_count, ListAlignment::Bottom, px(400.0)).measure_all();
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
+        subs.push(cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
             match event {
                 StoreEvent::AgentSessionsChanged => {
                     this.refresh_rows_now(cx);
+                    if this.completion.is_some() {
+                        this.refresh_completion(window, cx);
+                    }
                 }
                 StoreEvent::AgentSessionContentChanged => {
                     this.schedule_throttled_refresh(cx);
+                    if this.completion.is_some() {
+                        this.refresh_completion(window, cx);
+                    }
                 }
                 StoreEvent::Config(_) => {
                     cx.notify();
@@ -176,6 +200,7 @@ impl AgentSessionView {
             expanded_items: HashSet::new(),
             question_drafts: HashMap::new(),
             completion: None,
+            dismissed_trigger_key: None,
             project_files: None,
             files_loading: false,
             turn_diff_preview: None,
@@ -334,6 +359,7 @@ impl AgentSessionView {
         }
         let attachments = std::mem::take(&mut self.attachments);
         self.completion = None;
+        self.dismissed_trigger_key = None;
         self.composer_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
         });
@@ -526,35 +552,39 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        // 补全浮层打开时，支持 ↑ / ↓ / Tab / Enter / Esc 快速选择
-        if let Some(popup) = self.completion.as_mut()
-            && !popup.items.is_empty()
-        {
-            match ks.key.as_str() {
-                "up" => {
-                    popup.selected = popup.selected.saturating_sub(1);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "down" => {
-                    if popup.selected + 1 < popup.items.len() {
-                        popup.selected += 1;
+        // 补全浮层打开时，支持 ↑ / ↓ / Tab / Enter / Esc 快速选择或关闭
+        if let Some(popup) = self.completion.as_mut() {
+            if ks.key.as_str() == "escape" {
+                self.dismissed_trigger_key = Some(popup.trigger_key.clone());
+                self.completion = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !popup.items.is_empty() {
+                let len = popup.items.len();
+                match ks.key.as_str() {
+                    "up" => {
+                        popup.selected = if popup.selected == 0 {
+                            len - 1
+                        } else {
+                            popup.selected - 1
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
                     }
-                    cx.stop_propagation();
-                    cx.notify();
+                    "down" => {
+                        popup.selected = (popup.selected + 1) % len;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "tab" => {
+                        let idx = popup.selected;
+                        cx.stop_propagation();
+                        self.apply_completion(idx, window, cx);
+                    }
+                    _ => {}
                 }
-                "escape" => {
-                    self.completion = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "tab" => {
-                    let kind = popup.kind;
-                    let val = popup.items[popup.selected].value.clone();
-                    cx.stop_propagation();
-                    self.apply_completion(kind, &val, window, cx);
-                }
-                _ => {}
             }
         }
     }
@@ -579,109 +609,254 @@ impl AgentSessionView {
     }
 
     fn refresh_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.composer_input.read(cx).value().to_string();
-        // 只检查末尾正在输入的 token（以空白或行首起头的 `@xxx` 或 `/xxx`）
-        let token_start = value
-            .rfind(|c: char| c.is_whitespace())
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let token = &value[token_start..];
-
-        if let Some(query) = token.strip_prefix('@') {
-            self.ensure_project_files_loaded(window, cx);
-            let q = query.to_ascii_lowercase();
-            let items: Vec<CompletionItem> = self
-                .project_files
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .filter(|p| q.is_empty() || p.to_ascii_lowercase().contains(&q))
-                .take(12)
-                .map(|p| CompletionItem {
-                    label: format!("@{p}"),
-                    value: p.clone(),
-                    description: String::new(),
-                })
-                .collect();
-            self.completion = Some(CompletionPopup {
-                kind: CompletionKind::File,
-                trigger_start_byte: token_start,
-                items,
-                selected: 0,
-            });
+        let (value, cursor, has_selection) = {
+            let input = self.composer_input.read(cx);
+            (
+                input.value().to_string(),
+                input.cursor(),
+                !input.selected_range().is_empty(),
+            )
+        };
+        if has_selection {
+            self.completion = None;
             return;
         }
 
-        if token_start == 0 {
-            if let Some(query) = token.strip_prefix('/') {
-                let q = query.to_ascii_lowercase();
-                let cmds = self
-                    .snapshot(cx)
-                    .map(|s| s.available_commands)
-                    .unwrap_or_default();
-                let items: Vec<CompletionItem> = cmds
-                    .into_iter()
-                    .filter(|c| q.is_empty() || c.name.to_ascii_lowercase().contains(&q))
-                    .take(12)
-                    .map(|c| CompletionItem {
-                        label: format!("/{}", c.name),
-                        value: format!("/{} ", c.name),
-                        description: c.description,
-                    })
-                    .collect();
-                self.completion = Some(CompletionPopup {
-                    kind: CompletionKind::Command,
-                    trigger_start_byte: 0,
-                    items,
-                    selected: 0,
-                });
-                return;
-            }
+        let Some(trigger) = detect_composer_trigger(&value, cursor) else {
+            self.dismissed_trigger_key = None;
+            self.completion = None;
+            return;
+        };
+
+        let trigger_key = trigger.cache_key();
+        if self.dismissed_trigger_key.as_deref() == Some(trigger_key.as_str()) {
+            self.completion = None;
+            return;
         }
 
-        self.completion = None;
+        let prev_selected = self
+            .completion
+            .as_ref()
+            .filter(|p| p.trigger_key == trigger_key)
+            .map(|p| p.selected)
+            .unwrap_or(0);
+
+        match trigger.kind {
+            ComposerTriggerKind::File => {
+                self.ensure_project_files_loaded(window, cx);
+                let q = trigger.query.to_ascii_lowercase();
+                let items: Vec<CompletionItem> = self
+                    .project_files
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|p| q.is_empty() || p.to_ascii_lowercase().contains(&q))
+                    .take(16)
+                    .map(|p| CompletionItem {
+                        muted_prefix: None,
+                        label: format!("@{p}"),
+                        description: String::new(),
+                        badge: None,
+                        action: CompletionAction::InsertFile(p.clone()),
+                    })
+                    .collect();
+                let selected = prev_selected.min(items.len().saturating_sub(1));
+                self.completion = Some(CompletionPopup {
+                    kind: CompletionKind::File,
+                    trigger_start_byte: trigger.range_start,
+                    trigger_end_byte: trigger.range_end,
+                    trigger_key,
+                    items,
+                    selected,
+                });
+            }
+            ComposerTriggerKind::SlashCommand => {
+                let (commands, skills) = self
+                    .snapshot(cx)
+                    .map(|s| (s.available_commands, s.available_skills))
+                    .unwrap_or_default();
+                let mut all_items: Vec<SlashMenuItem> = Vec::new();
+                all_items.push(SlashMenuItem::Builtin {
+                    command: BuiltinSlashCommand::Model,
+                    description: t("agentSession", "slashModelDesc").to_string(),
+                });
+                for cmd in slash_commands_for_slash_menu(&commands, &skills) {
+                    all_items.push(SlashMenuItem::ProviderCommand(cmd));
+                }
+                for sk in skills_for_slash_menu(&skills, true) {
+                    all_items.push(SlashMenuItem::Skill(sk));
+                }
+
+                let positioned =
+                    slash_items_for_prompt_position(all_items, trigger.at_prompt_start());
+                let matched = search_slash_menu_items(positioned, &trigger.query);
+                let items: Vec<CompletionItem> = matched
+                    .into_iter()
+                    .take(24)
+                    .map(|entry| match entry {
+                        SlashMenuItem::Builtin {
+                            command,
+                            description,
+                        } => CompletionItem {
+                            muted_prefix: None,
+                            label: format!("/{}", command.name()),
+                            description,
+                            badge: None,
+                            action: match command {
+                                BuiltinSlashCommand::Model => CompletionAction::OpenModelPicker,
+                            },
+                        },
+                        SlashMenuItem::ProviderCommand(cmd) => CompletionItem {
+                            muted_prefix: None,
+                            label: format!("/{}", cmd.name),
+                            description: cmd.description,
+                            badge: None,
+                            action: CompletionAction::InsertText(format!("/{} ", cmd.name)),
+                        },
+                        SlashMenuItem::Skill(sk) => {
+                            let badge = skill_source_badge(resolve_skill_source_kind(&sk));
+                            CompletionItem {
+                                muted_prefix: Some("/skill:".into()),
+                                label: sk.display_label().to_string(),
+                                description: sk.summary_text().to_string(),
+                                badge: Some(badge.to_string()),
+                                action: CompletionAction::InsertText(format!("${} ", sk.name)),
+                            }
+                        }
+                    })
+                    .collect();
+                let selected = prev_selected.min(items.len().saturating_sub(1));
+                self.completion = Some(CompletionPopup {
+                    kind: CompletionKind::Command,
+                    trigger_start_byte: trigger.range_start,
+                    trigger_end_byte: trigger.range_end,
+                    trigger_key,
+                    items,
+                    selected,
+                });
+            }
+            ComposerTriggerKind::Skill => {
+                let skills = self
+                    .snapshot(cx)
+                    .map(|s| s.available_skills)
+                    .unwrap_or_default();
+                let matched = search_skill_items(&skills, &trigger.query);
+                let items: Vec<CompletionItem> = matched
+                    .into_iter()
+                    .take(24)
+                    .map(|sk| {
+                        let badge = skill_source_badge(resolve_skill_source_kind(&sk));
+                        CompletionItem {
+                            muted_prefix: Some("$".into()),
+                            label: sk.display_label().to_string(),
+                            description: sk.summary_text().to_string(),
+                            badge: Some(badge.to_string()),
+                            action: CompletionAction::InsertText(format!("${} ", sk.name)),
+                        }
+                    })
+                    .collect();
+                let selected = prev_selected.min(items.len().saturating_sub(1));
+                self.completion = Some(CompletionPopup {
+                    kind: CompletionKind::Skill,
+                    trigger_start_byte: trigger.range_start,
+                    trigger_end_byte: trigger.range_end,
+                    trigger_key,
+                    items,
+                    selected,
+                });
+            }
+        }
+    }
+
+    pub(super) fn dismiss_completion(&mut self, cx: &mut Context<Self>) {
+        if let Some(popup) = self.completion.take() {
+            self.dismissed_trigger_key = Some(popup.trigger_key);
+            cx.notify();
+        }
     }
 
     pub(super) fn apply_completion(
         &mut self,
-        kind: CompletionKind,
-        value: &str,
+        index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let start = self
-            .completion
-            .as_ref()
-            .map(|p| p.trigger_start_byte)
-            .unwrap_or(0);
+        let Some(popup) = self.completion.as_ref() else {
+            return;
+        };
+        let Some(item) = popup.items.get(index) else {
+            return;
+        };
+        let start = popup.trigger_start_byte;
+        let end = popup.trigger_end_byte;
+        let action = item.action.clone();
         let cur = self.composer_input.read(cx).value().to_string();
-        let prefix = cur.get(..start).unwrap_or("");
 
-        match kind {
-            CompletionKind::File => {
+        match action {
+            CompletionAction::InsertFile(rel_path) => {
                 let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
-                let abs = cwd.join(value);
+                let abs = cwd.join(&rel_path);
                 if !self.attachments.iter().any(|a| {
-                    matches!(a, MessageAttachment::FileMention { display, .. } if display == value)
+                    matches!(a, MessageAttachment::FileMention { display, .. } if display == &rel_path)
                 }) {
                     self.attachments.push(MessageAttachment::FileMention {
                         path: abs.to_string_lossy().into_owned(),
-                        display: value.to_string(),
+                        display: rel_path.clone(),
                     });
                 }
-                let next_text = format!("{prefix}@{value} ");
+                let replacement = format!("@{rel_path} ");
+                let replace_end =
+                    extend_replacement_range_for_trailing_space(&cur, end, &replacement);
+                let (next_text, next_cursor) =
+                    replace_text_range(&cur, start, replace_end, &replacement);
                 self.composer_input.update(cx, |input, cx| {
                     input.set_value(next_text, window, cx);
+                    input.set_selected_range(next_cursor..next_cursor, cx);
                 });
             }
-            CompletionKind::Command => {
-                let next_text = format!("{prefix}{value}");
+            CompletionAction::InsertText(replacement) => {
+                let replace_end =
+                    extend_replacement_range_for_trailing_space(&cur, end, &replacement);
+                let (next_text, next_cursor) =
+                    replace_text_range(&cur, start, replace_end, &replacement);
                 self.composer_input.update(cx, |input, cx| {
                     input.set_value(next_text, window, cx);
+                    input.set_selected_range(next_cursor..next_cursor, cx);
                 });
+            }
+            CompletionAction::OpenModelPicker => {
+                let (next_text, next_cursor) = replace_text_range(&cur, start, end, "");
+                self.composer_input.update(cx, |input, cx| {
+                    input.set_value(next_text, window, cx);
+                    input.set_selected_range(next_cursor..next_cursor, cx);
+                });
+                self.completion = None;
+                self.dismissed_trigger_key = None;
+                if let Some(st) = self.snapshot(cx) {
+                    let current_id = st
+                        .active_model_option()
+                        .map(|m| m.id.clone())
+                        .or_else(|| st.model.clone());
+                    let bounds = window.bounds();
+                    let pos = gpui::point(
+                        bounds.size.width * 0.5 - px(120.0),
+                        (bounds.size.height - px(140.0)).max(px(64.0)),
+                    );
+                    composer::open_model_menu(
+                        self,
+                        &st.available_models,
+                        current_id.as_deref(),
+                        pos,
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
             }
         }
         self.completion = None;
+        self.dismissed_trigger_key = None;
         cx.notify();
     }
 
@@ -1141,13 +1316,12 @@ impl Render for AgentSessionView {
                 this.handle_root_key_down(event, window, cx);
             }))
             .on_action(cx.listener(|this, _: &AgentComposerSend, window, cx| {
-                // 若补全浮层打开则优先确认补全，否则发送消息
+                // 若补全浮层打开且存在候选则优先确认补全，否则发送消息
                 if let Some(popup) = this.completion.as_ref()
-                    && let Some(item) = popup.items.get(popup.selected)
+                    && !popup.items.is_empty()
                 {
-                    let kind = popup.kind;
-                    let val = item.value.clone();
-                    this.apply_completion(kind, &val, window, cx);
+                    let idx = popup.selected.min(popup.items.len() - 1);
+                    this.apply_completion(idx, window, cx);
                     return;
                 }
                 this.submit_composer(false, window, cx);
@@ -1168,6 +1342,17 @@ pub(crate) fn status_light_to_dot(light: StatusLight) -> StatusKind {
         StatusLight::AiWorking => StatusKind::AiWorking,
         StatusLight::AiIdle => StatusKind::AiIdle,
         StatusLight::Idle => StatusKind::Idle,
+    }
+}
+
+fn skill_source_badge(kind: SkillSourceKind) -> &'static str {
+    match kind {
+        SkillSourceKind::App => t("agentSession", "skillSourceApp"),
+        SkillSourceKind::Repo => t("agentSession", "skillSourceRepo"),
+        SkillSourceKind::Project => t("agentSession", "skillSourceProject"),
+        SkillSourceKind::Personal => t("agentSession", "skillSourcePersonal"),
+        SkillSourceKind::System => t("agentSession", "skillSourceSystem"),
+        SkillSourceKind::Other => t("agentSession", "skillSourceOther"),
     }
 }
 
@@ -1509,6 +1694,150 @@ mod tests {
         assert_eq!(snap.model.as_deref(), Some("gemini-4-hydrogen"));
         assert_eq!(snap.reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(snap.display_effort_label().as_deref(), Some("XHigh"));
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[gpui::test]
+    fn composer_slash_and_dollar_menus_surface_and_insert_skills(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::AgentDriverKind;
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "mini-term-slash-skill-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(root_dir.join(".agents/skills/demo-release"));
+        let _ = std::fs::create_dir_all(root_dir.join(".agents/skills/hidden-only"));
+        std::fs::write(
+            root_dir.join(".agents/skills/demo-release/SKILL.md"),
+            "---\nname: demo-release\ndescription: Release workflow\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root_dir.join(".agents/skills/hidden-only/SKILL.md"),
+            "---\nname: hidden-only\ndescription: Internal only\nuser-invocable: false\n---\n",
+        )
+        .unwrap();
+
+        let root_str = root_dir.to_string_lossy().into_owned();
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new("p1", "skill-proj", &root_str)],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: root_dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        // 等待后台冷态扫描完成
+        for _ in 0..40 {
+            if mgr
+                .snapshot(&created.id)
+                .is_some_and(|s| s.available_skills.iter().any(|k| k.name == "demo-release"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        // 1. `/skill:rel` 命中 demo-release，过滤掉 user-invocable: false 的 hidden-only，带 `/skill:` 前缀
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.composer_input.update(cx, |input, cx| {
+                    input.set_value("/skill:rel", window, cx);
+                    input.set_selected_range(10..10, cx);
+                });
+                v.refresh_completion(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let popup = view.read_with(&*visual_cx, |v, _| v.completion.clone()).unwrap();
+        assert_eq!(popup.kind, CompletionKind::Command);
+        assert!(popup.items.iter().any(|it| {
+            it.muted_prefix.as_deref() == Some("/skill:") && it.label == "demo-release"
+        }));
+        assert!(!popup.items.iter().any(|it| it.label == "hidden-only"));
+
+        // 2. 选中后替换为 `$demo-release `
+        let target_idx = popup
+            .items
+            .iter()
+            .position(|it| it.label == "demo-release")
+            .unwrap();
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.apply_completion(target_idx, window, cx));
+        });
+        let val = view.read_with(&*visual_cx, |v, cx| v.composer_input.read(cx).value().to_string());
+        assert_eq!(val, "$demo-release ");
+
+        // 3. 句中 `/` 同样能带出 skill 并精准替换中间区间；路径与金额不误弹
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let s = "先检查代码 /rel";
+                v.composer_input.update(cx, |input, cx| {
+                    input.set_value(s, window, cx);
+                    input.set_selected_range(s.len()..s.len(), cx);
+                });
+                v.refresh_completion(window, cx);
+            });
+        });
+        let mid_popup = view.read_with(&*visual_cx, |v, _| v.completion.clone()).unwrap();
+        let mid_idx = mid_popup
+            .items
+            .iter()
+            .position(|it| it.label == "demo-release")
+            .unwrap();
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.apply_completion(mid_idx, window, cx));
+        });
+        let mid_val = view.read_with(&*visual_cx, |v, cx| v.composer_input.read(cx).value().to_string());
+        assert_eq!(mid_val, "先检查代码 $demo-release ");
+
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.composer_input.update(cx, |input, cx| {
+                    input.set_value("/src/main.rs", window, cx);
+                    input.set_selected_range(4..4, cx);
+                });
+                v.refresh_completion(window, cx);
+            });
+        });
+        assert!(view.read_with(&*visual_cx, |v, _| v.completion.is_none()));
+
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.composer_input.update(cx, |input, cx| {
+                    input.set_value("cost $9.99", window, cx);
+                    input.set_selected_range(10..10, cx);
+                });
+                v.refresh_completion(window, cx);
+            });
+        });
+        assert!(view.read_with(&*visual_cx, |v, _| v.completion.is_none()));
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }

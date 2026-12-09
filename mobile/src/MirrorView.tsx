@@ -36,6 +36,16 @@ import {
   resolveMirrorActivity,
   type MirrorRow,
 } from './mirrorRows';
+import {
+  buildSlashAssistItems,
+  detectAssistTrigger,
+  extendReplacementEndForTrailingSpace,
+  filterSkills,
+  formatSlashEntryInsertion,
+  isSkillReloadCommand,
+  type BuiltinSlashCommand,
+  type SlashAssistEntry,
+} from './inputAssist';
 import type { MirrorMessage, MobileSkillItem } from './protocol';
 
 /** 镜像滚动区尾部的轻量状态指示:working = AI 工作中;answer = 等你作答上方提问 */
@@ -178,54 +188,6 @@ const TerminalGuideEmptyCard = memo(function TerminalGuideEmptyCard({
   );
 });
 
-interface AssistTrigger {
-  kind: 'file' | 'skill';
-  start: number;
-  end: number;
-  query: string;
-}
-
-/**
- * 解析输入框当前光标处是否处于 `@文件` 或 `/技能`（含 Codex `$技能`）补全上下文。
- * 触发符必须在字符串开头或空白字符之后，避免在邮箱 / URL 中间误弹。
- */
-function detectAssistTrigger(text: string, caret: number): AssistTrigger | null {
-  const safeCaret = Math.max(0, Math.min(caret, text.length));
-  let start = safeCaret;
-  while (start > 0 && !/\s/.test(text[start - 1])) {
-    start -= 1;
-  }
-  if (start >= safeCaret) return null;
-  const token = text.slice(start, safeCaret);
-  const head = token[0];
-  if (head === '@') {
-    return { kind: 'file', start, end: safeCaret, query: token.slice(1) };
-  }
-  if (head === '/' || head === '$') {
-    return { kind: 'skill', start, end: safeCaret, query: token.slice(1) };
-  }
-  return null;
-}
-
-function filterSkills(skills: MobileSkillItem[], query: string): MobileSkillItem[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return skills;
-  const scored: Array<{ rank: number; item: MobileSkillItem }> = [];
-  for (const item of skills) {
-    const name = item.name.toLowerCase();
-    const desc = (item.description ?? '').toLowerCase();
-    if (name.startsWith(q)) {
-      scored.push({ rank: 0, item });
-    } else if (name.includes(q)) {
-      scored.push({ rank: 1, item });
-    } else if (desc.includes(q)) {
-      scored.push({ rank: 2, item });
-    }
-  }
-  scored.sort((a, b) => a.rank - b.rank || a.item.name.localeCompare(b.item.name));
-  return scored.map((s) => s.item);
-}
-
 const NO_ATTACHMENTS: Attachment[] = [];
 
 /**
@@ -287,7 +249,7 @@ const CommandComposer = memo(function CommandComposer() {
     }
   }, [rawTrigger, dismissedKey]);
 
-  // 触发 `@` 文件检索（150ms 防抖）或 `/` 技能加载（按 pane 缓存）
+  // 触发 `@` 文件检索（150ms 防抖）或 `/`·`$` 技能加载（按 pane 缓存）
   useEffect(() => {
     if (!trigger || !paneId) return;
     setActiveIndex(0);
@@ -300,6 +262,21 @@ const CommandComposer = memo(function CommandComposer() {
     requestProjectSkills(paneId);
   }, [trigger?.kind, trigger?.query, paneId]);
 
+  const builtinSlashCommands = useMemo<BuiltinSlashCommand[]>(
+    () => [
+      { name: 'compact', description: t('mirror.assist.cmdCompact') },
+      { name: 'clear', description: t('mirror.assist.cmdClear') },
+      { name: 'model', description: t('mirror.assist.cmdModel') },
+    ],
+    [t],
+  );
+
+  const slashItems = useMemo<SlashAssistEntry[]>(() => {
+    if (!trigger || trigger.kind !== 'slash') return [];
+    const list = skillsState && skillsState.paneId === paneId ? skillsState.skills : [];
+    return buildSlashAssistItems(list, builtinSlashCommands, trigger.query, trigger.atMessageStart);
+  }, [trigger, skillsState, paneId, builtinSlashCommands]);
+
   const matchedSkills = useMemo(() => {
     if (!trigger || trigger.kind !== 'skill') return [];
     if (!skillsState || skillsState.paneId !== paneId) return [];
@@ -308,7 +285,12 @@ const CommandComposer = memo(function CommandComposer() {
 
   const fileItems =
     trigger?.kind === 'file' && filesState && filesState.paneId === paneId ? filesState.files : [];
-  const candidateCount = trigger?.kind === 'file' ? fileItems.length : matchedSkills.length;
+  const candidateCount =
+    trigger?.kind === 'file'
+      ? fileItems.length
+      : trigger?.kind === 'slash'
+        ? slashItems.length
+        : matchedSkills.length;
 
   useEffect(() => {
     if (activeIndex >= candidateCount && candidateCount > 0) {
@@ -331,12 +313,15 @@ const CommandComposer = memo(function CommandComposer() {
     if (!receipt || !sent || receipt.commandId !== sent.commandId) return;
     inflight.current = null;
     const next = draftAfterReceipt(text, sent.text, receipt.status);
+    if (receipt.status === 'ok' && paneId && isSkillReloadCommand(sent.text)) {
+      requestProjectSkills(paneId, true);
+    }
     if (next !== text) {
       setText(next);
       setCaret(0);
       setDismissedKey(null);
     }
-  }, [receipt, text]);
+  }, [receipt, text, paneId]);
 
   // 输入框随内容自增高（最多 6 行）
   useEffect(() => {
@@ -353,7 +338,10 @@ const CommandComposer = memo(function CommandComposer() {
   }, [text]);
 
   const applyReplacement = useCallback((start: number, end: number, inserted: string) => {
-    setText((prev) => prev.slice(0, start) + inserted + prev.slice(end));
+    setText((prev) => {
+      const replaceEnd = extendReplacementEndForTrailingSpace(prev, end, inserted);
+      return prev.slice(0, start) + inserted + prev.slice(replaceEnd);
+    });
     const nextCaret = start + inserted.length;
     setCaret(nextCaret);
     setDismissedKey(null);
@@ -372,6 +360,15 @@ const CommandComposer = memo(function CommandComposer() {
       applyReplacement(trigger.start, trigger.end, formatted);
     },
     [trigger, applyReplacement],
+  );
+
+  const pickSlashEntry = useCallback(
+    (entry: SlashAssistEntry) => {
+      if (!trigger) return;
+      const prefix = skillsState?.paneId === paneId && skillsState.prefix ? skillsState.prefix : '/';
+      applyReplacement(trigger.start, trigger.end, formatSlashEntryInsertion(entry, prefix));
+    },
+    [trigger, skillsState, paneId, applyReplacement],
   );
 
   const pickSkill = useCallback(
@@ -452,6 +449,13 @@ const CommandComposer = memo(function CommandComposer() {
   const skillPrefix =
     skillsState?.paneId === paneId && skillsState.prefix ? skillsState.prefix : '/';
 
+  const skillSourceLabel = (source?: string) => {
+    if (source === 'project') return t('mirror.assist.sourceProject');
+    if (source === 'user') return t('mirror.assist.sourceUser');
+    if (source === 'system') return t('mirror.assist.sourceSystem');
+    return source ?? '';
+  };
+
   return (
     <div className="composer">
       {trigger && (
@@ -460,7 +464,9 @@ const CommandComposer = memo(function CommandComposer() {
             <span className="assist-title">
               {trigger.kind === 'file'
                 ? t('mirror.assist.filesTitle')
-                : t('mirror.assist.skillsTitle')}
+                : trigger.kind === 'slash'
+                  ? t('mirror.assist.commandsTitle')
+                  : t('mirror.assist.skillsTitle')}
             </span>
             {trigger.kind === 'file' && filesState?.paneId === paneId && filesState.truncated && (
               <span className="assist-badge">{t('mirror.assist.truncated')}</span>
@@ -498,6 +504,59 @@ const CommandComposer = memo(function CommandComposer() {
                   </button>
                 ))
               )
+            ) : trigger.kind === 'slash' ? (
+              slashItems.length === 0 ? (
+                <div className="assist-empty">
+                  {assistLoading ? t('mirror.assist.loading') : t('mirror.assist.noCommands')}
+                </div>
+              ) : (
+                slashItems.map((entry, idx) =>
+                  entry.kind === 'command' ? (
+                    <button
+                      key={`cmd:${entry.name}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeIndex}
+                      className={`assist-item${idx === activeIndex ? ' is-active' : ''}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => pickSlashEntry(entry)}
+                    >
+                      <div className="assist-item-top">
+                        <span className="assist-item-main">/{entry.name}</span>
+                        <span className="assist-source">{t('mirror.assist.sourceCommand')}</span>
+                      </div>
+                      {entry.description && (
+                        <span className="assist-item-desc">{entry.description}</span>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      key={`skill:${entry.skill.source ?? ''}:${entry.skill.name}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeIndex}
+                      className={`assist-item${idx === activeIndex ? ' is-active' : ''}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => pickSlashEntry(entry)}
+                    >
+                      <div className="assist-item-top">
+                        <span className="assist-item-main">
+                          <span className="assist-item-prefix">/skill:</span>
+                          {entry.skill.name}
+                        </span>
+                        {entry.skill.source && (
+                          <span className="assist-source">
+                            {skillSourceLabel(entry.skill.source)}
+                          </span>
+                        )}
+                      </div>
+                      {entry.skill.description && (
+                        <span className="assist-item-desc">{entry.skill.description}</span>
+                      )}
+                    </button>
+                  ),
+                )
+              )
             ) : matchedSkills.length === 0 ? (
               <div className="assist-empty">
                 {assistLoading ? t('mirror.assist.loading') : t('mirror.assist.noSkills')}
@@ -515,15 +574,11 @@ const CommandComposer = memo(function CommandComposer() {
                 >
                   <div className="assist-item-top">
                     <span className="assist-item-main">
-                      {skillPrefix}
+                      <span className="assist-item-prefix">{skillPrefix}</span>
                       {skill.name}
                     </span>
                     {skill.source && (
-                      <span className="assist-source">
-                        {skill.source === 'project'
-                          ? t('mirror.assist.sourceProject')
-                          : t('mirror.assist.sourceUser')}
-                      </span>
+                      <span className="assist-source">{skillSourceLabel(skill.source)}</span>
                     )}
                   </div>
                   {skill.description && <span className="assist-item-desc">{skill.description}</span>}
@@ -585,10 +640,10 @@ const CommandComposer = memo(function CommandComposer() {
             </button>
             <button
               type="button"
-              className={`composer-assist-btn${trigger?.kind === 'skill' ? ' is-active' : ''}`}
+              className={`composer-assist-btn${trigger?.kind === 'slash' || trigger?.kind === 'skill' ? ' is-active' : ''}`}
               disabled={!assistEnabled}
-              title={t('mirror.assist.skillsTitle')}
-              aria-label={t('mirror.assist.skillsTitle')}
+              title={t('mirror.assist.commandsTitle')}
+              aria-label={t('mirror.assist.commandsTitle')}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => insertTriggerChar('/')}
             >
@@ -633,6 +688,9 @@ const CommandComposer = memo(function CommandComposer() {
                   if (trigger.kind === 'file') {
                     const item = fileItems[activeIndex];
                     if (item) pickFile(item.path);
+                  } else if (trigger.kind === 'slash') {
+                    const entry = slashItems[activeIndex];
+                    if (entry) pickSlashEntry(entry);
                   } else {
                     const skill = matchedSkills[activeIndex];
                     if (skill) pickSkill(skill);

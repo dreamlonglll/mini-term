@@ -337,6 +337,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         available_models: Vec::new(),
         available_efforts: Vec::new(),
         available_commands: Vec::new(),
+        available_skills: Vec::new(),
         turns: Vec::new(),
         pending_interactions: Vec::new(),
         queued_prompts: Vec::new(),

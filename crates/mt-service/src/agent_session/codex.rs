@@ -16,12 +16,14 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ApprovalSuggestion,
     ComposerSubmission, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
     InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeLevel,
-    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SlashCommandOption, TimelineItem,
-    ToolStatus, TurnDiffRef, TurnOutcome, TurnStatus, classify_tool_category, format_effort_label,
+    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption, SlashCommandOption,
+    TimelineItem, ToolStatus, TurnDiffRef, TurnOutcome, TurnStatus, classify_tool_category,
+    format_effort_label, normalize_codex_skill_mentions,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -42,7 +44,7 @@ struct CodexProcess {
     /// `request_id`（字符串化） -> 原始 JSON-RPC `id` 值（数字或字符串），回发审批应答用。
     pending_server_requests: Arc<Mutex<HashMap<String, Value>>>,
     cached_models: Mutex<Vec<ModelOption>>,
-    cached_commands: Mutex<Vec<SlashCommandOption>>,
+    cached_skills: Mutex<Vec<SkillOption>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 }
@@ -73,7 +75,7 @@ impl CodexProcess {
             subscribers: Arc::clone(&subscribers),
             pending_server_requests: Arc::clone(&pending_server_requests),
             cached_models: Mutex::new(Vec::new()),
-            cached_commands: Mutex::new(Vec::new()),
+            cached_skills: Mutex::new(Vec::new()),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
         });
@@ -164,8 +166,8 @@ impl CodexProcess {
             )
             .await
         {
-            let cmds = parse_skills_list(&skills_val);
-            *proc_arc.cached_commands.lock() = cmds;
+            let skills = parse_skills_list(&skills_val);
+            *proc_arc.cached_skills.lock() = skills;
         }
 
         Ok(proc_arc)
@@ -455,8 +457,8 @@ impl CodexServerPool {
 
         proc_arc.subscribe(&thread_id, tx);
 
-        // 顺带拉取当前工作目录的 skills（失败不阻断）
-        let commands = match proc_arc
+        // 顺带拉取当前工作目录的 skills（优先走 Codex 原生 `skills/list`，空或失败时回落本地磁盘扫描）
+        let mut skills = match proc_arc
             .request(
                 "skills/list",
                 json!({ "cwds": [cwd.to_string_lossy()] }),
@@ -466,13 +468,25 @@ impl CodexServerPool {
             Ok(v) => {
                 let parsed = parse_skills_list(&v);
                 if parsed.is_empty() {
-                    proc_arc.cached_commands.lock().clone()
+                    proc_arc.cached_skills.lock().clone()
                 } else {
                     parsed
                 }
             }
-            Err(_) => proc_arc.cached_commands.lock().clone(),
+            Err(_) => proc_arc.cached_skills.lock().clone(),
         };
+        if skills.is_empty() {
+            let scan_cwd = cwd.to_path_buf();
+            skills = tokio::task::spawn_blocking(move || {
+                mt_ai::skills::discover_skills(&scan_cwd, Some(AgentKind::Codex))
+                    .iter()
+                    .map(SkillOption::from_discovered)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+        }
+        let commands = default_codex_slash_commands();
         let models = proc_arc.cached_models.lock().clone();
 
         Ok(CodexAttachResult {
@@ -482,6 +496,7 @@ impl CodexServerPool {
             permission_mode: resolved_mode,
             models,
             commands,
+            skills,
             history_turns,
         })
     }
@@ -624,13 +639,22 @@ pub struct CodexAttachResult {
     pub permission_mode: Option<PermissionMode>,
     pub models: Vec<ModelOption>,
     pub commands: Vec<SlashCommandOption>,
+    pub skills: Vec<SkillOption>,
     pub history_turns: Vec<AgentTurn>,
+}
+
+fn default_codex_slash_commands() -> Vec<SlashCommandOption> {
+    vec![SlashCommandOption {
+        name: "compact".into(),
+        description: "Compact conversation context".into(),
+    }]
 }
 
 fn encode_codex_user_inputs(sub: &ComposerSubmission) -> Vec<Value> {
     let mut out = Vec::new();
     if !sub.text.is_empty() {
-        out.push(json!({ "type": "text", "text": sub.text }));
+        let normalized = normalize_codex_skill_mentions(&sub.text);
+        out.push(json!({ "type": "text", "text": normalized }));
     }
     for att in &sub.attachments {
         match att {
@@ -735,7 +759,7 @@ fn parse_model_list(v: &Value) -> Vec<ModelOption> {
         .collect()
 }
 
-fn parse_skills_list(v: &Value) -> Vec<SlashCommandOption> {
+fn parse_skills_list(v: &Value) -> Vec<SkillOption> {
     let mut out = Vec::new();
     let Some(data) = v.get("data").and_then(Value::as_array) else {
         return out;
@@ -753,10 +777,52 @@ fn parse_skills_list(v: &Value) -> Vec<SlashCommandOption> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if !out.iter().any(|c: &SlashCommandOption| c.name == name) {
-                    out.push(SlashCommandOption {
+                let short_description = sk
+                    .get("shortDescription")
+                    .or_else(|| sk.get("short_description"))
+                    .or_else(|| {
+                        sk.get("interface")
+                            .and_then(|iface| iface.get("shortDescription"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let display_name = sk
+                    .get("displayName")
+                    .or_else(|| {
+                        sk.get("interface")
+                            .and_then(|iface| iface.get("displayName"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let path = sk.get("path").and_then(Value::as_str).map(String::from);
+                let scope = sk
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user")
+                    .to_string();
+                let enabled = sk
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let user_invocable = sk
+                    .get("userInvocable")
+                    .or_else(|| sk.get("user-invocable"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !out
+                    .iter()
+                    .any(|c: &SkillOption| c.name.eq_ignore_ascii_case(name))
+                {
+                    out.push(SkillOption {
                         name: name.to_string(),
+                        display_name,
                         description: desc,
+                        short_description,
+                        path,
+                        scope,
+                        enabled,
+                        user_invocable,
+                        user_invocation_only: false,
                     });
                 }
             }

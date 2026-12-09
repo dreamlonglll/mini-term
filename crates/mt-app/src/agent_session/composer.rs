@@ -122,7 +122,6 @@ pub(super) fn render_composer(
     let completion_popup = view
         .completion
         .as_ref()
-        .filter(|p| !p.items.is_empty())
         .map(|popup| render_completion_popup(popup, tone, cx));
 
     let attachments_bar = (!view.attachments.is_empty()).then(|| {
@@ -505,7 +504,13 @@ fn render_completion_popup(
 ) -> AnyElement {
     let header = match popup.kind {
         CompletionKind::File => t("agentSession", "mentionFiles"),
-        CompletionKind::Command => t("agentSession", "slashCommands"),
+        CompletionKind::Command => t("agentSession", "commandsAndSkills"),
+        CompletionKind::Skill => t("agentSession", "skillMenuTitle"),
+    };
+    let empty_text = match popup.kind {
+        CompletionKind::File => t("agentSession", "noMatchingFile"),
+        CompletionKind::Command => t("agentSession", "noMatchingCommand"),
+        CompletionKind::Skill => t("agentSession", "noMatchingSkill"),
     };
     div()
         .w_full()
@@ -518,7 +523,7 @@ fn render_completion_popup(
                 .id("agent-completion-scroll")
                 .w_full()
                 .max_w(px(CONTENT_MAX_W))
-                .max_h(px(190.0))
+                .max_h(px(220.0))
                 .overflow_y_scroll()
                 .rounded(px(10.0))
                 .bg(tone.card_bg)
@@ -532,16 +537,45 @@ fn render_completion_popup(
                     div()
                         .px(px(8.0))
                         .py(px(3.0))
-                        .text_size(ui::font_px(10.5))
-                        .text_color(ui::text_muted())
-                        .child(header),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(ui::font_px(10.5))
+                                .text_color(ui::text_muted())
+                                .child(header),
+                        )
+                        .child(
+                            div()
+                                .id("agent-completion-dismiss")
+                                .p(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(tone.hover_bg))
+                                .child(icon(ICON_CLOSE, 10.5, ui::text_muted()))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.dismiss_completion(cx);
+                                })),
+                        ),
                 )
+                .when(popup.items.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .text_size(ui::font_px(11.5))
+                            .text_color(ui::text_muted())
+                            .child(empty_text),
+                    )
+                })
                 .children(popup.items.iter().enumerate().map(|(idx, item)| {
                     let selected = idx == popup.selected;
-                    let value = item.value.clone();
+                    let muted_prefix = item.muted_prefix.clone();
                     let label = item.label.clone();
                     let desc = item.description.clone();
-                    let kind = popup.kind;
+                    let has_desc = !desc.is_empty();
+                    let badge = item.badge.clone();
                     div()
                         .id(SharedString::from(format!("comp-item-{idx}")))
                         .px(px(8.0))
@@ -556,25 +590,53 @@ fn render_completion_popup(
                         .text_size(ui::font_px(12.0))
                         .child(
                             div()
-                                .text_color(if selected {
-                                    ui::accent()
-                                } else {
-                                    ui::text_primary()
-                                })
-                                .child(label),
+                                .flex()
+                                .items_center()
+                                .flex_none()
+                                .max_w(px(260.0))
+                                .truncate()
+                                .children(muted_prefix.map(|p| {
+                                    div()
+                                        .text_color(ui::text_muted())
+                                        .child(p)
+                                }))
+                                .child(
+                                    div()
+                                        .text_color(if selected {
+                                            ui::accent()
+                                        } else {
+                                            ui::text_primary()
+                                        })
+                                        .child(label),
+                                ),
                         )
-                        .when(!desc.is_empty(), |el| {
+                        .when(has_desc, |el| {
                             el.child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .truncate()
                                     .text_size(ui::font_px(11.0))
                                     .text_color(ui::text_muted())
                                     .child(desc),
                             )
                         })
+                        .when(!has_desc, |el| el.child(div().flex_1()))
+                        .children(badge.map(|b| {
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(5.0))
+                                .bg(tone.pill_bg)
+                                .border_1()
+                                .border_color(tone.border_soft)
+                                .text_size(ui::font_px(10.0))
+                                .text_color(ui::text_muted())
+                                .child(b)
+                        }))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_completion(kind, &value, window, cx);
+                            this.apply_completion(idx, window, cx);
                         }))
                 })),
         )
@@ -588,6 +650,17 @@ pub(super) fn permission_mode_label(mode: PermissionMode) -> &'static str {
         PermissionMode::Plan => t("agentSession", "modePlan"),
         PermissionMode::Auto => t("agentSession", "modeAuto"),
     }
+}
+
+pub(super) fn open_model_menu(
+    view: &mut AgentSessionView,
+    models: &[mt_app_core::agent_session::ModelOption],
+    current_id: Option<&str>,
+    pos: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut Context<AgentSessionView>,
+) {
+    show_model_menu(view, models, current_id, pos, window, cx);
 }
 
 fn show_model_menu(

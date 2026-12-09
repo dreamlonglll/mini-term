@@ -567,7 +567,8 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
 
         assert_eq!(final_snap.available_models.len(), 1);
         assert_eq!(final_snap.available_efforts.len(), 3);
-        assert_eq!(final_snap.available_commands[0].name, "tdd");
+        assert!(final_snap.available_skills.iter().any(|s| s.name == "tdd"));
+        assert!(final_snap.available_commands.iter().any(|c| c.name == "compact"));
         let turn = final_snap.turns.last().unwrap();
         assert!(turn.items.iter().any(|it| matches!(
             it,
@@ -758,6 +759,12 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
 #[test]
 fn agy_mock_acp_config_switch_approval_and_pool_smoke() {
     let dir = make_temp_dir("agy-smoke");
+    fs::create_dir_all(dir.join(".agents/skills/demo-release")).unwrap();
+    fs::write(
+        dir.join(".agents/skills/demo-release/SKILL.md"),
+        "---\nname: demo-release\ndescription: Demo release checklist\n---\n",
+    )
+    .unwrap();
     let agy_bin = write_node_mock_bin(&dir, "mock-agy", MOCK_AGY_ACP_JS);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -798,6 +805,12 @@ fn agy_mock_acp_config_switch_approval_and_pool_smoke() {
         assert_eq!(init_snap.available_models.len(), 3);
         assert_eq!(init_snap.available_efforts.len(), 4);
         assert_eq!(init_snap.available_commands[0].name, "plan");
+        assert!(
+            init_snap
+                .available_skills
+                .iter()
+                .any(|s| s.name == "demo-release" && s.scope == "project")
+        );
 
         // 切到不支持 thought_level 的 Orchestrator 模型时，available_efforts 应自动清空
         mgr.set_model(&s1.id, "gemini-pro-orchestrator-neon".into());

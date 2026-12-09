@@ -17,11 +17,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
+use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
     DriverEvent, EffortOption, InlineFileDiff, InteractionReply, InteractiveQuestion,
     InteractiveQuestionOption, MessageAttachment, ModelOption, PendingInteraction, PermissionMode,
-    SlashCommandOption, ToolStatus, TurnOutcome, format_effort_label,
+    SkillOption, SlashCommandOption, ToolStatus, TurnOutcome, format_effort_label,
+    plan_claude_skill_dispatch,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -47,6 +49,7 @@ pub struct ClaudeInitResult {
     pub process: Arc<ClaudeSessionProcess>,
     pub models: Vec<ModelOption>,
     pub commands: Vec<SlashCommandOption>,
+    pub skills: Vec<SkillOption>,
     pub permission_mode: Option<PermissionMode>,
 }
 
@@ -180,11 +183,21 @@ impl ClaudeSessionProcess {
             .get("current_permission_mode")
             .and_then(Value::as_str)
             .map(PermissionMode::from_claude_wire);
+        let scan_cwd = cwd.to_path_buf();
+        let skills = tokio::task::spawn_blocking(move || {
+            mt_ai::skills::discover_skills(&scan_cwd, Some(AgentKind::Claude))
+                .iter()
+                .map(SkillOption::from_discovered)
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
 
         Ok(ClaudeInitResult {
             process: proc_arc,
             models,
             commands,
+            skills,
             permission_mode: init_mode,
         })
     }
@@ -226,8 +239,12 @@ impl ClaudeSessionProcess {
         }
     }
 
-    pub async fn send_user_message(&self, submission: &ComposerSubmission) -> Result<()> {
-        let content = build_claude_user_content(submission);
+    pub async fn send_user_message(
+        &self,
+        submission: &ComposerSubmission,
+        skills: &[SkillOption],
+    ) -> Result<()> {
+        let content = build_claude_user_content(submission, skills);
         self.send_raw(&json!({
             "type": "user",
             "message": {
@@ -438,6 +455,7 @@ impl ClaudeSessionProcess {
                             models: Vec::new(),
                             efforts: Vec::new(),
                             commands: Vec::new(),
+                            skills: Vec::new(),
                         });
                     }
                     "status" => {
@@ -759,7 +777,7 @@ impl ClaudeStreamParser {
     }
 }
 
-fn build_claude_user_content(sub: &ComposerSubmission) -> Value {
+fn build_claude_user_content(sub: &ComposerSubmission, skills: &[SkillOption]) -> Value {
     let has_images = sub
         .attachments
         .iter()
@@ -768,18 +786,31 @@ fn build_claude_user_content(sub: &ComposerSubmission) -> Value {
     // 拼接 @文件 引用前缀
     let mut text = String::new();
     for att in &sub.attachments {
-        if let MessageAttachment::FileMention { path, .. } = att {
-            if !sub.text.contains(path) {
-                text.push_str(&format!("@{path} "));
-            }
+        if let MessageAttachment::FileMention { path, .. } = att
+            && !sub.text.contains(path)
+        {
+            text.push_str(&format!("@{path} "));
         }
     }
     text.push_str(&sub.text);
 
+    // 对齐 t3code `ClaudeSkillDispatch`：将消息中任意位置的 `$skill` 转为 Claude 原生可展开的末段 `/name` 块。
+    let dispatch = plan_claude_skill_dispatch(&text, skills);
+
     if !has_images {
-        return Value::String(text);
+        return match dispatch {
+            Some(d) => match d.leading_text {
+                Some(leading) => Value::Array(vec![
+                    json!({ "type": "text", "text": leading }),
+                    json!({ "type": "text", "text": d.command_text }),
+                ]),
+                None => Value::String(d.command_text),
+            },
+            None => Value::String(text),
+        };
     }
 
+    // 图片必须放在命令/技能文本块之前，Claude Code 才会在末段文本块上展开 `/skill`
     let mut blocks = Vec::new();
     for att in &sub.attachments {
         if let MessageAttachment::LocalImage { path, .. } = att {
@@ -807,8 +838,18 @@ fn build_claude_user_content(sub: &ComposerSubmission) -> Value {
             }
         }
     }
-    if !text.is_empty() || blocks.is_empty() {
-        blocks.push(json!({ "type": "text", "text": text }));
+    match dispatch {
+        Some(d) => {
+            if let Some(leading) = d.leading_text {
+                blocks.push(json!({ "type": "text", "text": leading }));
+            }
+            blocks.push(json!({ "type": "text", "text": d.command_text }));
+        }
+        None => {
+            if !text.is_empty() || blocks.is_empty() {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+        }
     }
     Value::Array(blocks)
 }
@@ -1124,4 +1165,65 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
             .join("\n");
     }
     serde_json::to_string_pretty(c).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_claude_user_content_expands_leading_and_inline_skills() {
+        let skills = vec![
+            SkillOption {
+                name: "deploy".into(),
+                display_name: None,
+                description: "Deploy".into(),
+                short_description: None,
+                path: Some("/repo/.claude/skills/deploy/SKILL.md".into()),
+                scope: "project".into(),
+                enabled: true,
+                user_invocable: true,
+                user_invocation_only: true,
+            },
+            SkillOption {
+                name: "code-review".into(),
+                display_name: None,
+                description: "Review".into(),
+                short_description: None,
+                path: Some("/repo/.claude/skills/code-review/SKILL.md".into()),
+                scope: "project".into(),
+                enabled: true,
+                user_invocable: true,
+                user_invocation_only: false,
+            },
+        ];
+
+        // 1. 开头单个 skill → 直接为 `/code-review ...` 字符串
+        let sub1 = ComposerSubmission {
+            text: "$code-review check diff".into(),
+            attachments: vec![],
+            steer: false,
+        };
+        assert_eq!(
+            build_claude_user_content(&sub1, &skills),
+            Value::String("/code-review check diff".into())
+        );
+
+        // 2. 句中出现多个 skill → 拆成 leading + command 两个文本块
+        let sub2 = ComposerSubmission {
+            text: "先用 $deploy 上线，再用 $code-review 复核".into(),
+            attachments: vec![],
+            steer: false,
+        };
+        let out = build_claude_user_content(&sub2, &skills);
+        let arr = out.as_array().expect("expected two text blocks");
+        assert_eq!(arr.len(), 2);
+        assert!(
+            arr[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("/deploy [The user invoked this skill. Follow the instructions at: /repo/.claude/skills/deploy/SKILL.md]")
+        );
+        assert_eq!(arr[1]["text"].as_str(), Some("/code-review 复核"));
+    }
 }

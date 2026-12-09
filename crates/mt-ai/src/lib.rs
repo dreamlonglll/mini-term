@@ -75,6 +75,7 @@ pub mod monitor;
 pub mod perception;
 pub mod scan_scope;
 pub mod sessions;
+pub mod skills;
 pub mod ssh_registry;
 pub mod tracker;
 mod util;

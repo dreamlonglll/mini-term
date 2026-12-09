@@ -21,11 +21,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
+use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
     DriverEvent, EffortOption, InlineFileDiff, InteractionReply, MessageAttachment, ModelOption,
-    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SlashCommandOption, ToolStatus,
-    TurnOutcome, format_effort_label,
+    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption, SlashCommandOption,
+    ToolStatus, TurnOutcome, format_effort_label,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -117,6 +118,7 @@ pub struct AgyAttachResult {
     pub models: Vec<ModelOption>,
     pub efforts: Vec<EffortOption>,
     pub commands: Vec<SlashCommandOption>,
+    pub skills: Vec<SkillOption>,
 }
 
 /// 单条共享的 `agy acp` 长驻子进程。
@@ -623,6 +625,15 @@ impl AgyAcpPool {
             .get(&session_id)
             .cloned()
             .unwrap_or_default();
+        let scan_cwd = cwd.to_path_buf();
+        let skills = tokio::task::spawn_blocking(move || {
+            mt_ai::skills::discover_skills(&scan_cwd, Some(AgentKind::Agy))
+                .iter()
+                .map(SkillOption::from_discovered)
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
 
         Ok(AgyAttachResult {
             session_id,
@@ -632,6 +643,7 @@ impl AgyAcpPool {
             models: cfg.models.unwrap_or_default(),
             efforts: cfg.efforts.unwrap_or_default(),
             commands,
+            skills,
         })
     }
 

@@ -357,8 +357,9 @@ use mt_i18n::{
 /// 快捷键表「新建 AI 会话（GUI 页签）」1 条。
 /// 2185 → 2194：`agentSession` 对标 T3 Code 重构 Work Log 与复制/待办微件，新增 9 条文案。
 /// 2194 → 2198：`agentSession` 接入 Antigravity (`agy acp`) 与推理强度选择器，新增 4 条文案（`defaultEffort` / `effortTip` / `modelTip` / `modeTip`）。
+/// 2198 → 2210：`agentSession` 参考 T3 Code 完善 `/` 与 `$` 技能补全菜单、来源徽章与空态提示，新增 12 条文案。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2198;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2210;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

@@ -224,7 +224,11 @@ class _MirrorScreenState extends State<MirrorScreen> {
   void _applyAssistReplacement(int start, int end, String inserted) {
     final prev = _inputController.text;
     final safeStart = start.clamp(0, prev.length);
-    final safeEnd = end.clamp(safeStart, prev.length);
+    final safeEnd = extendReplacementEndForTrailingSpace(
+      prev,
+      end.clamp(safeStart, prev.length),
+      inserted,
+    );
     final nextText =
         prev.substring(0, safeStart) + inserted + prev.substring(safeEnd);
     final nextCaret = safeStart + inserted.length;
@@ -292,11 +296,15 @@ class _MirrorScreenState extends State<MirrorScreen> {
       _lastReceiptId = receipt.commandId;
       if (receipt.kind == UiReceiptKind.ok &&
           _lastSentCommandId == receipt.commandId &&
-          _lastSentText != null &&
-          _inputController.text.trim() == _lastSentText) {
-        _inputController.clear();
-        _lastSentText = null;
-        _lastSentCommandId = null;
+          _lastSentText != null) {
+        if (isSkillReloadCommand(_lastSentText!)) {
+          widget.controller.requestProjectSkills(mirror.paneId, force: true);
+        }
+        if (_inputController.text.trim() == _lastSentText) {
+          _inputController.clear();
+          _lastSentText = null;
+          _lastSentCommandId = null;
+        }
       }
       _receiptClearTimer?.cancel();
       final delayMs = switch (receipt.kind) {
@@ -912,6 +920,11 @@ class _MirrorScreenState extends State<MirrorScreen> {
                           trigger.end,
                           formatSkillInsertion(prefix, skill.name),
                         ),
+                        onPickCommand: (cmd) => _applyAssistReplacement(
+                          trigger.start,
+                          trigger.end,
+                          formatCommandInsertion(cmd),
+                        ),
                         onDismiss: () => setState(() {
                           _dismissedTriggerKey = trigger.cacheKey;
                         }),
@@ -1004,10 +1017,12 @@ class _MirrorScreenState extends State<MirrorScreen> {
                                       ),
                                       _ComposerTextBtn(
                                         label: '/',
-                                        tooltip: s.assistSkillsTitle,
+                                        tooltip: s.assistCommandsTitle,
                                         enabled: assistEnabled,
                                         active: trigger?.kind ==
-                                            AssistTriggerKind.skill,
+                                                AssistTriggerKind.slash ||
+                                            trigger?.kind ==
+                                                AssistTriggerKind.skill,
                                         onTap: () => _insertTriggerChar('/'),
                                       ),
                                     ],

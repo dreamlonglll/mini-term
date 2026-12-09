@@ -297,6 +297,76 @@ pub struct SlashCommandOption {
     pub description: String,
 }
 
+/// 单个可用于 `/` 与 `$` 补全菜单的 Agent Skill 摘要（对标 t3code `ServerProviderSkill`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SkillOption {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_description: Option<String>,
+    /// 磁盘 `SKILL.md` 绝对路径（用于 Claude `disable-model-invocation: true` 回退指引及来源判定）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 来源作用域：`"project"` | `"repo"` | `"user"` | `"personal"` | `"system"` | `"app"` | `"other"`
+    pub scope: String,
+    pub enabled: bool,
+    /// `false` 时（如 Claude frontmatter `user-invocable: false`）从 `/` 与 `$` 菜单中隐藏。
+    pub user_invocable: bool,
+    /// `true` 时（如 Claude `disable-model-invocation: true`）模型不可自行调用，用户仍可在菜单触发。
+    pub user_invocation_only: bool,
+}
+
+impl Default for SkillOption {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            display_name: None,
+            description: String::new(),
+            short_description: None,
+            path: None,
+            scope: String::new(),
+            enabled: true,
+            user_invocable: true,
+            user_invocation_only: false,
+        }
+    }
+}
+
+impl SkillOption {
+    pub fn from_discovered(skill: &mt_ai::skills::DiscoveredSkill) -> Self {
+        Self {
+            name: skill.name.clone(),
+            display_name: skill.display_name.clone(),
+            description: skill.description.clone(),
+            short_description: None,
+            path: Some(skill.path.to_string_lossy().into_owned()),
+            scope: skill.scope.as_str().to_string(),
+            enabled: skill.enabled,
+            user_invocable: skill.user_invocable,
+            user_invocation_only: skill.user_invocation_only,
+        }
+    }
+
+    pub fn display_label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    pub fn summary_text(&self) -> &str {
+        self.short_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.description.trim())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ThreadUsageSummary {
@@ -664,6 +734,9 @@ pub struct AgentThreadState {
     pub available_efforts: Vec<EffortOption>,
     #[serde(default)]
     pub available_commands: Vec<SlashCommandOption>,
+    /// 当前会话工作目录与驱动可用的 Skills（供 `/` 与 `$` 补全菜单以及 Claude 派发使用）。
+    #[serde(default)]
+    pub available_skills: Vec<SkillOption>,
     #[serde(default)]
     pub turns: Vec<AgentTurn>,
     #[serde(default)]
@@ -706,6 +779,7 @@ impl AgentThreadState {
             available_models: Vec::new(),
             available_efforts: Vec::new(),
             available_commands: Vec::new(),
+            available_skills: Vec::new(),
             turns: Vec::new(),
             pending_interactions: Vec::new(),
             queued_prompts: Vec::new(),
@@ -804,6 +878,7 @@ pub enum DriverEvent {
         models: Vec<ModelOption>,
         efforts: Vec<EffortOption>,
         commands: Vec<SlashCommandOption>,
+        skills: Vec<SkillOption>,
     },
     /// 协议动态刷新配置项（如 ACP `config_option_update` / `session/set_config_option` 返回值）。
     ConfigOptionsUpdated {
@@ -815,6 +890,8 @@ pub enum DriverEvent {
     },
     /// 协议异步刷新斜杠命令列表（如 ACP `available_commands_update`）。
     CommandsUpdated(Vec<SlashCommandOption>),
+    /// 刷新当前会话可用的 Skills 列表（冷态预扫、握手补齐、或 `/reload-skills` 后触发）。
+    SkillsUpdated(Vec<SkillOption>),
     /// 恢复历史时一次灌入历史回合（如 Codex `thread/resume` 或本地历史回放）。
     HistoryLoaded {
         cli_session_id: String,

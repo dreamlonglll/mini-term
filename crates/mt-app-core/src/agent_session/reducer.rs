@@ -107,6 +107,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             models,
             efforts,
             commands,
+            skills,
         } => {
             if let Some(sid) = cli_session_id.filter(|s| !s.is_empty()) {
                 state.cli_session_id = Some(sid);
@@ -130,6 +131,9 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             if !commands.is_empty() {
                 state.available_commands = commands;
+            }
+            if !skills.is_empty() {
+                state.available_skills = skills;
             }
             if matches!(
                 state.status,
@@ -184,6 +188,12 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         DriverEvent::CommandsUpdated(commands) => {
             if !commands.is_empty() {
                 state.available_commands = commands;
+                effects.content_changed = true;
+            }
+        }
+        DriverEvent::SkillsUpdated(skills) => {
+            if state.available_skills != skills {
+                state.available_skills = skills;
                 effects.content_changed = true;
             }
         }
@@ -1053,6 +1063,7 @@ mod tests {
                 ],
                 efforts: vec![],
                 commands: vec![],
+                skills: vec![],
             },
         );
         assert_eq!(st.display_model_label().as_deref(), Some("GPT-5.6-Sol"));

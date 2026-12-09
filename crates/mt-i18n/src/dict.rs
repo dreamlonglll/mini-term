@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2198;
+pub const ZH_ENTRY_COUNT: usize = 2210;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2198;
+pub const EN_ENTRY_COUNT: usize = 2210;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -26,7 +26,8 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("closeRunningMessage", "该会话正在运行中，关闭页签将中断当前任务并停止后台会话进程。"),
     ("closeRunningOk", "停止并关闭"),
     ("closeRunningTitle", "关闭运行中的会话"),
-    ("composerPlaceholder", "输入消息，Enter 发送，Shift+Enter 换行（支持 @文件 /命令）…"),
+    ("commandsAndSkills", "命令与技能"),
+    ("composerPlaceholder", "输入消息，Enter 发送，Shift+Enter 换行（支持 @文件 $技能 /命令）…"),
     ("copied", "已复制"),
     ("copyMessage", "复制"),
     ("createButton", "开始会话"),
@@ -46,6 +47,9 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("modelTip", "切换模型"),
     ("newSessionTip", "新建 AI GUI 会话"),
     ("newSessionTitle", "新建 AI 会话"),
+    ("noMatchingCommand", "未找到匹配的命令或技能"),
+    ("noMatchingFile", "未找到匹配的项目文件"),
+    ("noMatchingSkill", "未找到可用技能，试试输入 / 浏览命令"),
     ("noModelsYet", "等待会话连接后获取模型列表"),
     ("openFile", "打开文件"),
     ("openInTerminal", "在终端打开"),
@@ -66,7 +70,15 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("selectDriver", "AI 驱动"),
     ("send", "发送"),
     ("sessionClosed", "该会话已关闭"),
+    ("skillMenuTitle", "可用技能"),
+    ("skillSourceApp", "应用"),
+    ("skillSourceOther", "扩展"),
+    ("skillSourcePersonal", "个人"),
+    ("skillSourceProject", "项目"),
+    ("skillSourceRepo", "仓库"),
+    ("skillSourceSystem", "系统"),
     ("slashCommands", "斜杠命令"),
+    ("slashModelDesc", "切换当前会话使用的模型"),
     ("statusConnecting", "连接中…"),
     ("statusDetached", "待唤醒"),
     ("statusError", "异常"),
@@ -102,7 +114,8 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("closeRunningMessage", "This session is still running. Closing the tab will interrupt the current turn and stop the background process."),
     ("closeRunningOk", "Stop and close"),
     ("closeRunningTitle", "Close Running Session"),
-    ("composerPlaceholder", "Message agent… Enter to send, Shift+Enter for newline (@file, /command)"),
+    ("commandsAndSkills", "Commands & skills"),
+    ("composerPlaceholder", "Message agent… Enter to send, Shift+Enter for newline (@file, $skill, /command)"),
     ("copied", "Copied"),
     ("copyMessage", "Copy"),
     ("createButton", "Start session"),
@@ -122,6 +135,9 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("modelTip", "Switch model"),
     ("newSessionTip", "New AI GUI session"),
     ("newSessionTitle", "New AI Session"),
+    ("noMatchingCommand", "No matching command or skill"),
+    ("noMatchingFile", "No matching files"),
+    ("noMatchingSkill", "No skills found. Try / to browse commands."),
     ("noModelsYet", "Models load once the session connects"),
     ("openFile", "Open file"),
     ("openInTerminal", "Open in terminal"),
@@ -142,7 +158,15 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("selectDriver", "AI driver"),
     ("send", "Send"),
     ("sessionClosed", "Session closed"),
+    ("skillMenuTitle", "Skills"),
+    ("skillSourceApp", "App"),
+    ("skillSourceOther", "Provider"),
+    ("skillSourcePersonal", "Personal"),
+    ("skillSourceProject", "Project"),
+    ("skillSourceRepo", "Repo"),
+    ("skillSourceSystem", "System"),
     ("slashCommands", "Slash commands"),
+    ("slashModelDesc", "Switch response model for this session"),
     ("statusConnecting", "Connecting…"),
     ("statusDetached", "Detached"),
     ("statusError", "Error"),

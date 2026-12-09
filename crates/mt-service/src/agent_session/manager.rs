@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, ComposerSubmission,
-    DriverEvent, InteractionReply, NoticeLevel, PermissionMode, StatusChangeNotice, TurnDiffRef,
-    TurnStatus, reduce_event,
+    DriverEvent, InteractionReply, NoticeLevel, PermissionMode, SkillOption, StatusChangeNotice,
+    TurnDiffRef, TurnStatus, is_skill_reload_command, reduce_event,
 };
 use parking_lot::RwLock;
 use tokio::runtime::Handle;
@@ -155,7 +156,7 @@ impl AgentSessionManager {
     }
 
     /// 启动时从 `agent_sessions.db` 惰性恢复全部未关闭页签（零子进程开销）。
-    fn restore_persisted_open_tabs(&self) {
+    fn restore_persisted_open_tabs(self: &Arc<Self>) {
         let loaded = match self.db.load_all_open_tabs() {
             Ok(v) => v,
             Err(err) => {
@@ -163,9 +164,11 @@ impl AgentSessionManager {
                 return;
             }
         };
+        let mut ids = Vec::with_capacity(loaded.len());
         let mut map = self.sessions.write();
         for (idx, state) in loaded.into_iter().enumerate() {
             let id = state.id.clone();
+            ids.push(id.clone());
             let slot = Arc::new(SessionSlot {
                 state: RwLock::new(state),
                 driver_handle: AsyncMutex::new(ActiveDriverHandle::None),
@@ -177,6 +180,48 @@ impl AgentSessionManager {
             });
             map.insert(id, slot);
         }
+        drop(map);
+        for sid in ids {
+            self.refresh_skills(&sid);
+        }
+    }
+
+    /// 在后台线程池刷新指定会话工作区的本地 Skills 清单（冷态也可即时提供 `/` 与 `$` 补全）。
+    pub fn refresh_skills(self: &Arc<Self>, id: &AgentSessionId) {
+        let Some(slot) = self.sessions.read().get(id).cloned() else {
+            return;
+        };
+        let (driver, cwd) = {
+            let st = slot.state.read();
+            (st.driver, st.cwd.clone())
+        };
+        let kind = match driver {
+            AgentDriverKind::ClaudeStream => AgentKind::Claude,
+            AgentDriverKind::CodexAppServer => AgentKind::Codex,
+            AgentDriverKind::AgyAcp => AgentKind::Agy,
+        };
+        let mgr = Arc::clone(self);
+        let sid = id.clone();
+        self.runtime.spawn(async move {
+            let discovered: Vec<SkillOption> = tokio::task::spawn_blocking(move || {
+                mt_ai::skills::discover_skills(&cwd, Some(kind))
+                    .iter()
+                    .map(SkillOption::from_discovered)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+
+            // 仅在扫描非空，或当前非 Codex（Codex 可能已有 `skills/list` 拉回的列表）时覆盖
+            let should_apply = if !discovered.is_empty() {
+                true
+            } else {
+                driver != AgentDriverKind::CodexAppServer
+            };
+            if should_apply {
+                mgr.apply_driver_event(&sid, DriverEvent::SkillsUpdated(discovered));
+            }
+        });
     }
 
     pub fn update_binaries(&self, binaries: DriverBinaryConfig) {
@@ -257,6 +302,7 @@ impl AgentSessionManager {
         });
         self.sessions.write().insert(id.clone(), slot);
         self.emit_structural(&id, &req.project_id, None);
+        self.refresh_skills(&id);
 
         if req.warm_connect {
             let mgr = Arc::clone(self);
@@ -352,6 +398,7 @@ impl AgentSessionManager {
         });
         self.sessions.write().insert(id.clone(), slot);
         self.emit_structural(&id, &req.project_id, None);
+        self.refresh_skills(&id);
 
         // 后台热连以拉取完整模型/命令表（Codex 顺带通过 thread/resume 刷新历史）
         let mgr = Arc::clone(self);
@@ -504,13 +551,27 @@ impl AgentSessionManager {
                         last.id = real_turn_id;
                     }
                 }
+                if is_skill_reload_command(&submission.text) {
+                    self.refresh_skills(id);
+                }
                 Ok(())
             }
-            ActiveDriverHandle::Claude(proc_arc) => proc_arc.send_user_message(&submission).await,
+            ActiveDriverHandle::Claude(proc_arc) => {
+                let skills = slot.state.read().available_skills.clone();
+                let res = proc_arc.send_user_message(&submission, &skills).await;
+                if res.is_ok() && is_skill_reload_command(&submission.text) {
+                    self.refresh_skills(id);
+                }
+                res
+            }
             ActiveDriverHandle::Agy { session_id } => {
                 let sid = session_id.clone();
                 drop(guard);
-                self.agy_pool.start_turn(&cwd, &sid, &submission).await
+                let res = self.agy_pool.start_turn(&cwd, &sid, &submission).await;
+                if res.is_ok() && is_skill_reload_command(&submission.text) {
+                    self.refresh_skills(id);
+                }
+                res
             }
             ActiveDriverHandle::None => Err(anyhow!("底层驱动未连接")),
         }
@@ -1094,6 +1155,7 @@ impl AgentSessionManager {
                         models: res.models,
                         efforts: Vec::new(),
                         commands: res.commands,
+                        skills: res.skills,
                     },
                 );
             }
@@ -1125,6 +1187,7 @@ impl AgentSessionManager {
                         models: res.models,
                         efforts: Vec::new(),
                         commands: res.commands,
+                        skills: res.skills,
                     },
                 );
             }
@@ -1158,6 +1221,7 @@ impl AgentSessionManager {
                         models: res.models,
                         efforts: res.efforts,
                         commands: res.commands,
+                        skills: res.skills,
                     },
                 );
             }
