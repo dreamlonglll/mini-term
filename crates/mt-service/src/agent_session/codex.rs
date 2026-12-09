@@ -18,10 +18,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use mt_app_core::agent_session::{
     AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ApprovalSuggestion,
-    ComposerSubmission, DriverEvent, InlineFileDiff, InteractionReply, InteractiveQuestion,
-    InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeLevel, PendingInteraction,
-    PermissionMode, PlanStep, PlanStepStatus, SlashCommandOption, TimelineItem, ToolStatus,
-    TurnDiffRef, TurnOutcome, TurnStatus, classify_tool_category,
+    ComposerSubmission, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
+    InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeLevel,
+    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SlashCommandOption, TimelineItem,
+    ToolStatus, TurnDiffRef, TurnOutcome, TurnStatus, classify_tool_category, format_effort_label,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -374,7 +374,7 @@ impl CodexServerPool {
         let approval = mode.as_codex_approval_policy();
         let sandbox = mode.as_codex_sandbox();
 
-        let (thread_id, resolved_model, resolved_mode, history_turns) =
+        let (thread_id, resolved_model, resolved_effort, resolved_mode, history_turns) =
             if let Some(existing_id) = resume_thread_id {
                 let res = if fork {
                     proc_arc
@@ -403,6 +403,10 @@ impl CodexServerPool {
                 };
                 let tid = extract_thread_id(&res).unwrap_or_else(|| existing_id.to_string());
                 let m = res.get("model").and_then(Value::as_str).map(String::from);
+                let ef = res
+                    .get("reasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(String::from);
                 let pm = res
                     .get("approvalPolicy")
                     .and_then(Value::as_str)
@@ -418,7 +422,7 @@ impl CodexServerPool {
                     .and_then(Value::as_array)
                     .map(|arr| parse_codex_history_turns(arr))
                     .unwrap_or_default();
-                (tid, m, pm, turns)
+                (tid, m, ef, pm, turns)
             } else {
                 let mut params = json!({
                     "cwd": cwd.to_string_lossy(),
@@ -433,6 +437,10 @@ impl CodexServerPool {
                 let tid = extract_thread_id(&res)
                     .ok_or_else(|| anyhow!("codex thread/start 未返回 threadId"))?;
                 let m = res.get("model").and_then(Value::as_str).map(String::from);
+                let ef = res
+                    .get("reasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(String::from);
                 let pm = res
                     .get("approvalPolicy")
                     .and_then(Value::as_str)
@@ -442,7 +450,7 @@ impl CodexServerPool {
                             .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
                         PermissionMode::from_codex_wire(ap, sb)
                     });
-                (tid, m, pm, Vec::new())
+                (tid, m, ef, pm, Vec::new())
             };
 
         proc_arc.subscribe(&thread_id, tx);
@@ -470,6 +478,7 @@ impl CodexServerPool {
         Ok(CodexAttachResult {
             thread_id,
             model: resolved_model,
+            effort: resolved_effort,
             permission_mode: resolved_mode,
             models,
             commands,
@@ -483,6 +492,7 @@ impl CodexServerPool {
         thread_id: &str,
         submission: &ComposerSubmission,
         model: Option<&str>,
+        effort: Option<&str>,
         mode: PermissionMode,
     ) -> Result<String> {
         let proc_arc = self.ensure_process(cwd).await?;
@@ -495,6 +505,9 @@ impl CodexServerPool {
         });
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             params["model"] = Value::String(m.to_string());
+        }
+        if let Some(ef) = effort.filter(|s| !s.is_empty()) {
+            params["effort"] = Value::String(ef.to_string());
         }
         let res = proc_arc.request("turn/start", params).await?;
         let turn_id = res
@@ -607,6 +620,7 @@ impl CodexServerPool {
 pub struct CodexAttachResult {
     pub thread_id: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub permission_mode: Option<PermissionMode>,
     pub models: Vec<ModelOption>,
     pub commands: Vec<SlashCommandOption>,
@@ -680,10 +694,42 @@ fn parse_model_list(v: &Value) -> Vec<ModelOption> {
                 .get("description")
                 .and_then(Value::as_str)
                 .map(String::from);
+            let supported_efforts = item
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|effs| {
+                    effs.iter()
+                        .filter_map(|e| {
+                            let eid = e
+                                .get("reasoningEffort")
+                                .or_else(|| e.get("id"))
+                                .and_then(Value::as_str)
+                                .or_else(|| e.as_str())?
+                                .to_string();
+                            let edesc = e
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(String::from);
+                            Some(EffortOption {
+                                label: format_effort_label(&eid),
+                                id: eid,
+                                description: edesc,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = item
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .map(String::from);
             Some(ModelOption {
                 id,
                 label,
                 description,
+                resolved_id: None,
+                supported_efforts,
+                default_effort,
             })
         })
         .collect()

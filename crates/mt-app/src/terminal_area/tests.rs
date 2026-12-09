@@ -982,6 +982,7 @@ fn gui_agent_session_与终端同级页签挂载分屏重命名与关闭回归(
             cwd: root_dir.clone(),
             worktree_branch: None,
             model: None,
+            effort: None,
             permission_mode: PermissionMode::Manual,
             warm_connect: false,
             ephemeral: true,

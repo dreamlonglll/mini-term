@@ -360,6 +360,11 @@ impl AgentSessionView {
         mgr.set_model(&self.id, model);
     }
 
+    pub(super) fn select_effort(&mut self, effort: String, cx: &mut Context<Self>) {
+        let mgr = self.store.read(cx).agent_manager();
+        mgr.set_effort(&self.id, effort);
+    }
+
     pub(super) fn select_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
         let mgr = self.store.read(cx).agent_manager();
         mgr.set_permission_mode(&self.id, mode);
@@ -784,9 +789,43 @@ impl AgentSessionView {
         );
     }
 
-    pub(super) fn trigger_relogin(&mut self, cx: &mut Context<Self>) {
-        let mgr = self.store.read(cx).agent_manager();
-        mgr.trigger_codex_login(&self.id);
+    pub(super) fn trigger_relogin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.snapshot(cx) else {
+            return;
+        };
+        match st.driver {
+            mt_app_core::agent_session::AgentDriverKind::CodexAppServer => {
+                let mgr = self.store.read(cx).agent_manager();
+                mgr.trigger_codex_login(&self.id);
+            }
+            mt_app_core::agent_session::AgentDriverKind::AgyAcp => {
+                self.open_terminal_with_cmd(&st, "agy acp --login", window, cx);
+            }
+            mt_app_core::agent_session::AgentDriverKind::ClaudeStream => {
+                self.open_terminal_with_cmd(&st, "claude", window, cx);
+            }
+        }
+    }
+
+    fn open_terminal_with_cmd(
+        &mut self,
+        st: &AgentThreadState,
+        cmd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd_str = st.cwd.to_string_lossy().into_owned();
+        let pid = st.project_id.clone();
+        let anchor = Some(self.id.tracker_id());
+        let line = format!("{cmd}\r");
+        self.store.update(cx, |store, cx| {
+            if let Some(pane_id) =
+                store.new_terminal_with_cwd(&pid, None, anchor, Some(cwd_str), window, cx)
+            {
+                store.write_to_pane(&pid, &pane_id, &line, cx);
+                store.focus_pane(&pid, &pane_id, window, cx);
+            }
+        });
     }
 
     fn open_cwd_in_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1361,6 +1400,7 @@ mod tests {
             cwd: root_dir.clone(),
             worktree_branch: None,
             model: None,
+            effort: None,
             permission_mode: PermissionMode::Manual,
             warm_connect: false,
             ephemeral: true,
@@ -1408,6 +1448,67 @@ mod tests {
         });
         assert_eq!(atts_after_text.len(), 1, "普通文本不应误加附件");
         assert_eq!(text_after_text, "hello world", "普通文本粘贴应放行进输入框");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[gpui::test]
+    fn agy_session_view_renders_and_switches_model_and_effort(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::AgentDriverKind;
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "mini-term-agy-view-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root_dir);
+
+        let root_str = root_dir.to_string_lossy().into_owned();
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new("p1", "agy-proj", &root_str)],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: root_dir.clone(),
+            worktree_branch: None,
+            model: Some("gemini-4-hydrogen".into()),
+            effort: Some("high".into()),
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_model("gemini-4-hydrogen".into(), cx);
+                v.select_effort("xhigh".into(), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        visual_cx.run_until_parked();
+
+        let snap = mgr.snapshot(&created.id).unwrap();
+        assert_eq!(snap.driver, AgentDriverKind::AgyAcp);
+        assert_eq!(snap.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(snap.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(snap.display_effort_label().as_deref(), Some("XHigh"));
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }

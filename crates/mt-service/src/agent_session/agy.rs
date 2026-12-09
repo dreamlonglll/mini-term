@@ -1,0 +1,1655 @@
+//! Google Antigravity CLI (`agy acp`) 原生 ACP (JSON-RPC 2.0 over stdio) 协议驱动（共享进程池）。
+//!
+//! 实测口径（`Antigravity ACP Server 1.5.27` 实机 Spike）：
+//! 1. **标准 JSON-RPC 2.0 线缆**：所有请求/通知/响应均携带 `"jsonrpc": "2.0"`；
+//! 2. **单进程多会话复用**：共享一个常驻 `agy acp` 子进程（避免每个页签重复冷启 language server），
+//!    按 `sessionId` 多路分发 `session/update` 与 `session/request_permission`；
+//! 3. **动态配置表（`configOptions`）**：`session/new` / `session/resume` / `session/fork` 与
+//!    `session/set_config_option` 均返回权威 `configOptions` 数组，含 `category = "model"`、
+//!    `"thought_level"`（思考/推理强度，按当前所选模型动态出现或隐藏）与 `"mode"`（`default` /
+//!    `accept-edits` / `auto` / `plan`），全部支持会话内实时热切；
+//! 4. **非阻塞回合分发**：`session/prompt` 在回合结束后才返回 `{ stopReason, usage }`，驱动在写入
+//!    请求后立即返回并由后台任务等待回包，确保回合运行中 `session/cancel`、审批应答与配置切换零死锁；
+//! 5. **环境隔离**：经 `transport::spawn_stdio_process` 强制清除 `MINITERM_PTY_ID`，Windows 下挂载
+//!    `CREATE_NO_WINDOW` + Job Object。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
+use mt_app_core::agent_session::{
+    AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
+    DriverEvent, EffortOption, InlineFileDiff, InteractionReply, MessageAttachment, ModelOption,
+    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SlashCommandOption, ToolStatus,
+    TurnOutcome, format_effort_label,
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::process::ChildStdin;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+use super::codex::count_patch_lines;
+use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
+
+/// 控制类 RPC 超时（首次 `session/new` 会冷启 Antigravity language server，预留 45s）。
+const CTRL_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Debug)]
+struct AcpPermissionOption {
+    option_id: String,
+    name: String,
+    kind: String,
+}
+
+struct PendingAcpPermission {
+    raw_id: Value,
+    options: Vec<AcpPermissionOption>,
+}
+
+/// 每个 ACP 会话的流式分段状态：用于把无 block id 的连续 chunk 归并为时间线条目，
+/// 并在工具调用前后切出新的文本/思考段以保留准确的时间顺序。
+#[derive(Default)]
+struct AcpSessionStreamState {
+    segment_seq: u64,
+    active_thinking_id: Option<String>,
+    active_text_id: Option<String>,
+}
+
+impl AcpSessionStreamState {
+    fn reset_turn(&mut self) {
+        self.active_thinking_id = None;
+        self.active_text_id = None;
+    }
+
+    fn next_thinking_id(&mut self) -> String {
+        if let Some(id) = &self.active_thinking_id {
+            return id.clone();
+        }
+        self.segment_seq += 1;
+        let id = format!("agy-think-{}", self.segment_seq);
+        self.active_thinking_id = Some(id.clone());
+        id
+    }
+
+    fn finish_thinking(&mut self) -> Option<DriverEvent> {
+        self.active_thinking_id
+            .take()
+            .map(|item_id| DriverEvent::ThinkingFinished {
+                item_id,
+                duration_ms: None,
+            })
+    }
+
+    fn next_text_id(&mut self) -> String {
+        if let Some(id) = &self.active_text_id {
+            return id.clone();
+        }
+        self.segment_seq += 1;
+        let id = format!("agy-text-{}", self.segment_seq);
+        self.active_text_id = Some(id.clone());
+        id
+    }
+
+    fn close_text_segment(&mut self) {
+        self.active_text_id = None;
+    }
+}
+
+/// 从 ACP `session/new` / `session/set_config_option` / `config_option_update` 解析出的配置快照。
+#[derive(Clone, Debug, Default)]
+pub struct AcpParsedConfig {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+    pub models: Option<Vec<ModelOption>>,
+    pub efforts: Option<Vec<EffortOption>>,
+}
+
+pub struct AgyAttachResult {
+    pub session_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+    pub models: Vec<ModelOption>,
+    pub efforts: Vec<EffortOption>,
+    pub commands: Vec<SlashCommandOption>,
+}
+
+/// 单条共享的 `agy acp` 长驻子进程。
+struct AgyAcpProcess {
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    next_id: AtomicI64,
+    pending_rpc: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingAcpPermission>>>,
+    subscribers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DriverEvent>>>>,
+    stream_states: Arc<Mutex<HashMap<String, AcpSessionStreamState>>>,
+    cached_commands: Arc<Mutex<HashMap<String, Vec<SlashCommandOption>>>>,
+    graceful: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+}
+
+impl AgyAcpProcess {
+    async fn spawn_and_initialize(
+        binary_override: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<Arc<Self>> {
+        let args = vec!["acp".to_string()];
+        let transport = spawn_stdio_process("agy", &args, cwd, binary_override, &[])?;
+
+        let stdin = Arc::new(AsyncMutex::new(Some(transport.stdin)));
+        let pending_rpc: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_permissions: Arc<Mutex<HashMap<String, PendingAcpPermission>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let subscribers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DriverEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stream_states: Arc<Mutex<HashMap<String, AcpSessionStreamState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let cached_commands: Arc<Mutex<HashMap<String, Vec<SlashCommandOption>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let graceful = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let proc_arc = Arc::new(Self {
+            stdin,
+            next_id: AtomicI64::new(1),
+            pending_rpc: Arc::clone(&pending_rpc),
+            pending_permissions: Arc::clone(&pending_permissions),
+            subscribers: Arc::clone(&subscribers),
+            stream_states: Arc::clone(&stream_states),
+            cached_commands: Arc::clone(&cached_commands),
+            graceful: Arc::clone(&graceful),
+            alive: Arc::clone(&alive),
+        });
+
+        // 后台 stdout 读取任务
+        let mut reader = transport.stdout;
+        let mut child = transport.child;
+        let reader_proc = Arc::clone(&proc_arc);
+        tokio::spawn(async move {
+            let mut line_buf = Vec::with_capacity(8192);
+            loop {
+                match read_jsonl_line(&mut reader, &mut line_buf).await {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<Value>(&line) {
+                            Ok(val) => reader_proc.dispatch_inbound(val),
+                            Err(err) => {
+                                tracing::debug!(
+                                    target: "mt_service::agy",
+                                    error = %err,
+                                    raw = %line.chars().take(160).collect::<String>(),
+                                    "忽略非 JSON stdout 行"
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!(target: "mt_service::agy", error = %err, "读取 agy acp stdout 失败");
+                        break;
+                    }
+                }
+            }
+
+            reader_proc.alive.store(false, Ordering::SeqCst);
+            let exit_code = child.wait_or_kill(Duration::from_secs(2)).await;
+            let stderr_tail = child.stderr_tail(8);
+            let is_graceful = reader_proc.graceful.load(Ordering::SeqCst);
+
+            let drained: Vec<_> = reader_proc.pending_rpc.lock().drain().collect();
+            for (_, tx) in drained {
+                let _ = tx.send(Err(anyhow!("agy acp 进程已关闭")));
+            }
+            reader_proc.pending_permissions.lock().clear();
+
+            let subs: Vec<_> = reader_proc.subscribers.lock().values().cloned().collect();
+            for tx in subs {
+                let _ = tx.send(DriverEvent::ProcessExited {
+                    graceful: is_graceful,
+                    exit_code,
+                    stderr_tail: stderr_tail.clone(),
+                });
+            }
+        });
+
+        // JSON-RPC 2.0 ACP initialize 握手
+        proc_arc
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {
+                            "readTextFile": false,
+                            "writeTextFile": false
+                        },
+                        "terminal": false
+                    },
+                    "clientInfo": {
+                        "name": "mini-term",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+                CTRL_RPC_TIMEOUT,
+            )
+            .await
+            .context("agy acp initialize 握手失败")?;
+
+        Ok(proc_arc)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    async fn send_raw(&self, payload: &Value) -> Result<()> {
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("agy acp stdin 已关闭"))?;
+        write_jsonl_line(stdin, payload).await
+    }
+
+    /// 发出 JSON-RPC 2.0 请求并在写入 stdin 后返回等待响应的 `oneshot::Receiver`。
+    async fn send_request_rx(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(i64, oneshot::Receiver<Result<Value>>)> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpc.lock().insert(id, tx);
+
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.send_raw(&frame).await {
+            self.pending_rpc.lock().remove(&id);
+            return Err(err);
+        }
+        Ok((id, rx))
+    }
+
+    async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let (id, rx) = self.send_request_rx(method, params).await?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("agy acp RPC {method} 通道已关闭")),
+            Err(_) => {
+                self.pending_rpc.lock().remove(&id);
+                Err(anyhow!(
+                    "agy acp RPC {method} 超时 ({}s)",
+                    timeout.as_secs()
+                ))
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send_raw(&frame).await
+    }
+
+    async fn respond_permission(&self, request_id: &str, outcome: Value) -> Result<()> {
+        let pending = self
+            .pending_permissions
+            .lock()
+            .remove(request_id)
+            .ok_or_else(|| anyhow!("审批请求已不存在或已回复: {request_id}"))?;
+        self.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": pending.raw_id,
+            "result": { "outcome": outcome },
+        }))
+        .await
+    }
+
+    fn subscribe(&self, session_id: &str, tx: mpsc::UnboundedSender<DriverEvent>) {
+        self.subscribers.lock().insert(session_id.to_string(), tx);
+        self.stream_states
+            .lock()
+            .entry(session_id.to_string())
+            .or_default();
+    }
+
+    fn unsubscribe(&self, session_id: &str) {
+        self.subscribers.lock().remove(session_id);
+        self.stream_states.lock().remove(session_id);
+        self.cached_commands.lock().remove(session_id);
+    }
+
+    fn reset_turn_stream(&self, session_id: &str) {
+        if let Some(st) = self.stream_states.lock().get_mut(session_id) {
+            st.reset_turn();
+        }
+    }
+
+    fn finish_open_thinking(&self, session_id: &str) {
+        let ev = self
+            .stream_states
+            .lock()
+            .get_mut(session_id)
+            .and_then(|st| st.finish_thinking());
+        if let Some(e) = ev {
+            self.emit_to(session_id, e);
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.graceful.store(true, Ordering::SeqCst);
+        let mut guard = self.stdin.lock().await;
+        let _ = guard.take();
+    }
+
+    fn dispatch_inbound(&self, msg: Value) {
+        let has_id = msg.get("id").is_some() && !msg["id"].is_null();
+        let method = msg.get("method").and_then(Value::as_str);
+
+        // 1. 响应客户端发起的 RPC
+        if has_id && method.is_none() {
+            if let Some(id_num) = msg.get("id").and_then(Value::as_i64)
+                && let Some(tx) = self.pending_rpc.lock().remove(&id_num)
+            {
+                if let Some(err) = msg.get("error") {
+                    let emsg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown acp rpc error");
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                    let _ = tx.send(Err(anyhow!("agy acp error ({code}): {emsg}")));
+                } else {
+                    let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                }
+            }
+            return;
+        }
+
+        let Some(method) = method else {
+            return;
+        };
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        // 2. 服务端发起的双向请求（例如 session/request_permission）
+        if has_id {
+            let raw_id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let req_id_str = raw_id_to_string(&raw_id);
+            if method == "session/request_permission"
+                && let Some((session_id, options, interaction)) =
+                    parse_acp_permission_request(&req_id_str, &params)
+            {
+                self.pending_permissions.lock().insert(
+                    req_id_str,
+                    PendingAcpPermission { raw_id, options },
+                );
+                self.emit_to(&session_id, DriverEvent::InteractionRequested(interaction));
+                return;
+            }
+
+            tracing::debug!(
+                target: "mt_service::agy",
+                method,
+                "未处理的 agy acp 服务端请求，返回 Method not found"
+            );
+            let stdin = Arc::clone(&self.stdin);
+            tokio::spawn(async move {
+                let mut guard = stdin.lock().await;
+                if let Some(s) = guard.as_mut() {
+                    let _ = write_jsonl_line(
+                        s,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": raw_id,
+                            "error": { "code": -32601, "message": "Method not supported by client" }
+                        }),
+                    )
+                    .await;
+                }
+            });
+            return;
+        }
+
+        // 3. 服务端单向通知（session/update）
+        if method == "session/update" {
+            let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(update) = params.get("update") else {
+                return;
+            };
+            let events = {
+                let mut states = self.stream_states.lock();
+                let st = states.entry(session_id.to_string()).or_default();
+                parse_acp_session_update(update, st)
+            };
+            for ev in events {
+                if let DriverEvent::CommandsUpdated(cmds) = &ev {
+                    self.cached_commands
+                        .lock()
+                        .insert(session_id.to_string(), cmds.clone());
+                }
+                self.emit_to(session_id, ev);
+            }
+        }
+    }
+
+    fn emit_to(&self, session_id: &str, event: DriverEvent) {
+        let tx = self.subscribers.lock().get(session_id).cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(event);
+        }
+    }
+}
+
+/// 进程级共享 Antigravity (`agy acp`) 服务池（懒启、单进程多会话复用、断线自动重建）。
+pub struct AgyAcpPool {
+    binary_override: Mutex<Option<PathBuf>>,
+    proc: AsyncMutex<Option<Arc<AgyAcpProcess>>>,
+}
+
+impl AgyAcpPool {
+    pub fn new(binary_override: Option<PathBuf>) -> Self {
+        Self {
+            binary_override: Mutex::new(binary_override),
+            proc: AsyncMutex::new(None),
+        }
+    }
+
+    pub fn set_binary_override(&self, path: Option<PathBuf>) {
+        *self.binary_override.lock() = path;
+    }
+
+    async fn ensure_process(&self, cwd: &Path) -> Result<Arc<AgyAcpProcess>> {
+        let mut guard = self.proc.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && existing.is_alive()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let override_path = self.binary_override.lock().clone();
+        let fresh = AgyAcpProcess::spawn_and_initialize(override_path.as_deref(), cwd).await?;
+        *guard = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// 创建、续接或 Fork 一条 ACP 会话，并在需要时把期望的模型 / 推理强度 / 权限模式同步到服务端。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_session(
+        &self,
+        cwd: &Path,
+        resume_session_id: Option<&str>,
+        fork: bool,
+        desired_model: Option<&str>,
+        desired_effort: Option<&str>,
+        desired_mode: PermissionMode,
+        tx: mpsc::UnboundedSender<DriverEvent>,
+    ) -> Result<AgyAttachResult> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        let cwd_str = cwd.to_string_lossy().into_owned();
+
+        let res = if let Some(existing_id) = resume_session_id.filter(|s| !s.is_empty()) {
+            let method = if fork { "session/fork" } else { "session/resume" };
+            match proc_arc
+                .request(
+                    method,
+                    json!({
+                        "sessionId": existing_id,
+                        "cwd": cwd_str,
+                        "mcpServers": [],
+                    }),
+                    CTRL_RPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if !fork => {
+                    // 若 resume 失败尝试退回 session/load（部分 ACP 实现用 load 恢复）
+                    tracing::debug!(
+                        target: "mt_service::agy",
+                        error = %err,
+                        "session/resume 失败，尝试回退 session/load"
+                    );
+                    proc_arc
+                        .request(
+                            "session/load",
+                            json!({
+                                "sessionId": existing_id,
+                                "cwd": cwd_str,
+                                "mcpServers": [],
+                            }),
+                            CTRL_RPC_TIMEOUT,
+                        )
+                        .await
+                        .with_context(|| format!("恢复 agy 会话 {existing_id} 失败"))?
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            proc_arc
+                .request(
+                    "session/new",
+                    json!({
+                        "cwd": cwd_str,
+                        "mcpServers": [],
+                    }),
+                    CTRL_RPC_TIMEOUT,
+                )
+                .await
+                .context("agy acp session/new 失败")?
+        };
+
+        let session_id = res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| resume_session_id.map(String::from))
+            .ok_or_else(|| anyhow!("agy acp 未返回 sessionId"))?;
+
+        proc_arc.subscribe(&session_id, tx);
+
+        let mut cfg = parse_acp_session_config(&res);
+
+        // 若调用方指定了期望的模型 / 推理强度 / 权限模式，趁握手结束前立即同步生效
+        if let Some(m) = desired_model.filter(|s| !s.trim().is_empty())
+            && cfg.model.as_deref() != Some(m)
+            && let Ok(updated) = proc_arc
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": m,
+                    }),
+                    CTRL_RPC_TIMEOUT,
+                )
+                .await
+        {
+            cfg.merge_from(parse_acp_config_options_value(&updated));
+        }
+        if let Some(ef) = desired_effort.filter(|s| !s.trim().is_empty()) {
+            let effort_supported = cfg
+                .efforts
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|o| o.id.eq_ignore_ascii_case(ef)));
+            if effort_supported
+                && cfg.effort.as_deref() != Some(ef)
+                && let Ok(updated) = proc_arc
+                    .request(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": "thought_level",
+                            "value": ef,
+                        }),
+                        CTRL_RPC_TIMEOUT,
+                    )
+                    .await
+            {
+                cfg.merge_from(parse_acp_config_options_value(&updated));
+            }
+        }
+        if cfg.permission_mode != Some(desired_mode)
+            && let Ok(updated) = proc_arc
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "mode",
+                        "value": desired_mode.as_acp_mode(),
+                    }),
+                    CTRL_RPC_TIMEOUT,
+                )
+                .await
+        {
+            cfg.merge_from(parse_acp_config_options_value(&updated));
+        }
+
+        let commands = proc_arc
+            .cached_commands
+            .lock()
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(AgyAttachResult {
+            session_id,
+            model: cfg.model,
+            effort: cfg.effort,
+            permission_mode: cfg.permission_mode,
+            models: cfg.models.unwrap_or_default(),
+            efforts: cfg.efforts.unwrap_or_default(),
+            commands,
+        })
+    }
+
+    /// 发起一轮 `session/prompt`：写入请求后立即返回，后台任务等待回合完成并向订阅通道发射 `TurnCompleted`。
+    pub async fn start_turn(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        submission: &ComposerSubmission,
+    ) -> Result<()> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        proc_arc.reset_turn_stream(session_id);
+        let prompt = encode_acp_prompt_blocks(submission);
+        let (_req_id, rx) = proc_arc
+            .send_request_rx(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": prompt,
+                }),
+            )
+            .await?;
+
+        let proc_bg = Arc::clone(&proc_arc);
+        let sid_bg = session_id.to_string();
+        tokio::spawn(async move {
+            let outcome_res = rx.await;
+            proc_bg.finish_open_thinking(&sid_bg);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+
+            match outcome_res {
+                Ok(Ok(val)) => {
+                    if let Some(usage) = val.get("usage") {
+                        let input_tokens = usage.get("inputTokens").and_then(Value::as_u64);
+                        let output_tokens = usage.get("outputTokens").and_then(Value::as_u64);
+                        let cache_read_tokens = usage
+                            .get("cachedReadTokens")
+                            .or_else(|| usage.get("cacheReadTokens"))
+                            .and_then(Value::as_u64);
+                        if input_tokens.is_some()
+                            || output_tokens.is_some()
+                            || cache_read_tokens.is_some()
+                        {
+                            proc_bg.emit_to(
+                                &sid_bg,
+                                DriverEvent::UsageUpdated {
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    turn_cost_usd: None,
+                                    total_cost_usd: None,
+                                },
+                            );
+                        }
+                    }
+
+                    let stop_reason = val
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("end_turn");
+                    let outcome = match stop_reason {
+                        "cancelled" | "canceled" => TurnOutcome::Interrupted,
+                        _ => TurnOutcome::Completed,
+                    };
+                    proc_bg.emit_to(
+                        &sid_bg,
+                        DriverEvent::TurnCompleted {
+                            outcome,
+                            error: None,
+                            cost_usd: None,
+                            now_ms,
+                        },
+                    );
+                }
+                Ok(Err(err)) => {
+                    let msg = format!("{err:#}");
+                    let lower = msg.to_ascii_lowercase();
+                    let auth_required = lower.contains("unauthorized")
+                        || lower.contains("not authenticated")
+                        || lower.contains("unauthenticated")
+                        || lower.contains("login required")
+                        || lower.contains("auth");
+                    proc_bg.emit_to(
+                        &sid_bg,
+                        DriverEvent::TurnCompleted {
+                            outcome: TurnOutcome::Failed,
+                            error: Some(AgentErrorInfo {
+                                code: if auth_required {
+                                    "unauthorized".into()
+                                } else {
+                                    "acp_prompt_error".into()
+                                },
+                                message: msg,
+                                auth_required,
+                            }),
+                            cost_usd: None,
+                            now_ms,
+                        },
+                    );
+                }
+                Err(_) => {
+                    proc_bg.emit_to(
+                        &sid_bg,
+                        DriverEvent::TurnCompleted {
+                            outcome: TurnOutcome::Failed,
+                            error: Some(AgentErrorInfo {
+                                code: "acp_channel_closed".into(),
+                                message: "agy acp 回合响应通道已关闭".into(),
+                                auth_required: false,
+                            }),
+                            cost_usd: None,
+                            now_ms,
+                        },
+                    );
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// 中断当前正在执行的回合（ACP 单向通知 `session/cancel`）。
+    pub async fn cancel_turn(&self, cwd: &Path, session_id: &str) -> Result<()> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        proc_arc
+            .notify("session/cancel", json!({ "sessionId": session_id }))
+            .await
+    }
+
+    /// 动态切换配置项（`model` / `thought_level` / `mode`），返回服务端刷新后的权威配置快照。
+    pub async fn set_config_option(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<AcpParsedConfig> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        let res = proc_arc
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+                CTRL_RPC_TIMEOUT,
+            )
+            .await?;
+        Ok(parse_acp_config_options_value(&res))
+    }
+
+    /// 回复 `session/request_permission` 双向审批请求。
+    pub async fn reply_interaction(&self, cwd: &Path, reply: &InteractionReply) -> Result<()> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        match reply {
+            InteractionReply::Approval {
+                request_id,
+                decision,
+            } => {
+                let options = proc_arc
+                    .pending_permissions
+                    .lock()
+                    .get(request_id)
+                    .map(|p| p.options.clone())
+                    .unwrap_or_default();
+                let outcome = resolve_permission_outcome(&options, decision);
+                proc_arc.respond_permission(request_id, outcome).await
+            }
+            InteractionReply::QuestionAnswers { request_id, .. } => {
+                proc_arc
+                    .respond_permission(request_id, json!({ "outcome": "cancelled" }))
+                    .await
+            }
+        }
+    }
+
+    /// 关闭页签时解除订阅并通知 `agy acp` 关闭对应会话。
+    pub async fn detach_session(&self, session_id: &str) {
+        let proc_opt = self.proc.lock().await.clone();
+        if let Some(proc_arc) = proc_opt {
+            proc_arc.unsubscribe(session_id);
+            if proc_arc.is_alive() {
+                let _ = proc_arc
+                    .request(
+                        "session/close",
+                        json!({ "sessionId": session_id }),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let proc_opt = self.proc.lock().await.take();
+        if let Some(proc_arc) = proc_opt {
+            proc_arc.shutdown().await;
+        }
+    }
+}
+
+impl AcpParsedConfig {
+    fn merge_from(&mut self, other: Self) {
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        if other.models.is_some() {
+            self.models = other.models;
+        }
+        if other.efforts.is_some() {
+            self.efforts = other.efforts;
+            self.effort = other.effort;
+        } else if other.effort.is_some() {
+            self.effort = other.effort;
+        }
+        if other.permission_mode.is_some() {
+            self.permission_mode = other.permission_mode;
+        }
+    }
+}
+
+fn raw_id_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn encode_acp_prompt_blocks(sub: &ComposerSubmission) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut text = sub.text.clone();
+    let mentions: Vec<String> = sub
+        .attachments
+        .iter()
+        .filter_map(|a| match a {
+            MessageAttachment::FileMention { path, .. } => Some(format!("@{path}")),
+            _ => None,
+        })
+        .collect();
+    if !mentions.is_empty() {
+        let prefix = mentions.join(" ");
+        if text.is_empty() {
+            text = prefix;
+        } else {
+            text = format!("{prefix}\n\n{text}");
+        }
+    }
+
+    for att in &sub.attachments {
+        if let MessageAttachment::LocalImage { path, .. } = att {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let mime = guess_image_mime(path);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    blocks.push(json!({
+                        "type": "image",
+                        "mimeType": mime,
+                        "data": b64,
+                    }));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mt_service::agy",
+                        path = %path,
+                        error = %err,
+                        "读取本地图片附件失败，跳过该附件"
+                    );
+                }
+            }
+        }
+    }
+
+    if !text.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks
+}
+
+fn guess_image_mime(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    }
+}
+
+/// 解析 `session/new` / `session/resume` / `session/fork` 的完整配置（优先 `configOptions`，缺省回退 `models` / `modes`）。
+fn parse_acp_session_config(res: &Value) -> AcpParsedConfig {
+    let mut cfg = parse_acp_config_options_value(res);
+
+    // 若服务端未返回 configOptions 中的 model，回退到旧式 models 字段
+    if cfg.models.as_ref().is_none_or(Vec::is_empty)
+        && let Some(models_obj) = res.get("models")
+    {
+        if cfg.model.is_none() {
+            cfg.model = models_obj
+                .get("currentModelId")
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
+        if let Some(arr) = models_obj.get("availableModels").and_then(Value::as_array) {
+            let parsed: Vec<ModelOption> = arr
+                .iter()
+                .filter_map(|m| {
+                    let id = m.get("modelId").and_then(Value::as_str)?.to_string();
+                    let label = m
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
+                    let description = m
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    Some(ModelOption {
+                        id,
+                        label,
+                        description,
+                        resolved_id: None,
+                        supported_efforts: Vec::new(),
+                        default_effort: None,
+                    })
+                })
+                .collect();
+            if !parsed.is_empty() {
+                cfg.models = Some(parsed);
+            }
+        }
+    }
+
+    if cfg.permission_mode.is_none() {
+        cfg.permission_mode = res
+            .get("modes")
+            .and_then(|m| m.get("currentModeId"))
+            .and_then(Value::as_str)
+            .map(PermissionMode::from_acp_mode);
+    }
+
+    cfg
+}
+
+/// 解析对象内的 `configOptions` 数组。若该数组存在但未含 `thought_level`，
+/// 会显式返回 `efforts: Some(vec![])` 通知状态机隐藏推理强度选择器（例如 Orchestrator 模型）。
+pub(crate) fn parse_acp_config_options_value(container: &Value) -> AcpParsedConfig {
+    let Some(arr) = container.get("configOptions").and_then(Value::as_array) else {
+        return AcpParsedConfig::default();
+    };
+
+    let mut out = AcpParsedConfig {
+        efforts: Some(Vec::new()),
+        ..Default::default()
+    };
+
+    for opt in arr {
+        let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+        let category = opt.get("category").and_then(Value::as_str).unwrap_or("");
+        let current = opt
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let flat_options = flatten_acp_select_options(opt.get("options"));
+
+        if category == "model" || id == "model" {
+            out.model = current;
+            let models: Vec<ModelOption> = flat_options
+                .into_iter()
+                .map(|(val, name, desc)| ModelOption {
+                    id: val,
+                    label: name,
+                    description: desc,
+                    resolved_id: None,
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
+                })
+                .collect();
+            if !models.is_empty() {
+                out.models = Some(models);
+            }
+        } else if category == "thought_level" || id == "thought_level" {
+            out.effort = current;
+            let efforts: Vec<EffortOption> = flat_options
+                .into_iter()
+                .map(|(val, name, desc)| EffortOption {
+                    label: if name.is_empty() {
+                        format_effort_label(&val)
+                    } else {
+                        name
+                    },
+                    id: val,
+                    description: desc,
+                })
+                .collect();
+            out.efforts = Some(efforts);
+        } else if category == "mode" || id == "mode" {
+            out.permission_mode = current.as_deref().map(PermissionMode::from_acp_mode);
+        }
+    }
+
+    out
+}
+
+/// 兼容 ACP 扁平选项列表与分组选项列表（`[{ value, name }]` 或 `[{ group, options: [...] }]`）。
+fn flatten_acp_select_options(raw: Option<&Value>) -> Vec<(String, String, Option<String>)> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(sub) = item.get("options").and_then(Value::as_array) {
+            for s in sub {
+                if let Some(entry) = parse_select_entry(s) {
+                    out.push(entry);
+                }
+            }
+        } else if let Some(entry) = parse_select_entry(item) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn parse_select_entry(v: &Value) -> Option<(String, String, Option<String>)> {
+    let value = v.get("value").and_then(Value::as_str)?.to_string();
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&value)
+        .to_string();
+    let desc = v
+        .get("description")
+        .and_then(Value::as_str)
+        .map(String::from);
+    Some((value, name, desc))
+}
+
+fn parse_acp_permission_request(
+    req_id: &str,
+    params: &Value,
+) -> Option<(String, Vec<AcpPermissionOption>, PendingInteraction)> {
+    let session_id = params.get("sessionId").and_then(Value::as_str)?.to_string();
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    let tool_use_id = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| tool_call.get("kind").and_then(Value::as_str))
+        .unwrap_or("tool")
+        .to_string();
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("请求使用 {name}"));
+    let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+    let input = tool_call
+        .get("rawInput")
+        .or_else(|| tool_call.get("args"))
+        .unwrap_or(&Value::Null);
+
+    let detail = if kind == "execute"
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "run_command" | "bash" | "shell" | "powershell"
+        ) {
+        let command = input
+            .get("CommandLine")
+            .or_else(|| input.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or(&title)
+            .to_string();
+        let cwd = input
+            .get("Cwd")
+            .or_else(|| input.get("cwd"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let reason = input
+            .get("toolSummary")
+            .or_else(|| input.get("description"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        ApprovalDetail::Command {
+            command,
+            cwd,
+            reason,
+        }
+    } else if matches!(kind, "edit" | "delete")
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content"
+        )
+    {
+        let path = input
+            .get("Path")
+            .or_else(|| input.get("TargetFile"))
+            .or_else(|| input.get("file_path"))
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or(&title)
+            .to_string();
+        let preview = extract_acp_tool_diff(tool_call)
+            .map(|d| d.preview_patch)
+            .unwrap_or_default();
+        ApprovalDetail::FileChange {
+            path,
+            preview,
+            reason: None,
+        }
+    } else {
+        ApprovalDetail::Generic {
+            description: title.clone(),
+            input_json: if input.is_null() {
+                String::new()
+            } else {
+                serde_json::to_string_pretty(input).unwrap_or_default()
+            },
+        }
+    };
+
+    let options: Vec<AcpPermissionOption> = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    let option_id = o.get("optionId").and_then(Value::as_str)?.to_string();
+                    let opt_name = o
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&option_id)
+                        .to_string();
+                    let opt_kind = o
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Some(AcpPermissionOption {
+                        option_id,
+                        name: opt_name,
+                        kind: opt_kind,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 除常规 allow_once / reject_once 外的附加选项作为建议策略呈现
+    let suggestions: Vec<ApprovalSuggestion> = options
+        .iter()
+        .filter(|o| o.kind == "allow_always" && !o.name.is_empty())
+        .map(|o| ApprovalSuggestion {
+            label: o.name.clone(),
+            payload_json: json!({ "optionId": o.option_id }).to_string(),
+        })
+        .collect();
+
+    let interaction = PendingInteraction::ToolApproval {
+        request_id: req_id.to_string(),
+        tool_use_id,
+        tool_name: name,
+        title,
+        detail,
+        suggestions,
+    };
+
+    Some((session_id, options, interaction))
+}
+
+fn resolve_permission_outcome(
+    options: &[AcpPermissionOption],
+    decision: &ApprovalDecision,
+) -> Value {
+    let find_kind = |k: &str| {
+        options
+            .iter()
+            .find(|o| o.kind == k)
+            .map(|o| o.option_id.clone())
+    };
+    match decision {
+        ApprovalDecision::AllowOnce => {
+            if let Some(id) = find_kind("allow_once").or_else(|| find_kind("allow_always")) {
+                json!({ "outcome": "selected", "optionId": id })
+            } else {
+                json!({ "outcome": "cancelled" })
+            }
+        }
+        ApprovalDecision::AllowForSession => {
+            if let Some(id) = find_kind("allow_always").or_else(|| find_kind("allow_once")) {
+                json!({ "outcome": "selected", "optionId": id })
+            } else {
+                json!({ "outcome": "cancelled" })
+            }
+        }
+        ApprovalDecision::AllowWithSuggestion { payload_json } => {
+            let opt_id = serde_json::from_str::<Value>(payload_json)
+                .ok()
+                .and_then(|v| v.get("optionId").and_then(Value::as_str).map(String::from))
+                .or_else(|| find_kind("allow_always"))
+                .or_else(|| find_kind("allow_once"));
+            if let Some(id) = opt_id {
+                json!({ "outcome": "selected", "optionId": id })
+            } else {
+                json!({ "outcome": "cancelled" })
+            }
+        }
+        ApprovalDecision::Deny { .. } => {
+            if let Some(id) = find_kind("reject_once").or_else(|| find_kind("reject_always")) {
+                json!({ "outcome": "selected", "optionId": id })
+            } else {
+                json!({ "outcome": "cancelled" })
+            }
+        }
+        ApprovalDecision::CancelTurn => json!({ "outcome": "cancelled" }),
+    }
+}
+
+fn parse_acp_session_update(
+    update: &Value,
+    stream: &mut AcpSessionStreamState,
+) -> Vec<DriverEvent> {
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match kind {
+        "agent_thought_chunk" => {
+            let text = extract_acp_content_text(update.get("content"));
+            if text.is_empty() {
+                return Vec::new();
+            }
+            stream.close_text_segment();
+            let item_id = stream.next_thinking_id();
+            vec![DriverEvent::ThinkingDelta {
+                item_id,
+                delta: text,
+            }]
+        }
+        "agent_message_chunk" => {
+            let text = extract_acp_content_text(update.get("content"));
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            if let Some(fin) = stream.finish_thinking() {
+                out.push(fin);
+            }
+            let item_id = stream.next_text_id();
+            out.push(DriverEvent::TextDelta {
+                item_id,
+                delta: text,
+            });
+            out
+        }
+        "tool_call" | "tool_call_update" => {
+            let mut out = Vec::new();
+            let Some(tool_id) = update.get("toolCallId").and_then(Value::as_str) else {
+                return out;
+            };
+            let status_raw = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("in_progress");
+            let name = update
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| update.get("kind").and_then(Value::as_str))
+                .unwrap_or("tool")
+                .to_string();
+            let input = update
+                .get("rawInput")
+                .or_else(|| update.get("args"))
+                .unwrap_or(&Value::Null);
+            let summary = update
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| summarize_acp_tool(&name, input));
+            let file_diff = extract_acp_tool_diff(update);
+
+            match status_raw {
+                "completed" | "failed" | "cancelled" | "canceled" | "denied" => {
+                    let status = match status_raw {
+                        "completed" => ToolStatus::Completed,
+                        "failed" => ToolStatus::Failed,
+                        _ => ToolStatus::Denied,
+                    };
+                    let output_text = extract_acp_tool_output(update);
+                    out.push(DriverEvent::ToolCompleted {
+                        item_id: tool_id.to_string(),
+                        output_text,
+                        file_diff,
+                        status,
+                    });
+                }
+                _ => {
+                    if kind == "tool_call" {
+                        if let Some(fin) = stream.finish_thinking() {
+                            out.push(fin);
+                        }
+                        stream.close_text_segment();
+                    }
+                    let input_json = if input.is_null() {
+                        String::new()
+                    } else {
+                        serde_json::to_string_pretty(input).unwrap_or_default()
+                    };
+                    out.push(DriverEvent::ToolStarted {
+                        item_id: tool_id.to_string(),
+                        name,
+                        summary,
+                        input_json,
+                        file_diff,
+                    });
+                }
+            }
+            out
+        }
+        "plan" => {
+            let steps: Vec<PlanStep> = update
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| {
+                            let label = e.get("content").and_then(Value::as_str)?.to_string();
+                            let status = match e.get("status").and_then(Value::as_str) {
+                                Some("completed") => PlanStepStatus::Completed,
+                                Some("in_progress") => PlanStepStatus::InProgress,
+                                _ => PlanStepStatus::Pending,
+                            };
+                            Some(PlanStep { label, status })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if steps.is_empty() {
+                Vec::new()
+            } else {
+                vec![DriverEvent::PlanUpdated {
+                    item_id: "agy-plan".into(),
+                    steps,
+                }]
+            }
+        }
+        "available_commands_update" => {
+            let cmds: Vec<SlashCommandOption> = update
+                .get("availableCommands")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let name = c.get("name").and_then(Value::as_str)?.to_string();
+                            let description = c
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            Some(SlashCommandOption { name, description })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cmds.is_empty() {
+                Vec::new()
+            } else {
+                vec![DriverEvent::CommandsUpdated(cmds)]
+            }
+        }
+        "config_option_update" => {
+            let cfg = parse_acp_config_options_value(update);
+            vec![DriverEvent::ConfigOptionsUpdated {
+                model: cfg.model,
+                effort: cfg.effort,
+                models: cfg.models,
+                efforts: cfg.efforts,
+                permission_mode: cfg.permission_mode,
+            }]
+        }
+        "current_mode_update" => update
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .map(|m| vec![DriverEvent::ModeChanged(PermissionMode::from_acp_mode(m))])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_acp_content_text(content: Option<&Value>) -> String {
+    let Some(c) = content else {
+        return String::new();
+    };
+    if let Some(s) = c.as_str() {
+        return s.to_string();
+    }
+    if let Some(t) = c.get("text").and_then(Value::as_str) {
+        return t.to_string();
+    }
+    if let Some(inner) = c.get("content") {
+        return extract_acp_content_text(Some(inner));
+    }
+    String::new()
+}
+
+fn extract_acp_tool_output(update: &Value) -> Option<String> {
+    if let Some(raw) = update.get("rawOutput") {
+        if let Some(s) = raw.as_str() {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        } else if !raw.is_null()
+            && let Ok(pretty) = serde_json::to_string_pretty(raw)
+            && !pretty.is_empty()
+        {
+            return Some(pretty);
+        }
+    }
+    if let Some(arr) = update.get("content").and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for item in arr {
+            let t = extract_acp_content_text(Some(item));
+            if !t.is_empty() {
+                parts.push(t);
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn extract_acp_tool_diff(update: &Value) -> Option<InlineFileDiff> {
+    if let Some(arr) = update.get("content").and_then(Value::as_array) {
+        for item in arr {
+            if item.get("type").and_then(Value::as_str) == Some("diff") {
+                let path = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("file")
+                    .to_string();
+                let old_text = item.get("oldText").and_then(Value::as_str).unwrap_or("");
+                let new_text = item.get("newText").and_then(Value::as_str).unwrap_or("");
+                let mut patch = String::new();
+                for l in old_text.lines().take(40) {
+                    patch.push('-');
+                    patch.push_str(l);
+                    patch.push('\n');
+                }
+                for l in new_text.lines().take(40) {
+                    patch.push('+');
+                    patch.push_str(l);
+                    patch.push('\n');
+                }
+                let (added, removed) = count_patch_lines(&patch);
+                return Some(InlineFileDiff {
+                    file_path: path,
+                    added_lines: added,
+                    removed_lines: removed,
+                    preview_patch: patch,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn summarize_acp_tool(name: &str, input: &Value) -> String {
+    for key in [
+        "toolSummary",
+        "CommandLine",
+        "command",
+        "Path",
+        "path",
+        "TargetFile",
+        "file_path",
+        "query",
+        "Query",
+    ] {
+        if let Some(s) = input.get(key).and_then(Value::as_str) {
+            let first = s.lines().next().unwrap_or(s).trim();
+            if !first.is_empty() {
+                return first.chars().take(120).collect();
+            }
+        }
+    }
+    name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_config_options_extracts_model_effort_and_mode() {
+        let val = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-hydrogen",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "category": "mode",
+                    "currentValue": "accept-edits",
+                    "options": []
+                }
+            ]
+        });
+
+        let parsed = parse_acp_config_options_value(&val);
+        assert_eq!(parsed.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(parsed.effort.as_deref(), Some("high"));
+        assert_eq!(parsed.permission_mode, Some(PermissionMode::AcceptEdits));
+        assert_eq!(parsed.models.as_ref().unwrap().len(), 2);
+        assert_eq!(parsed.efforts.as_ref().unwrap().len(), 3);
+        assert_eq!(parsed.efforts.as_ref().unwrap()[2].label, "Extra");
+    }
+
+    #[test]
+    fn parse_config_options_without_thought_level_yields_empty_efforts() {
+        let val = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-pro-orchestrator-neon",
+                    "options": [
+                        { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                    ]
+                }
+            ]
+        });
+        let parsed = parse_acp_config_options_value(&val);
+        assert_eq!(parsed.efforts, Some(vec![]));
+        assert_eq!(parsed.effort, None);
+    }
+
+    #[test]
+    fn stream_updates_interleave_thinking_tool_and_text_segments() {
+        let mut st = AcpSessionStreamState::default();
+        let e1 = parse_acp_session_update(
+            &json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "thinking..." }
+            }),
+            &mut st,
+        );
+        assert!(matches!(e1.as_slice(), [DriverEvent::ThinkingDelta { .. }]));
+
+        let e2 = parse_acp_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "hello" }
+            }),
+            &mut st,
+        );
+        assert!(matches!(
+            e2.as_slice(),
+            [DriverEvent::ThinkingFinished { .. }, DriverEvent::TextDelta { .. }]
+        ));
+
+        let e3 = parse_acp_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "name": "run_command",
+                "title": "echo hi",
+                "status": "in_progress",
+                "rawInput": { "CommandLine": "echo hi" }
+            }),
+            &mut st,
+        );
+        assert!(matches!(e3.as_slice(), [DriverEvent::ToolStarted { .. }]));
+
+        let e4 = parse_acp_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "after tool" }
+            }),
+            &mut st,
+        );
+        // 工具调用之后的新文本段应分配新的 item_id，避免覆盖前置文本
+        let text1_id = match &e2[1] {
+            DriverEvent::TextDelta { item_id, .. } => item_id.clone(),
+            _ => unreachable!(),
+        };
+        let text2_id = match &e4[0] {
+            DriverEvent::TextDelta { item_id, .. } => item_id.clone(),
+            _ => unreachable!(),
+        };
+        assert_ne!(text1_id, text2_id);
+    }
+}

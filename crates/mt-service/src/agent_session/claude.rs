@@ -19,9 +19,9 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
-    DriverEvent, InlineFileDiff, InteractionReply, InteractiveQuestion, InteractiveQuestionOption,
-    MessageAttachment, ModelOption, PendingInteraction, PermissionMode,
-    SlashCommandOption, ToolStatus, TurnOutcome,
+    DriverEvent, EffortOption, InlineFileDiff, InteractionReply, InteractiveQuestion,
+    InteractiveQuestionOption, MessageAttachment, ModelOption, PendingInteraction, PermissionMode,
+    SlashCommandOption, ToolStatus, TurnOutcome, format_effort_label,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -51,12 +51,14 @@ pub struct ClaudeInitResult {
 }
 
 impl ClaudeSessionProcess {
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn_and_initialize(
         binary_override: Option<&Path>,
         cwd: &Path,
         resume_session_id: Option<&str>,
         fork_session: bool,
         model: Option<&str>,
+        effort: Option<&str>,
         permission_mode: PermissionMode,
         tx: mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<ClaudeInitResult> {
@@ -85,6 +87,10 @@ impl ClaudeSessionProcess {
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             args.push("--model".to_string());
             args.push(m.to_string());
+        }
+        if let Some(ef) = effort.filter(|s| !s.is_empty()) {
+            args.push("--effort".to_string());
+            args.push(ef.to_string());
         }
 
         let transport = spawn_stdio_process("claude", &args, cwd, binary_override, &[])?;
@@ -237,6 +243,28 @@ impl ClaudeSessionProcess {
             .send_control(json!({
                 "subtype": "set_permission_mode",
                 "mode": mode.as_claude_cli_arg(),
+            }))
+            .await?;
+        Ok(())
+    }
+
+    /// 运行中实时切换 Claude 模型（实测 `claude.exe` `control_request { subtype: "set_model" }` 返回解析后的模型名）。
+    pub async fn set_model(&self, model: &str) -> Result<Option<String>> {
+        let res = self
+            .send_control(json!({
+                "subtype": "set_model",
+                "model": model,
+            }))
+            .await?;
+        Ok(res.get("model").and_then(Value::as_str).map(String::from))
+    }
+
+    /// 运行中实时切换 Claude 推理强度（经 `apply_flag_settings` 下发 `effortLevel`）。
+    pub async fn set_effort(&self, effort: &str) -> Result<()> {
+        let _ = self
+            .send_control(json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "effortLevel": effort },
             }))
             .await?;
         Ok(())
@@ -405,8 +433,10 @@ impl ClaudeSessionProcess {
                         let _ = tx.send(DriverEvent::Initialized {
                             cli_session_id: sid,
                             model,
+                            effort: None,
                             permission_mode: mode,
                             models: Vec::new(),
+                            efforts: Vec::new(),
                             commands: Vec::new(),
                         });
                     }
@@ -819,10 +849,32 @@ fn parse_claude_models(init: &Value) -> Vec<ModelOption> {
                 .get("description")
                 .and_then(Value::as_str)
                 .map(String::from);
+            let resolved_id = m
+                .get("resolvedModel")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let supported_efforts = m
+                .get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|lvl| EffortOption {
+                            id: lvl.to_string(),
+                            label: format_effort_label(lvl),
+                            description: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(ModelOption {
                 id,
                 label,
                 description,
+                resolved_id,
+                supported_efforts,
+                default_effort: None,
             })
         })
         .collect()

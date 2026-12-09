@@ -77,6 +77,14 @@ pub fn resolve_executable(program: &str, override_path: Option<&Path>) -> Resolv
                 }
             }
         }
+        if program.eq_ignore_ascii_case("agy")
+            && let Some(local_app) = dirs::data_local_dir()
+        {
+            let candidate = local_app.join("agy").join("bin").join("agy.exe");
+            if candidate.is_file() {
+                return ResolvedProgram::Direct(candidate);
+            }
+        }
     }
 
     #[cfg(not(windows))]

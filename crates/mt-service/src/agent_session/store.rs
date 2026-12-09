@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DB_FILE_NAME: &str = "agent_sessions.db";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -27,21 +27,22 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE TABLE IF NOT EXISTS agent_threads (
-    id              TEXT PRIMARY KEY,
-    project_id      TEXT NOT NULL,
-    driver          TEXT NOT NULL,
-    cwd             TEXT NOT NULL,
-    worktree_branch TEXT,
-    cli_session_id  TEXT,
-    title           TEXT NOT NULL,
-    custom_title    INTEGER NOT NULL DEFAULT 0,
-    model           TEXT,
-    permission_mode TEXT NOT NULL DEFAULT 'manual',
-    is_open_tab     INTEGER NOT NULL DEFAULT 1,
-    tab_order       INTEGER NOT NULL DEFAULT 0,
-    usage_json      TEXT,
-    created_at_ms   INTEGER NOT NULL,
-    updated_at_ms   INTEGER NOT NULL
+    id               TEXT PRIMARY KEY,
+    project_id       TEXT NOT NULL,
+    driver           TEXT NOT NULL,
+    cwd              TEXT NOT NULL,
+    worktree_branch  TEXT,
+    cli_session_id   TEXT,
+    title            TEXT NOT NULL,
+    custom_title     INTEGER NOT NULL DEFAULT 0,
+    model            TEXT,
+    reasoning_effort TEXT,
+    permission_mode  TEXT NOT NULL DEFAULT 'manual',
+    is_open_tab      INTEGER NOT NULL DEFAULT 1,
+    tab_order        INTEGER NOT NULL DEFAULT 0,
+    usage_json       TEXT,
+    created_at_ms    INTEGER NOT NULL,
+    updated_at_ms    INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_threads_project
@@ -128,9 +129,9 @@ impl AgentSessionDb {
         tx.execute(
             "INSERT INTO agent_threads (
                 id, project_id, driver, cwd, worktree_branch, cli_session_id,
-                title, custom_title, model, permission_mode, is_open_tab, tab_order,
+                title, custom_title, model, reasoning_effort, permission_mode, is_open_tab, tab_order,
                 usage_json, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
                 cwd = excluded.cwd,
                 worktree_branch = excluded.worktree_branch,
@@ -138,6 +139,7 @@ impl AgentSessionDb {
                 title = excluded.title,
                 custom_title = excluded.custom_title,
                 model = excluded.model,
+                reasoning_effort = excluded.reasoning_effort,
                 permission_mode = excluded.permission_mode,
                 is_open_tab = excluded.is_open_tab,
                 tab_order = excluded.tab_order,
@@ -153,6 +155,7 @@ impl AgentSessionDb {
                 state.title,
                 i64::from(state.custom_title),
                 state.model,
+                state.reasoning_effort,
                 mode_str,
                 i64::from(is_open_tab),
                 tab_order,
@@ -225,7 +228,7 @@ impl AgentSessionDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
-                    title, custom_title, model, permission_mode, usage_json,
+                    title, custom_title, model, reasoning_effort, permission_mode, usage_json,
                     created_at_ms, updated_at_ms
              FROM agent_threads
              WHERE is_open_tab = 1
@@ -250,7 +253,7 @@ impl AgentSessionDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
-                    title, custom_title, model, permission_mode, usage_json,
+                    title, custom_title, model, reasoning_effort, permission_mode, usage_json,
                     created_at_ms, updated_at_ms
              FROM agent_threads
              WHERE driver = ?1 AND cli_session_id = ?2
@@ -276,8 +279,20 @@ fn init_connection(conn: &Connection) -> Result<()> {
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
     let _ = conn.pragma_update(None, "foreign_keys", "ON");
     conn.execute_batch(SCHEMA)?;
+    // 兼容 schema v1 存量库：若缺少 reasoning_effort 列则平滑补列
+    let has_effort_col = {
+        let mut stmt = conn.prepare("PRAGMA table_info(agent_threads)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        cols.iter().any(|c| c == "reasoning_effort")
+    };
+    if !has_effort_col {
+        conn.execute("ALTER TABLE agent_threads ADD COLUMN reasoning_effort TEXT", [])?;
+    }
     conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
         params![SCHEMA_VERSION.to_string()],
     )?;
     Ok(())
@@ -294,10 +309,11 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
     let title: String = row.get(6)?;
     let custom_title = row.get::<_, i64>(7)? != 0;
     let model: Option<String> = row.get(8)?;
-    let mode_str: String = row.get(9)?;
-    let usage_json: Option<String> = row.get(10)?;
-    let created_at_ms: i64 = row.get(11)?;
-    let updated_at_ms: i64 = row.get(12)?;
+    let reasoning_effort: Option<String> = row.get(9)?;
+    let mode_str: String = row.get(10)?;
+    let usage_json: Option<String> = row.get(11)?;
+    let created_at_ms: i64 = row.get(12)?;
+    let updated_at_ms: i64 = row.get(13)?;
 
     let usage = usage_json
         .as_deref()
@@ -314,10 +330,12 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         title,
         custom_title,
         model,
+        reasoning_effort,
         permission_mode: permission_mode_from_db(&mode_str),
         status: AgentRunStatus::Detached,
         capabilities: driver.default_capabilities(),
         available_models: Vec::new(),
+        available_efforts: Vec::new(),
         available_commands: Vec::new(),
         turns: Vec::new(),
         pending_interactions: Vec::new(),
@@ -414,6 +432,8 @@ mod tests {
         );
         st.cli_session_id = Some("codex-thread-99".into());
         st.title = "重构鉴权".into();
+        st.model = Some("gpt-5.6-sol".into());
+        st.reasoning_effort = Some("high".into());
         st.turns.push(AgentTurn {
             id: "turn-1".into(),
             seq: 1,
@@ -441,6 +461,8 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, st.id);
         assert_eq!(loaded[0].cli_session_id.as_deref(), Some("codex-thread-99"));
+        assert_eq!(loaded[0].model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(loaded[0].reasoning_effort.as_deref(), Some("high"));
         assert_eq!(loaded[0].worktree_branch.as_deref(), Some("wt/feat-a"));
         assert_eq!(loaded[0].turns.len(), 1);
         assert_eq!(loaded[0].turns[0].items.len(), 2);

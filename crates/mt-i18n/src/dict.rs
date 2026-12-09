@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2194;
+pub const ZH_ENTRY_COUNT: usize = 2198;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2194;
+pub const EN_ENTRY_COUNT: usize = 2198;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -30,9 +30,11 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("copied", "已复制"),
     ("copyMessage", "复制"),
     ("createButton", "开始会话"),
+    ("defaultEffort", "推理强度"),
     ("defaultModel", "默认模型"),
     ("deny", "拒绝"),
     ("diffReadFailed", "读取 Diff 失败：{err}"),
+    ("effortTip", "切换推理强度"),
     ("emptyHint", "发送第一条消息即可自动拉起会话进程"),
     ("emptyTurnDiff", "本轮未产生工作区文件变更。"),
     ("mentionFiles", "引用项目文件"),
@@ -40,6 +42,8 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("modeAuto", "全自动"),
     ("modeManual", "手动审批"),
     ("modePlan", "仅规划"),
+    ("modeTip", "切换权限模式"),
+    ("modelTip", "切换模型"),
     ("newSessionTip", "新建 AI GUI 会话"),
     ("newSessionTitle", "新建 AI 会话"),
     ("noModelsYet", "等待会话连接后获取模型列表"),
@@ -102,9 +106,11 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("copied", "Copied"),
     ("copyMessage", "Copy"),
     ("createButton", "Start session"),
+    ("defaultEffort", "Effort"),
     ("defaultModel", "Default model"),
     ("deny", "Deny"),
     ("diffReadFailed", "Failed to load diff: {err}"),
+    ("effortTip", "Switch reasoning effort"),
     ("emptyHint", "Send a message to start the session process"),
     ("emptyTurnDiff", "No workspace file changes in this turn."),
     ("mentionFiles", "Mention project files"),
@@ -112,6 +118,8 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("modeAuto", "Auto"),
     ("modeManual", "Manual"),
     ("modePlan", "Plan"),
+    ("modeTip", "Switch permission mode"),
+    ("modelTip", "Switch model"),
     ("newSessionTip", "New AI GUI session"),
     ("newSessionTitle", "New AI Session"),
     ("noModelsYet", "Models load once the session connects"),

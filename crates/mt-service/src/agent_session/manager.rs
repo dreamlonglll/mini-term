@@ -1,7 +1,7 @@
 //! GUI Agent Session 编排管理器（无 GPUI，纯服务运行时）。
 //!
-//! 统筹会话状态表、Codex 共享池、Claude 单会话进程、队列自动冲刷、非侵入 Git Checkpoint、
-//! `agent_sessions.db` 持久化以及向宿主（`AppStore` / 无头测试）发射增量更新事件。
+//! 统筹会话状态表、Codex 共享池、Antigravity ACP 共享池、Claude 单会话进程、队列自动冲刷、
+//! 非侵入 Git Checkpoint、`agent_sessions.db` 持久化以及向宿主（`AppStore` / 无头测试）发射增量更新事件。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use uuid::Uuid;
 
+use super::agy::AgyAcpPool;
 use super::claude::ClaudeSessionProcess;
 use super::codex::CodexServerPool;
 use super::store::AgentSessionDb;
@@ -27,6 +28,7 @@ use super::store::AgentSessionDb;
 pub struct DriverBinaryConfig {
     pub codex_path: Option<PathBuf>,
     pub claude_path: Option<PathBuf>,
+    pub agy_path: Option<PathBuf>,
 }
 
 /// 新建 GUI Session 的请求参数。
@@ -37,6 +39,7 @@ pub struct CreateSessionRequest {
     pub cwd: PathBuf,
     pub worktree_branch: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub permission_mode: PermissionMode,
     /// 创建后是否立即后台握手（预拉取模型与 `/` 命令表）。
     pub warm_connect: bool,
@@ -69,6 +72,7 @@ enum ActiveDriverHandle {
     None,
     Codex { thread_id: String },
     Claude(Arc<ClaudeSessionProcess>),
+    Agy { session_id: String },
 }
 
 struct PendingCheckpoint {
@@ -94,6 +98,7 @@ struct SessionSlot {
 pub struct AgentSessionManager {
     db: Arc<AgentSessionDb>,
     codex_pool: Arc<CodexServerPool>,
+    agy_pool: Arc<AgyAcpPool>,
     binaries: RwLock<DriverBinaryConfig>,
     sessions: RwLock<HashMap<AgentSessionId, Arc<SessionSlot>>>,
     events_tx: mpsc::UnboundedSender<AgentManagerEvent>,
@@ -129,9 +134,11 @@ impl AgentSessionManager {
     ) -> Arc<Self> {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let codex_pool = Arc::new(CodexServerPool::new(binaries.codex_path.clone()));
+        let agy_pool = Arc::new(AgyAcpPool::new(binaries.agy_path.clone()));
         let mgr = Arc::new(Self {
             db,
             codex_pool,
+            agy_pool,
             binaries: RwLock::new(binaries),
             sessions: RwLock::new(HashMap::new()),
             events_tx,
@@ -175,6 +182,7 @@ impl AgentSessionManager {
     pub fn update_binaries(&self, binaries: DriverBinaryConfig) {
         self.codex_pool
             .set_binary_override(binaries.codex_path.clone());
+        self.agy_pool.set_binary_override(binaries.agy_path.clone());
         *self.binaries.write() = binaries;
     }
 
@@ -232,6 +240,7 @@ impl AgentSessionManager {
             now_ms,
         );
         state.model = req.model;
+        state.reasoning_effort = req.effort;
         state.permission_mode = req.permission_mode;
 
         let tab_order = self.next_tab_order(&req.project_id);
@@ -416,13 +425,14 @@ impl AgentSessionManager {
             .cloned()
             .ok_or_else(|| anyhow!("会话不存在: {id}"))?;
 
-        let (is_working, driver_kind, cwd, model, mode, active_turn_id) = {
+        let (is_working, driver_kind, cwd, model, effort, mode, active_turn_id) = {
             let st = slot.state.read();
             (
                 st.status == AgentRunStatus::Working,
                 st.driver,
                 st.cwd.clone(),
                 st.model.clone(),
+                st.reasoning_effort.clone(),
                 st.permission_mode,
                 st.turns.last().map(|t| t.id.clone()),
             )
@@ -480,7 +490,14 @@ impl AgentSessionManager {
             ActiveDriverHandle::Codex { thread_id } => {
                 let real_turn_id = self
                     .codex_pool
-                    .start_turn(&cwd, thread_id, &submission, model.as_deref(), mode)
+                    .start_turn(
+                        &cwd,
+                        thread_id,
+                        &submission,
+                        model.as_deref(),
+                        effort.as_deref(),
+                        mode,
+                    )
                     .await?;
                 if let Some(last) = slot.state.write().turns.last_mut() {
                     if last.id.starts_with("optimistic-") {
@@ -490,6 +507,11 @@ impl AgentSessionManager {
                 Ok(())
             }
             ActiveDriverHandle::Claude(proc_arc) => proc_arc.send_user_message(&submission).await,
+            ActiveDriverHandle::Agy { session_id } => {
+                let sid = session_id.clone();
+                drop(guard);
+                self.agy_pool.start_turn(&cwd, &sid, &submission).await
+            }
             ActiveDriverHandle::None => Err(anyhow!("底层驱动未连接")),
         }
     }
@@ -547,6 +569,9 @@ impl AgentSessionManager {
             ActiveDriverHandle::Claude(proc_arc) => {
                 let _ = proc_arc.reply_interaction(&reply).await?;
             }
+            ActiveDriverHandle::Agy { .. } => {
+                self.agy_pool.reply_interaction(&cwd, &reply).await?;
+            }
             ActiveDriverHandle::None => {
                 return Err(anyhow!("会话未连接，无法回复交互"));
             }
@@ -593,12 +618,15 @@ impl AgentSessionManager {
             ActiveDriverHandle::Claude(proc_arc) => {
                 proc_arc.interrupt().await?;
             }
+            ActiveDriverHandle::Agy { session_id } => {
+                self.agy_pool.cancel_turn(&cwd, session_id).await?;
+            }
             ActiveDriverHandle::None => {}
         }
         Ok(())
     }
 
-    /// 动态切换权限模式（Claude 立即发 `set_permission_mode`，Codex 下一回合起生效）。
+    /// 动态切换权限模式（Claude / Agy 立即下发协议控制请求，Codex 下一回合起生效）。
     pub fn set_permission_mode(self: &Arc<Self>, id: &AgentSessionId, mode: PermissionMode) {
         self.apply_driver_event(id, DriverEvent::ModeChanged(mode));
         let mgr = Arc::clone(self);
@@ -607,23 +635,172 @@ impl AgentSessionManager {
             let Some(slot) = mgr.sessions.read().get(&sid).cloned() else {
                 return;
             };
+            let cwd = slot.state.read().cwd.clone();
             let guard = slot.driver_handle.lock().await;
-            if let ActiveDriverHandle::Claude(proc_arc) = &*guard {
-                if let Err(err) = proc_arc.set_permission_mode(mode).await {
-                    mgr.apply_driver_event(
-                        &sid,
-                        DriverEvent::Notice {
-                            level: NoticeLevel::Warning,
-                            text: format!("切换权限模式失败: {err:#}"),
-                        },
-                    );
+            match &*guard {
+                ActiveDriverHandle::Claude(proc_arc) => {
+                    if let Err(err) = proc_arc.set_permission_mode(mode).await {
+                        mgr.apply_driver_event(
+                            &sid,
+                            DriverEvent::Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!("切换权限模式失败: {err:#}"),
+                            },
+                        );
+                    }
                 }
+                ActiveDriverHandle::Agy { session_id } => {
+                    let acp_sid = session_id.clone();
+                    drop(guard);
+                    match mgr
+                        .agy_pool
+                        .set_config_option(&cwd, &acp_sid, "mode", mode.as_acp_mode())
+                        .await
+                    {
+                        Ok(cfg) => {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::ConfigOptionsUpdated {
+                                    model: cfg.model,
+                                    effort: cfg.effort,
+                                    models: cfg.models,
+                                    efforts: cfg.efforts,
+                                    permission_mode: cfg.permission_mode,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!("切换权限模式失败: {err:#}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::None => {}
             }
         });
     }
 
+    /// 动态切换模型（Claude 走 `control_request: set_model`，Agy 走 `session/set_config_option`，Codex 下一回合起生效）。
     pub fn set_model(self: &Arc<Self>, id: &AgentSessionId, model: String) {
-        self.apply_driver_event(id, DriverEvent::ModelChanged(model));
+        self.apply_driver_event(id, DriverEvent::ModelChanged(model.clone()));
+        let mgr = Arc::clone(self);
+        let sid = id.clone();
+        self.runtime.spawn(async move {
+            let Some(slot) = mgr.sessions.read().get(&sid).cloned() else {
+                return;
+            };
+            let cwd = slot.state.read().cwd.clone();
+            let guard = slot.driver_handle.lock().await;
+            match &*guard {
+                ActiveDriverHandle::Claude(proc_arc) => {
+                    if let Err(err) = proc_arc.set_model(&model).await {
+                        mgr.apply_driver_event(
+                            &sid,
+                            DriverEvent::Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!("切换模型失败: {err:#}"),
+                            },
+                        );
+                    }
+                }
+                ActiveDriverHandle::Agy { session_id } => {
+                    let acp_sid = session_id.clone();
+                    drop(guard);
+                    match mgr
+                        .agy_pool
+                        .set_config_option(&cwd, &acp_sid, "model", &model)
+                        .await
+                    {
+                        Ok(cfg) => {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::ConfigOptionsUpdated {
+                                    model: cfg.model,
+                                    effort: cfg.effort,
+                                    models: cfg.models,
+                                    efforts: cfg.efforts,
+                                    permission_mode: cfg.permission_mode,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!("切换模型失败: {err:#}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::None => {}
+            }
+        });
+    }
+
+    /// 动态切换推理强度（Agy 走 `thought_level`，Claude 走 `apply_flag_settings(effortLevel)`，Codex 下一回合 `turn/start.effort` 生效）。
+    pub fn set_effort(self: &Arc<Self>, id: &AgentSessionId, effort: String) {
+        self.apply_driver_event(id, DriverEvent::EffortChanged(Some(effort.clone())));
+        let mgr = Arc::clone(self);
+        let sid = id.clone();
+        self.runtime.spawn(async move {
+            let Some(slot) = mgr.sessions.read().get(&sid).cloned() else {
+                return;
+            };
+            let cwd = slot.state.read().cwd.clone();
+            let guard = slot.driver_handle.lock().await;
+            match &*guard {
+                ActiveDriverHandle::Claude(proc_arc) => {
+                    if let Err(err) = proc_arc.set_effort(&effort).await {
+                        mgr.apply_driver_event(
+                            &sid,
+                            DriverEvent::Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!("切换推理强度失败: {err:#}"),
+                            },
+                        );
+                    }
+                }
+                ActiveDriverHandle::Agy { session_id } => {
+                    let acp_sid = session_id.clone();
+                    drop(guard);
+                    match mgr
+                        .agy_pool
+                        .set_config_option(&cwd, &acp_sid, "thought_level", &effort)
+                        .await
+                    {
+                        Ok(cfg) => {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::ConfigOptionsUpdated {
+                                    model: cfg.model,
+                                    effort: cfg.effort,
+                                    models: cfg.models,
+                                    efforts: cfg.efforts,
+                                    permission_mode: cfg.permission_mode,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: format!("切换推理强度失败: {err:#}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::None => {}
+            }
+        });
     }
 
     pub fn rename_session(&self, id: &AgentSessionId, title: String) {
@@ -765,6 +942,7 @@ impl AgentSessionManager {
             abort.abort();
         }
         let codex_pool = Arc::clone(&self.codex_pool);
+        let agy_pool = Arc::clone(&self.agy_pool);
         self.runtime.spawn(async move {
             let mut guard = slot.driver_handle.lock().await;
             match std::mem::replace(&mut *guard, ActiveDriverHandle::None) {
@@ -773,6 +951,9 @@ impl AgentSessionManager {
                 }
                 ActiveDriverHandle::Claude(proc_arc) => {
                     proc_arc.shutdown().await;
+                }
+                ActiveDriverHandle::Agy { session_id } => {
+                    agy_pool.detach_session(&session_id).await;
                 }
                 ActiveDriverHandle::None => {}
             }
@@ -797,10 +978,11 @@ impl AgentSessionManager {
         let _ = self.db.delete_project_threads(project_id);
     }
 
-    /// 应用退出时优雅关闭全部 Claude 子进程与共享 Codex 池。
+    /// 应用退出时优雅关闭全部 Claude 子进程与共享 Codex / Agy 池。
     pub fn shutdown_all(&self) {
         let slots: Vec<Arc<SessionSlot>> = self.sessions.write().drain().map(|(_, s)| s).collect();
         let codex_pool = Arc::clone(&self.codex_pool);
+        let agy_pool = Arc::clone(&self.agy_pool);
         let _ = self.runtime.block_on(async move {
             for slot in slots {
                 if let Some(abort) = slot.pump_abort.lock().take() {
@@ -814,6 +996,7 @@ impl AgentSessionManager {
                 }
             }
             codex_pool.shutdown().await;
+            agy_pool.shutdown().await;
         });
     }
 
@@ -829,7 +1012,7 @@ impl AgentSessionManager {
         let mut handle_guard = slot.driver_handle.lock().await;
         match &*handle_guard {
             ActiveDriverHandle::Claude(p) if p.is_alive() => return Ok(()),
-            ActiveDriverHandle::Codex { .. }
+            ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::Agy { .. }
                 if slot.state.read().status != AgentRunStatus::Detached =>
             {
                 return Ok(());
@@ -837,13 +1020,14 @@ impl AgentSessionManager {
             _ => {}
         }
 
-        let (driver, cwd, resume_id, model, mode) = {
+        let (driver, cwd, resume_id, model, effort, mode) = {
             let st = slot.state.read();
             (
                 st.driver,
                 st.cwd.clone(),
                 st.cli_session_id.clone(),
                 st.model.clone(),
+                st.reasoning_effort.clone(),
                 st.permission_mode,
             )
         };
@@ -905,8 +1089,10 @@ impl AgentSessionManager {
                     DriverEvent::Initialized {
                         cli_session_id: Some(res.thread_id),
                         model: res.model,
+                        effort: res.effort,
                         permission_mode: res.permission_mode,
                         models: res.models,
+                        efforts: Vec::new(),
                         commands: res.commands,
                     },
                 );
@@ -919,6 +1105,7 @@ impl AgentSessionManager {
                     resume_id.as_deref(),
                     fork,
                     model.as_deref(),
+                    effort.as_deref(),
                     mode,
                     drv_tx,
                 )
@@ -933,8 +1120,43 @@ impl AgentSessionManager {
                     DriverEvent::Initialized {
                         cli_session_id: resume_id,
                         model: None,
+                        effort: None,
                         permission_mode: res.permission_mode,
                         models: res.models,
+                        efforts: Vec::new(),
+                        commands: res.commands,
+                    },
+                );
+            }
+            AgentDriverKind::AgyAcp => {
+                let res = self
+                    .agy_pool
+                    .attach_session(
+                        &cwd,
+                        resume_id.as_deref(),
+                        fork,
+                        model.as_deref(),
+                        effort.as_deref(),
+                        mode,
+                        drv_tx,
+                    )
+                    .await
+                    .context("连接 Antigravity (agy acp) 失败")?;
+
+                *handle_guard = ActiveDriverHandle::Agy {
+                    session_id: res.session_id.clone(),
+                };
+                drop(handle_guard);
+
+                self.apply_driver_event(
+                    id,
+                    DriverEvent::Initialized {
+                        cli_session_id: Some(res.session_id),
+                        model: res.model,
+                        effort: res.effort,
+                        permission_mode: res.permission_mode,
+                        models: res.models,
+                        efforts: res.efforts,
                         commands: res.commands,
                     },
                 );

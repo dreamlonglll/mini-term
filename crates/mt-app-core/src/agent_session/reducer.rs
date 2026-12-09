@@ -48,11 +48,13 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
         return ToolCategory::Mcp;
     }
     match lower.as_str() {
-        "read" | "read_file" | "view_file" | "notebookread" | "list_dir" => ToolCategory::Read,
+        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item"
+        | "notebookread" | "list_dir" | "read_resource" | "list_resources" => ToolCategory::Read,
         "grep" | "glob" | "search" | "find_by_name" | "grep_search" | "toolsearch"
-        | "websearch" | "webfetch" => ToolCategory::Search,
-        "edit" | "write" | "write_file" | "replace_file_content" | "multi_edit"
-        | "notebookedit" | "filechange" | "apply_patch" => ToolCategory::Edit,
+        | "websearch" | "webfetch" | "search_web" => ToolCategory::Search,
+        "edit" | "edit_file" | "write" | "write_file" | "replace_file_content"
+        | "multi_replace_file_content" | "multi_edit" | "notebookedit" | "filechange"
+        | "apply_patch" => ToolCategory::Edit,
         "bash" | "powershell" | "shell" | "commandexecution" | "run_command" => ToolCategory::Shell,
         "task" | "agent" | "subagent" | "collabagenttoolcall" | "invoke_subagent" => {
             ToolCategory::Subagent
@@ -100,8 +102,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         DriverEvent::Initialized {
             cli_session_id,
             model,
+            effort,
             permission_mode,
             models,
+            efforts,
             commands,
         } => {
             if let Some(sid) = cli_session_id.filter(|s| !s.is_empty()) {
@@ -110,11 +114,19 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             if let Some(m) = model.filter(|s| !s.is_empty()) {
                 state.model = Some(m);
             }
+            if let Some(ef) = effort.filter(|s| !s.is_empty()) {
+                state.reasoning_effort = Some(ef);
+            }
             if let Some(mode) = permission_mode {
                 state.permission_mode = mode;
             }
             if !models.is_empty() {
                 state.available_models = models;
+            }
+            if !efforts.is_empty() {
+                state.available_efforts = efforts;
+            } else {
+                sync_efforts_from_active_model(state);
             }
             if !commands.is_empty() {
                 state.available_commands = commands;
@@ -129,6 +141,51 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             effects.structural_changed = true;
             effects.content_changed = true;
             effects.persist_dirty = true;
+        }
+        DriverEvent::ConfigOptionsUpdated {
+            model,
+            effort,
+            models,
+            efforts,
+            permission_mode,
+        } => {
+            if let Some(m) = model.filter(|s| !s.is_empty()) {
+                state.model = Some(m);
+            }
+            if let Some(models) = models
+                && !models.is_empty()
+            {
+                state.available_models = models;
+            }
+            if let Some(efforts) = efforts {
+                state.available_efforts = efforts;
+                if state.available_efforts.is_empty() {
+                    state.reasoning_effort = None;
+                } else if let Some(ef) = effort.filter(|s| !s.is_empty()) {
+                    state.reasoning_effort = Some(ef);
+                } else if let Some(cur) = state.reasoning_effort.as_deref()
+                    && !state
+                        .available_efforts
+                        .iter()
+                        .any(|o| o.id.eq_ignore_ascii_case(cur))
+                {
+                    state.reasoning_effort = None;
+                }
+            } else if let Some(ef) = effort.filter(|s| !s.is_empty()) {
+                state.reasoning_effort = Some(ef);
+            }
+            if let Some(mode) = permission_mode {
+                state.permission_mode = mode;
+            }
+            effects.structural_changed = true;
+            effects.content_changed = true;
+            effects.persist_dirty = true;
+        }
+        DriverEvent::CommandsUpdated(commands) => {
+            if !commands.is_empty() {
+                state.available_commands = commands;
+                effects.content_changed = true;
+            }
         }
         DriverEvent::HistoryLoaded {
             cli_session_id,
@@ -471,6 +528,13 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         }
         DriverEvent::ModelChanged(model) => {
             state.model = Some(model);
+            sync_efforts_from_active_model(state);
+            effects.structural_changed = true;
+            effects.content_changed = true;
+            effects.persist_dirty = true;
+        }
+        DriverEvent::EffortChanged(effort) => {
+            state.reasoning_effort = effort.filter(|s| !s.trim().is_empty());
             effects.structural_changed = true;
             effects.content_changed = true;
             effects.persist_dirty = true;
@@ -664,6 +728,33 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
     }
 
     effects
+}
+
+/// 按当前选中的模型（或其默认模型）同步 `available_efforts`（适用于 Codex / Claude 按模型声明推理强度的场景）。
+fn sync_efforts_from_active_model(state: &mut AgentThreadState) {
+    let model_opt = state
+        .active_model_option()
+        .or_else(|| state.available_models.first());
+    let Some(opt) = model_opt else {
+        return;
+    };
+    if opt.supported_efforts.is_empty() {
+        return;
+    }
+    let efforts = opt.supported_efforts.clone();
+    let default_effort = opt.default_effort.clone();
+    state.available_efforts = efforts;
+    if let Some(cur) = state.reasoning_effort.as_deref() {
+        if !state
+            .available_efforts
+            .iter()
+            .any(|e| e.id.eq_ignore_ascii_case(cur))
+        {
+            state.reasoning_effort = default_effort;
+        }
+    } else if state.reasoning_effort.is_none() {
+        state.reasoning_effort = default_effort;
+    }
 }
 
 fn ensure_active_turn(state: &mut AgentThreadState) -> &mut AgentTurn {
@@ -907,5 +998,109 @@ mod tests {
             classify_tool_category("mcp__ai-memory__memory_query"),
             ToolCategory::Mcp
         );
+        assert_eq!(classify_tool_category("edit_file"), ToolCategory::Edit);
+    }
+
+    #[test]
+    fn model_and_effort_sync_and_config_options_update() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        reduce_event(
+            &mut st,
+            DriverEvent::Initialized {
+                cli_session_id: Some("th-1".into()),
+                model: Some("gpt-5.6-sol".into()),
+                effort: None,
+                permission_mode: Some(PermissionMode::Manual),
+                models: vec![
+                    ModelOption {
+                        id: "gpt-5.6-sol".into(),
+                        label: "GPT-5.6-Sol".into(),
+                        description: None,
+                        resolved_id: None,
+                        supported_efforts: vec![
+                            EffortOption {
+                                id: "low".into(),
+                                label: "Low".into(),
+                                description: None,
+                            },
+                            EffortOption {
+                                id: "ultra".into(),
+                                label: "Ultra".into(),
+                                description: None,
+                            },
+                        ],
+                        default_effort: Some("low".into()),
+                    },
+                    ModelOption {
+                        id: "gpt-5.2".into(),
+                        label: "GPT-5.2".into(),
+                        description: None,
+                        resolved_id: None,
+                        supported_efforts: vec![
+                            EffortOption {
+                                id: "medium".into(),
+                                label: "Medium".into(),
+                                description: None,
+                            },
+                            EffortOption {
+                                id: "high".into(),
+                                label: "High".into(),
+                                description: None,
+                            },
+                        ],
+                        default_effort: Some("medium".into()),
+                    },
+                ],
+                efforts: vec![],
+                commands: vec![],
+            },
+        );
+        assert_eq!(st.display_model_label().as_deref(), Some("GPT-5.6-Sol"));
+        assert_eq!(st.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(st.available_efforts.len(), 2);
+
+        // 切到 ultra 后再切到不支持 ultra 的 gpt-5.2，自动回落到 gpt-5.2 默认 medium
+        reduce_event(&mut st, DriverEvent::EffortChanged(Some("ultra".into())));
+        assert_eq!(st.display_effort_label().as_deref(), Some("Ultra"));
+        reduce_event(&mut st, DriverEvent::ModelChanged("gpt-5.2".into()));
+        assert_eq!(st.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(st.display_effort_label().as_deref(), Some("Medium"));
+
+        // ACP 动态 configOptions 切到无 thought_level 的模型时应清空 available_efforts 与 reasoning_effort
+        let mut agy = new_state(AgentDriverKind::AgyAcp);
+        reduce_event(
+            &mut agy,
+            DriverEvent::ConfigOptionsUpdated {
+                model: Some("gemini-4-hydrogen".into()),
+                effort: Some("high".into()),
+                models: Some(vec![ModelOption {
+                    id: "gemini-4-hydrogen".into(),
+                    label: "Gemini 4 Hydrogen".into(),
+                    ..Default::default()
+                }]),
+                efforts: Some(vec![EffortOption {
+                    id: "high".into(),
+                    label: "High".into(),
+                    description: None,
+                }]),
+                permission_mode: Some(PermissionMode::AcceptEdits),
+            },
+        );
+        assert_eq!(agy.display_model_label().as_deref(), Some("Gemini 4 Hydrogen"));
+        assert_eq!(agy.display_effort_label().as_deref(), Some("High"));
+        assert_eq!(agy.permission_mode, PermissionMode::AcceptEdits);
+
+        reduce_event(
+            &mut agy,
+            DriverEvent::ConfigOptionsUpdated {
+                model: Some("gemini-pro-orchestrator-neon".into()),
+                effort: None,
+                models: None,
+                efforts: Some(vec![]),
+                permission_mode: None,
+            },
+        );
+        assert!(agy.available_efforts.is_empty());
+        assert!(agy.reasoning_effort.is_none());
     }
 }

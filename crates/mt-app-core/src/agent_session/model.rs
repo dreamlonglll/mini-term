@@ -48,6 +48,7 @@ pub enum SessionKey {
 pub enum AgentDriverKind {
     CodexAppServer,
     ClaudeStream,
+    AgyAcp,
 }
 
 impl AgentDriverKind {
@@ -56,6 +57,7 @@ impl AgentDriverKind {
         match self {
             Self::CodexAppServer => "codex",
             Self::ClaudeStream => "claude",
+            Self::AgyAcp => "agy",
         }
     }
 
@@ -64,14 +66,16 @@ impl AgentDriverKind {
         match self {
             Self::CodexAppServer => "Codex",
             Self::ClaudeStream => "Claude Code",
+            Self::AgyAcp => "Antigravity",
         }
     }
 
-    /// 从配置 / 历史会话的 agent 标识解析（`"claude"` / `"claude-code"` / `"codex"`）。
+    /// 从配置 / 历史会话的 agent 标识解析（`"claude"` / `"claude-code"` / `"codex"` / `"agy"` / `"antigravity"`）。
     pub fn from_agent_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "codex" | "codex_app_server" => Some(Self::CodexAppServer),
             "claude" | "claude-code" | "claude_stream" => Some(Self::ClaudeStream),
+            "agy" | "antigravity" | "agy_acp" => Some(Self::AgyAcp),
             _ => None,
         }
     }
@@ -82,6 +86,7 @@ impl AgentDriverKind {
                 can_steer: true,
                 can_switch_mode: true,
                 can_switch_model: true,
+                can_switch_effort: true,
                 can_fork: true,
                 has_native_turn_diff: true,
                 supports_local_image: true,
@@ -91,6 +96,17 @@ impl AgentDriverKind {
                 can_steer: false,
                 can_switch_mode: true,
                 can_switch_model: true,
+                can_switch_effort: true,
+                can_fork: true,
+                has_native_turn_diff: false,
+                supports_local_image: true,
+                supports_thinking_tokens: true,
+            },
+            Self::AgyAcp => DriverCapabilities {
+                can_steer: false,
+                can_switch_mode: true,
+                can_switch_model: true,
+                can_switch_effort: true,
                 can_fork: true,
                 has_native_turn_diff: false,
                 supports_local_image: true,
@@ -168,6 +184,26 @@ impl PermissionMode {
             _ => Self::Manual,
         }
     }
+
+    /// ACP `mode` 配置项线缆取值（实测 `agy acp`: `default` / `accept-edits` / `auto` / `plan`）。
+    pub fn as_acp_mode(self) -> &'static str {
+        match self {
+            Self::Manual => "default",
+            Self::AcceptEdits => "accept-edits",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// ACP `mode` 配置项反解析。
+    pub fn from_acp_mode(raw: &str) -> Self {
+        match raw.trim() {
+            "accept-edits" | "acceptEdits" => Self::AcceptEdits,
+            "plan" => Self::Plan,
+            "auto" | "bypassPermissions" => Self::Auto,
+            _ => Self::Manual,
+        }
+    }
 }
 
 /// 驱动器能力位表，UI 据此自适应显隐控件。
@@ -177,6 +213,7 @@ pub struct DriverCapabilities {
     pub can_steer: bool,
     pub can_switch_mode: bool,
     pub can_switch_model: bool,
+    pub can_switch_effort: bool,
     pub can_fork: bool,
     pub has_native_turn_diff: bool,
     pub supports_local_image: bool,
@@ -212,6 +249,30 @@ impl AgentRunStatus {
     }
 }
 
+/// 单个推理强度 / 思考档位选项（如 `low` / `medium` / `high` / `xhigh` / `max`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct EffortOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// 将原始推理强度键（如 `"xhigh"` / `"high"`）格式化为友好的默认展示名。
+pub fn format_effort_label(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => "Off".to_string(),
+        "low" => "Low".to_string(),
+        "medium" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "XHigh".to_string(),
+        "max" => "Max".to_string(),
+        "ultra" => "Ultra".to_string(),
+        _ => id.to_string(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[derive(Default)]
@@ -219,6 +280,13 @@ pub struct ModelOption {
     pub id: String,
     pub label: String,
     pub description: Option<String>,
+    /// 若该选项是别名（如 Claude 的 `"opus"` → `"claude-opus-5-5"`），记录实际解析的模型 ID，
+    /// 便于界面按实测回传模型名反查友好展示名与支持的推理强度档位。
+    pub resolved_id: Option<String>,
+    /// 该模型自身支持的推理强度列表（Codex / Claude 按模型声明；ACP 由会话级 `available_efforts` 动态驱动）。
+    pub supported_efforts: Vec<EffortOption>,
+    /// 该模型推荐的默认推理强度（如 Codex `defaultReasoningEffort`）。
+    pub default_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +648,9 @@ pub struct AgentThreadState {
     pub custom_title: bool,
     #[serde(default)]
     pub model: Option<String>,
+    /// 当前选中的推理强度档位（如 `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`）。
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
     #[serde(default)]
@@ -588,6 +659,9 @@ pub struct AgentThreadState {
     pub capabilities: DriverCapabilities,
     #[serde(default)]
     pub available_models: Vec<ModelOption>,
+    /// 当前会话 / 当前模型可用的推理强度选项（ACP 随 `configOptions` 实时更新；Codex/Claude 随所选模型同步）。
+    #[serde(default)]
+    pub available_efforts: Vec<EffortOption>,
     #[serde(default)]
     pub available_commands: Vec<SlashCommandOption>,
     #[serde(default)]
@@ -625,10 +699,12 @@ impl AgentThreadState {
             title: format!("{} 会话", driver.label()),
             custom_title: false,
             model: None,
+            reasoning_effort: None,
             permission_mode: PermissionMode::Manual,
             status: AgentRunStatus::Detached,
             capabilities: driver.default_capabilities(),
             available_models: Vec::new(),
+            available_efforts: Vec::new(),
             available_commands: Vec::new(),
             turns: Vec::new(),
             pending_interactions: Vec::new(),
@@ -654,6 +730,58 @@ impl AgentThreadState {
     pub fn requires_close_confirm(&self) -> bool {
         matches!(self.status, AgentRunStatus::Working) || self.needs_attention()
     }
+
+    /// 查找与当前 `model` 对应的 `ModelOption`（优先精确匹配 `id`，其次匹配非 `default` 的 `resolved_id`）。
+    pub fn active_model_option(&self) -> Option<&ModelOption> {
+        let cur = self.model.as_deref()?.trim();
+        if cur.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self
+            .available_models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(cur))
+        {
+            return Some(exact);
+        }
+        if let Some(non_default) = self.available_models.iter().find(|m| {
+            !m.id.eq_ignore_ascii_case("default")
+                && m.resolved_id
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(cur))
+        }) {
+            return Some(non_default);
+        }
+        self.available_models.iter().find(|m| {
+            m.resolved_id
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(cur))
+        })
+    }
+
+    /// 供底部 Composer 显示的友好模型名（命中目录时返回 `label`，否则回落原始 ID）。
+    pub fn display_model_label(&self) -> Option<String> {
+        if let Some(opt) = self.active_model_option() {
+            return Some(opt.label.clone());
+        }
+        self.model.clone().filter(|s| !s.trim().is_empty())
+    }
+
+    /// 供底部 Composer 显示的友好推理强度名（命中 `available_efforts` 返回 `label`，否则格式化原 ID）。
+    pub fn display_effort_label(&self) -> Option<String> {
+        let cur = self.reasoning_effort.as_deref()?.trim();
+        if cur.is_empty() {
+            return None;
+        }
+        if let Some(opt) = self
+            .available_efforts
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(cur))
+        {
+            return Some(opt.label.clone());
+        }
+        Some(format_effort_label(cur))
+    }
 }
 
 /// 回合收尾原因。
@@ -671,10 +799,22 @@ pub enum DriverEvent {
     Initialized {
         cli_session_id: Option<String>,
         model: Option<String>,
+        effort: Option<String>,
         permission_mode: Option<PermissionMode>,
         models: Vec<ModelOption>,
+        efforts: Vec<EffortOption>,
         commands: Vec<SlashCommandOption>,
     },
+    /// 协议动态刷新配置项（如 ACP `config_option_update` / `session/set_config_option` 返回值）。
+    ConfigOptionsUpdated {
+        model: Option<String>,
+        effort: Option<String>,
+        models: Option<Vec<ModelOption>>,
+        efforts: Option<Vec<EffortOption>>,
+        permission_mode: Option<PermissionMode>,
+    },
+    /// 协议异步刷新斜杠命令列表（如 ACP `available_commands_update`）。
+    CommandsUpdated(Vec<SlashCommandOption>),
     /// 恢复历史时一次灌入历史回合（如 Codex `thread/resume` 或本地历史回放）。
     HistoryLoaded {
         cli_session_id: String,
@@ -737,6 +877,7 @@ pub enum DriverEvent {
     },
     ModeChanged(PermissionMode),
     ModelChanged(String),
+    EffortChanged(Option<String>),
     UsageUpdated {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,

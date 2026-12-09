@@ -3,7 +3,7 @@
 //! - 外围完全透明，绝不画横贯全屏的实色底板（完整保留两侧背景图透出）。
 //! - 居中 `max-w: 780px` 单层半透明圆角大卡片（`rounded(14px)`），内嵌
 //!   `Textarea::appearance(false)` 零内框融入，彻底告别“框套框”。
-//! - 底部左侧为极简无框幽灵选择器（图片附件 / 模型 / 权限模式），右侧为精致圆形发送与停止按钮。
+//! - 底部左侧为极简无框幽灵选择器（图片附件 / 模型 / 推理强度 / 权限模式），右侧为精致圆形发送与停止按钮。
 
 use std::path::{Path, PathBuf};
 
@@ -43,9 +43,18 @@ pub(super) fn render_composer(
         || !view.attachments.is_empty();
 
     let model_label = state
-        .model
-        .clone()
+        .display_model_label()
         .unwrap_or_else(|| t("agentSession", "defaultModel").to_string());
+    let current_model_id = state
+        .active_model_option()
+        .map(|m| m.id.clone())
+        .or_else(|| state.model.clone());
+    let show_effort_picker =
+        state.capabilities.can_switch_effort && !state.available_efforts.is_empty();
+    let effort_label = state
+        .display_effort_label()
+        .unwrap_or_else(|| t("agentSession", "defaultEffort").to_string());
+    let current_effort_id = state.reasoning_effort.clone();
     let mode_label = permission_mode_label(state.permission_mode);
 
     let queued_bar = (!state.queued_prompts.is_empty()).then(|| {
@@ -212,6 +221,7 @@ pub(super) fn render_composer(
     });
 
     let available_models = state.available_models.clone();
+    let available_efforts = state.available_efforts.clone();
     let current_mode = state.permission_mode;
 
     div()
@@ -295,6 +305,7 @@ pub(super) fn render_composer(
                                                 model_label,
                                                 tone,
                                             )
+                                            .tip(t("agentSession", "modelTip"))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(
@@ -303,6 +314,7 @@ pub(super) fn render_composer(
                                                         show_model_menu(
                                                             this,
                                                             &available_models,
+                                                            current_model_id.as_deref(),
                                                             event.position,
                                                             window,
                                                             cx,
@@ -311,6 +323,33 @@ pub(super) fn render_composer(
                                                 ),
                                             ),
                                         )
+                                        // 推理强度选择（按当前驱动/模型支持动态显隐）
+                                        .when(show_effort_picker, |el| {
+                                            el.child(
+                                                ghost_selector(
+                                                    "agent-effort-picker",
+                                                    effort_label,
+                                                    tone,
+                                                )
+                                                .tip(t("agentSession", "effortTip"))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this, event: &MouseDownEvent, window, cx| {
+                                                            cx.stop_propagation();
+                                                            show_effort_menu(
+                                                                this,
+                                                                &available_efforts,
+                                                                current_effort_id.as_deref(),
+                                                                event.position,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ),
+                                                ),
+                                            )
+                                        })
                                         // 权限模式选择（极简幽灵按钮）
                                         .child(
                                             ghost_selector(
@@ -318,6 +357,7 @@ pub(super) fn render_composer(
                                                 mode_label.to_string(),
                                                 tone,
                                             )
+                                            .tip(t("agentSession", "modeTip"))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(
@@ -553,6 +593,7 @@ pub(super) fn permission_mode_label(mode: PermissionMode) -> &'static str {
 fn show_model_menu(
     view: &mut AgentSessionView,
     models: &[mt_app_core::agent_session::ModelOption],
+    current_id: Option<&str>,
     pos: gpui::Point<gpui::Pixels>,
     window: &mut Window,
     cx: &mut Context<AgentSessionView>,
@@ -566,15 +607,49 @@ fn show_model_menu(
     } else {
         for m in models {
             let mid = m.id.clone();
+            let selected = current_id.is_some_and(|c| c.eq_ignore_ascii_case(&m.id));
+            let label = if selected {
+                format!("✓ {}", m.label)
+            } else {
+                m.label.clone()
+            };
             let weak_c = weak.clone();
             entries.push(MenuEntry::Item(
-                MenuItem::new(m.label.clone()).on_click(move |_window, cx| {
+                MenuItem::new(label).on_click(move |_window, cx| {
                     let _ = weak_c.update(cx, |this, cx| this.select_model(mid.clone(), cx));
                 }),
             ));
         }
     }
     let _ = view;
+    menu::show(pos, entries, window, cx);
+}
+
+fn show_effort_menu(
+    _view: &mut AgentSessionView,
+    efforts: &[mt_app_core::agent_session::EffortOption],
+    current_id: Option<&str>,
+    pos: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut Context<AgentSessionView>,
+) {
+    let weak = cx.entity().downgrade();
+    let entries: Vec<MenuEntry> = efforts
+        .iter()
+        .map(|ef| {
+            let eid = ef.id.clone();
+            let selected = current_id.is_some_and(|c| c.eq_ignore_ascii_case(&ef.id));
+            let label = if selected {
+                format!("✓ {}", ef.label)
+            } else {
+                ef.label.clone()
+            };
+            let weak_c = weak.clone();
+            MenuEntry::Item(MenuItem::new(label).on_click(move |_window, cx| {
+                let _ = weak_c.update(cx, |this, cx| this.select_effort(eid.clone(), cx));
+            }))
+        })
+        .collect();
     menu::show(pos, entries, window, cx);
 }
 

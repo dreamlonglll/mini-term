@@ -1058,7 +1058,7 @@ impl SessionPanel {
         crate::workbench_area::activate_terminal_page(window, cx);
     }
 
-    /// 在 GUI 页签中续接或 Fork 一条本地 Claude / Codex 历史会话。
+    /// 在 GUI 页签中续接或 Fork 一条本地 Claude / Codex / Antigravity (`agy`) 历史会话。
     fn resume_in_gui(
         &mut self,
         session: AiSession,

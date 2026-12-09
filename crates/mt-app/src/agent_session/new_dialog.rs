@@ -1,4 +1,4 @@
-//! 新建 GUI Agent Session 弹窗（选择 Codex / Claude Code、权限模式与可选独立 Git Worktree）。
+//! 新建 GUI Agent Session 弹窗（选择 Claude Code / Codex / Antigravity、权限模式与可选独立 Git Worktree）。
 
 use std::path::PathBuf;
 
@@ -67,6 +67,7 @@ impl Render for NewAgentSessionForm {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(8.0))
                             .child(driver_pill(
                                 "drv-claude",
@@ -85,6 +86,16 @@ impl Render for NewAgentSessionForm {
                                 self.driver == AgentDriverKind::CodexAppServer,
                                 cx.listener(|this, _, _window, cx| {
                                     this.driver = AgentDriverKind::CodexAppServer;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(driver_pill(
+                                "drv-agy",
+                                AiVendor::Agy,
+                                "Antigravity (agy)",
+                                self.driver == AgentDriverKind::AgyAcp,
+                                cx.listener(|this, _, _window, cx| {
+                                    this.driver = AgentDriverKind::AgyAcp;
                                     cx.notify();
                                 }),
                             )),
@@ -439,6 +450,7 @@ fn launch_gui_session(
         cwd,
         worktree_branch,
         model: None,
+        effort: None,
         permission_mode,
         warm_connect: true,
         ephemeral: false,

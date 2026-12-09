@@ -791,8 +791,8 @@ pub(super) fn render_row(
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
                                 .child(t("agentSession", "relogin"))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.trigger_relogin(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger_relogin(window, cx);
                                 })),
                         )
                     }),
