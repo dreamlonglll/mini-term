@@ -1,0 +1,559 @@
+//! 接**本机真实 CLI**（claude / codex / agy）的 GUI 会话端到端测试：会联网、会花 token，默认全部
+//! `#[ignore]`，手动跑：
+//!
+//! ```text
+//! cargo test -p mt-service --test agent_session_real_e2e -- --ignored --test-threads=1 --nocapture
+//! ```
+//!
+//! 前提：三家 CLI 已装好并登录、在 PATH 上（与 GUI 里找二进制同一口径 `DriverBinaryConfig::default()`）。
+//! 覆盖 mock 冒烟测不到的「真协议认不认」：
+//! 1. 「回到此处」续接上下文：Claude `--fork-session --resume-session-at`、Codex `thread/fork.lastTurnId`
+//!    分叉后 agent 记得保留的回合、不记得被截掉的回合；agy 开新上下文并报 `context_reset`；
+//! 2. Codex 会话中途切 Plan → `turn/start.sandboxPolicy = readOnly` 真能拦住写盘，切回去又能写；
+//! 3. 回滚范围：只回滚该回合 agent 改过的文件，回合结束后用户自己改的文件不动；
+//! 4. 关闭运行中的 Codex 页签先打断回合，后台不会继续把命令跑完。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mt_app_core::agent_session::{
+    AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, ApprovalDecision,
+    ComposerSubmission, InteractionReply, PendingInteraction, PendingRewind, PermissionMode,
+    TimelineItem, ToolStatus, TurnDiffRef,
+};
+use mt_service::agent_session::{AgentSessionManager, CreateSessionRequest, DriverBinaryConfig};
+
+/// 一次真实回合最多等多久（含冷启动握手与模型思考）。
+const TURN_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// 「回到此处」续接测试用的两个暗号：保留回合里给第一个，被截掉的回合里给第二个。
+const KEPT_CODEWORD: &str = "PELICAN-7";
+const DROPPED_CODEWORD: &str = "WALRUS-3";
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mt-real-{prefix}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("需要 git 在 PATH 上");
+    assert!(
+        out.status.success(),
+        "git {args:?} 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// 建一个带首个提交的 git 仓库（checkpoint 需要仓库），`files` 是首个提交里的文件。
+fn make_repo(prefix: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = make_temp_dir(prefix);
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["config", "user.email", "e2e@example.invalid"]);
+    git(&dir, &["config", "user.name", "e2e"]);
+    git(&dir, &["config", "core.autocrlf", "false"]);
+    fs::write(dir.join("README.md"), "e2e\n").unwrap();
+    for (name, body) in files {
+        fs::write(dir.join(name), body).unwrap();
+    }
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    dir
+}
+
+fn open_manager() -> Arc<AgentSessionManager> {
+    open_manager_with(DriverBinaryConfig::default())
+}
+
+fn open_manager_with(bins: DriverBinaryConfig) -> Arc<AgentSessionManager> {
+    AgentSessionManager::open_in_memory(bins, tokio::runtime::Handle::current()).unwrap()
+}
+
+/// 关掉用户 hook 的 claude，测的是本仓逻辑，不让本机装的 hook 左右结果：
+/// - 会话记忆类 SessionStart hook 会把本目录此前录下的提示词注入新会话，「回到此处」截掉的那句也在里面；
+/// - 测试进程环境里 Claude Code 可能找不到 Git Bash，带空格路径的字符串型 PreToolUse hook 就会执行失败、
+///   拦下所有工具调用。
+///
+/// 登录态与模型配置照常读（`--bare` 会连 OAuth 一起跳过，不能用）。包装脚本放在仓库外的 `scratch`，
+/// 不污染被测工作区。
+fn claude_without_user_hooks(scratch: &Path) -> DriverBinaryConfig {
+    let settings = scratch.join("no-hooks.settings.json");
+    fs::write(&settings, r#"{ "disableAllHooks": true }"#).unwrap();
+    #[cfg(windows)]
+    let bin = {
+        let p = scratch.join("claude-no-hooks.cmd");
+        fs::write(
+            &p,
+            format!(
+                "@echo off\r\nclaude --settings \"{}\" %*\r\n",
+                settings.display()
+            ),
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = scratch.join("claude-no-hooks");
+        fs::write(
+            &p,
+            format!(
+                "#!/usr/bin/env sh\nexec claude --settings \"{}\" \"$@\"\n",
+                settings.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    DriverBinaryConfig {
+        claude_path: Some(bin),
+        ..DriverBinaryConfig::default()
+    }
+}
+
+fn create(
+    mgr: &Arc<AgentSessionManager>,
+    driver: AgentDriverKind,
+    cwd: &Path,
+    model: Option<&str>,
+    mode: PermissionMode,
+) -> AgentSessionId {
+    mgr.create_session(CreateSessionRequest {
+        project_id: "real-e2e".into(),
+        driver,
+        cwd: cwd.to_path_buf(),
+        worktree_branch: None,
+        model: model.map(str::to_string),
+        effort: None,
+        permission_mode: mode,
+        warm_connect: false,
+        // 与 GUI 新建会话同口径（new_dialog 传 false）：ephemeral 会话不拍 checkpoint，
+        // Codex 那边也不落盘、不能 fork，测它就测不到真实路径
+        ephemeral: false,
+    })
+    .id
+}
+
+/// 发一条消息并等回合收尾：回合数到 `turns`、最后一回合已完成、会话回到 Idle。
+/// 期间的审批一律拒绝并记下被拒的工具（测试只验证不经审批能走通的路径），出错直接带上下文 panic。
+async fn send_and_wait(
+    mgr: &Arc<AgentSessionManager>,
+    id: &AgentSessionId,
+    text: &str,
+    turns: usize,
+) -> (AgentThreadState, Vec<String>) {
+    mgr.send_submission_async(
+        id,
+        ComposerSubmission {
+            text: text.into(),
+            attachments: vec![],
+            steer: false,
+            reply_to: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("发送「{text}」失败: {e:#}"));
+    let mut denied = Vec::new();
+    let started = Instant::now();
+    loop {
+        let snap = mgr.snapshot(id).expect("会话应存在");
+        if snap.status == AgentRunStatus::Error {
+            panic!("回合「{text}」进入 Error: {:?}", snap.last_error);
+        }
+        if let Some(pending) = snap.pending_interactions.first() {
+            let (request_id, what) = match pending {
+                PendingInteraction::ToolApproval {
+                    request_id,
+                    tool_name,
+                    title,
+                    ..
+                } => (request_id.clone(), format!("{tool_name}: {title}")),
+                PendingInteraction::PlanApproval { request_id, .. } => {
+                    (request_id.clone(), "ExitPlanMode".to_string())
+                }
+                other => panic!("回合「{text}」出现意料外的交互: {other:?}"),
+            };
+            denied.push(what);
+            mgr.reply_interaction_async(
+                id,
+                InteractionReply::Approval {
+                    request_id,
+                    decision: ApprovalDecision::Deny {
+                        reason: Some("e2e: denied".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        } else if snap.status == AgentRunStatus::Idle
+            && snap.turns.len() == turns
+            && snap.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+        {
+            return (snap, denied);
+        }
+        assert!(
+            started.elapsed() < TURN_TIMEOUT,
+            "等待回合「{text}」超时: status={:?} turns={}",
+            snap.status,
+            snap.turns.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn last_reply(snap: &AgentThreadState) -> String {
+    snap.turns
+        .last()
+        .map(|t| {
+            t.items
+                .iter()
+                .filter_map(|it| match it {
+                    TimelineItem::AssistantText { markdown, .. } => Some(markdown.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn remember_prompt(ordinal: &str, codeword: &str) -> String {
+    format!(
+        "这是一个记忆测试。请记住{ordinal}暗号：{codeword}。不要使用任何工具，只回复 OK。"
+    )
+}
+
+const RECALL_PROMPT: &str = "到目前为止我让你记住了哪些暗号？不要使用任何工具，\
+    原样列出全部暗号，用英文逗号分隔；一个都没有就回复 NONE。";
+
+/// 共用剧本：记两个暗号 → 回到第 2 轮 → 问记得哪些。返回 (截断前的 CLI 会话 id, 回忆那一轮的回复, 截断结果的 context_reset)。
+async fn rewind_recall_script(
+    mgr: &Arc<AgentSessionManager>,
+    id: &AgentSessionId,
+    expect_pending: impl Fn(&AgentThreadState) -> Option<PendingRewind>,
+) -> (Option<String>, String, bool, AgentThreadState) {
+    send_and_wait(mgr, id, &remember_prompt("第一个", KEPT_CODEWORD), 1).await;
+    let (before, _) = send_and_wait(
+        mgr,
+        id,
+        &remember_prompt("第二个", DROPPED_CODEWORD),
+        2,
+    )
+    .await;
+    let orig_cli = before.cli_session_id.clone();
+    assert!(orig_cli.is_some(), "两轮之后应拿到 CLI 会话 id");
+
+    let res = mgr.rewind_to_turn(id, 2, false).unwrap();
+    assert_eq!(res.restored_text, remember_prompt("第二个", DROPPED_CODEWORD));
+    let after_rewind = mgr.snapshot(id).unwrap();
+    assert_eq!(after_rewind.turns.len(), 1);
+    assert_eq!(after_rewind.pending_rewind, expect_pending(&before));
+
+    let (snap, _) = send_and_wait(mgr, id, RECALL_PROMPT, 2).await;
+    let reply = last_reply(&snap);
+    eprintln!("[e2e] 回忆回复: {reply:?}");
+    (orig_cli, reply, res.context_reset, snap)
+}
+
+/// Claude：「回到此处」后以 `--resume <原会话> --fork-session --resume-session-at <保留回合锚点>`
+/// 续接——agent 记得保留回合里的暗号、不记得被截掉回合里的暗号。
+#[test]
+#[ignore = "调用本机真实 claude（联网、花 token）"]
+fn claude_real_rewind_resumes_context_at_kept_turn() {
+    let dir = make_repo("claude-rewind", &[]);
+    let scratch = make_temp_dir("claude-rewind-bin");
+    runtime().block_on(async {
+        let mgr = open_manager_with(claude_without_user_hooks(&scratch));
+        let id = create(
+            &mgr,
+            AgentDriverKind::ClaudeStream,
+            &dir,
+            Some("haiku"),
+            PermissionMode::Manual,
+        );
+        let (orig_cli, reply, context_reset, snap) =
+            rewind_recall_script(&mgr, &id, |before| {
+                let anchor = before.turns[0]
+                    .cli_anchor
+                    .clone()
+                    .expect("真实 stream-json 的 assistant 消息应带 uuid 作锚点");
+                assert!(before.turns[1].cli_anchor.is_some());
+                assert_ne!(before.turns[0].cli_anchor, before.turns[1].cli_anchor);
+                Some(PendingRewind::Fork { anchor })
+            })
+            .await;
+        assert!(!context_reset);
+        assert!(reply.contains(KEPT_CODEWORD), "应记得保留回合的暗号: {reply:?}");
+        assert!(
+            !reply.contains(DROPPED_CODEWORD),
+            "不应记得被截掉回合的暗号: {reply:?}"
+        );
+        assert_ne!(snap.cli_session_id, orig_cli, "应 fork 出新的 CLI 会话");
+        assert_eq!(snap.pending_rewind, None);
+        assert!(
+            !snap.turns.iter().flat_map(|t| &t.items).any(|it| matches!(
+                it,
+                TimelineItem::SystemNotice { text, .. } if text.contains("回到此处")
+            )),
+            "fork 成功时不应出现退回新上下文的提示"
+        );
+        mgr.close_tab(&id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&scratch);
+}
+
+/// Codex：「回到此处」走 `thread/fork` + `lastTurnId`，续接上下文到保留回合；
+/// 会话中途切 Plan，下一回合带 `sandboxPolicy: readOnly`，agent 写不了盘；切到 Auto 又能写。
+#[test]
+#[ignore = "调用本机真实 codex（联网、花 token）"]
+fn codex_real_rewind_fork_and_plan_sandbox_per_turn() {
+    let dir = make_repo("codex-rewind", &[]);
+    runtime().block_on(async {
+        let mgr = open_manager();
+        let id = create(
+            &mgr,
+            AgentDriverKind::CodexAppServer,
+            &dir,
+            None,
+            PermissionMode::Manual,
+        );
+        let (orig_cli, reply, context_reset, snap) =
+            rewind_recall_script(&mgr, &id, |before| {
+                Some(PendingRewind::Fork {
+                    anchor: before.turns[0].id.clone(),
+                })
+            })
+            .await;
+        assert!(!context_reset);
+        assert!(reply.contains(KEPT_CODEWORD), "应记得保留回合的暗号: {reply:?}");
+        assert!(
+            !reply.contains(DROPPED_CODEWORD),
+            "不应记得被截掉回合的暗号: {reply:?}"
+        );
+        assert_ne!(snap.cli_session_id, orig_cli, "应 fork 出新线程");
+        assert_eq!(snap.pending_rewind, None);
+
+        // 中途切 Plan：只读沙箱下 agent 写不出文件（要写就得申请审批，这里一律拒）
+        mgr.set_permission_mode(&id, PermissionMode::Plan);
+        let (_, denied) = send_and_wait(
+            &mgr,
+            &id,
+            "请在当前工作目录创建文件 plan_probe.txt，内容为 hello。直接动手，不要只给计划。",
+            3,
+        )
+        .await;
+        eprintln!("[e2e] Plan 回合被拒的审批: {denied:?}");
+        assert!(
+            !dir.join("plan_probe.txt").exists(),
+            "Plan 模式下不应写出文件（被拒审批: {denied:?}）"
+        );
+
+        // 切到 Auto：恢复线程自己的写入策略，同样的请求能落盘
+        mgr.set_permission_mode(&id, PermissionMode::Auto);
+        let (snap, denied) = send_and_wait(
+            &mgr,
+            &id,
+            "请在当前工作目录创建文件 auto_probe.txt，内容为 hello。直接动手。",
+            4,
+        )
+        .await;
+        assert!(
+            dir.join("auto_probe.txt").exists(),
+            "切回写入模式后应能写文件（被拒审批: {denied:?}，回复: {:?}）",
+            last_reply(&snap)
+        );
+        mgr.close_tab(&id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 回滚范围：只撤销该回合 agent 改过的文件；回合结束后用户自己改的、新建的文件一律不动。
+#[test]
+#[ignore = "调用本机真实 claude（联网、花 token）"]
+fn claude_real_rewind_restores_only_files_the_turn_changed() {
+    let dir = make_repo(
+        "claude-restore",
+        &[("edit.txt", "original\n"), ("keep.txt", "v1\n")],
+    );
+    let scratch = make_temp_dir("claude-restore-bin");
+    runtime().block_on(async {
+        let mgr = open_manager_with(claude_without_user_hooks(&scratch));
+        let id = create(
+            &mgr,
+            AgentDriverKind::ClaudeStream,
+            &dir,
+            Some("haiku"),
+            PermissionMode::AcceptEdits,
+        );
+        let (snap, denied) = send_and_wait(
+            &mgr,
+            &id,
+            "把当前目录下 edit.txt 的全部内容替换为一行 changed-by-agent（用 Write 或 Edit 工具，不要用 Bash），\
+             不要动其它文件，完成后回复 DONE。",
+            1,
+        )
+        .await;
+        let edited = fs::read_to_string(dir.join("edit.txt")).unwrap();
+        assert!(
+            edited.contains("changed-by-agent"),
+            "agent 应已改写 edit.txt（被拒审批: {denied:?}，回复: {:?}）",
+            last_reply(&snap)
+        );
+        // after 快照在回合收尾后由后台任务补拍，等它落进状态
+        let started = Instant::now();
+        while !matches!(
+            mgr.snapshot(&id).unwrap().turns[0].turn_diff,
+            Some(TurnDiffRef::GitCheckpoint { .. })
+        ) {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "回合应记下 GitCheckpoint: {:?}",
+                mgr.snapshot(&id).unwrap().turns[0].turn_diff
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // 回合结束后用户自己动的文件
+        fs::write(dir.join("keep.txt"), "v2-by-user\n").unwrap();
+        fs::write(dir.join("user_new.txt"), "mine\n").unwrap();
+
+        mgr.rewind_to_turn(&id, 1, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("edit.txt")).unwrap(),
+            "original\n",
+            "agent 改过的文件应回滚"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("keep.txt")).unwrap(),
+            "v2-by-user\n",
+            "用户在回合后改的文件不应被回滚"
+        );
+        assert!(
+            dir.join("user_new.txt").exists(),
+            "用户在回合后新建的文件不应被删"
+        );
+        mgr.close_tab(&id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&scratch);
+}
+
+/// agy 没有按回合分叉的能力：「回到此处」后开新上下文、`context_reset` 为真，新会话照常可用。
+#[test]
+#[ignore = "调用本机真实 agy（联网、花 token）"]
+fn agy_real_rewind_starts_fresh_context() {
+    let dir = make_repo("agy-rewind", &[]);
+    runtime().block_on(async {
+        let mgr = open_manager();
+        let id = create(
+            &mgr,
+            AgentDriverKind::AgyAcp,
+            &dir,
+            None,
+            PermissionMode::Manual,
+        );
+        let (orig_cli, reply, context_reset, snap) =
+            rewind_recall_script(&mgr, &id, |_| Some(PendingRewind::Fresh)).await;
+        assert!(context_reset, "agy 截断后保留了回合却续不上，必须如实报 context_reset");
+        assert!(
+            !reply.contains(DROPPED_CODEWORD),
+            "新上下文不应记得被截掉回合的暗号: {reply:?}"
+        );
+        assert_ne!(snap.cli_session_id, orig_cli, "应换到新的 agy 会话");
+        assert_eq!(snap.pending_rewind, None);
+        mgr.close_tab(&id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 关闭运行中的 Codex 页签：先 `turn/interrupt` 再退订。共享 app-server 里只退订的话，
+/// 回合（连同正在跑的命令）会在后台跑完、照样写盘。
+#[test]
+#[ignore = "调用本机真实 codex（联网、花 token）"]
+fn codex_real_close_running_tab_stops_the_turn() {
+    let dir = make_repo("codex-close", &[]);
+    runtime().block_on(async {
+        let mgr = open_manager();
+        let id = create(
+            &mgr,
+            AgentDriverKind::CodexAppServer,
+            &dir,
+            None,
+            PermissionMode::Auto,
+        );
+        mgr.send_submission_async(
+            &id,
+            ComposerSubmission {
+                text: "请原样执行这一条 PowerShell 命令，不要改写、不要拆分：\
+                       Start-Sleep -Seconds 25; Set-Content -Path late.txt -Value late"
+                    .into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 等命令真正跑起来再关页签
+        let started = Instant::now();
+        loop {
+            let snap = mgr.snapshot(&id).unwrap();
+            assert_ne!(snap.status, AgentRunStatus::Error, "{:?}", snap.last_error);
+            let running_sleep = snap.turns.last().is_some_and(|t| {
+                t.items.iter().any(|it| {
+                    matches!(it, TimelineItem::ToolCall { status: ToolStatus::Running, input_json, summary, .. }
+                        if input_json.contains("Start-Sleep") || summary.contains("Start-Sleep"))
+                })
+            });
+            if running_sleep {
+                break;
+            }
+            assert!(
+                started.elapsed() < TURN_TIMEOUT,
+                "等不到命令开始执行: status={:?} items={:?}",
+                snap.status,
+                snap.turns.last().map(|t| &t.items)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        mgr.close_tab(&id);
+
+        // 命令本该 25s 后写 late.txt；打断后不应出现
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert!(
+            !dir.join("late.txt").exists(),
+            "关闭页签后回合仍在后台跑完并写了文件"
+        );
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
