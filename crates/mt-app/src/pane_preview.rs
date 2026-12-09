@@ -249,6 +249,7 @@ fn snapshot_agent_preview(store: &AppStore, id: &AgentSessionId) -> Option<Agent
         AgentRunStatus::Connecting => t("agentSession", "statusConnecting"),
         AgentRunStatus::Idle => t("agentSession", "statusIdle"),
         AgentRunStatus::Working => t("agentSession", "statusWorking"),
+        AgentRunStatus::Stopping => t("agentSession", "statusStopping"),
         AgentRunStatus::Error => t("agentSession", "statusError"),
     };
     let mut last_user = None;

@@ -76,14 +76,14 @@ tools/promo/build.sh
 
 | crate | 职责 |
 |-------|------|
-| `mt-app` | GPUI 应用壳：Workspace 组件树、AppStore 全局状态（GPUI `Entity`，持有 `sessions` 后端会话表与 `terminals` 视图表；状态模型与纯逻辑在 `mt-service::store`）、各面板/弹窗/托盘/标题栏、终端视图壳 `pane.rs`（只渲染与收键，后端是 `mt_service::terminal_session::TerminalSession`）。下沉到 mt-service / mt-app-core 的模块在 `main.rs` 里原路径再导出（`crate::http` / `crate::pricing` 等），调用点不变。组件树图见 `main.rs` 模块注释 |
-| `mt-service` | 进程内**无 GPUI** 服务运行时（见下文「服务层与 GUI 分离」）：终端会话运行时 `terminal_session`（PTY / 内置 SSH 链路 / 右键 SSH 接管层 / 输出闸 / VT 状态机 / AI 旁路 / OSC 应答与定时驱动，全部跑在 `mt_remote::shared_runtime_handle()` 上）、核心状态模型与事件（`store`：`ProjectState` / `StoreEvent` / 重开记录 / 纯函数）、移动端中转引擎（`relay`：快照 / 镜像 / 二维码 / 启动器）、提醒状态机（`notify::DoneTracker` / `AlertPlan`）与远程推送（`remote_notify`）、扩展下载引擎（`extensions`）、共享 HTTP 客户端（`http`）、价格表拉取（`pricing`）、凭据封存接线（`secrets`）、版本自检（`update_check`）、SSH 活动抄送（`ssh_activity`）与子进程探测（`ssh_process`）。**不依赖 gpui / gpui-component / mt-ui**（`tests/layers.test.cjs` 守着），自动归入 Windows 快速单测集；`tests/headless_service_smoke.rs` 不起窗口跑真 PTY |
-| `mt-app-core` | `mt-app` 下沉的非 GPUI 应用域逻辑与服务层：SplitNode 布局树与序列化、任务标记、项目树与 SSH 分组纯逻辑、会话分支森林、PTY 槽位、config/layout 后台单写者、SSH 活动抄送协议、文件树/Git 监听与 diff 算法；终端内置 SSH 的纯逻辑：输出闸（`output_gate`）、一条 SSH 链路的连接中状态机（`shell_link`：提示队列 / 行编辑 / 预输入 / Ctrl+C 取消）、终端内行编辑器（`line_input`）、右键接管的路由表 / 准入 / 等首屏（`ssh_takeover`）。不依赖 gpui / mt-ui / mt-remote（`unsafe_code = "forbid"`），自动归入 Windows 快速单测集 |
+| `mt-app` | GPUI 应用壳：Workspace 组件树、AppStore 全局状态（GPUI `Entity`，持有 `sessions` 后端会话表与 `terminals` 视图表；状态模型与纯逻辑在 `mt-service::store`）、各面板/弹窗/托盘/标题栏、终端视图壳 `pane.rs`（只渲染与收键，后端是 `mt_service::terminal_session::TerminalSession`），以及原生 GUI AI 会话视图 `agent_session/`（Claude Code / Codex / Antigravity，基于 `MessageScroller` 居中对话流、主题混色、工具运行折叠与内联 diff、交互审批/计划审批/分步提问卡、行内 pill 输入框与上下文环、会话内查找与按消息回滚）。下沉到 mt-service / mt-app-core 的模块在 `main.rs` 里原路径再导出（`crate::http` / `crate::pricing` 等），调用点不变。组件树图见 `main.rs` 模块注释 |
+| `mt-service` | 进程内**无 GPUI** 服务运行时（见下文「服务层与 GUI 分离」）：终端会话运行时 `terminal_session`（PTY / 内置 SSH 链路 / 右键 SSH 接管层 / 输出闸 / VT 状态机 / AI 旁路 / OSC 应答与定时驱动，全部跑在 `mt_remote::shared_runtime_handle()` 上）、结构化 GUI AI 会话运行时 `agent_session`（`AgentSessionManager` 三驱动编排、冷态乐观回合、事件批归约、`agent_sessions.db` 条目级增量持久化与 300ms 合并写线程、草稿持久化、历史分页与 P0-6 安全 Rewind）、核心状态模型与事件（`store`：`ProjectState` / `StoreEvent` / 重开记录 / 纯函数）、移动端中转引擎（`relay`：快照 / 镜像 / 二维码 / 启动器）、提醒状态机（`notify::DoneTracker` / `AlertPlan`）与远程推送（`remote_notify`）、扩展下载引擎（`extensions`）、共享 HTTP 客户端（`http`）、价格表拉取（`pricing`）、凭据封存接线（`secrets`）、版本自检（`update_check`）、SSH 活动抄送（`ssh_activity`）与子进程探测（`ssh_process`）。**不依赖 gpui / gpui-component / mt-ui**（`tests/layers.test.cjs` 守着），自动归入 Windows 快速单测集；`tests/headless_service_smoke.rs` 不起窗口跑真 PTY |
+| `mt-app-core` | `mt-app` 下沉的非 GPUI 应用域逻辑与服务层：SplitNode 布局树与序列化、任务标记、项目树与 SSH 分组纯逻辑、会话分支森林、PTY 槽位、config/layout 后台单写者、SSH 活动抄送协议、文件树/Git 监听与 diff 算法；GUI AI 会话纯逻辑（`agent_session/`：线程与条目模型、事件归约、行投影 diff、工具汇总与 diff 归一、文件路径提取链接化、Composer 触发/序列化/排队与草稿纯逻辑）；终端内置 SSH 的纯逻辑：输出闸（`output_gate`）、一条 SSH 链路的连接中状态机（`shell_link`：提示队列 / 行编辑 / 预输入 / Ctrl+C 取消）、终端内行编辑器（`line_input`）、右键接管的路由表 / 准入 / 等首屏（`ssh_takeover`）。不依赖 gpui / mt-ui / mt-remote（`unsafe_code = "forbid"`），自动归入 Windows 快速单测集 |
 | `mt-ui` | GPUI 渲染层：终端 view/element、主题桥。不含业务逻辑。**不依赖 mt-config / mt-i18n / mt-project**（前两者改得勤，一改就连带重编这两万多行；后者带 git2）：终端查找条文案由宿主注入（`TerminalSearchBar::new` 的 labels 参数），技术栈徽标按落盘字符串查表（`TechIcon::new(kind.as_str())`）。内嵌 Nerd Font 图标字体（`assets/fonts/`，`terminal/symbols.rs`）：Windows 上 gpui 的回退表只认系统已装字体，内嵌字体进不去，所以是渲染层逐格把主字体缺的私用区图标换成该字体的 run，不是往 `font_fallbacks` 里加名字 |
 | `mt-terminal` | VT 状态机 + grid 模型（alacritty_terminal 封装）。不依赖 gpui |
 | `mt-pty` | PTY 生命周期（spawn/read/write/resize/kill）+ 便携 ConPTY 预载（`conpty.rs`，从 exe 旁 `portable-conpty/` LoadLibrary 预载；mt-app `main()` 启动时调一次，必须早于任何 spawn） |
 | `mt-ai` | AI 感知：hook server（权威）、hook 注册（`hook_registry.rs`）、输入检测降级（`detect.rs`）、状态判定（`monitor.rs`/`perception.rs`）、会话记录读取（`sessions.rs`；本机 / WSL 历史与分支树按 `sessions/sources.rs` 的来源表遍历）、会话扫描范围（`scan_scope.rs`，见下文「会话记录扫描范围」）、SSH 工具 skill 按项目启停（`ssh_registry.rs`）。两个 registry 共动 `~/.claude/settings.json`，读改写统一走 `claude_settings.rs`（原子写 + 进程内串行） |
-| `mt-project` | 文件树、目录监听、搜索、Git（git2，vendored-openssl 必须保留）、外部编辑器、WSL 发行版枚举、技术栈探测与 `ProjectKind` 枚举（`project_kind`；枚举与 mt-ui 的徽标形状表同由 `crates/mt-ui/tools/gen_tech_icons.mjs` 生成，禁止手改） |
+| `mt-project` | 文件树、目录监听、搜索、Git（git2，vendored-openssl 必须保留；含 `git/checkpoint.rs` 非侵入式内存 index 快照、commit ref、P0-6 安全回滚与按会话清理）、外部编辑器、WSL 发行版枚举、技术栈探测与 `ProjectKind` 枚举（`project_kind`；枚举与 mt-ui 的徽标形状表同由 `crates/mt-ui/tools/gen_tech_icons.mjs` 生成，禁止手改） |
 | `mt-git-helper` | 无 GPUI 的远端 Git helper：经 SSH stdio 处理版本化 Git 协议，复用 `mt-project::git` 核心，在服务器执行仓库读写操作；不提供监听端口或操作系统沙箱 |
 | `mt-config` | 配置持久化(`config.db`,rusqlite)。主题包文件层再导出自 `mt-theme-packs`(`mt_config::ThemePacks` 原路径不变,目录口径 `themes_dir` 留在这里)。不依赖 gpui。`config.json` 已退化成给 sidecar 读的 SSH 投影(见下节);界面布局另见 `mt-layout` |
 | `mt-extensions` | 按需扩展的本机侧（见下文「按需扩展」）：清单 `extensions.json` 解析（schema 1）、扩展根目录、`locate`（exe 旁旧布局〔仅无有效清单时〕→ helper 开发根目录 → 已装扩展）、校验安装（zip 与逐文件 sha256 + 字节数、内容寻址目录原子落位、unix 0755）、删除、启动 GC、离线包导入。**不联网**（下载那一跳在 mt-service 的 `extensions.rs`，口径同 mt-usage 的 `models_dev`），不依赖 gpui / mt-config，依赖表只许 serde/serde_json/sha2/zip/dirs（`tests/layers.test.cjs` 守着）。进程级视图 `mt_extensions::global()` 由 mt-service（扩展下载）、mt-app（`syntax_pack`）、mt-remote（helper 部署）与 mt-ai（`ssh_registry` 找 mt-ssh-cli）共用 |
@@ -169,6 +169,7 @@ shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-i
 | `config.db.bak` | 每次成功加载后留的一代库备份 | 库损坏时自动顶上 |
 | `credential.key` | SSH 密码信封的主密钥（Windows 内容经 DPAPI 包裹；Unix 0600） | 主程序生成，sidecar 只读（见下节） |
 | `layout.db` | 界面布局（见下节） | 只有主程序（`mt-layout`） |
+| `agent_sessions.db` | 原生 GUI AI 会话记录、条目级时间线与输入草稿（见下节） | 只有主程序（`mt-service::agent_session::store`） |
 | `usage.db` | 用量账本（可从 JSONL 再生） | `mt-usage` |
 | `hook-server.json` | hook 端口文件 | 主程序写，sidecar 读 |
 | `mini-term.log` | 装机版的 stderr/stdout（全部 `eprintln!`、panic 连同 backtrace 与模块基址、启动埋点）。只在进程没有控制台时接管，启动时超 2 MB 轮转成 `.log.1`；`MT_LOG_FILE=1` 可在控制台下强制落文件。backtrace 要解析成函数名 + 行号，把 release 资产里同版本的 `Mini-Term_<版本>_x64-pdb.zip` 解压到安装目录（`mini_term.pdb` 与 exe 同目录） | 主程序（`mt-app::logfile`） |
@@ -237,6 +238,15 @@ shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-i
   `mt-app::persist` 一行没动。不拆关系表的论证见 `mt-layout` 模块注释
 - 库损坏时挪成 `layout.db.corrupt` 并重建空库；开不起来则**本次布局只在内存里活着**，
   界面照常用（与配置加载失败时的「只读模式」同一条红线）
+
+### GUI 会话持久化（`agent_sessions.db`）
+
+原生 GUI AI 会话（Claude Code / Codex / Antigravity）独立持久化在 `{active_data_dir}/agent_sessions.db`（与 `config.db`、`layout.db` 隔离，Schema v4），由 `mt-service::agent_session::store` 与后台合并写线程 `AgentPersistWriter` 维护：
+
+- **四表结构**：`agent_threads`（会话元数据与状态）、`agent_turns`（回合元数据与 checkpoint 引用）、`agent_items`（条目级增量行，按 `(session_id, turn_seq, item_order)` 主键写单条，流式输出不再整轮重写 JSON）、`agent_drafts`（每会话输入框草稿文本、行内 pill、附件与引用）。
+- **合并写入与分页**：高频 delta 经 `AgentPersistWriter` 在后台单写者线程上按 300ms 窗口合并落盘，会话完成 / 切换 / 关闭 / 退出前同步 flush；重启恢复只载入每个已开标签最新约 300 行（`load_all_open_tabs_paged`），更早回合在时间线滚动到顶附近按页预取，并用 `MessageScrollerState::prepend` 锚定视口不跳动。
+- **中断收尾与故障隔离**：启动加载时把上次异常退出留下的 `Running` / `WaitingUser` / `Stopping` 回合统一标为 `Interrupted` 并记一条系统提示，不卡死在运行态；同时后台扫描并清理已不存在会话遗留的 `refs/mini-term/checkpoints/<session_id>/*` 孤儿引用；库损坏时挪成 `.corrupt` 并重建空库，不阻断主界面启动。
+- **Git Checkpoint 安全约束（P0-6）**：快照基于纯内存 index 构造孤立 commit 对象写入 `refs/mini-term/checkpoints/<session_id>/turn-<seq>`，不改写用户 `.git/index` 与工作区；跳过 `> 16 MiB` 大文件并记录在 `TurnDiffRef::GitCheckpoint::skipped_large_files` 中，每会话最多保留 30 个回合 ref；执行「回到此处」文件回滚时先检查同仓库是否存在其它运行中会话（有则拒绝），回滚强制 `update_index(false)` 保护暂存区、跳过大文件、只动该范围内编辑工具触及路径，并在完成后脱离旧底层 CLI 进程重置 `cli_session_id`。
 
 ### 会话记录扫描范围（设置 →「会话记录」）
 

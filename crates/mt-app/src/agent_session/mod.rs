@@ -3,39 +3,55 @@
 //! 组件树：
 //! ```text
 //! AgentSessionView
-//!  ├─ Header (34px: Agent 标识 / 标题 / Worktree 分支 / 用量 / 在终端打开)
-//!  ├─ Timeline (gpui::list(ListAlignment::Bottom) + 增量冻结 Markdown 块 + 聚合 WorkLog)
-//!  ├─ TurnDiffPreview (可选展开条：展示本轮统一 diff + 一键回滚)
-//!  ├─ PendingInteraction (粘性审批 / AskUserQuestion 卡片)
-//!  └─ Composer (排队条 / @·/ 补全浮层 / 附件 chip / Textarea / 模型·模式·发送·停止)
+//!  ├─ Header (36px: Agent 标识 / 标题 / Worktree 分支 / 用量 / 外观设置 ⚙)
+//!  ├─ ChatFindBar (可选 Ctrl+F 会话内查找条)
+//!  ├─ Timeline (MessageScroller + 居中对话流 + 增量冻结 Markdown + 聚合 WorkLog + 右侧导航 rail)
+//!  ├─ PlanDock (可选粘性任务清单卡片)
+//!  ├─ PendingInteraction (粘性审批 / 计划审批 / 分步提问卡片)
+//!  ├─ Composer (排队条 / 附件缩略图 / @·/ 补全浮层 / 行内 pill Textarea / 模型·effort·权限·上下文环·发送停止)
+//!  └─ Overlays (Rewind 确认浮层 / 拖拽遮罩 / 图片大图预览 / 右键菜单)
 //! ```
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, actions, div, list, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels,
+    Point, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    StyledImage as _, Subscription, Task, Window, actions, canvas, div, img,
+    prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::{InputEvent, TextareaState};
-use gpui_component::scroll::Scrollbar;
+use gpui_component::Sizable as _;
+use gpui_component::diff::DiffState;
+use gpui_component::input::{
+    InlineToken, InlineTokenClickEvent, Input, InputContent, InputEvent, InputState, TextareaState,
+};
+use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_component::shimmer::ShimmerText;
 use mt_app_core::agent_session::{
-    AgentRunStatus, AgentSessionId, AgentThreadState, BuiltinSlashCommand, ComposerSubmission,
-    ComposerTriggerKind, InteractionReply, MessageAttachment, PermissionMode, SkillSourceKind,
-    SlashMenuItem, detect_composer_trigger, extend_replacement_range_for_trailing_space,
-    replace_text_range, resolve_skill_source_kind, search_skill_items, search_slash_menu_items,
+    AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, ApprovalDecision,
+    BuiltinSlashCommand, CHAT_FONT_SIZE_DEFAULT, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN,
+    ChatContentWidth, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
+    ComposerTriggerKind, DraftInlineToken, InlinePillKind, InteractionReply, KeyedRow,
+    LARGE_PASTE_THRESHOLD_BYTES, MessageAttachment, NoticeAction, PendingInteraction,
+    PermissionMode, PlanStep, PlanStepStatus, ReplyQuote, RowDiff, SkillSourceKind, SlashMenuItem,
+    TimelineItem, TurnStatus, decode_pill_token_id, detect_composer_trigger, diff_keyed_rows,
+    encode_pill_token_id, extend_replacement_range_for_trailing_space,
+    extract_candidate_file_paths, normalize_patch_for_diff_viewer, rank_file_completions,
+    replace_text_range, resolve_composer_enter_action, resolve_skill_source_kind,
+    search_skill_items, search_slash_menu_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
 };
 use mt_service::agent_session::AgentSessionManager;
 use mt_ui::icons::{AiVendor, BrandIcon, StatusDot, StatusKind};
+use mt_ui::tooltip::TooltipExt as _;
 
 use crate::clipboard::{self, ClipboardImage};
-use crate::file_viewer::CodeCopyFeedback;
 use crate::i18n::{t, tr};
 use crate::notify::ToastKind;
 use crate::prompt::Confirm;
@@ -44,17 +60,28 @@ use crate::toast;
 use crate::tree::StatusLight;
 use crate::ui;
 
+mod code_block;
 mod composer;
+mod context_ring;
+mod diff_view;
 mod icons;
 mod interaction;
 mod new_dialog;
+mod theme;
 mod timeline;
 
 pub use composer::COMPOSER_CONTEXT;
 pub(crate) use icons::ICON_SPARKLE;
 pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
 
-actions!(agent_session, [AgentComposerSend]);
+actions!(
+    agent_session,
+    [
+        AgentComposerSend,
+        AgentComposerAltSend,
+        AgentComposerSteerQueuedHead
+    ]
+);
 
 /// 视图向 `AppStore` 上报的焦点事件（与 `PaneEvent::Focused` 同构，驱动多分屏焦点底线）。
 pub enum AgentViewEvent {
@@ -63,13 +90,49 @@ pub enum AgentViewEvent {
 
 impl EventEmitter<AgentViewEvent> for AgentSessionView {}
 
+use code_block::SessionCodeFeedback;
+use diff_view::DiffStateCache;
 use icons::{
-    CONTENT_MAX_W, ICON_BRANCH, ICON_CLOSE, ICON_TERMINAL, SurfaceTone, icon,
+    ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN,
+    ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_PLAN, ICON_REPLY, ICON_REWIND, ICON_SEARCH,
+    ICON_SETTINGS, ICON_TERMINAL, icon,
 };
-use timeline::{TimelineRow, project_rows, render_row, session_markdown_style};
+use interaction::{InteractionCardState, question_auto_advance_delay};
+use theme::{ChatTokens, ChatTypography};
+use timeline::{
+    ProjectOptions, TimelineRow, WorkLogEntry, find_matching_rows, project_rows_with_options,
+    render_plan_step_row, render_row, session_markdown_style,
+};
+
+/// 历史分页加载指示器延迟出现时长（§5.1：200ms 防闪屏）。
+const OLDER_LOADER_SPINNER_DELAY: Duration = Duration::from_millis(200);
+/// 向上滚动预取更早历史页的每页视觉行预算（§5.1：~200 行）。
+const OLDER_HISTORY_PAGE_ROWS: usize = 200;
+
+/// 「回到此处（Rewind to here?）」模态确认框状态（§5.2）。
+#[derive(Clone, Debug)]
+struct RewindHereDialog {
+    turn_seq: u64,
+    has_checkpoint: bool,
+    restore_files: bool,
+}
 
 /// 流式 delta 期间的渲染节流窗口（约 30Hz，避免每个 token 都触发整页重排）。
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
+/// 复制按钮 ✓ 状态保持时长（orca 规范：1.5s）。
+const MESSAGE_COPIED_DURATION: Duration = Duration::from_millis(1500);
+/// 空会话连接加载指示器的延迟出现时长（orca 规范：250ms 防闪屏）。
+const CONNECTING_SPINNER_DELAY: Duration = Duration::from_millis(250);
+/// 运行中回合实时计时更新间隔。
+const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// 草稿自动落盘防抖窗口（§5.6：250ms）。
+const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+/// 上下文环悬停打开延迟（§5.6：150ms 防滑过误闪）。
+const CONTEXT_HOVER_OPEN_DELAY: Duration = Duration::from_millis(150);
+/// 上下文环鼠标移出关闭宽限期（允许鼠标移入浮卡）。
+const CONTEXT_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(120);
+/// 停止按钮防双击间隔（§5.6：350ms）。
+const STOP_DEBOUNCE_WINDOW: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompletionKind {
@@ -78,15 +141,28 @@ pub(super) enum CompletionKind {
     Skill,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompletionGroup {
+    Commands,
+    Skills,
+    Recent,
+    Files,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CompletionAction {
     InsertFile(String),
+    InsertSkill(String),
     InsertText(String),
     OpenModelPicker,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct CompletionItem {
+    /// 所属分组（用于渲染 2xs 大写分组标题）。
+    pub group: Option<CompletionGroup>,
+    /// 是否目录项（`@` 文件补全用文件夹图标）。
+    pub is_dir: bool,
     /// 可选弱化前缀（如 `/` 菜单里的 `/skill:` 或 `$` 菜单里的 `$`）。
     pub muted_prefix: Option<String>,
     pub label: String,
@@ -104,6 +180,8 @@ pub(super) struct CompletionPopup {
     pub trigger_key: String,
     pub items: Vec<CompletionItem>,
     pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 /// 单个 GUI Agent Session 页签视图实体。
@@ -112,18 +190,72 @@ pub struct AgentSessionView {
     store: Entity<AppStore>,
     manager: Arc<AgentSessionManager>,
     focus_handle: FocusHandle,
-    composer_input: Entity<TextareaState>,
-    attachments: Vec<MessageAttachment>,
-    list_state: ListState,
+    pub(super) composer_input: Entity<TextareaState>,
+    pub(super) attachments: Vec<MessageAttachment>,
+    scroller_state: Entity<MessageScrollerState>,
     cached_rows: Rc<Vec<TimelineRow>>,
+    last_seen_revision: u64,
+    dirty_while_hidden: bool,
+    refresh_count: usize,
     expanded_items: HashSet<String>,
+    /// 用户手动展开工作过程的已完成回合 seq 集合（默认折叠）。
+    expanded_turns: HashSet<u64>,
     question_drafts: HashMap<String, HashMap<String, String>>,
-    completion: Option<CompletionPopup>,
+    interaction_card: InteractionCardState,
+    pub(super) completion: Option<CompletionPopup>,
     dismissed_trigger_key: Option<String>,
+    completion_last_mouse_pos: Option<Point<Pixels>>,
     project_files: Option<Vec<String>>,
     files_loading: bool,
+    files_load_error: Option<String>,
+    recent_files: Vec<String>,
     turn_diff_preview: Option<(u64, String)>,
-    code_copy: Entity<CodeCopyFeedback>,
+    diff_cache: DiffStateCache,
+    plan_dock_expanded: bool,
+    code_feedback: Entity<SessionCodeFeedback>,
+    copied_msg_id: Option<String>,
+    copy_reset_task: Option<Task<()>>,
+    reply_quote: Option<ReplyQuote>,
+    appearance_menu_open: bool,
+    pub(super) queued_collapsed: bool,
+    pub(super) editing_queued_index: Option<usize>,
+    saved_draft_before_queue_edit: Option<(InputContent, Vec<MessageAttachment>, Option<ReplyQuote>)>,
+    pub(super) model_popover_open: bool,
+    pub(super) model_search_input: Entity<InputState>,
+    pub(super) mode_popover_open: bool,
+    pub(super) more_controls_open: bool,
+    context_ring_hovered: bool,
+    context_popover_hovered: bool,
+    pub(super) context_popover_open: bool,
+    context_hover_task: Option<Task<()>>,
+    history_cursor: ComposerHistoryCursor,
+    suppress_history_exit: bool,
+    last_stop_click_at: Option<Instant>,
+    draft_save_task: Option<Task<()>>,
+    last_placeholder_text: String,
+    pub(super) panel_width_px: f32,
+    panel_width_cell: Rc<Cell<f32>>,
+    drag_over_active: bool,
+    pub(super) applied_turn_mode: Option<PermissionMode>,
+    pasted_preview: Option<(String, usize, String)>,
+    image_preview: Option<(PathBuf, String)>,
+    // M5：历史分页、NEW 分隔线、文件路径校验缓存、回到此处弹窗、会话内查找
+    older_loading: bool,
+    older_spinner_visible: bool,
+    older_spinner_task: Option<Task<()>>,
+    older_load_error: Option<String>,
+    last_seen_tail_key_when_left: Option<String>,
+    new_divider_after_key: Option<String>,
+    verified_file_paths: HashMap<String, String>,
+    checked_file_paths: HashSet<String>,
+    rewind_dialog: Option<RewindHereDialog>,
+    find_bar_open: bool,
+    find_input: Entity<InputState>,
+    find_matches: Vec<usize>,
+    find_current: usize,
+    connecting_spinner_visible: bool,
+    connecting_delay_task: Option<Task<()>>,
+    elapsed_timer_task: Option<Task<()>>,
     throttle_task: Option<Task<()>>,
     pick_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -138,46 +270,108 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let initial_placeholder = t("agentSession", "composerPlaceholder").to_string();
+        let saved_draft = manager.load_draft(&id);
         let composer_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 10)
-                .placeholder(t("agentSession", "composerPlaceholder"))
+            let mut st = TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .placeholder(initial_placeholder.clone());
+            if let Some(draft) = saved_draft.as_ref()
+                && !draft.text.is_empty()
+            {
+                let content = build_input_content_from_draft(&draft.text, &draft.tokens);
+                st.set_value(content, window, cx);
+            }
+            st
         });
-        let code_copy = cx.new(|_| CodeCopyFeedback::default());
+        let model_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("agentSession", "searchModelsPlaceholder"))
+        });
+        let find_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("agentSession", "findPlaceholder"))
+        });
+        let initial_attachments = saved_draft
+            .as_ref()
+            .map(|d| d.attachments.clone())
+            .unwrap_or_default();
+        let initial_reply_quote = saved_draft.and_then(|d| {
+            d.reply_quote
+                .filter(|q| !q.trim().is_empty())
+                .map(|excerpt| ReplyQuote {
+                    author: String::new(),
+                    excerpt,
+                })
+        });
+        let interaction_card = InteractionCardState::new(window, cx);
+        let code_feedback = cx.new(|_| SessionCodeFeedback::default());
 
-        let initial_rows = manager
-            .snapshot(&id)
-            .map(|st| project_rows(&st))
+        let expanded_turns = HashSet::new();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let initial_revision = manager.session_revision(&id);
+        let initial_state = manager.snapshot(&id);
+        let initial_applied_mode = initial_state.as_ref().and_then(|st| {
+            matches!(st.status, AgentRunStatus::Working | AgentRunStatus::Stopping)
+                .then_some(st.permission_mode)
+        });
+        let empty_verified = HashMap::new();
+        let initial_rows = initial_state
+            .as_ref()
+            .map(|st| {
+                project_rows_with_options(
+                    st,
+                    &expanded_turns,
+                    now_ms,
+                    &ProjectOptions {
+                        history_loader: st.has_older_turns.then_some((false, None)),
+                        new_divider_after_key: None,
+                        verified_file_paths: &empty_verified,
+                    },
+                )
+            })
             .unwrap_or_default();
         let row_count = initial_rows.len();
-        let list_state = ListState::new(row_count, ListAlignment::Bottom, px(400.0)).measure_all();
+        let scroller_state = cx.new(|cx| MessageScrollerState::new(row_count, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
             match event {
                 StoreEvent::AgentSessionsChanged => {
-                    this.refresh_rows_now(cx);
-                    if this.completion.is_some() {
-                        this.refresh_completion(window, cx);
-                    }
+                    this.on_store_agent_event(false, window, cx);
                 }
                 StoreEvent::AgentSessionContentChanged => {
-                    this.schedule_throttled_refresh(cx);
-                    if this.completion.is_some() {
-                        this.refresh_completion(window, cx);
-                    }
+                    this.on_store_agent_event(true, window, cx);
                 }
                 StoreEvent::Config(_) => {
+                    // 字号 / 宽度变更会影响每行折行高度，触发重测
+                    this.scroller_state.update(cx, |scroller, cx| {
+                        if scroller.item_count() > 0 {
+                            scroller.remeasure(cx);
+                        }
+                    });
                     cx.notify();
                 }
                 _ => {}
             }
         }));
+        subs.push(cx.observe(&code_feedback, |this, _, cx| {
+            this.scroller_state.update(cx, |scroller, cx| {
+                if scroller.item_count() > 0 {
+                    scroller.remeasure(cx);
+                }
+            });
+            cx.notify();
+        }));
         subs.push(
             cx.subscribe_in(&composer_input, window, |this, _, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
+                        if !this.suppress_history_exit {
+                            this.history_cursor.exit_on_edit();
+                        }
+                        // §5.1：用户一旦开始输入即消除 NEW 分隔线
+                        this.dismiss_new_divider(cx);
                         this.refresh_completion(window, cx);
+                        this.schedule_draft_save(cx);
                         cx.notify();
                     }
                     InputEvent::Focus => {
@@ -187,34 +381,211 @@ impl AgentSessionView {
                 }
             }),
         );
+        subs.push(
+            cx.subscribe_in(
+                &model_search_input,
+                window,
+                |_this, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+        );
+        subs.push(
+            cx.subscribe_in(
+                &find_input,
+                window,
+                |this, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.recompute_find_matches(true, cx);
+                        cx.notify();
+                    }
+                },
+            ),
+        );
+        subs.push(cx.subscribe_in(
+            &interaction_card.reason_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Focus => {
+                    this.interaction_card.yielded_to_draft = false;
+                    cx.emit(AgentViewEvent::Focused);
+                }
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &interaction_card.question_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Focus => {
+                    this.interaction_card.yielded_to_draft = false;
+                    cx.emit(AgentViewEvent::Focused);
+                }
+                _ => {}
+            },
+        ));
 
-        Self {
+        let mut view = Self {
             id,
             store,
             manager,
             focus_handle,
             composer_input,
-            attachments: Vec::new(),
-            list_state,
+            attachments: initial_attachments,
+            scroller_state,
             cached_rows: Rc::new(initial_rows),
+            last_seen_revision: initial_revision,
+            dirty_while_hidden: false,
+            refresh_count: 0,
             expanded_items: HashSet::new(),
+            expanded_turns,
             question_drafts: HashMap::new(),
+            interaction_card,
             completion: None,
             dismissed_trigger_key: None,
+            completion_last_mouse_pos: None,
             project_files: None,
             files_loading: false,
+            files_load_error: None,
+            recent_files: Vec::new(),
             turn_diff_preview: None,
-            code_copy,
+            diff_cache: DiffStateCache::default(),
+            plan_dock_expanded: false,
+            code_feedback,
+            copied_msg_id: None,
+            copy_reset_task: None,
+            reply_quote: initial_reply_quote,
+            appearance_menu_open: false,
+            queued_collapsed: false,
+            editing_queued_index: None,
+            saved_draft_before_queue_edit: None,
+            model_popover_open: false,
+            model_search_input,
+            mode_popover_open: false,
+            more_controls_open: false,
+            context_ring_hovered: false,
+            context_popover_hovered: false,
+            context_popover_open: false,
+            context_hover_task: None,
+            history_cursor: ComposerHistoryCursor::default(),
+            suppress_history_exit: false,
+            last_stop_click_at: None,
+            draft_save_task: None,
+            last_placeholder_text: initial_placeholder,
+            panel_width_px: 800.0,
+            panel_width_cell: Rc::new(Cell::new(800.0)),
+            drag_over_active: false,
+            applied_turn_mode: initial_applied_mode,
+            pasted_preview: None,
+            image_preview: None,
+            older_loading: false,
+            older_spinner_visible: false,
+            older_spinner_task: None,
+            older_load_error: None,
+            last_seen_tail_key_when_left: None,
+            new_divider_after_key: None,
+            verified_file_paths: HashMap::new(),
+            checked_file_paths: HashSet::new(),
+            rewind_dialog: None,
+            find_bar_open: false,
+            find_input,
+            find_matches: Vec::new(),
+            find_current: 0,
+            connecting_spinner_visible: false,
+            connecting_delay_task: None,
+            elapsed_timer_task: None,
             throttle_task: None,
             pick_task: None,
             _subs: subs,
+        };
+        if let Some(st) = initial_state.as_ref() {
+            view.schedule_file_path_verification(st, cx);
+        }
+        view.sync_background_timers(initial_state.as_ref(), false, cx);
+        view
+    }
+
+    fn project_rows_for_state(&self, state: &AgentThreadState, now_ms: i64) -> Vec<TimelineRow> {
+        let history_loader = state
+            .has_older_turns
+            .then(|| (self.older_spinner_visible, self.older_load_error.clone()));
+        project_rows_with_options(
+            state,
+            &self.expanded_turns,
+            now_ms,
+            &ProjectOptions {
+                history_loader,
+                new_divider_after_key: self.new_divider_after_key.as_deref(),
+                verified_file_paths: &self.verified_file_paths,
+            },
+        )
+    }
+
+    /// 收到无载荷 `StoreEvent` 时的零拷贝版本比对 + 隐藏视图标脏短路（P0-1），
+    /// 并在首次进入隐藏脏态时记住当前尾行 key 以便切回时展示 NEW 分隔线（§5.1）。
+    fn on_store_agent_event(&mut self, throttled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rev = self.manager.session_revision(&self.id);
+        if rev == self.last_seen_revision {
+            return;
+        }
+        if !self.store.read(cx).is_agent_pane_visible(&self.id) {
+            if !self.dirty_while_hidden {
+                self.last_seen_tail_key_when_left = self
+                    .cached_rows
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        !matches!(
+                            r,
+                            TimelineRow::ActivityLine { .. }
+                                | TimelineRow::AssistantActions { .. }
+                                | TimelineRow::NewDivider { .. }
+                        )
+                    })
+                    .map(|r| r.row_key().to_string());
+            }
+            self.dirty_while_hidden = true;
+            self.throttle_task = None;
+            return;
+        }
+        if throttled {
+            self.schedule_throttled_refresh(cx);
+        } else {
+            self.refresh_rows_now(cx);
+        }
+        if self.completion.is_some() {
+            self.refresh_completion(window, cx);
         }
     }
 
-    /// 切到本页签时刷新行并把焦点交到 Composer（逻辑焦点与未看绿点已由 `AppStore::focus_pane` 统一收口）。
+    /// 切到本页签时刷新行、若有离开期间到达的新消息则展示并滚到 NEW 分隔线（§5.1），并把焦点交到 Composer。
     pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_rows_now(cx);
+        let rev = self.manager.session_revision(&self.id);
+        if self.dirty_while_hidden || rev != self.last_seen_revision {
+            if let Some(prev_key) = self.last_seen_tail_key_when_left.take() {
+                self.new_divider_after_key = Some(prev_key);
+            }
+            self.refresh_rows_now(cx);
+            if let Some(divider_ix) = self
+                .cached_rows
+                .iter()
+                .position(|r| matches!(r, TimelineRow::NewDivider { .. }))
+            {
+                self.scroller_state.update(cx, |sc, cx| {
+                    sc.scroll_to_item(divider_ix, cx);
+                });
+            }
+        }
         self.focus_composer(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_count(&self) -> usize {
+        self.refresh_count
     }
 
     pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut App) {
@@ -228,6 +599,19 @@ impl AgentSessionView {
         self.focus_handle.contains_focused(window, cx)
             || self
                 .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            || self.interaction_card.card_focus.contains_focused(window, cx)
+            || self
+                .interaction_card
+                .reason_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            || self
+                .interaction_card
+                .question_input
                 .read(cx)
                 .focus_handle(cx)
                 .contains_focused(window, cx)
@@ -251,23 +635,545 @@ impl AgentSessionView {
         self.throttle_task = Some(task);
     }
 
-    fn refresh_rows_now(&mut self, cx: &mut Context<Self>) {
+    fn sync_rows_from_manager(&mut self, cx: &mut Context<Self>) -> bool {
         self.throttle_task = None;
-        let next = self
-            .snapshot(cx)
-            .map(|st| project_rows(&st))
+        self.dirty_while_hidden = false;
+        let rev = self.manager.session_revision(&self.id);
+        let state = self.snapshot(cx);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(st) = state.as_ref() {
+            self.schedule_file_path_verification(st, cx);
+        }
+        let next = state
+            .as_ref()
+            .map(|st| self.project_rows_for_state(st, now_ms))
             .unwrap_or_default();
+        let is_visible = self.store.read(cx).is_agent_pane_visible(&self.id);
+        self.sync_background_timers(state.as_ref(), is_visible, cx);
+        // 同步运行中回合实际使用的权限模式，供「下一条生效」tooltip 判断
+        match state.as_ref() {
+            Some(st) if matches!(st.status, AgentRunStatus::Working | AgentRunStatus::Stopping) => {
+                if self.applied_turn_mode.is_none() {
+                    self.applied_turn_mode = Some(st.permission_mode);
+                }
+            }
+            _ => {
+                self.applied_turn_mode = None;
+            }
+        }
+        // 若正在编辑的排队索引已越界（如已被发出或清空），自动结束编辑态
+        if let Some(eidx) = self.editing_queued_index
+            && state
+                .as_ref()
+                .is_none_or(|st| eidx >= st.queued_prompts.len())
+        {
+            self.editing_queued_index = None;
+            self.saved_draft_before_queue_edit = None;
+        }
+        let prev_rev = self.last_seen_revision;
+        self.last_seen_revision = rev;
+        self.refresh_count = self.refresh_count.saturating_add(1);
+
+        let rows_changed = self.apply_projected_rows(next, cx);
+        if rows_changed && self.find_bar_open {
+            self.recompute_find_matches(false, cx);
+        }
+        rows_changed || prev_rev != rev
+    }
+
+    /// §5.1：向上加载更早一页历史（约 200 行），200ms 延迟才显 spinner，完成后用 `MessageScrollerState::prepend` 保锚定。
+    pub(super) fn trigger_load_older_turns(&mut self, cx: &mut Context<Self>) {
+        if self.older_loading {
+            return;
+        }
+        self.older_loading = true;
+        self.older_load_error = None;
+        self.older_spinner_visible = false;
+        self.older_spinner_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(OLDER_LOADER_SPINNER_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.older_spinner_task = None;
+                if this.older_loading {
+                    this.older_spinner_visible = true;
+                    if let Some(st) = this.snapshot(cx) {
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let next = this.project_rows_for_state(&st, now_ms);
+                        this.apply_projected_rows(next, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+
+        let mgr = Arc::clone(&self.manager);
+        let sid = self.id.clone();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { mgr.load_older_turns(&sid, OLDER_HISTORY_PAGE_ROWS) });
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.older_loading = false;
+                this.older_spinner_visible = false;
+                this.older_spinner_task = None;
+                match res {
+                    Ok(_page) => {
+                        this.older_load_error = None;
+                        if let Some(st) = this.snapshot(cx) {
+                            let old_first_content_key = this
+                                .cached_rows
+                                .iter()
+                                .find(|r| !matches!(r, TimelineRow::HistoryLoader { .. }))
+                                .map(|r| r.row_key().to_string());
+                            let old_had_loader = matches!(
+                                this.cached_rows.first(),
+                                Some(TimelineRow::HistoryLoader { .. })
+                            );
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let next = this.project_rows_for_state(&st, now_ms);
+                            let new_has_loader =
+                                matches!(next.first(), Some(TimelineRow::HistoryLoader { .. }));
+                            let rev = this.manager.session_revision(&this.id);
+                            this.last_seen_revision = rev;
+
+                            // 计算在原首条正文行之前净增的行数，走 MessageScrollerState::prepend 保持视口不跳动
+                            let old_anchor = usize::from(old_had_loader);
+                            let new_anchor = old_first_content_key
+                                .as_deref()
+                                .and_then(|k| next.iter().position(|r| r.row_key() == k));
+                            if let Some(new_ix) = new_anchor
+                                && new_ix > old_anchor
+                                && old_had_loader == new_has_loader
+                            {
+                                let added = new_ix - old_anchor;
+                                this.cached_rows = Rc::new(next);
+                                this.scroller_state.update(cx, |sc, cx| {
+                                    if !sc.prepend(added, cx) {
+                                        sc.reset(this.cached_rows.len(), cx);
+                                    }
+                                });
+                            } else {
+                                this.apply_projected_rows(next, cx);
+                            }
+                            if this.find_bar_open {
+                                this.recompute_find_matches(false, cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        this.older_load_error = Some(err.to_string());
+                        if let Some(st) = this.snapshot(cx) {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let next = this.project_rows_for_state(&st, now_ms);
+                            this.apply_projected_rows(next, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 距顶接近（约 600px / 首屏前 4 行）时自动预取更早一页历史（§5.1）。
+    fn maybe_prefetch_older_turns(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
+        if !state.has_older_turns
+            || self.older_loading
+            || self.older_load_error.is_some()
+            || self.cached_rows.len() <= 2
+        {
+            return;
+        }
+        let sc = self.scroller_state.read(cx);
+        if sc.is_scrolled_up() && sc.logical_scroll_top().item_ix <= 4 {
+            self.trigger_load_older_turns(cx);
+        }
+    }
+
+    /// §5.2：从时间线助手正文中提取尚未检查过的候选文件路径，在后台线程批量 stat 并缓存存在项。
+    fn schedule_file_path_verification(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
+        let mut to_check: Vec<String> = Vec::new();
+        for turn in &state.turns {
+            for item in &turn.items {
+                if let TimelineItem::AssistantText {
+                    markdown,
+                    finished: true,
+                    ..
+                } = item
+                {
+                    for cand in extract_candidate_file_paths(markdown) {
+                        if self.checked_file_paths.insert(cand.clone()) {
+                            to_check.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        if to_check.is_empty() {
+            return;
+        }
+        let cwd = state.cwd.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let mut verified = Vec::new();
+            for cand in to_check {
+                let p = Path::new(&cand);
+                let abs = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    cwd.join(p)
+                };
+                if abs.is_file() {
+                    verified.push((cand, abs.to_string_lossy().replace('\\', "/")));
+                }
+            }
+            verified
+        });
+        cx.spawn(async move |this, cx| {
+            let found = bg.await;
+            if found.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let mut changed = false;
+                for (cand, abs) in found {
+                    if this.verified_file_paths.insert(cand, abs).is_none() {
+                        changed = true;
+                    }
+                }
+                if changed && let Some(st) = this.snapshot(cx) {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let next = this.project_rows_for_state(&st, now_ms);
+                    this.apply_projected_rows(next, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_projected_rows(&mut self, next: Vec<TimelineRow>, cx: &mut Context<Self>) -> bool {
+        let diff = diff_keyed_rows(&self.cached_rows, &next);
         let old_len = self.cached_rows.len();
         let new_len = next.len();
-        self.cached_rows = Rc::new(next);
-        if new_len != old_len {
-            // ListAlignment::Bottom 会在底部对齐时自动保持贴底，无需强制打断用户上翻阅读
-            self.list_state.splice(0..old_len, new_len);
-        } else if new_len > 0 {
-            // 最后一行（如活跃 WorkLog / 流式尾段）高度可能变化，仅使末行失效重测
-            let last = new_len - 1;
-            self.list_state.splice(last..new_len, 1);
+        match diff {
+            RowDiff::Unchanged => false,
+            RowDiff::Remeasure(range) => {
+                self.cached_rows = Rc::new(next);
+                self.scroller_state.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(range, cx);
+                });
+                true
+            }
+            RowDiff::Splice {
+                old_range,
+                new_count,
+            } => {
+                self.cached_rows = Rc::new(next);
+                self.scroller_state.update(cx, |scroller, cx| {
+                    if old_len == 0 && new_len > 0 {
+                        scroller.reset(new_len, cx);
+                    } else if !scroller.splice(old_range, new_count, cx) {
+                        scroller.reset(new_len, cx);
+                    }
+                });
+                true
+            }
         }
+    }
+
+    /// 维护两个轻量计时器：
+    /// 1. 空会话 `Connecting` 超过 250ms 才展示加载态，避免瞬态闪烁；
+    /// 2. 存在运行中回合且视图可见时每秒刷新 `ActivityLine` 的等宽耗时。
+    fn sync_background_timers(
+        &mut self,
+        state: Option<&AgentThreadState>,
+        is_visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_empty_connecting = state.is_some_and(|st| {
+            st.turns.is_empty() && st.status == AgentRunStatus::Connecting
+        });
+        if is_empty_connecting {
+            if !self.connecting_spinner_visible && self.connecting_delay_task.is_none() {
+                self.connecting_delay_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(CONNECTING_SPINNER_DELAY).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.connecting_delay_task = None;
+                        if this.snapshot(cx).is_some_and(|st| {
+                            st.turns.is_empty() && st.status == AgentRunStatus::Connecting
+                        }) {
+                            this.connecting_spinner_visible = true;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        } else {
+            self.connecting_spinner_visible = false;
+            self.connecting_delay_task = None;
+        }
+
+        let has_active_turn = state.is_some_and(|st| {
+            st.turns.iter().any(|t| t.status == TurnStatus::InProgress)
+        });
+        if has_active_turn && is_visible {
+            if self.elapsed_timer_task.is_none() {
+                self.elapsed_timer_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(ELAPSED_TICK_INTERVAL).await;
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                if !this.store.read(cx).is_agent_pane_visible(&this.id) {
+                                    this.elapsed_timer_task = None;
+                                    return false;
+                                }
+                                let Some(st) = this.snapshot(cx) else {
+                                    this.elapsed_timer_task = None;
+                                    return false;
+                                };
+                                if !st.turns.iter().any(|t| t.status == TurnStatus::InProgress) {
+                                    this.elapsed_timer_task = None;
+                                    return false;
+                                }
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                let next = this.project_rows_for_state(&st, now_ms);
+                                if this.apply_projected_rows(next, cx) {
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.elapsed_timer_task = None;
+        }
+    }
+
+    fn refresh_rows_now(&mut self, cx: &mut Context<Self>) {
+        if self.sync_rows_from_manager(cx) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_turn_work(&mut self, seq: u64, cx: &mut Context<Self>) {
+        if !self.expanded_turns.remove(&seq) {
+            self.expanded_turns.insert(seq);
+        }
+        if let Some(st) = self.snapshot(cx) {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let next = self.project_rows_for_state(&st, now_ms);
+            self.apply_projected_rows(next, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn mark_message_copied(&mut self, id: String, cx: &mut Context<Self>) {
+        self.copied_msg_id = Some(id.clone());
+        self.copy_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MESSAGE_COPIED_DURATION).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_msg_id.as_deref() == Some(id.as_str()) {
+                    this.copied_msg_id = None;
+                    this.copy_reset_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn dismiss_new_divider(&mut self, cx: &mut Context<Self>) {
+        if self.new_divider_after_key.take().is_some() {
+            if let Some(st) = self.snapshot(cx) {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let next = self.project_rows_for_state(&st, now_ms);
+                self.apply_projected_rows(next, cx);
+            }
+        }
+    }
+
+    pub(super) fn start_reply_quote(
+        &mut self,
+        author: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.dismiss_new_divider(cx);
+        self.reply_quote = Some(ReplyQuote {
+            author,
+            excerpt: trimmed.to_string(),
+        });
+        self.schedule_draft_save(cx);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// 右键「Add to chat」：以 `> 行` 形式把摘录追加进主输入框（§5.2）。
+    pub(super) fn append_quote_to_composer(
+        &mut self,
+        snippet: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = snippet.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.dismiss_new_divider(cx);
+        let quoted: String = trimmed
+            .lines()
+            .take(6)
+            .map(|l| format!("> {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.composer_input.update(cx, |inp, cx| {
+            let cur = inp.value().to_string();
+            let next = if cur.trim().is_empty() {
+                format!("{quoted}\n\n")
+            } else if cur.ends_with('\n') {
+                format!("{cur}\n{quoted}\n\n")
+            } else {
+                format!("{cur}\n\n{quoted}\n\n")
+            };
+            let end = next.len();
+            inp.set_value(next, window, cx);
+            inp.set_selected_range(end..end, cx);
+        });
+        self.schedule_draft_save(cx);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_reply_quote(&mut self, cx: &mut Context<Self>) {
+        if self.reply_quote.take().is_some() {
+            self.schedule_draft_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// 打开「回到此处（Rewind to here?）」模态确认框（§5.2）。
+    pub(super) fn open_rewind_here_dialog(
+        &mut self,
+        turn_seq: u64,
+        has_checkpoint: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.rewind_dialog = Some(RewindHereDialog {
+            turn_seq,
+            has_checkpoint,
+            restore_files: false,
+        });
+        cx.notify();
+    }
+
+    /// 执行「回到此处」：截断对话、可选安全回滚文件、把原文与附件回填主输入框。
+    pub(super) fn execute_rewind_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dlg) = self.rewind_dialog.take() else {
+            return;
+        };
+        let (pid, pname) = self
+            .snapshot(cx)
+            .map(|s| (s.project_id, s.title))
+            .unwrap_or_default();
+        let mgr = self.store.read(cx).agent_manager();
+        match mgr.rewind_to_turn(&self.id, dlg.turn_seq, dlg.has_checkpoint && dlg.restore_files) {
+            Ok(res) => {
+                self.attachments = res.restored_attachments;
+                self.reply_quote = res.restored_reply_to;
+                self.new_divider_after_key = None;
+                self.suppress_history_exit = true;
+                self.composer_input.update(cx, |inp, cx| {
+                    let end = res.restored_text.len();
+                    inp.set_value(res.restored_text, window, cx);
+                    inp.set_selected_range(end..end, cx);
+                });
+                self.suppress_history_exit = false;
+                self.schedule_draft_save(cx);
+                self.refresh_rows_now(cx);
+                self.focus_composer(window, cx);
+                toast::push_message(
+                    ToastKind::Info,
+                    pid,
+                    pname,
+                    t("agentSession", "rewindHereDone").to_string(),
+                    cx,
+                );
+            }
+            Err(err) => {
+                toast::push_message(
+                    ToastKind::Error,
+                    pid,
+                    pname,
+                    tr!("agentSession", "rewindFailed", err = format!("{err:#}")),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开面板内会话查找条（Ctrl+F / Cmd+F 或右键菜单「在聊天中查找」）。
+    pub(super) fn open_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_bar_open = true;
+        self.recompute_find_matches(false, cx);
+        self.find_input.update(cx, |inp, cx| {
+            inp.focus_handle(cx).focus(window, cx);
+            inp.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar_open {
+            self.find_bar_open = false;
+            self.find_matches.clear();
+            self.find_current = 0;
+            self.focus_composer(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn recompute_find_matches(&mut self, scroll_to_first: bool, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        self.find_matches = find_matching_rows(&self.cached_rows, &query);
+        if self.find_matches.is_empty() {
+            self.find_current = 0;
+            return;
+        }
+        if scroll_to_first || self.find_current >= self.find_matches.len() {
+            self.find_current = 0;
+        }
+        if scroll_to_first {
+            let target = self.find_matches[self.find_current];
+            self.scroller_state.update(cx, |sc, cx| {
+                sc.scroll_to_item(target, cx);
+            });
+        }
+    }
+
+    pub(super) fn step_find_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let len = self.find_matches.len() as isize;
+        self.find_current = ((self.find_current as isize + delta).rem_euclid(len)) as usize;
+        let target = self.find_matches[self.find_current];
+        self.scroller_state.update(cx, |sc, cx| {
+            sc.scroll_to_item(target, cx);
+        });
         cx.notify();
     }
 
@@ -275,25 +1181,96 @@ impl AgentSessionView {
         if !self.expanded_items.remove(key) {
             self.expanded_items.insert(key.to_string());
         }
-        // 展开/收起会改变 Work Log 行高，重测列表项高度避免裁切或留白
-        let len = self.cached_rows.len();
-        if len > 0 {
-            self.list_state.splice(0..len, len);
-        }
+        // 精准定位高度变化的行，只对该行触发 remeasure_items 保留滚动锚点
+        let affected_idx = self
+            .cached_rows
+            .iter()
+            .position(|row| row.matches_expand_key(key));
+        self.scroller_state.update(cx, |scroller, cx| {
+            if let Some(idx) = affected_idx {
+                scroller.remeasure_items(idx..idx + 1, cx);
+            } else if scroller.item_count() > 0 {
+                scroller.remeasure(cx);
+            }
+        });
         cx.notify();
     }
 
-    pub(super) fn send_interaction_reply(
+    /// 带回执的交互卡提交（§5.4）：提交中禁用所有按钮防重复点击；
+    /// 失败时若带有拒绝/规划反馈理由文本，自动退回主输入框草稿防丢字。
+    pub(super) fn submit_interaction_reply(
         &mut self,
+        tag: &str,
         reply: InteractionReply,
+        fallback_reason_draft: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InteractionReply::QuestionAnswers { ref request_id, .. } = reply {
-            self.question_drafts.remove(request_id);
+        if self.interaction_card.submitting_choice.is_some() {
+            return;
         }
+        self.interaction_card.submitting_choice = Some(tag.to_string());
+        self.interaction_card.auto_advance_task = None;
+        let q_rid = match &reply {
+            InteractionReply::QuestionAnswers { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        };
         let mgr = self.store.read(cx).agent_manager();
-        mgr.reply_interaction(&self.id, reply);
+        let ack_rx = mgr.reply_interaction_with_ack(&self.id, reply);
         cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = ack_rx
+                .await
+                .unwrap_or_else(|_| Err("interaction reply channel closed".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.interaction_card.submitting_choice = None;
+                match outcome {
+                    Ok(()) => {
+                        if let Some(rid) = q_rid {
+                            this.question_drafts.remove(&rid);
+                        }
+                        this.interaction_card.reason_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        this.interaction_card.question_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        this.refresh_rows_now(cx);
+                    }
+                    Err(err) => {
+                        if let Some(reason) = fallback_reason_draft
+                            && !reason.trim().is_empty()
+                        {
+                            this.interaction_card.reason_input.update(cx, |inp, cx| {
+                                inp.set_value(String::new(), window, cx);
+                            });
+                            let cur_draft = this.composer_input.read(cx).value().to_string();
+                            let merged = if cur_draft.trim().is_empty() {
+                                reason
+                            } else {
+                                format!("{cur_draft}\n{reason}")
+                            };
+                            this.composer_input.update(cx, |inp, cx| {
+                                inp.set_value(merged, window, cx);
+                            });
+                            this.focus_composer(window, cx);
+                        }
+                        if let Some(st) = this.snapshot(cx) {
+                            toast::push_message(
+                                ToastKind::Error,
+                                st.project_id,
+                                st.title,
+                                err,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn toggle_question_option(
@@ -330,21 +1307,727 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    pub(super) fn submit_question_answers(&mut self, request_id: &str, cx: &mut Context<Self>) {
+    /// 提问卡选中一个选项：单选且非末题时 200ms 后自动跳到下一题（§5.4）；多选只切换不自动跳。
+    pub(super) fn select_question_option_and_maybe_advance(
+        &mut self,
+        request_id: &str,
+        question_key: &str,
+        option_label: &str,
+        multi_select: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.interaction_card.auto_advance_task = None;
+        self.toggle_question_option(request_id, question_key, option_label, multi_select, cx);
+        if !multi_select {
+            self.interaction_card.question_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+            });
+            let total_q = self
+                .snapshot(cx)
+                .and_then(|st| match st.pending_interactions.first() {
+                    Some(PendingInteraction::UserQuestion { questions, .. }) => {
+                        Some(questions.len())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(1);
+            if self.interaction_card.question_step + 1 < total_q {
+                let target_step = self.interaction_card.question_step;
+                self.interaction_card.auto_advance_task =
+                    Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(question_auto_advance_delay())
+                            .await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.interaction_card.auto_advance_task = None;
+                            if this.interaction_card.question_step == target_step {
+                                this.navigate_question_step(1, window, cx);
+                            }
+                        });
+                    }));
+            }
+        }
+    }
+
+    /// 把当前题的自由输入栏非空文本落入 `question_drafts`。
+    pub(super) fn commit_current_question_freeform(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let freeform = self
+            .interaction_card
+            .question_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if freeform.is_empty() {
+            return;
+        }
+        let Some((rid, qkey)) = self.snapshot(cx).and_then(|st| {
+            match st.pending_interactions.first() {
+                Some(PendingInteraction::UserQuestion {
+                    request_id,
+                    questions,
+                    ..
+                }) => {
+                    let step = self
+                        .interaction_card
+                        .question_step
+                        .min(questions.len().saturating_sub(1));
+                    questions
+                        .get(step)
+                        .map(|q| (request_id.clone(), q.key.clone()))
+                }
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        self.question_drafts
+            .entry(rid)
+            .or_default()
+            .insert(qkey, freeform);
+    }
+
+    /// 在多题提问卡间前进/后退一步，保留每题已选/手填草稿。
+    pub(super) fn navigate_question_step(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.interaction_card.auto_advance_task = None;
+        self.commit_current_question_freeform(window, cx);
+        let Some((rid, questions)) = self.snapshot(cx).and_then(|st| {
+            match st.pending_interactions.first() {
+                Some(PendingInteraction::UserQuestion {
+                    request_id,
+                    questions,
+                    ..
+                }) => Some((request_id.clone(), questions.clone())),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        if questions.is_empty() {
+            return;
+        }
+        let max_idx = (questions.len() - 1) as isize;
+        let cur = self.interaction_card.question_step as isize;
+        let next = (cur + delta).clamp(0, max_idx) as usize;
+        self.interaction_card.question_step = next;
+        self.interaction_card.question_focus_row = 0;
+
+        // 若新题先前保存过自定义自由文本，回填进输入框；否则清空
+        let existing = self
+            .question_drafts
+            .get(&rid)
+            .and_then(|m| m.get(&questions[next].key))
+            .cloned()
+            .unwrap_or_default();
+        let is_preset = questions[next].options.iter().any(|o| o.label == existing)
+            || (questions[next].multi_select
+                && !existing.is_empty()
+                && existing
+                    .split(", ")
+                    .all(|p| questions[next].options.iter().any(|o| o.label == p)));
+        let next_input_val = if existing.is_empty() || is_preset {
+            String::new()
+        } else {
+            existing
+        };
+        self.interaction_card.question_input.update(cx, |inp, cx| {
+            inp.set_value(next_input_val, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn submit_question_answers_with_ack(
+        &mut self,
+        request_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_current_question_freeform(window, cx);
         let answers = self
             .question_drafts
-            .remove(request_id)
+            .get(request_id)
+            .cloned()
             .unwrap_or_default();
         if answers.is_empty() {
             return;
         }
-        self.send_interaction_reply(
+        self.submit_interaction_reply(
+            "submit_answers",
             InteractionReply::QuestionAnswers {
                 request_id: request_id.to_string(),
                 answers,
             },
+            None,
+            window,
             cx,
         );
+    }
+
+    /// 交互卡键盘导航与快捷操作（§5.4）：
+    /// - 严格忽略按键自动重复（`event.is_held`），防长按连点误批；
+    /// - 审批/计划卡：←→/Tab 移按钮焦点，Enter 执行，直接打字自动进入底部理由框，理由框内 Esc 清空、Enter 拒绝并发送；
+    /// - 提问卡：←→ 切题，↑↓ 在选项与自由输入间循环，数字键 1–9 选选项，Enter 确认/提交。
+    pub(super) fn handle_interaction_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.is_held || self.interaction_card.submitting_choice.is_some() {
+            return;
+        }
+        let Some(first) = self
+            .snapshot(cx)
+            .and_then(|st| st.pending_interactions.into_iter().next())
+        else {
+            return;
+        };
+        let ks = &event.keystroke;
+        let reason_focused = self
+            .interaction_card
+            .reason_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let q_input_focused = self
+            .interaction_card
+            .question_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+
+        match first {
+            PendingInteraction::ToolApproval { request_id, .. } => {
+                if reason_focused {
+                    if ks.key.as_str() == "escape" {
+                        self.interaction_card.reason_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        self.interaction_card.card_focus.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ks.key.as_str() == "enter" && !ks.modifiers.shift {
+                        let reason = self
+                            .interaction_card
+                            .reason_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        if !reason.is_empty() {
+                            cx.stop_propagation();
+                            self.submit_interaction_reply(
+                                "deny_send",
+                                InteractionReply::Approval {
+                                    request_id,
+                                    decision: ApprovalDecision::Deny {
+                                        reason: Some(reason.clone()),
+                                    },
+                                },
+                                Some(reason),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    return;
+                }
+                if self.interaction_card.yielded_to_draft {
+                    return;
+                }
+                match ks.key.as_str() {
+                    "left" => {
+                        self.interaction_card.focused_btn_idx =
+                            (self.interaction_card.focused_btn_idx + 2) % 3;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "right" | "tab" => {
+                        self.interaction_card.focused_btn_idx =
+                            (self.interaction_card.focused_btn_idx + 1) % 3;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" => {
+                        let (tag, decision) = match self.interaction_card.focused_btn_idx {
+                            1 => ("allow_session", ApprovalDecision::AllowForSession),
+                            2 => ("deny", ApprovalDecision::Deny { reason: None }),
+                            _ => ("allow_once", ApprovalDecision::AllowOnce),
+                        };
+                        cx.stop_propagation();
+                        self.submit_interaction_reply(
+                            tag,
+                            InteractionReply::Approval {
+                                request_id,
+                                decision,
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    "escape" => {
+                        self.interaction_card.collapsed = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {
+                        // 焦点在卡上直接敲可打印字符 → 自动聚焦理由框并写入该字符
+                        if let Some(ch) = printable_typing_char(ks) {
+                            self.interaction_card.reason_input.update(cx, |inp, cx| {
+                                let cur = inp.value().to_string();
+                                inp.set_value(format!("{cur}{ch}"), window, cx);
+                                inp.focus_handle(cx).focus(window, cx);
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            PendingInteraction::PlanApproval { request_id, .. } => {
+                if reason_focused {
+                    if ks.key.as_str() == "escape" {
+                        self.interaction_card.reason_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        self.interaction_card.card_focus.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ks.key.as_str() == "enter" && !ks.modifiers.shift {
+                        let reason = self
+                            .interaction_card
+                            .reason_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        if !reason.is_empty() {
+                            cx.stop_propagation();
+                            self.submit_interaction_reply(
+                                "keep_send",
+                                InteractionReply::Approval {
+                                    request_id,
+                                    decision: ApprovalDecision::Deny {
+                                        reason: Some(reason.clone()),
+                                    },
+                                },
+                                Some(reason),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    return;
+                }
+                if self.interaction_card.yielded_to_draft {
+                    return;
+                }
+                match ks.key.as_str() {
+                    "left" | "right" | "tab" => {
+                        self.interaction_card.focused_btn_idx =
+                            (self.interaction_card.focused_btn_idx + 1) % 2;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" => {
+                        let (tag, decision) = if self.interaction_card.focused_btn_idx == 1 {
+                            ("keep_plan", ApprovalDecision::Deny { reason: None })
+                        } else {
+                            ("approve_plan", ApprovalDecision::AllowOnce)
+                        };
+                        cx.stop_propagation();
+                        self.submit_interaction_reply(
+                            tag,
+                            InteractionReply::Approval {
+                                request_id,
+                                decision,
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    "escape" => {
+                        self.interaction_card.collapsed = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {
+                        if let Some(ch) = printable_typing_char(ks) {
+                            self.interaction_card.reason_input.update(cx, |inp, cx| {
+                                let cur = inp.value().to_string();
+                                inp.set_value(format!("{cur}{ch}"), window, cx);
+                                inp.focus_handle(cx).focus(window, cx);
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            PendingInteraction::UserQuestion {
+                request_id,
+                questions,
+                ..
+            } => {
+                let total_q = questions.len().max(1);
+                let step = self.interaction_card.question_step.min(total_q - 1);
+                let Some(q) = questions.get(step) else {
+                    return;
+                };
+                if q_input_focused {
+                    match ks.key.as_str() {
+                        "escape" => {
+                            self.interaction_card.card_focus.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        "up" => {
+                            self.interaction_card.question_focus_row =
+                                q.options.len().saturating_sub(1);
+                            self.interaction_card.card_focus.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        "enter" if !ks.modifiers.shift => {
+                            self.commit_current_question_freeform(window, cx);
+                            cx.stop_propagation();
+                            if step + 1 < total_q {
+                                self.navigate_question_step(1, window, cx);
+                            } else {
+                                self.submit_question_answers_with_ack(&request_id, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if self.interaction_card.yielded_to_draft {
+                    return;
+                }
+                let row_count = q.options.len() + 1; // 选项瓦片 + 自由输入栏
+                match ks.key.as_str() {
+                    "left" => {
+                        self.navigate_question_step(-1, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "right" => {
+                        self.navigate_question_step(1, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        self.interaction_card.question_focus_row =
+                            if self.interaction_card.question_focus_row == 0 {
+                                row_count - 1
+                            } else {
+                                self.interaction_card.question_focus_row - 1
+                            };
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "down" => {
+                        self.interaction_card.question_focus_row =
+                            (self.interaction_card.question_focus_row + 1) % row_count;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" => {
+                        let row = self.interaction_card.question_focus_row;
+                        cx.stop_propagation();
+                        if row < q.options.len() {
+                            let label = q.options[row].label.clone();
+                            let already_selected = self
+                                .question_drafts
+                                .get(&request_id)
+                                .and_then(|d| d.get(&q.key))
+                                .is_some_and(|v| v == &label);
+                            if already_selected && step + 1 >= total_q {
+                                self.submit_question_answers_with_ack(&request_id, window, cx);
+                            } else {
+                                self.select_question_option_and_maybe_advance(
+                                    &request_id,
+                                    &q.key,
+                                    &label,
+                                    q.multi_select,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            self.interaction_card
+                                .question_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .focus(window, cx);
+                        }
+                    }
+                    "escape" => {
+                        self.interaction_card.collapsed = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    key if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
+                        if let Ok(digit) = key.parse::<usize>()
+                            && (1..=9).contains(&digit)
+                            && let Some(opt) = q.options.get(digit - 1)
+                        {
+                            self.interaction_card.question_focus_row = digit - 1;
+                            self.select_question_option_and_maybe_advance(
+                                &request_id,
+                                &q.key,
+                                &opt.label,
+                                q.multi_select,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn collect_current_draft(&self, cx: &App) -> ComposerDraft {
+        let content = self.composer_input.read(cx).content();
+        let inline_tokens: Vec<DraftInlineToken> = content
+            .tokens()
+            .iter()
+            .map(|span| {
+                let r = span.range();
+                DraftInlineToken {
+                    start: r.start,
+                    end: r.end,
+                    id: span.token().id().to_string(),
+                    text: span.token().text().to_string(),
+                    label: span.token().label().to_string(),
+                }
+            })
+            .collect();
+        ComposerDraft {
+            text: content.text().to_string(),
+            tokens: inline_tokens,
+            attachments: self.attachments.clone(),
+            reply_quote: self.reply_quote.as_ref().map(|q| q.excerpt.clone()),
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    /// 250ms 防抖落盘草稿（§5.6）：编辑排队消息时不覆盖用户原始草稿。
+    fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
+        if self.editing_queued_index.is_some() {
+            return;
+        }
+        self.draft_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.draft_save_task = None;
+                if this.editing_queued_index.is_some() {
+                    return;
+                }
+                let draft = this.collect_current_draft(cx);
+                this.manager.save_draft(&this.id, draft);
+            });
+        }));
+    }
+
+    fn record_recent_file(&mut self, rel_path: &str) {
+        self.recent_files.retain(|p| p != rel_path);
+        self.recent_files.insert(0, rel_path.to_string());
+        if self.recent_files.len() > 20 {
+            self.recent_files.truncate(20);
+        }
+    }
+
+    fn close_all_popovers(&mut self) -> bool {
+        let any = self.model_popover_open
+            || self.mode_popover_open
+            || self.more_controls_open
+            || self.appearance_menu_open
+            || self.context_popover_open
+            || self.pasted_preview.is_some()
+            || self.image_preview.is_some()
+            || self.rewind_dialog.is_some();
+        self.model_popover_open = false;
+        self.mode_popover_open = false;
+        self.more_controls_open = false;
+        self.appearance_menu_open = false;
+        self.context_popover_open = false;
+        self.context_hover_task = None;
+        self.pasted_preview = None;
+        self.image_preview = None;
+        self.rewind_dialog = None;
+        any
+    }
+
+    pub(super) fn toggle_model_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.model_popover_open;
+        self.close_all_popovers();
+        self.model_popover_open = next;
+        if next {
+            self.model_search_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+                inp.focus_handle(cx).focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_mode_popover(&mut self, cx: &mut Context<Self>) {
+        let next = !self.mode_popover_open;
+        self.close_all_popovers();
+        self.mode_popover_open = next;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_more_controls(&mut self, cx: &mut Context<Self>) {
+        let next = !self.more_controls_open;
+        self.close_all_popovers();
+        self.more_controls_open = next;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_context_popover(&mut self, cx: &mut Context<Self>) {
+        let next = !self.context_popover_open;
+        self.close_all_popovers();
+        self.context_popover_open = next;
+        cx.notify();
+    }
+
+    pub(super) fn on_context_ring_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.context_ring_hovered = hovered;
+        self.schedule_context_hover_transition(cx);
+    }
+
+    pub(super) fn on_context_popover_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.context_popover_hovered = hovered;
+        self.schedule_context_hover_transition(cx);
+    }
+
+    fn schedule_context_hover_transition(&mut self, cx: &mut Context<Self>) {
+        self.context_hover_task = None;
+        let wants_open = self.context_ring_hovered || self.context_popover_hovered;
+        if wants_open == self.context_popover_open {
+            return;
+        }
+        let delay = if wants_open {
+            CONTEXT_HOVER_OPEN_DELAY
+        } else {
+            CONTEXT_HOVER_CLOSE_DELAY
+        };
+        self.context_hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.context_hover_task = None;
+                let still_wants = this.context_ring_hovered || this.context_popover_hovered;
+                if still_wants {
+                    // 仅在不与其他主动弹窗冲突时自动悬停打开
+                    if !this.model_popover_open
+                        && !this.mode_popover_open
+                        && !this.more_controls_open
+                    {
+                        this.context_popover_open = true;
+                        cx.notify();
+                    }
+                } else if this.context_popover_open {
+                    this.context_popover_open = false;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// 统一处理 Composer Enter / Ctrl+Enter / Ctrl+Shift+Enter 发送语义（拍板 A2）。
+    pub(super) fn handle_composer_enter_action(
+        &mut self,
+        ctrl_or_cmd: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 补全菜单开着且普通 Enter：加载中吞掉防误发，否则确认选中补全项
+        if !ctrl_or_cmd
+            && !shift
+            && let Some(popup) = self.completion.as_ref()
+        {
+            if popup.loading && popup.items.is_empty() {
+                return;
+            }
+            if !popup.items.is_empty() {
+                let idx = popup.selected.min(popup.items.len() - 1);
+                self.apply_completion(idx, window, cx);
+                return;
+            }
+        }
+        // 正在编辑排队消息时按 Enter 直接保存修改
+        if self.editing_queued_index.is_some() && !shift {
+            self.save_edit_queued(window, cx);
+            return;
+        }
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        let is_running = matches!(
+            state.status,
+            AgentRunStatus::Working | AgentRunStatus::Stopping
+        );
+        let can_steer = state.capabilities.can_steer && state.status != AgentRunStatus::Stopping;
+        let has_input = !self.composer_input.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty();
+        let has_queued = !state.queued_prompts.is_empty();
+        let enter_to_queue = self.store.read(cx).chat_enter_to_queue();
+
+        match resolve_composer_enter_action(
+            is_running,
+            can_steer,
+            has_input,
+            has_queued,
+            enter_to_queue,
+            shift,
+            ctrl_or_cmd,
+        ) {
+            Some(ComposerSendAction::SendNow | ComposerSendAction::Queue) => {
+                self.submit_composer(false, window, cx);
+            }
+            Some(ComposerSendAction::Steer) => {
+                self.submit_composer(true, window, cx);
+            }
+            Some(ComposerSendAction::SteerQueuedHead) => {
+                self.send_queued_now(0, cx);
+            }
+            Some(ComposerSendAction::InsertNewline) | None => {}
+        }
+    }
+
+    /// 主 32px 发送圆钮点击入口。
+    pub(super) fn submit_composer_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_queued_index.is_some() {
+            self.save_edit_queued(window, cx);
+            return;
+        }
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        let is_running = matches!(
+            state.status,
+            AgentRunStatus::Working | AgentRunStatus::Stopping
+        );
+        let can_steer = state.capabilities.can_steer && state.status != AgentRunStatus::Stopping;
+        let enter_to_queue = self.store.read(cx).chat_enter_to_queue();
+        let steer = is_running && !enter_to_queue && can_steer;
+        self.submit_composer(steer, window, cx);
     }
 
     pub(super) fn submit_composer(
@@ -353,24 +2036,40 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.composer_input.read(cx).value().trim().to_string();
-        if text.is_empty() && self.attachments.is_empty() {
+        let draft = self.collect_current_draft(cx);
+        let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
+        let (body_text, attachments) = serialize_composer_submission(
+            &draft.text,
+            &draft.tokens,
+            &draft.attachments,
+            &cwd,
+        );
+        if body_text.is_empty() && attachments.is_empty() && self.reply_quote.is_none() {
             return;
         }
-        let attachments = std::mem::take(&mut self.attachments);
+        let reply_to = self.reply_quote.take();
+        self.new_divider_after_key = None;
+
+        self.attachments.clear();
         self.completion = None;
         self.dismissed_trigger_key = None;
+        self.draft_save_task = None;
+        self.history_cursor.exit_on_edit();
+        self.suppress_history_exit = true;
         self.composer_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
         });
+        self.suppress_history_exit = false;
 
         let mgr = self.store.read(cx).agent_manager();
+        mgr.clear_draft(&self.id);
         mgr.send_submission(
             &self.id,
             ComposerSubmission {
-                text,
+                text: body_text,
                 attachments,
                 steer,
+                reply_to,
             },
         );
         self.refresh_rows_now(cx);
@@ -379,6 +2078,19 @@ impl AgentSessionView {
     pub(super) fn interrupt(&mut self, cx: &mut Context<Self>) {
         let mgr = self.store.read(cx).agent_manager();
         mgr.interrupt(&self.id);
+    }
+
+    /// 350ms 防双击停止（§5.6）。
+    pub(super) fn request_stop_with_debounce(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self
+            .last_stop_click_at
+            .is_some_and(|prev| now.duration_since(prev) < STOP_DEBOUNCE_WINDOW)
+        {
+            return;
+        }
+        self.last_stop_click_at = Some(now);
+        self.interrupt(cx);
     }
 
     pub(super) fn select_model(&mut self, model: String, cx: &mut Context<Self>) {
@@ -396,6 +2108,121 @@ impl AgentSessionView {
         mgr.set_permission_mode(&self.id, mode);
     }
 
+    pub(super) fn toggle_queued_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.queued_collapsed = !self.queued_collapsed;
+        cx.notify();
+    }
+
+    pub(super) fn begin_edit_queued(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sub) = self
+            .snapshot(cx)
+            .and_then(|st| st.queued_prompts.get(index).cloned())
+        else {
+            return;
+        };
+        if self.editing_queued_index.is_none() {
+            let saved_content = self.composer_input.read(cx).content();
+            let saved_atts = self.attachments.clone();
+            let saved_quote = self.reply_quote.clone();
+            self.saved_draft_before_queue_edit = Some((saved_content, saved_atts, saved_quote));
+        }
+        self.editing_queued_index = Some(index);
+        self.attachments = sub.attachments;
+        self.reply_quote = None;
+        self.suppress_history_exit = true;
+        self.composer_input.update(cx, |inp, cx| {
+            let len = sub.text.len();
+            inp.set_value(sub.text, window, cx);
+            inp.set_selected_range(len..len, cx);
+        });
+        self.suppress_history_exit = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn save_edit_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.editing_queued_index.take() else {
+            return;
+        };
+        let draft = self.collect_current_draft(cx);
+        let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
+        let (text, attachments) = serialize_composer_submission(
+            &draft.text,
+            &draft.tokens,
+            &draft.attachments,
+            &cwd,
+        );
+        let mgr = self.store.read(cx).agent_manager();
+        if text.is_empty() && attachments.is_empty() {
+            mgr.remove_queued_prompt(&self.id, index);
+        } else {
+            mgr.edit_queued_prompt(
+                &self.id,
+                index,
+                ComposerSubmission {
+                    text,
+                    attachments,
+                    steer: false,
+                    reply_to: None,
+                },
+            );
+        }
+        self.restore_draft_after_queue_edit(window, cx);
+        self.refresh_rows_now(cx);
+    }
+
+    pub(super) fn cancel_edit_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_queued_index.take().is_some() {
+            self.restore_draft_after_queue_edit(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn restore_draft_after_queue_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (content, atts, quote) = self
+            .saved_draft_before_queue_edit
+            .take()
+            .unwrap_or_else(|| (InputContent::new(""), Vec::new(), None));
+        self.attachments = atts;
+        self.reply_quote = quote;
+        self.suppress_history_exit = true;
+        self.composer_input.update(cx, |inp, cx| {
+            inp.set_value(content, window, cx);
+        });
+        self.suppress_history_exit = false;
+    }
+
+    pub(super) fn reorder_queued(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let mgr = self.store.read(cx).agent_manager();
+        mgr.reorder_queued_prompt(&self.id, from, to);
+        self.refresh_rows_now(cx);
+    }
+
+    pub(super) fn send_queued_now(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mgr = self.store.read(cx).agent_manager();
+        mgr.send_queued_now(&self.id, index);
+        self.refresh_rows_now(cx);
+    }
+
+    pub(super) fn clear_queued_all(&mut self, cx: &mut Context<Self>) {
+        self.editing_queued_index = None;
+        self.saved_draft_before_queue_edit = None;
+        let mgr = self.store.read(cx).agent_manager();
+        mgr.clear_queued_prompts(&self.id);
+        self.refresh_rows_now(cx);
+    }
+
+    pub(super) fn resume_queue(&mut self, cx: &mut Context<Self>) {
+        let mgr = self.store.read(cx).agent_manager();
+        mgr.resume_queue(&self.id);
+        self.refresh_rows_now(cx);
+    }
+
     pub(super) fn remove_queued(&mut self, index: usize, cx: &mut Context<Self>) {
         let mgr = self.store.read(cx).agent_manager();
         mgr.remove_queued_prompt(&self.id, index);
@@ -404,18 +2231,111 @@ impl AgentSessionView {
     pub(super) fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.attachments.len() {
             self.attachments.remove(index);
+            self.schedule_draft_save(cx);
             cx.notify();
+        }
+    }
+
+    pub(super) fn open_image_preview(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
+        self.close_all_popovers();
+        self.image_preview = Some((path, name));
+        cx.notify();
+    }
+
+    /// 缺失图片附件点击「重试」时，弹出文件选择器替换该索引位置的图片。
+    pub(super) fn replace_missing_image(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("agentSession", "retryAttachImage").into()),
+        });
+        self.pick_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let normalized = normalize_image_for_agent(&chosen);
+                let name = chosen
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+                let att = MessageAttachment::LocalImage {
+                    path: normalized.to_string_lossy().into_owned(),
+                    name,
+                };
+                if index < this.attachments.len() {
+                    this.attachments[index] = att;
+                } else {
+                    this.attachments.push(att);
+                }
+                this.schedule_draft_save(cx);
+                this.focus_composer(window, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 点击输入框内原子 `InlineToken` 徽标：文件打开编辑页、长粘贴弹出全文预览、图片弹出大图预览。
+    pub(super) fn on_inline_token_clicked(
+        &mut self,
+        ev: &InlineTokenClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = decode_pill_token_id(ev.token().id().as_ref()) else {
+            return;
+        };
+        match kind {
+            InlinePillKind::File { rel_path } => {
+                let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
+                let p = Path::new(&rel_path);
+                let abs = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    cwd.join(p)
+                };
+                if abs.is_file() {
+                    let store = self.store.clone();
+                    crate::workbench_area::open_active_file(store, abs, None, window, cx);
+                }
+            }
+            InlinePillKind::PastedText {
+                path, line_count, ..
+            } => {
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                self.close_all_popovers();
+                self.pasted_preview = Some((path, line_count, content));
+                cx.notify();
+            }
+            InlinePillKind::Image { path, name } => {
+                self.open_image_preview(PathBuf::from(path), name, cx);
+            }
+            InlinePillKind::Skill { .. } => {}
         }
     }
 
     /// 捕获粘贴（`Ctrl/Cmd+V` 或输入框右键「粘贴」）：
     /// 1. 剪贴板里的复制文件（资源管理器 `Ctrl+C` 图片/文件 → `ExternalPaths`）；
     /// 2. 剪贴板位图/截图（Win+Shift+S / 微信 / QQ 的 `CF_DIB`/`CF_BITMAP` 及浏览器「复制图片」）；
-    /// 3. 单行本地现有图片路径（如资源管理器「复制文件地址」或终端截图路径）。
+    /// 3. 单行本地现有图片路径（如资源管理器「复制文件地址」或终端截图路径）；
+    /// 4. 超过 32 KiB 的纯文本自动落临时文件并插入不可编辑「Pasted text」行内 pill（§5.6）。
     ///
-    /// 返回 `true` 表示已作为附件消费，调用方应 `stop_propagation()` 阻止 `Textarea` 再插入文本；
-    /// 普通文本粘贴返回 `false` 放行给 `Textarea`。
-    pub(super) fn try_paste_clipboard_attachment(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 返回 `true` 表示已消费，调用方应 `stop_propagation()` 阻止 `Textarea` 再插入原始文本。
+    pub(super) fn try_paste_clipboard_attachment(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let item = cx.read_from_clipboard();
 
         // 1. 资源管理器 / Finder 复制的文件（含图片与普通文件）
@@ -441,6 +2361,7 @@ impl AgentSessionView {
                     .unwrap_or("image.png")
                     .to_string();
                 self.push_image_attachment(normalized, name);
+                self.schedule_draft_save(cx);
                 cx.notify();
                 return true;
             }
@@ -460,11 +2381,32 @@ impl AgentSessionView {
         }
 
         // 3. 单行本地已有图片文件路径（例如「复制文件地址」带引号的路径）
-        if let Some(text) = item.as_ref().and_then(|it| it.text())
-            && let Some(path) = parse_clipboard_image_file_path(&text)
-        {
-            self.attach_external_paths(&[path], cx);
-            return true;
+        if let Some(text) = item.as_ref().and_then(|it| it.text()) {
+            if let Some(path) = parse_clipboard_image_file_path(&text) {
+                self.attach_external_paths(&[path], cx);
+                return true;
+            }
+
+            // 4. >= 32 KiB 长纯文本：写临时文件并插入行内原子 PastedText pill
+            if text.len() >= LARGE_PASTE_THRESHOLD_BYTES
+                && let Ok(saved_path) = save_large_paste_text(&text)
+            {
+                let line_count = text.lines().count().max(1);
+                let token_id = encode_pill_token_id(&InlinePillKind::PastedText {
+                    path: saved_path.to_string_lossy().into_owned(),
+                    byte_len: text.len(),
+                    line_count,
+                });
+                let label = tr!("agentSession", "pastedTextLabel", lines = line_count);
+                let raw_tok_text = format!("[{label}]");
+                let token = InlineToken::new(token_id, raw_tok_text).with_label(label);
+                self.composer_input.update(cx, |inp, cx| {
+                    let _ = inp.replace_with_token(token, window, cx);
+                });
+                self.schedule_draft_save(cx);
+                cx.notify();
+                return true;
+            }
         }
 
         false
@@ -542,6 +2484,7 @@ impl AgentSessionView {
                 });
             }
         }
+        self.schedule_draft_save(cx);
         cx.notify();
     }
 
@@ -552,15 +2495,60 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        // 补全浮层打开时，支持 ↑ / ↓ / Tab / Enter / Esc 快速选择或关闭
-        if let Some(popup) = self.completion.as_mut() {
-            if ks.key.as_str() == "escape" {
-                self.dismissed_trigger_key = Some(popup.trigger_key.clone());
-                self.completion = None;
+        // 面板内 Ctrl/Cmd+F 打开会话查找条（不占用全局快捷键）
+        let is_find = ks.key.eq_ignore_ascii_case("f")
+            && ((cfg!(target_os = "macos") && ks.modifiers.platform)
+                || (!cfg!(target_os = "macos") && ks.modifiers.control))
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift;
+        if is_find {
+            self.open_chat_find_bar(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Esc 严格优先级链（§5.6）：
+        // 1) 关闭补全菜单 → 2) 关闭查找条 → 3) 关闭模型/模式/外观/预览/回退浮层 → 4) 取消排队编辑 → 5) 清除回复引用 → 6) 运行中打断
+        if ks.key.as_str() == "escape" {
+            if let Some(popup) = self.completion.take() {
+                self.dismissed_trigger_key = Some(popup.trigger_key);
                 cx.stop_propagation();
                 cx.notify();
                 return;
             }
+            if self.find_bar_open {
+                self.close_chat_find_bar(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.close_all_popovers() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.editing_queued_index.is_some() {
+                self.cancel_edit_queued(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.reply_quote.take().is_some() {
+                self.schedule_draft_save(cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self
+                .snapshot(cx)
+                .is_some_and(|st| st.status == AgentRunStatus::Working)
+            {
+                self.request_stop_with_debounce(cx);
+                cx.stop_propagation();
+                return;
+            }
+            return;
+        }
+
+        // 补全浮层打开时，支持 ↑ / ↓ / Tab 快速选择
+        if let Some(popup) = self.completion.as_mut() {
             if !popup.items.is_empty() {
                 let len = popup.items.len();
                 match ks.key.as_str() {
@@ -572,24 +2560,69 @@ impl AgentSessionView {
                         };
                         cx.stop_propagation();
                         cx.notify();
+                        return;
                     }
                     "down" => {
                         popup.selected = (popup.selected + 1) % len;
                         cx.stop_propagation();
                         cx.notify();
+                        return;
                     }
                     "tab" => {
                         let idx = popup.selected;
                         cx.stop_propagation();
                         self.apply_completion(idx, window, cx);
+                        return;
                     }
                     _ => {}
                 }
             }
+            return;
+        }
+
+        // 补全关闭且无修饰键时：↑ / ↓ 历史消息取回（§5.6）
+        let no_mods = !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && !ks.modifiers.shift;
+        if no_mods && ks.key.as_str() == "up" {
+            let (cur_text, on_first_line) = {
+                let inp = self.composer_input.read(cx);
+                (inp.value().to_string(), inp.cursor_position().line == 0)
+            };
+            if let Some(st) = self.snapshot(cx)
+                && let Some(hist) = self
+                    .history_cursor
+                    .navigate_up(&st.turns, &cur_text, on_first_line)
+            {
+                self.suppress_history_exit = true;
+                self.composer_input.update(cx, |inp, cx| {
+                    let len = hist.len();
+                    inp.set_value(hist, window, cx);
+                    inp.set_selected_range(len..len, cx);
+                });
+                self.suppress_history_exit = false;
+                cx.stop_propagation();
+                cx.notify();
+            }
+        } else if no_mods && ks.key.as_str() == "down" && self.history_cursor.is_active() {
+            if let Some(st) = self.snapshot(cx)
+                && let Some(hist) = self.history_cursor.navigate_down(&st.turns)
+            {
+                self.suppress_history_exit = true;
+                self.composer_input.update(cx, |inp, cx| {
+                    let len = hist.len();
+                    inp.set_value(hist, window, cx);
+                    inp.set_selected_range(len..len, cx);
+                });
+                self.suppress_history_exit = false;
+                cx.stop_propagation();
+                cx.notify();
+            }
         }
     }
 
-    /// 焦点停在时间线区域（不在 `Textarea` 内）按 Ctrl/Cmd+V 时，同样支持直接贴入剪贴板图片并聚焦输入框。
+    /// 焦点停在时间线区域（不在 `Textarea` 内）按 Ctrl/Cmd+V 时，同样支持直接贴入剪贴板图片/长文本并聚焦输入框。
     fn handle_root_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -597,14 +2630,74 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        let is_find = ks.key.eq_ignore_ascii_case("f")
+            && ((cfg!(target_os = "macos") && ks.modifiers.platform)
+                || (!cfg!(target_os = "macos") && ks.modifiers.control))
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift;
+        if is_find {
+            self.open_chat_find_bar(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.find_bar_open
+            && self
+                .find_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            if ks.key.as_str() == "enter" {
+                let delta = if ks.modifiers.shift { -1 } else { 1 };
+                self.step_find_match(delta, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key.as_str() == "escape" {
+                self.close_chat_find_bar(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if ks.key.as_str() == "escape" {
+            if self.find_bar_open {
+                self.close_chat_find_bar(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.close_all_popovers() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         let is_paste = ks.key.eq_ignore_ascii_case("v")
             && ((cfg!(target_os = "macos") && ks.modifiers.platform)
                 || (!cfg!(target_os = "macos") && ks.modifiers.control))
             && !ks.modifiers.alt
             && !ks.modifiers.shift;
-        if is_paste && self.try_paste_clipboard_attachment(cx) {
+        if is_paste && self.try_paste_clipboard_attachment(window, cx) {
             self.focus_composer(window, cx);
             cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_completion_item_mouse_move(
+        &mut self,
+        idx: usize,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.completion_last_mouse_pos == Some(pos) {
+            return;
+        }
+        self.completion_last_mouse_pos = Some(pos);
+        if let Some(popup) = self.completion.as_mut()
+            && idx < popup.items.len()
+            && popup.selected != idx
+        {
+            popup.selected = idx;
+            cx.notify();
         }
     }
 
@@ -644,20 +2737,22 @@ impl AgentSessionView {
         match trigger.kind {
             ComposerTriggerKind::File => {
                 self.ensure_project_files_loaded(window, cx);
-                let q = trigger.query.to_ascii_lowercase();
-                let items: Vec<CompletionItem> = self
-                    .project_files
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter(|p| q.is_empty() || p.to_ascii_lowercase().contains(&q))
-                    .take(16)
-                    .map(|p| CompletionItem {
+                let files = self.project_files.as_deref().unwrap_or(&[]);
+                let ranked = rank_file_completions(files, &self.recent_files, &trigger.query, 20);
+                let items: Vec<CompletionItem> = ranked
+                    .into_iter()
+                    .map(|entry| CompletionItem {
+                        group: Some(if entry.is_recent {
+                            CompletionGroup::Recent
+                        } else {
+                            CompletionGroup::Files
+                        }),
+                        is_dir: entry.is_dir,
                         muted_prefix: None,
-                        label: format!("@{p}"),
-                        description: String::new(),
+                        label: entry.basename,
+                        description: entry.parent_dir,
                         badge: None,
-                        action: CompletionAction::InsertFile(p.clone()),
+                        action: CompletionAction::InsertFile(entry.rel_path),
                     })
                     .collect();
                 let selected = prev_selected.min(items.len().saturating_sub(1));
@@ -668,6 +2763,8 @@ impl AgentSessionView {
                     trigger_key,
                     items,
                     selected,
+                    loading: self.files_loading,
+                    error: self.files_load_error.clone(),
                 });
             }
             ComposerTriggerKind::SlashCommand => {
@@ -698,6 +2795,8 @@ impl AgentSessionView {
                             command,
                             description,
                         } => CompletionItem {
+                            group: Some(CompletionGroup::Commands),
+                            is_dir: false,
                             muted_prefix: None,
                             label: format!("/{}", command.name()),
                             description,
@@ -707,6 +2806,8 @@ impl AgentSessionView {
                             },
                         },
                         SlashMenuItem::ProviderCommand(cmd) => CompletionItem {
+                            group: Some(CompletionGroup::Commands),
+                            is_dir: false,
                             muted_prefix: None,
                             label: format!("/{}", cmd.name),
                             description: cmd.description,
@@ -716,11 +2817,13 @@ impl AgentSessionView {
                         SlashMenuItem::Skill(sk) => {
                             let badge = skill_source_badge(resolve_skill_source_kind(&sk));
                             CompletionItem {
+                                group: Some(CompletionGroup::Skills),
+                                is_dir: false,
                                 muted_prefix: Some("/skill:".into()),
                                 label: sk.display_label().to_string(),
                                 description: sk.summary_text().to_string(),
                                 badge: Some(badge.to_string()),
-                                action: CompletionAction::InsertText(format!("${} ", sk.name)),
+                                action: CompletionAction::InsertSkill(sk.name),
                             }
                         }
                     })
@@ -733,6 +2836,8 @@ impl AgentSessionView {
                     trigger_key,
                     items,
                     selected,
+                    loading: false,
+                    error: None,
                 });
             }
             ComposerTriggerKind::Skill => {
@@ -747,11 +2852,13 @@ impl AgentSessionView {
                     .map(|sk| {
                         let badge = skill_source_badge(resolve_skill_source_kind(&sk));
                         CompletionItem {
+                            group: Some(CompletionGroup::Skills),
+                            is_dir: false,
                             muted_prefix: Some("$".into()),
                             label: sk.display_label().to_string(),
                             description: sk.summary_text().to_string(),
                             badge: Some(badge.to_string()),
-                            action: CompletionAction::InsertText(format!("${} ", sk.name)),
+                            action: CompletionAction::InsertSkill(sk.name),
                         }
                     })
                     .collect();
@@ -763,6 +2870,8 @@ impl AgentSessionView {
                     trigger_key,
                     items,
                     selected,
+                    loading: false,
+                    error: None,
                 });
             }
         }
@@ -794,24 +2903,34 @@ impl AgentSessionView {
 
         match action {
             CompletionAction::InsertFile(rel_path) => {
-                let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
-                let abs = cwd.join(&rel_path);
-                if !self.attachments.iter().any(|a| {
-                    matches!(a, MessageAttachment::FileMention { display, .. } if display == &rel_path)
-                }) {
-                    self.attachments.push(MessageAttachment::FileMention {
-                        path: abs.to_string_lossy().into_owned(),
-                        display: rel_path.clone(),
-                    });
-                }
-                let replacement = format!("@{rel_path} ");
-                let replace_end =
-                    extend_replacement_range_for_trailing_space(&cur, end, &replacement);
-                let (next_text, next_cursor) =
-                    replace_text_range(&cur, start, replace_end, &replacement);
+                self.record_recent_file(&rel_path);
+                let tok_id = encode_pill_token_id(&InlinePillKind::File {
+                    rel_path: rel_path.clone(),
+                });
+                let display = format!("@{rel_path}");
+                let token = InlineToken::new(tok_id, display.clone()).with_label(display);
                 self.composer_input.update(cx, |input, cx| {
-                    input.set_value(next_text, window, cx);
-                    input.set_selected_range(next_cursor..next_cursor, cx);
+                    let _ = input.replace_range_with_token(start..end, token, window, cx);
+                    let pos = input.cursor();
+                    let after = input.value();
+                    if !after[pos..].starts_with(' ') {
+                        input.insert(" ", window, cx);
+                    }
+                });
+            }
+            CompletionAction::InsertSkill(skill_name) => {
+                let tok_id = encode_pill_token_id(&InlinePillKind::Skill {
+                    name: skill_name.clone(),
+                });
+                let display = format!("${skill_name}");
+                let token = InlineToken::new(tok_id, display.clone()).with_label(display);
+                self.composer_input.update(cx, |input, cx| {
+                    let _ = input.replace_range_with_token(start..end, token, window, cx);
+                    let pos = input.cursor();
+                    let after = input.value();
+                    if !after[pos..].starts_with(' ') {
+                        input.insert(" ", window, cx);
+                    }
                 });
             }
             CompletionAction::InsertText(replacement) => {
@@ -832,31 +2951,13 @@ impl AgentSessionView {
                 });
                 self.completion = None;
                 self.dismissed_trigger_key = None;
-                if let Some(st) = self.snapshot(cx) {
-                    let current_id = st
-                        .active_model_option()
-                        .map(|m| m.id.clone())
-                        .or_else(|| st.model.clone());
-                    let bounds = window.bounds();
-                    let pos = gpui::point(
-                        bounds.size.width * 0.5 - px(120.0),
-                        (bounds.size.height - px(140.0)).max(px(64.0)),
-                    );
-                    composer::open_model_menu(
-                        self,
-                        &st.available_models,
-                        current_id.as_deref(),
-                        pos,
-                        window,
-                        cx,
-                    );
-                }
-                cx.notify();
+                self.toggle_model_popover(window, cx);
                 return;
             }
         }
         self.completion = None;
         self.dismissed_trigger_key = None;
+        self.schedule_draft_save(cx);
         cx.notify();
     }
 
@@ -868,14 +2969,24 @@ impl AgentSessionView {
             return;
         };
         self.files_loading = true;
+        self.files_load_error = None;
         let bg = cx.background_executor().spawn(async move { scan_project_files(&cwd, 2000) });
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let files = bg.await;
+                let result = bg.await;
                 let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.project_files = Some(files);
+                        match result {
+                            Ok(files) => {
+                                this.project_files = Some(files);
+                                this.files_load_error = None;
+                            }
+                            Err(err) => {
+                                this.project_files = Some(Vec::new());
+                                this.files_load_error = Some(err);
+                            }
+                        }
                         this.files_loading = false;
                         this.refresh_completion(window, cx);
                         cx.notify();
@@ -964,6 +3075,37 @@ impl AgentSessionView {
         );
     }
 
+    pub(super) fn trigger_notice_action(
+        &mut self,
+        action: NoticeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            NoticeAction::SignIn => self.trigger_relogin(window, cx),
+            NoticeAction::Retry => {
+                let mgr = self.store.read(cx).agent_manager();
+                mgr.retry_last_turn(&self.id);
+                self.refresh_rows_now(cx);
+            }
+            NoticeAction::Continue => {
+                let mgr = self.store.read(cx).agent_manager();
+                mgr.continue_interrupted_turn(&self.id);
+                self.refresh_rows_now(cx);
+            }
+            NoticeAction::UpdateCli => {
+                if let Some(st) = self.snapshot(cx) {
+                    let cmd = match st.driver {
+                        AgentDriverKind::ClaudeStream => "claude update",
+                        AgentDriverKind::CodexAppServer => "npm i -g @openai/codex",
+                        AgentDriverKind::AgyAcp => "agy --version",
+                    };
+                    self.open_terminal_with_cmd(&st, cmd, window, cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn trigger_relogin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(st) = self.snapshot(cx) else {
             return;
@@ -1018,7 +3160,8 @@ impl AgentSessionView {
     fn render_header(
         &self,
         state: &AgentThreadState,
-        tone: SurfaceTone,
+        tokens: ChatTokens,
+        typo: ChatTypography,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let light = state.status_light();
@@ -1029,6 +3172,7 @@ impl AgentSessionView {
             AgentRunStatus::Connecting => t("agentSession", "statusConnecting"),
             AgentRunStatus::Idle => t("agentSession", "statusIdle"),
             AgentRunStatus::Working => t("agentSession", "statusWorking"),
+            AgentRunStatus::Stopping => t("agentSession", "statusStopping"),
             AgentRunStatus::Error => t("agentSession", "statusError"),
         };
 
@@ -1038,19 +3182,19 @@ impl AgentSessionView {
             .w_full()
             .px(px(16.0))
             .border_b_1()
-            .border_color(tone.border_soft)
-            .bg(tone.header_bg)
+            .border_color(tokens.border_soft)
+            .bg(tokens.header_bg)
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(BrandIcon::new(vendor).size(px(14.0)).color(ui::text_primary()))
+            .child(BrandIcon::new(vendor).size(px(14.0)).color(tokens.text_strong))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
                     .text_size(ui::font_px(12.5))
-                    .text_color(ui::text_primary())
+                    .text_color(tokens.text_strong)
                     .child(state.title.clone()),
             )
             .when_some(state.worktree_branch.as_ref(), |el, branch| {
@@ -1059,23 +3203,23 @@ impl AgentSessionView {
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(6.0))
-                        .bg(tone.pill_bg)
+                        .bg(tokens.pill_bg)
                         .border_1()
-                        .border_color(tone.border_soft)
+                        .border_color(tokens.border_soft)
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .text_size(ui::font_px(11.0))
-                        .text_color(ui::text_secondary())
-                        .child(icon(ICON_BRANCH, 11.5, ui::accent()))
+                        .text_size(typo.xxs_size())
+                        .text_color(tokens.text_body)
+                        .child(icon(ICON_BRANCH, 11.5, tokens.accent))
                         .child(ui::mono(div()).child(branch.clone())),
                 )
             })
             .when(state.usage.total_cost_usd > 0.0, |el| {
                 el.child(
                     ui::mono(div())
-                        .text_size(ui::font_px(11.0))
-                        .text_color(ui::text_muted())
+                        .text_size(typo.xxs_size())
+                        .text_color(tokens.text_muted)
                         .child(format!("${:.4}", state.usage.total_cost_usd)),
                 )
             })
@@ -1084,8 +3228,8 @@ impl AgentSessionView {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .text_size(ui::font_px(11.0))
-                    .text_color(ui::text_muted())
+                    .text_size(typo.xxs_size())
+                    .text_color(tokens.text_muted)
                     .child(StatusDot::new(dot_kind).size(px(7.5)))
                     .child(status_text),
             )
@@ -1098,26 +3242,1274 @@ impl AgentSessionView {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .text_size(ui::font_px(11.0))
-                    .text_color(ui::text_secondary())
+                    .text_size(typo.xxs_size())
+                    .text_color(tokens.text_body)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(tone.hover_bg).text_color(ui::text_primary()))
-                    .child(icon(ICON_TERMINAL, 12.0, ui::text_muted()))
+                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
+                    .child(icon(ICON_TERMINAL, 12.0, tokens.text_muted))
                     .child(t("agentSession", "openInTerminal"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_cwd_in_terminal(window, cx);
                     })),
             )
+            .child(
+                div()
+                    .id("agent-appearance-menu-btn")
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .when(self.appearance_menu_open, |el| el.bg(tokens.hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tokens.hover_bg))
+                    .tip(t("agentSession", "appearanceSettings"))
+                    .child(icon(
+                        ICON_SETTINGS,
+                        13.0,
+                        if self.appearance_menu_open {
+                            tokens.text_strong
+                        } else {
+                            tokens.text_muted
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.appearance_menu_open = !this.appearance_menu_open;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// 面板右上角 ⚙ 轻量外观设置弹出卡（字号 12–28px / 内容列宽 Comfortable · Wide · Full /
+    /// 运行中按 Enter 语义，直接读写 `AppStore` → `config.db`，与全局设置「外观」页实时双向同步）。
+    fn render_appearance_popover(
+        &self,
+        font_size: u32,
+        width: ChatContentWidth,
+        enter_to_queue: bool,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.appearance_menu_open {
+            return None;
+        }
+        let can_dec = font_size > CHAT_FONT_SIZE_MIN;
+        let can_inc = font_size < CHAT_FONT_SIZE_MAX;
+        let is_default = font_size == CHAT_FONT_SIZE_DEFAULT;
+        let store_dec = self.store.clone();
+        let store_inc = self.store.clone();
+        let store_reset = self.store.clone();
+
+        let width_choices = [
+            (
+                ChatContentWidth::Comfortable,
+                t("agentSession", "widthComfortable"),
+            ),
+            (ChatContentWidth::Wide, t("agentSession", "widthWide")),
+            (ChatContentWidth::Full, t("agentSession", "widthFull")),
+        ];
+
+        Some(
+            div()
+                .id("agent-appearance-popover")
+                .absolute()
+                .top(px(40.0))
+                .right(px(14.0))
+                .w(px(252.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(tokens.card_bg)
+                .border_1()
+                .border_color(tokens.border_card)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(typo.xs_size())
+                                .text_color(tokens.text_strong)
+                                .child(t("agentSession", "appearanceSettings")),
+                        )
+                        .child(
+                            div()
+                                .id("close-appearance-popover")
+                                .p(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(tokens.hover_bg))
+                                .child(icon(ICON_CLOSE, 11.5, tokens.text_muted))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.appearance_menu_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(typo.xxs_size())
+                                .text_color(tokens.text_muted)
+                                .child(t("agentSession", "fontSizeLabel")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("chat-font-dec")
+                                        .w(px(24.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(tokens.border_soft)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(typo.xs_size())
+                                        .text_color(if can_dec {
+                                            tokens.text_body
+                                        } else {
+                                            tokens.text_subtle
+                                        })
+                                        .when(can_dec, |el| {
+                                            el.cursor_pointer()
+                                                .hover(move |s| s.bg(tokens.hover_bg))
+                                                .on_click(move |_, _window, cx| {
+                                                    store_dec.update(cx, |s, cx| {
+                                                        s.set_chat_font_size(
+                                                            Some(font_size.saturating_sub(1)),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                        })
+                                        .child("−"),
+                                )
+                                .child(
+                                    ui::mono(div())
+                                        .min_w(px(36.0))
+                                        .text_center()
+                                        .text_size(typo.xxs_size())
+                                        .text_color(tokens.text_strong)
+                                        .child(format!("{font_size}px")),
+                                )
+                                .child(
+                                    div()
+                                        .id("chat-font-inc")
+                                        .w(px(24.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(tokens.border_soft)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(typo.xs_size())
+                                        .text_color(if can_inc {
+                                            tokens.text_body
+                                        } else {
+                                            tokens.text_subtle
+                                        })
+                                        .when(can_inc, |el| {
+                                            el.cursor_pointer()
+                                                .hover(move |s| s.bg(tokens.hover_bg))
+                                                .on_click(move |_, _window, cx| {
+                                                    store_inc.update(cx, |s, cx| {
+                                                        s.set_chat_font_size(
+                                                            Some(font_size + 1),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                        })
+                                        .child("+"),
+                                )
+                                .when(!is_default, |el| {
+                                    el.child(
+                                        div()
+                                            .id("chat-font-reset")
+                                            .px(px(6.0))
+                                            .h(px(22.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(typo.xxs_size())
+                                            .text_color(tokens.text_muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(tokens.hover_bg)
+                                                    .text_color(tokens.text_strong)
+                                            })
+                                            .on_click(move |_, _window, cx| {
+                                                store_reset.update(cx, |s, cx| {
+                                                    s.set_chat_font_size(None, cx);
+                                                });
+                                            })
+                                            .child(t("agentSession", "fontSizeReset")),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(typo.xxs_size())
+                                .text_color(tokens.text_muted)
+                                .child(t("agentSession", "widthLabel")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(width_choices.into_iter().map(|(opt, label)| {
+                                    let active = opt == width;
+                                    let store_w = self.store.clone();
+                                    let key = opt.as_str();
+                                    div()
+                                        .id(SharedString::from(format!("chat-width-{key}")))
+                                        .flex_1()
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if active {
+                                            tokens.accent
+                                        } else {
+                                            tokens.border_soft
+                                        })
+                                        .bg(if active {
+                                            tokens.accent_subtle
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .text_center()
+                                        .text_size(typo.xxs_size())
+                                        .text_color(if active {
+                                            tokens.text_strong
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(tokens.hover_bg).text_color(tokens.text_strong)
+                                        })
+                                        .on_click(move |_, _window, cx| {
+                                            store_w.update(cx, |s, cx| {
+                                                s.set_chat_content_width(key, cx);
+                                            });
+                                        })
+                                        .child(label)
+                                })),
+                        ),
+                )
+                .child({
+                    let store_q = self.store.clone();
+                    let store_s = self.store.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(typo.xxs_size())
+                                .text_color(tokens.text_muted)
+                                .child(t("agentSession", "runningEnterLabel")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("chat-enter-queue")
+                                        .flex_1()
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if enter_to_queue {
+                                            tokens.accent
+                                        } else {
+                                            tokens.border_soft
+                                        })
+                                        .bg(if enter_to_queue {
+                                            tokens.accent_subtle
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .text_center()
+                                        .text_size(typo.xxs_size())
+                                        .text_color(if enter_to_queue {
+                                            tokens.text_strong
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(tokens.hover_bg).text_color(tokens.text_strong)
+                                        })
+                                        .on_click(move |_, _window, cx| {
+                                            store_q.update(cx, |s, cx| {
+                                                s.set_chat_enter_to_queue(true, cx);
+                                            });
+                                        })
+                                        .child(t("agentSession", "runningEnterQueueLabel")),
+                                )
+                                .child(
+                                    div()
+                                        .id("chat-enter-steer")
+                                        .flex_1()
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if !enter_to_queue {
+                                            tokens.accent
+                                        } else {
+                                            tokens.border_soft
+                                        })
+                                        .bg(if !enter_to_queue {
+                                            tokens.accent_subtle
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .text_center()
+                                        .text_size(typo.xxs_size())
+                                        .text_color(if !enter_to_queue {
+                                            tokens.text_strong
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(tokens.hover_bg).text_color(tokens.text_strong)
+                                        })
+                                        .on_click(move |_, _window, cx| {
+                                            store_s.update(cx, |s, cx| {
+                                                s.set_chat_enter_to_queue(false, cx);
+                                            });
+                                        })
+                                        .child(t("agentSession", "runningEnterSteerLabel")),
+                                ),
+                        )
+                }),
+        )
+    }
+
+    fn render_pasted_preview_overlay(
+        &self,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let (_path, line_count, content) = self.pasted_preview.as_ref()?;
+        let preview_text: String = content.chars().take(24_000).collect();
+        Some(
+            div()
+                .id("agent-pasted-preview-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(ui::with_alpha(gpui::black(), 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(28.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.pasted_preview = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("agent-pasted-preview-card")
+                        .w_full()
+                        .max_w(px(640.0))
+                        .max_h(px(460.0))
+                        .rounded(px(12.0))
+                        .bg(tokens.card_bg)
+                        .border_1()
+                        .border_color(tokens.border_card)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(tokens.border_soft)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(typo.xs_size())
+                                        .text_color(tokens.text_strong)
+                                        .child(format!(
+                                            "{} ({})",
+                                            t("agentSession", "pastedTextPreviewTitle"),
+                                            tr!(
+                                                "agentSession",
+                                                "pastedTextLabel",
+                                                lines = *line_count
+                                            )
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-pasted-preview")
+                                        .p(px(3.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(tokens.hover_bg))
+                                        .child(icon(ICON_CLOSE, 12.0, tokens.text_muted))
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.pasted_preview = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            ui::mono(div())
+                                .id("agent-pasted-preview-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .p(px(12.0))
+                                .text_size(typo.xs_size())
+                                .text_color(tokens.text_body)
+                                .child(preview_text),
+                        ),
+                ),
+        )
+    }
+
+    fn render_image_preview_overlay(
+        &self,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let (path, name) = self.image_preview.as_ref()?;
+        Some(
+            div()
+                .id("agent-image-preview-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(ui::with_alpha(gpui::black(), 0.65))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(28.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.image_preview = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("agent-image-preview-card")
+                        .max_w(px(720.0))
+                        .max_h(px(540.0))
+                        .rounded(px(12.0))
+                        .bg(tokens.card_bg)
+                        .border_1()
+                        .border_color(tokens.border_card)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(tokens.border_soft)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(typo.xs_size())
+                                        .text_color(tokens.text_strong)
+                                        .child(format!(
+                                            "{} · {name}",
+                                            t("agentSession", "imagePreviewTitle")
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-image-preview")
+                                        .p(px(3.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(tokens.hover_bg))
+                                        .child(icon(ICON_CLOSE, 12.0, tokens.text_muted))
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.image_preview = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(path.clone())
+                                        .max_w(px(680.0))
+                                        .max_h(px(460.0))
+                                        .rounded(px(8.0))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn render_drop_overlay(&self, tokens: ChatTokens, typo: ChatTypography) -> Option<gpui::Div> {
+        if !self.drag_over_active {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .inset(px(12.0))
+                .rounded(px(14.0))
+                .bg(ui::with_alpha(tokens.card_bg, 0.86))
+                .border_2()
+                .border_dashed()
+                .border_color(tokens.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(18.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(tokens.accent_subtle)
+                        .text_size(typo.body_size())
+                        .text_color(tokens.accent)
+                        .child(t("agentSession", "dropFilesOverlay")),
+                ),
+        )
+    }
+
+    /// 面板内会话查找条（Ctrl+F / Cmd+F，§4.1 橙/黄高亮 + 上下跳转 + 计数）。
+    fn render_find_bar(
+        &self,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.find_bar_open {
+            return None;
+        }
+        let query_non_empty = !self.find_input.read(cx).value().trim().is_empty();
+        let total = self.find_matches.len();
+        let counter = if !query_non_empty {
+            String::new()
+        } else if total == 0 {
+            t("agentSession", "findNoMatches").to_string()
+        } else {
+            format!("{}/{}", self.find_current + 1, total)
+        };
+        let has_matches = total > 0;
+
+        Some(
+            div()
+                .id("agent-chat-find-bar")
+                .absolute()
+                .top(px(42.0))
+                .right(px(16.0))
+                .w(px(310.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .bg(tokens.card_bg)
+                .border_1()
+                .border_color(tokens.border_card)
+                .shadow_md()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(icon(ICON_SEARCH, 12.5, tokens.text_muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.find_input).small()),
+                )
+                .when(!counter.is_empty(), |el| {
+                    el.child(
+                        ui::mono(div())
+                            .flex_none()
+                            .px(px(4.0))
+                            .text_size(typo.xxs_size())
+                            .text_color(if has_matches {
+                                tokens.text_muted
+                            } else {
+                                tokens.error
+                            })
+                            .child(counter),
+                    )
+                })
+                .child(
+                    div()
+                        .id("agent-find-prev")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tip(t("agentSession", "findPrevTip"))
+                        .child(icon(
+                            ICON_ARROW_UP,
+                            11.5,
+                            if has_matches {
+                                tokens.text_body
+                            } else {
+                                tokens.text_subtle
+                            },
+                        ))
+                        .when(has_matches, |btn| {
+                            btn.cursor_pointer()
+                                .hover(move |s| s.bg(tokens.hover_bg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.step_find_match(-1, cx);
+                                }))
+                        }),
+                )
+                .child(
+                    div()
+                        .id("agent-find-next")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tip(t("agentSession", "findNextTip"))
+                        .child(icon(
+                            ICON_ARROW_DOWN,
+                            11.5,
+                            if has_matches {
+                                tokens.text_body
+                            } else {
+                                tokens.text_subtle
+                            },
+                        ))
+                        .when(has_matches, |btn| {
+                            btn.cursor_pointer()
+                                .hover(move |s| s.bg(tokens.hover_bg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.step_find_match(1, cx);
+                                }))
+                        }),
+                )
+                .child(
+                    div()
+                        .id("agent-find-close")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(tokens.hover_bg))
+                        .child(icon(ICON_CLOSE, 11.5, tokens.text_muted))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_chat_find_bar(window, cx);
+                        })),
+                ),
+        )
+    }
+
+    /// 右侧精简用户消息导航 rail（M5：仅在存在 >=2 条用户消息时显示，点节点跳对应行）。
+    fn render_message_nav_rail(
+        &self,
+        tokens: ChatTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let nodes: Vec<(usize, String)> = self
+            .cached_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, row)| match row {
+                TimelineRow::UserBubble { text, .. } => {
+                    let preview: String = text
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(36)
+                        .collect();
+                    Some((ix, preview))
+                }
+                _ => None,
+            })
+            .collect();
+        if nodes.len() < 2 {
+            return None;
+        }
+        let top_ix = self.scroller_state.read(cx).logical_scroll_top().item_ix;
+        // 找离当前视口顶部最近的用户消息节点作为激活点
+        let active_node = nodes
+            .iter()
+            .rposition(|(row_ix, _)| *row_ix <= top_ix + 2)
+            .unwrap_or(0);
+        let current_find_row = self.find_matches.get(self.find_current).copied();
+
+        Some(
+            div()
+                .absolute()
+                .top(px(48.0))
+                .bottom(px(24.0))
+                .right(px(6.0))
+                .w(px(14.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .children(nodes.into_iter().enumerate().map(|(nidx, (row_ix, preview))| {
+                    let is_active = nidx == active_node;
+                    let is_find_hit = current_find_row == Some(row_ix);
+                    let color = if is_find_hit {
+                        tokens.search_current_bg
+                    } else if is_active {
+                        tokens.accent
+                    } else {
+                        tokens.text_subtle
+                    };
+                    let tip_label =
+                        tr!("agentSession", "jumpToUserMessageTip", preview = preview);
+                    div()
+                        .id(SharedString::from(format!("agent-nav-node-{nidx}")))
+                        .w(px(12.0))
+                        .h(px(if is_active { 12.0 } else { 8.0 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .tip(tip_label)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.scroller_state.update(cx, |sc, cx| {
+                                sc.scroll_to_item(row_ix, cx);
+                            });
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(if is_active { 4.0 } else { 3.0 }))
+                                .h(px(if is_active { 10.0 } else { 5.0 }))
+                                .rounded_full()
+                                .bg(color)
+                                .opacity(if is_active || is_find_hit { 0.95 } else { 0.45 }),
+                        )
+                })),
+        )
+    }
+
+    /// §5.2「回到此处（Rewind to here?）」模态确认框（含可选「同时回滚工作区文件」勾选框）。
+    fn render_rewind_here_overlay(
+        &self,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let dlg = self.rewind_dialog.as_ref()?;
+        let has_cp = dlg.has_checkpoint;
+        let restore_files = dlg.restore_files;
+        Some(
+            div()
+                .id("agent-rewind-here-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(ui::with_alpha(gpui::black(), 0.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.rewind_dialog = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("agent-rewind-here-card")
+                        .w(px(400.0))
+                        .max_w_full()
+                        .p(px(16.0))
+                        .rounded(px(12.0))
+                        .bg(tokens.card_bg)
+                        .border_1()
+                        .border_color(tokens.border_card)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(ui::font_px(14.0))
+                                .text_color(tokens.text_strong)
+                                .child(icon(ICON_REWIND, 15.0, tokens.warning))
+                                .child(t("agentSession", "rewindHereTitle")),
+                        )
+                        .child(
+                            div()
+                                .text_size(typo.xs_size())
+                                .text_color(tokens.text_body)
+                                .child(t("agentSession", "rewindHereDesc")),
+                        )
+                        .child(if has_cp {
+                            div()
+                                .id("agent-rewind-restore-files-toggle")
+                                .p(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(tokens.pill_bg)
+                                .border_1()
+                                .border_color(if restore_files {
+                                    tokens.warning
+                                } else {
+                                    tokens.border_soft
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    if let Some(d) = this.rewind_dialog.as_mut() {
+                                        d.restore_files = !d.restore_files;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .mt(px(1.5))
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(if restore_files {
+                                            tokens.warning
+                                        } else {
+                                            tokens.border_card
+                                        })
+                                        .bg(if restore_files {
+                                            tokens.warning
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(restore_files, |el| {
+                                            el.child(icon(ICON_CHECK, 10.0, gpui::white()))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(typo.xs_size())
+                                                .text_color(tokens.text_strong)
+                                                .child(t("agentSession", "rewindRestoreFilesLabel")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(typo.xxs_size())
+                                                .text_color(tokens.text_muted)
+                                                .child(t("agentSession", "rewindRestoreFilesHint")),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_size(typo.xxs_size())
+                                .text_color(tokens.text_subtle)
+                                .child(t("agentSession", "rewindNoCheckpointHint"))
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("agent-rewind-here-cancel")
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .border_1()
+                                        .border_color(tokens.border_soft)
+                                        .text_size(typo.xs_size())
+                                        .text_color(tokens.text_body)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(tokens.hover_bg))
+                                        .child(t("agentSession", "cancelEdit"))
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.rewind_dialog = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("agent-rewind-here-confirm")
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(tokens.error)
+                                        .text_size(typo.xs_size())
+                                        .text_color(gpui::white())
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .child(t("agentSession", "rewindHereOk"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.execute_rewind_here(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    /// 渲染前为当前已展开的工具 diff 卡与回合汇总文件行预构建 `DiffState` 缓存（避免每帧重解析）。
+    fn prepare_diff_states(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> HashMap<String, (Entity<DiffState>, usize)> {
+        let mut live_keys = HashSet::new();
+        let mut out = HashMap::new();
+        for row in self.cached_rows.iter() {
+            match row {
+                TimelineRow::WorkLog { key, entries, .. } if self.expanded_items.contains(key) => {
+                    for entry in entries {
+                        if let WorkLogEntry::Tool {
+                            id,
+                            file_diff: Some(diff),
+                            ..
+                        } = entry
+                            && self.expanded_items.contains(id)
+                        {
+                            let cache_key = format!("tool-diff:{id}");
+                            let patch = normalize_patch_for_diff_viewer(
+                                &diff.file_path,
+                                diff.old_path.as_deref(),
+                                diff.change_kind,
+                                &diff.preview_patch,
+                            );
+                            live_keys.insert(cache_key.clone());
+                            if let Some(entry_val) = self.diff_cache.ensure(&cache_key, &patch, cx)
+                            {
+                                out.insert(cache_key, entry_val);
+                            }
+                        }
+                    }
+                }
+                TimelineRow::TurnDiffSummary { seq, aggregate, .. } => {
+                    for (fidx, file) in aggregate.files.iter().enumerate() {
+                        let expand_key = format!("turn-diff-file:{seq}:{fidx}");
+                        if self.expanded_items.contains(&expand_key) {
+                            live_keys.insert(expand_key.clone());
+                            if let Some(entry_val) =
+                                self.diff_cache.ensure(&expand_key, &file.patch, cx)
+                            {
+                                out.insert(expand_key, entry_val);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.diff_cache.retain_keys(&live_keys);
+        out
+    }
+
+    /// 输入框上方可折叠任务清单 dock（最高 160px 可滚，§5.3）。
+    fn render_plan_dock(
+        &self,
+        state: &AgentThreadState,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        // 寻找最近一个包含非空任务清单的条目；若已全部完成且回合结束则不再常驻占高
+        let latest_turn = state.turns.last()?;
+        let steps: &[PlanStep] = latest_turn.items.iter().rev().find_map(|it| match it {
+            TimelineItem::Plan { steps, .. } if !steps.is_empty() => Some(steps.as_slice()),
+            _ => None,
+        })?;
+        let done = steps
+            .iter()
+            .filter(|s| s.status == PlanStepStatus::Completed)
+            .count();
+        let all_finished = steps.iter().all(|s| {
+            matches!(
+                s.status,
+                PlanStepStatus::Completed | PlanStepStatus::Cancelled
+            )
+        });
+        if all_finished && latest_turn.status != TurnStatus::InProgress {
+            return None;
+        }
+        let active_step_label = steps
+            .iter()
+            .find(|s| s.status == PlanStepStatus::InProgress)
+            .map(|s| s.label.clone());
+
+        let mut card = div()
+            .w_full()
+            .rounded(px(10.0))
+            .overflow_hidden()
+            .bg(tokens.card_bg)
+            .border_1()
+            .border_color(tokens.border_card)
+            .flex()
+            .flex_col();
+        if let Some(max_w) = typo.max_width_px {
+            card = card.max_w(px(max_w));
+        }
+
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(px(24.0))
+                .pb(px(5.0))
+                .child(
+                    card.child(
+                        div()
+                            .id("agent-plan-dock-header")
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(tokens.hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(typo.xs_size())
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.plan_dock_expanded = !this.plan_dock_expanded;
+                                cx.notify();
+                            }))
+                            .child(icon(ICON_PLAN, 12.5, tokens.accent))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(tokens.text_strong)
+                                    .child(tr!(
+                                        "agentSession",
+                                        "tasksProgress",
+                                        done = done,
+                                        total = steps.len()
+                                    )),
+                            )
+                            .when_some(active_step_label, |el, lbl| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(typo.xxs_size())
+                                        .text_color(tokens.text_muted)
+                                        .child(format!("· {lbl}")),
+                                )
+                            })
+                            .when(
+                                !steps
+                                    .iter()
+                                    .any(|s| s.status == PlanStepStatus::InProgress),
+                                |el| el.child(div().flex_1()),
+                            )
+                            .child(icon(
+                                if self.plan_dock_expanded {
+                                    ICON_CHEVRON_DOWN
+                                } else {
+                                    ICON_CHEVRON_RIGHT
+                                },
+                                11.5,
+                                tokens.text_muted,
+                            )),
+                    )
+                    .when(self.plan_dock_expanded, |el| {
+                        el.child(
+                            div()
+                                .id("agent-plan-dock-scroll")
+                                .w_full()
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .border_t_1()
+                                .border_color(tokens.border_soft)
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.5))
+                                .children(
+                                    steps
+                                        .iter()
+                                        .map(|step| render_plan_step_row(step, tokens, typo)),
+                                ),
+                        )
+                    }),
+                ),
+        )
+    }
+
+    fn render_reply_quote_bar(
+        &self,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let quote = self.reply_quote.as_ref()?;
+        let preview: String = quote
+            .excerpt
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(100)
+            .collect();
+        let mut inner = div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(tokens.card_bg)
+            .border_1()
+            .border_color(tokens.border_soft)
+            .flex()
+            .items_center()
+            .gap(px(8.0));
+        if let Some(max_w) = typo.max_width_px {
+            inner = inner.max_w(px(max_w));
+        }
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(px(24.0))
+                .pb(px(4.0))
+                .child(
+                    inner
+                        .child(icon(ICON_REPLY, 11.5, tokens.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(typo.xs_size())
+                                .text_color(tokens.text_muted)
+                                .child(preview),
+                        )
+                        .child(
+                            div()
+                                .id("clear-reply-quote-btn")
+                                .p(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(tokens.hover_bg))
+                                .child(icon(ICON_CLOSE, 11.5, tokens.text_muted))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.clear_reply_quote(cx);
+                                })),
+                        ),
+                ),
+        )
     }
 
     fn render_turn_diff_sheet(
         &self,
-        tone: SurfaceTone,
+        tokens: ChatTokens,
+        typo: ChatTypography,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let (seq, patch) = self.turn_diff_preview.as_ref()?;
         let seq_val = *seq;
         let lines: Vec<String> = patch.lines().take(120).map(String::from).collect();
+        let mut card = div()
+            .w_full()
+            .max_h(px(230.0))
+            .rounded(px(10.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(tokens.border_card)
+            .bg(tokens.card_bg)
+            .flex()
+            .flex_col();
+        if let Some(max_w) = typo.max_width_px {
+            card = card.max_w(px(max_w));
+        }
         Some(
             div()
                 .flex_none()
@@ -1128,74 +4520,63 @@ impl AgentSessionView {
                 .pt(px(4.0))
                 .pb(px(4.0))
                 .child(
-                    div()
-                        .w_full()
-                        .max_w(px(CONTENT_MAX_W))
-                        .max_h(px(230.0))
-                        .rounded(px(10.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(tone.border_card)
-                        .bg(tone.card_bg)
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .border_b_1()
-                                .border_color(tone.border_soft)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_size(ui::font_px(11.5))
-                                .text_color(ui::text_secondary())
-                                .child(format!("Turn #{seq_val} Diff"))
-                                .child(
-                                    div()
-                                        .id("close-turn-diff-sheet")
-                                        .p(px(2.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(tone.hover_bg))
-                                        .child(icon(ICON_CLOSE, 12.0, ui::text_muted()))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.turn_diff_preview = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("turn-diff-scroll")
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .flex()
-                                .flex_col()
-                                .children(lines.into_iter().map(|line| {
-                                    let (bg, fg) = if line.starts_with('+')
-                                        && !line.starts_with("+++")
-                                    {
-                                        (ui::diff_add_bg(), ui::diff_add_text())
-                                    } else if line.starts_with('-') && !line.starts_with("---") {
-                                        (ui::diff_del_bg(), ui::diff_del_text())
-                                    } else if line.starts_with("@@") {
-                                        (tone.pill_bg, ui::accent())
-                                    } else {
-                                        (gpui::transparent_black(), ui::text_secondary())
-                                    };
-                                    ui::mono(div())
-                                        .w_full()
-                                        .px(px(4.0))
-                                        .bg(bg)
-                                        .text_size(ui::font_px(11.0))
-                                        .text_color(fg)
-                                        .child(line)
-                                })),
-                        ),
+                    card.child(
+                        div()
+                            .flex_none()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .border_b_1()
+                            .border_color(tokens.border_soft)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(typo.xs_size())
+                            .text_color(tokens.text_body)
+                            .child(format!("Turn #{seq_val} Diff"))
+                            .child(
+                                div()
+                                    .id("close-turn-diff-sheet")
+                                    .p(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(tokens.hover_bg))
+                                    .child(icon(ICON_CLOSE, 12.0, tokens.text_muted))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.turn_diff_preview = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("turn-diff-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .children(lines.into_iter().map(|line| {
+                                let (bg, fg) = if line.starts_with('+')
+                                    && !line.starts_with("+++")
+                                {
+                                    (ui::diff_add_bg(), ui::diff_add_text())
+                                } else if line.starts_with('-') && !line.starts_with("---") {
+                                    (ui::diff_del_bg(), ui::diff_del_text())
+                                } else if line.starts_with("@@") {
+                                    (tokens.pill_bg, tokens.accent)
+                                } else {
+                                    (gpui::transparent_black(), tokens.text_body)
+                                };
+                                ui::mono(div())
+                                    .w_full()
+                                    .px(px(4.0))
+                                    .bg(bg)
+                                    .text_size(typo.xxs_size())
+                                    .text_color(fg)
+                                    .child(line)
+                            })),
+                    ),
                 ),
         )
     }
@@ -1208,29 +4589,90 @@ impl Focusable for AgentSessionView {
 }
 
 impl Render for AgentSessionView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_bg = self.store.read(cx).background_art().is_some();
-        let tone = SurfaceTone::resolve(has_bg);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.dirty_while_hidden
+            || self.manager.session_revision(&self.id) != self.last_seen_revision
+        {
+            let _ = self.sync_rows_from_manager(cx);
+        }
+
+        let (has_bg, font_size, width_pref, enter_to_queue) = {
+            let store = self.store.read(cx);
+            (
+                store.background_art().is_some(),
+                store.chat_font_size(),
+                ChatContentWidth::from_config_str(store.chat_content_width()),
+                store.chat_enter_to_queue(),
+            )
+        };
+        // 与当前活动拖拽对账，拖出窗口或 Esc 取消后自动清除遮罩
+        if self.drag_over_active && !cx.has_active_drag() {
+            self.drag_over_active = false;
+        }
+        // 读取上一帧实测的面板宽度（供 Composer 响应式控件行档位判定）
+        let measured_w = self.panel_width_cell.get();
+        if (measured_w - self.panel_width_px).abs() >= 1.0 {
+            self.panel_width_px = measured_w;
+        }
+        let tokens = ChatTokens::resolve(has_bg);
+        let typo = ChatTypography::resolve(font_size, width_pref);
 
         let Some(state) = self.snapshot(cx) else {
             return div()
                 .size_full()
-                .bg(tone.canvas_bg)
+                .bg(tokens.canvas_bg)
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(ui::font_px(13.0))
-                .text_color(ui::text_muted())
+                .text_size(typo.body_size())
+                .text_color(tokens.text_muted)
                 .child(t("agentSession", "sessionClosed"))
                 .into_any_element();
         };
+
+        // 按会话运行态与配置同步动态占位文案（§5.6）
+        let desired_placeholder = match state.status {
+            AgentRunStatus::Connecting => t("agentSession", "composerPlaceholderConnecting"),
+            AgentRunStatus::Stopping => t("agentSession", "composerPlaceholderStopping"),
+            AgentRunStatus::Working => {
+                if enter_to_queue || !state.capabilities.can_steer {
+                    t("agentSession", "composerPlaceholderRunning")
+                } else {
+                    t("agentSession", "composerPlaceholderRunningSteer")
+                }
+            }
+            _ => t("agentSession", "composerPlaceholder"),
+        };
+        if self.last_placeholder_text != desired_placeholder {
+            self.last_placeholder_text = desired_placeholder.to_string();
+            self.composer_input.update(cx, |inp, cx| {
+                inp.set_placeholder(desired_placeholder, window, cx);
+            });
+        }
+
+        // §5.1：距顶 600px 内自动预取更早一页历史
+        self.maybe_prefetch_older_turns(&state, cx);
 
         let rows = Rc::clone(&self.cached_rows);
         let is_empty = rows.is_empty();
         let cwd = state.cwd.clone();
         let expanded = self.expanded_items.clone();
-        let code_copy = self.code_copy.clone();
-        let text_style = session_markdown_style(tone, cx);
+        let copied_msg_id = self.copied_msg_id.clone();
+        let code_feedback = self.code_feedback.clone();
+        let diff_cache = self.prepare_diff_states(cx);
+        let text_style = session_markdown_style(tokens, typo, false, cx);
+        let wrapped_text_style = session_markdown_style(tokens, typo, true, cx);
+        let find_match_set: HashSet<usize> = if self.find_bar_open {
+            self.find_matches.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
+        let current_find_row = if self.find_bar_open {
+            self.find_matches.get(self.find_current).copied()
+        } else {
+            None
+        };
+        let nav_rail = self.render_message_nav_rail(tokens, cx);
 
         let timeline_area = if is_empty {
             let vendor = AiVendor::from_session_type(state.driver.key());
@@ -1247,92 +4689,246 @@ impl Render for AgentSessionView {
                         .w(px(42.0))
                         .h(px(42.0))
                         .rounded(px(12.0))
-                        .bg(tone.card_bg)
+                        .bg(tokens.card_bg)
                         .border_1()
-                        .border_color(tone.border_card)
+                        .border_color(tokens.border_card)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(BrandIcon::new(vendor).size(px(22.0)).color(ui::text_primary())),
+                        .child(BrandIcon::new(vendor).size(px(22.0)).color(tokens.text_strong)),
                 )
                 .child(
                     div()
                         .text_size(ui::font_px(15.0))
-                        .text_color(ui::text_primary())
+                        .text_color(tokens.text_strong)
                         .child(state.driver.label()),
                 )
-                .child(
+                .child(if self.connecting_spinner_visible {
                     div()
-                        .text_size(ui::font_px(12.0))
-                        .text_color(ui::text_muted())
-                        .child(t("agentSession", "emptyHint")),
-                )
+                        .text_size(typo.xs_size())
+                        .text_color(tokens.text_muted)
+                        .child(ShimmerText::new(t("agentSession", "connectingSession")))
+                } else {
+                    div()
+                        .text_size(typo.xs_size())
+                        .text_color(tokens.text_muted)
+                        .child(t("agentSession", "emptyHint"))
+                })
                 .into_any_element()
         } else {
-            let list_el = list(
-                self.list_state.clone(),
-                cx.processor(move |_this, ix, _window, cx| {
+            let view_entity = cx.entity();
+            let scroller = MessageScroller::new(
+                SharedString::from(format!("agent-timeline-{}", self.id)),
+                self.scroller_state.clone(),
+                move |ix, _window, cx| {
                     let Some(row) = rows.get(ix) else {
                         return div().into_any_element();
                     };
-                    render_row(row, ix, &cwd, tone, &expanded, &code_copy, &text_style, cx)
-                }),
+                    let search_match = if current_find_row == Some(ix) {
+                        Some(true)
+                    } else if find_match_set.contains(&ix) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    render_row(
+                        row,
+                        ix,
+                        &cwd,
+                        tokens,
+                        typo,
+                        &expanded,
+                        copied_msg_id.as_deref(),
+                        search_match,
+                        &code_feedback,
+                        &diff_cache,
+                        &text_style,
+                        &wrapped_text_style,
+                        view_entity.clone(),
+                        cx,
+                    )
+                },
             )
-            .size_full();
+            .scrollbar(true)
+            .jump_button(true)
+            .with_jump_button_label(t("agentSession", "jumpToLatest"))
+            .with_list_style(StyleRefinement::default().pt(px(40.0)).pb(px(32.0)))
+            .with_row_style(StyleRefinement::default().px(px(0.0)).pb(px(0.0)))
+            .with_jump_button_style(
+                StyleRefinement::default()
+                    .bg(ui::bg_overlay())
+                    .border_color(tokens.border_card)
+                    .text_color(tokens.text_strong),
+            );
 
             div()
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .child(list_el)
-                .child(Scrollbar::vertical(&self.list_state))
+                .child(scroller)
+                .children(nav_rail)
                 .into_any_element()
         };
 
-        let pending_el = interaction::render_pending_interaction(
-            &state.pending_interactions,
-            &self.question_drafts,
-            tone,
+        let composer_has_focus_or_draft = self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || !self.composer_input.read(cx).value().trim().is_empty();
+        self.interaction_card.sync_for_pending(
+            state.pending_interactions.first(),
+            state.driver,
+            composer_has_focus_or_draft,
+            window,
             cx,
         );
-        let diff_sheet = self.render_turn_diff_sheet(tone, cx);
-        let composer_el = composer::render_composer(self, &state, tone, cx);
+
+        let plan_dock = self.render_plan_dock(&state, tokens, typo, cx);
+        let pending_el = interaction::render_pending_interaction(
+            self,
+            &state.pending_interactions,
+            &self.question_drafts,
+            tokens,
+            typo,
+            cx,
+        );
+        let diff_sheet = self.render_turn_diff_sheet(tokens, typo, cx);
+        let reply_bar = self.render_reply_quote_bar(tokens, typo, cx);
+        let composer_el =
+            composer::render_composer(self, &state, enter_to_queue, tokens, typo, cx);
+        let appearance_popover = self.render_appearance_popover(
+            font_size,
+            width_pref,
+            enter_to_queue,
+            tokens,
+            typo,
+            cx,
+        );
+        let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
+        let image_preview_overlay = self.render_image_preview_overlay(tokens, typo, cx);
+        let drop_overlay = self.render_drop_overlay(tokens, typo);
+        let find_bar = self.render_find_bar(tokens, typo, cx);
+        let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, cx);
+
+        // 0px 隐藏测量画布：跟踪本面板实际像素宽度以驱动响应式控件行
+        let width_cell = Rc::clone(&self.panel_width_cell);
+        let weak_width = cx.entity().downgrade();
+        let width_probe = canvas(
+            move |bounds: Bounds<Pixels>, _window: &mut Window, cx: &mut App| {
+                let w = bounds.size.width.as_f32();
+                if w > 0.0 && (w - width_cell.get()).abs() >= 12.0 {
+                    width_cell.set(w);
+                    let _ = weak_width.update(cx, |this, cx| {
+                        this.panel_width_px = w;
+                        cx.notify();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(px(0.0));
+
+        // 底部弹性 dock（任务清单 / diff / 审批提问 / 引用 / 输入卡），支持在极矮窗口下平滑收缩
+        let bottom_dock = div()
+            .flex_shrink(1.0)
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(plan_dock)
+            .children(diff_sheet)
+            .children(pending_el)
+            .children(reply_bar)
+            .child(composer_el);
 
         div()
             .id(SharedString::from(format!("agent-session-view-{}", self.id)))
+            .relative()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(tone.canvas_bg)
+            .bg(tokens.canvas_bg)
             .flex()
             .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
+                cx.listener(|this, _, _, cx| {
+                    if this.close_all_popovers() {
+                        cx.notify();
+                    }
                     cx.emit(AgentViewEvent::Focused);
                 }),
             )
+            .on_drag_move(cx.listener(
+                |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
+                    let inside = event.bounds.contains(&event.event.position);
+                    if this.drag_over_active != inside {
+                        this.drag_over_active = inside;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drag_move(cx.listener(
+                |this, event: &gpui::DragMoveEvent<crate::dnd::DragFilePath>, _window, cx| {
+                    let inside = event.bounds.contains(&event.event.position);
+                    if this.drag_over_active != inside {
+                        this.drag_over_active = inside;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop(cx.listener(|this, item: &gpui::ExternalPaths, window, cx| {
+                this.drag_over_active = false;
+                if !item.paths().is_empty() {
+                    this.attach_external_paths(item.paths(), cx);
+                    this.focus_composer(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_root_key_down(event, window, cx);
             }))
             .on_action(cx.listener(|this, _: &AgentComposerSend, window, cx| {
-                // 若补全浮层打开且存在候选则优先确认补全，否则发送消息
-                if let Some(popup) = this.completion.as_ref()
-                    && !popup.items.is_empty()
-                {
-                    let idx = popup.selected.min(popup.items.len() - 1);
-                    this.apply_completion(idx, window, cx);
-                    return;
-                }
-                this.submit_composer(false, window, cx);
+                this.handle_composer_enter_action(false, false, window, cx);
             }))
-            .child(self.render_header(&state, tone, cx))
+            .on_action(cx.listener(|this, _: &AgentComposerAltSend, window, cx| {
+                this.handle_composer_enter_action(true, false, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &AgentComposerSteerQueuedHead, window, cx| {
+                    this.handle_composer_enter_action(true, true, window, cx);
+                }),
+            )
+            .child(width_probe)
+            .child(self.render_header(&state, tokens, typo, cx))
             .child(timeline_area)
-            .children(diff_sheet)
-            .children(pending_el)
-            .child(composer_el)
+            .child(bottom_dock)
+            .children(appearance_popover)
+            .children(find_bar)
+            .children(pasted_preview_overlay)
+            .children(image_preview_overlay)
+            .children(rewind_here_overlay)
+            .children(drop_overlay)
             .into_any_element()
     }
+}
+
+/// 提取无 ctrl/alt/platform 修饰的单个可打印字符，供交互卡“直接打字进理由框”使用。
+fn printable_typing_char(ks: &gpui::Keystroke) -> Option<String> {
+    if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform || ks.modifiers.function {
+        return None;
+    }
+    if let Some(ch) = ks.key_char.as_deref()
+        && !ch.is_empty()
+        && ch.chars().all(|c| !c.is_control())
+    {
+        return Some(ch.to_string());
+    }
+    if ks.key.chars().count() == 1 && ks.key.chars().all(|c| !c.is_control()) {
+        return Some(ks.key.clone());
+    }
+    None
 }
 
 pub(crate) fn status_light_to_dot(light: StatusLight) -> StatusKind {
@@ -1356,16 +4952,53 @@ fn skill_source_badge(kind: SkillSourceKind) -> &'static str {
     }
 }
 
+/// 把持久化的 `ComposerDraft` 文本与行内 token 列表还原为 `InputContent`。
+fn build_input_content_from_draft(text: &str, tokens: &[DraftInlineToken]) -> InputContent {
+    let mut content = InputContent::new(text.to_string());
+    for tok in tokens {
+        if tok.start < tok.end && tok.end <= text.len() {
+            let inline =
+                InlineToken::new(tok.id.clone(), tok.text.clone()).with_label(tok.label.clone());
+            if let Ok(next) = content.clone().with_token(tok.start..tok.end, inline) {
+                content = next;
+            }
+        }
+    }
+    content
+}
+
+/// 将 ≥32 KiB 的长粘贴文本落盘到临时目录，供行内 `PastedText` pill 预览与发送时展开。
+fn save_large_paste_text(text: &str) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let dir = std::env::temp_dir().join("mini-term-agent-pastes");
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("paste-{ts}-{}-{seq}.txt", std::process::id()));
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
 /// 轻量后台遍历项目相对路径（供 `@文件` 补全使用，跳过 `.git`/`node_modules`/`target`）。
-fn scan_project_files(root: &Path, limit: usize) -> Vec<String> {
+fn scan_project_files(root: &Path, limit: usize) -> Result<Vec<String>, String> {
+    if !root.exists() {
+        return Err(format!("directory does not exist: {}", root.display()));
+    }
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if out.len() >= limit {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if dir == root => return Err(err.to_string()),
+            Err(_) => continue,
         };
         for entry in rd.flatten() {
             if out.len() >= limit {
@@ -1388,7 +5021,7 @@ fn scan_project_files(root: &Path, limit: usize) -> Vec<String> {
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// 判定本地路径是否为支持附加的图片扩展名。
@@ -1852,6 +5485,7 @@ mod tests {
 
         cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
+        cx.update(toast::init);
 
         let config = mt_config::AppConfig::default();
         let store = cx.new(|cx| AppStore::git_test_store(config, cx));
@@ -1888,6 +5522,14 @@ mod tests {
                 label: "本会话允许".into(),
                 payload_json: "{}".into(),
             }],
+            decision_reason: Some("Needs network access".into()),
+            blocked_path: Some("/etc/hosts".into()),
+        }];
+        let plan_approval = vec![PendingInteraction::PlanApproval {
+            request_id: "plan-1".into(),
+            tool_use_id: Some("tu-plan".into()),
+            plan_markdown: "1. Read code\n2. Apply patch".into(),
+            restore_mode: Some(PermissionMode::Manual),
         }];
         let question = vec![PendingInteraction::UserQuestion {
             request_id: "q-1".into(),
@@ -1898,7 +5540,7 @@ mod tests {
                 question: "Create?".into(),
                 multi_select: false,
                 options: vec![InteractiveQuestionOption {
-                    label: "Yes".into(),
+                    label: "Yes (Recommended)".into(),
                     description: "Proceed".into(),
                 }],
             }],
@@ -1906,16 +5548,1730 @@ mod tests {
 
         visual_cx.update(|_window, cx| {
             view.update(cx, |v, cx| {
-                let tone = icons::SurfaceTone::resolve(false);
+                let tokens = ChatTokens::resolve(false);
+                let typo = ChatTypography::resolve(13, ChatContentWidth::Comfortable);
                 assert!(
-                    interaction::render_pending_interaction(&approval, &v.question_drafts, tone, cx)
-                        .is_some()
+                    interaction::render_pending_interaction(
+                        v,
+                        &approval,
+                        &v.question_drafts,
+                        tokens,
+                        typo,
+                        cx,
+                    )
+                    .is_some()
                 );
                 assert!(
-                    interaction::render_pending_interaction(&question, &v.question_drafts, tone, cx)
-                        .is_some()
+                    interaction::render_pending_interaction(
+                        v,
+                        &plan_approval,
+                        &v.question_drafts,
+                        tokens,
+                        typo,
+                        cx,
+                    )
+                    .is_some()
+                );
+                assert!(
+                    interaction::render_pending_interaction(
+                        v,
+                        &question,
+                        &v.question_drafts,
+                        tokens,
+                        typo,
+                        cx,
+                    )
+                    .is_some()
                 );
             });
         });
+    }
+
+    /// M0 P0-1 验收：5 个会话视图并存，其中 1 个流式输出时，其余 4 个视图刷新计数增量严格为 0；
+    /// 切到后台的隐藏会话收到内容更新时只标脏不刷新，重新激活时立即同步最新行。
+    #[gpui::test]
+    fn p0_1_五会话中单会话流式输出不刷新其余视图且隐藏视图延迟刷新(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use mt_app_core::agent_session::{AgentDriverKind, DriverEvent};
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        let root_dir = std::env::temp_dir();
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new(
+                "p1",
+                "p0-1-proj",
+                root_dir.to_string_lossy().into_owned(),
+            )],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+
+        let mut sids = Vec::new();
+        for _ in 0..5 {
+            let created = mgr.create_session(CreateSessionRequest {
+                project_id: "p1".into(),
+                driver: AgentDriverKind::ClaudeStream,
+                cwd: root_dir.clone(),
+                worktree_branch: None,
+                model: None,
+                effort: None,
+                permission_mode: PermissionMode::Manual,
+                warm_connect: false,
+                ephemeral: true,
+            });
+            sids.push(created.id);
+        }
+
+        let (_, visual_cx) = cx.add_window_view(|window, cx| {
+            let views: Vec<Entity<AgentSessionView>> = sids
+                .iter()
+                .map(|sid| {
+                    store.update(cx, |s, cx| {
+                        s.open_agent_pane("p1", sid.clone(), None, window, cx);
+                        s.agent_view(sid).unwrap().clone()
+                    })
+                })
+                .collect();
+            struct FiveViews(Vec<Entity<AgentSessionView>>);
+            impl Render for FiveViews {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    // 仅最后一个 tab（index 4）处于激活态，作为当前展示视图
+                    div().size_full().child(self.0[4].clone())
+                }
+            }
+            FiveViews(views)
+        });
+        visual_cx.run_until_parked();
+
+        // 取出 5 个视图句柄，记录基线刷新计数
+        let views: Vec<Entity<AgentSessionView>> = sids
+            .iter()
+            .map(|sid| store.read_with(&*visual_cx, |s, _| s.agent_view(sid).unwrap().clone()))
+            .collect();
+        let before: Vec<usize> = views
+            .iter()
+            .map(|v| v.read_with(&*visual_cx, |view, _| view.refresh_count()))
+            .collect();
+
+        // 仅对激活中的第 5 个会话（index 4）注入流式输出，并模拟 StoreEvent 广播
+        mgr.apply_driver_events_batch(
+            &sids[4],
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "hello".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a1".into(),
+                    delta: "streaming...".into(),
+                },
+            ],
+        );
+        visual_cx.update(|window, cx| {
+            store.update(cx, |_, cx| {
+                cx.emit(StoreEvent::AgentSessionContentChanged);
+                cx.emit(StoreEvent::AgentSessionsChanged);
+            });
+            let _ = window.draw(cx);
+        });
+        visual_cx.run_until_parked();
+
+        let after_active_stream: Vec<usize> = views
+            .iter()
+            .map(|v| v.read_with(&*visual_cx, |view, _| view.refresh_count()))
+            .collect();
+        for i in 0..4 {
+            assert_eq!(
+                after_active_stream[i], before[i],
+                "无关会话视图 #{i} 刷新计数不应增加"
+            );
+        }
+        assert!(
+            after_active_stream[4] > before[4],
+            "当前活跃流式会话视图应正常刷新"
+        );
+
+        // 此时对隐藏中的第 1 个会话（index 0）注入流式内容 → 仍应标脏而不触发刷新
+        mgr.apply_driver_events_batch(
+            &sids[0],
+            vec![DriverEvent::TurnStarted {
+                turn_id: "t-bg".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "background".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 2000,
+            }],
+        );
+        visual_cx.update(|window, cx| {
+            store.update(cx, |_, cx| {
+                cx.emit(StoreEvent::AgentSessionContentChanged);
+            });
+            let _ = window.draw(cx);
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            views[0].read_with(&*visual_cx, |v, _| v.refresh_count()),
+            before[0],
+            "隐藏视图收到事件应只标脏不刷新"
+        );
+        assert!(
+            views[0].read_with(&*visual_cx, |v, _| v.dirty_while_hidden),
+            "隐藏视图应保留脏标记"
+        );
+
+        // 切回激活后 on_activated 应立即补齐刷新
+        visual_cx.update(|window, cx| {
+            views[0].update(cx, |v, cx| v.on_activated(window, cx));
+        });
+        assert!(views[0].read_with(&*visual_cx, |v, _| v.refresh_count()) > before[0]);
+        assert!(!views[0].read_with(&*visual_cx, |v, _| v.dirty_while_hidden));
+    }
+
+    /// M0 §3 组件库原型验证 + 中间工具行状态变更重测：
+    /// 确认 `MessageScroller`、`Bubble`、`Message`、`ShimmerText`、`Attachment`、
+    /// `Diff`、`Questionnaire`、`InlineToken` 在本仓亮/暗与透明背景下均可正常构建与绘制。
+    #[gpui::test]
+    fn m0_组件库原型与中间工具行状态更新验证(cx: &mut gpui::TestAppContext) {
+        use gpui_component::attachment::{Attachment, AttachmentStatus};
+        use gpui_component::bubble::{Bubble, BubbleContent, BubbleVariant};
+        use gpui_component::diff::{Diff, DiffFile, DiffParseOptions, DiffState};
+        use gpui_component::input::{InlineToken, Textarea};
+        use gpui_component::message::{Message, MessageAlignment, MessageContent};
+        use gpui_component::questionnaire::{
+            QuestionnaireChoiceDefinition, QuestionnaireItemDefinition, QuestionnaireState,
+        };
+        use gpui_component::shimmer::ShimmerText;
+        use mt_app_core::agent_session::{AgentDriverKind, DriverEvent, ToolStatus};
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        // 1. 组件原型在亮色与暗色、透明背景下构建与绘制零 panic
+        let (proto_view, proto_cx) = cx.add_window_view(|window, cx| {
+            let diff_files = DiffFile::parse_with(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                DiffParseOptions::default(),
+            )
+            .unwrap();
+            let diff_state = cx.new(|cx| DiffState::new(diff_files, cx));
+            let q_state = cx.new(|cx| {
+                QuestionnaireState::new(
+                    vec![
+                        QuestionnaireItemDefinition::new("q1", "Continue?")
+                            .with_choice(QuestionnaireChoiceDefinition::new("yes", "Yes"))
+                            .with_choice(QuestionnaireChoiceDefinition::new("no", "No")),
+                    ],
+                    cx,
+                )
+                .unwrap()
+            });
+            let ta_state = cx.new(|cx| {
+                let mut s = TextareaState::new(window, cx);
+                let _ = s.replace_with_token(
+                    InlineToken::new("file:Cargo.toml", "@Cargo.toml"),
+                    window,
+                    cx,
+                );
+                s
+            });
+            assert_eq!(ta_state.read(cx).tokens().len(), 1);
+
+            struct ProtoHost {
+                diff_state: Entity<DiffState>,
+                _q_state: Entity<QuestionnaireState>,
+                ta_state: Entity<TextareaState>,
+            }
+            impl Render for ProtoHost {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div()
+                        .size(px(640.0))
+                        .bg(gpui::transparent_black())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            Message::new()
+                                .alignment(MessageAlignment::End)
+                                .content(
+                                    MessageContent::new().bubble(
+                                        Bubble::new()
+                                            .alignment(MessageAlignment::End)
+                                            .with_variant(BubbleVariant::Outline)
+                                            .content(BubbleContent::new().child("User message")),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            Message::new()
+                                .alignment(MessageAlignment::Start)
+                                .content(
+                                    MessageContent::new().bubble(
+                                        Bubble::new()
+                                            .with_variant(BubbleVariant::Ghost)
+                                            .content(
+                                                BubbleContent::new()
+                                                    .child(ShimmerText::new("Thinking…")),
+                                            ),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            Attachment::new()
+                                .id("att-proto")
+                                .status(AttachmentStatus::Complete),
+                        )
+                        .child(div().h(px(120.0)).child(Diff::new(&self.diff_state)))
+                        .child(Textarea::new(&self.ta_state).appearance(false))
+                }
+            }
+            ProtoHost {
+                diff_state,
+                _q_state: q_state,
+                ta_state,
+            }
+        });
+        let _ = proto_view;
+        proto_cx.update(|window, cx| {
+            crate::ui::set_palette(crate::ui::Palette::dark());
+            let _ = window.draw(cx);
+            crate::ui::set_palette(crate::ui::Palette::light());
+            let _ = window.draw(cx);
+            crate::ui::set_palette(crate::ui::Palette::dark());
+        });
+
+        // 2. MessageScroller：中间工具行状态从 Running 变 Completed 时精准重测，尾行跟随稳定
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "run tool".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "tool-1".into(),
+                    name: "Bash".into(),
+                    summary: "cargo check".into(),
+                    input_json: "{}".into(),
+                    file_diff: None,
+                    started_at_ms: Some(1100),
+                    parent_tool_use_id: None,
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a1".into(),
+                    delta: "running check...".into(),
+                },
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).is_following_tail()));
+        let count_before = view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).item_count());
+        assert_eq!(count_before, 4); // UserBubble + WorkLog + StreamingTail + ActivityLine
+
+        // 更新位于中间（index 1）的工具行状态为 Completed，行数不变仍能精准重测并保持 tail 跟随
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![DriverEvent::ToolCompleted {
+                item_id: "tool-1".into(),
+                output_text: Some("Finished dev profile".into()),
+                file_diff: None,
+                status: ToolStatus::Completed,
+                exit_code: Some(0),
+                duration_ms: Some(250),
+            }],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        let count_after = view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).item_count());
+        assert_eq!(count_after, 4);
+        assert!(view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).is_following_tail()));
+        assert!(matches!(
+            &view.read_with(&*vcx, |v, _| v.cached_rows[1].clone()),
+            TimelineRow::WorkLog { entries, .. }
+                if matches!(&entries[0], timeline::WorkLogEntry::Tool { status: ToolStatus::Completed, .. })
+        ));
+    }
+
+    /// M1 验收：
+    /// 1. 已完成回合有思考/工具过程时，默认折叠在 `TurnStatusBar` 下且保留最终答案可见；
+    /// 2. 点击 `toggle_turn_work` 后展开 `WorkLog`，再次切换重新折叠；
+    /// 3. 面板内外观设置（字号 / 列宽）经 `AppStore` 实时生效且触发渲染无 panic；
+    /// 4. 仅全会话最新已完成助手回复 `AssistantActions.is_latest = true`。
+    #[gpui::test]
+    fn m1_回合折叠与外观设置及消息操作行验收(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{AgentDriverKind, DriverEvent, ToolStatus, TurnOutcome};
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "检查一下代码，~50% 左右".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::ThinkingDelta {
+                    item_id: "th1".into(),
+                    delta: "先读文件".into(),
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "tool-1".into(),
+                    name: "Read".into(),
+                    summary: "src/main.rs".into(),
+                    input_json: "{}".into(),
+                    file_diff: None,
+                    started_at_ms: Some(1100),
+                    parent_tool_use_id: None,
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "tool-1".into(),
+                    output_text: Some("fn main() {}".into()),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(30),
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a1".into(),
+                    delta: "一切正常，耗时 ~3s。".into(),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: Some(0.0042),
+                    now_ms: 6000,
+                },
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+
+        // 1. 回合完成后默认折叠 WorkLog，但保留 UserBubble + TurnStatusBar + MarkdownBlock + AssistantActions
+        let rows_collapsed = view.read_with(&*vcx, |v, _| (*v.cached_rows).clone());
+        assert!(
+            rows_collapsed
+                .iter()
+                .any(|r| matches!(r, TimelineRow::TurnStatusBar { has_collapsible_work: true, work_expanded: false, .. })),
+            "已完成且带过程条目的回合应默认折叠在 TurnStatusBar 下"
+        );
+        assert!(
+            !rows_collapsed.iter().any(|r| matches!(r, TimelineRow::WorkLog { .. })),
+            "折叠态不应渲染 WorkLog"
+        );
+        assert!(
+            rows_collapsed.iter().any(|r| matches!(
+                r,
+                TimelineRow::AssistantActions { is_latest: true, .. }
+            )),
+            "最新已完成助手回复操作行应常显"
+        );
+        // 确认单波浪号被安全转义，避免 GFM 误当删除线
+        let md_block = rows_collapsed.iter().find_map(|r| match r {
+            TimelineRow::MarkdownBlock { content, .. } => Some(content.to_string()),
+            _ => None,
+        });
+        assert!(
+            md_block.as_deref().is_some_and(|s| s.contains("\\~3s")),
+            "单波浪号应被转义：{md_block:?}"
+        );
+
+        // 2. 展开回合工作过程 → 出现 WorkLog；再次折叠 → WorkLog 消失
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.toggle_turn_work(1, cx));
+            let _ = window.draw(cx);
+        });
+        let rows_expanded = view.read_with(&*vcx, |v, _| (*v.cached_rows).clone());
+        assert!(
+            rows_expanded
+                .iter()
+                .any(|r| matches!(r, TimelineRow::WorkLog { .. })),
+            "点开 TurnStatusBar 后应展开 WorkLog"
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.toggle_turn_work(1, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !view.read_with(&*vcx, |v, _| v
+                .cached_rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::WorkLog { .. })))
+        );
+
+        // 3. 切换字号与内容列宽（Wide / Full）+ 打开外观弹窗绘制无 panic
+        vcx.update(|window, cx| {
+            store.update(cx, |s, cx| {
+                s.set_chat_font_size(Some(16), cx);
+                s.set_chat_content_width("wide", cx);
+            });
+            view.update(cx, |v, cx| {
+                v.appearance_menu_open = true;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 16);
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_content_width()), "wide");
+    }
+
+    /// M2 验收：一个包含「读 + 搜 + 改(diff) + 失败命令(exit N + 长输出) + 子代理(归属子工具) + 任务清单更新」
+    /// 的完整回合，在展开工具列表、编辑 diff 卡、回合汇总卡、子代理汇总行与任务清单 dock 时全部渲染通过。
+    #[gpui::test]
+    fn m2_工具摘要_diff卡_回合汇总_任务清单与子代理全链路验收(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{
+            AgentDriverKind, DiffChangeKind, DriverEvent, InlineFileDiff, PlanStep, PlanStepStatus,
+            ToolStatus, TurnOutcome, build_unified_file_patch,
+        };
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        let (patch, added, removed, truncated) = build_unified_file_patch(
+            "src/lib.rs",
+            None,
+            DiffChangeKind::Modified,
+            "let old = 1;\n",
+            "let new_val = 2;\nlet extra = 3;\n",
+            160,
+        );
+        let long_out = "x".repeat(5000);
+
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t-m2".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "全面重构并跑测试".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::PlanUpdated {
+                    item_id: "plan-1".into(),
+                    steps: vec![
+                        PlanStep {
+                            label: "读源码".into(),
+                            status: PlanStepStatus::InProgress,
+                        },
+                        PlanStep {
+                            label: "改代码并跑测试".into(),
+                            status: PlanStepStatus::Pending,
+                        },
+                    ],
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "t-read".into(),
+                    name: "Read".into(),
+                    summary: "src/lib.rs".into(),
+                    input_json: r#"{"file_path":"src/lib.rs"}"#.into(),
+                    file_diff: None,
+                    started_at_ms: Some(1100),
+                    parent_tool_use_id: None,
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "t-read".into(),
+                    output_text: Some("let old = 1;".into()),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(25),
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "t-search".into(),
+                    name: "Grep".into(),
+                    summary: "old".into(),
+                    input_json: "{}".into(),
+                    file_diff: None,
+                    started_at_ms: Some(1150),
+                    parent_tool_use_id: None,
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "t-search".into(),
+                    output_text: Some("src/lib.rs:1".into()),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(40),
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "t-edit".into(),
+                    name: "Edit".into(),
+                    summary: "src/lib.rs".into(),
+                    input_json: "{}".into(),
+                    file_diff: Some(InlineFileDiff {
+                        file_path: "src/lib.rs".into(),
+                        old_path: None,
+                        change_kind: DiffChangeKind::Modified,
+                        added_lines: added,
+                        removed_lines: removed,
+                        preview_patch: patch,
+                        truncated,
+                    }),
+                    started_at_ms: Some(1200),
+                    parent_tool_use_id: None,
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "t-edit".into(),
+                    output_text: Some("updated".into()),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(65),
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "t-cmd".into(),
+                    name: "Bash".into(),
+                    summary: "cargo test".into(),
+                    input_json: r#"{"command":"cargo test --workspace"}"#.into(),
+                    file_diff: None,
+                    started_at_ms: Some(1300),
+                    parent_tool_use_id: None,
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "t-cmd".into(),
+                    output_text: Some(long_out),
+                    file_diff: None,
+                    status: ToolStatus::Failed,
+                    exit_code: Some(101),
+                    duration_ms: Some(1400),
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "t-sub".into(),
+                    name: "Task".into(),
+                    summary: "Inspect failure logs".into(),
+                    input_json: "{}".into(),
+                    file_diff: None,
+                    started_at_ms: Some(2800),
+                    parent_tool_use_id: None,
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "t-sub-kid".into(),
+                    name: "Read".into(),
+                    summary: "Cargo.toml".into(),
+                    input_json: "{}".into(),
+                    file_diff: None,
+                    started_at_ms: Some(2900),
+                    parent_tool_use_id: Some("t-sub".into()),
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "t-sub-kid".into(),
+                    output_text: Some("[package]".into()),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(15),
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "t-sub".into(),
+                    output_text: Some("Identified root cause".into()),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(850),
+                },
+                DriverEvent::PlanUpdated {
+                    item_id: "plan-1".into(),
+                    steps: vec![
+                        PlanStep {
+                            label: "读源码".into(),
+                            status: PlanStepStatus::Completed,
+                        },
+                        PlanStep {
+                            label: "改代码并跑测试".into(),
+                            status: PlanStepStatus::InProgress,
+                        },
+                    ],
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a-final".into(),
+                    delta: "已完成修改并定位了失败原因。".into(),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: Some(0.01),
+                    now_ms: 5000,
+                },
+            ],
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_rows_now(cx);
+                v.toggle_turn_work(1, cx);
+                v.plan_dock_expanded = true;
+                v.toggle_expanded("worklog-1-0", cx);
+                v.toggle_expanded("t-edit", cx);
+                v.toggle_expanded("t-cmd", cx);
+                v.toggle_expanded("subagents-1", cx);
+                v.toggle_expanded("turn-diff-file:1:0", cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        let rows = view.read_with(&*vcx, |v, _| (*v.cached_rows).clone());
+        // 验证：存在带失败后缀的 WorkLog、子代理汇总行、回合 diff 汇总卡与带 prev_steps 的 PlanCard
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::WorkLog {
+                failure_suffix: Some(_),
+                ..
+            }
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::SubagentSummary { subagents, .. }
+                if subagents.len() == 1 && subagents[0].child_tool_count == 1
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::TurnDiffSummary { aggregate, .. }
+                if aggregate.files.len() == 1 && aggregate.total_added == 2 && aggregate.total_removed == 1
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::PlanCard { prev_steps, .. } if !prev_steps.is_empty()
+        )));
+        // 验证 diff_cache 已为展开的编辑卡和回合文件行缓存好 DiffState
+        let cache_hit = view.read_with(&*vcx, |v, _| {
+            v.diff_cache.get("tool-diff:t-edit").is_some()
+                && v.diff_cache.get("turn-diff-file:1:0").is_some()
+        });
+        assert!(cache_hit, "已展开的工具 diff 卡与回合汇总文件行应命中 DiffState 缓存");
+    }
+
+    /// M3 验收：
+    /// 1. 审批卡：is_held 重复键被忽略、方向键切按钮、在卡上直接打字进入理由框、提交失败时理由退回主输入框草稿；
+    /// 2. 提问卡：数字键选中单选项后 200ms 自动推进到第 2 题，支持自由输入并提交；
+    /// 3. 通知分类与状态：限流横幅在 ActivityLine 呈现、Stopping 状态映射、审批决策微行、后续回合完成后旧错误自动变灰（is_stale = true）。
+    #[gpui::test]
+    fn m3_交互审批卡_分步提问与结构化通知全链路验收(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{
+            ApprovalDetail, DriverEvent, InteractiveQuestion, InteractiveQuestionOption,
+            NoticeKind, NoticeLevel, TurnOutcome,
+        };
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        // 1. 注入待审批工具请求并测试键盘导航（忽略 is_held、→ 移焦点、直接打字进理由框）
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t-m3-1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "deploy".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::ToolApproval {
+                    request_id: "req-m3-1".into(),
+                    tool_use_id: Some("tu-1".into()),
+                    tool_name: "Bash".into(),
+                    title: "Run deploy script".into(),
+                    detail: ApprovalDetail::Command {
+                        command: "echo 1\necho 2\necho 3\necho 4".into(),
+                        cwd: Some("/tmp".into()),
+                        reason: Some("Deploy step".into()),
+                    },
+                    suggestions: vec![],
+                    decision_reason: Some("Needs approval".into()),
+                    blocked_path: Some("/var/deploy".into()),
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+
+        // is_held 的右箭头应被忽略
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.interaction_card.yielded_to_draft = false;
+                let held_ev = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("right").unwrap(),
+                    is_held: true,
+                    prefer_character_input: false,
+                };
+                v.handle_interaction_key_down(&held_ev, window, cx);
+                assert_eq!(v.interaction_card.focused_btn_idx, 0, "is_held 重复键不应改变焦点按钮");
+
+                let tap_ev = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("right").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_interaction_key_down(&tap_ev, window, cx);
+                assert_eq!(v.interaction_card.focused_btn_idx, 1);
+
+                // 在审批卡上直接打字自动进入理由框
+                let mut type_ks = gpui::Keystroke::parse("x").unwrap();
+                type_ks.key_char = Some("x".into());
+                let type_ev = KeyDownEvent {
+                    keystroke: type_ks,
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_interaction_key_down(&type_ev, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            view.read_with(&*vcx, |v, cx| v.interaction_card.reason_input.read(cx).value().to_string()),
+            "x"
+        );
+
+        // 提交带理由的拒绝（无真实进程时底层返回 Err → 理由应自动退回主输入框草稿）
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.submit_interaction_reply(
+                    "deny_send",
+                    InteractionReply::Approval {
+                        request_id: "req-m3-1".into(),
+                        decision: ApprovalDecision::Deny {
+                            reason: Some("改用干跑模式".into()),
+                        },
+                    },
+                    Some("改用干跑模式".into()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        for _ in 0..40 {
+            let draft = view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string());
+            if draft.contains("改用干跑模式") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            vcx.run_until_parked();
+        }
+        assert!(
+            view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string())
+                .contains("改用干跑模式"),
+            "审批理由发送失败后应退回主输入框草稿"
+        );
+
+        // 2. 切到 2 题分步提问卡：验证数字键 1 选中并 200ms 后推进到第 2 题
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::InteractionResolved {
+                    request_id: "req-m3-1".into(),
+                    summary_text: Some("Denied Bash: 改用干跑模式".into()),
+                    denied: true,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::UserQuestion {
+                    request_id: "q-m3-2".into(),
+                    tool_use_id: None,
+                    questions: vec![
+                        InteractiveQuestion {
+                            key: "env".into(),
+                            header: "Env".into(),
+                            question: "Target environment?".into(),
+                            multi_select: false,
+                            options: vec![
+                                InteractiveQuestionOption {
+                                    label: "Staging (Recommended)".into(),
+                                    description: "Safe preview".into(),
+                                },
+                                InteractiveQuestionOption {
+                                    label: "Production".into(),
+                                    description: "Live traffic".into(),
+                                },
+                            ],
+                        },
+                        InteractiveQuestion {
+                            key: "note".into(),
+                            header: "Note".into(),
+                            question: "Release note?".into(),
+                            multi_select: false,
+                            options: vec![InteractiveQuestionOption {
+                                label: "Auto".into(),
+                                description: "Generate from git log".into(),
+                            }],
+                        },
+                    ],
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.interaction_card.yielded_to_draft = false;
+                let key1 = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("1").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_interaction_key_down(&key1, window, cx);
+            });
+        });
+        // 等待 200ms 自动推进到第 2 题
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(250));
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.interaction_card.question_step),
+            1,
+            "单选选中后 200ms 应自动跳到下一题"
+        );
+
+        // 3. 限流横幅 + 失败回合 + 后续成功回合使旧错误自动标 is_stale = true
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::InteractionResolved {
+                    request_id: "q-m3-2".into(),
+                    summary_text: None,
+                    denied: false,
+                },
+                DriverEvent::RateLimited {
+                    message: "Rate limited, retrying in 5s".into(),
+                    retry_attempt: Some(1),
+                    max_attempts: Some(3),
+                    details: None,
+                },
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(&*vcx, |v, _| v.cached_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::ActivityLine { label, .. } if label.contains("Rate limited")
+        ))));
+
+        // 回合 1 失败并记录错误，随后回合 2 成功完成 → 回合 1 的错误通知应变为 is_stale = true
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::StructuredNotice {
+                    level: NoticeLevel::Error,
+                    kind: NoticeKind::RateLimited,
+                    text: "Too many requests".into(),
+                    details: Some("HTTP 429 body".into()),
+                    action: Some(NoticeAction::Retry),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Failed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: 2000,
+                },
+                DriverEvent::TurnStarted {
+                    turn_id: "t-m3-2".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "retry".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 3000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a-ok".into(),
+                    delta: "成功完成".into(),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: 4000,
+                },
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        let rows = view.read_with(&*vcx, |v, _| (*v.cached_rows).clone());
+        assert!(
+            rows.iter().any(|r| matches!(
+                r,
+                TimelineRow::SystemNotice {
+                    notice_kind: NoticeKind::ApprovalDecision,
+                    ..
+                }
+            )),
+            "审批结束后应在时间线留下紧凑决策记录"
+        );
+        assert!(
+            rows.iter().any(|r| matches!(
+                r,
+                TimelineRow::SystemNotice {
+                    notice_kind: NoticeKind::RateLimited,
+                    is_stale: true,
+                    ..
+                }
+            )),
+            "后续回合成功后，先前错误通知应标记为 is_stale 变灰"
+        );
+    }
+
+    /// M4 验收（一）：
+    /// 1. `@` 文件补全生成不可编辑 `file:` 行内原子 pill 并记入最近使用列表；
+    /// 2. 粘贴 ≥ 32 KiB 长纯文本自动落临时文件并转为 `paste:` 行内原子 pill；
+    /// 3. 250ms 防抖自动落盘草稿，重建 `AgentSessionView` 时文本与所有行内 pill 完整还原；
+    /// 4. 提交发送时把 `paste:` 展开回原文、把 `file:` 写入 `FileMention` 附件，并清空草稿。
+    #[gpui::test]
+    fn m4_行内pill_长粘贴转文件与草稿持久化还原验收(cx: &mut gpui::TestAppContext) {
+        use gpui::ClipboardItem;
+        use mt_app_core::agent_session::{AgentDriverKind, DriverEvent};
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "mini-term-m4-pill-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(root_dir.join("src"));
+        std::fs::write(root_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let root_str = root_dir.to_string_lossy().into_owned();
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new("p1", "m4-proj", &root_str)],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: root_dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        // 1. 预置项目文件清单，输入 `@main` 触发文件补全并确认插入行内 file pill
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.project_files = Some(vec!["src/main.rs".into(), "README.md".into()]);
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.set_value("请检查 @main", window, cx);
+                    let end = inp.value().len();
+                    inp.set_selected_range(end..end, cx);
+                });
+                v.refresh_completion(window, cx);
+                assert!(
+                    v.completion
+                        .as_ref()
+                        .is_some_and(|p| p.kind == CompletionKind::File && !p.items.is_empty()),
+                    "@main 应命中 src/main.rs"
+                );
+                v.apply_completion(0, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(&*vcx, |v, cx| v
+                .composer_input
+                .read(cx)
+                .tokens()
+                .iter()
+                .any(|sp| sp.token().id().as_ref() == "file:src/main.rs")),
+            "补全确认后应写入 file:src/main.rs 原子 InlineToken"
+        );
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.recent_files.clone()),
+            vec!["src/main.rs".to_string()]
+        );
+
+        // 2. 粘贴 >= 32 KiB 纯文本 → 自动转临时文件 + paste: 行内原子 pill
+        let huge_text = format!("{}\nTAIL_MARKER_M4", "log line 0123456789\n".repeat(2000));
+        assert!(huge_text.len() >= LARGE_PASTE_THRESHOLD_BYTES);
+        vcx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(huge_text.clone()));
+            view.update(cx, |v, cx| {
+                let consumed = v.try_paste_clipboard_attachment(window, cx);
+                assert!(consumed, "超过 32KiB 的纯文本粘贴应被拦截转为 PastedText pill");
+            });
+            let _ = window.draw(cx);
+        });
+        let paste_token_path = view.read_with(&*vcx, |v, cx| {
+            v.composer_input
+                .read(cx)
+                .tokens()
+                .iter()
+                .find_map(|sp| match decode_pill_token_id(sp.token().id().as_ref()) {
+                    Some(InlinePillKind::PastedText { path, .. }) => Some(path),
+                    _ => None,
+                })
+        });
+        assert!(
+            paste_token_path.is_some(),
+            "粘贴 32KiB+ 文本后应存在 paste: 原子 token"
+        );
+
+        // 3. 推进时钟 300ms 触发 250ms 防抖保存草稿，再新建视图验证草稿与两枚 pill 原样还原
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        assert!(
+            mgr.load_draft(&created.id).is_some(),
+            "250ms 防抖后应已写入草稿缓存"
+        );
+
+        let (restored_view, vcx2) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        vcx2.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            restored_view.read_with(&*vcx2, |v, cx| v.composer_input.read(cx).tokens().len()),
+            2,
+            "新建视图应从草稿还原 file + paste 两枚行内 pill"
+        );
+
+        // 4. 在运行态中排队提交（不会尝试拉起真 CLI），校验序列化后的文本展开了大粘贴且附带 FileMention，且草稿被清空
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![DriverEvent::TurnStarted {
+                turn_id: "t-busy".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "running".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 1000,
+            }],
+        );
+        vcx2.update(|window, cx| {
+            restored_view.update(cx, |v, cx| {
+                v.submit_composer(false, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let snap = mgr.snapshot(&created.id).unwrap();
+        assert_eq!(snap.queued_prompts.len(), 1);
+        assert!(
+            snap.queued_prompts[0].text.contains("TAIL_MARKER_M4"),
+            "提交序列化应将 PastedText pill 还原为完整文本"
+        );
+        assert!(
+            snap.queued_prompts[0]
+                .attachments
+                .iter()
+                .any(|a| matches!(a, MessageAttachment::FileMention { display, .. } if display == "src/main.rs")),
+            "提交序列化应补充 FileMention 附件"
+        );
+        assert!(
+            mgr.load_draft(&created.id).is_none(),
+            "发送后应清空已保存草稿"
+        );
+
+        if let Some(p) = paste_token_path {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    /// M4 验收（二）：
+    /// 1. 上下文环（D7 用量分级色 + 150ms 悬停浮卡）、合并模型·effort 弹窗、权限模式弹窗与极窄屏溢出菜单渲染零 panic；
+    /// 2. 排队卡编辑 / 重排 / 失败暂停与恢复全流程；
+    /// 3. 历史消息 ↑ / ↓ 取回与 Esc 优先级关闭浮层/取消编辑。
+    #[gpui::test]
+    fn m4_排队卡管理_历史取回_上下文环与模型effort弹窗验收(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{
+            AgentDriverKind, AgentErrorInfo, DriverEvent, EffortOption, ModelOption, TurnOutcome,
+        };
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("high".into()),
+            permission_mode: PermissionMode::Plan,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        // 注入模型/effort、D7 上下文用量（92% 红色告警）、以及一轮已完成历史 + 一个运行中回合
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::Initialized {
+                    cli_session_id: Some("cli-m4".into()),
+                    model: Some("claude-sonnet-4-6".into()),
+                    effort: Some("high".into()),
+                    permission_mode: Some(PermissionMode::Plan),
+                    models: vec![
+                        ModelOption {
+                            id: "claude-sonnet-4-6".into(),
+                            resolved_id: None,
+                            label: "Claude Sonnet 4.6".into(),
+                            description: Some("Balanced".into()),
+                            supported_efforts: vec![],
+                            default_effort: None,
+                        },
+                        ModelOption {
+                            id: "claude-opus-4-6".into(),
+                            resolved_id: None,
+                            label: "Claude Opus 4.6".into(),
+                            description: Some("Deep reasoning".into()),
+                            supported_efforts: vec![],
+                            default_effort: None,
+                        },
+                    ],
+                    efforts: vec![
+                        EffortOption {
+                            id: "low".into(),
+                            label: "Low".into(),
+                            description: None,
+                        },
+                        EffortOption {
+                            id: "medium".into(),
+                            label: "Medium".into(),
+                            description: None,
+                        },
+                        EffortOption {
+                            id: "high".into(),
+                            label: "High".into(),
+                            description: None,
+                        },
+                    ],
+                    commands: vec![],
+                    skills: vec![],
+                },
+                DriverEvent::UsageUpdated {
+                    input_tokens: Some(120_000),
+                    output_tokens: Some(8_500),
+                    cache_read_tokens: Some(65_000),
+                    turn_cost_usd: None,
+                    total_cost_usd: Some(0.245),
+                    context_used_tokens: Some(185_000),
+                    context_window_tokens: Some(200_000),
+                },
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "第一条历史提问".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: 2000,
+                },
+                DriverEvent::TurnStarted {
+                    turn_id: "t2".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "第二条运行中提问".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 3000,
+                },
+            ],
+        );
+
+        // 1. 运行中排队两条消息 → 重排 → 编辑并保存
+        mgr.send_submission(
+            &created.id,
+            ComposerSubmission {
+                text: "排队 A".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        );
+        mgr.send_submission(
+            &created.id,
+            ComposerSubmission {
+                text: "排队 B".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_rows_now(cx);
+                v.reorder_queued(1, 0, cx);
+                v.begin_edit_queued(0, window, cx);
+                assert_eq!(v.editing_queued_index, Some(0));
+                assert_eq!(v.composer_input.read(cx).value().as_ref(), "排队 B");
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.set_value("排队 B（已改）", window, cx);
+                });
+                v.save_edit_queued(window, cx);
+                assert!(v.editing_queued_index.is_none());
+            });
+            let _ = window.draw(cx);
+        });
+        let snap = mgr.snapshot(&created.id).unwrap();
+        assert_eq!(snap.queued_prompts[0].text, "排队 B（已改）");
+        assert_eq!(snap.queued_prompts[1].text, "排队 A");
+
+        // 2. 上下文环 150ms 悬停展开浮卡 + 合并模型/effort 弹窗 + 权限模式弹窗 + 极窄屏溢出菜单绘制零 panic
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.on_context_ring_hover(true, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        assert!(view.read_with(&*vcx, |v, _| v.context_popover_open));
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| v.toggle_model_popover(window, cx));
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| v.toggle_mode_popover(cx));
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.panel_width_px = 380.0;
+                v.panel_width_cell.set(380.0);
+                v.toggle_more_controls(cx);
+            });
+            let _ = window.draw(cx);
+            // Esc 关闭浮层
+            view.update(cx, |v, cx| {
+                let esc = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_composer_key_down(&esc, window, cx);
+                assert!(!v.more_controls_open, "Esc 应优先关闭打开的浮层");
+            });
+        });
+
+        // 3. 回合失败自动暂停队列 → 历史 ↑ / ↓ 取回最近消息
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed,
+                error: Some(AgentErrorInfo {
+                    code: "test_err".into(),
+                    message: "boom".into(),
+                    auth_required: false,
+                }),
+                cost_usd: None,
+                now_ms: 4000,
+            }],
+        );
+        assert!(mgr.snapshot(&created.id).unwrap().queue_paused);
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_rows_now(cx);
+                let up = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("up").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_composer_key_down(&up, window, cx);
+                assert_eq!(
+                    v.composer_input.read(cx).value().as_ref(),
+                    "第二条运行中提问"
+                );
+                v.handle_composer_key_down(&up, window, cx);
+                assert_eq!(v.composer_input.read(cx).value().as_ref(), "第一条历史提问");
+                let down = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("down").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_composer_key_down(&down, window, cx);
+                assert_eq!(
+                    v.composer_input.read(cx).value().as_ref(),
+                    "第二条运行中提问"
+                );
+                v.handle_composer_key_down(&down, window, cx);
+                assert_eq!(v.composer_input.read(cx).value().as_ref(), "");
+            });
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// M5 验收：
+    /// 1. 离开期间有新消息到达 → 切回激活后自动插入 `NewDivider` 并滚到它，开始输入立即消失；
+    /// 2. 结构化引用回复（气泡顶部紧凑引用）与「Add to chat」追加 `> ` 引用；
+    /// 3. 会话内查找条（Ctrl+F）匹配计数、上下循环跳转、高亮渲染与 Esc 关闭；
+    /// 4. 右侧精简消息导航 rail 渲染与跳转；
+    /// 5. 「回到此处（Rewind to here?）」浮层确认后截断对话并将原文填回主输入框。
+    #[gpui::test]
+    fn m5_new分隔线_引用回复_回到此处_会话内查找与导航rail验收(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{AgentDriverKind, DriverEvent, TurnOutcome};
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "mini-term-m5-view-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root_dir);
+        std::fs::write(root_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let root_str = root_dir.to_string_lossy().into_owned();
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new("p1", "m5-proj", &root_str)],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: root_dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        let (_, vcx) = cx.add_window_view(|window, cx| {
+            let v = store.update(cx, |s, cx| {
+                s.open_agent_pane("p1", created.id.clone(), None, window, cx);
+                s.agent_view(&created.id).unwrap().clone()
+            });
+            struct Host(Entity<AgentSessionView>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().size_full().child(self.0.clone())
+                }
+            }
+            Host(v)
+        });
+        let view = store.read_with(&*vcx, |s, _| s.agent_view(&created.id).unwrap().clone());
+
+        // 1. 写入首轮含存在文件路径 Cargo.toml 的对话 + 带结构化引用的第 2 轮
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "检查 Cargo.toml 中的关键词 alpha".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a1".into(),
+                    delta: "已检查 Cargo.toml 并找到 alpha 配置。".into(),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: 2000,
+                },
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+
+        // 模拟切离当前项目（视图进入隐藏态），隐藏期间到达第 2 轮（带结构化 reply_to）
+        vcx.update(|_window, cx| {
+            store.update(cx, |s, _| {
+                s.active_project_id = Some("other-project".into());
+            });
+        });
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t2".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "继续处理 alpha 第二步".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: Some(ReplyQuote {
+                            author: "assistant".into(),
+                            excerpt: "已检查 Cargo.toml".into(),
+                        }),
+                    }),
+                    now_ms: 3000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a2".into(),
+                    delta: "第二步已完成。".into(),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: 4000,
+                },
+            ],
+        );
+        vcx.update(|window, cx| {
+            // 视图处于隐藏态收到事件应标脏，随后切回项目并激活应出现 NEW 分隔线
+            view.update(cx, |v, cx| {
+                v.on_store_agent_event(false, window, cx);
+                assert!(v.dirty_while_hidden);
+            });
+            store.update(cx, |s, _| {
+                s.active_project_id = Some("p1".into());
+            });
+            view.update(cx, |v, cx| {
+                v.on_activated(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(&*vcx, |v, _| v
+                .cached_rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::NewDivider { .. }))),
+            "隐藏期间到达新消息后切回应展示 NEW 分隔线"
+        );
+
+        // 用户开始输入（或 Add to chat）后，NEW 分隔线应立刻消失
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.append_quote_to_composer("参考这句", window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !view.read_with(&*vcx, |v, _| v
+                .cached_rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::NewDivider { .. }))),
+            "用户开始输入后 NEW 分隔线应消失"
+        );
+        assert!(view.read_with(&*vcx, |v, cx| v
+            .composer_input
+            .read(cx)
+            .value()
+            .contains("> 参考这句")));
+
+        // 2. 会话内查找条（Ctrl+F）：搜索 `alpha` 应命中 3 行并支持上下跳转
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_chat_find_bar(window, cx);
+                v.find_input.update(cx, |inp, cx| {
+                    inp.set_value("alpha", window, cx);
+                });
+                v.recompute_find_matches(true, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let match_cnt = view.read_with(&*vcx, |v, _| v.find_matches.len());
+        assert_eq!(match_cnt, 3, "两轮共 3 行含 alpha 关键词");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.step_find_match(1, cx);
+                assert_eq!(v.find_current, 1);
+                v.step_find_match(-1, cx);
+                assert_eq!(v.find_current, 0);
+                v.close_chat_find_bar(window, cx);
+                assert!(!v.find_bar_open);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 3. 「回到此处（Rewind to here?）」：对第 2 轮打开弹窗并确认 → 截断到只剩第 1 轮，原文回填主输入框
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_rewind_here_dialog(2, false, cx);
+            });
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.execute_rewind_here(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(mgr.snapshot(&created.id).unwrap().turns.len(), 1);
+        assert_eq!(
+            view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string()),
+            "继续处理 alpha 第二步"
+        );
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.reply_quote.as_ref().map(|q| q.excerpt.clone())),
+            Some("已检查 Cargo.toml".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

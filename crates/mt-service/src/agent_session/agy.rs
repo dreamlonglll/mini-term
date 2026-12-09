@@ -24,16 +24,15 @@ use base64::Engine as _;
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
-    DriverEvent, EffortOption, InlineFileDiff, InteractionReply, MessageAttachment, ModelOption,
-    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption, SlashCommandOption,
-    ToolStatus, TurnOutcome, format_effort_label,
+    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply, MessageAttachment,
+    ModelOption, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
+    SlashCommandOption, ToolStatus, TurnOutcome, build_unified_file_patch, format_effort_label,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use super::codex::count_patch_lines;
 use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
 
 /// 控制类 RPC 超时（首次 `session/new` 会冷启 Antigravity language server，预留 45s）。
@@ -58,12 +57,14 @@ struct AcpSessionStreamState {
     segment_seq: u64,
     active_thinking_id: Option<String>,
     active_text_id: Option<String>,
+    tool_started_at: HashMap<String, i64>,
 }
 
 impl AcpSessionStreamState {
     fn reset_turn(&mut self) {
         self.active_thinking_id = None;
         self.active_text_id = None;
+        self.tool_started_at.clear();
     }
 
     fn next_thinking_id(&mut self) -> String {
@@ -677,26 +678,8 @@ impl AgyAcpPool {
             match outcome_res {
                 Ok(Ok(val)) => {
                     if let Some(usage) = val.get("usage") {
-                        let input_tokens = usage.get("inputTokens").and_then(Value::as_u64);
-                        let output_tokens = usage.get("outputTokens").and_then(Value::as_u64);
-                        let cache_read_tokens = usage
-                            .get("cachedReadTokens")
-                            .or_else(|| usage.get("cacheReadTokens"))
-                            .and_then(Value::as_u64);
-                        if input_tokens.is_some()
-                            || output_tokens.is_some()
-                            || cache_read_tokens.is_some()
-                        {
-                            proc_bg.emit_to(
-                                &sid_bg,
-                                DriverEvent::UsageUpdated {
-                                    input_tokens,
-                                    output_tokens,
-                                    cache_read_tokens,
-                                    turn_cost_usd: None,
-                                    total_cost_usd: None,
-                                },
-                            );
+                        if let Some(ev) = parse_acp_usage_event(usage) {
+                            proc_bg.emit_to(&sid_bg, ev);
                         }
                     }
 
@@ -876,7 +859,7 @@ fn raw_id_to_string(v: &Value) -> String {
 
 fn encode_acp_prompt_blocks(sub: &ComposerSubmission) -> Vec<Value> {
     let mut blocks = Vec::new();
-    let mut text = sub.text.clone();
+    let mut text = sub.prompt_text_for_driver();
     let mentions: Vec<String> = sub
         .attachments
         .iter()
@@ -1211,6 +1194,19 @@ fn parse_acp_permission_request(
         })
         .collect();
 
+    let decision_reason = tool_call
+        .get("reason")
+        .or_else(|| params.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+    let blocked_path = tool_call
+        .get("blockedPath")
+        .or_else(|| input.get("Path").or_else(|| input.get("file_path")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+
     let interaction = PendingInteraction::ToolApproval {
         request_id: req_id.to_string(),
         tool_use_id,
@@ -1218,6 +1214,8 @@ fn parse_acp_permission_request(
         title,
         detail,
         suggestions,
+        decision_reason,
+        blocked_path,
     };
 
     Some((session_id, options, interaction))
@@ -1338,20 +1336,39 @@ fn parse_acp_session_update(
 
             match status_raw {
                 "completed" | "failed" | "cancelled" | "canceled" | "denied" => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
                     let status = match status_raw {
                         "completed" => ToolStatus::Completed,
                         "failed" => ToolStatus::Failed,
                         _ => ToolStatus::Denied,
                     };
                     let output_text = extract_acp_tool_output(update);
+                    let exit_code = extract_acp_exit_code(update);
+                    let duration_ms = update
+                        .get("durationMs")
+                        .or_else(|| update.get("duration_ms"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            stream
+                                .tool_started_at
+                                .remove(tool_id)
+                                .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                        });
                     out.push(DriverEvent::ToolCompleted {
                         item_id: tool_id.to_string(),
                         output_text,
                         file_diff,
                         status,
+                        exit_code,
+                        duration_ms,
                     });
                 }
                 _ => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let started = *stream
+                        .tool_started_at
+                        .entry(tool_id.to_string())
+                        .or_insert(now_ms);
                     if kind == "tool_call" {
                         if let Some(fin) = stream.finish_thinking() {
                             out.push(fin);
@@ -1369,6 +1386,12 @@ fn parse_acp_session_update(
                         summary,
                         input_json,
                         file_diff,
+                        started_at_ms: Some(started),
+                        parent_tool_use_id: update
+                            .get("parentToolCallId")
+                            .or_else(|| update.get("parent_tool_use_id"))
+                            .and_then(Value::as_str)
+                            .map(String::from),
                     });
                 }
             }
@@ -1384,7 +1407,9 @@ fn parse_acp_session_update(
                             let label = e.get("content").and_then(Value::as_str)?.to_string();
                             let status = match e.get("status").and_then(Value::as_str) {
                                 Some("completed") => PlanStepStatus::Completed,
-                                Some("in_progress") => PlanStepStatus::InProgress,
+                                Some("in_progress" | "inProgress") => PlanStepStatus::InProgress,
+                                Some("cancelled" | "canceled") => PlanStepStatus::Cancelled,
+                                Some("failed") => PlanStepStatus::Failed,
                                 _ => PlanStepStatus::Pending,
                             };
                             Some(PlanStep { label, status })
@@ -1440,8 +1465,62 @@ fn parse_acp_session_update(
             .and_then(Value::as_str)
             .map(|m| vec![DriverEvent::ModeChanged(PermissionMode::from_acp_mode(m))])
             .unwrap_or_default(),
+        "usage_update" | "token_usage" | "usage" => {
+            let usage_obj = update.get("usage").unwrap_or(update);
+            parse_acp_usage_event(usage_obj).into_iter().collect()
+        }
         _ => Vec::new(),
     }
+}
+
+/// D7：从 ACP `usage` 载荷中提取输入/输出/缓存/上下文已用量与上下文窗口大小。
+fn parse_acp_usage_event(usage: &Value) -> Option<DriverEvent> {
+    let input_tokens = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output_tokens = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let cache_read_tokens = usage
+        .get("cachedReadTokens")
+        .or_else(|| usage.get("cacheReadTokens"))
+        .or_else(|| usage.get("cache_read_tokens"))
+        .and_then(Value::as_u64);
+    let context_used_tokens = usage
+        .get("contextTokens")
+        .or_else(|| usage.get("contextUsedTokens"))
+        .or_else(|| usage.get("totalContextTokens"))
+        .or_else(|| usage.get("used"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let sum = input_tokens.unwrap_or(0) + cache_read_tokens.unwrap_or(0);
+            (sum > 0).then_some(sum)
+        });
+    let context_window_tokens = usage
+        .get("contextWindow")
+        .or_else(|| usage.get("maxContextTokens"))
+        .or_else(|| usage.get("modelContextWindow"))
+        .or_else(|| usage.get("size"))
+        .and_then(Value::as_u64);
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && cache_read_tokens.is_none()
+        && context_used_tokens.is_none()
+        && context_window_tokens.is_none()
+    {
+        return None;
+    }
+    Some(DriverEvent::UsageUpdated {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        turn_cost_usd: None,
+        total_cost_usd: None,
+        context_used_tokens,
+        context_window_tokens,
+    })
 }
 
 fn extract_acp_content_text(content: Option<&Value>) -> String {
@@ -1488,6 +1567,19 @@ fn extract_acp_tool_output(update: &Value) -> Option<String> {
     None
 }
 
+fn extract_acp_exit_code(update: &Value) -> Option<i32> {
+    update
+        .get("exitCode")
+        .or_else(|| update.get("exit_code"))
+        .or_else(|| {
+            update
+                .get("rawOutput")
+                .and_then(|r| r.get("exitCode").or_else(|| r.get("exit_code")))
+        })
+        .and_then(Value::as_i64)
+        .map(|c| c as i32)
+}
+
 fn extract_acp_tool_diff(update: &Value) -> Option<InlineFileDiff> {
     if let Some(arr) = update.get("content").and_then(Value::as_array) {
         for item in arr {
@@ -1497,25 +1589,39 @@ fn extract_acp_tool_diff(update: &Value) -> Option<InlineFileDiff> {
                     .and_then(Value::as_str)
                     .unwrap_or("file")
                     .to_string();
+                let old_path = item
+                    .get("oldPath")
+                    .or_else(|| item.get("old_path"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != path)
+                    .map(String::from);
                 let old_text = item.get("oldText").and_then(Value::as_str).unwrap_or("");
                 let new_text = item.get("newText").and_then(Value::as_str).unwrap_or("");
-                let mut patch = String::new();
-                for l in old_text.lines().take(40) {
-                    patch.push('-');
-                    patch.push_str(l);
-                    patch.push('\n');
-                }
-                for l in new_text.lines().take(40) {
-                    patch.push('+');
-                    patch.push_str(l);
-                    patch.push('\n');
-                }
-                let (added, removed) = count_patch_lines(&patch);
+                let change_kind = if old_path.is_some() {
+                    DiffChangeKind::Renamed
+                } else if old_text.is_empty() && !new_text.is_empty() {
+                    DiffChangeKind::Added
+                } else if new_text.is_empty() && !old_text.is_empty() {
+                    DiffChangeKind::Deleted
+                } else {
+                    DiffChangeKind::Modified
+                };
+                let (patch, added, removed, truncated) = build_unified_file_patch(
+                    &path,
+                    old_path.as_deref(),
+                    change_kind,
+                    old_text,
+                    new_text,
+                    160,
+                );
                 return Some(InlineFileDiff {
                     file_path: path,
+                    old_path,
+                    change_kind,
                     added_lines: added,
                     removed_lines: removed,
                     preview_patch: patch,
+                    truncated,
                 });
             }
         }

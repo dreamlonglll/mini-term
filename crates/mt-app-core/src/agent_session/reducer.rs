@@ -7,6 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::tree::PaneStatus;
 
+use super::composer_logic::infer_model_context_window;
 use super::model::*;
 
 /// 自动从首条用户消息生成标题时的最大字素数。
@@ -26,6 +27,55 @@ pub struct StatusChangeNotice {
     pub cause: Option<&'static str>,
 }
 
+/// 单次归约产生的精确增量持久化标记，供持久化写线程按条目/回合落盘并合并。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersistDelta {
+    /// 线程元数据行有变更（标题 / 模型 / 推理强度 / 权限模式 / CLI 会话 ID / 用量 / 更新时间）。
+    pub thread_meta: bool,
+    /// 需要 upsert 元数据的回合 `seq` 集合。
+    pub dirty_turns: Vec<u64>,
+    /// 需要 upsert 的原子条目 `(turn_seq, item_idx)` 集合。
+    pub dirty_items: Vec<(u64, usize)>,
+    /// 需要整表替换回合与条目（例如 `HistoryLoaded` / Rewind 截断）。
+    pub replace_all_turns: bool,
+    /// 必须立即刷盘，不得等待 300ms 合并窗口（回合结束 / 审批 / 进程退出 / 认证失效）。
+    pub flush_immediately: bool,
+}
+
+impl PersistDelta {
+    pub fn is_empty(&self) -> bool {
+        !self.thread_meta
+            && self.dirty_turns.is_empty()
+            && self.dirty_items.is_empty()
+            && !self.replace_all_turns
+    }
+
+    pub fn mark_turn(&mut self, seq: u64) {
+        if !self.dirty_turns.contains(&seq) {
+            self.dirty_turns.push(seq);
+        }
+    }
+
+    pub fn mark_item(&mut self, seq: u64, idx: usize) {
+        let key = (seq, idx);
+        if !self.dirty_items.contains(&key) {
+            self.dirty_items.push(key);
+        }
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        self.thread_meta |= other.thread_meta;
+        self.replace_all_turns |= other.replace_all_turns;
+        self.flush_immediately |= other.flush_immediately;
+        for seq in other.dirty_turns {
+            self.mark_turn(seq);
+        }
+        for (seq, idx) in other.dirty_items {
+            self.mark_item(seq, idx);
+        }
+    }
+}
+
 /// `reduce_event` 产出的副作用指令。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReduceEffects {
@@ -35,13 +85,96 @@ pub struct ReduceEffects {
     pub content_changed: bool,
     /// 需要持久化到 `agent_sessions.db`（流式 delta 为 `false`，回合边界/工具完成/审批为 `true`）。
     pub persist_dirty: bool,
+    /// 精确的增量写盘范围（P0-2：避免单次工具事件重写全部历史回合）。
+    pub persist_delta: PersistDelta,
     /// 回合结束后宿主可从 `queued_prompts` 弹出下一条发送。
     pub flush_queue: bool,
     /// 若状态或 attention 发生变化，交给 `DoneTracker` / `AlertHub` 处理。
     pub status_notice: Option<StatusChangeNotice>,
 }
 
-/// 根据工具名归一工具大类，供 UI 收束连续只读工具与抽取内联 Diff。
+/// 将积压队列中连续且针对同一 `item_id` 的流式 delta 合并为单条事件，
+/// 减少高频流式输出时的写锁竞争与重复扫描（P0-5）。
+pub fn coalesce_driver_events(events: Vec<DriverEvent>) -> Vec<DriverEvent> {
+    let mut out: Vec<DriverEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        match (out.last_mut(), ev) {
+            (
+                Some(DriverEvent::TextDelta {
+                    item_id: prev_id,
+                    delta: prev_delta,
+                }),
+                DriverEvent::TextDelta { item_id, delta },
+            ) if *prev_id == item_id => {
+                prev_delta.push_str(&delta);
+            }
+            (
+                Some(DriverEvent::ThinkingDelta {
+                    item_id: prev_id,
+                    delta: prev_delta,
+                }),
+                DriverEvent::ThinkingDelta { item_id, delta },
+            ) if *prev_id == item_id => {
+                prev_delta.push_str(&delta);
+            }
+            (
+                Some(DriverEvent::ToolOutputDelta {
+                    item_id: prev_id,
+                    delta: prev_delta,
+                }),
+                DriverEvent::ToolOutputDelta { item_id, delta },
+            ) if *prev_id == item_id => {
+                prev_delta.push_str(&delta);
+            }
+            (_, ev) => out.push(ev),
+        }
+    }
+    out
+}
+
+/// 在单次写锁内批量合并并归约一批 `DriverEvent`，聚合副作用与精确脏集。
+pub fn reduce_events_batch(
+    state: &mut AgentThreadState,
+    events: Vec<DriverEvent>,
+) -> ReduceEffects {
+    let coalesced = coalesce_driver_events(events);
+    if coalesced.is_empty() {
+        return ReduceEffects::default();
+    }
+    let old_status = state.status.to_pane_status();
+    let old_attention = state.needs_attention();
+    let mut combined = ReduceEffects::default();
+    let mut last_cause: Option<&'static str> = None;
+
+    for ev in coalesced {
+        let eff = reduce_event(state, ev);
+        combined.structural_changed |= eff.structural_changed;
+        combined.content_changed |= eff.content_changed;
+        combined.persist_dirty |= eff.persist_dirty;
+        combined.persist_delta.merge_from(eff.persist_delta);
+        combined.flush_queue |= eff.flush_queue;
+        if let Some(notice) = eff.status_notice
+            && notice.cause.is_some()
+        {
+            last_cause = notice.cause;
+        }
+    }
+
+    let new_status = state.status.to_pane_status();
+    let new_attention = state.needs_attention();
+    if new_status != old_status || new_attention != old_attention || last_cause.is_some() {
+        combined.status_notice = Some(StatusChangeNotice {
+            old_status,
+            new_status,
+            old_attention,
+            new_attention,
+            cause: last_cause,
+        });
+    }
+    combined
+}
+
+/// 根据工具名归一工具大类，供 UI 图标、动词三态、摘要句与内联 Diff 使用（D1）。
 pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
     let lower = tool_name.trim().to_ascii_lowercase();
     if lower.starts_with("mcp__") || lower.contains("mcp") {
@@ -49,9 +182,11 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
     }
     match lower.as_str() {
         "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item"
-        | "notebookread" | "list_dir" | "read_resource" | "list_resources" => ToolCategory::Read,
-        "grep" | "glob" | "search" | "find_by_name" | "grep_search" | "toolsearch"
-        | "websearch" | "webfetch" | "search_web" => ToolCategory::Search,
+        | "notebookread" | "read_resource" | "list_resources" => ToolCategory::Read,
+        "list_dir" | "list_files" | "glob" | "find_by_name" | "ls" => ToolCategory::ListFiles,
+        "grep" | "search" | "grep_search" | "toolsearch" => ToolCategory::Search,
+        "webfetch" | "web_fetch" | "websearch" | "web_search" | "search_web" | "fetch_url"
+        | "read_url_content" => ToolCategory::Web,
         "edit" | "edit_file" | "write" | "write_file" | "replace_file_content"
         | "multi_replace_file_content" | "multi_edit" | "notebookedit" | "filechange"
         | "apply_patch" => ToolCategory::Edit,
@@ -59,6 +194,7 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
         "task" | "agent" | "subagent" | "collabagenttoolcall" | "invoke_subagent" => {
             ToolCategory::Subagent
         }
+        "todowrite" | "todo_write" | "update_plan" => ToolCategory::Todo,
         _ => ToolCategory::Other,
     }
 }
@@ -98,6 +234,16 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             state.status = AgentRunStatus::Connecting;
             state.last_error = None;
             effects.structural_changed = true;
+        }
+        DriverEvent::Stopping => {
+            if matches!(
+                state.status,
+                AgentRunStatus::Working | AgentRunStatus::Connecting
+            ) {
+                state.status = AgentRunStatus::Stopping;
+                effects.structural_changed = true;
+                effects.content_changed = true;
+            }
         }
         DriverEvent::Initialized {
             cli_session_id,
@@ -139,12 +285,20 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 state.status,
                 AgentRunStatus::Detached | AgentRunStatus::Connecting | AgentRunStatus::Error
             ) {
-                state.status = AgentRunStatus::Idle;
+                let has_in_progress = state
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.status == TurnStatus::InProgress);
+                state.status = if has_in_progress {
+                    AgentRunStatus::Working
+                } else {
+                    AgentRunStatus::Idle
+                };
             }
             state.last_error = None;
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
         }
         DriverEvent::ConfigOptionsUpdated {
             model,
@@ -183,7 +337,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
         }
         DriverEvent::CommandsUpdated(commands) => {
             if !commands.is_empty() {
@@ -203,9 +357,23 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         } => {
             state.cli_session_id = Some(cli_session_id);
             if !turns.is_empty() {
+                let pending_optimistic = state
+                    .turns
+                    .last()
+                    .filter(|t| {
+                        t.status == TurnStatus::InProgress && t.id.starts_with("optimistic-")
+                    })
+                    .cloned();
+                let historical_len =
+                    state.turns.len().saturating_sub(usize::from(pending_optimistic.is_some()));
                 // 仅在本地还没有回合或历史更长时替换，避免覆盖更新的内存态
-                if state.turns.len() <= turns.len() {
+                if historical_len <= turns.len() {
                     state.turns = turns;
+                    if let Some(mut opt) = pending_optimistic {
+                        opt.seq = state.turns.last().map(|t| t.seq + 1).unwrap_or(1);
+                        state.turns.push(opt);
+                    }
+                    effects.persist_delta.replace_all_turns = true;
                 }
                 if !state.custom_title {
                     if let Some(title) = first_user_title(&state.turns) {
@@ -215,14 +383,24 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
+            effects.persist_delta.flush_immediately = true;
         }
         DriverEvent::TurnStarted {
             turn_id,
             user_submission,
             now_ms,
         } => {
-            state.status = AgentRunStatus::Working;
+            let is_optimistic = turn_id.starts_with("optimistic-");
+            let was_cold = matches!(
+                state.status,
+                AgentRunStatus::Detached | AgentRunStatus::Connecting | AgentRunStatus::Error
+            );
+            state.status = if is_optimistic && was_cold {
+                AgentRunStatus::Connecting
+            } else {
+                AgentRunStatus::Working
+            };
             state.last_error = None;
             state.updated_at_ms = now_ms;
 
@@ -234,7 +412,9 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
 
             if reuse_last {
                 if let Some(last) = state.turns.last_mut() {
+                    let seq = last.seq;
                     last.id = turn_id;
+                    effects.persist_delta.mark_turn(seq);
                     if let Some(sub) = user_submission {
                         let has_user = last
                             .items
@@ -249,11 +429,15 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                             last.items.insert(
                                 0,
                                 TimelineItem::UserMessage {
-                                    id: format!("user-{}", last.seq),
+                                    id: format!("user-{seq}"),
                                     text: sub.text,
                                     attachments: sub.attachments,
+                                    reply_to: sub.reply_to,
                                 },
                             );
+                            for idx in 0..last.items.len() {
+                                effects.persist_delta.mark_item(seq, idx);
+                            }
                         }
                     }
                 }
@@ -270,8 +454,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                         id: format!("user-{seq}"),
                         text: sub.text,
                         attachments: sub.attachments,
+                        reply_to: sub.reply_to,
                     });
                 }
+                let has_user = !items.is_empty();
                 state.turns.push(AgentTurn {
                     id: turn_id,
                     seq,
@@ -282,14 +468,18 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     turn_diff: None,
                     cost_usd: None,
                 });
+                effects.persist_delta.mark_turn(seq);
+                if has_user {
+                    effects.persist_delta.mark_item(seq, 0);
+                }
             }
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
         }
         DriverEvent::ThinkingDelta { item_id, delta } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::Thinking { text, .. }) =
+            let (turn, created) = ensure_active_turn(state);
+            if let Some((_, TimelineItem::Thinking { text, .. })) =
                 find_item_mut(turn, &item_id)
             {
                 text.push_str(&delta);
@@ -302,17 +492,20 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     finished: false,
                 });
             }
+            if created {
+                effects.persist_delta.mark_turn(turn.seq);
+            }
             effects.content_changed = true;
         }
         DriverEvent::ThinkingTokens {
             item_id,
             estimated_tokens,
         } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::Thinking {
+            let (turn, created) = ensure_active_turn(state);
+            if let Some((_, TimelineItem::Thinking {
                 estimated_tokens: tok,
                 ..
-            }) = find_item_mut(turn, &item_id)
+            })) = find_item_mut(turn, &item_id)
             {
                 *tok = Some(estimated_tokens);
             } else {
@@ -324,30 +517,37 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     finished: false,
                 });
             }
+            if created {
+                effects.persist_delta.mark_turn(turn.seq);
+            }
             effects.content_changed = true;
         }
         DriverEvent::ThinkingFinished {
             item_id,
             duration_ms,
         } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::Thinking {
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
+            if let Some((idx, TimelineItem::Thinking {
                 duration_ms: dur,
                 finished,
                 ..
-            }) = find_item_mut(turn, &item_id)
+            })) = find_item_mut(turn, &item_id)
             {
                 *finished = true;
                 if duration_ms.is_some() {
                     *dur = duration_ms;
                 }
+                effects.persist_delta.mark_item(seq, idx);
             }
             effects.content_changed = true;
-            effects.persist_dirty = true;
         }
         DriverEvent::TextDelta { item_id, delta } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::AssistantText { markdown, .. }) =
+            let (turn, created) = ensure_active_turn(state);
+            if let Some((_, TimelineItem::AssistantText { markdown, .. })) =
                 find_item_mut(turn, &item_id)
             {
                 markdown.push_str(&delta);
@@ -358,6 +558,9 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     finished: false,
                 });
             }
+            if created {
+                effects.persist_delta.mark_turn(turn.seq);
+            }
             effects.content_changed = true;
         }
         DriverEvent::TextReplaced {
@@ -365,27 +568,37 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             markdown,
             finished,
         } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::AssistantText {
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
+            let touched_idx = if let Some((idx, TimelineItem::AssistantText {
                 markdown: md,
                 finished: fin,
                 ..
-            }) = find_item_mut(turn, &item_id)
+            })) = find_item_mut(turn, &item_id)
             {
                 if !markdown.is_empty() {
                     *md = markdown;
                 }
                 *fin = finished;
+                Some(idx)
             } else if !markdown.is_empty() {
                 turn.items.push(TimelineItem::AssistantText {
                     id: item_id,
                     markdown,
                     finished,
                 });
-            }
+                Some(turn.items.len() - 1)
+            } else {
+                None
+            };
             effects.content_changed = true;
-            if finished {
-                effects.persist_dirty = true;
+            if finished
+                && let Some(idx) = touched_idx
+            {
+                effects.persist_delta.mark_item(seq, idx);
             }
         }
         DriverEvent::ToolStarted {
@@ -394,15 +607,23 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             summary,
             input_json,
             file_diff,
+            started_at_ms,
+            parent_tool_use_id,
         } => {
             let category = classify_tool_category(&name);
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::ToolCall {
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
+            let idx = if let Some((idx, TimelineItem::ToolCall {
                 summary: s,
                 input_json: inp,
                 file_diff: fd,
+                started_at_ms: started,
+                parent_tool_use_id: parent,
                 ..
-            }) = find_item_mut(turn, &item_id)
+            })) = find_item_mut(turn, &item_id)
             {
                 if !summary.is_empty() {
                     *s = summary;
@@ -413,6 +634,13 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 if file_diff.is_some() {
                     *fd = file_diff;
                 }
+                if started.is_none() && started_at_ms.is_some() {
+                    *started = started_at_ms;
+                }
+                if parent.is_none() && parent_tool_use_id.is_some() {
+                    *parent = parent_tool_use_id;
+                }
+                idx
             } else {
                 turn.items.push(TimelineItem::ToolCall {
                     id: item_id,
@@ -423,17 +651,25 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     output_text: String::new(),
                     file_diff,
                     status: ToolStatus::Running,
+                    exit_code: None,
+                    duration_ms: None,
+                    started_at_ms,
+                    parent_tool_use_id,
                 });
-            }
+                turn.items.len() - 1
+            };
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.mark_item(seq, idx);
         }
         DriverEvent::ToolOutputDelta { item_id, delta } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::ToolCall { output_text, .. }) =
+            let (turn, created) = ensure_active_turn(state);
+            if let Some((_, TimelineItem::ToolCall { output_text, .. })) =
                 find_item_mut(turn, &item_id)
             {
                 append_capped(output_text, &delta, MAX_TOOL_OUTPUT_BYTES);
+            }
+            if created {
+                effects.persist_delta.mark_turn(turn.seq);
             }
             effects.content_changed = true;
         }
@@ -442,14 +678,22 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             output_text,
             file_diff,
             status,
+            exit_code,
+            duration_ms,
         } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::ToolCall {
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
+            if let Some((idx, TimelineItem::ToolCall {
                 output_text: out,
                 file_diff: fd,
                 status: st,
+                exit_code: ec,
+                duration_ms: dur,
                 ..
-            }) = find_item_mut(turn, &item_id)
+            })) = find_item_mut(turn, &item_id)
             {
                 if let Some(text) = output_text {
                     if !text.is_empty() {
@@ -460,37 +704,77 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 if file_diff.is_some() {
                     *fd = file_diff;
                 }
+                if exit_code.is_some() {
+                    *ec = exit_code;
+                }
+                if duration_ms.is_some() {
+                    *dur = duration_ms;
+                }
                 *st = status;
+                effects.persist_delta.mark_item(seq, idx);
             }
             effects.content_changed = true;
-            effects.persist_dirty = true;
         }
         DriverEvent::PlanUpdated { item_id, steps } => {
-            let turn = ensure_active_turn(state);
-            if let Some(TimelineItem::Plan { steps: s, .. }) = find_item_mut(turn, &item_id) {
-                *s = steps;
-            } else {
-                turn.items.push(TimelineItem::Plan { id: item_id, steps });
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
             }
+            let prev_from_turn = turn.items.iter().rev().find_map(|it| match it {
+                TimelineItem::Plan { steps: s, .. } if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            });
+            let idx = if let Some((idx, TimelineItem::Plan {
+                steps: s,
+                prev_steps,
+                ..
+            })) = find_item_mut(turn, &item_id)
+            {
+                if *s != steps {
+                    *prev_steps = std::mem::replace(s, steps);
+                }
+                idx
+            } else {
+                turn.items.push(TimelineItem::Plan {
+                    id: item_id,
+                    steps,
+                    prev_steps: prev_from_turn.unwrap_or_default(),
+                });
+                turn.items.len() - 1
+            };
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.mark_item(seq, idx);
         }
         DriverEvent::TurnDiffUpdated { diff } => {
-            let turn = ensure_active_turn(state);
+            let (turn, _) = ensure_active_turn(state);
+            let seq = turn.seq;
             turn.turn_diff = Some(diff);
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.mark_turn(seq);
         }
-        DriverEvent::InteractionRequested(interaction) => {
+        DriverEvent::InteractionRequested(mut interaction) => {
             explicit_cause = Some(interaction.attention_cause());
+            if let PendingInteraction::PlanApproval {
+                ref mut restore_mode,
+                ..
+            } = interaction
+                && restore_mode.is_none()
+            {
+                *restore_mode = state.pre_plan_mode.or(Some(PermissionMode::Manual));
+            }
             if let PendingInteraction::ToolApproval {
                 tool_use_id: Some(tid),
                 ..
             } = &interaction
             {
                 if let Some(turn) = state.turns.last_mut() {
-                    if let Some(TimelineItem::ToolCall { status, .. }) = find_item_mut(turn, tid) {
+                    let seq = turn.seq;
+                    if let Some((idx, TimelineItem::ToolCall { status, .. })) =
+                        find_item_mut(turn, tid)
+                    {
                         *status = ToolStatus::WaitingApproval;
+                        effects.persist_delta.mark_item(seq, idx);
                     }
                 }
             }
@@ -503,9 +787,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
+            effects.persist_delta.flush_immediately = true;
         }
-        DriverEvent::InteractionResolved { request_id, denied } => {
+        DriverEvent::InteractionResolved {
+            request_id,
+            denied,
+            summary_text,
+        } => {
             let removed = state
                 .pending_interactions
                 .iter()
@@ -514,40 +803,70 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             if let Some(PendingInteraction::ToolApproval {
                 tool_use_id: Some(tid),
                 ..
-            }) = removed
+            }) = &removed
             {
                 if let Some(turn) = state.turns.last_mut() {
-                    if let Some(TimelineItem::ToolCall { status, .. }) = find_item_mut(turn, &tid) {
+                    let seq = turn.seq;
+                    if let Some((idx, TimelineItem::ToolCall { status, .. })) =
+                        find_item_mut(turn, tid)
+                    {
                         *status = if denied {
                             ToolStatus::Denied
                         } else {
                             ToolStatus::Running
                         };
+                        effects.persist_delta.mark_item(seq, idx);
                     }
                 }
             }
+            // §5.4：审批答完后在时间线留一条轻量的决策记录
+            if let Some(summary) = summary_text.filter(|s| !s.trim().is_empty())
+                && let Some(turn) = state.turns.last_mut()
+            {
+                let seq = turn.seq;
+                let id = format!("approval-log-{seq}-{}", turn.items.len());
+                turn.items.push(TimelineItem::SystemNotice {
+                    id,
+                    level: if denied {
+                        NoticeLevel::Warning
+                    } else {
+                        NoticeLevel::Info
+                    },
+                    text: summary,
+                    notice_kind: NoticeKind::ApprovalDecision,
+                    details: None,
+                    action: None,
+                });
+                effects.persist_delta.mark_item(seq, turn.items.len() - 1);
+            }
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
+            effects.persist_delta.flush_immediately = true;
         }
         DriverEvent::ModeChanged(mode) => {
+            if mode == PermissionMode::Plan && state.permission_mode != PermissionMode::Plan {
+                state.pre_plan_mode = Some(state.permission_mode);
+            } else if mode != PermissionMode::Plan {
+                state.pre_plan_mode = None;
+            }
             state.permission_mode = mode;
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
         }
         DriverEvent::ModelChanged(model) => {
             state.model = Some(model);
             sync_efforts_from_active_model(state);
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
         }
         DriverEvent::EffortChanged(effort) => {
             state.reasoning_effort = effort.filter(|s| !s.trim().is_empty());
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
         }
         DriverEvent::UsageUpdated {
             input_tokens,
@@ -555,6 +874,8 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             cache_read_tokens,
             turn_cost_usd,
             total_cost_usd,
+            context_used_tokens,
+            context_window_tokens,
         } => {
             if let Some(v) = input_tokens {
                 state.usage.input_tokens = v;
@@ -564,6 +885,24 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             if let Some(v) = cache_read_tokens {
                 state.usage.cache_read_tokens = v;
+            }
+            if let Some(v) = context_used_tokens.filter(|&n| n > 0) {
+                state.usage.context_used_tokens = Some(v);
+            } else if state.usage.context_used_tokens.is_none()
+                && (input_tokens.is_some() || cache_read_tokens.is_some())
+            {
+                let derived = input_tokens.unwrap_or(0) + cache_read_tokens.unwrap_or(0);
+                if derived > 0 {
+                    state.usage.context_used_tokens = Some(derived);
+                }
+            }
+            if let Some(win) = context_window_tokens.filter(|&n| n > 0) {
+                state.usage.context_window_tokens = Some(win);
+            } else if state.usage.context_window_tokens.is_none()
+                && state.usage.context_used_tokens.is_some()
+            {
+                state.usage.context_window_tokens =
+                    infer_model_context_window(state.model.as_deref());
             }
             if let Some(v) = total_cost_usd {
                 state.usage.total_cost_usd = v;
@@ -576,13 +915,108 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 }
             }
             effects.content_changed = true;
+            effects.persist_delta.thread_meta = true;
         }
         DriverEvent::Notice { level, text } => {
-            let turn = ensure_active_turn(state);
+            let (kind, action) = classify_notice_from_text(level, &text);
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
             let id = format!("notice-{}-{}", turn.seq, turn.items.len());
-            turn.items.push(TimelineItem::SystemNotice { id, level, text });
+            turn.items.push(TimelineItem::SystemNotice {
+                id,
+                level,
+                text,
+                notice_kind: kind,
+                details: None,
+                action,
+            });
+            effects.persist_delta.mark_item(seq, turn.items.len() - 1);
             effects.content_changed = true;
-            effects.persist_dirty = true;
+        }
+        DriverEvent::StructuredNotice {
+            level,
+            kind,
+            text,
+            details,
+            action,
+        } => {
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
+            let id = format!("notice-{}-{}", turn.seq, turn.items.len());
+            turn.items.push(TimelineItem::SystemNotice {
+                id,
+                level,
+                text,
+                notice_kind: kind,
+                details,
+                action,
+            });
+            effects.persist_delta.mark_item(seq, turn.items.len() - 1);
+            effects.content_changed = true;
+        }
+        DriverEvent::RateLimited {
+            message,
+            retry_attempt,
+            max_attempts,
+            details,
+        } => {
+            let banner = match (retry_attempt, max_attempts) {
+                (Some(cur), Some(max)) => format!("Rate limited · Retry {cur} of {max}"),
+                (Some(cur), None) => format!("Rate limited · Retry {cur}"),
+                _ => "Rate limited · retrying".to_string(),
+            };
+            state.rate_limit_banner = Some(banner.clone());
+            let display_text = if message.trim().is_empty() {
+                banner
+            } else if let (Some(cur), Some(max)) = (retry_attempt, max_attempts) {
+                format!("Retry {cur} of {max}. {message}")
+            } else {
+                message
+            };
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
+            // 同回合若尾条已是 RateLimited 通知则就地更新重试计数，避免刷屏
+            if let Some((
+                idx,
+                TimelineItem::SystemNotice {
+                    text,
+                    details: det,
+                    notice_kind: NoticeKind::RateLimited,
+                    ..
+                },
+            )) = turn
+                .items
+                .iter_mut()
+                .enumerate()
+                .last()
+            {
+                *text = display_text;
+                if details.is_some() {
+                    *det = details;
+                }
+                effects.persist_delta.mark_item(seq, idx);
+            } else {
+                let id = format!("ratelimit-{}-{}", turn.seq, turn.items.len());
+                turn.items.push(TimelineItem::SystemNotice {
+                    id,
+                    level: NoticeLevel::Warning,
+                    text: display_text,
+                    notice_kind: NoticeKind::RateLimited,
+                    details,
+                    action: Some(NoticeAction::Retry),
+                });
+                effects.persist_delta.mark_item(seq, turn.items.len() - 1);
+            }
+            effects.content_changed = true;
         }
         DriverEvent::TurnCompleted {
             outcome,
@@ -592,8 +1026,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         } => {
             state.updated_at_ms = now_ms;
             state.pending_interactions.clear();
+            state.rate_limit_banner = None;
 
             if let Some(turn) = state.turns.last_mut() {
+                let seq = turn.seq;
                 turn.completed_at_ms = Some(now_ms);
                 if cost_usd.is_some() {
                     turn.cost_usd = cost_usd;
@@ -603,10 +1039,13 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     TurnOutcome::Interrupted => TurnStatus::Interrupted,
                     TurnOutcome::Failed => TurnStatus::Failed,
                 };
-                for item in &mut turn.items {
+                for (idx, item) in turn.items.iter_mut().enumerate() {
                     match item {
                         TimelineItem::AssistantText { finished, .. }
-                        | TimelineItem::Thinking { finished, .. } => *finished = true,
+                        | TimelineItem::Thinking { finished, .. } => {
+                            *finished = true;
+                            effects.persist_delta.mark_item(seq, idx);
+                        }
                         TimelineItem::ToolCall { status, .. }
                             if matches!(*status, ToolStatus::Running | ToolStatus::WaitingApproval) =>
                         {
@@ -615,6 +1054,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                                 TurnOutcome::Interrupted => ToolStatus::Denied,
                                 TurnOutcome::Failed => ToolStatus::Failed,
                             };
+                            effects.persist_delta.mark_item(seq, idx);
                         }
                         _ => {}
                     }
@@ -625,13 +1065,19 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     } else {
                         NoticeLevel::Error
                     };
+                    let (kind, action) = classify_error_notice(err);
                     let id = format!("err-{}-{}", turn.seq, turn.items.len());
                     turn.items.push(TimelineItem::SystemNotice {
                         id,
                         level,
                         text: err.message.clone(),
+                        notice_kind: kind,
+                        details: Some(format!("[{}] {}", err.code, err.message)),
+                        action,
                     });
+                    effects.persist_delta.mark_item(seq, turn.items.len() - 1);
                 }
+                effects.persist_delta.mark_turn(seq);
             }
 
             if let Some(c) = cost_usd {
@@ -645,7 +1091,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     state.status = AgentRunStatus::Idle;
                     state.last_error = None;
                     explicit_cause = Some("Stop");
-                    if !state.queued_prompts.is_empty() {
+                    if !state.queue_paused && !state.queued_prompts.is_empty() {
                         effects.flush_queue = true;
                     }
                 }
@@ -659,6 +1105,9 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     } else {
                         AgentRunStatus::Idle
                     };
+                    if !state.queued_prompts.is_empty() {
+                        state.queue_paused = true;
+                    }
                     state.last_error = error;
                     explicit_cause = Some("StopFailure");
                 }
@@ -666,19 +1115,37 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
 
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
+            effects.persist_delta.flush_immediately = true;
         }
         DriverEvent::AuthExpired { message } => {
             state.status = AgentRunStatus::Error;
+            state.rate_limit_banner = None;
             state.last_error = Some(AgentErrorInfo {
                 code: "unauthorized".to_string(),
                 message: message.clone(),
                 auth_required: true,
             });
+            let (turn, created) = ensure_active_turn(state);
+            let seq = turn.seq;
+            if created {
+                effects.persist_delta.mark_turn(seq);
+            }
+            let id = format!("auth-{}-{}", turn.seq, turn.items.len());
+            turn.items.push(TimelineItem::SystemNotice {
+                id,
+                level: NoticeLevel::AuthRequired,
+                text: message,
+                notice_kind: NoticeKind::AuthRequired,
+                details: None,
+                action: Some(NoticeAction::SignIn),
+            });
+            effects.persist_delta.mark_item(seq, turn.items.len() - 1);
             explicit_cause = Some("StopFailure");
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
+            effects.persist_delta.flush_immediately = true;
         }
         DriverEvent::ProcessExited {
             graceful,
@@ -686,6 +1153,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             stderr_tail,
         } => {
             state.pending_interactions.clear();
+            state.rate_limit_banner = None;
             if graceful {
                 // 空闲回收或宿主主动关闭 stdin：静默回到 Detached，不丢内容也不报红
                 if state.status != AgentRunStatus::Error {
@@ -693,13 +1161,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 }
             } else {
                 state.status = AgentRunStatus::Error;
-                let detail = stderr_tail
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| format!(" ({})", s.trim()))
-                    .unwrap_or_default();
+                let raw_stderr = stderr_tail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 let msg = match exit_code {
-                    Some(c) => format!("{} 进程异常退出 (exit={c}){detail}", state.driver.label()),
-                    None => format!("{} 进程意外终止{detail}", state.driver.label()),
+                    Some(c) => format!("{} 进程异常退出 (exit={c})", state.driver.label()),
+                    None => format!("{} 进程意外终止", state.driver.label()),
                 };
                 state.last_error = Some(AgentErrorInfo {
                     code: "process_exited".to_string(),
@@ -707,23 +1176,32 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     auth_required: false,
                 });
                 if let Some(turn) = state.turns.last_mut() {
+                    let seq = turn.seq;
                     if turn.status == TurnStatus::InProgress {
                         turn.status = TurnStatus::Failed;
+                        effects.persist_delta.mark_turn(seq);
                     }
                     let id = format!("exit-{}-{}", turn.seq, turn.items.len());
                     turn.items.push(TimelineItem::SystemNotice {
                         id,
                         level: NoticeLevel::Error,
                         text: msg,
+                        notice_kind: NoticeKind::ProcessExited,
+                        details: raw_stderr,
+                        action: Some(NoticeAction::Retry),
                     });
+                    effects.persist_delta.mark_item(seq, turn.items.len() - 1);
                 }
                 explicit_cause = Some("StopFailure");
             }
             effects.structural_changed = true;
             effects.content_changed = true;
-            effects.persist_dirty = true;
+            effects.persist_delta.thread_meta = true;
+            effects.persist_delta.flush_immediately = true;
         }
     }
+
+    effects.persist_dirty = !effects.persist_delta.is_empty();
 
     let new_status = state.status.to_pane_status();
     let new_attention = state.needs_attention();
@@ -767,7 +1245,8 @@ fn sync_efforts_from_active_model(state: &mut AgentThreadState) {
     }
 }
 
-fn ensure_active_turn(state: &mut AgentThreadState) -> &mut AgentTurn {
+fn ensure_active_turn(state: &mut AgentThreadState) -> (&mut AgentTurn, bool) {
+    let mut created = false;
     if state.turns.is_empty() {
         state.turns.push(AgentTurn {
             id: "turn-1".to_string(),
@@ -779,19 +1258,20 @@ fn ensure_active_turn(state: &mut AgentThreadState) -> &mut AgentTurn {
             turn_diff: None,
             cost_usd: None,
         });
+        created = true;
     }
-    state.turns.last_mut().expect("turns non-empty")
+    (state.turns.last_mut().expect("turns non-empty"), created)
 }
 
-fn find_item_mut<'a>(turn: &'a mut AgentTurn, item_id: &str) -> Option<&'a mut TimelineItem> {
-    turn.items.iter_mut().rev().find(|it| match it {
-        TimelineItem::UserMessage { id, .. }
-        | TimelineItem::Thinking { id, .. }
-        | TimelineItem::AssistantText { id, .. }
-        | TimelineItem::ToolCall { id, .. }
-        | TimelineItem::Plan { id, .. }
-        | TimelineItem::SystemNotice { id, .. } => id == item_id,
-    })
+fn find_item_mut<'a>(
+    turn: &'a mut AgentTurn,
+    item_id: &str,
+) -> Option<(usize, &'a mut TimelineItem)> {
+    turn.items
+        .iter_mut()
+        .enumerate()
+        .rev()
+        .find(|(_, it)| it.id() == item_id)
 }
 
 fn first_user_title(turns: &[AgentTurn]) -> Option<String> {
@@ -805,6 +1285,161 @@ fn first_user_title(turns: &[AgentTurn]) -> Option<String> {
         }
     }
     None
+}
+
+/// 根据错误码与原文自动推导通知分类与一键动作（§5.5 / D6）。
+pub fn classify_error_notice(err: &AgentErrorInfo) -> (NoticeKind, Option<NoticeAction>) {
+    if err.auth_required || err.code.eq_ignore_ascii_case("unauthorized") {
+        return (NoticeKind::AuthRequired, Some(NoticeAction::SignIn));
+    }
+    let combined = format!("{} {}", err.code, err.message).to_ascii_lowercase();
+    if combined.contains("rate limit")
+        || combined.contains("rate_limit")
+        || combined.contains("too many requests")
+        || combined.contains("429")
+    {
+        return (NoticeKind::RateLimited, Some(NoticeAction::Retry));
+    }
+    if combined.contains("quota")
+        || combined.contains("billing")
+        || combined.contains("credit")
+        || combined.contains("usage limit")
+    {
+        return (NoticeKind::QuotaExceeded, Some(NoticeAction::SignIn));
+    }
+    if combined.contains("context")
+        && (combined.contains("length")
+            || combined.contains("window")
+            || combined.contains("full")
+            || combined.contains("too long")
+            || combined.contains("exceed"))
+    {
+        return (NoticeKind::ContextFull, None);
+    }
+    if combined.contains("model")
+        && (combined.contains("not found")
+            || combined.contains("unavailable")
+            || combined.contains("unsupported")
+            || combined.contains("deprecated"))
+    {
+        return (NoticeKind::ModelUnavailable, Some(NoticeAction::UpdateCli));
+    }
+    if combined.contains("update") && combined.contains("cli") {
+        return (NoticeKind::Generic, Some(NoticeAction::UpdateCli));
+    }
+    if combined.contains("compact") && combined.contains("fail") {
+        return (NoticeKind::CompactFailed, Some(NoticeAction::Retry));
+    }
+    if combined.contains("resume")
+        && (combined.contains("fail") || combined.contains("not found"))
+    {
+        return (NoticeKind::SessionNotRestored, None);
+    }
+    (NoticeKind::Generic, Some(NoticeAction::Retry))
+}
+
+fn classify_notice_from_text(level: NoticeLevel, text: &str) -> (NoticeKind, Option<NoticeAction>) {
+    if level == NoticeLevel::AuthRequired {
+        return (NoticeKind::AuthRequired, Some(NoticeAction::SignIn));
+    }
+    let err = AgentErrorInfo {
+        code: String::new(),
+        message: text.to_string(),
+        auth_required: false,
+    };
+    let (kind, action) = classify_error_notice(&err);
+    if kind == NoticeKind::Generic && level == NoticeLevel::Info {
+        (NoticeKind::Generic, None)
+    } else {
+        (kind, action)
+    }
+}
+
+/// P0-4：应用重启加载持久化会话时，收尾遗留的进行中回合与未完成工具。
+///
+/// - 把所有 `TurnStatus::InProgress` 转为 `TurnStatus::Interrupted`；
+/// - 把其中的 `ToolStatus::Running | WaitingApproval` 转为 `ToolStatus::Failed`，
+///   未结束的 `Thinking` / `AssistantText` 标为 `finished = true`；
+/// - 清空 `pending_interactions` 与 `rate_limit_banner`；
+/// - 若确实存在被中断的回合，在末回合追加一条带 `NoticeAction::Continue` 的
+///   `NoticeKind::InterruptedOnRestart` 通知。
+///
+/// 返回 `true` 表示状态发生了修复，调用方应写回数据库。
+pub fn reconcile_interrupted_on_load(state: &mut AgentThreadState) -> bool {
+    let mut fixed_any = false;
+    let mut last_interrupted_turn_idx: Option<usize> = None;
+
+    for (t_idx, turn) in state.turns.iter_mut().enumerate() {
+        let mut turn_touched = false;
+        if turn.status == TurnStatus::InProgress {
+            turn.status = TurnStatus::Interrupted;
+            turn_touched = true;
+            last_interrupted_turn_idx = Some(t_idx);
+        }
+        for item in &mut turn.items {
+            match item {
+                TimelineItem::ToolCall { status, .. }
+                    if matches!(*status, ToolStatus::Running | ToolStatus::WaitingApproval) =>
+                {
+                    *status = ToolStatus::Failed;
+                    turn_touched = true;
+                    last_interrupted_turn_idx = Some(t_idx);
+                }
+                TimelineItem::Thinking { finished, .. }
+                | TimelineItem::AssistantText { finished, .. }
+                    if !*finished =>
+                {
+                    *finished = true;
+                    turn_touched = true;
+                }
+                _ => {}
+            }
+        }
+        fixed_any |= turn_touched;
+    }
+
+    if !state.pending_interactions.is_empty() {
+        state.pending_interactions.clear();
+        fixed_any = true;
+    }
+    if state.rate_limit_banner.take().is_some() {
+        fixed_any = true;
+    }
+    if matches!(
+        state.status,
+        AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+    ) {
+        state.status = AgentRunStatus::Detached;
+        fixed_any = true;
+    }
+
+    if let Some(t_idx) = last_interrupted_turn_idx
+        && let Some(turn) = state.turns.get_mut(t_idx)
+    {
+        let already_has = turn.items.iter().any(|it| {
+            matches!(
+                it,
+                TimelineItem::SystemNotice {
+                    notice_kind: NoticeKind::InterruptedOnRestart,
+                    ..
+                }
+            )
+        });
+        if !already_has {
+            let id = format!("restart-int-{}-{}", turn.seq, turn.items.len());
+            turn.items.push(TimelineItem::SystemNotice {
+                id,
+                level: NoticeLevel::Warning,
+                text: "Previous run was interrupted before finishing.".into(),
+                notice_kind: NoticeKind::InterruptedOnRestart,
+                details: None,
+                action: Some(NoticeAction::Continue),
+            });
+            fixed_any = true;
+        }
+    }
+
+    fixed_any
 }
 
 fn append_capped(buf: &mut String, chunk: &str, max_bytes: usize) {
@@ -849,6 +1484,7 @@ mod tests {
             text: "second prompt".into(),
             attachments: vec![],
             steer: false,
+            reply_to: None,
         });
 
         let e1 = reduce_event(
@@ -859,6 +1495,7 @@ mod tests {
                     text: "修复登录模块里面的 JWT 并发刷新竞态问题并且补充单元测试".into(),
                     attachments: vec![],
                     steer: false,
+                    reply_to: None,
                 }),
                 now_ms: 2000,
             },
@@ -920,6 +1557,8 @@ mod tests {
                 summary: "cargo test".into(),
                 input_json: "{}".into(),
                 file_diff: None,
+                started_at_ms: Some(1000),
+                parent_tool_use_id: None,
             },
         );
 
@@ -936,6 +1575,8 @@ mod tests {
                     reason: None,
                 },
                 suggestions: vec![],
+                decision_reason: Some("Needs shell execution".into()),
+                blocked_path: None,
             }),
         );
         assert!(st.needs_attention());
@@ -950,10 +1591,65 @@ mod tests {
             DriverEvent::InteractionResolved {
                 request_id: "req-1".into(),
                 denied: false,
+                summary_text: Some("Allowed PowerShell".into()),
             },
         );
         assert!(!st.needs_attention());
         assert_eq!(st.status_light(), crate::tree::StatusLight::AiWorking);
+        assert!(st.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice {
+                notice_kind: NoticeKind::ApprovalDecision,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn p0_4_reconcile_interrupted_on_load_marks_turns_and_tools_and_adds_continue_notice() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "run build".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 1000,
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::ToolStarted {
+                item_id: "tool-1".into(),
+                name: "Bash".into(),
+                summary: "cargo build".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(1100),
+                parent_tool_use_id: None,
+            },
+        );
+        assert!(reconcile_interrupted_on_load(&mut st));
+        assert_eq!(st.status, AgentRunStatus::Detached);
+        assert_eq!(st.turns[0].status, TurnStatus::Interrupted);
+        assert!(matches!(
+            &st.turns[0].items[1],
+            TimelineItem::ToolCall { status: ToolStatus::Failed, .. }
+        ));
+        assert!(st.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice {
+                notice_kind: NoticeKind::InterruptedOnRestart,
+                action: Some(NoticeAction::Continue),
+                ..
+            }
+        )));
+        // 幂等性：再次调用不重复插通知
+        assert!(!reconcile_interrupted_on_load(&mut st));
     }
 
     #[test]
@@ -963,6 +1659,7 @@ mod tests {
             text: "queued".into(),
             attachments: vec![],
             steer: false,
+            reply_to: None,
         });
         reduce_event(
             &mut st,
@@ -1001,6 +1698,12 @@ mod tests {
     fn tool_categories_classify_readonly_vs_edit() {
         assert!(classify_tool_category("Read").is_collapsible_readonly());
         assert!(classify_tool_category("Grep").is_collapsible_readonly());
+        assert!(classify_tool_category("Glob").is_collapsible_readonly());
+        assert_eq!(classify_tool_category("Glob"), ToolCategory::ListFiles);
+        assert_eq!(classify_tool_category("list_dir"), ToolCategory::ListFiles);
+        assert_eq!(classify_tool_category("WebFetch"), ToolCategory::Web);
+        assert_eq!(classify_tool_category("webSearch"), ToolCategory::Web);
+        assert_eq!(classify_tool_category("TodoWrite"), ToolCategory::Todo);
         assert!(!classify_tool_category("Edit").is_collapsible_readonly());
         assert_eq!(classify_tool_category("Write"), ToolCategory::Edit);
         assert_eq!(classify_tool_category("PowerShell"), ToolCategory::Shell);
@@ -1113,5 +1816,156 @@ mod tests {
         );
         assert!(agy.available_efforts.is_empty());
         assert!(agy.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn coalesce_merges_adjacent_same_item_deltas_preserving_boundaries() {
+        let coalesced = coalesce_driver_events(vec![
+            DriverEvent::TextDelta {
+                item_id: "m1".into(),
+                delta: "Hel".into(),
+            },
+            DriverEvent::TextDelta {
+                item_id: "m1".into(),
+                delta: "lo".into(),
+            },
+            DriverEvent::TextDelta {
+                item_id: "m2".into(),
+                delta: "!".into(),
+            },
+            DriverEvent::ThinkingDelta {
+                item_id: "th1".into(),
+                delta: "a".into(),
+            },
+            DriverEvent::ThinkingDelta {
+                item_id: "th1".into(),
+                delta: "b".into(),
+            },
+            DriverEvent::ToolOutputDelta {
+                item_id: "t1".into(),
+                delta: "out1\n".into(),
+            },
+            DriverEvent::ToolOutputDelta {
+                item_id: "t1".into(),
+                delta: "out2\n".into(),
+            },
+        ]);
+        assert_eq!(coalesced.len(), 4);
+        assert_eq!(
+            coalesced[0],
+            DriverEvent::TextDelta {
+                item_id: "m1".into(),
+                delta: "Hello".into(),
+            }
+        );
+        assert_eq!(
+            coalesced[2],
+            DriverEvent::ThinkingDelta {
+                item_id: "th1".into(),
+                delta: "ab".into(),
+            }
+        );
+        assert_eq!(
+            coalesced[3],
+            DriverEvent::ToolOutputDelta {
+                item_id: "t1".into(),
+                delta: "out1\nout2\n".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn optimistic_cold_turn_transitions_connecting_to_working_on_initialized() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        assert_eq!(st.status, AgentRunStatus::Detached);
+
+        let e1 = reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "optimistic-1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "hello".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 1000,
+            },
+        );
+        assert_eq!(st.status, AgentRunStatus::Connecting);
+        assert_eq!(st.turns.len(), 1);
+        assert_eq!(e1.persist_delta.dirty_turns, vec![1]);
+        assert_eq!(e1.persist_delta.dirty_items, vec![(1, 0)]);
+
+        reduce_event(
+            &mut st,
+            DriverEvent::Initialized {
+                cli_session_id: Some("thr-1".into()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                models: vec![],
+                efforts: vec![],
+                commands: vec![],
+                skills: vec![],
+            },
+        );
+        assert_eq!(
+            st.status,
+            AgentRunStatus::Working,
+            "存在进行中乐观回合时 Initialized 应进入 Working 而非覆盖为 Idle"
+        );
+    }
+
+    #[test]
+    fn tool_event_marks_only_touched_item_dirty() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        for seq in 1..=5u64 {
+            st.turns.push(AgentTurn {
+                id: format!("t-{seq}"),
+                seq,
+                status: TurnStatus::Completed,
+                started_at_ms: 1000,
+                completed_at_ms: Some(2000),
+                items: vec![TimelineItem::UserMessage {
+                    id: format!("u-{seq}"),
+                    text: "hi".into(),
+                    attachments: vec![],
+                    reply_to: None,
+                }],
+                turn_diff: None,
+                cost_usd: None,
+            });
+        }
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "t-6".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "next".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 3000,
+            },
+        );
+        let eff = reduce_event(
+            &mut st,
+            DriverEvent::ToolStarted {
+                item_id: "tool-x".into(),
+                name: "Read".into(),
+                summary: "Cargo.toml".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(3100),
+                parent_tool_use_id: None,
+            },
+        );
+        assert!(eff.persist_dirty);
+        assert!(!eff.persist_delta.replace_all_turns);
+        assert!(!eff.persist_delta.thread_meta);
+        assert!(eff.persist_delta.dirty_turns.is_empty());
+        assert_eq!(eff.persist_delta.dirty_items, vec![(6, 1)]);
     }
 }

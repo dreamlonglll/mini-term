@@ -20,10 +20,11 @@ use base64::Engine as _;
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
-    DriverEvent, EffortOption, InlineFileDiff, InteractionReply, InteractiveQuestion,
-    InteractiveQuestionOption, MessageAttachment, ModelOption, PendingInteraction, PermissionMode,
-    SkillOption, SlashCommandOption, ToolStatus, TurnOutcome, format_effort_label,
-    plan_claude_skill_dispatch,
+    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
+    InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction,
+    NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
+    SkillOption, SlashCommandOption, ToolStatus, TurnOutcome, build_unified_file_patch,
+    format_effort_label, plan_claude_skill_dispatch,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -474,28 +475,177 @@ impl ClaudeSessionProcess {
                             });
                         }
                     }
-                    _ => {}
+                    "compact_boundary" | "compacting" => {
+                        let summary = msg
+                            .get("message")
+                            .or_else(|| msg.get("summary"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Context compacted");
+                        let _ = tx.send(DriverEvent::StructuredNotice {
+                            level: NoticeLevel::Info,
+                            kind: NoticeKind::Generic,
+                            text: summary.to_string(),
+                            details: None,
+                            action: None,
+                        });
+                    }
+                    "retry" | "rate_limit" | "api_retry" => {
+                        let message = msg
+                            .get("message")
+                            .or_else(|| msg.get("error"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Rate limited, retrying…")
+                            .to_string();
+                        let attempt = msg
+                            .get("attempt")
+                            .or_else(|| msg.get("retry_attempt"))
+                            .and_then(Value::as_u64)
+                            .map(|v| v as u32);
+                        let max = msg
+                            .get("max_attempts")
+                            .or_else(|| msg.get("max_retries"))
+                            .and_then(Value::as_u64)
+                            .map(|v| v as u32);
+                        let _ = tx.send(DriverEvent::RateLimited {
+                            message,
+                            retry_attempt: attempt,
+                            max_attempts: max,
+                            details: serde_json::to_string_pretty(&msg).ok(),
+                        });
+                    }
+                    other => {
+                        // D6：核查非 result 的 system 分支，避免丢弃告警/错误提示
+                        if let Some(text) = msg
+                            .get("message")
+                            .or_else(|| msg.get("error"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let level = if other.contains("err") || other.contains("fail") {
+                                NoticeLevel::Error
+                            } else if other.contains("warn") {
+                                NoticeLevel::Warning
+                            } else {
+                                NoticeLevel::Info
+                            };
+                            let kind = if other.contains("compact") && level == NoticeLevel::Error {
+                                NoticeKind::CompactFailed
+                            } else {
+                                NoticeKind::Generic
+                            };
+                            let _ = tx.send(DriverEvent::StructuredNotice {
+                                level,
+                                kind,
+                                text: text.to_string(),
+                                details: serde_json::to_string_pretty(&msg).ok(),
+                                action: (level == NoticeLevel::Error).then_some(NoticeAction::Retry),
+                            });
+                        }
+                    }
+                }
+            }
+            "rate_limit_event" => {
+                // D6：Claude CLI 顶层限流事件
+                let info = msg.get("rate_limit_info").unwrap_or(&msg);
+                let message = info
+                    .get("message")
+                    .or_else(|| msg.get("message"))
+                    .or_else(|| info.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Rate limit reached")
+                    .to_string();
+                let attempt = info
+                    .get("retry_attempt")
+                    .or_else(|| msg.get("attempt"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let max = info
+                    .get("max_attempts")
+                    .or_else(|| msg.get("max_attempts"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let _ = tx.send(DriverEvent::RateLimited {
+                    message,
+                    retry_attempt: attempt,
+                    max_attempts: max,
+                    details: serde_json::to_string_pretty(&msg).ok(),
+                });
+            }
+            "error" => {
+                let err_text = msg
+                    .get("error")
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .or_else(|| msg.get("message").and_then(Value::as_str))
+                    .unwrap_or("Claude Code error")
+                    .to_string();
+                let lower = err_text.to_ascii_lowercase();
+                if lower.contains("not logged in")
+                    || lower.contains("unauthorized")
+                    || lower.contains("authentication")
+                {
+                    let _ = tx.send(DriverEvent::AuthExpired { message: err_text });
+                } else {
+                    let _ = tx.send(DriverEvent::StructuredNotice {
+                        level: NoticeLevel::Error,
+                        kind: NoticeKind::Generic,
+                        text: err_text,
+                        details: serde_json::to_string_pretty(&msg).ok(),
+                        action: Some(NoticeAction::Retry),
+                    });
                 }
             }
             "stream_event" => {
+                let parent_id = msg
+                    .get("parent_tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(String::from);
                 if let Some(ev) = msg.get("event") {
-                    for drv_ev in stream_state.on_stream_event(ev) {
+                    for drv_ev in stream_state.on_stream_event(ev, parent_id.as_deref()) {
                         let _ = tx.send(drv_ev);
                     }
                 }
             }
             "assistant" => {
+                let parent_id = msg
+                    .get("parent_tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                if let Some(usage) = msg.get("message").and_then(|m| m.get("usage")) {
+                    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+                    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64);
+                    let cache_create = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64);
+                    let ctx_used = input_tokens.unwrap_or(0)
+                        + cache_read.unwrap_or(0)
+                        + cache_create.unwrap_or(0);
+                    if ctx_used > 0 || output_tokens.is_some() {
+                        let _ = tx.send(DriverEvent::UsageUpdated {
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens: cache_read,
+                            turn_cost_usd: None,
+                            total_cost_usd: None,
+                            context_used_tokens: (ctx_used > 0).then_some(ctx_used),
+                            context_window_tokens: None,
+                        });
+                    }
+                }
                 if let Some(blocks) = msg
                     .get("message")
                     .and_then(|m| m.get("content"))
                     .and_then(Value::as_array)
                 {
-                    for drv_ev in stream_state.on_assistant_blocks(blocks) {
+                    for drv_ev in stream_state.on_assistant_blocks(blocks, parent_id.as_deref()) {
                         let _ = tx.send(drv_ev);
                     }
                 }
             }
             "user" => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 if let Some(content) = msg.get("message").and_then(|m| m.get("content")) {
                     if let Some(blocks) = content.as_array() {
                         for b in blocks {
@@ -504,6 +654,8 @@ impl ClaudeSessionProcess {
                                     let is_err =
                                         b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                     let text = extract_tool_result_text(b.get("content"));
+                                    let exit_code = extract_claude_exit_code(b, &text, is_err);
+                                    let duration_ms = stream_state.finish_tool_duration(tid, now_ms);
                                     let _ = tx.send(DriverEvent::ToolCompleted {
                                         item_id: tid.to_string(),
                                         output_text: Some(text),
@@ -513,6 +665,8 @@ impl ClaudeSessionProcess {
                                         } else {
                                             ToolStatus::Completed
                                         },
+                                        exit_code,
+                                        duration_ms,
                                     });
                                 }
                             } else if b.get("type").and_then(Value::as_str) == Some("text") {
@@ -565,15 +719,50 @@ impl ClaudeSessionProcess {
                     (TurnOutcome::Completed, None)
                 };
 
+                let model_context_window = msg
+                    .get("modelUsage")
+                    .and_then(Value::as_object)
+                    .and_then(|map| {
+                        map.values()
+                            .filter_map(|v| {
+                                v.get("contextWindow")
+                                    .or_else(|| v.get("context_window"))
+                                    .and_then(Value::as_u64)
+                            })
+                            .filter(|&w| w > 0)
+                            .max()
+                    });
+
                 if let Some(usage) = msg.get("usage") {
+                    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+                    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+                    let cache_read_tokens = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64);
+                    let cache_create = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64);
+                    let ctx_used = input_tokens.unwrap_or(0)
+                        + cache_read_tokens.unwrap_or(0)
+                        + cache_create.unwrap_or(0);
                     let _ = tx.send(DriverEvent::UsageUpdated {
-                        input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
-                        output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
-                        cache_read_tokens: usage
-                            .get("cache_read_input_tokens")
-                            .and_then(Value::as_u64),
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
                         turn_cost_usd: cost_usd,
                         total_cost_usd: cost_usd,
+                        context_used_tokens: (ctx_used > 0).then_some(ctx_used),
+                        context_window_tokens: model_context_window,
+                    });
+                } else if model_context_window.is_some() || cost_usd.is_some() {
+                    let _ = tx.send(DriverEvent::UsageUpdated {
+                        input_tokens: None,
+                        output_tokens: None,
+                        cache_read_tokens: None,
+                        turn_cost_usd: cost_usd,
+                        total_cost_usd: cost_usd,
+                        context_used_tokens: None,
+                        context_window_tokens: model_context_window,
                     });
                 }
 
@@ -595,6 +784,7 @@ impl ClaudeSessionProcess {
 struct ClaudeStreamParser {
     turn_seq: u64,
     active_blocks: HashMap<usize, (String, String)>, // index -> (block_type, item_id)
+    tool_started_at: HashMap<String, i64>,
     last_text_id: Option<String>,
     last_thinking_id: Option<String>,
     saw_user_interrupt: bool,
@@ -610,15 +800,29 @@ impl ClaudeStreamParser {
         id
     }
 
+    fn record_tool_start(&mut self, id: &str, now_ms: i64) -> i64 {
+        *self.tool_started_at.entry(id.to_string()).or_insert(now_ms)
+    }
+
+    fn finish_tool_duration(&mut self, id: &str, now_ms: i64) -> Option<u64> {
+        let start = self.tool_started_at.remove(id)?;
+        now_ms.checked_sub(start).map(|d| d.max(0) as u64)
+    }
+
     fn reset_for_next_turn(&mut self) {
         self.turn_seq += 1;
         self.active_blocks.clear();
+        self.tool_started_at.clear();
         self.last_text_id = None;
         self.last_thinking_id = None;
         self.saw_user_interrupt = false;
     }
 
-    fn on_stream_event(&mut self, ev: &Value) -> Vec<DriverEvent> {
+    fn on_stream_event(
+        &mut self,
+        ev: &Value,
+        parent_tool_use_id: Option<&str>,
+    ) -> Vec<DriverEvent> {
         let etype = ev.get("type").and_then(Value::as_str).unwrap_or("");
         match etype {
             "content_block_start" => {
@@ -646,6 +850,8 @@ impl ClaudeStreamParser {
                             .and_then(Value::as_str)
                             .unwrap_or("Tool")
                             .to_string();
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let started = self.record_tool_start(&id, now_ms);
                         self.active_blocks.insert(idx, ("tool_use".into(), id.clone()));
                         return vec![DriverEvent::ToolStarted {
                             item_id: id,
@@ -653,6 +859,8 @@ impl ClaudeStreamParser {
                             name,
                             input_json: String::new(),
                             file_diff: None,
+                            started_at_ms: Some(started),
+                            parent_tool_use_id: parent_tool_use_id.map(String::from),
                         }];
                     }
                     _ => {}
@@ -714,8 +922,13 @@ impl ClaudeStreamParser {
         }
     }
 
-    fn on_assistant_blocks(&mut self, blocks: &[Value]) -> Vec<DriverEvent> {
+    fn on_assistant_blocks(
+        &mut self,
+        blocks: &[Value],
+        parent_tool_use_id: Option<&str>,
+    ) -> Vec<DriverEvent> {
         let mut out = Vec::new();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         for (idx, b) in blocks.iter().enumerate() {
             let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
             match btype {
@@ -760,6 +973,17 @@ impl ClaudeStreamParser {
                         .unwrap_or("Tool")
                         .to_string();
                     let input = b.get("input").unwrap_or(&Value::Null);
+                    let started = self.record_tool_start(&id, now_ms);
+                    // D3：TodoWrite 映射为结构化 PlanUpdated（仍保留工具记录便于追踪耗时与状态）
+                    if name.eq_ignore_ascii_case("TodoWrite") {
+                        let steps = parse_claude_todo_steps(input);
+                        if !steps.is_empty() {
+                            out.push(DriverEvent::PlanUpdated {
+                                item_id: format!("claude-plan-{}", self.turn_seq),
+                                steps,
+                            });
+                        }
+                    }
                     let summary = summarize_claude_tool(&name, input);
                     let file_diff = extract_claude_tool_diff(&name, input);
                     out.push(DriverEvent::ToolStarted {
@@ -768,6 +992,8 @@ impl ClaudeStreamParser {
                         summary,
                         input_json: serde_json::to_string_pretty(input).unwrap_or_default(),
                         file_diff,
+                        started_at_ms: Some(started),
+                        parent_tool_use_id: parent_tool_use_id.map(String::from),
                     });
                 }
                 _ => {}
@@ -783,16 +1009,17 @@ fn build_claude_user_content(sub: &ComposerSubmission, skills: &[SkillOption]) -
         .iter()
         .any(|a| matches!(a, MessageAttachment::LocalImage { .. }));
 
-    // 拼接 @文件 引用前缀
+    // 拼接 @文件 引用前缀（包含结构化引用回复上下文）
+    let prompt_text = sub.prompt_text_for_driver();
     let mut text = String::new();
     for att in &sub.attachments {
         if let MessageAttachment::FileMention { path, .. } = att
-            && !sub.text.contains(path)
+            && !prompt_text.contains(path)
         {
             text.push_str(&format!("@{path} "));
         }
     }
-    text.push_str(&sub.text);
+    text.push_str(&prompt_text);
 
     // 对齐 t3code `ClaudeSkillDispatch`：将消息中任意位置的 `$skill` 转为 Claude 原生可展开的末段 `/name` 块。
     let dispatch = plan_claude_skill_dispatch(&text, skills);
@@ -1006,6 +1233,36 @@ fn build_claude_interaction(
         };
     }
 
+    if tool_name == "ExitPlanMode" {
+        let plan_markdown = input
+            .get("plan")
+            .or_else(|| input.get("plan_markdown"))
+            .or_else(|| req.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return PendingInteraction::PlanApproval {
+            request_id: req_id.to_string(),
+            tool_use_id,
+            plan_markdown,
+            restore_mode: None,
+        };
+    }
+
+    let decision_reason = req
+        .get("decision_reason")
+        .or_else(|| req.get("decisionReason"))
+        .or_else(|| req.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+    let blocked_path = req
+        .get("blocked_path")
+        .or_else(|| req.get("blockedPath"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+
     let detail = match tool_name {
         "Bash" | "PowerShell" => ApprovalDetail::Command {
             command: input
@@ -1077,6 +1334,8 @@ fn build_claude_interaction(
         title: format!("请求使用 {tool_name}"),
         detail,
         suggestions,
+        decision_reason,
+        blocked_path,
     }
 }
 
@@ -1092,54 +1351,102 @@ fn summarize_claude_tool(name: &str, input: &Value) -> String {
     name.to_string()
 }
 
+fn parse_claude_todo_steps(input: &Value) -> Vec<PlanStep> {
+    let Some(arr) = input.get("todos").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let label = item
+                .get("content")
+                .or_else(|| item.get("activeForm"))
+                .or_else(|| item.get("subject"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            if label.is_empty() {
+                return None;
+            }
+            let status = match item.get("status").and_then(Value::as_str) {
+                Some("completed" | "done") => PlanStepStatus::Completed,
+                Some("in_progress" | "inProgress" | "working") => PlanStepStatus::InProgress,
+                Some("cancelled" | "canceled") => PlanStepStatus::Cancelled,
+                Some("failed" | "error") => PlanStepStatus::Failed,
+                _ => PlanStepStatus::Pending,
+            };
+            Some(PlanStep { label, status })
+        })
+        .collect()
+}
+
+fn extract_claude_exit_code(block: &Value, text: &str, is_err: bool) -> Option<i32> {
+    if let Some(code) = block
+        .get("exit_code")
+        .or_else(|| block.get("exitCode"))
+        .and_then(Value::as_i64)
+    {
+        return Some(code as i32);
+    }
+    // Claude Bash tool_result 常以 "Exit code 127\n..." 或 "... exit code: 1" 形式回传
+    for line in text.lines().take(6) {
+        let lower = line.trim().to_ascii_lowercase();
+        for prefix in ["exit code ", "exit code: ", "exit status ", "exited with code "] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                let digits: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if let Ok(code) = digits.parse::<i32>() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    if is_err { None } else { None }
+}
+
 fn extract_claude_tool_diff(name: &str, input: &Value) -> Option<InlineFileDiff> {
     let path = input.get("file_path").and_then(Value::as_str)?.to_string();
     match name {
         "Edit" => {
             let old = input.get("old_string").and_then(Value::as_str).unwrap_or("");
             let new = input.get("new_string").and_then(Value::as_str).unwrap_or("");
-            let mut patch = String::new();
-            let mut removed = 0usize;
-            let mut added = 0usize;
-            for line in old.lines() {
-                patch.push('-');
-                patch.push_str(line);
-                patch.push('\n');
-                removed += 1;
-            }
-            for line in new.lines() {
-                patch.push('+');
-                patch.push_str(line);
-                patch.push('\n');
-                added += 1;
-            }
+            let (patch, added, removed, truncated) = build_unified_file_patch(
+                &path,
+                None,
+                DiffChangeKind::Modified,
+                old,
+                new,
+                160,
+            );
             Some(InlineFileDiff {
                 file_path: path,
+                old_path: None,
+                change_kind: DiffChangeKind::Modified,
                 added_lines: added,
                 removed_lines: removed,
                 preview_patch: patch,
+                truncated,
             })
         }
         "Write" => {
             let content = input.get("content").and_then(Value::as_str).unwrap_or("");
-            let mut patch = String::new();
-            let mut added = 0usize;
-            for (idx, line) in content.lines().enumerate() {
-                added += 1;
-                if idx < 40 {
-                    patch.push('+');
-                    patch.push_str(line);
-                    patch.push('\n');
-                }
-            }
-            if added > 40 {
-                patch.push_str(&format!("… (+{} 行)\n", added - 40));
-            }
+            let (patch, added, removed, truncated) = build_unified_file_patch(
+                &path,
+                None,
+                DiffChangeKind::Added,
+                "",
+                content,
+                160,
+            );
             Some(InlineFileDiff {
                 file_path: path,
+                old_path: None,
+                change_kind: DiffChangeKind::Added,
                 added_lines: added,
-                removed_lines: 0,
+                removed_lines: removed,
                 preview_patch: patch,
+                truncated,
             })
         }
         _ => None,
@@ -1203,6 +1510,7 @@ mod tests {
             text: "$code-review check diff".into(),
             attachments: vec![],
             steer: false,
+            reply_to: None,
         };
         assert_eq!(
             build_claude_user_content(&sub1, &skills),
@@ -1214,6 +1522,7 @@ mod tests {
             text: "先用 $deploy 上线，再用 $code-review 复核".into(),
             attachments: vec![],
             steer: false,
+            reply_to: None,
         };
         let out = build_claude_user_content(&sub2, &skills);
         let arr = out.as_array().expect("expected two text blocks");
@@ -1225,5 +1534,111 @@ mod tests {
                 .contains("/deploy [The user invoked this skill. Follow the instructions at: /repo/.claude/skills/deploy/SKILL.md]")
         );
         assert_eq!(arr[1]["text"].as_str(), Some("/code-review 复核"));
+    }
+
+    #[test]
+    fn claude_parses_d1_to_d4_todo_subagent_diff_and_exit_code() {
+        let mut parser = ClaudeStreamParser::default();
+
+        // D3: TodoWrite -> PlanUpdated
+        let todo_events = parser.on_assistant_blocks(
+            &[json!({
+                "type": "tool_use",
+                "id": "todo-1",
+                "name": "TodoWrite",
+                "input": {
+                    "todos": [
+                        { "content": "Inspect diff", "status": "completed" },
+                        { "content": "Run tests", "status": "in_progress" },
+                        { "content": "Cleanup", "status": "cancelled" }
+                    ]
+                }
+            })],
+            None,
+        );
+        assert!(todo_events.iter().any(|e| matches!(
+            e,
+            DriverEvent::PlanUpdated { steps, .. }
+                if steps.len() == 3
+                    && steps[0].status == PlanStepStatus::Completed
+                    && steps[1].status == PlanStepStatus::InProgress
+                    && steps[2].status == PlanStepStatus::Cancelled
+        )));
+
+        // D4: 子代理归属 parent_tool_use_id
+        let child_events = parser.on_assistant_blocks(
+            &[json!({
+                "type": "tool_use",
+                "id": "child-read-1",
+                "name": "Read",
+                "input": { "file_path": "src/lib.rs" }
+            })],
+            Some("subagent-task-1"),
+        );
+        assert!(matches!(
+            child_events.first(),
+            Some(DriverEvent::ToolStarted {
+                item_id,
+                parent_tool_use_id: Some(parent),
+                ..
+            }) if item_id == "child-read-1" && parent == "subagent-task-1"
+        ));
+
+        // D2: Write -> Added + unified diff
+        let write_diff = extract_claude_tool_diff(
+            "Write",
+            &json!({ "file_path": "src/new.rs", "content": "fn hello() {}\n" }),
+        )
+        .expect("write diff");
+        assert_eq!(write_diff.change_kind, DiffChangeKind::Added);
+        assert_eq!(write_diff.added_lines, 1);
+        assert!(write_diff.preview_patch.contains("+++ b/src/new.rs"));
+
+        // D1: exit_code 解析
+        assert_eq!(
+            extract_claude_exit_code(&json!({}), "Exit code 2\nfailed", true),
+            Some(2)
+        );
+        assert_eq!(
+            extract_claude_exit_code(&json!({ "exit_code": 127 }), "", true),
+            Some(127)
+        );
+    }
+
+    #[test]
+    fn claude_parses_d5_plan_approval_and_decision_reason_and_blocked_path() {
+        let plan = build_claude_interaction(
+            "req-plan-1",
+            "ExitPlanMode",
+            &json!({ "tool_use_id": "tu-plan" }),
+            &json!({ "plan": "## Step 1\nUpdate schema" }),
+        );
+        assert!(matches!(
+            plan,
+            PendingInteraction::PlanApproval {
+                request_id,
+                plan_markdown,
+                ..
+            } if request_id == "req-plan-1" && plan_markdown.contains("Update schema")
+        ));
+
+        let approval = build_claude_interaction(
+            "req-bash-1",
+            "Bash",
+            &json!({
+                "tool_use_id": "tu-bash",
+                "decision_reason": "Command touches files outside workspace",
+                "blocked_path": "/etc/hosts"
+            }),
+            &json!({ "command": "cat /etc/hosts" }),
+        );
+        assert!(matches!(
+            approval,
+            PendingInteraction::ToolApproval {
+                decision_reason: Some(r),
+                blocked_path: Some(p),
+                ..
+            } if r.contains("outside workspace") && p == "/etc/hosts"
+        ));
     }
 }

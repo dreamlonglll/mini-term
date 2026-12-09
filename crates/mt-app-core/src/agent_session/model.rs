@@ -233,6 +233,8 @@ pub enum AgentRunStatus {
     Idle,
     /// 回合执行中。
     Working,
+    /// 已发送中断指令、等待底层进程收尾（§5.5 停止锁定中间态，期间新消息自动排队）。
+    Stopping,
     /// 致命错误或认证失效。
     Error,
 }
@@ -242,7 +244,7 @@ impl AgentRunStatus {
     pub fn to_pane_status(self) -> PaneStatus {
         match self {
             Self::Detached => PaneStatus::Idle,
-            Self::Connecting | Self::Working => PaneStatus::AiWorking,
+            Self::Connecting | Self::Working | Self::Stopping => PaneStatus::AiWorking,
             Self::Idle => PaneStatus::AiIdle,
             Self::Error => PaneStatus::Error,
         }
@@ -374,6 +376,24 @@ pub struct ThreadUsageSummary {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub total_cost_usd: f64,
+    /// D7：当前会话已占用的上下文 token 数（最新一次请求或回合统计）。
+    #[serde(default)]
+    pub context_used_tokens: Option<u64>,
+    /// D7：当前模型的上下文窗口上限（tokens；驱动上报优先，缺省按模型名兜底推断）。
+    #[serde(default)]
+    pub context_window_tokens: Option<u64>,
+}
+
+impl ThreadUsageSummary {
+    /// 计算上下文使用比例 `[0.0, 1.0+]`，缺少任一项或上限为 0 时返回 `None`。
+    pub fn context_usage_ratio(&self) -> Option<f32> {
+        let used = self.context_used_tokens?;
+        let window = self.context_window_tokens?;
+        if window == 0 {
+            return None;
+        }
+        Some((used as f64 / window as f64) as f32)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +428,9 @@ pub enum TurnDiffRef {
         after_ref: Option<String>,
         before_tree: String,
         after_tree: Option<String>,
+        /// P0-6：拍照时超过 16 MiB 阈值而跳过的相对路径列表，回滚时排除保护。
+        #[serde(default)]
+        skipped_large_files: Vec<String>,
     },
 }
 
@@ -427,6 +450,17 @@ pub enum MessageAttachment {
     },
 }
 
+/// 用户回复某条消息时附带的结构化引用头（§5.2：渲染进用户气泡顶部紧凑引用块）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReplyQuote {
+    /// 被引用消息作者标识（如 `"assistant"` / `"user"` 或友好标题）。
+    #[serde(default)]
+    pub author: String,
+    /// 单行或多行引用摘录（UI 气泡头做单行截断）。
+    pub excerpt: String,
+}
+
 /// Composer 提交负载。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -435,17 +469,84 @@ pub struct ComposerSubmission {
     pub attachments: Vec<MessageAttachment>,
     /// 若运行中用户选择 Steer（仅支持的驱动）则为 `true`，否则排队。
     pub steer: bool,
+    /// 可选结构化引用回复（发给底层驱动时会附带引用上下文，前端气泡顶部渲染紧凑引用头）。
+    #[serde(default)]
+    pub reply_to: Option<ReplyQuote>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl ComposerSubmission {
+    /// 供底层协议驱动发送的完整提示词（含结构化引用前缀，避免丢失上下文）。
+    pub fn prompt_text_for_driver(&self) -> String {
+        let Some(quote) = self
+            .reply_to
+            .as_ref()
+            .filter(|q| !q.excerpt.trim().is_empty())
+        else {
+            return self.text.clone();
+        };
+        let quoted: String = quote
+            .excerpt
+            .lines()
+            .take(4)
+            .map(|l| format!("> {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if self.text.trim().is_empty() {
+            quoted
+        } else {
+            format!("{quoted}\n\n{}", self.text)
+        }
+    }
+}
+
+/// 草稿中序列化的行内原子 Token（与 `gpui_component::input::InlineTokenSpan` 对应，零 GPUI 依赖）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DraftInlineToken {
+    /// 对应 `ComposerDraft.text` 中的 UTF-8 字节起止范围 `[start, end)`。
+    pub start: usize,
+    pub end: usize,
+    /// 编码后的 token 语义键（见 `composer_logic::encode_pill_token_id`）。
+    pub id: String,
+    /// 底层纯文本占位。
+    pub text: String,
+    /// 徽标展示标签。
+    pub label: String,
+}
+
+/// 按会话持久化的输入框草稿（§5.6：防抖 250ms 落 `agent_sessions.db` 的 `agent_drafts` 表）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComposerDraft {
+    pub text: String,
+    pub tokens: Vec<DraftInlineToken>,
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default)]
+    pub reply_quote: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl ComposerDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.tokens.is_empty()
+            && self.attachments.is_empty()
+            && self.reply_quote.as_deref().map(str::trim).unwrap_or("").is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolCategory {
     Read,
     Search,
+    ListFiles,
     Edit,
     Shell,
+    Web,
     Mcp,
     Subagent,
+    Todo,
     #[default]
     Other,
 }
@@ -453,8 +554,18 @@ pub enum ToolCategory {
 impl ToolCategory {
     /// 只读类工具在连续出现时可在 UI 自动收束成一组，避免刷屏。
     pub fn is_collapsible_readonly(self) -> bool {
-        matches!(self, Self::Read | Self::Search)
+        matches!(self, Self::Read | Self::Search | Self::ListFiles | Self::Web)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffChangeKind {
+    Added,
+    #[default]
+    Modified,
+    Deleted,
+    Renamed,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,9 +585,15 @@ pub enum ToolStatus {
 #[derive(Default)]
 pub struct InlineFileDiff {
     pub file_path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub change_kind: DiffChangeKind,
     pub added_lines: usize,
     pub removed_lines: usize,
     pub preview_patch: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +603,8 @@ pub enum PlanStepStatus {
     Pending,
     InProgress,
     Completed,
+    Cancelled,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +624,36 @@ pub enum NoticeLevel {
     AuthRequired,
 }
 
+/// 通知语义分类（§5.5 / D6），驱动通知条图标、折叠详情与默认动作。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeKind {
+    #[default]
+    Generic,
+    AuthRequired,
+    ProcessExited,
+    RateLimited,
+    QuotaExceeded,
+    ContextFull,
+    ModelUnavailable,
+    SessionNotRestored,
+    CompactFailed,
+    /// P0-4：应用重启后对未收尾回合做的自动中断收尾提示。
+    InterruptedOnRestart,
+    /// §5.4：审批卡答完后在时间线留下的简洁一行决策记录。
+    ApprovalDecision,
+}
+
+/// 通知条右侧一键动作（§5.5）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeAction {
+    SignIn,
+    Retry,
+    UpdateCli,
+    Continue,
+}
+
 /// 时间线上的原子展示条目。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -514,6 +663,8 @@ pub enum TimelineItem {
         text: String,
         #[serde(default)]
         attachments: Vec<MessageAttachment>,
+        #[serde(default)]
+        reply_to: Option<ReplyQuote>,
     },
     Thinking {
         id: String,
@@ -548,17 +699,48 @@ pub enum TimelineItem {
         file_diff: Option<InlineFileDiff>,
         #[serde(default)]
         status: ToolStatus,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        started_at_ms: Option<i64>,
+        /// 子代理归属标识（D4：Claude `--forward-subagent-text` 的 `parent_tool_use_id`）。
+        #[serde(default)]
+        parent_tool_use_id: Option<String>,
     },
     Plan {
         id: String,
         #[serde(default)]
         steps: Vec<PlanStep>,
+        /// 上一版任务列表快照，供时间线行内增量展示（Added / Started / Completed）。
+        #[serde(default)]
+        prev_steps: Vec<PlanStep>,
     },
     SystemNotice {
         id: String,
         level: NoticeLevel,
         text: String,
+        #[serde(default)]
+        notice_kind: NoticeKind,
+        #[serde(default)]
+        details: Option<String>,
+        #[serde(default)]
+        action: Option<NoticeAction>,
     },
+}
+
+impl TimelineItem {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::UserMessage { id, .. }
+            | Self::Thinking { id, .. }
+            | Self::AssistantText { id, .. }
+            | Self::ToolCall { id, .. }
+            | Self::Plan { id, .. }
+            | Self::SystemNotice { id, .. } => id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -643,6 +825,23 @@ pub enum PendingInteraction {
         detail: ApprovalDetail,
         #[serde(default)]
         suggestions: Vec<ApprovalSuggestion>,
+        /// D5：协议给出的决策/拦截理由（Reason）。
+        #[serde(default)]
+        decision_reason: Option<String>,
+        /// D5：被拦截访问的文件或目录路径（Needs access to）。
+        #[serde(default)]
+        blocked_path: Option<String>,
+    },
+    /// D5 / §5.4：Claude `ExitPlanMode` 计划审批请求。
+    PlanApproval {
+        request_id: String,
+        #[serde(default)]
+        tool_use_id: Option<String>,
+        #[serde(default)]
+        plan_markdown: String,
+        /// 批准后恢复进入 Plan 前的原权限模式。
+        #[serde(default)]
+        restore_mode: Option<PermissionMode>,
     },
     UserQuestion {
         request_id: String,
@@ -655,15 +854,15 @@ pub enum PendingInteraction {
 impl PendingInteraction {
     pub fn request_id(&self) -> &str {
         match self {
-            Self::ToolApproval { request_id, .. } | Self::UserQuestion { request_id, .. } => {
-                request_id
-            }
+            Self::ToolApproval { request_id, .. }
+            | Self::PlanApproval { request_id, .. }
+            | Self::UserQuestion { request_id, .. } => request_id,
         }
     }
 
     pub fn attention_cause(&self) -> &'static str {
         match self {
-            Self::ToolApproval { .. } => "PermissionRequest",
+            Self::ToolApproval { .. } | Self::PlanApproval { .. } => "PermissionRequest",
             Self::UserQuestion { .. } => "Elicitation",
         }
     }
@@ -723,8 +922,14 @@ pub struct AgentThreadState {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// 进入 `PermissionMode::Plan` 前的原权限模式，计划批准后自动恢复（§5.4）。
+    #[serde(default)]
+    pub pre_plan_mode: Option<PermissionMode>,
     #[serde(default)]
     pub status: AgentRunStatus,
+    /// 运行中限流/重试横幅文案（显示在活动行，回合结束自动清空）。
+    #[serde(default)]
+    pub rate_limit_banner: Option<String>,
     #[serde(default)]
     pub capabilities: DriverCapabilities,
     #[serde(default)]
@@ -738,11 +943,16 @@ pub struct AgentThreadState {
     #[serde(default)]
     pub available_skills: Vec<SkillOption>,
     #[serde(default)]
+    /// 历史分页标记（§5.1）：`true` 表示 `agent_sessions.db` 中还有更早回合未载入内存。
+    pub has_older_turns: bool,
     pub turns: Vec<AgentTurn>,
     #[serde(default)]
     pub pending_interactions: Vec<PendingInteraction>,
     #[serde(default)]
     pub queued_prompts: Vec<ComposerSubmission>,
+    /// §5.6：回合失败时自动暂停排队发送，待用户点击 Resume 或编辑/重发后恢复。
+    #[serde(default)]
+    pub queue_paused: bool,
     #[serde(default)]
     pub usage: ThreadUsageSummary,
     #[serde(default)]
@@ -774,15 +984,19 @@ impl AgentThreadState {
             model: None,
             reasoning_effort: None,
             permission_mode: PermissionMode::Manual,
+            pre_plan_mode: None,
             status: AgentRunStatus::Detached,
+            rate_limit_banner: None,
             capabilities: driver.default_capabilities(),
             available_models: Vec::new(),
             available_efforts: Vec::new(),
             available_commands: Vec::new(),
             available_skills: Vec::new(),
+            has_older_turns: false,
             turns: Vec::new(),
             pending_interactions: Vec::new(),
             queued_prompts: Vec::new(),
+            queue_paused: false,
             usage: ThreadUsageSummary::default(),
             last_error: None,
             created_at_ms: now_ms,
@@ -800,9 +1014,10 @@ impl AgentThreadState {
         StatusLight::of(self.status.to_pane_status(), self.needs_attention())
     }
 
-    /// 关闭页签前是否需要二次确认（运行中或有未决审批）。
+    /// 关闭页签前是否需要二次确认（运行中 / 正在停止 / 有未决审批）。
     pub fn requires_close_confirm(&self) -> bool {
-        matches!(self.status, AgentRunStatus::Working) || self.needs_attention()
+        matches!(self.status, AgentRunStatus::Working | AgentRunStatus::Stopping)
+            || self.needs_attention()
     }
 
     /// 查找与当前 `model` 对应的 `ModelOption`（优先精确匹配 `id`，其次匹配非 `default` 的 `resolved_id`）。
@@ -870,6 +1085,8 @@ pub enum TurnOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DriverEvent {
     Connecting,
+    /// 宿主已下发中断指令、等待底层进程收尾（§5.5）。
+    Stopping,
     Initialized {
         cli_session_id: Option<String>,
         model: Option<String>,
@@ -929,6 +1146,8 @@ pub enum DriverEvent {
         summary: String,
         input_json: String,
         file_diff: Option<InlineFileDiff>,
+        started_at_ms: Option<i64>,
+        parent_tool_use_id: Option<String>,
     },
     ToolOutputDelta {
         item_id: String,
@@ -939,6 +1158,8 @@ pub enum DriverEvent {
         output_text: Option<String>,
         file_diff: Option<InlineFileDiff>,
         status: ToolStatus,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
     },
     PlanUpdated {
         item_id: String,
@@ -951,6 +1172,7 @@ pub enum DriverEvent {
     InteractionResolved {
         request_id: String,
         denied: bool,
+        summary_text: Option<String>,
     },
     ModeChanged(PermissionMode),
     ModelChanged(String),
@@ -961,10 +1183,28 @@ pub enum DriverEvent {
         cache_read_tokens: Option<u64>,
         turn_cost_usd: Option<f64>,
         total_cost_usd: Option<f64>,
+        /// D7：当前上下文已用 token 数。
+        context_used_tokens: Option<u64>,
+        /// D7：当前模型上下文窗口大小（tokens）。
+        context_window_tokens: Option<u64>,
     },
     Notice {
         level: NoticeLevel,
         text: String,
+    },
+    StructuredNotice {
+        level: NoticeLevel,
+        kind: NoticeKind,
+        text: String,
+        details: Option<String>,
+        action: Option<NoticeAction>,
+    },
+    /// D6：限流或自动重试事件（同时刷新活动行与时间线通知）。
+    RateLimited {
+        message: String,
+        retry_attempt: Option<u32>,
+        max_attempts: Option<u32>,
+        details: Option<String>,
     },
     TurnCompleted {
         outcome: TurnOutcome,

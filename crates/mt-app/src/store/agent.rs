@@ -80,6 +80,54 @@ impl AppStore {
         })
     }
 
+    /// 指定 GUI Agent Session 是否正显示在当前窗口某个可见叶子中（P0-1 隐藏视图跳过刷新）。
+    ///
+    /// 若会话尚未挂载进 `project_states`（例如独立视图单测），视作可见以免阻断测试。
+    pub fn is_agent_pane_visible(&self, id: &AgentSessionId) -> bool {
+        let Some((project_id, pane_id)) = self.find_agent_pane(id) else {
+            return true;
+        };
+        if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+            return false;
+        }
+        let Some(state) = self.project_states.get(&project_id) else {
+            return false;
+        };
+        let Some(panel) = state.active_panel() else {
+            return false;
+        };
+        let leaf_shows_pane = |node: &SplitNode| -> bool {
+            let SplitNode::Leaf {
+                panes,
+                active_pane_id,
+                ..
+            } = node
+            else {
+                return false;
+            };
+            panes
+                .iter()
+                .find(|p| &p.id == active_pane_id)
+                .or_else(|| panes.first())
+                .is_some_and(|p| p.id == pane_id)
+        };
+        if let Some(max_pane_id) = state.maximized_pane_id.as_deref() {
+            panel
+                .layout
+                .leaves()
+                .into_iter()
+                .find(|leaf| {
+                    matches!(
+                        leaf,
+                        SplitNode::Leaf { panes, .. } if panes.iter().any(|p| p.id == max_pane_id)
+                    )
+                })
+                .is_some_and(leaf_shows_pane)
+        } else {
+            panel.layout.leaves().into_iter().any(leaf_shows_pane)
+        }
+    }
+
     /// 懒创建并缓存 `Entity<AgentSessionView>`，订阅焦点事件并登记弱焦点句柄。
     pub fn ensure_agent_view(
         &mut self,

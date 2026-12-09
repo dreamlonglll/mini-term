@@ -19,11 +19,12 @@ use anyhow::{Context, Result, anyhow};
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ApprovalSuggestion,
-    ComposerSubmission, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
-    InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeLevel,
-    PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption, SlashCommandOption,
-    TimelineItem, ToolStatus, TurnDiffRef, TurnOutcome, TurnStatus, classify_tool_category,
-    format_effort_label, normalize_codex_skill_mentions,
+    ComposerSubmission, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff,
+    InteractionReply, InteractiveQuestion, InteractiveQuestionOption, MessageAttachment,
+    ModelOption, NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep,
+    PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolStatus, TurnDiffRef,
+    TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category, format_effort_label,
+    normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -45,6 +46,7 @@ struct CodexProcess {
     pending_server_requests: Arc<Mutex<HashMap<String, Value>>>,
     cached_models: Mutex<Vec<ModelOption>>,
     cached_skills: Mutex<Vec<SkillOption>>,
+    tool_started_at: Mutex<HashMap<String, i64>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 }
@@ -76,6 +78,7 @@ impl CodexProcess {
             pending_server_requests: Arc::clone(&pending_server_requests),
             cached_models: Mutex::new(Vec::new()),
             cached_skills: Mutex::new(Vec::new()),
+            tool_started_at: Mutex::new(HashMap::new()),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
         });
@@ -315,7 +318,7 @@ impl CodexProcess {
         }
 
         // 3. 服务端单向通知
-        if let Some((thread_id, events)) = parse_notification(method, &params) {
+        if let Some((thread_id, events)) = parse_notification(method, &params, &self.tool_started_at) {
             for ev in events {
                 self.emit_to(&thread_id, ev);
             }
@@ -652,8 +655,9 @@ fn default_codex_slash_commands() -> Vec<SlashCommandOption> {
 
 fn encode_codex_user_inputs(sub: &ComposerSubmission) -> Vec<Value> {
     let mut out = Vec::new();
-    if !sub.text.is_empty() {
-        let normalized = normalize_codex_skill_mentions(&sub.text);
+    let prompt_text = sub.prompt_text_for_driver();
+    if !prompt_text.is_empty() {
+        let normalized = normalize_codex_skill_mentions(&prompt_text);
         out.push(json!({ "type": "text", "text": normalized }));
     }
     for att in &sub.attachments {
@@ -876,6 +880,11 @@ fn parse_server_request(
                     });
                 }
             }
+            let blocked_path = params
+                .get("blockedPath")
+                .or_else(|| params.get("grantRoot"))
+                .and_then(Value::as_str)
+                .map(String::from);
             Some((
                 thread_id,
                 PendingInteraction::ToolApproval {
@@ -886,9 +895,11 @@ fn parse_server_request(
                     detail: ApprovalDetail::Command {
                         command,
                         cwd,
-                        reason,
+                        reason: reason.clone(),
                     },
                     suggestions,
+                    decision_reason: reason,
+                    blocked_path,
                 },
             ))
         }
@@ -908,6 +919,11 @@ fn parse_server_request(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let blocked_path = params
+                .get("grantRoot")
+                .or_else(|| params.get("blockedPath"))
+                .and_then(Value::as_str)
+                .map(String::from);
             Some((
                 thread_id,
                 PendingInteraction::ToolApproval {
@@ -918,9 +934,11 @@ fn parse_server_request(
                     detail: ApprovalDetail::FileChange {
                         path,
                         preview,
-                        reason,
+                        reason: reason.clone(),
                     },
                     suggestions: Vec::new(),
+                    decision_reason: reason,
+                    blocked_path,
                 },
             ))
         }
@@ -930,6 +948,11 @@ fn parse_server_request(
                 .and_then(Value::as_str)
                 .unwrap_or("请求扩展权限")
                 .to_string();
+            let blocked_path = params
+                .get("path")
+                .or_else(|| params.get("blockedPath"))
+                .and_then(Value::as_str)
+                .map(String::from);
             Some((
                 thread_id,
                 PendingInteraction::ToolApproval {
@@ -938,10 +961,12 @@ fn parse_server_request(
                     tool_name: "permissions".into(),
                     title: "请求额外权限".into(),
                     detail: ApprovalDetail::Generic {
-                        description: reason,
+                        description: reason.clone(),
                         input_json: serde_json::to_string_pretty(params).unwrap_or_default(),
                     },
                     suggestions: Vec::new(),
+                    decision_reason: Some(reason),
+                    blocked_path,
                 },
             ))
         }
@@ -1013,7 +1038,11 @@ fn parse_server_request(
     }
 }
 
-fn parse_notification(method: &str, params: &Value) -> Option<(String, Vec<DriverEvent>)> {
+fn parse_notification(
+    method: &str,
+    params: &Value,
+    tool_started_at: &Mutex<HashMap<String, i64>>,
+) -> Option<(String, Vec<DriverEvent>)> {
     let thread_id = params
         .get("threadId")
         .and_then(Value::as_str)
@@ -1091,11 +1120,11 @@ fn parse_notification(method: &str, params: &Value) -> Option<(String, Vec<Drive
         }
         "item/started" => {
             let item = params.get("item")?;
-            parse_codex_item_event(item, false)
+            parse_codex_item_event(item, false, now_ms, tool_started_at)
         }
         "item/completed" => {
             let item = params.get("item")?;
-            parse_codex_item_event(item, true)
+            parse_codex_item_event(item, true, now_ms, tool_started_at)
         }
         "turn/plan/updated" => {
             let steps = params
@@ -1108,6 +1137,8 @@ fn parse_notification(method: &str, params: &Value) -> Option<(String, Vec<Drive
                             let status = match s.get("status").and_then(Value::as_str) {
                                 Some("completed") => PlanStepStatus::Completed,
                                 Some("inProgress" | "in_progress") => PlanStepStatus::InProgress,
+                                Some("cancelled" | "canceled") => PlanStepStatus::Cancelled,
+                                Some("failed") => PlanStepStatus::Failed,
                                 _ => PlanStepStatus::Pending,
                             };
                             Some(PlanStep { label, status })
@@ -1136,12 +1167,52 @@ fn parse_notification(method: &str, params: &Value) -> Option<(String, Vec<Drive
         "thread/tokenUsage/updated" => {
             let usage = params.get("tokenUsage").unwrap_or(params);
             let total = usage.get("total").unwrap_or(usage);
+            let last = usage.get("last");
+            let input_tokens = total
+                .get("inputTokens")
+                .or_else(|| total.get("input_tokens"))
+                .and_then(Value::as_u64);
+            let output_tokens = total
+                .get("outputTokens")
+                .or_else(|| total.get("output_tokens"))
+                .and_then(Value::as_u64);
+            let cache_read_tokens = total
+                .get("cachedInputTokens")
+                .or_else(|| total.get("cached_input_tokens"))
+                .and_then(Value::as_u64);
+            let context_window_tokens = usage
+                .get("modelContextWindow")
+                .or_else(|| usage.get("contextWindow"))
+                .or_else(|| usage.get("maxContextTokens"))
+                .or_else(|| params.get("modelContextWindow"))
+                .and_then(Value::as_u64);
+            let context_used_tokens = last
+                .and_then(|l| {
+                    l.get("totalTokens")
+                        .or_else(|| l.get("total_tokens"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            let inp = l.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+                            let cached = l
+                                .get("cachedInputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let sum = inp + cached;
+                            (sum > 0).then_some(sum)
+                        })
+                })
+                .or_else(|| {
+                    let sum = input_tokens.unwrap_or(0) + cache_read_tokens.unwrap_or(0);
+                    (sum > 0).then_some(sum)
+                });
             vec![DriverEvent::UsageUpdated {
-                input_tokens: total.get("inputTokens").and_then(Value::as_u64),
-                output_tokens: total.get("outputTokens").and_then(Value::as_u64),
-                cache_read_tokens: total.get("cachedInputTokens").and_then(Value::as_u64),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
                 turn_cost_usd: None,
                 total_cost_usd: None,
+                context_used_tokens,
+                context_window_tokens,
             }]
         }
         "serverRequest/resolved" => {
@@ -1155,6 +1226,28 @@ fn parse_notification(method: &str, params: &Value) -> Option<(String, Vec<Drive
             vec![DriverEvent::InteractionResolved {
                 request_id,
                 denied: false,
+                summary_text: None,
+            }]
+        }
+        "account/rateLimits/updated" => {
+            let rl = params.get("rateLimits").unwrap_or(params);
+            let used_pct = rl
+                .get("primary")
+                .and_then(|p| p.get("usedPercent").or_else(|| p.get("used_percent")))
+                .and_then(Value::as_f64);
+            let is_limited = rl
+                .get("isLimited")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || used_pct.is_some_and(|p| p >= 100.0);
+            if !is_limited {
+                return None;
+            }
+            vec![DriverEvent::RateLimited {
+                message: "Codex rate limit reached".into(),
+                retry_attempt: None,
+                max_attempts: None,
+                details: serde_json::to_string_pretty(params).ok(),
             }]
         }
         "error" => {
@@ -1168,12 +1261,45 @@ fn parse_notification(method: &str, params: &Value) -> Option<(String, Vec<Drive
                 .get("codexErrorInfo")
                 .and_then(Value::as_str)
                 .unwrap_or("error");
+            let will_retry = params
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if code == "unauthorized" {
                 vec![DriverEvent::AuthExpired { message: msg }]
+            } else if will_retry
+                || msg.to_ascii_lowercase().contains("rate limit")
+                || msg.contains("429")
+            {
+                vec![DriverEvent::RateLimited {
+                    message: msg,
+                    retry_attempt: params
+                        .get("attempt")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    max_attempts: params
+                        .get("maxAttempts")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    details: serde_json::to_string_pretty(params).ok(),
+                }]
             } else {
-                vec![DriverEvent::Notice {
-                    level: NoticeLevel::Error,
+                let info = AgentErrorInfo {
+                    code: code.to_string(),
+                    message: msg.clone(),
+                    auth_required: false,
+                };
+                let (kind, action) = classify_error_notice(&info);
+                vec![DriverEvent::StructuredNotice {
+                    level: if kind == NoticeKind::RateLimited {
+                        NoticeLevel::Warning
+                    } else {
+                        NoticeLevel::Error
+                    },
+                    kind,
                     text: msg,
+                    details: serde_json::to_string_pretty(params).ok(),
+                    action,
                 }]
             }
         }
@@ -1222,7 +1348,12 @@ fn parse_notification(method: &str, params: &Value) -> Option<(String, Vec<Drive
     }
 }
 
-fn parse_codex_item_event(item: &Value, completed: bool) -> Vec<DriverEvent> {
+fn parse_codex_item_event(
+    item: &Value,
+    completed: bool,
+    now_ms: i64,
+    tool_started_at: &Mutex<HashMap<String, i64>>,
+) -> Vec<DriverEvent> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     let item_id = item
         .get("id")
@@ -1256,7 +1387,7 @@ fn parse_codex_item_event(item: &Value, completed: bool) -> Vec<DriverEvent> {
             if completed {
                 vec![DriverEvent::ThinkingFinished {
                     item_id,
-                    duration_ms: None,
+                    duration_ms: item.get("durationMs").and_then(Value::as_u64),
                 }]
             } else {
                 Vec::new()
@@ -1269,68 +1400,125 @@ fn parse_codex_item_event(item: &Value, completed: bool) -> Vec<DriverEvent> {
                 .unwrap_or("")
                 .to_string();
             if !completed {
+                tool_started_at.lock().insert(item_id.clone(), now_ms);
                 vec![DriverEvent::ToolStarted {
                     item_id,
                     name: "commandExecution".into(),
                     summary: cmd.clone(),
                     input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
                     file_diff: None,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
                 }]
             } else {
                 let output = item
                     .get("aggregatedOutput")
                     .and_then(Value::as_str)
                     .map(String::from);
+                let exit_code = item
+                    .get("exitCode")
+                    .or_else(|| item.get("exit_code"))
+                    .and_then(Value::as_i64)
+                    .map(|c| c as i32);
+                let duration_ms = item
+                    .get("durationMs")
+                    .or_else(|| item.get("duration_ms"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        tool_started_at
+                            .lock()
+                            .remove(&item_id)
+                            .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                    });
                 let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
                 vec![DriverEvent::ToolCompleted {
                     item_id,
                     output_text: output,
                     file_diff: None,
                     status,
+                    exit_code,
+                    duration_ms,
                 }]
             }
         }
         "fileChange" => {
             let (summary, file_diff) = extract_codex_file_change(item);
             if !completed {
+                tool_started_at.lock().insert(item_id.clone(), now_ms);
                 vec![DriverEvent::ToolStarted {
                     item_id,
                     name: "fileChange".into(),
                     summary,
                     input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
                     file_diff,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
                 }]
             } else {
+                let duration_ms = item
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        tool_started_at
+                            .lock()
+                            .remove(&item_id)
+                            .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                    });
                 let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
                 vec![DriverEvent::ToolCompleted {
                     item_id,
                     output_text: None,
                     file_diff,
                     status,
+                    exit_code: None,
+                    duration_ms,
                 }]
             }
         }
         "mcpToolCall" | "dynamicToolCall" | "webSearch" => {
-            let name = item
+            let raw_tool = item
                 .get("tool")
                 .or_else(|| item.get("name"))
                 .and_then(Value::as_str)
-                .unwrap_or(item_type)
-                .to_string();
+                .unwrap_or(item_type);
+            let name = if item_type == "mcpToolCall" {
+                if let Some(server) = item.get("server").and_then(Value::as_str)
+                    && !server.is_empty()
+                {
+                    format!("mcp__{server}__{raw_tool}")
+                } else {
+                    raw_tool.to_string()
+                }
+            } else {
+                raw_tool.to_string()
+            };
             let summary = item
                 .get("query")
+                .or_else(|| item.get("url"))
                 .and_then(Value::as_str)
                 .unwrap_or(&name)
                 .to_string();
             if !completed {
+                tool_started_at.lock().insert(item_id.clone(), now_ms);
                 vec![DriverEvent::ToolStarted {
                     item_id,
                     name,
                     summary,
                     input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
                     file_diff: None,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
                 }]
             } else {
+                let duration_ms = item
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        tool_started_at
+                            .lock()
+                            .remove(&item_id)
+                            .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                    });
                 let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
                 let output = item.get("result").map(|r| {
                     r.as_str()
@@ -1342,6 +1530,8 @@ fn parse_codex_item_event(item: &Value, completed: bool) -> Vec<DriverEvent> {
                     output_text: output,
                     file_diff: None,
                     status,
+                    exit_code: None,
+                    duration_ms,
                 }]
             }
         }
@@ -1367,11 +1557,33 @@ fn extract_codex_file_change(item: &Value) -> (String, Option<InlineFileDiff>) {
         .and_then(Value::as_str)
         .unwrap_or("file")
         .to_string();
-    let patch = first
+    let old_path = first
+        .get("oldPath")
+        .or_else(|| first.get("old_path"))
+        .or_else(|| first.get("movePath"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != path)
+        .map(String::from);
+    let kind_raw = first
+        .get("kind")
+        .and_then(|k| k.as_str().or_else(|| k.get("type").and_then(Value::as_str)))
+        .unwrap_or("");
+    let change_kind = if old_path.is_some()
+        || matches!(kind_raw.to_ascii_lowercase().as_str(), "rename" | "renamed" | "move")
+    {
+        DiffChangeKind::Renamed
+    } else if matches!(kind_raw.to_ascii_lowercase().as_str(), "add" | "added" | "create") {
+        DiffChangeKind::Added
+    } else if matches!(kind_raw.to_ascii_lowercase().as_str(), "delete" | "deleted" | "remove") {
+        DiffChangeKind::Deleted
+    } else {
+        DiffChangeKind::Modified
+    };
+    let raw_patch = first
         .get("diff")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let patch = normalize_patch_for_diff_viewer(&path, old_path.as_deref(), change_kind, raw_patch);
     let (added, removed) = count_patch_lines(&patch);
     let summary = if changes.map(|c| c.len()).unwrap_or(1) > 1 {
         format!("{path} (+{} 文件)", changes.unwrap().len() - 1)
@@ -1382,9 +1594,12 @@ fn extract_codex_file_change(item: &Value) -> (String, Option<InlineFileDiff>) {
         summary,
         Some(InlineFileDiff {
             file_path: path,
+            old_path,
+            change_kind,
             added_lines: added,
             removed_lines: removed,
             preview_patch: patch,
+            truncated: false,
         }),
     )
 }
@@ -1446,6 +1661,7 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                                 id: iid,
                                 text,
                                 attachments: Vec::new(),
+                                reply_to: None,
                             });
                         }
                     }
@@ -1478,6 +1694,10 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                             output_text: output,
                             file_diff: None,
                             status: map_codex_tool_status(raw.get("status").and_then(Value::as_str)),
+                            exit_code: raw.get("exitCode").and_then(Value::as_i64).map(|c| c as i32),
+                            duration_ms: raw.get("durationMs").and_then(Value::as_u64),
+                            started_at_ms: None,
+                            parent_tool_use_id: None,
                         });
                     }
                     "fileChange" => {
@@ -1491,6 +1711,10 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                             output_text: String::new(),
                             file_diff,
                             status: map_codex_tool_status(raw.get("status").and_then(Value::as_str)),
+                            exit_code: None,
+                            duration_ms: raw.get("durationMs").and_then(Value::as_u64),
+                            started_at_ms: None,
+                            parent_tool_use_id: None,
                         });
                     }
                     _ => {}

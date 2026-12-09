@@ -358,8 +358,14 @@ use mt_i18n::{
 /// 2185 → 2194：`agentSession` 对标 T3 Code 重构 Work Log 与复制/待办微件，新增 9 条文案。
 /// 2194 → 2198：`agentSession` 接入 Antigravity (`agy acp`) 与推理强度选择器，新增 4 条文案（`defaultEffort` / `effortTip` / `modelTip` / `modeTip`）。
 /// 2198 → 2210：`agentSession` 参考 T3 Code 完善 `/` 与 `$` 技能补全菜单、来源徽章与空态提示，新增 12 条文案。
+/// 2210 → 2211：`agentSession` M0 迁入 `MessageScroller` 补 `jumpToLatest` 1 条文案。
+/// 2211 → 2243：M1 视觉与消息外观设置（聊天面板 ⚙ 菜单与全局设置页双入口）、用户气泡折叠、消息操作行、回合状态条与代码块换行共补 32 条文案。
+/// 2243 → 2288：M2/M3 工具运行组与内联 diff、交互卡与通知卡、计划批准与回滚文案。
+/// 2288 → 2336：M4 完整 Composer（占位符、补全分组、排队卡管理、粘贴/拖放/图片预览、上下文窗口环、模型·effort 合并弹窗、权限模式说明、运行中 Enter 语义）共补 48 条文案。
+/// 2336 → 2357：M5 第二档能力（历史分页加载、NEW 分隔线、引用与右键菜单、「回到此处」弹窗、会话内查找条与右侧消息导航 rail）共补 21 条文案。
+/// 2357 → 2358：M6 收尾补齐新建会话 Worktree 创建失败报错的国际化文案（`agentSession.worktreeCreateFailed`）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2210;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2358;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

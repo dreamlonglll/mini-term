@@ -1690,14 +1690,26 @@ fn internal_bindings() -> Vec<KeyBinding> {
         commit_box,
     ));
 
-    // GUI Agent Session 输入框的 Enter / Ctrl+Enter / Cmd+Enter 发送（Shift+Enter 留给 Textarea 换行）。
+    // GUI Agent Session 输入框的发送 / 备选发送 / 队首插话快捷键（Shift+Enter 留给 Textarea 换行）。
     // 与 Git 提交框同一套谓词写法：挂在 `AgentSessionComposer > Input` 上才能压过组件库 Input 自带的 enter。
     let agent_composer_box = format!("{} > Input", crate::agent_session::COMPOSER_CONTEXT);
     let agent_composer_box = Some(agent_composer_box.as_str());
-    for keystroke in ["enter", "ctrl-enter", "cmd-enter"] {
+    bindings.push(KeyBinding::new(
+        "enter",
+        crate::agent_session::AgentComposerSend,
+        agent_composer_box,
+    ));
+    for keystroke in ["ctrl-enter", "cmd-enter"] {
         bindings.push(KeyBinding::new(
             keystroke,
-            crate::agent_session::AgentComposerSend,
+            crate::agent_session::AgentComposerAltSend,
+            agent_composer_box,
+        ));
+    }
+    for keystroke in ["ctrl-shift-enter", "cmd-shift-enter"] {
+        bindings.push(KeyBinding::new(
+            keystroke,
+            crate::agent_session::AgentComposerSteerQueuedHead,
             agent_composer_box,
         ));
     }

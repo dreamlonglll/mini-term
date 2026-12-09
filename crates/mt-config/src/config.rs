@@ -361,6 +361,16 @@ pub struct AppConfig {
     pub dismissed_worktrees: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hotkey_overrides: BTreeMap<String, String>,
+    /// 原生 GUI 聊天界面正文基准字号（px，合法区间 12–28；`None` = 默认 13px）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_font_size: Option<u32>,
+    /// 原生 GUI 聊天界面内容列宽度档位：`"comfortable"`（736px，默认）| `"wide"`（960px）| `"full"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_content_width: Option<String>,
+    /// 运行中按 Enter 的默认发送语义：`None` / `Some(true)` = Enter 排队、Ctrl+Enter 插话；
+    /// `Some(false)` = Enter 插话、Ctrl+Enter 排队。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_enter_to_queue: Option<bool>,
 }
 
 /// 远程通知配置(`remoteNotify`)。
@@ -938,6 +948,25 @@ impl AppConfig {
         u64::from(self.preview_file_max_mb()) * 1024 * 1024
     }
 
+    /// 原生 GUI 聊天界面正文生效字号（12..=28，缺省 13）。
+    pub fn resolved_chat_font_size(&self) -> u32 {
+        self.chat_font_size.unwrap_or(13).clamp(12, 28)
+    }
+
+    /// 原生 GUI 聊天界面内容列宽档位生效值（`"comfortable"` | `"wide"` | `"full"`）。
+    pub fn resolved_chat_content_width(&self) -> &'static str {
+        match self.chat_content_width.as_deref() {
+            Some("wide") => "wide",
+            Some("full") => "full",
+            _ => "comfortable",
+        }
+    }
+
+    /// 运行中按 Enter 默认排队（true）或插话（false）。
+    pub fn resolved_chat_enter_to_queue(&self) -> bool {
+        self.chat_enter_to_queue.unwrap_or(true)
+    }
+
     /// 解析系统默认下载目录，不读取用户覆盖值。
     pub fn system_download_dir() -> Result<PathBuf> {
         resolve_download_dir_with(None, dirs::download_dir(), dirs::home_dir())
@@ -1068,6 +1097,9 @@ impl Default for AppConfig {
             remote_notify: RemoteNotifyConfig::default(),
             dismissed_worktrees: vec![],
             hotkey_overrides: BTreeMap::new(),
+            chat_font_size: None,
+            chat_content_width: None,
+            chat_enter_to_queue: None,
         }
     }
 }

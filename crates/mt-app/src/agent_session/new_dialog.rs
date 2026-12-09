@@ -12,7 +12,7 @@ use mt_service::agent_session::CreateSessionRequest;
 use mt_ui::icons::{AiVendor, BrandIcon};
 
 use crate::git::worktree::sanitize_branch_for_dir;
-use crate::i18n::t;
+use crate::i18n::{t, tr};
 use crate::notify::ToastKind;
 use crate::prompt::{DIALOG_W, confirm_footer, dialog_title, open_guarded};
 use crate::store::AppStore;
@@ -421,7 +421,11 @@ pub fn open_new_session_dialog_at(
                                         ToastKind::Error,
                                         pid,
                                         pname,
-                                        format!("创建 Worktree 失败: {err:#}"),
+                                        tr!(
+                                            "agentSession",
+                                            "worktreeCreateFailed",
+                                            err = format!("{err:#}")
+                                        ),
                                         cx,
                                     );
                                 }

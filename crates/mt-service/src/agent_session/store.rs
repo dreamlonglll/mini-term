@@ -1,24 +1,33 @@
-//! GUI Agent Session 持久化存储（`{active_data_dir}/agent_sessions.db`，rusqlite WAL）。
+//! GUI Agent Session 持久化存储（`{active_data_dir}/agent_sessions.db`，rusqlite WAL）
+//! 与专用后台合并写线程（[`AgentPersistWriter`]）。
 //!
 //! 严格独立于 `config.db` 与 `layout.db`：
-//! - 线程元数据与回合快照按离散节点增量 upsert（绝不每 token 落盘）；
-//! - 启动恢复页签时直接从本库读快照，无需拉起任何 CLI 子进程；
+//! - Schema v3 采用条目级 `agent_items` 表 + 回合元数据表 `agent_turns`，单次工具事件
+//!   只 upsert 受影响的条目，写盘量 O(1)，与会话总回合数无关（P0-2）；
+//! - 专用 OS 写线程按会话 300ms 合并增量补丁，回合结束 / 审批 / 进程退出 / 应用退出时
+//!   立即刷盘，不在 tokio 工作线程上同步写 SQLite；
 //! - 损坏时自动挪为 `.corrupt` 并重建空库；打不开磁盘则退回内存库，不阻断主界面。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
-    AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, PermissionMode,
-    ThreadUsageSummary,
+    AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
+    PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, TurnDiffRef, TurnStatus,
+    estimate_turn_visual_rows,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DB_FILE_NAME: &str = "agent_sessions.db";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
+const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -58,16 +67,256 @@ CREATE TABLE IF NOT EXISTS agent_turns (
     status          TEXT NOT NULL,
     started_at_ms   INTEGER NOT NULL,
     completed_at_ms INTEGER,
-    items_json      TEXT NOT NULL,
+    items_json      TEXT NOT NULL DEFAULT '[]',
     turn_diff_json  TEXT,
     cost_usd        REAL,
     PRIMARY KEY (thread_id, seq)
 );
+
+CREATE TABLE IF NOT EXISTS agent_items (
+    thread_id  TEXT NOT NULL REFERENCES agent_threads(id) ON DELETE CASCADE,
+    turn_seq   INTEGER NOT NULL,
+    item_idx   INTEGER NOT NULL,
+    item_id    TEXT NOT NULL,
+    item_json  TEXT NOT NULL,
+    PRIMARY KEY (thread_id, turn_seq, item_idx)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_items_thread_turn
+    ON agent_items(thread_id, turn_seq, item_idx);
+
+CREATE TABLE IF NOT EXISTS agent_drafts (
+    thread_id     TEXT PRIMARY KEY REFERENCES agent_threads(id) ON DELETE CASCADE,
+    draft_json    TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
 ";
+
+/// 按回合逆序分页加载结果（§5.1：首屏 ~300 行 / 每页 ~200 行）。
+#[derive(Clone, Debug)]
+pub struct TurnsPage {
+    /// 升序排列的本页回合列表。
+    pub turns: Vec<AgentTurn>,
+    /// 数据库中在 `earliest_seq` 之前是否仍有更早回合。
+    pub has_more: bool,
+    /// 本页最早一条回合的 `seq`。
+    pub earliest_seq: Option<u64>,
+    /// 该会话数据库中的总回合数。
+    pub total_turns: usize,
+}
+
+/// 持久化写盘计数统计（供单测验证增量写盘量与回合总数无关）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteStats {
+    pub transactions: u64,
+    pub thread_writes: u64,
+    pub turn_writes: u64,
+    pub item_writes: u64,
+}
+
+#[derive(Default)]
+struct AtomicWriteStats {
+    transactions: AtomicU64,
+    thread_writes: AtomicU64,
+    turn_writes: AtomicU64,
+    item_writes: AtomicU64,
+}
+
+impl AtomicWriteStats {
+    fn snapshot(&self) -> WriteStats {
+        WriteStats {
+            transactions: self.transactions.load(Ordering::Relaxed),
+            thread_writes: self.thread_writes.load(Ordering::Relaxed),
+            turn_writes: self.turn_writes.load(Ordering::Relaxed),
+            item_writes: self.item_writes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.transactions.store(0, Ordering::Relaxed);
+        self.thread_writes.store(0, Ordering::Relaxed);
+        self.turn_writes.store(0, Ordering::Relaxed);
+        self.item_writes.store(0, Ordering::Relaxed);
+    }
+}
+
+/// 线程元数据行的轻量快照（不含 `turns`）。
+#[derive(Clone, Debug)]
+pub struct ThreadMetaRow {
+    pub id: AgentSessionId,
+    pub project_id: String,
+    pub driver: AgentDriverKind,
+    pub cwd: PathBuf,
+    pub worktree_branch: Option<String>,
+    pub cli_session_id: Option<String>,
+    pub title: String,
+    pub custom_title: bool,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub is_open_tab: bool,
+    pub tab_order: i64,
+    pub usage: ThreadUsageSummary,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl ThreadMetaRow {
+    pub fn from_state(state: &AgentThreadState, is_open_tab: bool, tab_order: i64) -> Self {
+        Self {
+            id: state.id.clone(),
+            project_id: state.project_id.clone(),
+            driver: state.driver,
+            cwd: state.cwd.clone(),
+            worktree_branch: state.worktree_branch.clone(),
+            cli_session_id: state.cli_session_id.clone(),
+            title: state.title.clone(),
+            custom_title: state.custom_title,
+            model: state.model.clone(),
+            reasoning_effort: state.reasoning_effort.clone(),
+            permission_mode: state.permission_mode,
+            is_open_tab,
+            tab_order,
+            usage: state.usage.clone(),
+            created_at_ms: state.created_at_ms,
+            updated_at_ms: state.updated_at_ms,
+        }
+    }
+}
+
+/// 单个回合元数据补丁（不含条目列表）。
+#[derive(Clone, Debug)]
+pub struct TurnMetaRow {
+    pub seq: u64,
+    pub turn_id: String,
+    pub status: TurnStatus,
+    pub started_at_ms: i64,
+    pub completed_at_ms: Option<i64>,
+    pub turn_diff: Option<TurnDiffRef>,
+    pub cost_usd: Option<f64>,
+}
+
+impl TurnMetaRow {
+    pub fn from_turn(turn: &AgentTurn) -> Self {
+        Self {
+            seq: turn.seq,
+            turn_id: turn.id.clone(),
+            status: turn.status,
+            started_at_ms: turn.started_at_ms,
+            completed_at_ms: turn.completed_at_ms,
+            turn_diff: turn.turn_diff.clone(),
+            cost_usd: turn.cost_usd,
+        }
+    }
+}
+
+/// 单个会话的增量持久化补丁，可在 300ms 窗口内与后续补丁原地合并。
+#[derive(Clone, Debug)]
+pub struct ThreadWritePatch {
+    pub thread_id: AgentSessionId,
+    pub thread_meta: Option<ThreadMetaRow>,
+    pub replace_turns: Option<Vec<AgentTurn>>,
+    pub turns: BTreeMap<u64, TurnMetaRow>,
+    pub items: BTreeMap<(u64, usize), TimelineItem>,
+}
+
+impl ThreadWritePatch {
+    /// 根据 reducer 产出的 [`PersistDelta`] 从当前状态抽取最小增量补丁。
+    pub fn from_delta(
+        state: &AgentThreadState,
+        delta: &PersistDelta,
+        is_open_tab: bool,
+        tab_order: i64,
+    ) -> Option<Self> {
+        if delta.is_empty() {
+            return None;
+        }
+        let thread_meta = delta
+            .thread_meta
+            .then(|| ThreadMetaRow::from_state(state, is_open_tab, tab_order));
+
+        if delta.replace_all_turns {
+            return Some(Self {
+                thread_id: state.id.clone(),
+                thread_meta,
+                replace_turns: Some(state.turns.clone()),
+                turns: BTreeMap::new(),
+                items: BTreeMap::new(),
+            });
+        }
+
+        let mut turns = BTreeMap::new();
+        for &seq in &delta.dirty_turns {
+            if let Some(turn) = state.turns.iter().rev().find(|t| t.seq == seq) {
+                turns.insert(seq, TurnMetaRow::from_turn(turn));
+            }
+        }
+
+        let mut items = BTreeMap::new();
+        for &(seq, idx) in &delta.dirty_items {
+            if let Some(turn) = state.turns.iter().rev().find(|t| t.seq == seq)
+                && let Some(item) = turn.items.get(idx)
+            {
+                items.insert((seq, idx), item.clone());
+            }
+        }
+
+        if thread_meta.is_none() && turns.is_empty() && items.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            thread_id: state.id.clone(),
+            thread_meta,
+            replace_turns: None,
+            turns,
+            items,
+        })
+    }
+
+    pub fn full_snapshot(state: &AgentThreadState, is_open_tab: bool, tab_order: i64) -> Self {
+        Self {
+            thread_id: state.id.clone(),
+            thread_meta: Some(ThreadMetaRow::from_state(state, is_open_tab, tab_order)),
+            replace_turns: Some(state.turns.clone()),
+            turns: BTreeMap::new(),
+            items: BTreeMap::new(),
+        }
+    }
+
+    pub fn meta_only(state: &AgentThreadState, is_open_tab: bool, tab_order: i64) -> Self {
+        Self {
+            thread_id: state.id.clone(),
+            thread_meta: Some(ThreadMetaRow::from_state(state, is_open_tab, tab_order)),
+            replace_turns: None,
+            turns: BTreeMap::new(),
+            items: BTreeMap::new(),
+        }
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        if let Some(meta) = other.thread_meta {
+            self.thread_meta = Some(meta);
+        }
+        if let Some(all_turns) = other.replace_turns {
+            self.replace_turns = Some(all_turns);
+            self.turns.clear();
+            self.items.clear();
+        } else {
+            for (seq, turn) in other.turns {
+                self.turns.insert(seq, turn);
+            }
+            for (key, item) in other.items {
+                self.items.insert(key, item);
+            }
+        }
+    }
+}
 
 /// `agent_sessions.db` 的线程安全句柄。
 pub struct AgentSessionDb {
     conn: Mutex<Connection>,
+    stats: AtomicWriteStats,
 }
 
 impl AgentSessionDb {
@@ -107,6 +356,7 @@ impl AgentSessionDb {
         init_connection(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            stats: AtomicWriteStats::default(),
         })
     }
 
@@ -115,92 +365,76 @@ impl AgentSessionDb {
         init_connection(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            stats: AtomicWriteStats::default(),
         })
     }
 
-    /// 保存或更新会话线程本体及其全部回合快照。
-    pub fn save_thread(&self, state: &AgentThreadState, is_open_tab: bool, tab_order: i64) -> Result<()> {
+    pub fn write_stats(&self) -> WriteStats {
+        self.stats.snapshot()
+    }
+
+    pub fn reset_write_stats(&self) {
+        self.stats.reset();
+    }
+
+    /// 在单个事务内应用一组已合并的增量补丁。
+    pub fn apply_patches(&self, patches: &[ThreadWritePatch]) -> Result<()> {
+        if patches.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
 
-        let usage_json = serde_json::to_string(&state.usage).unwrap_or_default();
-        let mode_str = permission_mode_to_db(state.permission_mode);
+        let mut thread_writes = 0u64;
+        let mut turn_writes = 0u64;
+        let mut item_writes = 0u64;
 
-        tx.execute(
-            "INSERT INTO agent_threads (
-                id, project_id, driver, cwd, worktree_branch, cli_session_id,
-                title, custom_title, model, reasoning_effort, permission_mode, is_open_tab, tab_order,
-                usage_json, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-             ON CONFLICT(id) DO UPDATE SET
-                cwd = excluded.cwd,
-                worktree_branch = excluded.worktree_branch,
-                cli_session_id = COALESCE(excluded.cli_session_id, agent_threads.cli_session_id),
-                title = excluded.title,
-                custom_title = excluded.custom_title,
-                model = excluded.model,
-                reasoning_effort = excluded.reasoning_effort,
-                permission_mode = excluded.permission_mode,
-                is_open_tab = excluded.is_open_tab,
-                tab_order = excluded.tab_order,
-                usage_json = excluded.usage_json,
-                updated_at_ms = excluded.updated_at_ms",
-            params![
-                state.id.as_str(),
-                state.project_id,
-                state.driver.key(),
-                state.cwd.to_string_lossy().as_ref(),
-                state.worktree_branch,
-                state.cli_session_id,
-                state.title,
-                i64::from(state.custom_title),
-                state.model,
-                state.reasoning_effort,
-                mode_str,
-                i64::from(is_open_tab),
-                tab_order,
-                usage_json,
-                state.created_at_ms,
-                state.updated_at_ms,
-            ],
-        )?;
-
-        for turn in &state.turns {
-            let items_json = serde_json::to_string(&turn.items)?;
-            let turn_diff_json = turn
-                .turn_diff
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
-            let status_str = serde_json::to_string(&turn.status)?;
-            tx.execute(
-                "INSERT INTO agent_turns (
-                    thread_id, seq, turn_id, status, started_at_ms, completed_at_ms,
-                    items_json, turn_diff_json, cost_usd
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(thread_id, seq) DO UPDATE SET
-                    turn_id = excluded.turn_id,
-                    status = excluded.status,
-                    completed_at_ms = excluded.completed_at_ms,
-                    items_json = excluded.items_json,
-                    turn_diff_json = excluded.turn_diff_json,
-                    cost_usd = excluded.cost_usd",
-                params![
-                    state.id.as_str(),
-                    turn.seq as i64,
-                    turn.id,
-                    status_str,
-                    turn.started_at_ms,
-                    turn.completed_at_ms,
-                    items_json,
-                    turn_diff_json,
-                    turn.cost_usd,
-                ],
-            )?;
+        for patch in patches {
+            let tid = patch.thread_id.as_str();
+            if let Some(meta) = &patch.thread_meta {
+                upsert_thread_meta_tx(&tx, meta)?;
+                thread_writes += 1;
+            }
+            if let Some(all_turns) = &patch.replace_turns {
+                tx.execute("DELETE FROM agent_items WHERE thread_id = ?1", params![tid])?;
+                tx.execute("DELETE FROM agent_turns WHERE thread_id = ?1", params![tid])?;
+                for turn in all_turns {
+                    upsert_turn_meta_tx(&tx, tid, &TurnMetaRow::from_turn(turn))?;
+                    turn_writes += 1;
+                    for (idx, item) in turn.items.iter().enumerate() {
+                        upsert_item_tx(&tx, tid, turn.seq, idx, item)?;
+                        item_writes += 1;
+                    }
+                }
+            }
+            for turn in patch.turns.values() {
+                upsert_turn_meta_tx(&tx, tid, turn)?;
+                turn_writes += 1;
+            }
+            for ((seq, idx), item) in &patch.items {
+                upsert_item_tx(&tx, tid, *seq, *idx, item)?;
+                item_writes += 1;
+            }
         }
 
         tx.commit()?;
+        self.stats.transactions.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .thread_writes
+            .fetch_add(thread_writes, Ordering::Relaxed);
+        self.stats
+            .turn_writes
+            .fetch_add(turn_writes, Ordering::Relaxed);
+        self.stats
+            .item_writes
+            .fetch_add(item_writes, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// 保存或更新会话线程本体及其全部回合快照（兼容旧入口，内部走 `agent_items`）。
+    pub fn save_thread(&self, state: &AgentThreadState, is_open_tab: bool, tab_order: i64) -> Result<()> {
+        let patch = ThreadWritePatch::full_snapshot(state, is_open_tab, tab_order);
+        self.apply_patches(&[patch])
     }
 
     /// 标记页签开关状态（关闭页签时不删历史快照，方便后续再次续接）。
@@ -223,8 +457,20 @@ impl AgentSessionDb {
         Ok(())
     }
 
-    /// 加载全部处于「上次未关闭页签」状态的会话（冷态 `Detached`，用于重启恢复）。
+    /// 加载全部处于「上次未关闭页签」状态的会话（全量回合，保留兼容入口）。
     pub fn load_all_open_tabs(&self) -> Result<Vec<AgentThreadState>> {
+        self.load_all_open_tabs_inner(None)
+    }
+
+    /// §5.1：按首屏视觉行数预算（如 300 行）分页加载全部未关闭页签，超长历史按需向上翻页加载。
+    pub fn load_all_open_tabs_paged(&self, initial_row_budget: usize) -> Result<Vec<AgentThreadState>> {
+        self.load_all_open_tabs_inner(Some(initial_row_budget))
+    }
+
+    fn load_all_open_tabs_inner(
+        &self,
+        initial_row_budget: Option<usize>,
+    ) -> Result<Vec<AgentThreadState>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
@@ -238,10 +484,41 @@ impl AgentSessionDb {
         let mut out = Vec::new();
         for row in rows {
             let mut state = row?;
-            state.turns = load_turns(&conn, &state.id)?;
+            if let Some(budget) = initial_row_budget {
+                let page = load_turns_page_conn(&conn, &state.id, None, budget)?;
+                state.turns = page.turns;
+                state.has_older_turns = page.has_more;
+            } else {
+                state.turns = load_turns(&conn, &state.id)?;
+                state.has_older_turns = false;
+            }
             out.push(state);
         }
         Ok(out)
+    }
+
+    /// 按回合逆序分页加载 `before_seq` 之前的回合（§5.1），直到估算行数达到 `row_budget` 或到达起点。
+    pub fn load_turns_page(
+        &self,
+        thread_id: &AgentSessionId,
+        before_seq: Option<u64>,
+        row_budget: usize,
+    ) -> Result<TurnsPage> {
+        let conn = self.conn.lock();
+        load_turns_page_conn(&conn, thread_id, before_seq, row_budget)
+    }
+
+    /// 列出数据库中所有现存会话 ID（供孤儿清理参考）。
+    pub fn list_all_thread_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT id FROM agent_threads")?;
+        let mut set = HashSet::new();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(id) = row {
+                set.insert(id);
+            }
+        }
+        Ok(set)
     }
 
     /// 按底层 CLI 会话 ID 查找已存记录（供「在 GUI 中续接历史」复用既有快照）。
@@ -271,6 +548,359 @@ impl AgentSessionDb {
             None => Ok(None),
         }
     }
+
+    /// 保存或更新会话草稿；若草稿为空则自动清理记录（§5.6）。
+    pub fn save_draft(&self, id: &AgentSessionId, draft: &ComposerDraft) -> Result<()> {
+        if draft.is_empty() {
+            return self.delete_draft(id);
+        }
+        let json = serde_json::to_string(draft)?;
+        let conn = self.conn.lock();
+        // 仅在目标会话行存在时写入（避免外键报错）
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM agent_threads WHERE id = ?1",
+                params![id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO agent_drafts (thread_id, draft_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                draft_json = excluded.draft_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![id.as_str(), json, draft.updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// 读取指定会话持久化的草稿。
+    pub fn load_draft(&self, id: &AgentSessionId) -> Result<Option<ComposerDraft>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT draft_json FROM agent_drafts WHERE thread_id = ?1",
+                params![id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ComposerDraft>(s).ok())
+            .filter(|d| !d.is_empty()))
+    }
+
+    /// 清除指定会话草稿。
+    pub fn delete_draft(&self, id: &AgentSessionId) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM agent_drafts WHERE thread_id = ?1",
+            params![id.as_str()],
+        )?;
+        Ok(())
+    }
+}
+
+enum PersistCmd {
+    Patch {
+        patch: ThreadWritePatch,
+        immediate: bool,
+    },
+    SetTabOpen {
+        id: AgentSessionId,
+        is_open_tab: bool,
+    },
+    DeleteProject {
+        project_id: String,
+    },
+    SaveDraft {
+        id: AgentSessionId,
+        draft: ComposerDraft,
+    },
+    DeleteDraft {
+        id: AgentSessionId,
+    },
+    Flush(mpsc::Sender<()>),
+    Shutdown(mpsc::Sender<()>),
+}
+
+/// 专用后台单写者：按会话 300ms 合并增量补丁，边界事件 / 退出时立即刷盘。
+pub struct AgentPersistWriter {
+    tx: mpsc::Sender<PersistCmd>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AgentPersistWriter {
+    pub fn spawn(db: Arc<AgentSessionDb>) -> Self {
+        Self::spawn_with_window(db, COALESCE_WINDOW)
+    }
+
+    pub fn spawn_with_window(db: Arc<AgentSessionDb>, window: Duration) -> Self {
+        let (tx, rx) = mpsc::channel::<PersistCmd>();
+        let handle = thread::Builder::new()
+            .name("mt-agent-db-writer".into())
+            .spawn(move || run_writer_loop(db, rx, window))
+            .expect("spawn agent db writer thread");
+        Self {
+            tx,
+            join: Mutex::new(Some(handle)),
+        }
+    }
+
+    pub fn enqueue(&self, patch: ThreadWritePatch, immediate: bool) {
+        let _ = self.tx.send(PersistCmd::Patch { patch, immediate });
+    }
+
+    pub fn set_tab_open(&self, id: AgentSessionId, is_open_tab: bool) {
+        let _ = self.tx.send(PersistCmd::SetTabOpen { id, is_open_tab });
+    }
+
+    pub fn delete_project(&self, project_id: String) {
+        let _ = self.tx.send(PersistCmd::DeleteProject { project_id });
+    }
+
+    pub fn save_draft(&self, id: AgentSessionId, draft: ComposerDraft) {
+        let _ = self.tx.send(PersistCmd::SaveDraft { id, draft });
+    }
+
+    pub fn delete_draft(&self, id: AgentSessionId) {
+        let _ = self.tx.send(PersistCmd::DeleteDraft { id });
+    }
+
+    /// 阻塞等待所有此前入队的补丁刷入 SQLite（供退出收尾与单测使用）。
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(PersistCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    /// 刷完所有待写补丁并优雅停止写线程。
+    pub fn shutdown(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(PersistCmd::Shutdown(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+        if let Some(handle) = self.join.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AgentPersistWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_writer_loop(
+    db: Arc<AgentSessionDb>,
+    rx: mpsc::Receiver<PersistCmd>,
+    window: Duration,
+) {
+    let mut pending: HashMap<AgentSessionId, ThreadWritePatch> = HashMap::new();
+    let mut deadline: Option<Instant> = None;
+
+    let flush_pending = |pending: &mut HashMap<AgentSessionId, ThreadWritePatch>,
+                         deadline: &mut Option<Instant>| {
+        *deadline = None;
+        if pending.is_empty() {
+            return;
+        }
+        let batch: Vec<ThreadWritePatch> = pending.drain().map(|(_, p)| p).collect();
+        if let Err(err) = db.apply_patches(&batch) {
+            tracing::warn!(error = %err, count = batch.len(), "批量落盘 agent_sessions.db 失败");
+        }
+    };
+
+    loop {
+        let cmd = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    flush_pending(&mut pending, &mut deadline);
+                    continue;
+                }
+                match rx.recv_timeout(dl.saturating_duration_since(now)) {
+                    Ok(c) => c,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        flush_pending(&mut pending, &mut deadline);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        flush_pending(&mut pending, &mut deadline);
+                        break;
+                    }
+                }
+            }
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => {
+                    flush_pending(&mut pending, &mut deadline);
+                    break;
+                }
+            },
+        };
+
+        match cmd {
+            PersistCmd::Patch { patch, immediate } => {
+                let sid = patch.thread_id.clone();
+                if let Some(existing) = pending.get_mut(&sid) {
+                    existing.merge_from(patch);
+                } else {
+                    pending.insert(sid, patch);
+                }
+                if immediate {
+                    flush_pending(&mut pending, &mut deadline);
+                } else if deadline.is_none() {
+                    deadline = Some(Instant::now() + window);
+                }
+            }
+            PersistCmd::SetTabOpen { id, is_open_tab } => {
+                flush_pending(&mut pending, &mut deadline);
+                if let Err(err) = db.set_tab_open(&id, is_open_tab) {
+                    tracing::warn!(error = %err, "更新 agent_threads.is_open_tab 失败");
+                }
+            }
+            PersistCmd::DeleteProject { project_id } => {
+                flush_pending(&mut pending, &mut deadline);
+                if let Err(err) = db.delete_project_threads(&project_id) {
+                    tracing::warn!(error = %err, "删除项目 agent_threads 失败");
+                }
+            }
+            PersistCmd::SaveDraft { id, draft } => {
+                flush_pending(&mut pending, &mut deadline);
+                if let Err(err) = db.save_draft(&id, &draft) {
+                    tracing::warn!(error = %err, "保存 agent_drafts 失败");
+                }
+            }
+            PersistCmd::DeleteDraft { id } => {
+                flush_pending(&mut pending, &mut deadline);
+                if let Err(err) = db.delete_draft(&id) {
+                    tracing::warn!(error = %err, "删除 agent_drafts 失败");
+                }
+            }
+            PersistCmd::Flush(ack) => {
+                flush_pending(&mut pending, &mut deadline);
+                let _ = ack.send(());
+            }
+            PersistCmd::Shutdown(ack) => {
+                flush_pending(&mut pending, &mut deadline);
+                let _ = ack.send(());
+                break;
+            }
+        }
+    }
+}
+
+fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -> Result<()> {
+    let usage_json = serde_json::to_string(&meta.usage).unwrap_or_default();
+    let mode_str = permission_mode_to_db(meta.permission_mode);
+    tx.execute(
+        "INSERT INTO agent_threads (
+            id, project_id, driver, cwd, worktree_branch, cli_session_id,
+            title, custom_title, model, reasoning_effort, permission_mode, is_open_tab, tab_order,
+            usage_json, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(id) DO UPDATE SET
+            cwd = excluded.cwd,
+            worktree_branch = excluded.worktree_branch,
+            cli_session_id = COALESCE(excluded.cli_session_id, agent_threads.cli_session_id),
+            title = excluded.title,
+            custom_title = excluded.custom_title,
+            model = excluded.model,
+            reasoning_effort = excluded.reasoning_effort,
+            permission_mode = excluded.permission_mode,
+            is_open_tab = excluded.is_open_tab,
+            tab_order = excluded.tab_order,
+            usage_json = excluded.usage_json,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            meta.id.as_str(),
+            meta.project_id,
+            meta.driver.key(),
+            meta.cwd.to_string_lossy().as_ref(),
+            meta.worktree_branch,
+            meta.cli_session_id,
+            meta.title,
+            i64::from(meta.custom_title),
+            meta.model,
+            meta.reasoning_effort,
+            mode_str,
+            i64::from(meta.is_open_tab),
+            meta.tab_order,
+            usage_json,
+            meta.created_at_ms,
+            meta.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_turn_meta_tx(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+    turn: &TurnMetaRow,
+) -> Result<()> {
+    let turn_diff_json = turn
+        .turn_diff
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let status_str = serde_json::to_string(&turn.status)?;
+    tx.execute(
+        "INSERT INTO agent_turns (
+            thread_id, seq, turn_id, status, started_at_ms, completed_at_ms,
+            items_json, turn_diff_json, cost_usd
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8)
+         ON CONFLICT(thread_id, seq) DO UPDATE SET
+            turn_id = excluded.turn_id,
+            status = excluded.status,
+            completed_at_ms = excluded.completed_at_ms,
+            turn_diff_json = excluded.turn_diff_json,
+            cost_usd = excluded.cost_usd",
+        params![
+            thread_id,
+            turn.seq as i64,
+            turn.turn_id,
+            status_str,
+            turn.started_at_ms,
+            turn.completed_at_ms,
+            turn_diff_json,
+            turn.cost_usd,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_item_tx(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+    turn_seq: u64,
+    item_idx: usize,
+    item: &TimelineItem,
+) -> Result<()> {
+    let item_json = serde_json::to_string(item)?;
+    tx.execute(
+        "INSERT INTO agent_items (thread_id, turn_seq, item_idx, item_id, item_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(thread_id, turn_seq, item_idx) DO UPDATE SET
+            item_id = excluded.item_id,
+            item_json = excluded.item_json",
+        params![
+            thread_id,
+            turn_seq as i64,
+            item_idx as i64,
+            item.id(),
+            item_json,
+        ],
+    )?;
+    Ok(())
 }
 
 fn init_connection(conn: &Connection) -> Result<()> {
@@ -291,10 +921,41 @@ fn init_connection(conn: &Connection) -> Result<()> {
     if !has_effort_col {
         conn.execute("ALTER TABLE agent_threads ADD COLUMN reasoning_effort TEXT", [])?;
     }
+    migrate_legacy_turn_items(conn)?;
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
         params![SCHEMA_VERSION.to_string()],
     )?;
+    Ok(())
+}
+
+/// 平滑迁移 schema v1/v2 的 `agent_turns.items_json` 到条目表 `agent_items`。
+fn migrate_legacy_turn_items(conn: &Connection) -> Result<()> {
+    let legacy_rows: Vec<(String, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, seq, items_json
+             FROM agent_turns
+             WHERE items_json IS NOT NULL AND items_json != '' AND items_json != '[]'",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    if legacy_rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (thread_id, seq, items_raw) in legacy_rows {
+        let items: Vec<TimelineItem> = serde_json::from_str(&items_raw).unwrap_or_default();
+        for (idx, item) in items.iter().enumerate() {
+            upsert_item_tx(&tx, &thread_id, seq as u64, idx, item)?;
+        }
+        tx.execute(
+            "UPDATE agent_turns SET items_json = '[]' WHERE thread_id = ?1 AND seq = ?2",
+            params![thread_id, seq],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -332,15 +993,19 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         model,
         reasoning_effort,
         permission_mode: permission_mode_from_db(&mode_str),
+        pre_plan_mode: None,
         status: AgentRunStatus::Detached,
+        rate_limit_banner: None,
         capabilities: driver.default_capabilities(),
         available_models: Vec::new(),
         available_efforts: Vec::new(),
         available_commands: Vec::new(),
         available_skills: Vec::new(),
+        has_older_turns: false,
         turns: Vec::new(),
         pending_interactions: Vec::new(),
         queued_prompts: Vec::new(),
+        queue_paused: false,
         usage,
         last_error: None,
         created_at_ms,
@@ -349,6 +1014,25 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
 }
 
 fn load_turns(conn: &Connection, id: &AgentSessionId) -> Result<Vec<AgentTurn>> {
+    let mut items_by_seq: HashMap<u64, Vec<TimelineItem>> = HashMap::new();
+    {
+        let mut item_stmt = conn.prepare(
+            "SELECT turn_seq, item_json
+             FROM agent_items
+             WHERE thread_id = ?1
+             ORDER BY turn_seq ASC, item_idx ASC",
+        )?;
+        let item_rows = item_stmt.query_map(params![id.as_str()], |row| {
+            Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+        })?;
+        for r in item_rows {
+            let (seq, raw) = r?;
+            if let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) {
+                items_by_seq.entry(seq).or_default().push(item);
+            }
+        }
+    }
+
     let mut stmt = conn.prepare(
         "SELECT seq, turn_id, status, started_at_ms, completed_at_ms,
                 items_json, turn_diff_json, cost_usd
@@ -379,7 +1063,10 @@ fn load_turns(conn: &Connection, id: &AgentSessionId) -> Result<Vec<AgentTurn>> 
     let mut turns = Vec::new();
     for r in rows {
         let (seq, turn_id, status_raw, started_at_ms, completed_at_ms, items_raw, diff_raw, cost_usd) = r?;
-        let items = serde_json::from_str(&items_raw).unwrap_or_default();
+        let items = match items_by_seq.remove(&seq) {
+            Some(list) if !list.is_empty() => list,
+            _ => serde_json::from_str(&items_raw).unwrap_or_default(),
+        };
         let turn_diff = diff_raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
         let status = serde_json::from_str(&status_raw).unwrap_or_default();
         turns.push(AgentTurn {
@@ -394,6 +1081,134 @@ fn load_turns(conn: &Connection, id: &AgentSessionId) -> Result<Vec<AgentTurn>> 
         });
     }
     Ok(turns)
+}
+
+/// 按回合逆序分页读取 `before_seq` 之前的回合，直到累计预估行数达到 `row_budget`（至少 1 个回合）。
+fn load_turns_page_conn(
+    conn: &Connection,
+    id: &AgentSessionId,
+    before_seq: Option<u64>,
+    row_budget: usize,
+) -> Result<TurnsPage> {
+    let tid = id.as_str();
+    let total_turns: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_turns WHERE thread_id = ?1",
+            params![tid],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as usize;
+
+    let mut stmt = if before_seq.is_some() {
+        conn.prepare(
+            "SELECT seq, turn_id, status, started_at_ms, completed_at_ms,
+                    items_json, turn_diff_json, cost_usd
+             FROM agent_turns
+             WHERE thread_id = ?1 AND seq < ?2
+             ORDER BY seq DESC",
+        )?
+    } else {
+        conn.prepare(
+            "SELECT seq, turn_id, status, started_at_ms, completed_at_ms,
+                    items_json, turn_diff_json, cost_usd
+             FROM agent_turns
+             WHERE thread_id = ?1
+             ORDER BY seq DESC",
+        )?
+    };
+
+    let map_row = |row: &rusqlite::Row<'_>| {
+        let seq = row.get::<_, i64>(0)? as u64;
+        let turn_id: String = row.get(1)?;
+        let status_raw: String = row.get(2)?;
+        let started_at_ms: i64 = row.get(3)?;
+        let completed_at_ms: Option<i64> = row.get(4)?;
+        let items_raw: String = row.get(5)?;
+        let diff_raw: Option<String> = row.get(6)?;
+        let cost_usd: Option<f64> = row.get(7)?;
+        Ok((
+            seq,
+            turn_id,
+            status_raw,
+            started_at_ms,
+            completed_at_ms,
+            items_raw,
+            diff_raw,
+            cost_usd,
+        ))
+    };
+
+    let turn_rows: Vec<_> = if let Some(bseq) = before_seq {
+        stmt.query_map(params![tid, bseq as i64], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        stmt.query_map(params![tid], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    if turn_rows.is_empty() {
+        return Ok(TurnsPage {
+            turns: Vec::new(),
+            has_more: false,
+            earliest_seq: None,
+            total_turns,
+        });
+    }
+
+    let mut item_stmt = conn.prepare(
+        "SELECT item_json
+         FROM agent_items
+         WHERE thread_id = ?1 AND turn_seq = ?2
+         ORDER BY item_idx ASC",
+    )?;
+
+    let budget = row_budget.max(1);
+    let mut picked: Vec<AgentTurn> = Vec::new();
+    let mut est_rows = 0usize;
+    let mut has_more = false;
+
+    for (idx, (seq, turn_id, status_raw, started_at_ms, completed_at_ms, items_raw, diff_raw, cost_usd)) in
+        turn_rows.iter().enumerate()
+    {
+        if !picked.is_empty() && est_rows >= budget {
+            has_more = true;
+            break;
+        }
+        let mut items: Vec<TimelineItem> = item_stmt
+            .query_map(params![tid, *seq as i64], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str::<TimelineItem>(&raw).ok())
+            .collect();
+        if items.is_empty() {
+            items = serde_json::from_str(items_raw).unwrap_or_default();
+        }
+        let turn_diff = diff_raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
+        let status = serde_json::from_str(status_raw).unwrap_or_default();
+        let turn = AgentTurn {
+            id: turn_id.clone(),
+            seq: *seq,
+            status,
+            started_at_ms: *started_at_ms,
+            completed_at_ms: *completed_at_ms,
+            items,
+            turn_diff,
+            cost_usd: *cost_usd,
+        };
+        est_rows += estimate_turn_visual_rows(&turn);
+        picked.push(turn);
+        if idx + 1 == turn_rows.len() {
+            has_more = false;
+        }
+    }
+
+    picked.reverse();
+    let earliest_seq = picked.first().map(|t| t.seq);
+    Ok(TurnsPage {
+        turns: picked,
+        has_more,
+        earliest_seq,
+        total_turns,
+    })
 }
 
 fn permission_mode_to_db(mode: PermissionMode) -> &'static str {
@@ -416,7 +1231,9 @@ fn permission_mode_from_db(raw: &str) -> PermissionMode {
 
 #[cfg(test)]
 mod tests {
-    use mt_app_core::agent_session::{TimelineItem, TurnStatus};
+    use mt_app_core::agent_session::{
+        DriverEvent, TimelineItem, ToolCategory, ToolStatus, TurnStatus, reduce_event,
+    };
 
     use super::*;
 
@@ -446,6 +1263,7 @@ mod tests {
                     id: "u1".into(),
                     text: "修一下".into(),
                     attachments: vec![],
+                    reply_to: None,
                 },
                 TimelineItem::AssistantText {
                     id: "a1".into(),
@@ -477,5 +1295,233 @@ mod tests {
             .unwrap()
             .expect("persisted thread still queryable by cli id");
         assert_eq!(by_cli.turns.len(), 1);
+    }
+
+    #[test]
+    fn incremental_tool_write_on_500_turn_session_is_o1() {
+        let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
+        let writer = AgentPersistWriter::spawn_with_window(Arc::clone(&db), Duration::from_millis(20));
+
+        let mut st = AgentThreadState::new(
+            AgentSessionId("sess-500".into()),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/repo"),
+            None,
+            1000,
+        );
+        for seq in 1..=500u64 {
+            st.turns.push(AgentTurn {
+                id: format!("t-{seq}"),
+                seq,
+                status: TurnStatus::Completed,
+                started_at_ms: 1000,
+                completed_at_ms: Some(2000),
+                items: vec![
+                    TimelineItem::UserMessage {
+                        id: format!("u-{seq}"),
+                        text: format!("prompt {seq}"),
+                        attachments: vec![],
+                        reply_to: None,
+                    },
+                    TimelineItem::AssistantText {
+                        id: format!("a-{seq}"),
+                        markdown: format!("answer {seq}"),
+                        finished: true,
+                    },
+                ],
+                turn_diff: None,
+                cost_usd: None,
+            });
+        }
+        db.save_thread(&st, true, 0).unwrap();
+
+        // 开第 501 回合后清零写盘计数，再连续发出工具开始与完成事件
+        let eff_start = reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "t-501".into(),
+                user_submission: None,
+                now_ms: 5000,
+            },
+        );
+        if let Some(p) = ThreadWritePatch::from_delta(&st, &eff_start.persist_delta, true, 0) {
+            writer.enqueue(p, true);
+        }
+        writer.flush();
+        db.reset_write_stats();
+
+        // 连续两次针对同一工具的更新，在合并窗口内应合并为单条 item 写入
+        let e1 = reduce_event(
+            &mut st,
+            DriverEvent::ToolStarted {
+                item_id: "tool-501".into(),
+                name: "Read".into(),
+                summary: "src/main.rs".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(5000),
+                parent_tool_use_id: None,
+            },
+        );
+        if let Some(p) = ThreadWritePatch::from_delta(&st, &e1.persist_delta, true, 0) {
+            writer.enqueue(p, false);
+        }
+        let e2 = reduce_event(
+            &mut st,
+            DriverEvent::ToolCompleted {
+                item_id: "tool-501".into(),
+                output_text: Some("ok".into()),
+                file_diff: None,
+                status: ToolStatus::Completed,
+                exit_code: Some(0),
+                duration_ms: Some(15),
+            },
+        );
+        if let Some(p) = ThreadWritePatch::from_delta(&st, &e2.persist_delta, true, 0) {
+            writer.enqueue(p, false);
+        }
+        writer.flush();
+
+        let stats = db.write_stats();
+        assert_eq!(stats.thread_writes, 0, "工具事件不应重写 agent_threads");
+        assert_eq!(stats.turn_writes, 0, "工具事件不应重写 500 个历史回合");
+        assert_eq!(stats.item_writes, 1, "同一工具的两次更新在窗口内合并为 1 条 item 写盘");
+
+        let loaded = db.load_all_open_tabs().unwrap();
+        assert_eq!(loaded[0].turns.len(), 501);
+        assert_eq!(loaded[0].turns[500].items.len(), 1);
+        assert!(matches!(
+            &loaded[0].turns[500].items[0],
+            TimelineItem::ToolCall {
+                category: ToolCategory::Read,
+                status: ToolStatus::Completed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn legacy_v2_items_json_migrates_seamlessly_to_agent_items() {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-agent-v2-migrate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("agent_sessions.db");
+
+        // 构造一个模拟 schema v2 存量库（无 agent_items 表，条目存在 agent_turns.items_json）
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '2');
+                 CREATE TABLE agent_threads (
+                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, driver TEXT NOT NULL,
+                     cwd TEXT NOT NULL, worktree_branch TEXT, cli_session_id TEXT,
+                     title TEXT NOT NULL, custom_title INTEGER NOT NULL DEFAULT 0,
+                     model TEXT, reasoning_effort TEXT, permission_mode TEXT NOT NULL DEFAULT 'manual',
+                     is_open_tab INTEGER NOT NULL DEFAULT 1, tab_order INTEGER NOT NULL DEFAULT 0,
+                     usage_json TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE agent_turns (
+                     thread_id TEXT NOT NULL, seq INTEGER NOT NULL, turn_id TEXT NOT NULL,
+                     status TEXT NOT NULL, started_at_ms INTEGER NOT NULL, completed_at_ms INTEGER,
+                     items_json TEXT NOT NULL, turn_diff_json TEXT, cost_usd REAL,
+                     PRIMARY KEY (thread_id, seq)
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_threads VALUES ('s-old','p1','claude','/repo',NULL,NULL,'旧会话',0,NULL,NULL,'manual',1,0,'{}',10,20)",
+                [],
+            )
+            .unwrap();
+            let items = serde_json::to_string(&vec![TimelineItem::UserMessage {
+                id: "u1".into(),
+                text: "legacy hello".into(),
+                attachments: vec![],
+                reply_to: None,
+            }])
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_turns VALUES ('s-old', 1, 't1', '\"completed\"', 10, 20, ?1, NULL, NULL)",
+                params![items],
+            )
+            .unwrap();
+        }
+
+        let db = AgentSessionDb::open_path(&db_path).unwrap();
+        let loaded = db.load_all_open_tabs().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].turns.len(), 1);
+        assert!(matches!(
+            &loaded[0].turns[0].items[0],
+            TimelineItem::UserMessage { text, .. } if text == "legacy hello"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_turns_page_paginates_newest_first_without_gaps() {
+        let db = AgentSessionDb::open_in_memory().unwrap();
+        let mut st = AgentThreadState::new(
+            AgentSessionId("sess-page".into()),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/repo"),
+            None,
+            1000,
+        );
+        for seq in 1..=120u64 {
+            st.turns.push(AgentTurn {
+                id: format!("t-{seq}"),
+                seq,
+                status: TurnStatus::Completed,
+                started_at_ms: seq as i64 * 1000,
+                completed_at_ms: Some(seq as i64 * 1000 + 500),
+                items: vec![
+                    TimelineItem::UserMessage {
+                        id: format!("u-{seq}"),
+                        text: format!("q {seq}"),
+                        attachments: vec![],
+                        reply_to: None,
+                    },
+                    TimelineItem::AssistantText {
+                        id: format!("a-{seq}"),
+                        markdown: format!("a {seq}"),
+                        finished: true,
+                    },
+                ],
+                turn_diff: None,
+                cost_usd: None,
+            });
+        }
+        db.save_thread(&st, true, 0).unwrap();
+
+        // 首屏按 300 行预算加载最新回合
+        let page1 = db.load_turns_page(&st.id, None, 300).unwrap();
+        assert_eq!(page1.total_turns, 120);
+        assert!(page1.has_more);
+        assert_eq!(page1.turns.last().unwrap().seq, 120);
+        let mut collected: Vec<u64> = page1.turns.iter().map(|t| t.seq).collect();
+
+        // 连续向前翻页（每页 200 行预算）直到全部加载完，顺序严格升序且零重复零遗漏
+        let mut cursor = page1.earliest_seq;
+        let mut has_more = page1.has_more;
+        while has_more {
+            let p = db.load_turns_page(&st.id, cursor, 200).unwrap();
+            let mut next_seqs: Vec<u64> = p.turns.iter().map(|t| t.seq).collect();
+            next_seqs.extend(collected);
+            collected = next_seqs;
+            cursor = p.earliest_seq;
+            has_more = p.has_more;
+        }
+        let expected: Vec<u64> = (1..=120).collect();
+        assert_eq!(collected, expected);
     }
 }

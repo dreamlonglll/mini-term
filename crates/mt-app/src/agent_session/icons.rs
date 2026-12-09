@@ -1,14 +1,11 @@
-//! GUI Agent Session 专用单色矢量图标与透底玻璃表面材质。
+//! GUI Agent Session 专用单色矢量图标。
 //!
 //! 统一使用 `mt_ui::icons::VectorIcon` 自绘 16×16 线性描边图标（跟随主题 `Ink::Current` 变色），
-//! 彻底告别 Windows 彩色 Emoji 混排带来的廉价感；并提供感知外置主题包背景图的 `SurfaceTone`，
-//! 确保画布与背景图自然融合、绝不叠成实心砖块遮挡背景。
+//! 配色与排版 token 见 [`super::theme`]。
 
 use gpui::{Hsla, px};
 use mt_app_core::agent_session::ToolCategory;
 use mt_ui::icons::{Geom, Ink, Shape, VectorIcon};
-
-use crate::ui;
 
 const fn u(v: f32) -> f32 {
     v / 16.0
@@ -19,65 +16,6 @@ const STROKE_THIN: f32 = 1.2 / 16.0;
 
 pub(super) fn icon(shapes: &'static [Shape], size: f32, color: Hsla) -> VectorIcon {
     VectorIcon::new(shapes, px(size)).ink(color)
-}
-
-/// 居中阅读列最大宽度（对齐 Tailwind `max-w-3xl` 黄金可读宽，宽屏两侧完整透出背景图）。
-pub(super) const CONTENT_MAX_W: f32 = 780.0;
-
-/// 会话视图与各子部件共享的透底材质色板。
-///
-/// 会话视图现在与 `TerminalPane` 同级挂载在 `TerminalArea` 内部（`TerminalArea` 根容器
-/// 已单层铺设 `ui::bg_terminal()`），因此这里严格遵循单层着色红线：
-/// - 主画布与顶栏一律透明（`transparent_black()`），直接透出 `TerminalArea` 唯一的
-///   `bg_terminal()` 图层，与相邻终端 tab 保持 100% 像素一致的背景透明度、绝不叠乘；
-/// - 用户气泡、浮空 Composer、代码块、展开详情、Plan 与待审批卡在 `bg_terminal()` 之上
-///   仅叠加轻薄半透明玻璃层，层次柔和且不遮挡背景。
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SurfaceTone {
-    pub canvas_bg: Hsla,
-    pub header_bg: Hsla,
-    pub user_bubble_bg: Hsla,
-    pub composer_bg: Hsla,
-    pub card_bg: Hsla,
-    pub code_bg: Hsla,
-    pub hover_bg: Hsla,
-    pub pill_bg: Hsla,
-    pub border_soft: Hsla,
-    pub border_card: Hsla,
-}
-
-impl SurfaceTone {
-    pub fn resolve(has_bg: bool) -> Self {
-        let base = ui::bg_base();
-        let text = ui::text_primary();
-        if has_bg {
-            Self {
-                canvas_bg: gpui::transparent_black(),
-                header_bg: gpui::transparent_black(),
-                user_bubble_bg: ui::with_alpha(base, 0.34),
-                composer_bg: ui::with_alpha(base, 0.42),
-                card_bg: ui::with_alpha(base, 0.44),
-                code_bg: ui::with_alpha(base, 0.32),
-                hover_bg: ui::with_alpha(text, 0.07),
-                pill_bg: ui::with_alpha(text, 0.06),
-                border_soft: ui::with_alpha(text, 0.09),
-                border_card: ui::with_alpha(text, 0.14),
-            }
-        } else {
-            Self {
-                canvas_bg: gpui::transparent_black(),
-                header_bg: gpui::transparent_black(),
-                user_bubble_bg: ui::bg_surface(),
-                composer_bg: ui::bg_surface(),
-                card_bg: ui::bg_surface(),
-                code_bg: ui::bg_elevated(),
-                hover_bg: ui::with_alpha(text, 0.06),
-                pill_bg: ui::with_alpha(text, 0.05),
-                border_soft: ui::border_subtle(),
-                border_card: ui::border_default(),
-            }
-        }
-    }
 }
 
 /// 折叠态右向尖括号 `›`。
@@ -460,15 +398,344 @@ pub(super) const ICON_COPY: &[Shape] = &[
     ),
 ];
 
-/// 按工具类别取对应的单色矢量图标。
+/// 齿轮（聊天面板右上角 ⚙ 外观设置菜单）。
+pub(super) const ICON_SETTINGS: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Circle {
+            c: (u(8.0), u(8.0)),
+            r: u(2.3),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Circle {
+            c: (u(8.0), u(8.0)),
+            r: u(5.2),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(8.0), u(1.6)), (u(8.0), u(3.0))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(8.0), u(13.0)), (u(8.0), u(14.4))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(1.6), u(8.0)), (u(3.0), u(8.0))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(13.0), u(8.0)), (u(14.4), u(8.0))]),
+    ),
+];
+
+/// 回复曲箭头（消息下方操作行）。
+pub(super) const ICON_REPLY: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(6.4), u(4.2)), (u(3.0), u(7.4)), (u(6.4), u(10.6))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(3.2), u(7.4)), (u(10.2), u(7.4)), (u(12.6), u(9.8)), (u(12.6), u(12.4))]),
+    ),
+];
+
+/// 换行箭头（代码块头部换行开关）。
+pub(super) const ICON_WRAP: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(2.6), u(4.2)), (u(13.4), u(4.2))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[
+            (u(2.6), u(8.0)),
+            (u(11.4), u(8.0)),
+            (u(12.8), u(9.4)),
+            (u(11.4), u(11.6)),
+            (u(7.8), u(11.6)),
+        ]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(9.6), u(9.8)), (u(7.8), u(11.6)), (u(9.6), u(13.2))]),
+    ),
+];
+
+/// 推理大脑轮廓（推理块图标）。
+pub(super) const ICON_BRAIN: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Circle {
+            c: (u(5.8), u(6.2)),
+            r: u(2.8),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Circle {
+            c: (u(10.2), u(6.2)),
+            r: u(2.8),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Circle {
+            c: (u(6.2), u(10.2)),
+            r: u(2.4),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Circle {
+            c: (u(9.8), u(10.2)),
+            r: u(2.4),
+        },
+    ),
+];
+
+/// 地球（网页工具）。
+pub(super) const ICON_GLOBE: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Circle {
+            c: (u(8.0), u(8.0)),
+            r: u(5.4),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(2.8), u(8.0)), (u(13.2), u(8.0))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(8.0), u(2.6)), (u(8.0), u(13.4))]),
+    ),
+];
+
+/// 文件夹（列目录工具）。
+pub(super) const ICON_FOLDER: &[Shape] = &[Shape::line(
+    Ink::Current,
+    STROKE_THIN,
+    Geom::Polygon(&[
+        (u(2.4), u(4.2)),
+        (u(6.4), u(4.2)),
+        (u(7.8), u(5.6)),
+        (u(13.6), u(5.6)),
+        (u(13.6), u(12.6)),
+        (u(2.4), u(12.6)),
+    ]),
+)];
+
+/// 机器人（子代理行内状态）。
+pub(super) const ICON_BOT: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Rect {
+            x: u(2.8),
+            y: u(5.0),
+            w: u(10.4),
+            h: u(8.2),
+            round: u(2.2),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(8.0), u(2.4)), (u(8.0), u(5.0))]),
+    ),
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (u(6.0), u(9.0)),
+            r: u(1.0),
+        },
+    ),
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (u(10.0), u(9.0)),
+            r: u(1.0),
+        },
+    ),
+];
+
+/// 加号（新增文件 diff）。
+pub(super) const ICON_PLUS: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Polyline(&[(u(8.0), u(3.5)), (u(8.0), u(12.5))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Polyline(&[(u(3.5), u(8.0)), (u(12.5), u(8.0))]),
+    ),
+];
+
+/// 垃圾桶/减号（删除文件 diff）。
+pub(super) const ICON_TRASH: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(3.2), u(4.8)), (u(12.8), u(4.8))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polygon(&[
+            (u(4.6), u(4.8)),
+            (u(11.4), u(4.8)),
+            (u(10.8), u(13.2)),
+            (u(5.2), u(13.2)),
+        ]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(6.2), u(2.8)), (u(9.8), u(2.8))]),
+    ),
+];
+
+/// 右向箭头（文件改名 old -> new）。
+pub(super) const ICON_ARROW_RIGHT: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(3.2), u(8.0)), (u(12.6), u(8.0))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(9.2), u(4.8)), (u(12.6), u(8.0)), (u(9.2), u(11.2))]),
+    ),
+];
+
+/// 向下箭头（排队下移）。
+pub(super) const ICON_ARROW_DOWN: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(8.0), u(3.5)), (u(8.0), u(12.5))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(4.4), u(9.0)), (u(8.0), u(12.6)), (u(11.6), u(9.0))]),
+    ),
+];
+
+/// 盾牌（手动审批模式）。
+pub(super) const ICON_SHIELD: &[Shape] = &[Shape::line(
+    Ink::Current,
+    STROKE_THIN,
+    Geom::Polygon(&[
+        (u(8.0), u(2.2)),
+        (u(13.0), u(4.2)),
+        (u(12.6), u(9.2)),
+        (u(8.0), u(13.8)),
+        (u(3.4), u(9.2)),
+        (u(3.0), u(4.2)),
+    ]),
+)];
+
+/// 剪贴板文档（≥32KB 长粘贴文本 pill）。
+pub(super) const ICON_CLIPBOARD: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Rect {
+            x: u(3.4),
+            y: u(3.6),
+            w: u(9.2),
+            h: u(10.2),
+            round: u(1.6),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Rect {
+            x: u(5.6),
+            y: u(2.0),
+            w: u(4.8),
+            h: u(2.6),
+            round: u(0.9),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(5.6), u(7.8)), (u(10.4), u(7.8))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(5.6), u(10.6)), (u(9.0), u(10.6))]),
+    ),
+];
+
+/// 水平省略号 `···`（极窄面板溢出控件菜单）。
+pub(super) const ICON_MORE: &[Shape] = &[
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (u(3.6), u(8.0)),
+            r: u(1.15),
+        },
+    ),
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (u(8.0), u(8.0)),
+            r: u(1.15),
+        },
+    ),
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (u(12.4), u(8.0)),
+            r: u(1.15),
+        },
+    ),
+];
+
+/// 按工具类别取对应的 14px 单色矢量图标（§5.3 完整 10 类）。
 pub(super) fn tool_category_icon(category: ToolCategory) -> &'static [Shape] {
     match category {
         ToolCategory::Read => ICON_FILE,
         ToolCategory::Search => ICON_SEARCH,
+        ToolCategory::ListFiles => ICON_FOLDER,
         ToolCategory::Edit => ICON_EDIT,
         ToolCategory::Shell => ICON_TERMINAL,
+        ToolCategory::Web => ICON_GLOBE,
         ToolCategory::Mcp => ICON_MCP,
-        ToolCategory::Subagent => ICON_BRANCH,
+        ToolCategory::Subagent => ICON_BOT,
+        ToolCategory::Todo => ICON_PLAN,
         ToolCategory::Other => ICON_TOOL,
     }
 }

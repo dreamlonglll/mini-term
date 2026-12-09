@@ -66,6 +66,55 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::View));
     }
 
+    // === 原生 GUI 聊天界面外观与交互偏好 ===
+
+    pub fn chat_font_size(&self) -> u32 {
+        self.config.resolved_chat_font_size()
+    }
+
+    pub fn set_chat_font_size(&mut self, size: Option<u32>, cx: &mut Context<Self>) {
+        let next = size.map(|v| v.clamp(12, 28));
+        if self.config.chat_font_size == next {
+            return;
+        }
+        self.config.chat_font_size = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    pub fn chat_content_width(&self) -> &'static str {
+        self.config.resolved_chat_content_width()
+    }
+
+    pub fn set_chat_content_width(&mut self, width: &str, cx: &mut Context<Self>) {
+        let norm = match width {
+            "wide" => "wide",
+            "full" => "full",
+            _ => "comfortable",
+        };
+        if self.chat_content_width() == norm && self.config.chat_content_width.is_some() {
+            return;
+        }
+        self.config.chat_content_width = Some(norm.to_string());
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    pub fn chat_enter_to_queue(&self) -> bool {
+        self.config.resolved_chat_enter_to_queue()
+    }
+
+    pub fn set_chat_enter_to_queue(&mut self, enter_to_queue: bool, cx: &mut Context<Self>) {
+        if self.chat_enter_to_queue() == enter_to_queue
+            && self.config.chat_enter_to_queue.is_some()
+        {
+            return;
+        }
+        self.config.chat_enter_to_queue = Some(enter_to_queue);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
     // === 会话记录扫描范围 ===
 
     /// 当前配置下的扫描范围(停用名单见 `AppConfig::session_scan_disabled`)。

@@ -158,6 +158,22 @@ pub fn is_currency_amount_query(query: &str) -> bool {
     i == bytes.len()
 }
 
+/// `$HOME`、`$PATH`、`$CARGO_TARGET_DIR` 等全大写环境变量写法不触发 skill 菜单（§5.6）。
+pub fn is_env_var_query(query: &str) -> bool {
+    if query.len() < 2 {
+        return false;
+    }
+    let bytes = query.as_bytes();
+    if !(bytes[0].is_ascii_uppercase() || bytes[0] == b'_') {
+        return false;
+    }
+    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+    has_upper
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
 /// 识别常见货币符号（Unicode `\p{Sc}` 子集，含 `$` / `€` / `£` / `¥` / `₩` / `₹` / `₽` / `¢` / `¤`）。
 pub fn is_currency_symbol(ch: char) -> bool {
     matches!(
@@ -220,7 +236,7 @@ pub fn detect_composer_trigger(text: &str, cursor_byte: usize) -> Option<Compose
         });
     }
     if is_currency_symbol(head) {
-        if is_currency_amount_query(rest) {
+        if is_currency_amount_query(rest) || (head == '$' && is_env_var_query(rest)) {
             return None;
         }
         return Some(ComposerTrigger {
@@ -730,6 +746,7 @@ fn find_skill_mention_spans(text: &str) -> Vec<SkillMentionSpan> {
                 && starts_alnum
                 && has_letter
                 && !is_currency_amount_query(name)
+                && !(ch == '$' && is_env_var_query(name))
             {
                 out.push(SkillMentionSpan {
                     start: idx,
@@ -885,6 +902,11 @@ mod tests {
         assert_eq!(detect_composer_trigger("budget $9.99", 12), None);
         assert_eq!(detect_composer_trigger("about $10k", 10), None);
         assert_eq!(detect_composer_trigger("price ¥120", "price ¥120".len()), None);
+
+        // `$HOME` / `$PATH` 等全大写环境变量不触发 skill 菜单（§5.6）
+        assert_eq!(detect_composer_trigger("echo $HOME", 10), None);
+        assert_eq!(detect_composer_trigger("check $CARGO_TARGET_DIR", 23), None);
+        assert_eq!(detect_composer_trigger("use $A", 6).map(|t| t.kind), Some(ComposerTriggerKind::Skill));
     }
 
     #[test]

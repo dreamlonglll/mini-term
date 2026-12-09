@@ -246,6 +246,88 @@ impl SettingsView {
             );
         }
 
+        let chat_font_size = self.store.read(cx).chat_font_size();
+        let chat_width = self.store.read(cx).chat_content_width().to_string();
+        let chat_enter_to_queue = self.store.read(cx).chat_enter_to_queue();
+
+        let mut width_group = choice_group();
+        for (value, label_key) in [
+            ("comfortable", "appearance.chatWidthComfortable"),
+            ("wide", "appearance.chatWidthWide"),
+            ("full", "appearance.chatWidthFull"),
+        ] {
+            let selected = chat_width == value;
+            width_group = width_group.child(
+                ui::choice_button(
+                    SharedString::from(format!("chat-width-{value}")),
+                    t("settings", label_key),
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.store
+                        .update(cx, |store, cx| store.set_chat_content_width(value, cx));
+                })),
+            );
+        }
+
+        let font_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                ui::ghost_button("chat-font-dec", "−").on_click(cx.listener(
+                    move |this, _, _window, cx| {
+                        let next = chat_font_size.saturating_sub(1).max(12);
+                        this.store
+                            .update(cx, |store, cx| store.set_chat_font_size(Some(next), cx));
+                    },
+                )),
+            )
+            .child(
+                ui::mono(div())
+                    .min_w(px(44.0))
+                    .flex()
+                    .justify_center()
+                    .text_size(ui::font_px(12.0))
+                    .text_color(ui::text_primary())
+                    .child(format!("{chat_font_size}px")),
+            )
+            .child(
+                ui::ghost_button("chat-font-inc", "+").on_click(cx.listener(
+                    move |this, _, _window, cx| {
+                        let next = (chat_font_size + 1).min(28);
+                        this.store
+                            .update(cx, |store, cx| store.set_chat_font_size(Some(next), cx));
+                    },
+                )),
+            )
+            .when(chat_font_size != 13, |el| {
+                el.child(
+                    ui::ghost_button("chat-font-reset", t("settings", "appearance.chatFontReset"))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.store
+                                .update(cx, |store, cx| store.set_chat_font_size(None, cx));
+                        })),
+                )
+            });
+
+        let mut send_mode_group = choice_group();
+        for (enter_queues, id, label_key) in [
+            (true, "chat-send-queue", "appearance.chatEnterQueue"),
+            (false, "chat-send-steer", "appearance.chatEnterSteer"),
+        ] {
+            let selected = chat_enter_to_queue == enter_queues;
+            send_mode_group = send_mode_group.child(
+                ui::choice_button(id, t("settings", label_key), selected).on_click(cx.listener(
+                    move |this, _, _window, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.set_chat_enter_to_queue(enter_queues, cx)
+                        });
+                    },
+                )),
+            );
+        }
+
         page_root()
             .child(section("appearance.language").child(ui::setting_row(
                 t("settings", "appearance.languageLabel"),
@@ -268,6 +350,27 @@ impl SettingsView {
                             });
                         },
                         cx,
+                    )),
+            )
+            .child(
+                section("appearance.chatSection")
+                    .child(ui::setting_row(
+                        t("settings", "appearance.chatFontSize"),
+                        Some(ui::desc_text(t("settings", "appearance.chatFontSizeDesc")).into_any_element()),
+                        false,
+                        font_controls,
+                    ))
+                    .child(ui::setting_row(
+                        t("settings", "appearance.chatWidth"),
+                        None,
+                        false,
+                        width_group,
+                    ))
+                    .child(ui::setting_row(
+                        t("settings", "appearance.chatRunningEnter"),
+                        Some(ui::desc_text(t("settings", "appearance.chatRunningEnterDesc")).into_any_element()),
+                        false,
+                        send_mode_group,
                     )),
             )
             .child(self.render_theme_packs(window, cx))
