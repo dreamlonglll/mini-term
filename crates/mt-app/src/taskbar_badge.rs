@@ -19,8 +19,26 @@
 //! - 隐藏顶层 `WS_EX_TOOLWINDOW` 窗口接收 `TaskbarCreated` 广播与旋转帧 `WM_TIMER`；
 //! - 主窗口轻量子类化（`SetWindowSubclass`）只做两件零阻塞的事：
 //!   1. 收到 `TaskbarButtonCreated` / `WM_DPICHANGED` 时通知后台线程重设 / 按新 DPI 重建缓存图标；
-//!   2. 收到外部激活 `WM_ACTIVATE(WA_ACTIVE)` 且判定为点击任务栏图标时，经 channel
-//!      回推 [`TaskbarBadgeEvent::Clicked`] 给主线程，走与系统托盘左键完全相同的定位逻辑。
+//!   2. 收到外部激活 `WM_ACTIVATE(WA_ACTIVE)` 且判定为点击任务栏图标、并且该跳时，经 channel
+//!      回推 [`TaskbarBadgeEvent::Jump`] 给主线程（判据见下一节）。
+//!
+//! # 点任务栏图标什么时候跳项目
+//!
+//! 只在点击那一刻角标是「待确认」或「已完成」、且窗口是**被这一下从后台唤起**时才跳，
+//! 跳到角标代表的那个 pane（[`click_should_jump`]）：
+//! - 角标转圈（处理中）或不亮：只把窗口带到前台，不跳；
+//! - 窗口本来就在最前面（中间只经过任务栏缩略图 / 开始菜单 / 通知中心这类外壳界面）：不跳；
+//! - 点别的程序的任务栏图标把它最小化、在缩略图上关掉它，系统顺带把本窗口顶到前台：不跳。
+//!
+//! **点击快照**：「已完成」是未读完成，窗口一聚焦就清（`AppStore::set_window_focused`），
+//! 等事件绕回主线程再看角标早已熄灭。所以主线程每次同步角标时把「角标 + 它代表的 pane」
+//! 一并存进快照（[`TaskbarBadgeController::push`]），子类化回调在 `WM_ACTIVATE` 当场
+//! 取用 —— 这一刻 gpui 还没处理激活（它排在 `DefSubclassProc` 之后，且焦点回调是异步派发的）。
+//!
+//! **窗口本来在不在前面**：后台线程挂一个 `EVENT_SYSTEM_FOREGROUND` 的 WinEvent 钩子
+//! （进程外、跳过本进程），别的程序每拿到一次前台就给计数器加一，外壳界面不算
+//! （[`is_shell_foreground_class`]）。激活时计数器与上次激活时一样 = 这段时间没有别的程序
+//! 到过前台 = 窗口本来就摆在最前面。钩子没装上时这一条不参与判定，退回只看角标。
 //!
 //! # 为什么「旋转黄色」预缓存帧而不每帧重建
 //!
@@ -29,6 +47,7 @@
 //! 离开 `Working` 立刻停表：零逐帧 GDI 分配、零句柄泄漏、静止态零后台唤醒。
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc::{self, UnboundedReceiver};
 
@@ -66,13 +85,82 @@ pub fn badge_from_projects(projects: &AiProjects) -> TaskbarBadge {
     }
 }
 
+/// 点任务栏图标要跳去的 pane：主线程按角标算好，子类化回调在点击那一刻取用。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TaskbarJumpTarget {
+    pub project_id: String,
+    pub pane_id: String,
+}
+
+/// 点击快照：任务栏上此刻亮着的角标 + 它代表的跳转目标（见模块注释「点击快照」）。
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ClickSnapshot {
+    badge: TaskbarBadge,
+    target: Option<TaskbarJumpTarget>,
+}
+
 /// 任务栏交互事件（经 channel 送回主线程）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TaskbarBadgeEvent {
-    /// 用户左键点击任务栏图标将窗口从后台唤起。
-    /// 主线程按 `tray_click_focus` 决定是否顺带跳到最优先待办 pane。
+    /// 用户点任务栏图标把窗口从后台唤起，且那一刻角标是「待确认」或「已完成」：
+    /// 带的是那一刻角标代表的 pane。主线程再按 `tray_click_focus` 决定跳不跳。
     #[cfg_attr(not(windows), allow(dead_code))]
-    Clicked,
+    Jump(TaskbarJumpTarget),
+}
+
+/// 一次「点任务栏图标激活窗口」那一刻的上下文（主窗口子类化回调里同步采集）。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct ClickContext {
+    /// 点击那一刻任务栏图标上的角标（未读完成窗口一聚焦就清，只能在这一刻取）。
+    pub badge: TaskbarBadge,
+    /// 自上次激活以来窗口被最小化过：这一下是把它从任务栏还原出来。
+    pub was_minimized: bool,
+    /// 自上次激活以来没有别的程序拿到过前台 —— 中间只经过任务栏缩略图 / 开始菜单 /
+    /// 通知中心这类外壳界面，窗口本来就摆在最前面。
+    pub was_foreground: bool,
+    /// 最近一个拿到前台的别的程序此刻已最小化或已关掉：窗口是给它让位被系统顺带激活的
+    /// （点别的程序的任务栏图标把它最小化、在缩略图上关掉它），不是点了本程序的图标。
+    pub yielded_by_other: bool,
+}
+
+/// 点任务栏图标这一下该不该跳项目（见模块注释「点任务栏图标什么时候跳项目」）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn click_should_jump(ctx: ClickContext) -> bool {
+    if !matches!(ctx.badge, TaskbarBadge::Attention | TaskbarBadge::Done) {
+        return false;
+    }
+    // 系统顺带激活只会挑没最小化的窗口：从最小化还原一定是用户自己点出来的
+    if ctx.was_minimized {
+        return true;
+    }
+    !ctx.was_foreground && !ctx.yielded_by_other
+}
+
+/// 前台切到这些窗口**不算**「别的程序到了前台」：任务栏与缩略图、托盘溢出区、开始菜单 /
+/// 搜索 / 通知中心 / 各类弹出面板（`Windows.UI.Core.CoreWindow`）、Alt+Tab 与任务视图、
+/// 输入法切换面板、弹出菜单，以及激活切换途中一闪而过的 `ForegroundStaging`。
+///
+/// 桌面（`Progman` / `WorkerW`）**算**别的程序：点过桌面，本窗口就不在前台了。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_shell_foreground_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TaskListThumbnailWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+            | "ForegroundStaging"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "TaskSwitcherWnd"
+            | "Xaml_WindowedPopupClass"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "#32768"
+    )
 }
 
 // ─── 托盘唤窗防重标记 ────────────────────────────────────────
@@ -368,6 +456,8 @@ pub(crate) fn is_taskbar_click_activation(
 /// 任务栏角标控制器。**主线程持有**，drop 时清除角标、摘掉子类化并收掉后台线程。
 pub struct TaskbarBadgeController {
     handle: Option<platform::TaskbarHandle>,
+    /// 点击快照（与主窗口子类化回调共享，见模块注释「点击快照」）。
+    snapshot: Arc<Mutex<ClickSnapshot>>,
     last_badge: Option<TaskbarBadge>,
     last_reduced_motion: bool,
 }
@@ -379,11 +469,13 @@ impl TaskbarBadgeController {
     pub fn start(window: &gpui::Window) -> (Self, UnboundedReceiver<TaskbarBadgeEvent>) {
         let (tx, rx) = mpsc::unbounded();
         let reduced_motion = mt_ui::motion::reduce_motion();
-        let handle =
-            main_window_handle(window).and_then(|hwnd| platform::start(hwnd, reduced_motion, tx));
+        let snapshot = Arc::new(Mutex::new(ClickSnapshot::default()));
+        let handle = main_window_handle(window)
+            .and_then(|hwnd| platform::start(hwnd, reduced_motion, snapshot.clone(), tx));
         (
             Self {
                 handle,
+                snapshot,
                 last_badge: None,
                 last_reduced_motion: reduced_motion,
             },
@@ -391,11 +483,21 @@ impl TaskbarBadgeController {
         )
     }
 
-    /// 推送最新聚合后的角标状态（相同且减弱动效未变时去重跳过）。
-    pub fn push(&mut self, badge: TaskbarBadge) {
+    /// 推送最新聚合后的角标状态与它代表的跳转目标。
+    ///
+    /// 点击快照每次都刷新（角标档位没变、代表的 pane 也可能换了）；往后台线程的推送
+    /// 在角标相同且减弱动效未变时去重跳过。
+    pub fn push(&mut self, badge: TaskbarBadge, target: Option<TaskbarJumpTarget>) {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
+        {
+            // 子类化回调与这里同在 UI 线程、各自只短暂持锁，不会真的争用；
+            // 中毒也照常写（快照是整体覆盖，不存在写到一半的状态）
+            let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            snapshot.badge = badge;
+            snapshot.target = target;
+        }
         let reduced_motion = mt_ui::motion::reduce_motion();
         if self.last_badge == Some(badge) && self.last_reduced_motion == reduced_motion {
             return;
@@ -410,7 +512,9 @@ impl TaskbarBadgeController {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{TaskbarBadge, TaskbarBadgeEvent};
+    use std::sync::{Arc, Mutex};
+
+    use super::{ClickSnapshot, TaskbarBadge, TaskbarBadgeEvent};
     use futures::channel::mpsc::UnboundedSender;
 
     pub struct TaskbarHandle;
@@ -418,6 +522,7 @@ mod platform {
     pub fn start(
         _main_hwnd: isize,
         _reduced_motion: bool,
+        _snapshot: Arc<Mutex<ClickSnapshot>>,
         _events: UnboundedSender<TaskbarBadgeEvent>,
     ) -> Option<TaskbarHandle> {
         None
@@ -430,9 +535,11 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use std::cell::Cell;
     use std::ffi::c_void;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -447,6 +554,7 @@ mod platform {
         CoUninitialize,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LWIN, VK_MENU, VK_RWIN, VK_TAB,
@@ -456,22 +564,35 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-        DispatchMessageW, GA_PARENT, GA_ROOT, GWLP_USERDATA, GetAncestor, GetClassNameW,
-        GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, ICONINFO, KillTimer,
-        MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-        SetTimer, SetWindowLongPtrW, TranslateMessage, WA_ACTIVE, WM_ACTIVATE, WM_APP, WM_DESTROY,
-        WM_DPICHANGED, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-        WindowFromPoint,
+        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_PARENT, GA_ROOT, GWLP_USERDATA, GetAncestor,
+        GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
+        ICONINFO, IsIconic, IsWindow, KillTimer, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SIZE_MINIMIZED, SM_CXSMICON, SetTimer,
+        SetWindowLongPtrW, TranslateMessage, WA_ACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_NCDESTROY,
+        WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WindowFromPoint,
     };
     use windows::core::{PCWSTR, w};
 
     use super::{
-        LAST_EXTERNAL_SUMMON_MS, SPIN_FRAMES, SPIN_INTERVAL_MS, SPIN_INTERVAL_REDUCED_MS,
-        SPIN_PERIOD_MS, SPIN_PERIOD_REDUCED_MS, TaskbarBadge, TaskbarBadgeEvent,
-        compose_attention_rgba, compose_done_rgba, compose_working_rgba,
-        is_suppressed_by_external_summon, is_taskbar_click_activation, monotonic_ms,
-        overlay_size_for_dpi, spin_frame_for_elapsed,
+        ClickContext, ClickSnapshot, LAST_EXTERNAL_SUMMON_MS, SPIN_FRAMES, SPIN_INTERVAL_MS,
+        SPIN_INTERVAL_REDUCED_MS, SPIN_PERIOD_MS, SPIN_PERIOD_REDUCED_MS, TaskbarBadge,
+        TaskbarBadgeEvent, click_should_jump, compose_attention_rgba, compose_done_rgba,
+        compose_working_rgba, is_shell_foreground_class, is_suppressed_by_external_summon,
+        is_taskbar_click_activation, monotonic_ms, overlay_size_for_dpi, spin_frame_for_elapsed,
     };
+
+    // ─── 前台监听（WinEvent 钩子回调写、UI 线程读） ──────────
+    //
+    // 钩子回调没有用户数据指针可带，只能落在静态量上；进程里只有一个主窗口，
+    // 与 [`LAST_EXTERNAL_SUMMON_MS`] 同一个口径。
+
+    /// 前台监听钩子是否在工作。没装上时「窗口本来就在前面」这一条不参与判定。
+    static FG_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    /// 「别的程序拿到前台」的累计次数（只增不减；外壳界面不算，本进程窗口不进钩子）。
+    static OTHER_FG_EPOCH: AtomicU64 = AtomicU64::new(0);
+    /// 最近一个拿到前台的别的程序的顶层窗口（判「给它让位被顺带激活」用）。
+    static LAST_OTHER_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 
     /// 主窗口子类化唯一 ID（"MTTB"），不与 `native_view.rs` 冲突。
     const TASKBAR_SUBCLASS_ID: usize = 0x4D54_5442;
@@ -562,6 +683,12 @@ mod platform {
         worker_hwnd: isize,
         events: UnboundedSender<TaskbarBadgeEvent>,
         taskbar_button_created: u32,
+        /// 点击快照（主线程 [`super::TaskbarBadgeController::push`] 写，这里在点击那一刻读）。
+        snapshot: Arc<Mutex<ClickSnapshot>>,
+        /// 上次激活时的 [`OTHER_FG_EPOCH`]。只在 UI 线程读写。
+        seen_epoch: Cell<u64>,
+        /// 自上次激活以来窗口被最小化过。只在 UI 线程读写。
+        minimized_since_active: Cell<bool>,
     }
 
     impl SubclassCtx {
@@ -570,6 +697,103 @@ mod platform {
                 wake_hwnd(self.worker_hwnd);
             }
         }
+
+        /// 主窗口被激活（`WA_ACTIVE` / `WA_CLICKACTIVE`）。只在 UI 线程、gpui 处理激活之前调用。
+        ///
+        /// 是点任务栏图标唤起的，就按点击那一刻的快照判跳不跳；不论是不是，都把
+        /// 「上次激活」的两样记录翻到这一刻。
+        fn on_activated(&self, hwnd: HWND, wparam: WPARAM) {
+            let epoch = OTHER_FG_EPOCH.load(Ordering::Acquire);
+            let active_kind = (wparam.0 & 0xFFFF) as u32;
+            if active_kind == WA_ACTIVE && detect_taskbar_click() {
+                // 高位字是「被激活时是否最小化」；有的还原路径先还原再激活，再看一眼
+                // 自上次激活以来记下的最小化
+                // SAFETY: 只读查询主窗口状态
+                let iconic_now =
+                    ((wparam.0 >> 16) & 0xFFFF) != 0 || unsafe { IsIconic(hwnd) }.as_bool();
+                let was_minimized = self.minimized_since_active.get() || iconic_now;
+                // 与主线程同在 UI 线程，`push` 只在赋值那一瞬持锁，正常拿得到；
+                // 万一拿不到就当角标没亮 —— 宁可不跳也不乱跳
+                let snapshot = self
+                    .snapshot
+                    .try_lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
+                let click = ClickContext {
+                    badge: snapshot.badge,
+                    was_minimized,
+                    was_foreground: FG_HOOK_ACTIVE.load(Ordering::Acquire)
+                        && epoch == self.seen_epoch.get(),
+                    yielded_by_other: !was_minimized && last_other_yielded(),
+                };
+                let jump = click_should_jump(click);
+                tracing::info!(
+                    "[taskbar] click detected {click:?} target={} jump={jump}",
+                    snapshot.target.is_some()
+                );
+                if jump && let Some(target) = snapshot.target {
+                    let _ = self.events.unbounded_send(TaskbarBadgeEvent::Jump(target));
+                }
+            }
+            self.seen_epoch.set(epoch);
+            self.minimized_since_active.set(false);
+        }
+    }
+
+    /// 最近一个拿到前台的别的程序此刻已最小化或已关掉。
+    fn last_other_yielded() -> bool {
+        let raw = LAST_OTHER_FG_HWND.load(Ordering::Acquire);
+        if raw == 0 {
+            return false;
+        }
+        let other = HWND(raw as *mut c_void);
+        // SAFETY: 只读查询；句柄失效时 IsWindow 返回 false，IsIconic 不会被调用
+        unsafe { !IsWindow(Some(other)).as_bool() || IsIconic(other).as_bool() }
+    }
+
+    /// `EVENT_SYSTEM_FOREGROUND` 的进程外回调：经后台线程的消息循环派发。
+    ///
+    /// 装钩子时带了 `WINEVENT_SKIPOWNPROCESS`，本进程的窗口（主窗口、对话框、托盘菜单）
+    /// 根本进不来；外壳界面在这里滤掉，剩下的才算「别的程序到了前台」。
+    unsafe extern "system" fn foreground_event_proc(
+        _hook: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() || id_object != OBJID_WINDOW.0 {
+            return;
+        }
+        if is_shell_foreground_class(&window_class_name(hwnd)) {
+            return;
+        }
+        LAST_OTHER_FG_HWND.store(hwnd.0 as isize, Ordering::Release);
+        OTHER_FG_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 在后台线程上装前台监听钩子（进程外回调要求装钩子的线程跑消息循环）。
+    fn install_foreground_hook() -> Option<HWINEVENTHOOK> {
+        // SAFETY: 标准 WinEvent 钩子注册；回调是无状态的 `extern "system"` 函数
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_invalid() {
+            tracing::warn!("[taskbar] 前台监听钩子安装失败，任务栏点击只按角标判定是否跳转");
+            return None;
+        }
+        FG_HOOK_ACTIVE.store(true, Ordering::Release);
+        Some(hook)
     }
 
     fn wake_hwnd(hwnd: isize) {
@@ -643,6 +867,7 @@ mod platform {
     pub fn start(
         main_hwnd: isize,
         reduced_motion: bool,
+        snapshot: Arc<Mutex<ClickSnapshot>>,
         events: UnboundedSender<TaskbarBadgeEvent>,
     ) -> Option<TaskbarHandle> {
         let (tx, rx) = channel::<Command>();
@@ -658,7 +883,8 @@ mod platform {
             return None;
         }
 
-        // 在主窗口挂轻量子类化：接 `TaskbarButtonCreated` / `WM_DPICHANGED` / `WM_ACTIVATE`。
+        // 在主窗口挂轻量子类化：接 `TaskbarButtonCreated` / `WM_DPICHANGED` / `WM_SIZE` /
+        // `WM_ACTIVATE`。
         // SAFETY: `start` 在 GPUI 主线程调用，与主窗口创建线程一致。
         let taskbar_button_created = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
         let ctx_ptr = Box::into_raw(Box::new(SubclassCtx {
@@ -666,6 +892,10 @@ mod platform {
             worker_hwnd,
             events,
             taskbar_button_created,
+            snapshot,
+            // 主窗口此刻正当前台（刚建出来），以现在的计数为起点
+            seen_epoch: Cell::new(OTHER_FG_EPOCH.load(Ordering::Acquire)),
+            minimized_since_active: Cell::new(false),
         }));
         let installed = unsafe {
             SetWindowSubclass(
@@ -721,14 +951,10 @@ mod platform {
                     (*ctx).notify_worker(Command::RebuildTaskbar);
                 } else if msg == WM_DPICHANGED {
                     (*ctx).notify_worker(Command::RefreshDpi);
-                } else if msg == WM_ACTIVATE {
-                    let active_kind = (wparam.0 & 0xFFFF) as u32;
-                    if active_kind == WA_ACTIVE && detect_taskbar_click() {
-                        tracing::info!(
-                            "[taskbar] click detected on taskbar, requesting focus jump"
-                        );
-                        let _ = (*ctx).events.unbounded_send(TaskbarBadgeEvent::Clicked);
-                    }
+                } else if msg == WM_SIZE && wparam.0 as u32 == SIZE_MINIMIZED {
+                    (*ctx).minimized_since_active.set(true);
+                } else if msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE {
+                    (*ctx).on_activated(hwnd, wparam);
                 }
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -835,16 +1061,19 @@ mod platform {
         let initial_size = current_overlay_size(main);
 
         let taskbar = create_taskbar_list();
+        let fg_hook = install_foreground_hook();
         tracing::info!(
-            "[taskbar] worker started size={} com_ready={}",
+            "[taskbar] worker started size={} com_ready={} fg_hook={}",
             initial_size,
-            taskbar.is_some()
+            taskbar.is_some(),
+            fg_hook.is_some()
         );
         let mut state = Box::new(WorkerThread {
             rx,
             main_hwnd: main,
             taskbar_created,
             taskbar,
+            fg_hook,
             cache: IconCache::build(initial_size),
             badge: TaskbarBadge::None,
             reduced_motion,
@@ -938,6 +1167,8 @@ mod platform {
         main_hwnd: HWND,
         taskbar_created: u32,
         taskbar: Option<ITaskbarList3>,
+        /// 前台监听钩子（本线程装、本线程在 `teardown` 里摘）。
+        fg_hook: Option<HWINEVENTHOOK>,
         cache: IconCache,
         badge: TaskbarBadge,
         reduced_motion: bool,
@@ -1172,6 +1403,13 @@ mod platform {
             }
             self.spin_timer_ms = None;
             self.retry_left = 0;
+            if let Some(hook) = self.fg_hook.take() {
+                FG_HOOK_ACTIVE.store(false, Ordering::Release);
+                // SAFETY: 钩子由本线程的 `install_foreground_hook` 装上，只摘这一次。
+                unsafe {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
             if let Some(taskbar) = self.taskbar.as_ref() {
                 // SAFETY: 退出前尝试清空残留角标；主窗口已销毁时返回错误并忽略。
                 unsafe {
@@ -1408,6 +1646,81 @@ mod tests {
             false,
             false
         ));
+    }
+
+    fn click(badge: TaskbarBadge) -> ClickContext {
+        ClickContext {
+            badge,
+            ..ClickContext::default()
+        }
+    }
+
+    #[test]
+    fn 只有待确认与已完成角标点击才跳项目() {
+        // 从后台唤起:只认黄叹号与绿对勾
+        assert!(click_should_jump(click(TaskbarBadge::Attention)));
+        assert!(click_should_jump(click(TaskbarBadge::Done)));
+        assert!(!click_should_jump(click(TaskbarBadge::Working)));
+        assert!(!click_should_jump(click(TaskbarBadge::None)));
+
+        // 处理中 / 无角标:哪怕是从最小化还原也不跳
+        for badge in [TaskbarBadge::Working, TaskbarBadge::None] {
+            assert!(!click_should_jump(ClickContext {
+                was_minimized: true,
+                ..click(badge)
+            }));
+        }
+    }
+
+    #[test]
+    fn 窗口本来就在前台或被顺带顶上来时不跳() {
+        for badge in [TaskbarBadge::Attention, TaskbarBadge::Done] {
+            // 中间只经过缩略图 / 开始菜单等外壳界面:窗口本来就摆在最前面
+            assert!(!click_should_jump(ClickContext {
+                was_foreground: true,
+                ..click(badge)
+            }));
+            // 点别的程序的图标把它最小化 / 在缩略图上关掉它,本窗口被系统顺带激活
+            assert!(!click_should_jump(ClickContext {
+                yielded_by_other: true,
+                ..click(badge)
+            }));
+            // 从最小化还原一定是用户点出来的:压过上面两条
+            assert!(click_should_jump(ClickContext {
+                was_minimized: true,
+                was_foreground: true,
+                yielded_by_other: true,
+                ..click(badge)
+            }));
+        }
+    }
+
+    #[test]
+    fn 外壳界面不算别的程序到了前台() {
+        for class in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "TaskListThumbnailWnd",
+            "Windows.UI.Core.CoreWindow",
+            "ForegroundStaging",
+            "XamlExplorerHostIslandWindow",
+            "MultitaskingViewFrame",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+        ] {
+            assert!(is_shell_foreground_class(class), "{class} 应算外壳界面");
+        }
+        // 普通程序窗口、UWP 程序外框与桌面都算别的程序
+        for class in [
+            "Chrome_WidgetWin_1",
+            "CabinetWClass",
+            "ApplicationFrameWindow",
+            "Progman",
+            "WorkerW",
+            "",
+        ] {
+            assert!(!is_shell_foreground_class(class), "{class} 应算别的程序");
+        }
     }
 
     #[test]

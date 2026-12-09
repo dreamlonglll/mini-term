@@ -376,6 +376,33 @@ pub fn pick_attention_target<'a>(
         .or(working)
 }
 
+/// 任务栏角标此刻代表的那个 pane:点任务栏图标该跳去的地方。
+///
+/// 只认角标上会亮的两档,口径与 `collect_ai_projects`(托盘 / 角标计数)逐条对齐:
+/// 待确认/异常 > **未读**完成(`is_unread`,最先完成的排最前)。处理中、已经看过的
+/// 完成一律不算 —— 角标上不亮它们,点下去就不该跳(与 [`pick_attention_target`] 的
+/// 「下一件待办」不同:那个连处理中与已读完成都会兜底挑上)。
+pub fn pick_badge_target<'a>(
+    panes: impl IntoIterator<Item = PaneRef<'a>>,
+    order: &HashMap<String, u64>,
+    is_unread: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let mut done: Option<(String, String, u64)> = None;
+    for p in panes {
+        if p.status == PaneStatus::Error || p.attention {
+            return Some((p.project_id.to_string(), p.pane_id.to_string()));
+        }
+        if p.status == PaneStatus::AiWorking || !is_unread(p.pane_id) {
+            continue;
+        }
+        let seq = order.get(p.pane_id).copied().unwrap_or(u64::MAX);
+        if done.as_ref().is_none_or(|d| seq < d.2) {
+            done = Some((p.project_id.to_string(), p.pane_id.to_string(), seq));
+        }
+    }
+    done.map(|(project, pane, _)| (project, pane))
+}
+
 #[cfg(test)]
 mod toast_kind_tests {
     use super::*;
@@ -997,5 +1024,66 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn 角标目标只认待确认与未读完成() {
+        let mut order = HashMap::new();
+        order.insert("p-read-early".to_string(), 1u64);
+        order.insert("p-unread-late".to_string(), 7u64);
+        order.insert("p-unread-early".to_string(), 3u64);
+        let unread = ["p-unread-late", "p-unread-early"];
+        let is_unread = |id: &str| unread.contains(&id);
+
+        let pane = |project_id, pane_id, status, attention| PaneRef {
+            project_id,
+            pane_id,
+            status,
+            attention,
+        };
+        let panes = || {
+            vec![
+                pane("proj-a", "p-working", PaneStatus::AiWorking, false),
+                pane("proj-a", "p-read-early", PaneStatus::AiIdle, false),
+                pane("proj-b", "p-unread-late", PaneStatus::AiIdle, false),
+                pane("proj-c", "p-unread-early", PaneStatus::AiIdle, false),
+            ]
+        };
+
+        // 已读的完成再早也不算:取未读里最先完成的
+        assert_eq!(
+            pick_badge_target(panes(), &order, is_unread),
+            Some(("proj-c".into(), "p-unread-early".into()))
+        );
+
+        // 待确认 / 异常优先于未读完成
+        let mut with_attention = panes();
+        with_attention.push(pane("proj-d", "p-error", PaneStatus::Error, false));
+        assert_eq!(
+            pick_badge_target(with_attention, &order, is_unread),
+            Some(("proj-d".into(), "p-error".into()))
+        );
+
+        // 只剩处理中与已读完成(角标转圈或不亮)→ 没有目标,不兜底
+        assert_eq!(
+            pick_badge_target(
+                vec![
+                    pane("proj-a", "p-working", PaneStatus::AiWorking, false),
+                    pane("proj-a", "p-read-early", PaneStatus::AiIdle, false),
+                ],
+                &order,
+                is_unread
+            ),
+            None
+        );
+
+        // 未读但又开工了:与计数口径一致,处理中的不算完成
+        let rework = vec![pane(
+            "proj-b",
+            "p-unread-late",
+            PaneStatus::AiWorking,
+            false,
+        )];
+        assert_eq!(pick_badge_target(rework, &order, is_unread), None);
     }
 }
