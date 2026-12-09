@@ -242,6 +242,17 @@ pub fn open_new_session_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_new_session_dialog_at(project_id, None, false, window, cx);
+}
+
+/// 打开「新建 GUI AI 会话」弹窗，可指定锚点 pane（落在指定分屏叶子的 tab 栏）或新建项目级面板。
+pub fn open_new_session_dialog_at(
+    project_id: Option<String>,
+    anchor_pane_id: Option<String>,
+    new_panel: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let store = AppStore::global(cx);
     let project = {
         let s = store.read(cx);
@@ -297,6 +308,7 @@ pub fn open_new_session_dialog(
         move |dialog, _window, _cx| {
             let form_render = form.clone();
             let form_confirm = form_ok.clone();
+            let anchor_ok = anchor_pane_id.clone();
             dialog
                 .w(px(DIALOG_W + 40.0))
                 .title(dialog_title(DIALOG_KIND, t("agentSession", "newSessionTitle")))
@@ -324,7 +336,17 @@ pub fn open_new_session_dialog(
                     }
 
                     if !use_wt {
-                        launch_gui_session(pid, driver, ppath, None, mode, window, cx);
+                        launch_gui_session(
+                            pid,
+                            driver,
+                            ppath,
+                            None,
+                            mode,
+                            anchor_ok.clone(),
+                            new_panel,
+                            window,
+                            cx,
+                        );
                         return true;
                     }
 
@@ -361,6 +383,7 @@ pub fn open_new_session_dialog(
                             None,
                         )
                     });
+                    let anchor_bg = anchor_ok.clone();
                     window
                         .spawn(cx, async move |cx| {
                             let res = bg.await;
@@ -372,6 +395,8 @@ pub fn open_new_session_dialog(
                                         wt_path,
                                         Some(branch_raw),
                                         mode,
+                                        anchor_bg,
+                                        new_panel,
                                         window,
                                         cx,
                                     );
@@ -394,12 +419,15 @@ pub fn open_new_session_dialog(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_gui_session(
     project_id: String,
     driver: AgentDriverKind,
     cwd: PathBuf,
     worktree_branch: Option<String>,
     permission_mode: PermissionMode,
+    anchor_pane_id: Option<String>,
+    new_panel: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -416,9 +444,11 @@ fn launch_gui_session(
         ephemeral: false,
     });
     store.update(cx, |store, cx| {
-        store.sync_agent_summaries();
-        cx.emit(crate::store::StoreEvent::AgentSessionsChanged);
-        cx.notify();
+        if new_panel {
+            store.open_agent_panel(&project_id, created.id, window, cx);
+        } else {
+            store.open_agent_pane(&project_id, created.id, anchor_pane_id, window, cx);
+        }
     });
-    crate::workbench_area::open_agent_session_tab(&project_id, created.id, window, cx);
+    crate::workbench_area::activate_terminal_page(window, cx);
 }

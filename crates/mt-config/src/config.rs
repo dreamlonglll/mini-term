@@ -575,6 +575,10 @@ pub struct SavedPane {
     /// 重启恢复布局后据此写入 `claude --resume` / `codex resume` 续接会话。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_session: Option<SavedAiSession>,
+    /// 非终端 GUI Agent Session 的稳定 ID（关联 `agent_sessions.db`）。
+    /// 旧版不认识该字段会静默忽略；存在时恢复为冷态 GUI 会话 tab，不启动 PTY。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
 }
 
 /// SavedPane 里持久化的 AI 会话身份。
@@ -2771,6 +2775,7 @@ mod tests {
                                 shell_name: "cmd".into(),
                                 cwd: None,
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                     }],
@@ -2835,6 +2840,7 @@ mod tests {
                                 shell_name: "cmd".into(),
                                 cwd: None,
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                         SavedSplitNode::Leaf {
@@ -2843,6 +2849,7 @@ mod tests {
                                 shell_name: "powershell".into(),
                                 cwd: None,
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                     ],

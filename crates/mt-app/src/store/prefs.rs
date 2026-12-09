@@ -655,6 +655,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let title = title.trim();
+        let mut agent_sid = None;
         if let Some(state) = self.project_states.get_mut(project_id)
             && let Some(pane) = state.pane_mut(pane_id)
         {
@@ -663,7 +664,14 @@ impl AppStore {
             } else {
                 Some(title.to_string())
             };
+            agent_sid = pane.agent_session_id.clone();
             cx.changed(StoreEvent::PaneRenamed);
+        }
+        if let Some(sid) = agent_sid
+            && !title.is_empty()
+        {
+            self.agent_manager.rename_session(&sid, title.to_string());
+            self.sync_agent_summaries();
         }
     }
 

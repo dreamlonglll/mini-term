@@ -64,7 +64,6 @@
 //! 后台探文件还在不在([`closed::pick_reopen`]),不在的跳过,第一条还在的插回原位置、定位到
 //! 关闭时那一行;已经开着的直接切过去。全都不在时页签条右端给一行就地提示,几秒后自己收。
 
-use mt_app_core::agent_session::AgentSessionId;
 use mt_app_core::workbench::{closed, paths};
 
 use std::collections::{HashMap, HashSet};
@@ -78,13 +77,12 @@ use gpui::{
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task,
     Window, div, point, prelude::FluentBuilder, px,
 };
-use mt_ui::icons::{FileIcon, StatusDot};
+use mt_ui::icons::FileIcon;
 use mt_ui::tooltip::TooltipExt as _;
 
 use closed::{ClosedTab, ClosedTabs, ReopenPick};
 use paths::PathSemantics;
 
-use crate::agent_session::AgentSessionView;
 use crate::file_ops::FileBackendIdentity;
 use crate::file_viewer::{DocumentSource, FileViewer, LineTarget, SaveForClose};
 use crate::git::diff::{DiffKey, DiffTab, DiffTabEvent};
@@ -198,7 +196,6 @@ fn normalize_remote_document_path(path: &Path) -> String {
 pub enum TabKey {
     Document(DocumentKey),
     Diff(DiffKey),
-    AgentSession(AgentSessionId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,7 +209,6 @@ enum WorkbenchPage {
 enum TabContent {
     File(Entity<FileViewer>),
     Diff(Entity<DiffTab>),
-    AgentSession(Entity<AgentSessionView>),
 }
 
 impl TabContent {
@@ -220,7 +216,7 @@ impl TabContent {
     fn is_dirty(&self, cx: &App) -> bool {
         match self {
             TabContent::File(document) => document.read(cx).is_dirty(),
-            TabContent::Diff(_) | TabContent::AgentSession(_) => false,
+            TabContent::Diff(_) => false,
         }
     }
 
@@ -228,7 +224,6 @@ impl TabContent {
         match self {
             TabContent::File(document) => document.clone().into_any_element(),
             TabContent::Diff(diff) => diff.clone().into_any_element(),
-            TabContent::AgentSession(session) => session.clone().into_any_element(),
         }
     }
 
@@ -242,20 +237,17 @@ impl TabContent {
             TabContent::Diff(diff) => window.defer(cx, move |window, cx| {
                 diff.update(cx, |diff, cx| diff.on_activated(window, cx));
             }),
-            TabContent::AgentSession(session) => window.defer(cx, move |window, cx| {
-                session.update(cx, |session, cx| session.on_activated(window, cx));
-            }),
         }
     }
 
     /// 同 [`Self::activate_later`],只是文件页签走「不抢文件树焦点」那条
-    /// ([`FileViewer::on_activated_quietly`])。diff / agent 页签没有这一说,照常激活。
+    /// ([`FileViewer::on_activated_quietly`])。diff 页签没有这一说,照常激活。
     fn activate_later_quietly(&self, window: &mut Window, cx: &mut App) {
         match self.clone() {
             TabContent::File(document) => window.defer(cx, move |window, cx| {
                 document.update(cx, |document, cx| document.on_activated_quietly(window, cx));
             }),
-            TabContent::Diff(_) | TabContent::AgentSession(_) => self.activate_later(window, cx),
+            TabContent::Diff(_) => self.activate_later(window, cx),
         }
     }
 }
@@ -729,7 +721,7 @@ pub fn find_diff_tab(key: &DiffKey, cx: &App) -> Option<Entity<DiffTab>> {
     let index = project.index_of(&TabKey::Diff(key.clone()))?;
     match &project.tabs[index].content {
         TabContent::Diff(diff) => Some(diff.clone()),
-        TabContent::File(_) | TabContent::AgentSession(_) => None,
+        TabContent::File(_) => None,
     }
 }
 
@@ -781,7 +773,7 @@ pub fn diff_tabs(cx: &App) -> Vec<Entity<DiffTab>> {
         .flat_map(|project| project.tabs.iter())
         .filter_map(|tab| match &tab.content {
             TabContent::Diff(diff) => Some(diff.clone()),
-            TabContent::File(_) | TabContent::AgentSession(_) => None,
+            TabContent::File(_) => None,
         })
         .collect()
 }
@@ -794,22 +786,6 @@ pub fn close_diff_tab(key: DiffKey, window: &mut Window, cx: &mut App) {
     let project_id = key.project_id().to_string();
     area.update(cx, |area, cx| {
         area.request_close_document(project_id, TabKey::Diff(key), window, cx)
-    });
-}
-
-/// 打开或激活一个 GUI Agent Session 页签（如不在目标项目会先切到该项目）。
-pub fn open_agent_session_tab(
-    project_id: &str,
-    id: AgentSessionId,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let Some(area) = global(cx) else {
-        return;
-    };
-    let pid = project_id.to_string();
-    area.update(cx, |area, cx| {
-        area.open_agent_session_tab(&pid, id, window, cx);
     });
 }
 
@@ -910,7 +886,7 @@ pub fn active_file_path(project_id: &str, cx: &App) -> Option<PathBuf> {
     let index = project.index_of(key)?;
     match &project.tabs[index].content {
         TabContent::File(document) => Some(document.read(cx).source().path().to_path_buf()),
-        TabContent::Diff(_) | TabContent::AgentSession(_) => None,
+        TabContent::Diff(_) => None,
     }
 }
 
@@ -1303,9 +1279,6 @@ impl WorkbenchArea {
             false
         };
         project.active = WorkbenchPage::Terminal;
-        self.store.update(cx, |store, cx| {
-            store.set_active_agent_tab(None, cx);
-        });
         // 真从页签换到终端页时收起 Git diff 吸附栏(它盖着整个页签区);本来就在终端页只是
         // 还焦点(`refocus_current_page`,抽屉里的输入框按 Esc、吸附栏关栏后都走它)不收
         if leaving_tab {
@@ -1345,75 +1318,8 @@ impl WorkbenchArea {
         if switched {
             crate::git::diff::close_dock(cx);
         }
-        let active_agent = match key {
-            TabKey::AgentSession(sid) => Some(sid.clone()),
-            _ => None,
-        };
-        self.store.update(cx, |store, cx| {
-            store.set_active_agent_tab(active_agent, cx);
-        });
         content.activate_later(window, cx);
         cx.notify();
-    }
-
-    /// 打开或激活一个 GUI Agent Session 页签。
-    pub fn open_agent_session_tab(
-        &mut self,
-        project_id: &str,
-        id: AgentSessionId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.store.update(cx, |store, cx| {
-            if store.active_project_id.as_deref() != Some(project_id) {
-                store.set_active_project(project_id, cx);
-            }
-        });
-        self.sync_agent_tabs_for_project(project_id, window, cx);
-        let key = TabKey::AgentSession(id);
-        self.activate_document(project_id, &key, window, cx);
-    }
-
-    /// 将 `AgentSessionManager` 里该项目的已开页签惰性物化成 `DocumentTab` 并同步最新标题。
-    fn sync_agent_tabs_for_project(
-        &mut self,
-        project_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let sessions = self.store.read(cx).project_agent_sessions(project_id);
-        let live_ids: HashSet<AgentSessionId> = sessions.iter().map(|s| s.id.clone()).collect();
-        let store = self.store.clone();
-        let project = self.projects.entry(project_id.to_string()).or_default();
-
-        // 摘掉已在 manager 关闭的会话页签
-        project.tabs.retain(|tab| match &tab.key {
-            TabKey::AgentSession(sid) => live_ids.contains(sid),
-            _ => true,
-        });
-
-        for st in sessions {
-            let key = TabKey::AgentSession(st.id.clone());
-            let tip = Some(match &st.worktree_branch {
-                Some(b) => format!("{} · 🌿 {} · {}", st.driver.label(), b, st.cwd.display()),
-                None => format!("{} · {}", st.driver.label(), st.cwd.display()),
-            });
-            if let Some(idx) = project.index_of(&key) {
-                project.tabs[idx].title = st.title;
-                project.tabs[idx].tip = tip;
-            } else {
-                let sid = st.id.clone();
-                let store_c = store.clone();
-                let view = cx.new(|cx| AgentSessionView::new(sid, store_c, window, cx));
-                project.tabs.push(DocumentTab {
-                    key,
-                    title: st.title,
-                    tip,
-                    content: TabContent::AgentSession(view),
-                    local_path: None,
-                });
-            }
-        }
     }
 
     /// 当前项目停在哪一页、页签条上有哪些页签。没有活动项目时是 `None`。
@@ -1499,7 +1405,6 @@ impl WorkbenchArea {
                 .focus_handle(cx)
                 .contains_focused(window, cx),
             TabContent::Diff(_) => false,
-            TabContent::AgentSession(session) => session.read(cx).contains_focus(window, cx),
         }
     }
 
@@ -1551,42 +1456,6 @@ impl WorkbenchArea {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // GUI Agent Session 运行中或有挂起审批时，关闭前弹出二次确认防误杀任务
-        if let TabKey::AgentSession(ref sid) = key {
-            let needs_confirm = self
-                .store
-                .read(cx)
-                .agent_manager()
-                .snapshot(sid)
-                .is_some_and(|st| st.requires_close_confirm());
-            if needs_confirm {
-                let this = cx.entity();
-                let pid = project_id.clone();
-                let k = key.clone();
-                Confirm::new(
-                    t("agentSession", "closeRunningTitle"),
-                    t("agentSession", "closeRunningMessage"),
-                )
-                .ok_text(t("agentSession", "closeRunningOk"))
-                .danger()
-                .open(
-                    move |window, cx| {
-                        let this = this.clone();
-                        let pid = pid.clone();
-                        let k = k.clone();
-                        window.defer(cx, move |window, cx| {
-                            this.update(cx, |area, cx| area.close_document(&pid, &k, window, cx));
-                        });
-                    },
-                    window,
-                    cx,
-                );
-                return;
-            }
-            self.close_document(&project_id, &key, window, cx);
-            return;
-        }
-
         let dirty = self
             .projects
             .get(&project_id)
@@ -1762,19 +1631,9 @@ impl WorkbenchArea {
                 .push_batch(closed_tabs_of(&project.tabs, keys, cx));
         }
         let mut closed_active = false;
-        let mut closed_agent_ids = Vec::new();
         for key in keys {
             closed_active |= project.active == WorkbenchPage::Tab(key.clone());
-            if let TabKey::AgentSession(sid) = key {
-                closed_agent_ids.push(sid.clone());
-            }
             let _ = project.close(key);
-        }
-        if !closed_agent_ids.is_empty() {
-            let mgr = self.store.read(cx).agent_manager();
-            for sid in closed_agent_ids {
-                mgr.close_tab(&sid);
-            }
         }
         if closed_active
             && let Some(anchor) = fallback
@@ -2406,9 +2265,6 @@ impl WorkbenchArea {
 
 impl Render for WorkbenchArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(pid) = self.store.read(cx).active_project_id.clone() {
-            self.sync_agent_tabs_for_project(&pid, window, cx);
-        }
         let Some((project_id, active, tabs)) = self.active_snapshot(cx) else {
             self.last_rendered_project = None;
             self.last_rendered_page = None;
@@ -2704,32 +2560,6 @@ impl Render for WorkbenchTabBar {
                 TabKey::Diff(diff) => {
                     git_ui::icon(diff.icon(), 14.0, ui::accent()).into_any_element()
                 }
-                TabKey::AgentSession(sid) => {
-                    let store_ref = self.area.read(cx).store.read(cx);
-                    let light = store_ref
-                        .agent_summary(sid)
-                        .map(|s| s.light)
-                        .unwrap_or_default();
-                    let unseen = store_ref.is_agent_unseen_done(sid);
-                    if light != crate::tree::StatusLight::Idle {
-                        StatusDot::new(crate::agent_session::status_light_to_dot(light))
-                            .size(px(8.0))
-                            .into_any_element()
-                    } else if unseen {
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(ui::color_success())
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_size(ui::font_px(12.0))
-                            .text_color(ui::accent())
-                            .child("✦")
-                            .into_any_element()
-                    }
-                }
             };
             let tab_key = key.clone();
             let close_key = key.clone();
@@ -2944,27 +2774,6 @@ impl Render for WorkbenchTabBar {
                     )
             }));
 
-        let new_agent_btn = div()
-            .id("workbench-tab-new-agent")
-            .h_full()
-            .px(px(8.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(ui::font_px(12.0))
-            .text_color(ui::text_muted())
-            .hover(|el| {
-                el.bg(ui::with_alpha(ui::text_muted(), 0.08))
-                    .text_color(ui::accent())
-            })
-            .tip(t("agentSession", "newSessionTip"))
-            .child("+✦")
-            .on_click(|_event, window, cx| {
-                crate::agent_session::open_new_session_dialog(None, window, cx);
-            });
-
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -2978,7 +2787,6 @@ impl Render for WorkbenchTabBar {
             .child(leading_sep)
             .child(terminal_tab)
             .child(doc_tabs_wrap)
-            .child(new_agent_btn)
             .children(notice_el)
             // 右侧剩余留白继续作为标题栏拖拽区（页签溢出时保底留出最小抓手宽）
             .child(
@@ -3844,101 +3652,6 @@ mod tests {
             left_collapsed > left_304,
             "中栏收起后超长项目名胶囊应恢复自然宽（不再被 304 挤压）: collapsed={left_collapsed}, narrow={left_304}"
         );
-
-        let _ = std::fs::remove_dir_all(&root_dir);
-    }
-
-    /// 方案 A 核心契约：GUI Agent Session 挂载为 WorkbenchArea 页签，不影响终端页生命周期，
-    /// 打开时自动切到该页签、状态灯同步进 AppStore、关闭后回到终端页且从 manager 摘除。
-    #[gpui::test]
-    fn gui_agent_session_页签挂载与关闭回归(cx: &mut gpui::TestAppContext) {
-        cx.background_executor.allow_parking();
-        cx.update(gpui_component::init);
-
-        let root_dir = std::env::temp_dir().join(format!(
-            "mini-term-agent-tab-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&root_dir);
-        let root_str = root_dir.to_string_lossy().into_owned();
-
-        let config = mt_config::AppConfig {
-            projects: vec![mt_config::ProjectConfig::new("p1", "agent-proj", &root_str)],
-            last_active_project_id: Some("p1".into()),
-            ..Default::default()
-        };
-        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
-        cx.update(|cx| AppStore::set_global(store.clone(), cx));
-
-        let terminal_area = cx.new(|cx| TerminalArea::new(store.clone(), cx));
-        let workbench_area =
-            cx.new(|cx| WorkbenchArea::new(store.clone(), terminal_area.clone(), cx));
-        cx.update(|cx| install(workbench_area.clone(), cx));
-
-        struct AgentShell(Entity<WorkbenchArea>);
-        impl Render for AgentShell {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                div().size_full().child(self.0.clone())
-            }
-        }
-        let (_view, visual_cx) = cx.add_window_view(|_, _| AgentShell(workbench_area.clone()));
-        visual_cx.run_until_parked();
-
-        // 1. 初始无页签、停在终端页
-        let (has_tabs_before, is_term_before) =
-            workbench_area.read_with(&*visual_cx, |area, cx| {
-                (area.has_active_tabs(cx), area.is_terminal_active(cx))
-            });
-        assert!(!has_tabs_before && is_term_before);
-
-        // 2. 创建冷态 GUI Session（不启动真实 CLI 进程）并打开页签
-        let created = store.read_with(&*visual_cx, |s, _| {
-            s.agent_manager()
-                .create_session(mt_service::agent_session::CreateSessionRequest {
-                    project_id: "p1".into(),
-                    driver: mt_app_core::agent_session::AgentDriverKind::ClaudeStream,
-                    cwd: root_dir.clone(),
-                    worktree_branch: None,
-                    model: None,
-                    permission_mode: mt_app_core::agent_session::PermissionMode::Manual,
-                    warm_connect: false,
-                    ephemeral: true,
-                })
-        });
-        visual_cx.update(|window, cx| {
-            store.update(cx, |s, _| s.sync_agent_summaries());
-            open_agent_session_tab("p1", created.id.clone(), window, cx);
-        });
-        visual_cx.run_until_parked();
-
-        let (has_tabs_after, is_term_after) =
-            workbench_area.read_with(&*visual_cx, |area, cx| {
-                (area.has_active_tabs(cx), area.is_terminal_active(cx))
-            });
-        assert!(has_tabs_after, "打开 GUI 会话后工作区应有页签");
-        assert!(!is_term_after, "应激活新建的 GUI 会话页签");
-
-        // 3. 关闭当前页签后应回到终端页，且 manager 中不再保留该已开页签
-        visual_cx.update(|window, cx| {
-            workbench_area.update(cx, |area, cx| area.close_active_tab(window, cx));
-        });
-        visual_cx.run_until_parked();
-
-        let (has_tabs_closed, is_term_closed) =
-            workbench_area.read_with(&*visual_cx, |area, cx| {
-                (area.has_active_tabs(cx), area.is_terminal_active(cx))
-            });
-        assert!(!has_tabs_closed && is_term_closed, "关掉唯一 GUI 页签后应回到终端页");
-        let remaining = store.read_with(&*visual_cx, |s, _| s.project_agent_sessions("p1"));
-        assert!(remaining.is_empty(), "关闭页签应同步从 AgentSessionManager 摘除");
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }

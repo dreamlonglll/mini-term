@@ -464,6 +464,7 @@ mod tests {
                                 shell_name: shell.into(),
                                 cwd: None,
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                         SavedSplitNode::Leaf {
@@ -472,6 +473,7 @@ mod tests {
                                 shell_name: shell.into(),
                                 cwd: Some("D:/x".into()),
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                     ],

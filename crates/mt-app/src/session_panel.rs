@@ -133,9 +133,12 @@ pub(crate) fn jump_to_session(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<()> {
-    // 优先检查是否已在某个 GUI Agent Session 页签中活跃
+    // 优先检查是否已在某个 GUI Agent Session 标签中活跃
     if let Some((project_id, sid, _)) = store.read(cx).find_live_agent_session(&session.id) {
-        crate::workbench_area::open_agent_session_tab(&project_id, sid, window, cx);
+        store.update(cx, |store, cx| {
+            store.open_agent_pane(&project_id, sid, None, window, cx);
+        });
+        crate::workbench_area::activate_terminal_page(window, cx);
         crate::project_list::reveal(&project_id, cx);
         return Task::ready(());
     }
@@ -1026,14 +1029,22 @@ impl SessionPanel {
         (rows, total)
     }
 
-    /// 在当前活动 pane 里恢复会话。没有终端时退化成「开一个新的再恢复」。
+    /// 在当前活动 pane 里恢复会话。没有终端或当前活动 tab 是 GUI 会话时退化成「开一个新的再恢复」。
     fn resume(&mut self, command: String, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project_id) = self.store.read(cx).active_project_id.clone() else {
             return;
         };
-        let existing = self.store.read(cx).active_pane_id(&project_id);
+        let (existing, existing_is_agent) = {
+            let store = self.store.read(cx);
+            let existing = store.active_pane_id(&project_id);
+            let is_agent = existing
+                .as_deref()
+                .and_then(|id| store.project_state(&project_id)?.pane(id))
+                .is_some_and(|p| p.is_agent());
+            (existing, is_agent)
+        };
         self.store.update(cx, |store, cx| {
-            let target = if new_tab || existing.is_none() {
+            let target = if new_tab || existing.is_none() || existing_is_agent {
                 // 不能事后再 resolveActivePane:新终端的焦点还没落下去,
                 // 拿到的会是用户原本待着的那个 —— 命令就敲进别人的会话了
                 store.new_terminal(&project_id, None, existing.clone(), window, cx)
@@ -1095,11 +1106,9 @@ impl SessionPanel {
                     },
                 );
                 store.update(cx, |store, cx| {
-                    store.sync_agent_summaries();
-                    cx.emit(StoreEvent::AgentSessionsChanged);
-                    cx.notify();
+                    store.open_agent_pane(&project_id, state.id, None, window, cx);
                 });
-                crate::workbench_area::open_agent_session_tab(&project_id, state.id, window, cx);
+                crate::workbench_area::activate_terminal_page(window, cx);
             });
         });
         self._tasks.push(task);

@@ -357,6 +357,16 @@ impl AppStore {
     /// 渲染层拿两段是为了**分别排版**(副段该更小更淡、该先被挤掉);
     /// 只要一行文本的调用点走 [`Self::pane_display_label`]。
     pub fn pane_title_parts(&self, project_id: &str, pane: &PaneState) -> (String, Option<String>) {
+        if let Some(sid) = pane.agent_session_id.as_ref() {
+            let primary = pane
+                .custom_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| self.agent_summaries.get(sid).map(|s| s.title.clone()))
+                .unwrap_or_else(|| pane.shell_name.clone());
+            return (primary, None);
+        }
         super::pure::pane_title_parts_of(
             self.project(project_id),
             &self.config.ssh_connections,
@@ -372,6 +382,15 @@ impl AppStore {
     /// 被叫成「cmd」/「pwsh」,而页签上写的是连接名。不拼副段:终端自报的标题随每条命令
     /// 变,点名时用不上,快照里带上它还会让移动端跟着频繁重发。
     pub fn pane_primary_label(&self, project_id: &str, pane: &PaneState) -> String {
+        if let Some(sid) = pane.agent_session_id.as_ref() {
+            return pane
+                .custom_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| self.agent_summaries.get(sid).map(|s| s.title.clone()))
+                .unwrap_or_else(|| pane.shell_name.clone());
+        }
         super::pure::pane_primary_label_of(
             self.project(project_id),
             &self.config.ssh_connections,

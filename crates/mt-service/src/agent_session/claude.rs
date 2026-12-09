@@ -753,21 +753,31 @@ fn build_claude_user_content(sub: &ComposerSubmission) -> Value {
     let mut blocks = Vec::new();
     for att in &sub.attachments {
         if let MessageAttachment::LocalImage { path, .. } = att {
-            if let Ok(bytes) = std::fs::read(path) {
-                let media_type = guess_image_mime(path);
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                blocks.push(json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": media_type,
-                        "data": b64,
-                    }
-                }));
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let media_type = guess_image_mime(path);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": b64,
+                        }
+                    }));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mt_service::claude",
+                        path = %path,
+                        error = %err,
+                        "读取本地图片附件失败，跳过该附件"
+                    );
+                }
             }
         }
     }
-    if !text.is_empty() {
+    if !text.is_empty() || blocks.is_empty() {
         blocks.push(json!({ "type": "text", "text": text }));
     }
     Value::Array(blocks)

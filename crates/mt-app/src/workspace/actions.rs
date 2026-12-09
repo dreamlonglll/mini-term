@@ -26,10 +26,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
-        crate::agent_session::open_new_session_dialog(None, window, cx);
+        let anchor = self.target_pane(cx).map(|(_, pane)| pane);
+        crate::agent_session::open_new_session_dialog_at(None, anchor, false, window, cx);
     }
 
     /// Ctrl+Shift+W = 关**整组**(原版 `closePane` 调的是 `closeLeaf`),
@@ -121,7 +122,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) || !self.terminal_page_active(cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) || !self.terminal_page_active(cx) {
             cx.propagate();
             return;
         }
@@ -200,7 +201,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
         self.store
@@ -220,7 +221,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
         // 项目列表的行拿着焦点 → 改那一行的名字(项目行 / 分组行都算)
@@ -261,9 +262,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 白名单动作:覆盖物压着照样开(设置面板本身就是弹窗),但**焦点在输入框
-        // 里时仍然让路** —— 原版 isTypingTarget 那道闸排在白名单之前
-        if yields_to_typing(window, cx) {
+        // 白名单动作:覆盖物压着照样开(设置面板本身就是弹窗),焦点在别处输入框里时仍让路
+        if yields_to_typing(window, cx) && !self.store.read(cx).agent_view_contains_focus(window, cx)
+        {
             return;
         }
         settings::open_settings(self.store.clone(), None, window, cx);
@@ -275,7 +276,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
         self.toggle_drawer(DrawerPanel::Sessions, cx);
@@ -289,7 +290,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
         self.toggle_drawer(DrawerPanel::Git, cx);
@@ -401,7 +402,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
         self.toggle_usage(window, cx);
@@ -433,7 +434,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
         if self.focus_attention_target(None, window, cx) {
@@ -684,7 +685,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) || !self.terminal_page_active(cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) || !self.terminal_page_active(cx) {
             return;
         }
         let Some((project_id, pane_id)) = self.target_pane(cx) else {
@@ -714,7 +715,7 @@ impl Workspace {
 
     /// Ctrl+Shift+PageUp / PageDown:当前页签在所属分组内挪一格,到头不循环。
     pub(super) fn move_tab(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
-        if yields_to_overlay(window, cx) || !self.terminal_page_active(cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) || !self.terminal_page_active(cx) {
             return;
         }
         let Some((project_id, pane_id)) = self.target_pane(cx) else {
@@ -811,7 +812,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if yields_to_overlay(window, cx) {
+        if self.yields_to_overlay_outside_agent(window, cx) {
             return;
         }
         project_switcher::open(self.store.clone(), window, cx);

@@ -245,7 +245,13 @@ pub fn ai_session_labels(
 /// 比关 tab / 关整组多一条 `ptyId !== undefined`:布局是从 `config.json` 恢复的,
 /// 落盘时带着 `ai-idle` 的 pane 在 PTY 起来之前**什么都不会被杀掉**,
 /// 拿它去拦关窗纯属噪音。状态判据本身与关 tab 完全相同。
+///
+/// GUI Agent 会话的对话与回合完整持久化在 `agent_sessions.db` 中、重启自动冷恢复,
+/// 空闲或冷态关窗不会损失进度,只有正在执行或等待用户审批/回答时([`is_ai_busy`])才计入。
 pub fn counts_for_window_close(pane: &PaneState) -> bool {
+    if pane.is_agent() {
+        return is_ai_busy(pane);
+    }
     pane.pty_id.is_some() && is_ai_alive(pane.status)
 }
 
@@ -542,16 +548,16 @@ pub fn close_tabs(
     );
 }
 
-/// 关掉之后要不要把键盘焦点交给接手的终端:关之前焦点在某个终端里(`focused_before`),
-/// 而那个终端这一关就没了(`still_alive == false`)。
+/// 关掉之后要不要把键盘焦点交给接手的终端或 GUI 会话:关之前焦点在某个 pane 里
+/// (`focused_before`),而那个 pane 这一关就没了(`still_alive == false`)。
 ///
 /// 焦点原本在别处(文件树、项目列表、另一个没被关的终端)一律不动 —— 关的是别的组,
 /// 用户手上的事不该被打断。
-fn focus_follows_close(focused_before: Option<u32>, still_alive: bool) -> bool {
+fn focus_follows_close(focused_before: Option<&str>, still_alive: bool) -> bool {
     focused_before.is_some() && !still_alive
 }
 
-/// 关掉之后把键盘焦点交给接手的终端(见 [`focus_follows_close`])。
+/// 关掉之后把键盘焦点交给接手的 pane(见 [`focus_follows_close`])。
 ///
 /// 接手的是活动项目里逻辑焦点所在的 pane —— `AppStore::close_pane` 刚把逻辑焦点交到它
 /// 手上(同组眼前那个 tab,整组没了就是相邻那一组)。从前这里什么都不做:被关的终端
@@ -560,11 +566,11 @@ fn focus_follows_close(focused_before: Option<u32>, still_alive: bool) -> bool {
 /// 兜底接住(落到终端区的兜底焦点上,见 `TerminalArea::restore_lost_focus`)。
 fn hand_focus_after_close(
     store: &Entity<AppStore>,
-    focused_before: Option<u32>,
+    focused_before: Option<&str>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let alive = focused_before.is_some_and(|pty_id| store.read(cx).terminal(pty_id).is_some());
+    let alive = focused_before.is_some_and(|key| store.read(cx).is_pane_live_key_alive(key));
     if !focus_follows_close(focused_before, alive) {
         return;
     }
@@ -590,7 +596,7 @@ fn hand_focus_after_close(
 /// `do_close` 是在弹窗的 action 里跑的,没有这层租约;这里排到本轮 effect 之后,
 /// 两条路才是真的同一种调用环境,不必去推敲 `AppStore::close_*` 会不会读回它们。
 ///
-/// 「焦点在哪个终端里」**在入口处就记下**:弹了确认框之后焦点在框上,等到确认那一刻再看
+/// 「焦点在哪个 pane 里」**在入口处就记下**:弹了确认框之后焦点在框上,等到确认那一刻再看
 /// 就分不清了。确认框取消不走 `do_close`,焦点由弹窗还回原处,这里一下都不碰。
 fn close_after_prompt(
     store: Entity<AppStore>,
@@ -599,11 +605,11 @@ fn close_after_prompt(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let focused_before = store.read(cx).focused_terminal(window, cx);
+    let focused_before = store.read(cx).focused_pane_live_key(window, cx);
     if !close_needs_prompt(store.read(cx).config(), prompt.ai_busy, prompt.dead) {
         window.defer(cx, move |window, cx| {
             store.update(cx, |store, cx| do_close(store, cx));
-            hand_focus_after_close(&store, focused_before, window, cx);
+            hand_focus_after_close(&store, focused_before.as_deref(), window, cx);
         });
         return;
     }
@@ -627,7 +633,7 @@ fn close_after_prompt(
             // 弹窗随后(关闭动画走完)会把焦点「还」给打开它之前的那个句柄 —— 正是刚关掉
             // 的终端,还不回去就是一次焦点落空,由 Workspace 的兜底再交回接手的终端。
             // 这里先交一次,确认之后立刻就能打字
-            hand_focus_after_close(&store, focused_before, window, cx);
+            hand_focus_after_close(&store, focused_before.as_deref(), window, cx);
         },
         window,
         cx,
@@ -792,6 +798,7 @@ pub fn fork_pane_session(
         .read(cx)
         .project_state(&project_id)
         .and_then(|s| s.pane(&pane_id))
+        .filter(|p| !p.is_agent())
         .and_then(|p| p.ai_session.clone())
     else {
         return;
@@ -1186,15 +1193,19 @@ mod tests {
         ));
     }
 
-    /// 关掉的正是拿着键盘焦点的终端才交接;焦点在别处(文件树、没被关的终端)不动。
+    /// 关掉的正是拿着键盘焦点的终端或 GUI 会话才交接;焦点在别处(文件树、没被关的终端)不动。
     #[test]
     fn 只有关掉拿着焦点的终端才交接键盘焦点() {
         assert!(
-            focus_follows_close(Some(3), false),
+            focus_follows_close(Some("pty:3"), false),
             "焦点所在的终端被关了:交给接手的"
         );
         assert!(
-            !focus_follows_close(Some(3), true),
+            focus_follows_close(Some("agent:s1"), false),
+            "焦点所在的 GUI 会话被关了:交给接手的"
+        );
+        assert!(
+            !focus_follows_close(Some("pty:3"), true),
             "焦点所在的终端还在(关的是别的组 / 别的 tab):不动"
         );
         assert!(
@@ -1336,6 +1347,29 @@ mod tests {
 
         // 关 tab 那条口径**不看** pty_id —— 两者有意不同,别互相同化
         assert!(is_ai_alive(restored.status));
+    }
+
+    /// GUI Agent 会话完整持久化可冷恢复:空闲 / 冷态 / 出错都不拦关窗,只有正在干活或
+    /// 等用户审批/回答时才拦关窗。
+    #[test]
+    fn 关窗盘点对_gui_会话只拦进行中与待处理() {
+        let make_agent = |status: PaneStatus, attention: bool| {
+            let mut p = PaneState::new_agent(
+                mt_app_core::agent_session::AgentSessionId("s1".into()),
+                Some("claude"),
+                "Claude Code",
+                None,
+            );
+            p.status = status;
+            p.attention = attention;
+            p
+        };
+        assert!(!counts_for_window_close(&make_agent(PaneStatus::Idle, false)));
+        assert!(!counts_for_window_close(&make_agent(PaneStatus::AiIdle, false)));
+        assert!(!counts_for_window_close(&make_agent(PaneStatus::Error, false)));
+        assert!(counts_for_window_close(&make_agent(PaneStatus::AiWorking, false)));
+        assert!(counts_for_window_close(&make_agent(PaneStatus::AiIdle, true)));
+        assert!(counts_for_window_close(&make_agent(PaneStatus::AiWorking, true)));
     }
 
     /// 状态判据与关 tab 完全一致:只有两个 AI 态算,idle / error 都不算。

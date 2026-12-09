@@ -10,11 +10,12 @@
 //! - **100% 单色矢量图标**：零 Windows 彩色 Emoji。
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, div, img,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::text::{TextView, TextViewStyle};
@@ -503,20 +504,40 @@ pub(super) fn render_row(
                             .children(attachments.iter().map(|att| match att {
                                 MessageAttachment::LocalImage { name, path } => {
                                     let label = if name.is_empty() { path } else { name };
-                                    div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(6.0))
-                                        .bg(tone.pill_bg)
-                                        .border_1()
-                                        .border_color(tone.border_soft)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .text_size(ui::font_px(11.0))
-                                        .text_color(ui::text_secondary())
-                                        .child(icon(ICON_IMAGE, 12.0, ui::text_muted()))
-                                        .child(label.to_string())
+                                    let path_buf = PathBuf::from(path);
+                                    if path_buf.is_file() {
+                                        div()
+                                            .rounded(px(8.0))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(tone.border_soft)
+                                            .bg(tone.pill_bg)
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                img(path_buf)
+                                                    .h(px(84.0))
+                                                    .max_w(px(160.0))
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(tone.pill_bg)
+                                            .border_1()
+                                            .border_color(tone.border_soft)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(ui::font_px(11.0))
+                                            .text_color(ui::text_secondary())
+                                            .child(icon(ICON_IMAGE, 12.0, ui::text_muted()))
+                                            .child(label.to_string())
+                                            .into_any_element()
+                                    }
                                 }
                                 MessageAttachment::FileMention { display, path } => {
                                     let label = if display.is_empty() { path } else { display };
@@ -534,6 +555,7 @@ pub(super) fn render_row(
                                         .text_color(ui::text_secondary())
                                         .child(icon(ICON_FILE, 12.0, ui::accent()))
                                         .child(format!("@{label}"))
+                                        .into_any_element()
                                 }
                             })),
                     )
@@ -1590,14 +1612,14 @@ mod tests {
     }
 
     #[test]
-    fn 透底材质主画布与终端背景同色同透明度() {
+    fn 透底材质主画布透明承接终端区单层背景() {
         let with_bg = SurfaceTone::resolve(true);
-        assert_eq!(with_bg.canvas_bg, ui::bg_terminal());
+        assert_eq!(with_bg.canvas_bg.a, 0.0, "主画布不重复叠 bg_terminal，直接透出 TerminalArea 单层背景");
         assert_eq!(with_bg.header_bg.a, 0.0);
         assert!(with_bg.composer_bg.a < 0.5);
         assert!(with_bg.user_bubble_bg.a < 0.4);
 
         let solid = SurfaceTone::resolve(false);
-        assert_eq!(solid.canvas_bg, ui::bg_terminal());
+        assert_eq!(solid.canvas_bg.a, 0.0);
     }
 }

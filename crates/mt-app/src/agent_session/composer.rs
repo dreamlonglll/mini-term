@@ -5,14 +5,14 @@
 //!   `Textarea::appearance(false)` 零内框融入，彻底告别“框套框”。
 //! - 底部左侧为极简无框幽灵选择器（图片附件 / 模型 / 权限模式），右侧为精致圆形发送与停止按钮。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::Textarea;
+use gpui_component::input::{Paste, Textarea};
 use mt_app_core::agent_session::{
     AgentRunStatus, AgentThreadState, MessageAttachment, PermissionMode,
 };
@@ -124,11 +124,22 @@ pub(super) fn render_composer(
             .pb(px(4.0))
             .flex()
             .flex_wrap()
+            .items_center()
             .gap(px(6.0))
             .children(view.attachments.iter().enumerate().map(|(aidx, att)| {
-                let (shapes, icon_color, label) = match att {
+                let remove_btn = div()
+                    .id(SharedString::from(format!("rm-att-{aidx}")))
+                    .p(px(2.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tone.hover_bg))
+                    .child(icon(ICON_CLOSE, 10.5, ui::text_muted()))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.remove_attachment(aidx, cx);
+                    }));
+                match att {
                     MessageAttachment::LocalImage { name, path } => {
-                        let n = if name.is_empty() {
+                        let label = if name.is_empty() {
                             Path::new(path)
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -136,36 +147,67 @@ pub(super) fn render_composer(
                         } else {
                             name.as_str()
                         };
-                        (ICON_IMAGE, ui::text_muted(), n.to_string())
+                        let path_buf = PathBuf::from(path);
+                        let exists = path_buf.is_file();
+                        div()
+                            .pl(px(4.0))
+                            .pr(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(tone.pill_bg)
+                            .border_1()
+                            .border_color(tone.border_soft)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(if exists {
+                                img(path_buf)
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(5.0))
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(ICON_IMAGE, 13.0, ui::text_muted()))
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .max_w(px(140.0))
+                                    .truncate()
+                                    .text_size(ui::font_px(11.0))
+                                    .text_color(ui::text_secondary())
+                                    .child(label.to_string()),
+                            )
+                            .child(remove_btn)
+                            .into_any_element()
                     }
                     MessageAttachment::FileMention { display, path } => {
                         let n = if display.is_empty() { path } else { display };
-                        (ICON_FILE, ui::accent(), format!("@{n}"))
-                    }
-                };
-                div()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(tone.pill_bg)
-                    .border_1()
-                    .border_color(tone.border_soft)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(ui::font_px(11.0))
-                    .text_color(ui::text_secondary())
-                    .child(icon(shapes, 11.5, icon_color))
-                    .child(label)
-                    .child(
                         div()
-                            .id(SharedString::from(format!("rm-att-{aidx}")))
-                            .cursor_pointer()
-                            .child(icon(ICON_CLOSE, 10.5, ui::text_muted()))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.remove_attachment(aidx, cx);
-                            })),
-                    )
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(tone.pill_bg)
+                            .border_1()
+                            .border_color(tone.border_soft)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(ui::font_px(11.0))
+                            .text_color(ui::text_secondary())
+                            .child(icon(ICON_FILE, 11.5, ui::accent()))
+                            .child(format!("@{n}"))
+                            .child(remove_btn)
+                            .into_any_element()
+                    }
+                }
             }))
     });
 
@@ -188,8 +230,13 @@ pub(super) fn render_composer(
                 .px(px(24.0))
                 .pt(px(6.0))
                 .pb(px(16.0))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                    this.attach_external_paths(paths.paths(), cx);
+                // 捕获阶段优先拦截 `input::Paste`（同时覆盖 Ctrl/Cmd+V 与右键「粘贴」）：
+                // Windows 截图（CF_DIB/CF_BITMAP）下 gpui `read_from_clipboard` 可能为 None，
+                // 必须早于 `Textarea::on_paste` 和 `InputBaseState::paste` 介入；纯文本放行。
+                .capture_action(cx.listener(|this, _: &Paste, _window, cx| {
+                    if this.try_paste_clipboard_attachment(cx) {
+                        cx.stop_propagation();
+                    }
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     this.handle_composer_key_down(event, window, cx);
@@ -237,8 +284,8 @@ pub(super) fn render_composer(
                                                 .hover(move |s| s.bg(tone.hover_bg))
                                                 .tip(t("agentSession", "attachImage"))
                                                 .child(icon(ICON_IMAGE, 14.0, ui::text_muted()))
-                                                .on_click(cx.listener(|this, _, _window, cx| {
-                                                    this.try_paste_clipboard_image(cx);
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.pick_image_files(window, cx);
                                                 })),
                                         )
                                         // 模型选择（极简幽灵按钮）

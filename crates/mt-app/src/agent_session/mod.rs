@@ -1,10 +1,10 @@
-//! 非终端 GUI Agent Session 视图模块（方案 A：`WorkbenchArea` 页签挂载）。
+//! 非终端 GUI Agent Session 视图模块（与终端 tab 同级挂载在 `TerminalArea` 的 `SplitNode::Leaf` 内）。
 //!
 //! 组件树：
 //! ```text
 //! AgentSessionView
-//!  ├─ Header (36px: Agent 标识 / 标题 / Worktree 分支 / 用量 / 在终端打开)
-//!  ├─ Timeline (gpui::list(ListAlignment::Bottom) + 增量冻结 Markdown 块 + 工具/思考/Plan 卡片)
+//!  ├─ Header (34px: Agent 标识 / 标题 / Worktree 分支 / 用量 / 在终端打开)
+//!  ├─ Timeline (gpui::list(ListAlignment::Bottom) + 增量冻结 Markdown 块 + 聚合 WorkLog)
 //!  ├─ TurnDiffPreview (可选展开条：展示本轮统一 diff + 一键回滚)
 //!  ├─ PendingInteraction (粘性审批 / AskUserQuestion 卡片)
 //!  └─ Composer (排队条 / @·/ 补全浮层 / 附件 chip / Textarea / 模型·模式·发送·停止)
@@ -13,13 +13,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ListAlignment, ListState, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, div, list,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, actions, div, list, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, TextareaState};
 use gpui_component::scroll::Scrollbar;
@@ -27,6 +28,7 @@ use mt_app_core::agent_session::{
     AgentRunStatus, AgentSessionId, AgentThreadState, ComposerSubmission, InteractionReply,
     MessageAttachment, PermissionMode,
 };
+use mt_service::agent_session::AgentSessionManager;
 use mt_ui::icons::{AiVendor, BrandIcon, StatusDot, StatusKind};
 
 use crate::clipboard::{self, ClipboardImage};
@@ -46,14 +48,22 @@ mod new_dialog;
 mod timeline;
 
 pub use composer::COMPOSER_CONTEXT;
-pub use new_dialog::open_new_session_dialog;
+pub(crate) use icons::ICON_SPARKLE;
+pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
+
+actions!(agent_session, [AgentComposerSend]);
+
+/// 视图向 `AppStore` 上报的焦点事件（与 `PaneEvent::Focused` 同构，驱动多分屏焦点底线）。
+pub enum AgentViewEvent {
+    Focused,
+}
+
+impl EventEmitter<AgentViewEvent> for AgentSessionView {}
 
 use icons::{
     CONTENT_MAX_W, ICON_BRANCH, ICON_CLOSE, ICON_TERMINAL, SurfaceTone, icon,
 };
 use timeline::{TimelineRow, project_rows, render_row, session_markdown_style};
-
-actions!(agent_session, [AgentComposerSend]);
 
 /// 流式 delta 期间的渲染节流窗口（约 30Hz，避免每个 token 都触发整页重排）。
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
@@ -83,6 +93,7 @@ pub(super) struct CompletionPopup {
 pub struct AgentSessionView {
     id: AgentSessionId,
     store: Entity<AppStore>,
+    manager: Arc<AgentSessionManager>,
     focus_handle: FocusHandle,
     composer_input: Entity<TextareaState>,
     attachments: Vec<MessageAttachment>,
@@ -96,6 +107,7 @@ pub struct AgentSessionView {
     turn_diff_preview: Option<(u64, String)>,
     code_copy: Entity<CodeCopyFeedback>,
     throttle_task: Option<Task<()>>,
+    pick_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -103,6 +115,7 @@ impl AgentSessionView {
     pub fn new(
         id: AgentSessionId,
         store: Entity<AppStore>,
+        manager: Arc<AgentSessionManager>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -114,9 +127,7 @@ impl AgentSessionView {
         });
         let code_copy = cx.new(|_| CodeCopyFeedback::default());
 
-        let initial_rows = store
-            .read(cx)
-            .agent_manager()
+        let initial_rows = manager
             .snapshot(&id)
             .map(|st| project_rows(&st))
             .unwrap_or_default();
@@ -140,9 +151,15 @@ impl AgentSessionView {
         }));
         subs.push(
             cx.subscribe_in(&composer_input, window, |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.refresh_completion(window, cx);
-                    cx.notify();
+                match event {
+                    InputEvent::Change => {
+                        this.refresh_completion(window, cx);
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {
+                        cx.emit(AgentViewEvent::Focused);
+                    }
+                    _ => {}
                 }
             }),
         );
@@ -150,6 +167,7 @@ impl AgentSessionView {
         Self {
             id,
             store,
+            manager,
             focus_handle,
             composer_input,
             attachments: Vec::new(),
@@ -163,21 +181,22 @@ impl AgentSessionView {
             turn_diff_preview: None,
             code_copy,
             throttle_task: None,
+            pick_task: None,
             _subs: subs,
         }
     }
 
-    /// 切到本页签时交焦点给 Composer 并通知 `AppStore` 清除未看绿点。
+    /// 切到本页签时刷新行并把焦点交到 Composer（逻辑焦点与未看绿点已由 `AppStore::focus_pane` 统一收口）。
     pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_rows_now(cx);
+        self.focus_composer(window, cx);
+    }
+
+    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         self.composer_input
             .read(cx)
             .focus_handle(cx)
             .focus(window, cx);
-        let sid = self.id.clone();
-        self.store.update(cx, |store, cx| {
-            store.set_active_agent_tab(Some(sid), cx);
-        });
     }
 
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
@@ -189,8 +208,8 @@ impl AgentSessionView {
                 .contains_focused(window, cx)
     }
 
-    fn snapshot(&self, cx: &App) -> Option<AgentThreadState> {
-        self.store.read(cx).agent_manager().snapshot(&self.id)
+    fn snapshot(&self, _cx: &App) -> Option<AgentThreadState> {
+        self.manager.snapshot(&self.id)
     }
 
     fn schedule_throttled_refresh(&mut self, cx: &mut Context<Self>) {
@@ -358,53 +377,136 @@ impl AgentSessionView {
         }
     }
 
-    pub(super) fn try_paste_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 捕获粘贴（`Ctrl/Cmd+V` 或输入框右键「粘贴」）：
+    /// 1. 剪贴板里的复制文件（资源管理器 `Ctrl+C` 图片/文件 → `ExternalPaths`）；
+    /// 2. 剪贴板位图/截图（Win+Shift+S / 微信 / QQ 的 `CF_DIB`/`CF_BITMAP` 及浏览器「复制图片」）；
+    /// 3. 单行本地现有图片路径（如资源管理器「复制文件地址」或终端截图路径）。
+    ///
+    /// 返回 `true` 表示已作为附件消费，调用方应 `stop_propagation()` 阻止 `Textarea` 再插入文本；
+    /// 普通文本粘贴返回 `false` 放行给 `Textarea`。
+    pub(super) fn try_paste_clipboard_attachment(&mut self, cx: &mut Context<Self>) -> bool {
         let item = cx.read_from_clipboard();
-        match clipboard::read_clipboard_image(item.as_ref()) {
+
+        // 1. 资源管理器 / Finder 复制的文件（含图片与普通文件）
+        if let Some(paths) = item.as_ref().and_then(|it| {
+            it.entries().iter().find_map(|entry| match entry {
+                gpui::ClipboardEntry::ExternalPaths(ext) if !ext.paths().is_empty() => {
+                    Some(ext.paths().to_vec())
+                }
+                _ => None,
+            })
+        }) {
+            self.attach_external_paths(&paths, cx);
+            return true;
+        }
+
+        // 2. 系统截图 / 浏览器复制图片（Win32 CF_DIB/CF_BITMAP 优先，再退 gpui Image entry）
+        match read_composer_clipboard_image(item.as_ref()) {
             ClipboardImage::Saved(path) => {
-                let name = path
+                let normalized = normalize_image_for_agent(&path);
+                let name = normalized
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("image.png")
                     .to_string();
-                self.attachments.push(MessageAttachment::LocalImage {
-                    path: path.to_string_lossy().into_owned(),
-                    name,
-                });
+                self.push_image_attachment(normalized, name);
                 cx.notify();
-                true
+                return true;
             }
-            _ => false,
+            ClipboardImage::Unreadable => {
+                if let Some(st) = self.snapshot(cx) {
+                    toast::push_message(
+                        ToastKind::Error,
+                        st.project_id,
+                        st.title,
+                        t("agentSession", "attachImage").to_string(),
+                        cx,
+                    );
+                }
+                return true;
+            }
+            ClipboardImage::None => {}
         }
+
+        // 3. 单行本地已有图片文件路径（例如「复制文件地址」带引号的路径）
+        if let Some(text) = item.as_ref().and_then(|it| it.text())
+            && let Some(path) = parse_clipboard_image_file_path(&text)
+        {
+            self.attach_external_paths(&[path], cx);
+            return true;
+        }
+
+        false
     }
 
-    pub(super) fn attach_external_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    /// 打开系统原生文件选择器以附加本地图片（支持多选），选完后将焦点还给 Composer。
+    pub(super) fn pick_image_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t("agentSession", "attachImage").into()),
+        });
+        self.pick_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.attach_external_paths(&paths, cx);
+                this.focus_composer(window, cx);
+            });
+        }));
+    }
+
+    fn push_image_attachment(&mut self, path: PathBuf, name: String) {
+        let path_str = path.to_string_lossy().into_owned();
+        if self.attachments.iter().any(|a| {
+            matches!(a, MessageAttachment::LocalImage { path: p, .. } if p == &path_str)
+        }) {
+            return;
+        }
+        self.attachments.push(MessageAttachment::LocalImage {
+            path: path_str,
+            name,
+        });
+    }
+
+    pub(crate) fn attach_external_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
         for p in paths {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            let name = p
+            let orig_name = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            if matches!(
-                ext.as_deref(),
-                Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
-            ) {
-                self.attachments.push(MessageAttachment::LocalImage {
-                    path: p.to_string_lossy().into_owned(),
-                    name,
-                });
+            if is_image_extension(p) {
+                let normalized = normalize_image_for_agent(p);
+                let name = if orig_name.is_empty() {
+                    normalized
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image.png")
+                        .to_string()
+                } else {
+                    orig_name
+                };
+                self.push_image_attachment(normalized, name);
             } else {
+                let path_str = p.to_string_lossy().into_owned();
+                if self.attachments.iter().any(|a| {
+                    matches!(a, MessageAttachment::FileMention { path: existing, .. } if existing == &path_str)
+                }) {
+                    continue;
+                }
                 let display = p
                     .strip_prefix(&cwd)
                     .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+                    .unwrap_or_else(|_| path_str.clone());
                 self.attachments.push(MessageAttachment::FileMention {
-                    path: p.to_string_lossy().into_owned(),
+                    path: path_str,
                     display,
                 });
             }
@@ -420,51 +522,54 @@ impl AgentSessionView {
     ) {
         let ks = &event.keystroke;
         // 补全浮层打开时，支持 ↑ / ↓ / Tab / Enter / Esc 快速选择
-        if let Some(popup) = self.completion.as_mut() {
-            if !popup.items.is_empty() {
-                match ks.key.as_str() {
-                    "up" => {
-                        popup.selected = popup.selected.saturating_sub(1);
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "down" => {
-                        if popup.selected + 1 < popup.items.len() {
-                            popup.selected += 1;
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "escape" => {
-                        self.completion = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "tab" => {
-                        let kind = popup.kind;
-                        let val = popup.items[popup.selected].value.clone();
-                        cx.stop_propagation();
-                        self.apply_completion(kind, &val, window, cx);
-                        return;
-                    }
-                    _ => {}
+        if let Some(popup) = self.completion.as_mut()
+            && !popup.items.is_empty()
+        {
+            match ks.key.as_str() {
+                "up" => {
+                    popup.selected = popup.selected.saturating_sub(1);
+                    cx.stop_propagation();
+                    cx.notify();
                 }
+                "down" => {
+                    if popup.selected + 1 < popup.items.len() {
+                        popup.selected += 1;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "escape" => {
+                    self.completion = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "tab" => {
+                    let kind = popup.kind;
+                    let val = popup.items[popup.selected].value.clone();
+                    cx.stop_propagation();
+                    self.apply_completion(kind, &val, window, cx);
+                }
+                _ => {}
             }
         }
+    }
 
-        // Ctrl/Cmd+V 优先尝试捕获剪贴板图片（Windows CF_DIB 截图同样支持）
+    /// 焦点停在时间线区域（不在 `Textarea` 内）按 Ctrl/Cmd+V 时，同样支持直接贴入剪贴板图片并聚焦输入框。
+    fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
         let is_paste = ks.key.eq_ignore_ascii_case("v")
             && ((cfg!(target_os = "macos") && ks.modifiers.platform)
                 || (!cfg!(target_os = "macos") && ks.modifiers.control))
             && !ks.modifiers.alt
             && !ks.modifiers.shift;
-        if is_paste && clipboard::clipboard_has_image(cx.read_from_clipboard().as_ref()) {
-            if self.try_paste_clipboard_image(cx) {
-                cx.stop_propagation();
-            }
+        if is_paste && self.try_paste_clipboard_attachment(cx) {
+            self.focus_composer(window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -690,11 +795,10 @@ impl AgentSessionView {
         };
         let cwd_str = st.cwd.to_string_lossy().into_owned();
         let pid = st.project_id.clone();
+        let anchor = Some(self.id.tracker_id());
         self.store.update(cx, |store, cx| {
-            let anchor = store.active_pane_id(&pid);
             let _ = store.new_terminal_with_cwd(&pid, None, anchor, Some(cwd_str), window, cx);
         });
-        crate::workbench_area::activate_terminal_page(window, cx);
     }
 
     fn render_header(
@@ -988,6 +1092,15 @@ impl Render for AgentSessionView {
             .bg(tone.canvas_bg)
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(AgentViewEvent::Focused);
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_root_key_down(event, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &AgentComposerSend, window, cx| {
                 // 若补全浮层打开则优先确认补全，否则发送消息
                 if let Some(popup) = this.completion.as_ref()
@@ -1052,4 +1165,250 @@ fn scan_project_files(root: &Path, limit: usize) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// 判定本地路径是否为支持附加的图片扩展名。
+fn is_image_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico")
+    )
+}
+
+/// 把非 PNG/JPEG/GIF/WebP 格式（如 `.bmp`/`.tiff`/`.ico`）转码为临时 PNG，
+/// 确保 Claude API（仅接受四种 MIME）与 Codex 均能可靠读取。
+fn normalize_image_for_agent(path: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp")) {
+        return path.to_path_buf();
+    }
+    let Ok(img) = image::open(path) else {
+        return path.to_path_buf();
+    };
+    let mut png_bytes = Vec::new();
+    if img
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .is_err()
+    {
+        return path.to_path_buf();
+    }
+    clipboard::save_clipboard_image(&png_bytes, "png").unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 识别剪贴板里的单行本地图片文件路径（兼容 Windows 资源管理器「复制文件地址」带双引号的形态）。
+fn parse_clipboard_image_file_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed);
+    let path = PathBuf::from(unquoted);
+    if is_image_extension(&path) && path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// 读取剪贴板图片。生产态走 `clipboard::read_clipboard_image`（Windows 优先 Win32 `CF_DIB`/`CF_BITMAP`）；
+/// 测试态只读 GPUI 模拟剪贴板快照，避免被测试机当前真实的系统剪贴板截图污染。
+#[cfg(not(test))]
+fn read_composer_clipboard_image(item: Option<&gpui::ClipboardItem>) -> ClipboardImage {
+    clipboard::read_clipboard_image(item)
+}
+
+#[cfg(test)]
+fn read_composer_clipboard_image(item: Option<&gpui::ClipboardItem>) -> ClipboardImage {
+    let Some(image) = item.and_then(|it| {
+        it.entries().iter().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(img) => Some(img),
+            _ => None,
+        })
+    }) else {
+        return ClipboardImage::None;
+    };
+    let ext = match image.format {
+        gpui::ImageFormat::Png => "png",
+        gpui::ImageFormat::Jpeg => "jpg",
+        gpui::ImageFormat::Webp => "webp",
+        gpui::ImageFormat::Gif => "gif",
+        gpui::ImageFormat::Svg => "svg",
+        gpui::ImageFormat::Bmp => "bmp",
+        gpui::ImageFormat::Tiff => "tiff",
+        gpui::ImageFormat::Ico => "ico",
+        gpui::ImageFormat::Pnm => "pnm",
+    };
+    match clipboard::save_clipboard_image(&image.bytes, ext) {
+        Ok(path) => ClipboardImage::Saved(path),
+        Err(_) => ClipboardImage::Unreadable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 解析剪贴板单行图片路径兼容引号并排除多行与不存在文件() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-term-agent-img-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let png = dir.join("shot.PNG");
+        std::fs::write(&png, b"fake").unwrap();
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+
+        let quoted = format!("\"{}\"", png.display());
+        assert_eq!(parse_clipboard_image_file_path(&quoted), Some(png.clone()));
+        assert_eq!(
+            parse_clipboard_image_file_path(&png.to_string_lossy()),
+            Some(png.clone())
+        );
+        assert_eq!(parse_clipboard_image_file_path(&txt.to_string_lossy()), None);
+        assert_eq!(
+            parse_clipboard_image_file_path(&format!("{}\n{}", png.display(), png.display())),
+            None
+        );
+        assert_eq!(
+            parse_clipboard_image_file_path("C:\\not-exists-xyz-999.png"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bmp图片附加时自动转码为png以便模型读取() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-term-agent-bmp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let bmp_path = dir.join("sample.bmp");
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        img.save_with_format(&bmp_path, image::ImageFormat::Bmp)
+            .unwrap();
+
+        let normalized = normalize_image_for_agent(&bmp_path);
+        assert_eq!(
+            normalized.extension().and_then(|s| s.to_str()),
+            Some("png"),
+            "BMP 应转为 PNG"
+        );
+        let bytes = std::fs::read(&normalized).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let _ = std::fs::remove_file(&normalized);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归测试：Composer 聚焦在 `Textarea` 内派发 `input::Paste` 时，
+    /// 捕获阶段拦截器能接住剪贴板图片（ExternalPaths / Image）并挂进附件列表，
+    /// 同时阻止文本插入；普通文本粘贴则照常放行进 `Textarea`。
+    #[gpui::test]
+    fn composer_paste_action拦截图片附件且放行纯文本(cx: &mut gpui::TestAppContext) {
+        use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+        use mt_app_core::agent_session::AgentDriverKind;
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "mini-term-agent-paste-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root_dir);
+        let img_path = root_dir.join("clip-check.png");
+        let px_img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 128, 255, 255]));
+        px_img
+            .save_with_format(&img_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let root_str = root_dir.to_string_lossy().into_owned();
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new("p1", "paste-proj", &root_str)],
+            last_active_project_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: root_dir.clone(),
+            worktree_branch: None,
+            model: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        let (view, visual_cx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.on_activated(window, cx));
+            let _ = window.draw(cx);
+        });
+        visual_cx.run_until_parked();
+
+        // 1. 剪贴板写入 ExternalPaths 图片文件并派发 Paste action → 挂为 LocalImage，输入框仍空
+        visual_cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    vec![img_path.clone()].into(),
+                ))],
+            });
+            window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+        });
+        visual_cx.run_until_parked();
+
+        let (atts, text_after_img) = view.read_with(&*visual_cx, |v, cx| {
+            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+        });
+        assert_eq!(atts.len(), 1, "应通过 Paste 捕获附加图片文件");
+        assert!(matches!(
+            &atts[0],
+            MessageAttachment::LocalImage { name, .. } if name == "clip-check.png"
+        ));
+        assert!(text_after_img.is_empty(), "拦截图片粘贴后不应向输入框插入文字");
+
+        // 2. 剪贴板写入普通文本并派发 Paste action → 放行给 Textarea 正常粘贴
+        visual_cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("hello world".into()));
+            window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+        });
+        visual_cx.run_until_parked();
+
+        let (atts_after_text, text_after_text) = view.read_with(&*visual_cx, |v, cx| {
+            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+        });
+        assert_eq!(atts_after_text.len(), 1, "普通文本不应误加附件");
+        assert_eq!(text_after_text, "hello world", "普通文本粘贴应放行进输入框");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
 }

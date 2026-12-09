@@ -26,6 +26,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::agent_session::AgentSessionId;
+
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 生成 id:`{prefix}-{毫秒时间戳}-{进程内计数}`,对应 store.ts 的
@@ -214,6 +216,11 @@ pub struct PaneState {
     /// 不进 [`PaneStatus`] 与 [`StatusLight`],不触发托盘 / 全局 AI 徽标 / 移动端协议,
     /// 也不进磁盘布局格式(`SavedPane`)。
     pub ssh_connected: Option<String>,
+    /// 非终端 GUI Agent Session 标识（`None` = 普通 PTY 终端 tab，`Some(id)` = GUI 会话 tab）。
+    ///
+    /// 与普通终端 tab 同级居住在 `SplitNode::Leaf` 中，共享拖拽排序、四边分屏、最大化、
+    /// 多面板、快捷键与五档状态灯；`pty_id` 恒为 `None`，绝不触发 PTY 懒创建或终端续接。
+    pub agent_session_id: Option<AgentSessionId>,
 }
 
 impl PaneState {
@@ -232,7 +239,41 @@ impl PaneState {
             osc_title: None,
             clean_exit: false,
             ssh_connected: None,
+            agent_session_id: None,
         }
+    }
+
+    /// 构造一个与终端 tab 同级的 GUI Agent Session pane。
+    ///
+    /// `id` 复用 `session_id.tracker_id()`（`"agent:<uuid>"`），与 `DoneTracker` /
+    /// 注意力跳转 / 未看绿点天然同键，不与终端 `pane-*` 碰撞。
+    pub fn new_agent(
+        session_id: AgentSessionId,
+        driver_key: Option<&str>,
+        fallback_title: impl Into<String>,
+        cwd: Option<String>,
+    ) -> Self {
+        Self {
+            id: session_id.tracker_id(),
+            shell_name: fallback_title.into(),
+            custom_title: None,
+            status: PaneStatus::Idle,
+            pty_id: None,
+            cwd,
+            ai_session: None,
+            resume_pending: false,
+            detected_agent: driver_key.map(str::to_string),
+            attention: false,
+            osc_title: None,
+            clean_exit: false,
+            ssh_connected: None,
+            agent_session_id: Some(session_id),
+        }
+    }
+
+    /// 该 tab 是否为非终端 GUI Agent Session。
+    pub fn is_agent(&self) -> bool {
+        self.agent_session_id.is_some()
     }
 
     /// tab 上显示的名字:自定义名 > shell 名。
@@ -252,6 +293,9 @@ impl PaneState {
     /// 开关关着时那份会话身份只是留着备查(用户手动点才续),tab 上挂个品牌图标
     /// 会让人以为 AI 正跑着。
     pub fn shows_ai_session(&self, auto_resume_enabled: bool) -> bool {
+        if self.is_agent() {
+            return true;
+        }
         if matches!(self.status, PaneStatus::AiWorking | PaneStatus::AiIdle) {
             return true;
         }

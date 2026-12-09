@@ -164,7 +164,6 @@ impl StoreEvent {
             self,
             Self::ActiveProjectChanged
                 | Self::ProjectsChanged
-                | Self::AgentSessionsChanged
                 | Self::Config(
                     ConfigSection::Appearance
                         | ConfigSection::Locale
@@ -183,6 +182,7 @@ impl StoreEvent {
                 | Self::LayoutChanged
                 | Self::FocusedPaneChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSshStatusChanged
                 | Self::PaneSessionChanged
                 | Self::PaneTitleChanged
@@ -210,6 +210,7 @@ impl StoreEvent {
                 | Self::ProjectsChanged
                 | Self::LayoutChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSessionChanged
                 | Self::Config(
                     ConfigSection::Appearance | ConfigSection::Locale | ConfigSection::Settings
@@ -325,6 +326,7 @@ impl StoreEvent {
                 | Self::LayoutChanged
                 | Self::FocusedPaneChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSessionChanged
                 | Self::PaneTitleChanged
                 | Self::PaneRenamed
@@ -618,6 +620,15 @@ mod tests {
         assert!(StoreEvent::PaneSessionChanged.touches_session_panel());
         assert!(StoreEvent::MarkersChanged.touches_terminal_area());
         assert!(StoreEvent::FocusedPaneChanged.touches_terminal_area());
+        assert!(StoreEvent::AgentSessionsChanged.touches_terminal_area());
+        assert!(StoreEvent::AgentSessionsChanged.touches_terminals_panel());
+        assert!(StoreEvent::AgentSessionsChanged.touches_title_bar());
+        assert!(StoreEvent::AgentSessionsChanged.touches_project_list());
+        assert!(StoreEvent::AgentSessionsChanged.touches_session_panel());
+        assert!(StoreEvent::AgentSessionsChanged.touches_project_switcher());
+        assert!(!StoreEvent::AgentSessionsChanged.touches_workbench_area());
+        assert!(!StoreEvent::AgentSessionsChanged.touches_file_tree());
+        assert!(!StoreEvent::AgentSessionsChanged.touches_git_panel());
         assert!(StoreEvent::DoneChanged.touches_title_bar());
         assert!(StoreEvent::DoneChanged.touches_workspace());
     }

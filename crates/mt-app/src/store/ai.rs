@@ -545,9 +545,6 @@ impl AppStore {
             if let Some(pane_id) = self.focused_pane_id.clone() {
                 self.done.mark_seen(&pane_id);
             }
-            if let Some(agent_id) = self.active_agent_tab_id.clone() {
-                self.done.mark_seen(&agent_id.tracker_id());
-            }
         }
         cx.changed(StoreEvent::WindowFocusChanged);
     }
@@ -585,8 +582,7 @@ impl AppStore {
     /// ⚠️ **顺序不确定**:`project_states` 是 `HashMap`,遍历顺序每次都可能不同。
     /// 消费方要么与顺序无关(取最高档),要么自己排序(见 [`collect_ai_projects`])。
     fn pane_refs(&self, only_project: Option<&str>) -> Vec<PaneRef<'_>> {
-        let mut out: Vec<PaneRef<'_>> = self
-            .project_states
+        self.project_states
             .iter()
             .filter(|(pid, _)| only_project.is_none_or(|only| only == pid.as_str()))
             .flat_map(|(pid, state)| {
@@ -599,9 +595,7 @@ impl AppStore {
                     attention: p.attention,
                 })
             })
-            .collect();
-        self.append_agent_pane_refs(only_project, &mut out);
-        out
+            .collect()
     }
 
     /// 「进入 AI agent 的项目」按项目聚合(`store.ts::collectAiProjects` 等价物)。
@@ -1171,6 +1165,7 @@ mod tests {
                 cwd: None,
                 session_id: id.into(),
             }),
+            agent_session_id: None,
         };
         let tab = |split_layout| SavedTab {
             custom_title: None,

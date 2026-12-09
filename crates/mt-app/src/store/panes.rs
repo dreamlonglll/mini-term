@@ -419,11 +419,12 @@ impl AppStore {
     /// 这里只改**逻辑**焦点 —— 手上没有 `Window`;键盘焦点的交接在关闭入口
     /// (`pane_actions::close_after_prompt`)与 Workspace 的「焦点落空」兜底里做。
     pub fn close_pane(&mut self, project_id: &str, pane_id: &str, cx: &mut Context<Self>) {
-        let pty_id = self
+        let (pty_id, agent_sid) = self
             .project_states
             .get(project_id)
             .and_then(|s| s.pane(pane_id))
-            .and_then(|p| p.pty_id);
+            .map(|p| (p.pty_id, p.agent_session_id.clone()))
+            .unwrap_or((None, None));
         // 接手的要在**摘之前**的树上算(摘完就不知道它原来挨着谁了)
         let takeover = self
             .project_states
@@ -432,6 +433,9 @@ impl AppStore {
             .and_then(|l| l.takeover_after_removal(pane_id));
         if let Some(pty_id) = pty_id {
             self.dispose_terminal(pty_id, cx);
+        }
+        if let Some(sid) = agent_sid {
+            self.dispose_agent_session(&sid, cx);
         }
         let Some(state) = self.project_states.get_mut(project_id) else {
             return;
@@ -664,12 +668,17 @@ impl AppStore {
         if self.window_focused {
             self.done.mark_seen(pane_id);
         }
-        let pty_id = self
+        let (pty_id, agent_sid) = self
             .project_states
             .get(project_id)
             .and_then(|s| s.pane(pane_id))
-            .and_then(|p| p.pty_id);
-        if let Some(entity) = pty_id.and_then(|id| self.terminals.get(&id)) {
+            .map(|p| (p.pty_id, p.agent_session_id.clone()))
+            .unwrap_or((None, None));
+        if let Some(sid) = agent_sid {
+            if let Some(view) = self.ensure_agent_view(&sid, window, cx) {
+                view.update(cx, |view, cx| view.on_activated(window, cx));
+            }
+        } else if let Some(entity) = pty_id.and_then(|id| self.terminals.get(&id)) {
             entity.update(cx, |pane, cx| pane.focus(window, cx));
         }
         cx.changed(StoreEvent::FocusedPaneChanged);
@@ -731,6 +740,28 @@ impl AppStore {
                     .is_some_and(|focus| focus.contains_focused(window, cx))
             })
             .map(|(pty_id, _)| *pty_id)
+    }
+
+    /// 键盘焦点此刻是否落在某个活着的 pane（终端视图或 GUI Agent 会话视图）内；
+    /// 返回其稳定键，供关闭入口判「关完后要不要把焦点交接给接手者」。
+    pub fn focused_pane_live_key(&self, window: &Window, cx: &App) -> Option<String> {
+        if let Some(pty_id) = self.focused_terminal(window, cx) {
+            return Some(format!("pty:{pty_id}"));
+        }
+        self.focused_agent_session(window, cx)
+            .map(|sid| sid.tracker_id())
+    }
+
+    /// 校验 [`Self::focused_pane_live_key`] 记下的键此刻是否还活着。
+    pub fn is_pane_live_key_alive(&self, key: &str) -> bool {
+        if let Some(raw) = key.strip_prefix("pty:") {
+            return raw
+                .parse::<u32>()
+                .ok()
+                .is_some_and(|pty_id| self.terminals.contains_key(&pty_id));
+        }
+        mt_app_core::agent_session::AgentSessionId::from_tracker_id(key)
+            .is_some_and(|sid| self.agent_views.contains_key(&sid))
     }
 
     /// 应用退出:关掉全部终端里的内置 SSH 会话(远程项目 pane 的基底、右键「SSH 连接」的
@@ -846,9 +877,10 @@ impl AppStore {
             .map(|l| {
                 l.panes()
                     .into_iter()
-                    // status == error 的 pane 不重开(旧版 effect 的同一条守卫):
-                    // 它上次就是起不来 / 已退出,自动重来只会刷屏
-                    .filter(|p| p.pty_id.is_none() && p.status != PaneStatus::Error)
+                    // GUI Agent 会话 tab 不起 PTY；status == error 的终端 pane 也不重开
+                    .filter(|p| {
+                        !p.is_agent() && p.pty_id.is_none() && p.status != PaneStatus::Error
+                    })
                     .map(|p| Pending {
                         pane_id: p.id.clone(),
                         shell_name: p.shell_name.clone(),

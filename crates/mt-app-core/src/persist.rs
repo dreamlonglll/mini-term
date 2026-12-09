@@ -15,6 +15,7 @@ use mt_config::{
     AppConfig, SavedAiSession, SavedPane, SavedProjectLayout, SavedSplitNode, SavedTab,
 };
 
+use crate::agent_session::AgentSessionId;
 use crate::tree::{AiSessionRef, PaneState, ProjectPanel, SplitDirection, SplitNode};
 
 /// 运行时布局 → 磁盘格式:每个面板一个 `SavedTab`(自定义名随之落盘)。
@@ -45,6 +46,7 @@ fn serialize_node(node: &SplitNode) -> SavedSplitNode {
                         cwd: s.cwd.clone(),
                         session_id: s.session_id.clone(),
                     }),
+                    agent_session_id: p.agent_session_id.as_ref().map(|id| id.0.clone()),
                 })
                 .collect(),
         },
@@ -100,6 +102,23 @@ fn restore_node(saved: &SavedSplitNode, config: &AppConfig) -> Option<SplitNode>
             };
             let mut restored: Vec<PaneState> = Vec::new();
             for sp in saved_panes {
+                if let Some(raw_agent_id) = sp.agent_session_id.as_deref()
+                    && !raw_agent_id.trim().is_empty()
+                {
+                    let mut p = PaneState::new_agent(
+                        AgentSessionId(raw_agent_id.to_string()),
+                        sp.ai_session.as_ref().and_then(|s| s.agent.as_deref()),
+                        sp.shell_name.clone(),
+                        sp.cwd.clone(),
+                    );
+                    p.ai_session = sp.ai_session.as_ref().map(|s| AiSessionRef {
+                        agent: s.agent.clone(),
+                        session_id: s.session_id.clone(),
+                        cwd: s.cwd.clone(),
+                    });
+                    restored.push(p);
+                    continue;
+                }
                 let Some(shell_name) = resolve_shell_name(&sp.shell_name, config) else {
                     continue;
                 };
@@ -285,6 +304,7 @@ mod tests {
                         shell_name: "nushell(已删)".into(),
                         cwd: None,
                         ai_session: None,
+                        agent_session_id: None,
                     }],
                 },
             }],
@@ -306,6 +326,7 @@ mod tests {
                     shell_name: name.into(),
                     cwd: None,
                     ai_session: None,
+                    agent_session_id: None,
                 }],
             },
         };
@@ -330,6 +351,7 @@ mod tests {
                         shell_name: "cmd".into(),
                         cwd: Some("D:/x".into()),
                         ai_session: None,
+                        agent_session_id: None,
                     }),
                     panes: vec![],
                 },
@@ -388,6 +410,43 @@ mod tests {
         // 开着开关时同样置位(置位与开关无关)
         let back = restore_first(&saved, &config());
         assert!(back.panes()[0].resume_pending);
+    }
+
+    /// GUI Agent Session pane 与普通终端同叶/分屏混排持久化往返：
+    /// 保留 `agent_session_id` 与稳定 `pane.id == tracker_id()`，绝不套用默认 shell 回落，
+    /// 且不置位终端 PTY 的 `resume_pending`。
+    #[test]
+    fn gui_agent_pane_与终端混合布局往返且不触发续接() {
+        let sid = crate::agent_session::AgentSessionId("sess-gui-42".into());
+        let mut agent = PaneState::new_agent(
+            sid.clone(),
+            Some("claude"),
+            "修复分屏布局",
+            Some("D:/proj".into()),
+        );
+        agent.ai_session = Some(AiSessionRef {
+            agent: Some("claude".into()),
+            session_id: "cli-99".into(),
+            cwd: Some("D:/proj".into()),
+        });
+        let mut tree = leaf("cmd");
+        tree.append_pane(None, agent);
+
+        let saved = serialize_layout(&one_panel(tree), 0);
+        let back = restore_first(&saved, &config());
+        let panes = back.panes();
+        assert_eq!(panes.len(), 2);
+        assert!(!panes[0].is_agent());
+        assert_eq!(panes[0].shell_name, "cmd");
+
+        let restored = panes[1];
+        assert!(restored.is_agent());
+        assert_eq!(restored.agent_session_id.as_ref(), Some(&sid));
+        assert_eq!(restored.id, sid.tracker_id());
+        assert_eq!(restored.shell_name, "修复分屏布局", "不应被回落为默认 PowerShell");
+        assert_eq!(restored.cwd.as_deref(), Some("D:/proj"));
+        assert!(!restored.resume_pending, "GUI 会话不走终端 PTY 自动续接");
+        assert!(restored.pty_id.is_none());
     }
 
     /// 待续接标记是运行时派生的,**磁盘格式一个字都不多** —— 序列化只写

@@ -133,13 +133,25 @@ pub(crate) fn tab_menu(
     is_active: bool,
     cx: &App,
 ) -> Vec<MenuEntry> {
-    let pane_state = store
-        .read(cx)
-        .project_state(project_id)
-        .and_then(|s| s.pane(pane_id));
-    let segment = pane_state
-        .map(|p| branch_menu_segment(p.ai_session.as_ref(), p.detected_agent.as_deref()))
-        .unwrap_or(BranchMenuSegment::None);
+        let pane_state = store
+            .read(cx)
+            .project_state(project_id)
+            .and_then(|s| s.pane(pane_id));
+        let is_agent = pane_state.is_some_and(|p| p.is_agent());
+        let segment = if is_agent {
+            // GUI 会话不靠终端 hook 拿身份，未产生底层 CLI 会话前不出「未获会话身份」置灰项
+            let seg = pane_state
+                .map(|p| branch_menu_segment(p.ai_session.as_ref(), p.detected_agent.as_deref()))
+                .unwrap_or(BranchMenuSegment::None);
+            match seg {
+                BranchMenuSegment::NeedsIdentity => BranchMenuSegment::None,
+                other => other,
+            }
+        } else {
+            pane_state
+                .map(|p| branch_menu_segment(p.ai_session.as_ref(), p.detected_agent.as_deref()))
+                .unwrap_or(BranchMenuSegment::None)
+        };
     let project_path = store
         .read(cx)
         .project(project_id)
@@ -196,13 +208,14 @@ pub(crate) fn tab_menu(
                     })
                     .into()
             }
-            TabMenuAction::Duplicate => {
-                menu::item(t("paneGroup", "duplicate"), move |window, cx| {
+            TabMenuAction::Duplicate => MenuItem::new(t("paneGroup", "duplicate"))
+                .disabled(is_agent)
+                .on_click(move |window, cx| {
                     store.update(cx, |store, cx| {
                         store.duplicate_pane(&pid, &pane, window, cx);
                     });
                 })
-            }
+                .into(),
             TabMenuAction::SplitRight => MenuItem::new(t("paneGroup", "splitRight"))
                 .shortcut(crate::hotkeys::hotkey_label("splitRight"))
                 .on_click(move |window, cx| {

@@ -26,10 +26,10 @@ pub(super) const CONTENT_MAX_W: f32 = 780.0;
 
 /// 会话视图与各子部件共享的透底材质色板。
 ///
-/// 当启用带背景图的外置主题包时：
-/// - 主画布直接复用 `ui::bg_terminal()`（与 `TerminalArea` 根节点同色同透明度，单层口径，
-///   避免全透明过亮或叠乘糊死背景）；
-/// - 顶栏与底栏外围透明，不重复叠色；
+/// 会话视图现在与 `TerminalPane` 同级挂载在 `TerminalArea` 内部（`TerminalArea` 根容器
+/// 已单层铺设 `ui::bg_terminal()`），因此这里严格遵循单层着色红线：
+/// - 主画布与顶栏一律透明（`transparent_black()`），直接透出 `TerminalArea` 唯一的
+///   `bg_terminal()` 图层，与相邻终端 tab 保持 100% 像素一致的背景透明度、绝不叠乘；
 /// - 用户气泡、浮空 Composer、代码块、展开详情、Plan 与待审批卡在 `bg_terminal()` 之上
 ///   仅叠加轻薄半透明玻璃层，层次柔和且不遮挡背景。
 #[derive(Clone, Copy, Debug)]
@@ -50,10 +50,9 @@ impl SurfaceTone {
     pub fn resolve(has_bg: bool) -> Self {
         let base = ui::bg_base();
         let text = ui::text_primary();
-        let terminal = ui::bg_terminal();
         if has_bg {
             Self {
-                canvas_bg: terminal,
+                canvas_bg: gpui::transparent_black(),
                 header_bg: gpui::transparent_black(),
                 user_bubble_bg: ui::with_alpha(base, 0.34),
                 composer_bg: ui::with_alpha(base, 0.42),
@@ -66,7 +65,7 @@ impl SurfaceTone {
             }
         } else {
             Self {
-                canvas_bg: terminal,
+                canvas_bg: gpui::transparent_black(),
                 header_bg: gpui::transparent_black(),
                 user_bubble_bg: ui::bg_surface(),
                 composer_bg: ui::bg_surface(),
@@ -218,8 +217,8 @@ pub(super) const ICON_BRANCH: &[Shape] = &[
     ),
 ];
 
-/// 星芒（思考 / 空态）。
-pub(super) const ICON_SPARKLE: &[Shape] = &[Shape::line(
+/// 星芒（思考 / 空态 / GUI Agent 会话页签标识）。
+pub(crate) const ICON_SPARKLE: &[Shape] = &[Shape::line(
     Ink::Current,
     STROKE_THIN,
     Geom::Polygon(&[

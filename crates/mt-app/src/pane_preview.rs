@@ -40,6 +40,7 @@ use gpui::{
     AnyElement, App, Bounds, Div, IntoElement, ParentElement, Pixels, Point, Size, Styled, Window,
     div, prelude::FluentBuilder, px, size,
 };
+use mt_app_core::agent_session::{AgentRunStatus, AgentSessionId, TimelineItem};
 use mt_terminal::TerminalEmulator;
 use mt_ui::icons::{AiVendor, BrandIcon};
 use mt_ui::{MiniTerminalElement, TerminalStyle, TerminalTheme};
@@ -113,6 +114,16 @@ pub fn split_child_sizes(total: f32, sizes: &[f64], count: usize, gap: f32) -> V
 
 // ─── 快照 ────────────────────────────────────────────────────────
 
+/// GUI Agent 会话在悬停缩略图里的只读摘要快照。
+#[derive(Clone)]
+pub struct AgentPanePreview {
+    pub driver_label: &'static str,
+    pub status_label: &'static str,
+    pub turn_count: usize,
+    pub last_user: Option<String>,
+    pub last_assistant: Option<String>,
+}
+
 /// 一个微缩格子要画的东西。渲染前从 store 抠出来 —— `store.read(cx)` 的借用
 /// 活不过元素构造(与 `project_list::Row` 同一条理由)。
 #[derive(Clone)]
@@ -124,8 +135,10 @@ pub struct MiniPaneInfo {
     /// 该显示 AI 品牌图标吗(`paneShowsAiSession`)。
     pub vendor: Option<AiVendor>,
     pub shows_ai: bool,
-    /// `None` = 这个 pane 从没起过 PTY(画「未启动」占位)。
+    /// `None` = 这个 pane 从没起过 PTY(画「未启动」占位),或是 GUI Agent 会话。
     pub grid: Option<(Arc<TerminalEmulator>, TerminalTheme)>,
+    /// 非终端 GUI Agent 会话的摘要预览(`Some` 时优先于 `grid` 展示)。
+    pub agent_preview: Option<AgentPanePreview>,
     /// PTY 已退出 → 盖「已断开」遮罩。
     pub exited: bool,
     /// 同叶子的其余 tab 数(`+N` 徽章)。
@@ -190,6 +203,89 @@ pub fn snapshot_layout(
     }
 }
 
+/// 折叠连续空白并按字符上限截断，供缩略图单行/两行摘要使用。
+fn preview_snippet(raw: &str, max_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let is_ws = ch.is_whitespace();
+        if is_ws {
+            if !prev_space {
+                if count >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_space = false;
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut s = trimmed.to_string();
+    if truncated {
+        s.push('…');
+    }
+    Some(s)
+}
+
+fn snapshot_agent_preview(store: &AppStore, id: &AgentSessionId) -> Option<AgentPanePreview> {
+    let state = store.agent_manager().snapshot(id)?;
+    let status_label = match state.status {
+        AgentRunStatus::Detached => t("agentSession", "statusDetached"),
+        AgentRunStatus::Connecting => t("agentSession", "statusConnecting"),
+        AgentRunStatus::Idle => t("agentSession", "statusIdle"),
+        AgentRunStatus::Working => t("agentSession", "statusWorking"),
+        AgentRunStatus::Error => t("agentSession", "statusError"),
+    };
+    let mut last_user = None;
+    let mut last_assistant = None;
+    for turn in state.turns.iter().rev() {
+        for item in turn.items.iter().rev() {
+            match item {
+                TimelineItem::UserMessage { text, .. } if last_user.is_none() => {
+                    last_user = preview_snippet(text, 96);
+                }
+                TimelineItem::AssistantText { markdown, .. } if last_assistant.is_none() => {
+                    last_assistant = preview_snippet(markdown, 180);
+                }
+                TimelineItem::ToolCall { name, summary, .. } if last_assistant.is_none() => {
+                    let line = if summary.trim().is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}: {summary}")
+                    };
+                    last_assistant = preview_snippet(&line, 140);
+                }
+                _ => {}
+            }
+        }
+        if last_user.is_some() && last_assistant.is_some() {
+            break;
+        }
+    }
+    Some(AgentPanePreview {
+        driver_label: state.driver.label(),
+        status_label,
+        turn_count: state.turns.len(),
+        last_user,
+        last_assistant,
+    })
+}
+
 /// 单个 pane 的快照(tab 卡直接用这一条)。
 #[allow(clippy::too_many_arguments)]
 /// 卡上的名字走 store 的三级口径(自定义名 > 远程连接名 > shell 名),
@@ -203,6 +299,10 @@ pub fn snapshot_pane(
     auto_resume: bool,
     cx: &App,
 ) -> MiniPaneInfo {
+    let agent_preview = pane
+        .agent_session_id
+        .as_ref()
+        .and_then(|sid| snapshot_agent_preview(store, sid));
     let grid = pane.pty_id.and_then(|id| store.terminal(id)).map(|entity| {
         let pane = entity.read(cx);
         (pane.emulator(), pane.theme().clone())
@@ -219,6 +319,7 @@ pub fn snapshot_pane(
         }),
         shows_ai,
         grid,
+        agent_preview,
         exited: pane.pty_id.map(|id| store.is_pty_exited(id)).unwrap_or(false),
         hidden_count,
         hidden_top: hidden_top.filter(|light| *light != StatusLight::Idle),
@@ -227,8 +328,83 @@ pub fn snapshot_pane(
 
 // ─── 渲染 ────────────────────────────────────────────────────────
 
-/// 终端画面本体(缺终端时是「未启动」占位)。`area` 是这一格的实际像素尺寸。
+/// 终端画面本体(GUI 会话画只读摘要卡;缺终端时是「未启动」占位)。`area` 是这一格的实际像素尺寸。
 fn mini_screen(info: &MiniPaneInfo, style: &TerminalStyle, area: Size<Pixels>) -> AnyElement {
+    if let Some(preview) = info.agent_preview.as_ref() {
+        let mut body = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .pt(px(22.0))
+            .px(px(10.0))
+            .pb(px(8.0))
+            .overflow_hidden()
+            .bg(ui::bg_terminal())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(ui::font_px(10.0))
+                    .text_color(ui::text_muted())
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(ui::bg_surface())
+                            .border_1()
+                            .border_color(ui::border_subtle())
+                            .text_color(ui::text_secondary())
+                            .child(preview.driver_label),
+                    )
+                    .child(preview.status_label)
+                    .when(preview.turn_count > 0, |el| {
+                        el.child(format!("#{}", preview.turn_count))
+                    }),
+            );
+        if preview.last_user.is_none() && preview.last_assistant.is_none() {
+            body = body.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(ui::font_px(11.0))
+                    .text_color(ui::text_muted())
+                    .child(t("agentSession", "emptyHint")),
+            );
+        } else {
+            if let Some(user) = preview.last_user.as_ref() {
+                body = body.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(ui::bg_surface())
+                        .border_1()
+                        .border_color(ui::border_subtle())
+                        .text_size(ui::font_px(10.5))
+                        .text_color(ui::text_primary())
+                        .overflow_hidden()
+                        .child(user.clone()),
+                );
+            }
+            if let Some(assistant) = preview.last_assistant.as_ref() {
+                body = body.child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_size(ui::font_px(10.5))
+                        .text_color(ui::text_secondary())
+                        .child(assistant.clone()),
+                );
+            }
+        }
+        return body.into_any_element();
+    }
     match info.grid.as_ref() {
         Some((emulator, theme)) => div()
             .absolute()

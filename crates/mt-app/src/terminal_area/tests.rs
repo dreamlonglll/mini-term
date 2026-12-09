@@ -912,3 +912,157 @@ fn 最大化裁剪窗矩形插值端点精确且越界钳住() {
         (320.0, 180.0, 480.0, 360.0)
     );
 }
+
+/// GUI Agent Session 与终端页签同级挂载回归：
+/// 1. 打开冷态 GUI 会话后落在 `TerminalArea` 的 `SplitNode::Leaf` 内与终端 tab 并列，
+///    `WorkbenchArea` 保持在终端页且无额外顶层文档页签；
+/// 2. 重命名同步更新 pane 标题与 `AgentSessionManager`；
+/// 3. 拖拽分屏（`move_pane_to_split`）不重建 `AgentSessionView` 实体；
+/// 4. 关闭 GUI 会话 tab 后同步摘除视图实体与 `AgentSessionManager` 记录，保留同级终端 tab。
+#[gpui::test]
+fn gui_agent_session_与终端同级页签挂载分屏重命名与关闭回归(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div};
+    use mt_app_core::agent_session::{AgentDriverKind, PermissionMode};
+    use mt_app_core::tree::{DropZone, PaneState};
+    use mt_service::agent_session::CreateSessionRequest;
+
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+
+    let root_dir = std::env::temp_dir().join(format!(
+        "mini-term-agent-peer-tab-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&root_dir);
+    let root_str = root_dir.to_string_lossy().into_owned();
+
+    let config = mt_config::AppConfig {
+        projects: vec![mt_config::ProjectConfig::new("p1", "agent-proj", &root_str)],
+        last_active_project_id: Some("p1".into()),
+        ..Default::default()
+    };
+    let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+    cx.update(|cx| AppStore::set_global(store.clone(), cx));
+
+    let terminal_area = cx.new(|cx| TerminalArea::new(store.clone(), cx));
+    let workbench_area = cx.new(|cx| {
+        crate::workbench_area::WorkbenchArea::new(store.clone(), terminal_area.clone(), cx)
+    });
+    cx.update(|cx| crate::workbench_area::install(workbench_area.clone(), cx));
+
+    struct PeerShell(Entity<crate::workbench_area::WorkbenchArea>);
+    impl Render for PeerShell {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+    let (_view, visual_cx) = cx.add_window_view(|_, _| PeerShell(workbench_area.clone()));
+    visual_cx.run_until_parked();
+
+    // 预置一个同级终端占位 pane（不起真实 PTY）
+    let term_pane = PaneState::new("pwsh");
+    let term_pane_id = term_pane.id.clone();
+    visual_cx.update(|_window, cx| {
+        store.update(cx, |s, cx| {
+            s.set_test_layout("p1", SplitNode::leaf(term_pane), cx);
+        });
+    });
+
+    // 1. 创建冷态 GUI Session 并作为同级 tab 挂载到终端 tab 旁
+    let created = store.read_with(&*visual_cx, |s, _| {
+        s.agent_manager().create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: root_dir.clone(),
+            worktree_branch: None,
+            model: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        })
+    });
+    let agent_pane_id = created.id.tracker_id();
+    visual_cx.update(|window, cx| {
+        store.update(cx, |s, cx| {
+            s.open_agent_pane("p1", created.id.clone(), Some(term_pane_id.clone()), window, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+
+    // WorkbenchArea 不再挂载 GUI 会话页签，始终留在终端页
+    let (has_wb_tabs, is_term_page) = workbench_area.read_with(&*visual_cx, |area, cx| {
+        (area.has_active_tabs(cx), area.is_terminal_active(cx))
+    });
+    assert!(!has_wb_tabs && is_term_page);
+
+    // 同一 SplitNode::Leaf 下同时存在终端 tab 和 GUI 会话 tab
+    let (leaf_pane_ids, view_entity_id_before) = store.read_with(&*visual_cx, |s, _| {
+        let layout = s.project_state("p1").unwrap().active_layout().unwrap();
+        let ids: Vec<String> = layout.panes().iter().map(|p| p.id.clone()).collect();
+        let eid = s.agent_view(&created.id).map(|e| e.entity_id());
+        (ids, eid)
+    });
+    assert_eq!(leaf_pane_ids, vec![term_pane_id.clone(), agent_pane_id.clone()]);
+    let view_entity_id_before = view_entity_id_before.expect("打开后应物化 AgentSessionView");
+
+    // 2. 重命名 tab 同步到 PaneState 与 AgentSessionManager
+    visual_cx.update(|_window, cx| {
+        store.update(cx, |s, cx| {
+            s.rename_pane("p1", &agent_pane_id, "重构登录流", cx);
+        });
+    });
+    let (pane_label, mgr_title) = store.read_with(&*visual_cx, |s, _| {
+        let pane = s.project_state("p1").unwrap().pane(&agent_pane_id).unwrap();
+        let label = s.pane_primary_label("p1", pane);
+        let snap = s.agent_manager().snapshot(&created.id).unwrap();
+        (label, snap.title)
+    });
+    assert_eq!(pane_label, "重构登录流");
+    assert_eq!(mgr_title, "重构登录流");
+
+    // 3. 把 GUI 会话 tab 拖到右侧分屏：布局变 Split，视图实体零重建
+    visual_cx.update(|window, cx| {
+        store.update(cx, |s, cx| {
+            s.move_pane("p1", &agent_pane_id, &term_pane_id, DropZone::Right, window, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+    let (is_split, view_entity_id_after) = store.read_with(&*visual_cx, |s, _| {
+        let layout = s.project_state("p1").unwrap().active_layout().unwrap();
+        let is_split = matches!(layout, SplitNode::Split { .. });
+        let eid = s.agent_view(&created.id).map(|e| e.entity_id());
+        (is_split, eid)
+    });
+    assert!(is_split, "GUI 会话应能与终端并排分屏");
+    assert_eq!(
+        view_entity_id_after,
+        Some(view_entity_id_before),
+        "分屏挪动不得重建 AgentSessionView 实体"
+    );
+
+    // 4. 关闭 GUI 会话 tab：布局退回仅剩终端 tab，视图与 manager 同步清理
+    visual_cx.update(|_window, cx| {
+        store.update(cx, |s, cx| {
+            s.close_pane("p1", &agent_pane_id, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+    let (remaining_panes, view_gone, mgr_sessions) = store.read_with(&*visual_cx, |s, _| {
+        let layout = s.project_state("p1").unwrap().active_layout().unwrap();
+        let ids: Vec<String> = layout.panes().iter().map(|p| p.id.clone()).collect();
+        let gone = s.agent_view(&created.id).is_none();
+        let sessions = s.agent_manager().project_sessions("p1");
+        (ids, gone, sessions)
+    });
+    assert_eq!(remaining_panes, vec![term_pane_id]);
+    assert!(view_gone, "关闭后应释放 AgentSessionView");
+    assert!(mgr_sessions.is_empty(), "关闭后应同步从 AgentSessionManager 摘除");
+
+    let _ = std::fs::remove_dir_all(&root_dir);
+}

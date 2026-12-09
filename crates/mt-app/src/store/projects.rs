@@ -447,6 +447,7 @@ impl AppStore {
         for pty_id in pty_ids {
             self.dispose_terminal(pty_id, cx);
         }
+        self.dispose_project_agent_sessions(project_id);
         cx.changed(StoreEvent::LayoutChanged);
     }
 
@@ -596,8 +597,7 @@ impl AppStore {
         for pty_id in pty_ids {
             self.dispose_terminal(pty_id, cx);
         }
-        self.agent_manager.remove_project_sessions(id);
-        self.sync_agent_summaries();
+        self.dispose_project_agent_sessions(id);
 
         self.project_states.remove(id);
         self.expanded_dirs.remove(id);

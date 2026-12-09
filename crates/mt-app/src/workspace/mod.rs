@@ -848,19 +848,8 @@ impl Workspace {
         else {
             return false;
         };
-        if let Some(sid) = mt_app_core::agent_session::AgentSessionId::from_tracker_id(&pane_id) {
-            self.store.update(cx, |store, cx| {
-                store.set_active_project(&project_id, cx);
-            });
-            self.workbench_area.update(cx, |area, cx| {
-                area.open_agent_session_tab(&project_id, sid, window, cx);
-            });
-            project_list::reveal(&project_id, cx);
-            return true;
-        }
         self.store.update(cx, |store, cx| {
-            store.set_active_project(&project_id, cx);
-            store.activate_pane(&project_id, &pane_id, window, cx);
+            store.jump_to_pane(&project_id, &pane_id, window, cx);
         });
         self.workbench_area
             .update(cx, |area, cx| area.activate_terminal(window, cx));
@@ -904,14 +893,25 @@ impl Workspace {
         });
     }
 
+    /// 终端页内让路判定：覆盖物照旧让路；若焦点在 GUI Agent Session 自己的 Composer
+    /// 输入框内，**不让路**给 tab/分屏/抽屉类全局快捷键（只在焦点落在**别处**的输入框如
+    /// 弹窗、Git 提交框、文件树改名框时让路）。与文档页 `active_tab_contains_focus` 同口径。
+    pub(super) fn yields_to_overlay_outside_agent(&self, window: &mut Window, cx: &mut App) -> bool {
+        if !overlay::allows(overlay::Yield::ToOverlay) {
+            return true;
+        }
+        window.has_focused_input(cx) && !self.store.read(cx).agent_view_contains_focus(window, cx)
+    }
+
     /// Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+` / Ctrl+Shift+T·W·D·E 这一刻落在哪一页。
     ///
-    /// 终端页照旧走 [`yields_to_overlay`]。文件页的编辑器本身是 `Input`,套那道「焦点在
-    /// 输入框里就让路」的闸,这几个键在文件页上就全废了 —— 改成只在焦点落在**别处**的输入框
+    /// 终端页走 [`Self::yields_to_overlay_outside_agent`]：焦点在普通终端或 GUI Agent
+    /// 会话 Composer 里都能正常切 tab / 分屏 / 关闭。文件页的编辑器本身是 `Input`,
+    /// 套「焦点在输入框里就让路」的闸这几个键会全废 —— 只在焦点落在**别处**的输入框
     /// (Git 提交框、文件树改名框……)里时让路,覆盖物照旧让路。
     fn hotkey_page(&self, window: &mut Window, cx: &mut App) -> HotkeyPage {
         if self.terminal_page_active(cx) {
-            return if yields_to_overlay(window, cx) {
+            return if self.yields_to_overlay_outside_agent(window, cx) {
                 HotkeyPage::Yield
             } else {
                 HotkeyPage::Terminal

@@ -56,6 +56,7 @@ use mt_service::terminal_session::TerminalSession;
 use mt_ui::TerminalTheme;
 use mt_ui::theme_bridge::BackgroundArt;
 
+use crate::agent_session::AgentSessionView;
 use crate::ai::AiBridge;
 use crate::markers::AiMarker;
 use crate::notify::DoneTracker;
@@ -203,10 +204,12 @@ pub struct AppStore {
 
     /// 无 GPUI 的结构化 GUI Agent Session 服务运行时（Codex 池化 + Claude stream-json）。
     agent_manager: Arc<AgentSessionManager>,
-    /// 已打开 GUI 会话的轻量摘要表（零分配服务于状态灯、托盘、标题栏胶囊与去重）。
+    /// 已打开 GUI 会话的轻量摘要表（零分配服务于标题、状态同步与去重）。
     agent_summaries: HashMap<AgentSessionId, AgentTabSummary>,
-    /// 当前窗口激活的 GUI 会话页签 ID（用于判断「用户正盯着该页签」）。
-    active_agent_tab_id: Option<AgentSessionId>,
+    /// 已打开 GUI 会话的视图实体表（与 `terminals` 同级：拖放/分屏/最大化时不重建视图）。
+    agent_views: HashMap<AgentSessionId, Entity<AgentSessionView>>,
+    /// GUI 会话视图的焦点事件订阅，与 `agent_views` 同生命周期。
+    agent_subs: HashMap<AgentSessionId, Subscription>,
     /// App 级事件泵：持续把 `AgentSessionManager` 事件送回 `AppStore` 与提醒中心。
     _agent_event_pump: Task<()>,
 
@@ -352,7 +355,7 @@ impl AppStore {
                     .ok()
                     .flatten();
                 if let Some(alert) = alert {
-                    let _ = cx.update(|cx| crate::notify::deliver_app_alert(alert, cx));
+                    cx.update(|cx| crate::notify::deliver_app_alert(alert, cx));
                 }
             }
         });
@@ -403,12 +406,14 @@ impl AppStore {
             window_focused: true,
             agent_manager,
             agent_summaries: HashMap::new(),
-            active_agent_tab_id: None,
+            agent_views: HashMap::new(),
+            agent_subs: HashMap::new(),
             _agent_event_pump: agent_event_pump,
             save_generation: 0,
             _save_task: None,
         };
         store.sync_agent_summaries();
+        store.reconcile_agent_panes_on_startup();
         store
     }
 

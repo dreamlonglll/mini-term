@@ -415,18 +415,13 @@ impl AppStore {
         cx.changed(StoreEvent::LayoutChanged);
     }
 
-    /// 全部项目里活着的 pane id（含活跃 GUI Agent 会话的 tracker_id）。
+    /// 全部项目里活着的 pane id（GUI Agent 会话 pane 已在布局树中）。
     // 拆分前是私有方法;调用点在 `store::projects::remove_project`,升到 `pub(super)`。
     pub(super) fn live_pane_ids(&self) -> HashSet<String> {
-        let mut ids: HashSet<String> = self
-            .project_states
+        self.project_states
             .values()
             .flat_map(|s| s.all_panes().into_iter().map(|p| p.id.clone()))
-            .collect();
-        for s in self.agent_summaries.values() {
-            ids.insert(s.tracker_id.clone());
-        }
-        ids
+            .collect()
     }
 
     /// 全部项目里活着的 split/leaf 节点 id —— 供 `TerminalArea` 回收分隔条状态。

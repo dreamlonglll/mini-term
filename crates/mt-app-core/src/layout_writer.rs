@@ -300,6 +300,7 @@ mod tests {
                         shell_name: "pwsh".to_string(),
                         cwd: None,
                         ai_session: None,
+                        agent_session_id: None,
                     }],
                 },
             }],
