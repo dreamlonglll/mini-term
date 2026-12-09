@@ -241,12 +241,14 @@ shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-i
 
 ### GUI 会话持久化（`agent_sessions.db`）
 
-原生 GUI AI 会话（Claude Code / Codex / Antigravity）独立持久化在 `{active_data_dir}/agent_sessions.db`（与 `config.db`、`layout.db` 隔离，Schema v4），由 `mt-service::agent_session::store` 与后台合并写线程 `AgentPersistWriter` 维护：
+原生 GUI AI 会话（Claude Code / Codex / Antigravity）独立持久化在 `{active_data_dir}/agent_sessions.db`（与 `config.db`、`layout.db` 隔离，Schema v5；`schema_version` 只升不降，预览版 / 正式版来回装时旧版本不会把它写回去），由 `mt-service::agent_session::store` 与后台合并写线程 `AgentPersistWriter` 维护：
 
-- **四表结构**：`agent_threads`（会话元数据与状态）、`agent_turns`（回合元数据与 checkpoint 引用）、`agent_items`（条目级增量行，按 `(session_id, turn_seq, item_order)` 主键写单条，流式输出不再整轮重写 JSON）、`agent_drafts`（每会话输入框草稿文本、行内 pill、附件与引用）。
-- **合并写入与分页**：高频 delta 经 `AgentPersistWriter` 在后台单写者线程上按 300ms 窗口合并落盘，会话完成 / 切换 / 关闭 / 退出前同步 flush；重启恢复只载入每个已开标签最新约 300 行（`load_all_open_tabs_paged`），更早回合在时间线滚动到顶附近按页预取，并用 `MessageScrollerState::prepend` 锚定视口不跳动。
-- **中断收尾与故障隔离**：启动加载时把上次异常退出留下的 `Running` / `WaitingUser` / `Stopping` 回合统一标为 `Interrupted` 并记一条系统提示，不卡死在运行态；同时后台扫描并清理已不存在会话遗留的 `refs/mini-term/checkpoints/<session_id>/*` 孤儿引用；库损坏时挪成 `.corrupt` 并重建空库，不阻断主界面启动。
-- **Git Checkpoint 安全约束（P0-6）**：快照基于纯内存 index 构造孤立 commit 对象写入 `refs/mini-term/checkpoints/<session_id>/turn-<seq>`，不改写用户 `.git/index` 与工作区；跳过 `> 16 MiB` 大文件并记录在 `TurnDiffRef::GitCheckpoint::skipped_large_files` 中，每会话最多保留 30 个回合 ref；执行「回到此处」文件回滚时先检查同仓库是否存在其它运行中会话（有则拒绝），回滚强制 `update_index(false)` 保护暂存区、跳过大文件、只动该范围内编辑工具触及路径，并在完成后脱离旧底层 CLI 进程重置 `cli_session_id`。
+- **四表结构**：`agent_threads`（会话元数据与状态，v5 加 `pending_rewind`）、`agent_turns`（回合元数据与 checkpoint 引用，v5 加 `cli_anchor`）、`agent_items`（条目级增量行，按 `(thread_id, turn_seq, item_idx)` 主键写单条，流式输出不再整轮重写 JSON）、`agent_drafts`（每会话输入框草稿文本、行内 pill、附件与引用）。
+- **合并写入与分页**：高频 delta 经 `AgentPersistWriter` 在后台单写者线程上按 300ms 窗口合并落盘，会话完成 / 切换 / 关闭 / 退出前同步 flush；重启恢复只载入每个已开标签最新约 300 行（`load_all_open_tabs_paged`），更早回合在时间线滚动到顶附近按页预取，并用 `MessageScrollerState::prepend` 锚定视口不跳动。⚠️ **内存里只有尾部一页时，整轮替换绝不能删库里没载入的老回合**：`ThreadWritePatch` 的 `TurnsReplace { from_seq }` 只删 `seq >= from_seq`（`has_older_turns` 时取已载入的第一回合），驱动回放的历史（`HistoryLoaded`）在有未载入老回合时一律不采纳（`reducer::should_adopt_driver_history`）。
+- **中断收尾与故障隔离**：启动加载时把上次异常退出留下的 `InProgress` 回合统一标为 `Interrupted`、未完成工具标 `Failed`，并记一条带「继续」动作的系统提示，不卡死在运行态；同时后台扫描并清理**本实例命名空间下**已不存在会话遗留的 checkpoint 孤儿引用；库损坏时挪成 `.corrupt` 并重建空库，不阻断主界面启动。
+- **Git Checkpoint 安全约束（P0-6）**：每回合前后各拍一张快照，基于纯内存 index 构造孤立 commit 对象写入 `refs/miniterm/checkpoints/<实例命名空间>/<会话>/turn-<seq>-{before,after}`，不改写用户 `.git/index` 与工作区；跳过 `> 16 MiB` 大文件并记录在 `TurnDiffRef::GitCheckpoint::skipped_large_files` 中，每会话最多保留 30 个回合 ref。**实例命名空间**（`CheckpointNamespace`）= 规范化数据目录的 FNV-1a 64 位哈希：dev 隔离实例与装机版对同一仓库各扫各的，孤儿清扫不会删对方的 ref（早期无命名空间的旧 ref 不认领也不清扫）。执行「回到此处」文件回滚时先检查同仓库是否存在其它运行中会话（有则拒绝），回滚强制 `update_index(false)` 保护暂存区、跳过大文件；**回滚范围逐回合取**：该回合有编辑工具触及的路径就只动这些，没有（Bash 改的文件）才退到该回合 before/after 快照之间实际变化的路径——不会把回合结束后用户自己改的文件一起回滚。
+- **「回到此处」续接上下文**：截断后会话不会丢掉 agent 上下文，而是记一条持久化意图 `PendingRewind`（存在 `agent_threads.pending_rewind`，重启后仍在），下次连接时兑现：Codex 用 `thread/fork` 的 `lastTurnId`（保留的最后一回合 id）分叉，Claude 用 `--resume <id> --fork-session --resume-session-at <assistant uuid>`（锚点是 stream-json 主线 `assistant` 消息的 `uuid`，回合结束时由 `DriverEvent::TurnAnchor` 落到 `agent_turns.cli_anchor`），agy 与拿不到锚点的回合（旧数据、乐观回合）只能开新上下文（`Fresh`）——这时 toast 明确告诉用户 agent 不再记得保留的对话；分叉失败也退到新上下文并在时间线里留一条提示。意图在采纳一个**不同的** CLI 会话 id 时才清掉（`reducer::adopt_cli_session_id`）。截断进未载入范围时先从库里回填一页，回合序号不会从 1 重新数。
+- **其它运行期约束**：Codex Plan 模式每回合在 `turn/start` 带 `sandboxPolicy: readOnly`（中途切到 Plan 也生效，切回来恢复线程自己的写策略，`codex::codex_turn_sandbox_policy`）；关闭仍在运行 / 等确认的标签会先打断该回合（限时 3s）再脱离驱动，再清掉该会话的 checkpoint ref；GUI 里的回滚、「回到此处」与回合 diff 都在 background executor 上跑 git，不占 GPUI 主线程。
 
 ### 会话记录扫描范围（设置 →「会话记录」）
 
