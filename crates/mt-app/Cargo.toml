@@ -235,6 +235,10 @@ windows = { version = "0.62", features = [
     # Shell_NotifyIconW / NOTIFYICONDATAW —— 系统托盘图标的唯一入口;
     # SetWindowSubclass 拦 WebView 转来的键盘菜单(见 native_view.rs)。
     "Win32_UI_Shell",
+    # 任务栏点击定位要知道「点之前窗口是不是本来就在最前面」:SetWinEventHook 监听
+    # EVENT_SYSTEM_FOREGROUND(见 taskbar_badge.rs)。依赖树里的 windows 0.62 已经开着这一项,
+    # 不多编东西。
+    "Win32_UI_Accessibility",
     # 搜索结果单/双击判定:GetDoubleClickTime 读取系统双击间隔。
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

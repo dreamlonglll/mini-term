@@ -677,6 +677,18 @@ impl AppStore {
         crate::notify::pick_attention_target(self.pane_refs(only_project), self.done.order())
     }
 
+    /// 任务栏角标此刻代表的那个 pane(待确认/异常 > 未读完成),点任务栏图标时跳它。
+    ///
+    /// 与 [`Self::next_attention_target`] 不同,处理中与已读完成**不兜底**:角标转圈
+    /// 或不亮时点任务栏图标只把窗口带到前台。done 判据取 [`DoneScope::Unread`],
+    /// 与角标计数同源 —— 所以必须在窗口聚焦**之前**算好(聚焦即清未读),见
+    /// `taskbar_badge` 模块注释里的「点击快照」。
+    pub fn taskbar_badge_target(&self) -> Option<(String, String)> {
+        crate::notify::pick_badge_target(self.pane_refs(None), self.done.order(), |id| {
+            self.done.is_unread(id)
+        })
+    }
+
     /// 按 `session_id` 跨**全部项目**找「在跑」的 pane。对应
     /// `src/utils/sessionJump.ts::findLiveSessionPane`。
     ///

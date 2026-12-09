@@ -19,7 +19,9 @@ use crate::i18n::{t, tr};
 use crate::project_list::ProjectList;
 use crate::session_panel::SessionPanel;
 use crate::store::{AppStore, DoneScope, StoreEvent};
-use crate::taskbar_badge::{TaskbarBadgeController, TaskbarBadgeEvent};
+use crate::taskbar_badge::{
+    TaskbarBadge, TaskbarBadgeController, TaskbarBadgeEvent, TaskbarJumpTarget,
+};
 use crate::terminal_area::TerminalArea;
 use crate::title_bar::TitleBar;
 use crate::tray::{Tray, TrayEvent};
@@ -565,7 +567,8 @@ impl Workspace {
             }
         });
 
-        // Windows 任务栏图标角标 + 左键点击定位(与系统托盘左键同逻辑)。
+        // Windows 任务栏图标角标 + 左键点击定位(只在角标待确认 / 已完成、窗口从后台被唤起时跳,
+        // 判据见 `taskbar_badge` 模块注释)。
         let (taskbar_badge, mut taskbar_events) = TaskbarBadgeController::start(window);
         let taskbar_pump = cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = taskbar_events.next().await {
@@ -759,8 +762,11 @@ impl Workspace {
     ///
     /// done 判据取 [`DoneScope::Unread`] —— 与标题栏胶囊的 `All` **有意不同**:
     /// 托盘绿灯与任务栏绿标都是「有你还没看过的回答」,窗口一聚焦就该灭;标题栏那颗灯不看焦点。
+    ///
+    /// 任务栏角标连同它代表的 pane 一起推下去:点任务栏图标时窗口一聚焦未读就清,
+    /// 跳转目标只能趁现在算好(见 `taskbar_badge` 模块注释「点击快照」)。
     fn sync_tray(&mut self, cx: &mut App) {
-        let (snapshot, badge) = {
+        let (snapshot, badge, target) = {
             let store = self.store.read(cx);
             let config = store.config();
             let projects = store.ai_projects(DoneScope::Unread);
@@ -771,13 +777,23 @@ impl Workspace {
                 config.tray_max_projects.unwrap_or(5) as usize,
             );
             let badge = taskbar_badge::badge_from_projects(&projects);
-            (snapshot, badge)
+            // 只有黄叹号 / 绿对勾点下去才跳,其余档位不必算目标
+            let target = matches!(badge, TaskbarBadge::Attention | TaskbarBadge::Done)
+                .then(|| store.taskbar_badge_target())
+                .flatten()
+                .map(|(project_id, pane_id)| TaskbarJumpTarget {
+                    project_id,
+                    pane_id,
+                });
+            (snapshot, badge, target)
         };
         self.tray.push(snapshot);
-        self.taskbar_badge.push(badge);
+        self.taskbar_badge.push(badge, target);
     }
 
-    /// 任务栏图标左键从后台唤起窗口时的点击定位（与系统托盘左键同一逻辑）。
+    /// 点任务栏图标把窗口从后台唤起、且那一刻角标是待确认 / 已完成:跳到角标代表的 pane。
+    /// 该不该跳在子类化回调里按点击那一刻判过了(见 `taskbar_badge` 模块注释),
+    /// 这里只剩 `trayClickFocus` 这道开关。
     fn on_taskbar_badge_event(
         &mut self,
         event: TaskbarBadgeEvent,
@@ -785,7 +801,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TaskbarBadgeEvent::Clicked => {
+            TaskbarBadgeEvent::Jump(target) => {
                 if !self
                     .store
                     .read(cx)
@@ -795,9 +811,44 @@ impl Workspace {
                 {
                     return;
                 }
-                self.focus_attention_target(None, window, cx);
+                self.jump_to_taskbar_target(&target, window, cx);
             }
         }
+    }
+
+    /// 跳到任务栏角标在点击那一刻代表的 pane。点下去到这里之间那个 pane 可能已经关了 ——
+    /// 项目还在就把项目切过去,不让这一下没反应。
+    fn jump_to_taskbar_target(
+        &mut self,
+        target: &TaskbarJumpTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (pane_alive, project_alive) = {
+            let store = self.store.read(cx);
+            (
+                store
+                    .project_state(&target.project_id)
+                    .and_then(|state| state.panel_id_of_pane(&target.pane_id))
+                    .is_some(),
+                store.project(&target.project_id).is_some(),
+            )
+        };
+        if pane_alive {
+            self.store.update(cx, |store, cx| {
+                store.jump_to_pane(&target.project_id, &target.pane_id, window, cx);
+            });
+            self.workbench_area
+                .update(cx, |area, cx| area.activate_terminal(window, cx));
+        } else if project_alive {
+            self.store.update(cx, |store, cx| {
+                store.set_active_project(&target.project_id, cx)
+            });
+        } else {
+            return;
+        }
+        // 跳过去的项目在「项目」块里也得看得见(折叠组里 / 可视区外)
+        project_list::reveal(&target.project_id, cx);
     }
 
     /// 托盘上的一次交互。
