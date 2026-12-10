@@ -36,11 +36,11 @@ use gpui_component::input::{
 };
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
-    AgentThreadState, ApprovalDecision,
+    AgentThreadState,
     BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
-    ComposerTriggerKind, DraftInlineToken, InlinePillKind, InteractionReply, KeyedRow,
+    ComposerTriggerKind, DraftInlineToken, InlinePillKind, KeyedRow,
     LARGE_PASTE_THRESHOLD_BYTES, MessageAttachment, NoticeAction, PendingInteraction,
-    PermissionMode, PlanStep, PlanStepStatus, QueuedEditOutcome, ReplyQuote, RowDiff,
+    PermissionMode, PlanStep, QueuedEditOutcome, ReplyQuote, RowDiff,
     SkillSourceKind, SlashMenuItem, TimelineItem, TurnStatus, append_draft_text,
     count_missing_images, decode_pill_token_id, detect_composer_trigger, diff_keyed_rows,
     encode_pill_token_id, extend_replacement_range_for_trailing_space,
@@ -79,6 +79,7 @@ mod new_dialog;
 mod scroller;
 mod theme;
 mod timeline;
+mod tool_words;
 
 pub use composer::COMPOSER_CONTEXT;
 pub(crate) use icons::ICON_SPARKLE;
@@ -103,17 +104,16 @@ impl EventEmitter<AgentViewEvent> for AgentSessionView {}
 use code_block::SessionCodeFeedback;
 use diff_view::DiffStateCache;
 use icons::{
-    ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN,
-    ICON_CHEVRON_RIGHT, ICON_CLIPBOARD, ICON_CLOSE, ICON_COPY, ICON_MESSAGE_SQUARE, ICON_MINUS,
-    ICON_PLAN, ICON_PLUS, ICON_REPLY, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS,
-    ICON_TERMINAL, icon,
+    ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
+    ICON_CLOSE, ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PLUS,
+    ICON_REPLY, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
 };
 use scroller::ChatScrollerState;
-use interaction::{InteractionCardState, question_auto_advance_delay};
+use interaction::InteractionCardState;
 use theme::{ChatTokens, ChatTypography};
 use timeline::{
     ProjectOptions, TimelineRow, WorkLogEntry, find_matching_rows, project_rows_with_options,
-    render_plan_step_row, render_row, session_markdown_style,
+    render_row, render_task_row, session_markdown_style,
 };
 
 /// 历史分页加载指示器延迟出现时长（§5.1：200ms 防闪屏）。
@@ -446,30 +446,6 @@ impl AgentSessionView {
                 },
             ),
         );
-        subs.push(cx.subscribe_in(
-            &interaction_card.reason_input,
-            window,
-            |this, _, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::Focus => {
-                    this.interaction_card.yielded_to_draft = false;
-                    cx.emit(AgentViewEvent::Focused);
-                }
-                _ => {}
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &interaction_card.question_input,
-            window,
-            |this, _, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::Focus => {
-                    this.interaction_card.yielded_to_draft = false;
-                    cx.emit(AgentViewEvent::Focused);
-                }
-                _ => {}
-            },
-        ));
 
         let mut view = Self {
             id,
@@ -669,6 +645,12 @@ impl AgentSessionView {
             || self
                 .interaction_card
                 .question_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            || self
+                .interaction_card
+                .question_secret_input
                 .read(cx)
                 .focus_handle(cx)
                 .contains_focused(window, cx)
@@ -1262,625 +1244,6 @@ impl AgentSessionView {
             }
         });
         cx.notify();
-    }
-
-    /// 带回执的交互卡提交（§5.4）：提交中禁用所有按钮防重复点击；
-    /// 失败时若带有拒绝/规划反馈理由文本，自动退回主输入框草稿防丢字。
-    pub(super) fn submit_interaction_reply(
-        &mut self,
-        tag: &str,
-        reply: InteractionReply,
-        fallback_reason_draft: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.interaction_card.submitting_choice.is_some() {
-            return;
-        }
-        self.interaction_card.submitting_choice = Some(tag.to_string());
-        self.interaction_card.auto_advance_task = None;
-        let q_rid = match &reply {
-            InteractionReply::QuestionAnswers { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        };
-        let mgr = self.store.read(cx).agent_manager();
-        let ack_rx = mgr.reply_interaction_with_ack(&self.id, reply);
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let outcome = ack_rx
-                .await
-                .unwrap_or_else(|_| Err("interaction reply channel closed".into()));
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.interaction_card.submitting_choice = None;
-                match outcome {
-                    Ok(()) => {
-                        if let Some(rid) = q_rid {
-                            this.question_drafts.remove(&rid);
-                        }
-                        this.interaction_card.reason_input.update(cx, |inp, cx| {
-                            inp.set_value(String::new(), window, cx);
-                        });
-                        this.interaction_card.question_input.update(cx, |inp, cx| {
-                            inp.set_value(String::new(), window, cx);
-                        });
-                        this.refresh_rows_now(cx);
-                    }
-                    Err(err) => {
-                        if let Some(reason) = fallback_reason_draft
-                            && !reason.trim().is_empty()
-                        {
-                            this.interaction_card.reason_input.update(cx, |inp, cx| {
-                                inp.set_value(String::new(), window, cx);
-                            });
-                            let cur_draft = this.composer_input.read(cx).value().to_string();
-                            let merged = if cur_draft.trim().is_empty() {
-                                reason
-                            } else {
-                                format!("{cur_draft}\n{reason}")
-                            };
-                            this.composer_input.update(cx, |inp, cx| {
-                                inp.set_value(merged, window, cx);
-                            });
-                            this.focus_composer(window, cx);
-                        }
-                        if let Some(st) = this.snapshot(cx) {
-                            toast::push_message(
-                                ToastKind::Error,
-                                st.project_id,
-                                st.title,
-                                err,
-                                cx,
-                            );
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn toggle_question_option(
-        &mut self,
-        request_id: &str,
-        question_key: &str,
-        option_label: &str,
-        multi_select: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let entry = self
-            .question_drafts
-            .entry(request_id.to_string())
-            .or_default();
-        if multi_select {
-            let mut parts: Vec<String> = entry
-                .get(question_key)
-                .map(|s| {
-                    s.split(", ")
-                        .filter(|p| !p.is_empty())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(pos) = parts.iter().position(|p| p == option_label) {
-                parts.remove(pos);
-            } else {
-                parts.push(option_label.to_string());
-            }
-            entry.insert(question_key.to_string(), parts.join(", "));
-        } else {
-            entry.insert(question_key.to_string(), option_label.to_string());
-        }
-        cx.notify();
-    }
-
-    /// 提问卡选中一个选项：单选且非末题时 200ms 后自动跳到下一题（§5.4）；多选只切换不自动跳。
-    pub(super) fn select_question_option_and_maybe_advance(
-        &mut self,
-        request_id: &str,
-        question_key: &str,
-        option_label: &str,
-        multi_select: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.interaction_card.auto_advance_task = None;
-        self.toggle_question_option(request_id, question_key, option_label, multi_select, cx);
-        if !multi_select {
-            self.interaction_card.question_input.update(cx, |inp, cx| {
-                inp.set_value(String::new(), window, cx);
-            });
-            let total_q = self
-                .snapshot(cx)
-                .and_then(|st| match st.pending_interactions.first() {
-                    Some(PendingInteraction::UserQuestion { questions, .. }) => {
-                        Some(questions.len())
-                    }
-                    _ => None,
-                })
-                .unwrap_or(1);
-            if self.interaction_card.question_step + 1 < total_q {
-                let target_step = self.interaction_card.question_step;
-                self.interaction_card.auto_advance_task =
-                    Some(cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor()
-                            .timer(question_auto_advance_delay())
-                            .await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.interaction_card.auto_advance_task = None;
-                            if this.interaction_card.question_step == target_step {
-                                this.navigate_question_step(1, window, cx);
-                            }
-                        });
-                    }));
-            }
-        }
-    }
-
-    /// 把当前题的自由输入栏非空文本落入 `question_drafts`。
-    pub(super) fn commit_current_question_freeform(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let freeform = self
-            .interaction_card
-            .question_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if freeform.is_empty() {
-            return;
-        }
-        let Some((rid, qkey)) = self.snapshot(cx).and_then(|st| {
-            match st.pending_interactions.first() {
-                Some(PendingInteraction::UserQuestion {
-                    request_id,
-                    questions,
-                    ..
-                }) => {
-                    let step = self
-                        .interaction_card
-                        .question_step
-                        .min(questions.len().saturating_sub(1));
-                    questions
-                        .get(step)
-                        .map(|q| (request_id.clone(), q.key.clone()))
-                }
-                _ => None,
-            }
-        }) else {
-            return;
-        };
-        self.question_drafts
-            .entry(rid)
-            .or_default()
-            .insert(qkey, freeform);
-    }
-
-    /// 在多题提问卡间前进/后退一步，保留每题已选/手填草稿。
-    pub(super) fn navigate_question_step(
-        &mut self,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.interaction_card.auto_advance_task = None;
-        self.commit_current_question_freeform(window, cx);
-        let Some((rid, questions)) = self.snapshot(cx).and_then(|st| {
-            match st.pending_interactions.first() {
-                Some(PendingInteraction::UserQuestion {
-                    request_id,
-                    questions,
-                    ..
-                }) => Some((request_id.clone(), questions.clone())),
-                _ => None,
-            }
-        }) else {
-            return;
-        };
-        if questions.is_empty() {
-            return;
-        }
-        let max_idx = (questions.len() - 1) as isize;
-        let cur = self.interaction_card.question_step as isize;
-        let next = (cur + delta).clamp(0, max_idx) as usize;
-        self.interaction_card.question_step = next;
-        self.interaction_card.question_focus_row = 0;
-
-        // 若新题先前保存过自定义自由文本，回填进输入框；否则清空
-        let existing = self
-            .question_drafts
-            .get(&rid)
-            .and_then(|m| m.get(&questions[next].key))
-            .cloned()
-            .unwrap_or_default();
-        let is_preset = questions[next].options.iter().any(|o| o.label == existing)
-            || (questions[next].multi_select
-                && !existing.is_empty()
-                && existing
-                    .split(", ")
-                    .all(|p| questions[next].options.iter().any(|o| o.label == p)));
-        let next_input_val = if existing.is_empty() || is_preset {
-            String::new()
-        } else {
-            existing
-        };
-        self.interaction_card.question_input.update(cx, |inp, cx| {
-            inp.set_value(next_input_val, window, cx);
-        });
-        cx.notify();
-    }
-
-    pub(super) fn submit_question_answers_with_ack(
-        &mut self,
-        request_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.commit_current_question_freeform(window, cx);
-        let answers = self
-            .question_drafts
-            .get(request_id)
-            .cloned()
-            .unwrap_or_default();
-        if answers.is_empty() {
-            return;
-        }
-        self.submit_interaction_reply(
-            "submit_answers",
-            InteractionReply::QuestionAnswers {
-                request_id: request_id.to_string(),
-                answers,
-            },
-            None,
-            window,
-            cx,
-        );
-    }
-
-    /// 交互卡键盘导航与快捷操作（§5.4）：
-    /// - 严格忽略按键自动重复（`event.is_held`），防长按连点误批；
-    /// - 审批/计划卡：←→/Tab 移按钮焦点，Enter 执行，直接打字自动进入底部理由框，理由框内 Esc 清空、Enter 拒绝并发送；
-    /// - 提问卡：←→ 切题，↑↓ 在选项与自由输入间循环，数字键 1–9 选选项，Enter 确认/提交。
-    pub(super) fn handle_interaction_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.is_held || self.interaction_card.submitting_choice.is_some() {
-            return;
-        }
-        let Some(first) = self
-            .snapshot(cx)
-            .and_then(|st| st.pending_interactions.into_iter().next())
-        else {
-            return;
-        };
-        let ks = &event.keystroke;
-        let reason_focused = self
-            .interaction_card
-            .reason_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let q_input_focused = self
-            .interaction_card
-            .question_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-
-        match first {
-            PendingInteraction::ToolApproval { request_id, .. } => {
-                if reason_focused {
-                    if ks.key.as_str() == "escape" {
-                        self.interaction_card.reason_input.update(cx, |inp, cx| {
-                            inp.set_value(String::new(), window, cx);
-                        });
-                        self.interaction_card.card_focus.focus(window, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else if ks.key.as_str() == "enter" && !ks.modifiers.shift {
-                        let reason = self
-                            .interaction_card
-                            .reason_input
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .to_string();
-                        if !reason.is_empty() {
-                            cx.stop_propagation();
-                            self.submit_interaction_reply(
-                                "deny_send",
-                                InteractionReply::Approval {
-                                    request_id,
-                                    decision: ApprovalDecision::Deny {
-                                        reason: Some(reason.clone()),
-                                    },
-                                },
-                                Some(reason),
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                    return;
-                }
-                // 顶替了写到一半的草稿：卡片拿着焦点但默认按钮不响应 Enter，
-                // 其它键（方向键 / Tab / 打字）照常进卡片并解除让位（orca mid-draft 口径）
-                if self.interaction_card.yielded_to_draft {
-                    if ks.key.as_str() == "enter" {
-                        return;
-                    }
-                    self.interaction_card.yielded_to_draft = false;
-                }
-                match ks.key.as_str() {
-                    "left" => {
-                        self.interaction_card.focused_btn_idx =
-                            (self.interaction_card.focused_btn_idx + 2) % 3;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "right" | "tab" => {
-                        self.interaction_card.focused_btn_idx =
-                            (self.interaction_card.focused_btn_idx + 1) % 3;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "enter" => {
-                        let (tag, decision) = match self.interaction_card.focused_btn_idx {
-                            1 => ("allow_session", ApprovalDecision::AllowForSession),
-                            2 => ("deny", ApprovalDecision::Deny { reason: None }),
-                            _ => ("allow_once", ApprovalDecision::AllowOnce),
-                        };
-                        cx.stop_propagation();
-                        self.submit_interaction_reply(
-                            tag,
-                            InteractionReply::Approval {
-                                request_id,
-                                decision,
-                            },
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                    "escape" => {
-                        self.interaction_card.collapsed = true;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    _ => {
-                        // 焦点在卡上直接敲可打印字符 → 自动聚焦理由框并写入该字符
-                        if let Some(ch) = printable_typing_char(ks) {
-                            self.interaction_card.reason_input.update(cx, |inp, cx| {
-                                let cur = inp.value().to_string();
-                                inp.set_value(format!("{cur}{ch}"), window, cx);
-                                inp.focus_handle(cx).focus(window, cx);
-                            });
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }
-                }
-            }
-            PendingInteraction::PlanApproval { request_id, .. } => {
-                if reason_focused {
-                    if ks.key.as_str() == "escape" {
-                        self.interaction_card.reason_input.update(cx, |inp, cx| {
-                            inp.set_value(String::new(), window, cx);
-                        });
-                        self.interaction_card.card_focus.focus(window, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else if ks.key.as_str() == "enter" && !ks.modifiers.shift {
-                        let reason = self
-                            .interaction_card
-                            .reason_input
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .to_string();
-                        if !reason.is_empty() {
-                            cx.stop_propagation();
-                            self.submit_interaction_reply(
-                                "keep_send",
-                                InteractionReply::Approval {
-                                    request_id,
-                                    decision: ApprovalDecision::Deny {
-                                        reason: Some(reason.clone()),
-                                    },
-                                },
-                                Some(reason),
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                    return;
-                }
-                // 顶替了写到一半的草稿：卡片拿着焦点但默认按钮不响应 Enter，
-                // 其它键（方向键 / Tab / 打字）照常进卡片并解除让位（orca mid-draft 口径）
-                if self.interaction_card.yielded_to_draft {
-                    if ks.key.as_str() == "enter" {
-                        return;
-                    }
-                    self.interaction_card.yielded_to_draft = false;
-                }
-                match ks.key.as_str() {
-                    "left" | "right" | "tab" => {
-                        self.interaction_card.focused_btn_idx =
-                            (self.interaction_card.focused_btn_idx + 1) % 2;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "enter" => {
-                        let (tag, decision) = if self.interaction_card.focused_btn_idx == 1 {
-                            ("keep_plan", ApprovalDecision::Deny { reason: None })
-                        } else {
-                            ("approve_plan", ApprovalDecision::AllowOnce)
-                        };
-                        cx.stop_propagation();
-                        self.submit_interaction_reply(
-                            tag,
-                            InteractionReply::Approval {
-                                request_id,
-                                decision,
-                            },
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                    "escape" => {
-                        self.interaction_card.collapsed = true;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    _ => {
-                        if let Some(ch) = printable_typing_char(ks) {
-                            self.interaction_card.reason_input.update(cx, |inp, cx| {
-                                let cur = inp.value().to_string();
-                                inp.set_value(format!("{cur}{ch}"), window, cx);
-                                inp.focus_handle(cx).focus(window, cx);
-                            });
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }
-                }
-            }
-            PendingInteraction::UserQuestion {
-                request_id,
-                questions,
-                ..
-            } => {
-                let total_q = questions.len().max(1);
-                let step = self.interaction_card.question_step.min(total_q - 1);
-                let Some(q) = questions.get(step) else {
-                    return;
-                };
-                if q_input_focused {
-                    match ks.key.as_str() {
-                        "escape" => {
-                            self.interaction_card.card_focus.focus(window, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                        "up" => {
-                            self.interaction_card.question_focus_row =
-                                q.options.len().saturating_sub(1);
-                            self.interaction_card.card_focus.focus(window, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                        "enter" if !ks.modifiers.shift => {
-                            self.commit_current_question_freeform(window, cx);
-                            cx.stop_propagation();
-                            if step + 1 < total_q {
-                                self.navigate_question_step(1, window, cx);
-                            } else {
-                                self.submit_question_answers_with_ack(&request_id, window, cx);
-                            }
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-                // 顶替了写到一半的草稿：卡片拿着焦点但默认按钮不响应 Enter，
-                // 其它键（方向键 / Tab / 打字）照常进卡片并解除让位（orca mid-draft 口径）
-                if self.interaction_card.yielded_to_draft {
-                    if ks.key.as_str() == "enter" {
-                        return;
-                    }
-                    self.interaction_card.yielded_to_draft = false;
-                }
-                let row_count = q.options.len() + 1; // 选项瓦片 + 自由输入栏
-                match ks.key.as_str() {
-                    "left" => {
-                        self.navigate_question_step(-1, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "right" => {
-                        self.navigate_question_step(1, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "up" => {
-                        self.interaction_card.question_focus_row =
-                            if self.interaction_card.question_focus_row == 0 {
-                                row_count - 1
-                            } else {
-                                self.interaction_card.question_focus_row - 1
-                            };
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "down" => {
-                        self.interaction_card.question_focus_row =
-                            (self.interaction_card.question_focus_row + 1) % row_count;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "enter" => {
-                        let row = self.interaction_card.question_focus_row;
-                        cx.stop_propagation();
-                        if row < q.options.len() {
-                            let label = q.options[row].label.clone();
-                            let already_selected = self
-                                .question_drafts
-                                .get(&request_id)
-                                .and_then(|d| d.get(&q.key))
-                                .is_some_and(|v| v == &label);
-                            if already_selected && step + 1 >= total_q {
-                                self.submit_question_answers_with_ack(&request_id, window, cx);
-                            } else {
-                                self.select_question_option_and_maybe_advance(
-                                    &request_id,
-                                    &q.key,
-                                    &label,
-                                    q.multi_select,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        } else {
-                            self.interaction_card
-                                .question_input
-                                .read(cx)
-                                .focus_handle(cx)
-                                .focus(window, cx);
-                        }
-                    }
-                    "escape" => {
-                        self.interaction_card.collapsed = true;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    key if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
-                        if let Ok(digit) = key.parse::<usize>()
-                            && (1..=9).contains(&digit)
-                            && let Some(opt) = q.options.get(digit - 1)
-                        {
-                            self.interaction_card.question_focus_row = digit - 1;
-                            self.select_question_option_and_maybe_advance(
-                                &request_id,
-                                &q.key,
-                                &opt.label,
-                                q.multi_select,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
     }
 
     fn collect_current_draft(&self, cx: &App) -> ComposerDraft {
@@ -3005,16 +2368,10 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 有待处理交互时卡片顶替了输入框：主输入落在卡片的答题框 / 理由框，否则是输入框。
+    /// 有待处理交互时卡片顶替了输入框：主输入落在卡片上（提问卡当前题的手填框 / 卡片本身），否则是输入框。
     fn focus_primary_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.pending_card_kind(cx) {
-            Some(true) => self
-                .interaction_card
-                .question_input
-                .read(cx)
-                .focus_handle(cx)
-                .focus(window, cx),
-            Some(false) => self.interaction_card.card_focus.focus(window, cx),
+            Some(_) => self.focus_interaction_input(window, cx),
             None => self.focus_composer(window, cx),
         }
     }
@@ -3028,31 +2385,19 @@ impl AgentSessionView {
     }
 
     /// 打字转入输入框：替换选区写进去并聚焦（orca `insertTypedText`）。卡片顶替输入框时写进
-    /// 卡片自己的输入：提问卡的自由作答框、审批卡的理由框。
+    /// 卡片自己的输入：提问卡当前题的手填框、审批卡的页脚回复框（见 `type_into_interaction_card`）。
     fn redirect_typed_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let target = match self.pending_card_kind(cx) {
-            Some(true) => Some(self.interaction_card.question_input.clone()),
-            Some(false) => Some(self.interaction_card.reason_input.clone()),
-            None => None,
-        };
-        match target {
-            Some(input) => {
-                self.interaction_card.yielded_to_draft = false;
-                input.update(cx, |inp, cx| {
-                    inp.replace(text.to_string(), window, cx);
-                    inp.focus_handle(cx).focus(window, cx);
-                });
-            }
-            None => {
-                self.dismiss_new_divider(cx);
-                self.composer_input.update(cx, |inp, cx| {
-                    inp.replace(text.to_string(), window, cx);
-                });
-                self.focus_composer(window, cx);
-                self.refresh_completion(window, cx);
-                self.schedule_draft_save(cx);
-            }
+        if let Some(is_question) = self.pending_card_kind(cx) {
+            self.type_into_interaction_card(text, is_question, window, cx);
+            return;
         }
+        self.dismiss_new_divider(cx);
+        self.composer_input.update(cx, |inp, cx| {
+            inp.replace(text.to_string(), window, cx);
+        });
+        self.focus_composer(window, cx);
+        self.refresh_completion(window, cx);
+        self.schedule_draft_save(cx);
         cx.notify();
     }
 
@@ -3483,6 +2828,14 @@ impl AgentSessionView {
             NoticeAction::Continue => {
                 let mgr = self.store.read(cx).agent_manager();
                 let route = mgr.continue_interrupted_turn(&self.id);
+                // orca `NativeChatInterruptedContinue`：没送出去就明确告诉用户
+                if matches!(route, SubmissionRoute::Dropped) {
+                    self.toast(
+                        ToastKind::Error,
+                        t("agentSession", "interruptedContinueFailed").to_string(),
+                        cx,
+                    );
+                }
                 self.refresh_rows_now(cx);
                 self.follow_own_send(route, cx);
             }
@@ -4402,11 +3755,7 @@ impl AgentSessionView {
             match row {
                 TimelineRow::WorkLog { key, entries, .. } if self.expanded_items.contains(key) => {
                     for entry in entries {
-                        if let WorkLogEntry::Tool {
-                            id,
-                            file_diff: Some(diff),
-                            ..
-                        } = entry
+                        if let WorkLogEntry::EditDiff { id, diff, .. } = entry
                             && self.expanded_items.contains(id)
                         {
                             let cache_key = format!("tool-diff:{id}");
@@ -4424,15 +3773,28 @@ impl AgentSessionView {
                         }
                     }
                 }
-                TimelineRow::TurnDiffSummary { seq, aggregate, .. } => {
+                // 回合汇总卡：文件行展开后逐次编辑各一张 diff 行（默认展开，集合里记的是收起）；
+                // 设置里隐藏了汇总卡就不预建
+                TimelineRow::TurnDiffSummary { seq, aggregate, .. }
+                    if self.store.read(cx).chat_show_turn_diffs() =>
+                {
                     for (fidx, file) in aggregate.files.iter().enumerate() {
-                        let expand_key = format!("turn-diff-file:{seq}:{fidx}");
-                        if self.expanded_items.contains(&expand_key) {
-                            live_keys.insert(expand_key.clone());
+                        let open_key = diff_view::turn_diff_file_open_key(*seq, fidx);
+                        if !self.expanded_items.contains(&open_key) {
+                            continue;
+                        }
+                        let edits = mt_app_core::agent_session::turn_diff_file_edits(file);
+                        for (eidx, edit) in edits.iter().enumerate() {
+                            let closed_key = diff_view::turn_diff_edit_closed_key(*seq, fidx, eidx);
+                            if self.expanded_items.contains(&closed_key) {
+                                continue;
+                            }
+                            let cache_key = diff_view::turn_diff_edit_cache_key(*seq, fidx, eidx);
+                            live_keys.insert(cache_key.clone());
                             if let Some(entry_val) =
-                                self.diff_cache.ensure(&expand_key, &file.patch, cx)
+                                self.diff_cache.ensure(&cache_key, &edit.patch, cx)
                             {
-                                out.insert(expand_key, entry_val);
+                                out.insert(cache_key, entry_val);
                             }
                         }
                     }
@@ -4452,35 +3814,26 @@ impl AgentSessionView {
         typo: ChatTypography,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        // 寻找最近一个包含非空任务清单的条目；若已全部完成且回合结束则不再常驻占高
-        let latest_turn = state.turns.last()?;
-        let steps: &[PlanStep] = latest_turn.items.iter().rev().find_map(|it| match it {
-            TimelineItem::Plan { steps, .. } if !steps.is_empty() => Some(steps.as_slice()),
-            _ => None,
+        // orca `nativeChatDockedTaskList`：只要最新一版任务清单非空就一直显示（跨回合），默认收起
+        let steps: &[PlanStep] = state.turns.iter().rev().find_map(|turn| {
+            turn.items.iter().rev().find_map(|it| match it {
+                TimelineItem::Plan { steps, .. } => Some(steps.as_slice()),
+                _ => None,
+            })
         })?;
-        let done = steps
-            .iter()
-            .filter(|s| s.status == PlanStepStatus::Completed)
-            .count();
-        let all_finished = steps.iter().all(|s| {
-            matches!(
-                s.status,
-                PlanStepStatus::Completed | PlanStepStatus::Cancelled
-            )
-        });
-        if all_finished && latest_turn.status != TurnStatus::InProgress {
+        if steps.is_empty() {
             return None;
         }
-        let active_step_label = steps
-            .iter()
-            .find(|s| s.status == PlanStepStatus::InProgress)
-            .map(|s| s.label.clone());
+        let done = mt_app_core::agent_session::completed_plan_steps(steps);
+        let faint = tokens.text_subtle;
+        let open = self.plan_dock_expanded;
 
+        // orca composer 版任务清单：`rounded-md border bg-muted/30`，触发行 12/8px、xs 弱色
         let mut card = div()
             .w_full()
-            .rounded(px(10.0))
+            .rounded(px(6.0))
             .overflow_hidden()
-            .bg(tokens.card_bg)
+            .bg(tokens.task_dock_bg)
             .border_1()
             .border_color(tokens.border_card)
             .flex()
@@ -4502,76 +3855,57 @@ impl AgentSessionView {
                         div()
                             .id("agent-plan-dock-header")
                             .w_full()
-                            .px(px(10.0))
-                            .py(px(6.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
                             .cursor_pointer()
-                            .hover(move |s| s.bg(tokens.hover_bg))
+                            .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_body))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .text_size(typo.xs_size())
+                            .text_color(faint)
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.plan_dock_expanded = !this.plan_dock_expanded;
                                 cx.notify();
                             }))
-                            .child(icon(ICON_PLAN, 12.5, tokens.accent))
+                            .child(icon(ICON_LIST_CHECKS, 16.0, faint))
                             .child(
                                 div()
-                                    .flex_none()
-                                    .text_color(tokens.text_strong)
-                                    .child(tr!(
-                                        "agentSession",
-                                        "tasksProgress",
-                                        done = done,
-                                        total = steps.len()
-                                    )),
+                                    .flex_1()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(t("agentSession", "taskListTitle")),
                             )
-                            .when_some(active_step_label, |el, lbl| {
-                                el.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(typo.xxs_size())
-                                        .text_color(tokens.text_muted)
-                                        .child(format!("· {lbl}")),
-                                )
-                            })
-                            .when(
-                                !steps
-                                    .iter()
-                                    .any(|s| s.status == PlanStepStatus::InProgress),
-                                |el| el.child(div().flex_1()),
-                            )
-                            .child(icon(
-                                if self.plan_dock_expanded {
-                                    ICON_CHEVRON_DOWN
-                                } else {
-                                    ICON_CHEVRON_RIGHT
-                                },
-                                11.5,
-                                tokens.text_muted,
-                            )),
+                            .child(div().flex_none().child(format!("{done}/{}", steps.len())))
+                            .child(
+                                icon(ICON_CHEVRON_RIGHT, 14.0, faint)
+                                    .rotation(if open { 0.25 } else { 0.0 }),
+                            ),
                     )
-                    .when(self.plan_dock_expanded, |el| {
+                    .when(open, |el| {
                         el.child(
                             div()
                                 .id("agent-plan-dock-scroll")
                                 .w_full()
                                 .max_h(px(160.0))
                                 .overflow_y_scroll()
-                                .border_t_1()
-                                .border_color(tokens.border_soft)
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .px(px(12.0))
+                                .pb(px(8.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.5))
-                                .children(
-                                    steps
-                                        .iter()
-                                        .map(|step| render_plan_step_row(step, tokens, typo)),
-                                ),
+                                .gap(px(4.0))
+                                .py(px(4.0))
+                                .text_size(typo.xs_size())
+                                .text_color(faint)
+                                .children(steps.iter().map(|step| {
+                                    render_task_row(
+                                        step.status,
+                                        step.label.clone(),
+                                        false,
+                                        faint,
+                                        tokens,
+                                    )
+                                })),
                         )
                     }),
                 ),
@@ -4872,18 +4206,17 @@ impl AgentSessionView {
             .hash(&mut h);
         state.pending_interactions.len().hash(&mut h);
         state.queued_prompts.len().hash(&mut h);
-        // 任务清单条：步数与回合是否结束（全部完成且回合结束时它会收起）
-        let latest_turn = state.turns.last();
-        latest_turn
-            .and_then(|turn| {
+        // 任务清单条：最新一版清单的步数（跨回合常驻，清单为空才收起，同 `render_plan_dock`）
+        state
+            .turns
+            .iter()
+            .rev()
+            .find_map(|turn| {
                 turn.items.iter().rev().find_map(|it| match it {
-                    TimelineItem::Plan { steps, .. } if !steps.is_empty() => Some(steps.len()),
+                    TimelineItem::Plan { steps, .. } => Some(steps.len()),
                     _ => None,
                 })
             })
-            .hash(&mut h);
-        latest_turn
-            .is_some_and(|turn| turn.status == TurnStatus::InProgress)
             .hash(&mut h);
         self.queued_collapsed.hash(&mut h);
         self.editing_queued.as_ref().map(|(id, _)| *id).hash(&mut h);
@@ -4894,6 +4227,10 @@ impl AgentSessionView {
         self.interaction_card.collapsed.hash(&mut h);
         self.interaction_card.details_expanded.hash(&mut h);
         self.interaction_card.question_step.hash(&mut h);
+        // 交互卡页脚回复框 / 手填框是自增高的多行框：行数变了卡片高度跟着变
+        let card = &self.interaction_card;
+        card.reason_input.read(cx).value().lines().count().hash(&mut h);
+        card.question_input.read(cx).value().lines().count().hash(&mut h);
         self.composer_input.read(cx).value().lines().count().hash(&mut h);
         h.finish()
     }
@@ -5028,19 +4365,7 @@ impl Render for AgentSessionView {
         );
         if self.card_was_shown && !card_shown {
             // 卡片离开、输入框回来：焦点原本在卡片（或面板）里就交还输入框
-            let card_had_focus = self.interaction_card.card_focus.is_focused(window)
-                || self
-                    .interaction_card
-                    .question_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-                || self
-                    .interaction_card
-                    .reason_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
+            let card_had_focus = self.interaction_card.has_focus(window, cx)
                 || self.focus_handle.is_focused(window)
                 || window.focused(cx).is_none();
             if card_had_focus {
@@ -6217,7 +5542,9 @@ mod tests {
                 options: vec![InteractiveQuestionOption {
                     label: "Yes (Recommended)".into(),
                     description: "Proceed".into(),
+                    preview: Some("let ok = true;".into()),
                 }],
+                ..Default::default()
             }],
         }];
 
@@ -6988,11 +6315,11 @@ mod tests {
         });
 
         let rows = view.read_with(&*vcx, |v, _| (*v.cached_rows).clone());
-        // 验证：存在带失败后缀的 WorkLog、子代理汇总行、回合 diff 汇总卡与带 prev_steps 的 PlanCard
+        // 验证：存在带失败计数的 WorkLog、子代理汇总行、回合 diff 汇总卡与带 prev_steps 的任务清单成员
         assert!(rows.iter().any(|r| matches!(
             r,
             TimelineRow::WorkLog {
-                failure_suffix: Some(_),
+                counts_text: Some(_),
                 ..
             }
         )));
@@ -7006,14 +6333,19 @@ mod tests {
             TimelineRow::TurnDiffSummary { aggregate, .. }
                 if aggregate.files.len() == 1 && aggregate.total_added == 2 && aggregate.total_removed == 1
         )));
-        assert!(rows.iter().any(|r| matches!(
-            r,
-            TimelineRow::PlanCard { prev_steps, .. } if !prev_steps.is_empty()
-        )));
-        // 验证 diff_cache 已为展开的编辑卡和回合文件行缓存好 DiffState
+        assert!(rows.iter().any(|r| match r {
+            TimelineRow::WorkLog { entries, .. } => entries.iter().any(|e| matches!(
+                e,
+                WorkLogEntry::TaskList { prev_steps, .. } if !prev_steps.is_empty()
+            )),
+            _ => false,
+        }));
+        // 验证 diff_cache 已为展开的编辑行和回合汇总文件行里的逐次编辑（默认展开）缓存好 DiffState
         let cache_hit = view.read_with(&*vcx, |v, _| {
             v.diff_cache.get("tool-diff:t-edit").is_some()
-                && v.diff_cache.get("turn-diff-file:1:0").is_some()
+                && v.diff_cache
+                    .get(&diff_view::turn_diff_edit_cache_key(1, 0, 0))
+                    .is_some()
         });
         assert!(cache_hit, "已展开的工具 diff 卡与回合汇总文件行应命中 DiffState 缓存");
     }
@@ -7025,8 +6357,8 @@ mod tests {
     #[gpui::test]
     fn m3_交互审批卡_分步提问与结构化通知全链路验收(cx: &mut gpui::TestAppContext) {
         use mt_app_core::agent_session::{
-            ApprovalDetail, DriverEvent, InteractiveQuestion, InteractiveQuestionOption,
-            NoticeKind, NoticeLevel, TurnOutcome,
+            ApprovalDecision, ApprovalDetail, DriverEvent, InteractionReply, InteractiveQuestion,
+            InteractiveQuestionOption, NoticeKind, NoticeLevel, PendingInteraction, TurnOutcome,
         };
         use mt_service::agent_session::CreateSessionRequest;
 
@@ -7088,12 +6420,13 @@ mod tests {
             let _ = window.draw(cx);
         });
 
-        // is_held 的右箭头应被忽略
+        // 卡出现时焦点落在默认项 Allow（逻辑下标 0）；is_held 的 Tab 应被忽略；
+        // 页脚视觉顺序是倒序 [Deny, Allow for this session, Allow]，从最右的 Allow 再 Tab 回到最左的 Deny
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.interaction_card.yielded_to_draft = false;
                 let held_ev = KeyDownEvent {
-                    keystroke: gpui::Keystroke::parse("right").unwrap(),
+                    keystroke: gpui::Keystroke::parse("tab").unwrap(),
                     is_held: true,
                     prefer_character_input: false,
                 };
@@ -7101,12 +6434,22 @@ mod tests {
                 assert_eq!(v.interaction_card.focused_btn_idx, 0, "is_held 重复键不应改变焦点按钮");
 
                 let tap_ev = KeyDownEvent {
-                    keystroke: gpui::Keystroke::parse("right").unwrap(),
+                    keystroke: gpui::Keystroke::parse("tab").unwrap(),
                     is_held: false,
                     prefer_character_input: false,
                 };
                 v.handle_interaction_key_down(&tap_ev, window, cx);
-                assert_eq!(v.interaction_card.focused_btn_idx, 1);
+                assert_eq!(v.interaction_card.focused_btn_idx, 2, "Tab 从默认项 Allow 绕到最左的 Deny");
+                assert!(v.interaction_card.focus_visible, "键盘导航后焦点环可见");
+
+                // ←→ 不再在按钮间循环（orca 只用 Tab）
+                let right_ev = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("right").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_interaction_key_down(&right_ev, window, cx);
+                assert_eq!(v.interaction_card.focused_btn_idx, 2);
 
                 // 在审批卡上直接打字自动进入理由框
                 let mut type_ks = gpui::Keystroke::parse("x").unwrap();
@@ -7125,7 +6468,7 @@ mod tests {
             "x"
         );
 
-        // 提交带理由的拒绝（无真实进程时底层返回 Err → 理由应自动退回主输入框草稿）
+        // 提交带理由的拒绝（无真实进程时底层返回 Err → 卡还开着，理由回到卡上的回复框）
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.submit_interaction_reply(
@@ -7144,17 +6487,29 @@ mod tests {
         });
         vcx.run_until_parked();
         for _ in 0..40 {
-            let draft = view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string());
-            if draft.contains("改用干跑模式") {
+            let words = view.read_with(&*vcx, |v, cx| {
+                v.interaction_card.reason_input.read(cx).value().to_string()
+            });
+            if words.contains("改用干跑模式") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
             vcx.run_until_parked();
         }
+        assert_eq!(
+            view.read_with(&*vcx, |v, cx| v.interaction_card.reason_input.read(cx).value().to_string()),
+            "改用干跑模式",
+            "审批理由发送失败且卡还开着时，理由应回到卡上的回复框"
+        );
         assert!(
-            view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string())
+            view.read_with(&*vcx, |v, _| v.interaction_card.submitting_choice.is_none()),
+            "失败后解除提交锁定"
+        );
+        assert!(
+            !view
+                .read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string())
                 .contains("改用干跑模式"),
-            "审批理由发送失败后应退回主输入框草稿"
+            "卡还开着时不往主输入框塞理由"
         );
 
         // 2. 切到 2 题分步提问卡：验证数字键 1 选中并 200ms 后推进到第 2 题
@@ -7165,6 +6520,7 @@ mod tests {
                     request_id: "req-m3-1".into(),
                     summary_text: Some("Denied Bash: 改用干跑模式".into()),
                     denied: true,
+                    record: None,
                 },
                 DriverEvent::InteractionRequested(PendingInteraction::UserQuestion {
                     request_id: "q-m3-2".into(),
@@ -7179,12 +6535,15 @@ mod tests {
                                 InteractiveQuestionOption {
                                     label: "Staging (Recommended)".into(),
                                     description: "Safe preview".into(),
+                                    preview: None,
                                 },
                                 InteractiveQuestionOption {
                                     label: "Production".into(),
                                     description: "Live traffic".into(),
+                                    preview: None,
                                 },
                             ],
+                            ..Default::default()
                         },
                         InteractiveQuestion {
                             key: "note".into(),
@@ -7194,7 +6553,9 @@ mod tests {
                             options: vec![InteractiveQuestionOption {
                                 label: "Auto".into(),
                                 description: "Generate from git log".into(),
+                                preview: None,
                             }],
+                            ..Default::default()
                         },
                     ],
                 }),
@@ -7225,6 +6586,25 @@ mod tests {
             "单选选中后 200ms 应自动跳到下一题"
         );
 
+        // 末题单选选中后 200ms 自动提交（orca：末题不再停在 Submit 上）
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let key1 = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("1").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.handle_interaction_key_down(&key1, window, cx);
+            });
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(250));
+        vcx.run_until_parked();
+        let drafts = view.read_with(&*vcx, |v, _| v.question_drafts.get("q-m3-2").cloned());
+        let drafts = drafts.expect("末题选中后应已提交答案");
+        assert_eq!(drafts.get("env").map(String::as_str), Some("Staging (Recommended)"));
+        assert_eq!(drafts.get("note").map(String::as_str), Some("Auto"));
+
         // 3. 限流横幅 + 失败回合 + 后续成功回合使旧错误自动标 is_stale = true
         mgr.apply_driver_events_batch(
             &created.id,
@@ -7233,6 +6613,7 @@ mod tests {
                     request_id: "q-m3-2".into(),
                     summary_text: None,
                     denied: false,
+                    record: None,
                 },
                 DriverEvent::RateLimited {
                     message: "Rate limited, retrying in 5s".into(),
@@ -8525,6 +7906,7 @@ mod tests {
                 request_id: "req-card".into(),
                 denied: true,
                 summary_text: None,
+                record: None,
             }],
         );
         vcx.update(|window, cx| {
@@ -8542,6 +7924,83 @@ mod tests {
         });
         assert_eq!(draft, "还没写完的草稿");
         assert!(composer_focused, "卡片离开后焦点回到输入框");
+    }
+
+    /// B1 × B3 合并口径：B3 审批卡顶替了写到一半的草稿时，Enter / Space 不按到默认项，焦点环不亮；
+    /// 第一次 Tab 落到默认项 Allow 并亮焦点环（orca mid-draft）；面板里打字转入卡片的页脚回复框。
+    #[gpui::test]
+    fn 合并_顶替草稿的审批卡回车不批准且首次tab落到默认项(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{ApprovalDetail, DriverEvent};
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.composer_input
+                    .update(cx, |inp, cx| inp.set_value("半截草稿", window, cx));
+                v.focus_composer(window, cx);
+            });
+        });
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t-mid".into(),
+                    user_submission: None,
+                    now_ms: 1000,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::ToolApproval {
+                    request_id: "req-mid".into(),
+                    tool_use_id: None,
+                    tool_name: "Bash".into(),
+                    title: "Run".into(),
+                    detail: ApprovalDetail::Command {
+                        command: "echo hi".into(),
+                        cwd: None,
+                        reason: None,
+                    },
+                    suggestions: vec![],
+                    decision_reason: None,
+                    blocked_path: None,
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        let key = |k: &'static str| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(k).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.interaction_card.yielded_to_draft);
+                assert!(!v.interaction_card.focus_visible, "让位时不亮焦点环");
+                v.handle_interaction_key_down(&key("enter"), window, cx);
+                assert!(
+                    v.interaction_card.submitting_choice.is_none(),
+                    "让位时 Enter 不批准"
+                );
+                assert!(v.interaction_card.yielded_to_draft);
+
+                v.handle_interaction_key_down(&key("tab"), window, cx);
+                assert!(!v.interaction_card.yielded_to_draft, "Tab 解除让位");
+                assert_eq!(v.interaction_card.focused_btn_idx, 0, "第一次 Tab 落到默认项");
+                assert!(v.interaction_card.focus_visible);
+
+                // 面板里打字转入卡片的页脚回复框，主输入框草稿不动
+                v.redirect_typed_text("x", window, cx);
+            });
+        });
+        let (reason, draft) = view.read_with(&*vcx, |v, cx| {
+            (
+                v.interaction_card.reason_input.read(cx).value().to_string(),
+                v.composer_input.read(cx).value().to_string(),
+            )
+        });
+        assert_eq!(reason, "x");
+        assert_eq!(draft, "半截草稿");
     }
 
     /// R5#11 / R5#25 / R5#26：面板右键菜单 = 在聊天中查找 / 复制上下文 /（有 CLI 会话 ID 时）复制

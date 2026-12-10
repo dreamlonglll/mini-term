@@ -22,9 +22,9 @@ use mt_app_core::agent_session::{
     ComposerSubmission, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff,
     InteractionReply, InteractiveQuestion, InteractiveQuestionOption, MessageAttachment,
     ModelOption, NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep,
-    PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolStatus, TurnDiffRef,
-    TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category, format_effort_label,
-    normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
+    PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus,
+    TurnDiffRef, TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category,
+    format_effort_label, normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -1044,20 +1044,35 @@ fn parse_server_request(
                                                 .and_then(Value::as_str)
                                                 .unwrap_or("")
                                                 .to_string();
-                                            Some(InteractiveQuestionOption { label, description })
+                                            Some(InteractiveQuestionOption {
+                                                label,
+                                                description,
+                                                preview: None,
+                                            })
                                         })
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            let flag = |name: &str| {
+                                q.get(name).and_then(Value::as_bool).unwrap_or(false)
+                            };
                             InteractiveQuestion {
                                 key,
                                 header,
                                 question,
-                                multi_select: q
-                                    .get("multiSelect")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
+                                multi_select: flag("multiSelect"),
                                 options,
+                                // Codex `isOther`：缺省 false，此时有选项的题不给手填框
+                                allow_other: flag("isOther"),
+                                is_secret: flag("isSecret"),
+                                required: flag("required"),
+                                multiline: flag("multiline"),
+                                placeholder: q
+                                    .get("placeholder")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|p| !p.is_empty())
+                                    .map(str::to_string),
                             }
                         })
                         .collect()
@@ -1265,6 +1280,7 @@ fn parse_notification(
                 request_id,
                 denied: false,
                 summary_text: None,
+                record: None,
             }]
         }
         "account/rateLimits/updated" => {
@@ -1574,8 +1590,69 @@ fn parse_codex_item_event(
                 }]
             }
         }
+        // agent 查看本机图片（`view_image` 工具）：归 Read 类，图片路径补报进 meta，折叠的
+        // 运行头下直接显示缩略图（orca `nativeChatToolRunViewedImages`）
+        "imageView" => {
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string);
+            let summary = path.clone().unwrap_or_else(|| CODEX_IMAGE_VIEW_TOOL.to_string());
+            let mut out = Vec::new();
+            let was_started = tool_started_at.lock().contains_key(&item_id);
+            if !completed || !was_started {
+                if !completed {
+                    tool_started_at.lock().insert(item_id.clone(), now_ms);
+                }
+                out.push(DriverEvent::ToolStarted {
+                    item_id: item_id.clone(),
+                    name: CODEX_IMAGE_VIEW_TOOL.into(),
+                    summary,
+                    input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
+                    file_diff: None,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
+                });
+            }
+            if completed {
+                let duration_ms = tool_started_at
+                    .lock()
+                    .remove(&item_id)
+                    .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64));
+                out.push(DriverEvent::ToolCompleted {
+                    item_id: item_id.clone(),
+                    output_text: None,
+                    file_diff: None,
+                    status: map_codex_tool_status(item.get("status").and_then(Value::as_str)),
+                    exit_code: None,
+                    duration_ms,
+                });
+            }
+            if let Some(meta) = codex_image_view_meta(item) {
+                out.push(DriverEvent::ToolMetaUpdated { item_id, meta });
+            }
+            out
+        }
         _ => Vec::new(),
     }
+}
+
+/// Codex `imageView` 条目在时间线上的工具名（reducer 把它归 Read 类）。
+const CODEX_IMAGE_VIEW_TOOL: &str = "view_image";
+
+/// `imageView` 条目看过的图片路径。
+fn codex_image_view_meta(item: &Value) -> Option<ToolCallMeta> {
+    let path = item
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
+    Some(ToolCallMeta {
+        output_images: vec![path.to_string()],
+        ..Default::default()
+    })
 }
 
 fn map_codex_tool_status(raw: Option<&str>) -> ToolStatus {
@@ -1740,6 +1817,7 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                             duration_ms: raw.get("durationMs").and_then(Value::as_u64),
                             started_at_ms: None,
                             parent_tool_use_id: None,
+                            meta: Default::default(),
                         });
                     }
                     "fileChange" => {
@@ -1757,6 +1835,34 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                             duration_ms: raw.get("durationMs").and_then(Value::as_u64),
                             started_at_ms: None,
                             parent_tool_use_id: None,
+                            meta: Default::default(),
+                        });
+                    }
+                    "imageView" => {
+                        let path = raw
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        items.push(TimelineItem::ToolCall {
+                            id: iid,
+                            category: classify_tool_category(CODEX_IMAGE_VIEW_TOOL),
+                            name: CODEX_IMAGE_VIEW_TOOL.into(),
+                            summary: if path.is_empty() {
+                                CODEX_IMAGE_VIEW_TOOL.into()
+                            } else {
+                                path
+                            },
+                            input_json: String::new(),
+                            output_text: String::new(),
+                            file_diff: None,
+                            status: map_codex_tool_status(raw.get("status").and_then(Value::as_str)),
+                            exit_code: None,
+                            duration_ms: None,
+                            started_at_ms: None,
+                            parent_tool_use_id: None,
+                            meta: codex_image_view_meta(raw).unwrap_or_default(),
                         });
                     }
                     _ => {}

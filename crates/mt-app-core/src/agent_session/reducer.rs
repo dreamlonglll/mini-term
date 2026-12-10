@@ -182,9 +182,14 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
     }
     match lower.as_str() {
         "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item"
-        | "notebookread" | "read_resource" | "list_resources" => ToolCategory::Read,
-        "list_dir" | "list_files" | "glob" | "find_by_name" | "ls" => ToolCategory::ListFiles,
-        "grep" | "search" | "grep_search" | "toolsearch" => ToolCategory::Search,
+        | "notebookread" | "read_resource" | "list_resources" | "view_image" | "imageview" => {
+            ToolCategory::Read
+        }
+        "list_dir" | "list_files" | "ls" => ToolCategory::ListFiles,
+        // orca `CATEGORY_BY_ROW_WORD`：Glob / find_by_name 归「搜索」，不归「列目录」
+        "grep" | "glob" | "find_by_name" | "search" | "grep_search" | "toolsearch" => {
+            ToolCategory::Search
+        }
         "webfetch" | "web_fetch" | "websearch" | "web_search" | "search_web" | "fetch_url"
         | "read_url_content" => ToolCategory::Web,
         "edit" | "edit_file" | "write" | "write_file" | "replace_file_content"
@@ -628,6 +633,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     duration_ms: None,
                     started_at_ms,
                     parent_tool_use_id,
+                    meta: Default::default(),
                 });
                 turn.items.len() - 1
             };
@@ -693,6 +699,23 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 effects.persist_delta.mark_item(seq, idx);
             }
             effects.content_changed = true;
+        }
+        DriverEvent::ToolMetaUpdated { item_id, meta } => {
+            // 补报可能晚于回合收尾（子代理结果随 tool_result 到达），所以从最后一个回合往前找
+            let found = state.turns.iter_mut().rev().find_map(|turn| {
+                let seq = turn.seq;
+                find_item_mut(turn, &item_id).and_then(|(idx, item)| match item {
+                    TimelineItem::ToolCall { meta: m, .. } => {
+                        m.merge(meta.clone());
+                        Some((seq, idx))
+                    }
+                    _ => None,
+                })
+            });
+            if let Some((seq, idx)) = found {
+                effects.persist_delta.mark_item(seq, idx);
+                effects.content_changed = true;
+            }
         }
         DriverEvent::PlanUpdated { item_id, steps } => {
             let (turn, created) = ensure_active_turn(state);
@@ -773,6 +796,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             request_id,
             denied,
             summary_text,
+            record,
         } => {
             let removed = state
                 .pending_interactions
@@ -798,8 +822,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     }
                 }
             }
-            // §5.4：审批答完后在时间线留一条轻量的决策记录
-            if let Some(summary) = summary_text.filter(|s| !s.trim().is_empty())
+            // §5.4：审批答完后在时间线留一条轻量的决策记录（结构化 `record` 供 orca 记录行 /
+            // 回执渲染；`text` 是旧版本兜底的那句英文）
+            let fallback_text = summary_text.filter(|s| !s.trim().is_empty());
+            if (fallback_text.is_some() || record.is_some())
                 && let Some(turn) = state.turns.last_mut()
             {
                 let seq = turn.seq;
@@ -811,10 +837,11 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     } else {
                         NoticeLevel::Info
                     },
-                    text: summary,
+                    text: fallback_text.unwrap_or_default(),
                     notice_kind: NoticeKind::ApprovalDecision,
                     details: None,
                     action: None,
+                    record,
                 });
                 effects.persist_delta.mark_item(seq, turn.items.len() - 1);
             }
@@ -911,6 +938,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 notice_kind: kind,
                 details: None,
                 action,
+                record: None,
             });
             effects.persist_delta.mark_item(seq, turn.items.len() - 1);
             effects.content_changed = true;
@@ -935,6 +963,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 notice_kind: kind,
                 details,
                 action,
+                record: None,
             });
             effects.persist_delta.mark_item(seq, turn.items.len() - 1);
             effects.content_changed = true;
@@ -992,6 +1021,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     notice_kind: NoticeKind::RateLimited,
                     details,
                     action: Some(NoticeAction::Retry),
+                    record: None,
                 });
                 effects.persist_delta.mark_item(seq, turn.items.len() - 1);
             }
@@ -1004,7 +1034,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             now_ms,
         } => {
             state.updated_at_ms = now_ms;
-            state.pending_interactions.clear();
+            push_cancelled_interaction_records(state, Some(now_ms), &mut effects);
             state.rate_limit_banner = None;
 
             if let Some(turn) = state.turns.last_mut() {
@@ -1058,6 +1088,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                         notice_kind: kind,
                         details: Some(format!("[{}] {}", err.code, err.message)),
                         action,
+                        record: None,
                     });
                     effects.persist_delta.mark_item(seq, turn.items.len() - 1);
                 }
@@ -1123,6 +1154,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 notice_kind: NoticeKind::AuthRequired,
                 details: None,
                 action: Some(NoticeAction::SignIn),
+                record: None,
             });
             effects.persist_delta.mark_item(seq, turn.items.len() - 1);
             explicit_cause = Some("StopFailure");
@@ -1136,7 +1168,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             exit_code,
             stderr_tail,
         } => {
-            state.pending_interactions.clear();
+            push_cancelled_interaction_records(state, None, &mut effects);
             state.rate_limit_banner = None;
             if graceful {
                 // 空闲回收或宿主主动关闭 stdin：静默回到 Detached，不丢内容也不报红
@@ -1173,6 +1205,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                         notice_kind: NoticeKind::ProcessExited,
                         details: raw_stderr,
                         action: Some(NoticeAction::Retry),
+                        record: None,
                     });
                     effects.persist_delta.mark_item(seq, turn.items.len() - 1);
                 }
@@ -1203,6 +1236,96 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
 }
 
 /// 按当前选中的模型（或其默认模型）同步 `available_efforts`（适用于 Codex / Claude 按模型声明推理强度的场景）。
+/// 审批 / 提问记录里「请求正文」的短形式：命令、路径或描述。
+fn pending_approval_detail(detail: &ApprovalDetail) -> Option<String> {
+    let text = match detail {
+        ApprovalDetail::Command { command, .. } => command.trim(),
+        ApprovalDetail::FileChange { path, .. } => path.trim(),
+        ApprovalDetail::Generic { description, .. } => description.trim(),
+    };
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// 回合结束（Stop / ✕ / 进程退出）时还挂着的交互：留下一条「已取消」记录（orca
+/// 「Request for … cancelled」/ 计划回执 Cancelled / 提问回执 Cancelled）。`text` 是旧版本兜底文本。
+pub fn cancelled_interaction_record(
+    interaction: &PendingInteraction,
+    at_ms: Option<i64>,
+) -> (String, InteractionRecord) {
+    match interaction {
+        PendingInteraction::ToolApproval {
+            tool_name,
+            detail,
+            decision_reason,
+            ..
+        } => (
+            format!("Request for {tool_name} cancelled"),
+            InteractionRecord::Approval {
+                tone: ApprovalRecordTone::Cancelled,
+                tool: tool_name.clone(),
+                detail: pending_approval_detail(detail),
+                reason: decision_reason.clone().filter(|r| !r.trim().is_empty()),
+                said: None,
+                at_ms,
+            },
+        ),
+        PendingInteraction::PlanApproval { plan_markdown, .. } => (
+            "Plan review cancelled".to_string(),
+            InteractionRecord::Plan {
+                outcome: PlanRecordOutcome::Cancelled,
+                plan: plan_markdown.clone(),
+                said: None,
+                at_ms,
+            },
+        ),
+        PendingInteraction::UserQuestion { questions, .. } => (
+            "Question cancelled".to_string(),
+            InteractionRecord::Questions {
+                answers: questions
+                    .iter()
+                    .map(|q| QuestionRecordAnswer {
+                        question: q.question.clone(),
+                        answer: String::new(),
+                        secret: q.is_secret,
+                    })
+                    .collect(),
+                cancelled: true,
+                at_ms,
+            },
+        ),
+    }
+}
+
+/// 把还挂着的交互转成「已取消」记录追加到末回合，并清空挂起表。
+fn push_cancelled_interaction_records(
+    state: &mut AgentThreadState,
+    at_ms: Option<i64>,
+    effects: &mut ReduceEffects,
+) {
+    let leftover = std::mem::take(&mut state.pending_interactions);
+    if leftover.is_empty() {
+        return;
+    }
+    let Some(turn) = state.turns.last_mut() else {
+        return;
+    };
+    let seq = turn.seq;
+    for interaction in &leftover {
+        let (text, record) = cancelled_interaction_record(interaction, at_ms);
+        turn.items.push(TimelineItem::SystemNotice {
+            id: format!("cancelled-{}", interaction.request_id()),
+            level: NoticeLevel::Info,
+            notice_kind: NoticeKind::ApprovalDecision,
+            text,
+            details: None,
+            action: None,
+            record: Some(record),
+        });
+        effects.persist_delta.mark_item(seq, turn.items.len() - 1);
+    }
+    effects.content_changed = true;
+}
+
 fn sync_efforts_from_active_model(state: &mut AgentThreadState) {
     let model_opt = state
         .active_model_option()
@@ -1578,6 +1701,7 @@ pub fn reconcile_interrupted_on_load(state: &mut AgentThreadState) -> bool {
                 notice_kind: NoticeKind::InterruptedOnRestart,
                 details: None,
                 action: Some(NoticeAction::Continue),
+                record: None,
             });
             fixed_any = true;
         }
@@ -1834,6 +1958,7 @@ mod tests {
                 request_id: "req-1".into(),
                 denied: false,
                 summary_text: Some("Allowed PowerShell".into()),
+                record: None,
             },
         );
         assert!(!st.needs_attention());
@@ -1845,6 +1970,92 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn b3_stopping_with_pending_approval_leaves_cancelled_record_and_meta_merges() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: None,
+                now_ms: 1000,
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::ToolStarted {
+                item_id: "tool-1".into(),
+                name: "Read".into(),
+                summary: "a.png".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(1000),
+                parent_tool_use_id: None,
+            },
+        );
+        // 驱动补报看过的图片：并进 ToolCall.meta 且去重
+        for _ in 0..2 {
+            reduce_event(
+                &mut st,
+                DriverEvent::ToolMetaUpdated {
+                    item_id: "tool-1".into(),
+                    meta: ToolCallMeta {
+                        output_images: vec!["C:/a.png".into()],
+                        ..Default::default()
+                    },
+                },
+            );
+        }
+        assert!(st.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { meta, .. } if meta.output_images == vec!["C:/a.png".to_string()]
+        )));
+        reduce_event(
+            &mut st,
+            DriverEvent::InteractionRequested(PendingInteraction::ToolApproval {
+                request_id: "req-9".into(),
+                tool_use_id: None,
+                tool_name: "Bash".into(),
+                title: "Allow Bash?".into(),
+                detail: ApprovalDetail::Command {
+                    command: "rm -rf target".into(),
+                    cwd: None,
+                    reason: None,
+                },
+                suggestions: vec![],
+                decision_reason: None,
+                blocked_path: None,
+            }),
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Interrupted,
+                error: None,
+                cost_usd: None,
+                now_ms: 5000,
+            },
+        );
+        assert!(st.pending_interactions.is_empty());
+        let record = st.turns[0].items.iter().find_map(|it| match it {
+            TimelineItem::SystemNotice {
+                record: Some(r), ..
+            } => Some(r.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            record,
+            Some(InteractionRecord::Approval {
+                tone: ApprovalRecordTone::Cancelled,
+                tool: "Bash".into(),
+                detail: Some("rm -rf target".into()),
+                reason: None,
+                said: None,
+                at_ms: Some(5000),
+            })
+        );
     }
 
     #[test]
@@ -2179,7 +2390,9 @@ mod tests {
         assert!(classify_tool_category("Read").is_collapsible_readonly());
         assert!(classify_tool_category("Grep").is_collapsible_readonly());
         assert!(classify_tool_category("Glob").is_collapsible_readonly());
-        assert_eq!(classify_tool_category("Glob"), ToolCategory::ListFiles);
+        // orca 把 Glob 归搜索（`native-chat-tool-icon.ts` CATEGORY_BY_ROW_WORD）
+        assert_eq!(classify_tool_category("Glob"), ToolCategory::Search);
+        assert_eq!(classify_tool_category("view_image"), ToolCategory::Read);
         assert_eq!(classify_tool_category("list_dir"), ToolCategory::ListFiles);
         assert_eq!(classify_tool_category("WebFetch"), ToolCategory::Web);
         assert_eq!(classify_tool_category("webSearch"), ToolCategory::Web);

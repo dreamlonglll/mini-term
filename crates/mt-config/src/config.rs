@@ -389,6 +389,10 @@ pub struct AppConfig {
     /// 回到聊天时是否在离开期间新到的内容上方画「新消息」分隔线（`None` = 开）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_mark_new_messages: Option<bool>,
+    /// 原生 GUI 聊天回合尾是否显示「本回合改动的文件」汇总卡（orca `nativeChatTurnDiffSummary`）：
+    /// `None` / `Some(true)` = 显示；`Some(false)` = 卡头「隐藏」点过，设置页可恢复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_show_turn_diffs: Option<bool>,
 }
 
 /// 远程通知配置(`remoteNotify`)。
@@ -1013,6 +1017,11 @@ impl AppConfig {
         self.chat_mark_new_messages.unwrap_or(true)
     }
 
+    /// 回合尾的改动文件汇总卡是否显示（缺省显示）。
+    pub fn resolved_chat_show_turn_diffs(&self) -> bool {
+        self.chat_show_turn_diffs.unwrap_or(true)
+    }
+
     /// 解析系统默认下载目录，不读取用户覆盖值。
     pub fn system_download_dir() -> Result<PathBuf> {
         resolve_download_dir_with(None, dirs::download_dir(), dirs::home_dir())
@@ -1152,6 +1161,7 @@ impl Default for AppConfig {
             chat_font_family: None,
             chat_scroll_to_latest_on_send: None,
             chat_mark_new_messages: None,
+            chat_show_turn_diffs: None,
         }
     }
 }
@@ -4366,5 +4376,24 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "残留临时文件: {leftovers:?}");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 回合diff汇总开关_缺省显示且键名为驼峰() {
+        let cfg = AppConfig::default();
+        assert!(cfg.resolved_chat_show_turn_diffs(), "缺省显示回合 diff 汇总卡");
+        // 没写过这个键：序列化里不出现，旧版本读回也不受影响
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert!(json.get("chatShowTurnDiffs").is_none());
+
+        let hidden = AppConfig {
+            chat_show_turn_diffs: Some(false),
+            ..AppConfig::default()
+        };
+        assert!(!hidden.resolved_chat_show_turn_diffs());
+        let json = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(json.get("chatShowTurnDiffs"), Some(&serde_json::json!(false)));
+        let back: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.chat_show_turn_diffs, Some(false));
     }
 }

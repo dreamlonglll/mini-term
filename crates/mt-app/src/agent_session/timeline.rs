@@ -28,15 +28,17 @@ use gpui_component::message::MessageAlignment;
 use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_app_core::agent_session::{
-    AgentRunStatus, AgentThreadState, InlineFileDiff, KeyedRow, MessageAttachment, NoticeAction,
-    NoticeKind, NoticeLevel, PendingInteraction, PlanDeltaKind, PlanStep, PlanStepStatus,
-    ReplyQuote, SubagentCallSummary, TOOL_OUTPUT_PREVIEW_CHARS, TimelineItem, ToolCategory,
-    ToolStatus, TurnDiffAggregate, TurnDiffRef, TurnStatus, USER_MESSAGE_COLLAPSED_HEIGHT_PX,
-    aggregate_turn_diffs, collect_subagent_summaries, decode_mt_file_link, diff_plan_steps,
-    escape_single_tildes, extract_candidate_file_paths, format_tool_duration,
-    format_tool_run_failure_suffix, format_tool_run_summary, format_turn_elapsed,
-    linkify_verified_file_paths, should_collapse_user_message, split_streaming_markdown,
-    split_turn_work_and_answer, tool_action_verb,
+    AgentRunStatus, AgentThreadState, InlineFileDiff, InteractionRecord, InteractiveQuestion,
+    KeyedRow, McpIdentity, MessageAttachment, NoticeAction, NoticeKind, NoticeLevel,
+    PendingInteraction, PlanStep, PlanStepStatus, ReplyQuote, RunCall, RunCategory,
+    SubagentCallSummary, TOOL_OUTPUT_PREVIEW_CHARS, TimelineItem, ToolCategory, ToolLineInput,
+    ToolLineLabel, ToolStatus, TurnDiffAggregate, TurnDiffRef, TurnStatus,
+    USER_MESSAGE_COLLAPSED_HEIGHT_PX, WebSearchResult, aggregate_turn_diffs,
+    collect_subagent_summaries, completed_plan_steps, decode_mt_file_link, diff_plan_steps,
+    escape_single_tildes, extract_candidate_file_paths, format_run_duration_secs,
+    format_tool_duration, format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths,
+    run_category, run_shared_category, should_collapse_user_message, split_streaming_markdown,
+    split_turn_work_and_answer, subagent_group_header, tool_line_label, tool_run_headline,
 };
 use mt_app_core::agent_session::chat_layout::TRANSCRIPT_COLUMN_PAD_PX;
 use mt_ui::icons::{StatusDot, StatusKind};
@@ -48,16 +50,21 @@ use crate::ui;
 
 use super::{AgentSessionView, menu_icon, pane_menu_options};
 use super::code_block::{CODE_HEADER_HEIGHT, SessionCodeFeedback, session_code_block_actions};
-use super::diff_view::{render_inline_diff_card, render_turn_diff_summary_card};
+use super::diff_view::{render_edit_diff_row, render_turn_diff_summary_card};
 use super::icons::{
     ICON_ALERT, ICON_BOT, ICON_BRAIN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CLOSE, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_IMAGE, ICON_PLAN, ICON_QUOTE, ICON_REPLY,
-    ICON_REWIND, ICON_STOP, icon, tool_category_icon,
+    ICON_CLOSE, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_IMAGE, ICON_LIST_CHECKS, ICON_LOADER,
+    ICON_PLAY, ICON_PLUG, ICON_QUOTE, ICON_REPLY, ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE,
+    ICON_TASK_FAILED, ICON_TASK_PENDING, ICON_TASK_SKIPPED, icon, run_category_icon,
+    tool_category_icon,
 };
+use super::interaction::{render_awaiting_input_row, render_interaction_record};
 use super::theme::{ChatTokens, ChatTypography};
-
-/// 活跃回合 Work Log 默认最多直接展示的最近步骤数，防刷屏。
-const MAX_VISIBLE_WORK_LOG: usize = 6;
+use super::tool_words::{
+    plan_delta_text, run_call_counts_text, run_headline_text, subagent_group_headline,
+    subagent_state_text, subagent_tokens_text, tool_row_verb_text,
+};
+use mt_ui::tooltip::TooltipExt as _;
 
 /// 供 `MessageScroller` 变高虚拟化消费的扁平时间线行。
 #[derive(Clone, Debug, PartialEq)]
@@ -95,22 +102,42 @@ pub(super) enum TimelineRow {
         work_step_count: usize,
         has_diff: bool,
         can_rewind: bool,
+        /// 最近一次被用户停下的回合：状态条带「▶ Continue」（orca `NativeChatInterruptedContinue`）。
+        can_continue: bool,
         compact_top: bool,
     },
+    /// 一段工具运行（orca `NativeChatToolRun`）：折叠头 + 成员（推理、任务清单、编辑 diff、工具行）。
     WorkLog {
         key: String,
         is_active: bool,
         entries: Vec<WorkLogEntry>,
+        /// 运行头句子（结束后只有一条命令时就是命令本身）；无调用时为空。
         summary_sentence: String,
-        failure_suffix: Option<String>,
+        /// 运行头图标类别（同类用该类，混合用 `Tool`）；无调用时 `None`。
+        header_category: Option<RunCategory>,
+        /// 「1 failed, 2 interrupted」（弱色，不标红）。
+        counts_text: Option<String>,
+        /// 结束且全部成功：头部 12px 弱色 ✓。
+        succeeded: bool,
         latest_call_preview: Option<String>,
-        edited_diffs: Vec<EditedFileSummary>,
+        /// agent 在这段里看过的图片（折叠头下直接显示）。
+        viewed_images: Vec<String>,
+        /// 段里只有思考没有调用时不挂运行头。
+        show_header: bool,
         compact_top: bool,
     },
-    /// 子代理行内状态 / 多子代理汇总行（D4 / §5.3）。
+    /// 子代理事件行 / 多子代理汇总行（orca `NativeChatSubagentRun`），排在所属运行之后。
     SubagentSummary {
         key: String,
         subagents: Vec<SubagentCallSummary>,
+        /// 投影时刻：运行中的组耗时据此每秒跳动。
+        now_ms: i64,
+        compact_top: bool,
+    },
+    /// 「Awaiting user input」行（orca `NativeChatAwaitingInputRow`），答完后由提问回执接替。
+    AwaitingInput {
+        key: String,
+        questions: Vec<InteractiveQuestion>,
         compact_top: bool,
     },
     /// 回合尾多文件 diff 汇总卡（Codex 用原生 unified diff，其余从编辑工具聚合）。
@@ -141,13 +168,6 @@ pub(super) enum TimelineRow {
         timestamp_ms: i64,
         is_latest: bool,
     },
-    PlanCard {
-        key: String,
-        id: String,
-        steps: Vec<PlanStep>,
-        prev_steps: Vec<PlanStep>,
-        compact_top: bool,
-    },
     SystemNotice {
         key: String,
         id: String,
@@ -156,6 +176,8 @@ pub(super) enum TimelineRow {
         text: String,
         details: Option<String>,
         action: Option<NoticeAction>,
+        /// 交互卡答完留下的结构化记录（审批记录行 / 计划回执 / 提问回执）。
+        record: Option<InteractionRecord>,
         is_stale: bool,
         compact_top: bool,
     },
@@ -177,11 +199,11 @@ impl KeyedRow for TimelineRow {
             | Self::TurnStatusBar { key, .. }
             | Self::WorkLog { key, .. }
             | Self::SubagentSummary { key, .. }
+            | Self::AwaitingInput { key, .. }
             | Self::TurnDiffSummary { key, .. }
             | Self::MarkdownBlock { key, .. }
             | Self::StreamingTail { key, .. }
             | Self::AssistantActions { key, .. }
-            | Self::PlanCard { key, .. }
             | Self::SystemNotice { key, .. }
             | Self::ActivityLine { key, .. } => key,
         }
@@ -194,11 +216,15 @@ impl TimelineRow {
         match self {
             Self::WorkLog { key, entries, .. } => {
                 expand_key == key
-                    || expand_key.strip_suffix(":all") == Some(key.as_str())
                     || entries.iter().any(|e| {
                         let id = e.id();
-                        expand_key == id || expand_key == format!("output-full:{id}")
+                        expand_key == id
+                            || expand_key == format!("output-full:{id}")
+                            || expand_key == format!("tasks-full:{id}")
                     })
+            }
+            Self::AwaitingInput { key, .. } => {
+                expand_key == key || expand_key.starts_with(&format!("awaiting:{key}"))
             }
             Self::SubagentSummary { key, subagents, .. } => {
                 expand_key == key || subagents.iter().any(|s| expand_key == format!("sub:{}", s.id))
@@ -208,9 +234,6 @@ impl TimelineRow {
                     || expand_key == format!("turn-diff-all:{seq}")
                     || expand_key.starts_with(&format!("turn-diff-file:{seq}:"))
             }
-            Self::PlanCard { key, id, .. } => {
-                expand_key == key || expand_key == format!("plan-full:{id}")
-            }
             Self::UserBubble { id, key, .. } => {
                 expand_key == id || expand_key == key || expand_key == format!("user-full:{id}")
             }
@@ -218,19 +241,11 @@ impl TimelineRow {
                 expand_key == id
                     || expand_key == key
                     || expand_key == format!("notice-details:{id}")
+                    || expand_key.starts_with(&format!("record:{key}"))
             }
             _ => expand_key == self.row_key(),
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct EditedFileSummary {
-    pub entry_id: String,
-    pub display_path: String,
-    pub raw_path: String,
-    pub added_lines: usize,
-    pub removed_lines: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,23 +261,34 @@ pub(super) enum WorkLogEntry {
         id: String,
         category: ToolCategory,
         raw_name: String,
-        verb: String,
-        target: String,
-        is_mono_target: bool,
-        clickable_path: Option<String>,
-        input_json: String,
+        label: ToolLineLabel,
         output_text: String,
-        file_diff: Option<InlineFileDiff>,
         status: ToolStatus,
         exit_code: Option<i32>,
         duration_ms: Option<u64>,
+        web_results: Vec<WebSearchResult>,
+    },
+    /// 编辑调用 = 一行 diff（orca `NativeChatDiffCard`）。
+    EditDiff {
+        id: String,
+        diff: InlineFileDiff,
+        status: ToolStatus,
+    },
+    /// 任务清单（TodoWrite / update_plan）：相对上一版只列变化。
+    TaskList {
+        id: String,
+        steps: Vec<PlanStep>,
+        prev_steps: Vec<PlanStep>,
     },
 }
 
 impl WorkLogEntry {
     fn id(&self) -> &str {
         match self {
-            Self::Thinking { id, .. } | Self::Tool { id, .. } => id,
+            Self::Thinking { id, .. }
+            | Self::Tool { id, .. }
+            | Self::EditDiff { id, .. }
+            | Self::TaskList { id, .. } => id,
         }
     }
 }
@@ -313,7 +339,6 @@ pub(super) fn project_rows_with_options(
     }
     let mut copy_ix = 0usize;
     let total_turns = state.turns.len();
-    let cwd = &state.cwd;
 
     // 定位全会话最新一条已完成的非空 AssistantText，其操作行常显，其余悬停显示
     let latest_assistant_key: Option<(u64, String)> = state.turns.iter().rev().find_map(|turn| {
@@ -356,6 +381,22 @@ pub(super) fn project_rows_with_options(
         let mut seg_idx = 0usize;
         let mut emitted_agent_in_turn = false;
         let mut status_bar_emitted = false;
+        // 最近一次被停下的回合（且重启续跑通知没有自带 Continue）：状态条给「▶ Continue」
+        let can_continue = is_last_turn
+            && turn.status == TurnStatus::Interrupted
+            && !matches!(
+                state.status,
+                AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+            )
+            && !items.iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItem::SystemNotice {
+                        action: Some(NoticeAction::Continue),
+                        ..
+                    }
+                )
+            });
 
         let push_status_bar = |rows: &mut Vec<TimelineRow>,
                                emitted_agent: &mut bool,
@@ -371,6 +412,7 @@ pub(super) fn project_rows_with_options(
                 return;
             }
             rows.push(TimelineRow::TurnStatusBar {
+                can_continue,
                 key: format!("turn-status-{}", turn.seq),
                 seq: turn.seq,
                 status: turn.status,
@@ -424,11 +466,10 @@ pub(super) fn project_rows_with_options(
         let mut i = first_non_user;
         while i < items.len() {
             let is_final_answer = Some(i) == final_answer_idx;
-            let is_notice_or_plan =
-                matches!(&items[i], TimelineItem::SystemNotice { .. } | TimelineItem::Plan { .. });
+            let is_notice = matches!(&items[i], TimelineItem::SystemNotice { .. });
 
-            // 已完成回合未展开工作过程时，跳过思考/工具/中间文本，仅展示最终答案与通知/计划
-            if !work_expanded && !is_final_answer && !is_notice_or_plan {
+            // 已完成回合未展开工作过程时，跳过思考 / 工具 / 任务清单 / 中间文本，仅展示最终答案与通知
+            if !work_expanded && !is_final_answer && !is_notice {
                 i += 1;
                 continue;
             }
@@ -454,21 +495,46 @@ pub(super) fn project_rows_with_options(
                     )
                 });
                 let is_active = is_last_turn && turn_in_progress && (at_tail || seg_running);
-                let is_zh = matches!(mt_i18n::locale(), mt_i18n::Locale::Zh);
                 if let Some(row) = build_work_log_row(
                     turn.seq,
                     seg_idx,
                     is_active,
                     seg_items,
-                    cwd,
                     emitted_agent_in_turn,
-                    is_zh,
                 ) {
                     rows.push(row);
                     emitted_agent_in_turn = true;
                     // 只有停在末尾的进行中摘要才顶替底部活动行；后面已经在出正文时活动行照常
                     active_work_log_shown |= is_active && at_tail;
                     seg_idx += 1;
+                }
+                // 子代理不进运行成员，在所属运行之后单独成行（不再挂到回合末尾，免得与最终回复下重复）
+                let seg_sub_ids: Vec<&str> = seg_items
+                    .iter()
+                    .filter_map(|it| match it {
+                        TimelineItem::ToolCall {
+                            id,
+                            category: ToolCategory::Subagent,
+                            parent_tool_use_id: None,
+                            ..
+                        } => Some(id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if !seg_sub_ids.is_empty() {
+                    let subagents: Vec<SubagentCallSummary> = collect_subagent_summaries(items)
+                        .into_iter()
+                        .filter(|s| seg_sub_ids.contains(&s.id.as_str()))
+                        .collect();
+                    if !subagents.is_empty() {
+                        rows.push(TimelineRow::SubagentSummary {
+                            key: format!("subagents-{}-{start}", turn.seq),
+                            subagents,
+                            now_ms,
+                            compact_top: emitted_agent_in_turn,
+                        });
+                        emitted_agent_in_turn = true;
+                    }
                 }
                 continue;
             }
@@ -549,20 +615,6 @@ pub(super) fn project_rows_with_options(
                         });
                     }
                 }
-                TimelineItem::Plan {
-                    id,
-                    steps,
-                    prev_steps,
-                } => {
-                    rows.push(TimelineRow::PlanCard {
-                        key: format!("plan-{}-{id}", turn.seq),
-                        id: format!("{}-{id}", turn.seq),
-                        steps: steps.clone(),
-                        prev_steps: prev_steps.clone(),
-                        compact_top: emitted_agent_in_turn,
-                    });
-                    emitted_agent_in_turn = true;
-                }
                 TimelineItem::SystemNotice {
                     id,
                     level,
@@ -570,6 +622,7 @@ pub(super) fn project_rows_with_options(
                     text,
                     details,
                     action,
+                    record,
                 } => {
                     let is_stale = has_later_completed_turn
                         && *notice_kind != NoticeKind::ApprovalDecision
@@ -582,27 +635,17 @@ pub(super) fn project_rows_with_options(
                         text: text.clone(),
                         details: details.clone(),
                         action: *action,
+                        record: record.clone(),
                         is_stale,
                         compact_top: emitted_agent_in_turn,
                     });
                     emitted_agent_in_turn = true;
                 }
-                TimelineItem::Thinking { .. } | TimelineItem::ToolCall { .. } => {}
+                TimelineItem::Thinking { .. }
+                | TimelineItem::ToolCall { .. }
+                | TimelineItem::Plan { .. } => {}
             }
             i += 1;
-        }
-
-        // 3.5 子代理行内状态 / 多子代理汇总行（工作过程可见或正在运行时展示）
-        if work_expanded || turn_in_progress {
-            let subagents = collect_subagent_summaries(items);
-            if !subagents.is_empty() {
-                rows.push(TimelineRow::SubagentSummary {
-                    key: format!("subagents-{}", turn.seq),
-                    subagents,
-                    compact_top: emitted_agent_in_turn,
-                });
-                emitted_agent_in_turn = true;
-            }
         }
 
         // 4. 若无工作过程但有 diff/费用/非正常结束，在回合尾补一条状态条
@@ -623,7 +666,26 @@ pub(super) fn project_rows_with_options(
         // 5. 运行中回合在末尾放一条 ShimmerText 活动行 + 等宽计时。末尾已有进行中的工具摘要行
         //    （自带脉冲点、「正在…」与最新调用）时，普通的「运行中 Xs」/「思考中」就是在重复
         //    「正在跑」，省掉；等审批 / 提问 / 停止中 / 限流 / 连接中说的是别的事，照常显示
-        if turn_in_progress {
+        // 4.8 提问挂着时在时间线里占一行「Awaiting user input」（orca 时间线里的问答占位），
+        //     它已经说了「在等你」，底部的「等待回答」活动行就不再重复
+        let mut awaiting_shown = false;
+        if turn_in_progress
+            && is_last_turn
+            && let Some(PendingInteraction::UserQuestion {
+                request_id,
+                questions,
+                ..
+            }) = state.pending_interactions.first()
+        {
+            rows.push(TimelineRow::AwaitingInput {
+                key: format!("awaiting-{request_id}"),
+                questions: questions.clone(),
+                compact_top: emitted_agent_in_turn,
+            });
+            awaiting_shown = true;
+        }
+
+        if turn_in_progress && !awaiting_shown {
             let elapsed_ms = now_ms.saturating_sub(turn.started_at_ms).max(0) as u64;
             let elapsed_secs = elapsed_ms / 1000;
             let (label, distinct) = active_turn_activity_label(state, turn, elapsed_secs);
@@ -692,20 +754,23 @@ pub(super) fn find_matching_rows(rows: &[TimelineRow], query: &str) -> Vec<usize
                                 text.to_ascii_lowercase().contains(&q)
                             }
                             WorkLogEntry::Tool {
-                                target,
+                                label,
                                 output_text,
                                 raw_name,
                                 ..
                             } => {
                                 raw_name.to_ascii_lowercase().contains(&q)
-                                    || target.to_ascii_lowercase().contains(&q)
+                                    || label.title.to_ascii_lowercase().contains(&q)
                                     || output_text.to_ascii_lowercase().contains(&q)
                             }
+                            WorkLogEntry::EditDiff { diff, .. } => {
+                                diff.file_path.to_ascii_lowercase().contains(&q)
+                            }
+                            WorkLogEntry::TaskList { steps, .. } => steps
+                                .iter()
+                                .any(|s| s.label.to_ascii_lowercase().contains(&q)),
                         })
                 }
-                TimelineRow::PlanCard { steps, .. } => steps
-                    .iter()
-                    .any(|s| s.label.to_ascii_lowercase().contains(&q)),
                 TimelineRow::SystemNotice { text, details, .. } => {
                     text.to_ascii_lowercase().contains(&q)
                         || details
@@ -756,12 +821,12 @@ fn active_turn_activity_label(
     (tr!("agentSession", "turnWorkingFor", duration = dur), false)
 }
 
-/// 归入工作过程段的条目。子代理的正文 / 思考也算（被段吸收、不单独成行，挂在 Task 汇总下），
+/// 归入工作过程段的条目（任务清单是运行成员，orca `NativeChatToolRunMembers`）。子代理的正文 / 思考也算（被段吸收、不单独成行，挂在 Task 汇总下），
 /// 这样它们与主线交错到达时既不混进主回复，也不把一段工作过程拆成两段。
 fn is_work_log_item(item: &TimelineItem) -> bool {
     matches!(
         item,
-        TimelineItem::Thinking { .. } | TimelineItem::ToolCall { .. }
+        TimelineItem::Thinking { .. } | TimelineItem::ToolCall { .. } | TimelineItem::Plan { .. }
     ) || item.is_subagent_prose()
 }
 
@@ -770,17 +835,20 @@ fn build_work_log_row(
     seg_idx: usize,
     is_active: bool,
     items: &[TimelineItem],
-    cwd: &Path,
     compact_top: bool,
-    is_zh: bool,
 ) -> Option<TimelineRow> {
+    // TodoWrite / update_plan 已经化成任务清单条目时，同名工具调用不再另起一行
+    let has_plan = items
+        .iter()
+        .any(|it| matches!(it, TimelineItem::Plan { .. }));
     let mut entries = Vec::with_capacity(items.len());
-    let mut edited_diffs = Vec::new();
-    let mut categories: Vec<ToolCategory> = Vec::new();
-    let mut thinking_count = 0usize;
+    let mut calls: Vec<(RunCategory, Option<String>)> = Vec::new();
     let mut failed_count = 0usize;
     let mut interrupted_count = 0usize;
-    let mut latest_call_preview: Option<String> = None;
+    let mut all_completed = true;
+    let mut latest_running: Option<String> = None;
+    let mut latest_any: Option<String> = None;
+    let mut viewed_images: Vec<String> = Vec::new();
 
     for it in items {
         match it {
@@ -790,19 +858,24 @@ fn build_work_log_row(
                 estimated_tokens,
                 duration_ms,
                 finished,
-                parent_tool_use_id,
+                parent_tool_use_id: None,
+            } => entries.push(WorkLogEntry::Thinking {
+                id: id.clone(),
+                text: text.clone(),
+                estimated_tokens: *estimated_tokens,
+                duration_ms: *duration_ms,
+                finished: *finished,
+            }),
+            TimelineItem::Plan {
+                id,
+                steps,
+                prev_steps,
             } => {
-                // 子代理的思考同其内部工具：收敛在子代理汇总下，不进主线工作过程
-                if parent_tool_use_id.is_some() {
-                    continue;
-                }
-                thinking_count += 1;
-                entries.push(WorkLogEntry::Thinking {
-                    id: id.clone(),
-                    text: text.clone(),
-                    estimated_tokens: *estimated_tokens,
-                    duration_ms: *duration_ms,
-                    finished: *finished,
+                calls.push((RunCategory::Plan, None));
+                entries.push(WorkLogEntry::TaskList {
+                    id: format!("{turn_seq}-{id}"),
+                    steps: steps.clone(),
+                    prev_steps: prev_steps.clone(),
                 });
             }
             TimelineItem::ToolCall {
@@ -817,56 +890,77 @@ fn build_work_log_row(
                 exit_code,
                 duration_ms,
                 parent_tool_use_id,
+                meta,
                 ..
             } => {
-                // D4：归属子代理的内部工具收敛在子代理汇总卡中，不与顶层工具重复刷屏
-                if parent_tool_use_id.is_some() {
+                // 子代理内部工具收在子代理行下；子代理本身单独成行；提问由「Awaiting user input」/回执占位
+                if parent_tool_use_id.is_some()
+                    || *category == ToolCategory::Subagent
+                    || is_ask_tool_name(name)
+                    || (*category == ToolCategory::Todo && has_plan)
+                {
                     continue;
                 }
-                // TodoWrite 已有专属结构化 PlanCard / Dock，不重复占据工具列表
-                if *category == ToolCategory::Todo {
-                    continue;
-                }
-                categories.push(*category);
                 // orca `NativeChatToolRunCallCounts`：失败与被拒都算 failed，被 Stop 截断的单算 interrupted
                 match status {
                     ToolStatus::Failed | ToolStatus::Denied => failed_count += 1,
                     ToolStatus::Interrupted => interrupted_count += 1,
                     _ => {}
                 }
-                let (verb, target, is_mono_target, clickable_path) =
-                    format_tool_action(*category, name, summary, *status, file_diff.as_ref(), cwd, is_zh);
-                let preview = if target.is_empty() {
-                    verb.clone()
-                } else {
-                    format!("{verb} {target}")
-                };
-                latest_call_preview = Some(preview);
-
-                if let Some(diff) = file_diff {
-                    edited_diffs.push(EditedFileSummary {
-                        entry_id: id.clone(),
-                        display_path: shorten_path_for_cwd(&diff.file_path, cwd),
-                        raw_path: diff.file_path.clone(),
-                        added_lines: diff.added_lines,
-                        removed_lines: diff.removed_lines,
-                    });
+                if *status != ToolStatus::Completed {
+                    all_completed = false;
                 }
-                entries.push(WorkLogEntry::Tool {
-                    id: id.clone(),
+                let label = tool_line_label(&ToolLineInput {
                     category: *category,
-                    raw_name: name.clone(),
-                    verb,
-                    target,
-                    is_mono_target,
-                    clickable_path,
-                    input_json: input_json.clone(),
-                    output_text: output_text.clone(),
-                    file_diff: file_diff.clone(),
+                    name,
+                    summary,
+                    input_json,
                     status: *status,
                     exit_code: *exit_code,
-                    duration_ms: *duration_ms,
+                    has_output: !output_text.trim().is_empty(),
+                    diff_path: file_diff.as_ref().map(|d| d.file_path.as_str()),
                 });
+                let command = label
+                    .is_command
+                    .then(|| label.command_detail.clone().unwrap_or_else(|| label.title.clone()));
+                calls.push((run_category(*category, name), command));
+                for path in &meta.output_images {
+                    if !viewed_images.contains(path) {
+                        viewed_images.push(path.clone());
+                    }
+                }
+                // orca `describeLatestToolCall`：命令只说命令，其它「工具名 目标」
+                let preview = if label.is_command || label.target.is_empty() {
+                    if label.target.is_empty() {
+                        name.clone()
+                    } else {
+                        label.target.clone()
+                    }
+                } else {
+                    format!("{name} {}", label.target)
+                };
+                if matches!(status, ToolStatus::Running | ToolStatus::WaitingApproval) {
+                    latest_running = Some(preview.clone());
+                }
+                latest_any = Some(preview);
+                match file_diff {
+                    Some(diff) => entries.push(WorkLogEntry::EditDiff {
+                        id: id.clone(),
+                        diff: diff.clone(),
+                        status: *status,
+                    }),
+                    None => entries.push(WorkLogEntry::Tool {
+                        id: id.clone(),
+                        category: *category,
+                        raw_name: name.clone(),
+                        label,
+                        output_text: output_text.clone(),
+                        status: *status,
+                        exit_code: *exit_code,
+                        duration_ms: *duration_ms,
+                        web_results: meta.web_results.clone(),
+                    }),
+                }
             }
             _ => {}
         }
@@ -876,92 +970,36 @@ fn build_work_log_row(
         return None;
     }
 
-    let summary_sentence =
-        format_tool_run_summary(&categories, thinking_count, is_active, is_zh);
-    let failure_suffix =
-        format_tool_run_failure_suffix(failed_count, interrupted_count, is_zh);
-
+    let run_calls: Vec<RunCall<'_>> = calls
+        .iter()
+        .map(|(category, command)| RunCall {
+            category: *category,
+            command: command.as_deref(),
+        })
+        .collect();
+    let headline = tool_run_headline(&run_calls, is_active);
+    let categories: Vec<RunCategory> = calls.iter().map(|(c, _)| *c).collect();
     Some(TimelineRow::WorkLog {
         key: format!("worklog-{turn_seq}-{seg_idx}"),
         is_active,
         entries,
-        summary_sentence,
-        failure_suffix,
-        latest_call_preview,
-        edited_diffs,
+        summary_sentence: headline
+            .as_ref()
+            .map(|h| run_headline_text(h, is_active))
+            .unwrap_or_default(),
+        header_category: (!categories.is_empty())
+            .then(|| run_shared_category(&categories).unwrap_or(RunCategory::Tool)),
+        counts_text: run_call_counts_text(failed_count, interrupted_count),
+        succeeded: !is_active && failed_count == 0 && interrupted_count == 0 && all_completed,
+        latest_call_preview: if is_active {
+            latest_running.or(latest_any)
+        } else {
+            None
+        },
+        viewed_images,
+        show_header: headline.is_some(),
         compact_top,
     })
-}
-
-/// 将原始工具名、状态与摘要规整为三态动词 + 目标 + 可点击文件路径（§5.3）。
-fn format_tool_action(
-    category: ToolCategory,
-    name: &str,
-    summary: &str,
-    status: ToolStatus,
-    file_diff: Option<&InlineFileDiff>,
-    cwd: &Path,
-    is_zh: bool,
-) -> (String, String, bool, Option<String>) {
-    let clean_summary = summary.trim();
-    let verb = tool_action_verb(category, name, status, is_zh);
-    if name.starts_with("mcp__") {
-        return (verb, clean_summary.to_string(), false, None);
-    }
-    match category {
-        ToolCategory::Shell => (verb, clean_summary.to_string(), true, None),
-        ToolCategory::Read => {
-            let clickable = (!clean_summary.is_empty()).then(|| clean_summary.to_string());
-            (verb, shorten_path_for_cwd(clean_summary, cwd), true, clickable)
-        }
-        ToolCategory::ListFiles => {
-            let target = shorten_path_for_cwd(clean_summary, cwd);
-            (verb, target, true, None)
-        }
-        ToolCategory::Edit => {
-            let raw_path = file_diff
-                .map(|d| d.file_path.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(clean_summary);
-            let clickable = (!raw_path.is_empty()).then(|| raw_path.to_string());
-            (verb, shorten_path_for_cwd(raw_path, cwd), true, clickable)
-        }
-        ToolCategory::Web => (verb, clean_summary.to_string(), true, None),
-        ToolCategory::Search
-        | ToolCategory::Subagent
-        | ToolCategory::Mcp
-        | ToolCategory::Todo
-        | ToolCategory::Other => (verb, clean_summary.to_string(), false, None),
-    }
-}
-
-/// 剥掉项目根前缀，把 `D:\Git\mini-term\crates\foo.rs` 精简为 `crates/foo.rs`。
-fn shorten_path_for_cwd(raw: &str, cwd: &Path) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    let p = Path::new(raw);
-    if let Ok(rel) = p.strip_prefix(cwd) {
-        return rel.to_string_lossy().replace('\\', "/");
-    }
-    let raw_norm = raw.replace('\\', "/");
-    let cwd_norm = cwd.to_string_lossy().replace('\\', "/");
-    let cwd_prefix = if cwd_norm.ends_with('/') {
-        cwd_norm
-    } else {
-        format!("{cwd_norm}/")
-    };
-    if cfg!(windows) {
-        if raw_norm
-            .to_ascii_lowercase()
-            .starts_with(&cwd_prefix.to_ascii_lowercase())
-        {
-            return raw_norm[cwd_prefix.len()..].to_string();
-        }
-    } else if let Some(rest) = raw_norm.strip_prefix(&cwd_prefix) {
-        return rest.to_string();
-    }
-    raw_norm
 }
 
 /// 会话正文 Markdown 排版样式（orca 阶梯：h1/h2/h3 = 1.29/1.14/1.07em 加粗 600、
@@ -1424,6 +1462,7 @@ pub(super) fn render_row(
             work_step_count,
             has_diff,
             can_rewind,
+            can_continue,
             compact_top,
             ..
         } => {
@@ -1502,6 +1541,32 @@ pub(super) fn render_row(
                             .child(format!("· ${c:.4}")),
                     )
                 });
+            // orca `NativeChatInterruptedContinue`：被停下的回合带 xs「▶ Continue」，悬停解释
+            let continue_btn = can_continue.then(|| {
+                let view = view.clone();
+                div()
+                    .id(SharedString::from(format!("turn-continue-btn-{seq_val}-{ix}")))
+                    .flex_none()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .text_size(typo.xs_size())
+                    .text_color(tokens.text_muted)
+                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_body))
+                    .tip(t("agentSession", "interruptedContinueTip"))
+                    .child(icon(ICON_PLAY, 12.0, tokens.text_muted))
+                    .child(t("agentSession", "interruptedContinue"))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| {
+                            this.trigger_notice_action(NoticeAction::Continue, window, cx);
+                        });
+                    })
+            });
 
             centered(
                 typo,
@@ -1512,7 +1577,14 @@ pub(super) fn render_row(
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(left_trigger)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(left_trigger)
+                            .children(continue_btn),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1562,18 +1634,24 @@ pub(super) fn render_row(
             is_active,
             entries,
             summary_sentence,
-            failure_suffix,
+            header_category,
+            counts_text,
+            succeeded,
             latest_call_preview,
-            edited_diffs,
+            viewed_images,
+            show_header,
             compact_top,
         } => render_work_log(
             key,
             *is_active,
             entries,
             summary_sentence,
-            failure_suffix.as_deref(),
+            *header_category,
+            counts_text.as_deref(),
+            *succeeded,
             latest_call_preview.as_deref(),
-            edited_diffs,
+            viewed_images,
+            *show_header,
             ix,
             *compact_top,
             cwd,
@@ -1588,17 +1666,42 @@ pub(super) fn render_row(
         TimelineRow::SubagentSummary {
             key,
             subagents,
+            now_ms,
             compact_top,
         } => render_subagent_summary_row(
             key,
             subagents,
+            *now_ms,
             ix,
             *compact_top,
             tokens,
             typo,
             expanded,
+            text_style,
             view,
         ),
+
+        TimelineRow::AwaitingInput {
+            key,
+            questions,
+            compact_top,
+        } => centered(
+            typo,
+            div()
+                .w_full()
+                .pt(row_top_gap(ix, *compact_top))
+                .child(render_awaiting_input_row(
+                    key, questions, expanded, tokens, typo, text_style, view,
+                )),
+        )
+        .into_any_element(),
+
+        // 设置里关了回合改动汇总（卡头「隐藏」写的同一个键）：这一行不占高度
+        TimelineRow::TurnDiffSummary { .. }
+            if !crate::store::AppStore::global(cx).read(cx).chat_show_turn_diffs() =>
+        {
+            return div().into_any_element();
+        }
 
         TimelineRow::TurnDiffSummary {
             seq,
@@ -1826,144 +1929,6 @@ pub(super) fn render_row(
             .into_any_element()
         }
 
-        TimelineRow::PlanCard {
-            id,
-            steps,
-            prev_steps,
-            compact_top,
-            ..
-        } => {
-            let done_count = steps
-                .iter()
-                .filter(|s| s.status == PlanStepStatus::Completed)
-                .count();
-            let full_key = format!("plan-full:{id}");
-            let show_full = expanded.contains(&full_key);
-            let deltas = diff_plan_steps(prev_steps, steps);
-            let show_delta_view = !show_full && !prev_steps.is_empty() && !deltas.is_empty();
-
-            centered(
-                typo,
-                div()
-                    .w_full()
-                    .pt(row_top_gap(ix, *compact_top))
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(9.0))
-                            .rounded(px(10.0))
-                            .bg(tokens.card_bg)
-                            .border_1()
-                            .border_color(tokens.border_card)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(typo.xs_size())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tokens.text_strong)
-                                            .child(icon(ICON_PLAN, 13.0, tokens.accent))
-                                            .child(tr!(
-                                                "agentSession",
-                                                "tasksProgress",
-                                                done = done_count,
-                                                total = steps.len()
-                                            )),
-                                    )
-                                    .child({
-                                        let key_toggle = full_key.clone();
-                                        let view_toggle = view.clone();
-                                        div()
-                                            .id(SharedString::from(format!("plan-toggle-{id}-{ix}")))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .hover(move |s| {
-                                                s.bg(tokens.hover_bg)
-                                                    .text_color(tokens.text_strong)
-                                            })
-                                            .text_size(typo.xxs_size())
-                                            .text_color(tokens.link)
-                                            .child(if show_full {
-                                                t("agentSession", "hideTaskList")
-                                            } else {
-                                                t("agentSession", "fullTaskList")
-                                            })
-                                            .on_click(move |_, _window, cx| {
-                                                view_toggle.update(cx, |this, cx| {
-                                                    this.toggle_expanded(&key_toggle, cx);
-                                                });
-                                            })
-                                    }),
-                            )
-                            .when(show_delta_view, |el| {
-                                el.children(deltas.iter().map(|entry| {
-                                    let (tag, color) = match entry.kind {
-                                        PlanDeltaKind::Added => {
-                                            (t("agentSession", "taskAdded"), tokens.accent)
-                                        }
-                                        PlanDeltaKind::Started => {
-                                            (t("agentSession", "taskStarted"), ui::color_ai_working())
-                                        }
-                                        PlanDeltaKind::Completed => {
-                                            (t("agentSession", "taskCompleted"), tokens.success)
-                                        }
-                                        PlanDeltaKind::Cancelled => {
-                                            (t("agentSession", "taskCancelled"), tokens.text_subtle)
-                                        }
-                                        PlanDeltaKind::Failed => {
-                                            (t("agentSession", "taskFailed"), tokens.error)
-                                        }
-                                    };
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(typo.xs_size())
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(tokens.pill_bg)
-                                                .text_size(typo.xxs_size())
-                                                .text_color(color)
-                                                .child(tag),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_color(tokens.text_body)
-                                                .when(entry.kind == PlanDeltaKind::Completed, |d| {
-                                                    d.line_through().text_color(tokens.text_muted)
-                                                })
-                                                .child(entry.label.clone()),
-                                        )
-                                }))
-                            })
-                            .when(!show_delta_view, |el| {
-                                el.children(steps.iter().map(|step| {
-                                    render_plan_step_row(step, tokens, typo)
-                                }))
-                            }),
-                    ),
-            )
-            .into_any_element()
-        }
-
         TimelineRow::SystemNotice {
             id,
             level,
@@ -1971,11 +1936,31 @@ pub(super) fn render_row(
             text,
             details,
             action,
+            record,
             is_stale,
             compact_top,
-            ..
+            key,
         } => {
-            // 审批决策微行：审批结束后留下一行紧凑记录，视觉低调不喧宾夺主
+            // 交互卡答完的结构化记录：审批记录行 / 计划回执 / 提问回执（orca 句式，渲染在 interaction.rs）
+            if let Some(record) = record {
+                return centered(
+                    typo,
+                    div()
+                        .w_full()
+                        .pt(row_top_gap(ix, *compact_top))
+                        .child(render_interaction_record(
+                            key,
+                            record,
+                            expanded,
+                            tokens,
+                            typo,
+                            text_style,
+                            view.clone(),
+                        )),
+                )
+                .into_any_element();
+            }
+            // 旧版本留下的审批决策微行（无结构化记录）：一行紧凑文本
             if *notice_kind == NoticeKind::ApprovalDecision {
                 let is_denied = text.starts_with("Denied") || text.starts_with("Cancelled") || text.starts_with("已拒绝") || text.starts_with("已取消");
                 let icon_shape = if is_denied { ICON_CLOSE } else { ICON_CHECK };
@@ -2448,82 +2433,275 @@ fn meta_icon_btn(
         .child(label)
 }
 
-/// 渲染任务清单单行（五种状态图标：Pending 空心圆 / InProgress 加粗脉冲点 / Completed 绿勾删除线 /
-/// Cancelled 灰叉删除线 / Failed 红叉），供时间线 `PlanCard` 与输入框上方可折叠 Dock 共用。
-pub(super) fn render_plan_step_row(
-    step: &PlanStep,
+/// 展开 / 收起的 `›`：展开时 150ms 转到朝下（orca `transition-transform rotate-90`），收起直接复位。
+fn disclosure_chevron(anim_key: &str, open: bool, size: f32, color: gpui::Hsla) -> AnyElement {
+    if !open {
+        return icon(ICON_CHEVRON_RIGHT, size, color).into_any_element();
+    }
+    icon(ICON_CHEVRON_RIGHT, size, color)
+        .with_animation(
+            SharedString::from(format!("chev-{anim_key}")),
+            Animation::new(Duration::from_millis(150)),
+            |el, delta| el.rotation(0.25 * delta),
+        )
+        .into_any_element()
+}
+
+/// orca `animate-pulse`：2s 一个周期，透明度在 1 与 0.5 之间起伏。
+fn pulse<E: IntoElement + gpui::Styled + 'static>(el: E, anim_key: String) -> AnyElement {
+    el.with_animation(
+        SharedString::from(anim_key),
+        Animation::new(Duration::from_millis(2000)).repeat(),
+        |el, delta| {
+            let wave = (delta * std::f32::consts::TAU).cos();
+            el.opacity(0.75 + 0.25 * wave)
+        },
+    )
+    .into_any_element()
+}
+
+fn task_status_icon(status: PlanStepStatus) -> &'static [mt_ui::icons::Shape] {
+    match status {
+        PlanStepStatus::Completed => ICON_TASK_DONE,
+        PlanStepStatus::InProgress => ICON_TASK_ACTIVE,
+        PlanStepStatus::Cancelled => ICON_TASK_SKIPPED,
+        PlanStepStatus::Failed => ICON_TASK_FAILED,
+        PlanStepStatus::Pending => ICON_TASK_PENDING,
+    }
+}
+
+/// orca `TaskRow`：14px 状态图标（失败红，其余随文字色）+ 文本；进行中加粗强色；
+/// 列全表时完成 / 跳过的划掉（变化行不划）。时间线任务清单与输入框上方 dock 共用。
+pub(super) fn render_task_row(
+    status: PlanStepStatus,
+    text: String,
+    is_change: bool,
+    base_color: gpui::Hsla,
     tokens: ChatTokens,
-    typo: ChatTypography,
 ) -> AnyElement {
-    let (mark_el, color, strike, bold) = match step.status {
-        PlanStepStatus::Completed => (
-            icon(ICON_CHECK, 12.0, tokens.success).into_any_element(),
-            tokens.text_muted,
-            true,
-            false,
-        ),
-        PlanStepStatus::InProgress => (
-            StatusDot::new(StatusKind::AiWorking)
-                .size(px(8.0))
-                .into_any_element(),
-            tokens.text_strong,
-            false,
-            true,
-        ),
-        PlanStepStatus::Cancelled => (
-            icon(ICON_CLOSE, 11.0, tokens.text_subtle).into_any_element(),
-            tokens.text_subtle,
-            true,
-            false,
-        ),
-        PlanStepStatus::Failed => (
-            icon(ICON_CLOSE, 11.5, tokens.error).into_any_element(),
-            tokens.error,
-            false,
-            false,
-        ),
-        PlanStepStatus::Pending => (
-            div()
-                .w(px(6.5))
-                .h(px(6.5))
-                .mx(px(2.5))
-                .rounded_full()
-                .border_1()
-                .border_color(tokens.text_muted)
-                .into_any_element(),
-            tokens.text_muted,
-            false,
-            false,
-        ),
+    let active = status == PlanStepStatus::InProgress;
+    let color = if active { tokens.text_strong } else { base_color };
+    let icon_color = if status == PlanStepStatus::Failed {
+        tokens.error
+    } else {
+        color
     };
+    let strike = !is_change
+        && matches!(
+            status,
+            PlanStepStatus::Completed | PlanStepStatus::Cancelled
+        );
     div()
+        .w_full()
         .flex()
-        .items_center()
-        .gap(px(8.0))
-        .text_size(typo.xs_size())
+        .items_start()
+        .gap(px(6.0))
         .text_color(color)
-        .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
-        .child(mark_el)
+        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+        .child(
+            div()
+                .flex_none()
+                .pt(px(2.0))
+                .child(icon(task_status_icon(status), 14.0, icon_color)),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .when(strike, |d| d.line_through())
-                .child(step.label.clone()),
+                .child(text),
         )
         .into_any_element()
 }
 
-/// 渲染连续工具运行摘要行（§5.3：默认折叠，运行中带 pulse 动画与末尾最新调用，结束后带 ✓ 与失败/中断计数）。
+/// 任务清单全表（orca `Checklist`）。
+fn render_task_checklist(
+    steps: &[PlanStep],
+    base_color: gpui::Hsla,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+) -> AnyElement {
+    if steps.is_empty() {
+        return div()
+            .text_size(typo.xs_size())
+            .child(t("agentSession", "taskListEmpty"))
+            .into_any_element();
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .py(px(4.0))
+        .children(
+            steps
+                .iter()
+                .map(|s| render_task_row(s.status, s.label.clone(), false, base_color, tokens)),
+        )
+        .into_any_element()
+}
+
+/// 运行里的任务清单行（orca `NativeChatTaskList` inline）：无卡片，ListChecks 16 +「Tasks」+「3/5」；
+/// 有上一版时只列变化（无变化「Tasks unchanged」）并带可折叠的「Full task list ›」，首版直接列全表。
+#[allow(clippy::too_many_arguments)]
+fn render_task_list_member(
+    id: &str,
+    steps: &[PlanStep],
+    prev_steps: &[PlanStep],
+    row_ix: usize,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    expanded: &HashSet<String>,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let faint = tokens.text_subtle;
+    let completed = completed_plan_steps(steps);
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(typo.xs_size())
+        .text_color(faint)
+        .child(icon(ICON_LIST_CHECKS, 16.0, faint))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(t("agentSession", "taskListTitle")),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("task-progress-{id}-{row_ix}")))
+                .tip(tr!(
+                    "agentSession",
+                    "taskListProgress",
+                    completed = completed,
+                    total = steps.len()
+                ))
+                .child(format!("{completed}/{}", steps.len())),
+        );
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .py(px(4.0))
+        .text_size(typo.body_size())
+        .text_color(faint)
+        .child(header);
+    if prev_steps.is_empty() {
+        col = col.child(render_task_checklist(steps, faint, tokens, typo));
+    } else {
+        let changes = diff_plan_steps(prev_steps, steps);
+        col = if changes.is_empty() {
+            col.child(
+                div()
+                    .text_size(typo.xs_size())
+                    .child(t("agentSession", "taskListUnchanged")),
+            )
+        } else {
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .py(px(4.0))
+                    .children(changes.iter().map(|change| {
+                        render_task_row(
+                            change.status,
+                            plan_delta_text(change),
+                            true,
+                            faint,
+                            tokens,
+                        )
+                    })),
+            )
+        };
+        let full_key = format!("tasks-full:{id}");
+        let open = expanded.contains(&full_key);
+        let toggle_key = full_key.clone();
+        col = col
+            .child(
+                div()
+                    .id(SharedString::from(format!("task-full-btn-{id}-{row_ix}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_size(typo.xs_size())
+                    .text_color(faint)
+                    .hover(move |s| s.text_color(tokens.text_body))
+                    .child(t("agentSession", "taskListShowAll"))
+                    .child(disclosure_chevron(&full_key, open, 14.0, faint))
+                    .on_click(move |_, _window, cx| {
+                        view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
+                    }),
+            )
+            .when(open, |c| {
+                c.child(render_task_checklist(steps, faint, tokens, typo))
+            });
+    }
+    col.into_any_element()
+}
+
+/// 运行头下直接显示 agent 看过的图片（orca `nativeChatToolRunViewedImages`）：缩略图点开原文件。
+fn render_viewed_images(
+    key: &str,
+    paths: &[String],
+    cwd: &Path,
+    tokens: ChatTokens,
+) -> AnyElement {
+    div()
+        .mt(px(4.0))
+        .flex()
+        .flex_wrap()
+        .gap(px(6.0))
+        .children(paths.iter().enumerate().map(|(pidx, raw)| {
+            let abs = resolve_file_in_cwd(cwd, raw);
+            let open_path = abs.clone();
+            div()
+                .id(SharedString::from(format!("run-img-{key}-{pidx}")))
+                .w(px(96.0))
+                .h(px(72.0))
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(tokens.code_border)
+                .bg(tokens.code_bg)
+                .cursor_pointer()
+                .tip(raw.clone())
+                .child(img(abs).w_full().h_full().object_fit(ObjectFit::Cover))
+                .on_click(move |_, window, cx| {
+                    let store = crate::store::AppStore::global(cx);
+                    crate::workbench_area::open_active_file(
+                        store,
+                        open_path.clone(),
+                        None,
+                        window,
+                        cx,
+                    );
+                })
+        }))
+        .into_any_element()
+}
+
+/// 工具运行（orca `NativeChatToolRun`）：
+/// - 头部 ≥24px、正文字号、`leading-relaxed`；结束后左侧 14px 类别图标（同类用该类，混合用扳手），
+///   句子弱色、悬停变正文色；运行中句子正文色 + pulse、最宽 72%，右侧 xs 弱色显示最新调用；
+/// - 「· 1 failed, 2 interrupted」xs 弱色不标红；全部成功时 12px 弱色 ✓；**没有 chevron**；
+/// - 看过的图片在折叠头下直接出缩略图；展开为左侧 1px 竖线（ml 7 / pl 13）的成员列表，不设步数上限。
 #[allow(clippy::too_many_arguments)]
 fn render_work_log(
     key: &str,
     is_active: bool,
     entries: &[WorkLogEntry],
     summary_sentence: &str,
-    failure_suffix: Option<&str>,
+    header_category: Option<RunCategory>,
+    counts_text: Option<&str>,
+    succeeded: bool,
     latest_call_preview: Option<&str>,
-    edited_diffs: &[EditedFileSummary],
+    viewed_images: &[String],
+    show_header: bool,
     ix: usize,
     compact_top: bool,
     cwd: &Path,
@@ -2534,43 +2712,136 @@ fn render_work_log(
     diff_cache: &HashMap<String, (Entity<DiffState>, usize)>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
-    // §5.3：连续调用运行摘要默认折叠，点击展开为带左竖线的缩进列表
+    let faint = tokens.text_subtle;
+    let members = |view: Entity<AgentSessionView>| {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(eidx, entry)| {
+                render_work_log_entry(
+                    entry,
+                    ix,
+                    eidx,
+                    cwd,
+                    tokens,
+                    typo,
+                    expanded,
+                    copied_msg_id,
+                    diff_cache,
+                    view.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 只有思考、没有调用的段：不挂运行头，推理行直接列出
+    if !show_header {
+        return centered(
+            typo,
+            div()
+                .w_full()
+                .pt(row_top_gap(ix, compact_top))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(members(view)),
+        )
+        .into_any_element();
+    }
+
     let is_open = expanded.contains(key);
-    let show_all_key = format!("{key}:all");
-    let show_all = expanded.contains(&show_all_key);
-
-    let total_steps = entries.len();
     let toggle_key = key.to_string();
-    let hidden_count = if is_open && !show_all && total_steps > MAX_VISIBLE_WORK_LOG {
-        total_steps - MAX_VISIBLE_WORK_LOG
-    } else {
-        0
-    };
-    let visible_entries = if is_open {
-        &entries[hidden_count..]
-    } else {
-        &[]
-    };
-    let has_failures = failure_suffix.is_some();
+    let group = SharedString::from(format!("run-hdr-{key}"));
 
-    let leading_indicator: AnyElement = if is_active {
-        div()
-            .flex_none()
-            .child(StatusDot::new(StatusKind::AiWorking).size(px(7.5)))
-            .with_animation(
-                SharedString::from(format!("wl-pulse-{key}")),
-                Animation::new(Duration::from_millis(1200)).repeat(),
-                |el, delta| {
-                    let wave = (delta * std::f32::consts::PI).sin();
-                    el.opacity(0.35 + 0.65 * wave)
-                },
-            )
-            .into_any_element()
-    } else if has_failures {
-        icon(ICON_ALERT, 12.5, tokens.warning).into_any_element()
+    let sentence = div()
+        .min_w_0()
+        .line_clamp(2)
+        .text_size(typo.body_size())
+        .line_height(relative(1.625))
+        .child(summary_sentence.to_string());
+    let sentence_el: AnyElement = if is_active {
+        pulse(
+            sentence.flex_none().max_w(relative(0.72)).text_color(tokens.text_body),
+            format!("run-pulse-{key}"),
+        )
     } else {
-        icon(ICON_CHECK, 12.5, tokens.success).into_any_element()
+        sentence
+            .text_color(faint)
+            .group_hover(group.clone(), move |s| s.text_color(tokens.text_body))
+            .into_any_element()
     };
+
+    let header = div()
+        .id(SharedString::from(format!("wl-hdr-{key}-{ix}")))
+        .group(group.clone())
+        .w_full()
+        .min_h(px(24.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .flex()
+        .items_start()
+        .gap(px(6.0))
+        .when(!is_active, |el| {
+            el.when_some(header_category, |el, cat| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .h(px(typo.body_px * 1.625))
+                        .flex()
+                        .items_center()
+                        .child(icon(run_category_icon(cat), 14.0, faint)),
+                )
+            })
+        })
+        .child(sentence_el)
+        .when_some(counts_text, |el, counts| {
+            el.child(
+                div()
+                    .flex_none()
+                    .h(px(typo.body_px * 1.625))
+                    .flex()
+                    .items_center()
+                    .text_size(typo.xs_size())
+                    .text_color(faint)
+                    .group_hover(group.clone(), move |s| s.text_color(tokens.text_body))
+                    .child(format!(" · {counts}")),
+            )
+        })
+        .when(!is_active && succeeded, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .h(px(typo.body_px * 1.625))
+                    .flex()
+                    .items_center()
+                    .child(icon(ICON_CHECK, 12.0, faint)),
+            )
+        })
+        .when_some(latest_call_preview.filter(|_| is_active), |el, preview| {
+            el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(typo.body_px * 1.625))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(typo.xs_size())
+                            .text_color(faint)
+                            .child(preview.to_string()),
+                    ),
+            )
+        })
+        .on_click({
+            let view = view.clone();
+            move |_, _window, cx| {
+                view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
+            }
+        });
 
     centered(
         typo,
@@ -2579,68 +2850,121 @@ fn render_work_log(
             .pt(row_top_gap(ix, compact_top))
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .child(header)
+            .when(!viewed_images.is_empty(), |el| {
+                el.child(render_viewed_images(key, viewed_images, cwd, tokens))
+            })
+            .when(is_open, |el| {
+                el.child(
+                    div()
+                        .mt(px(2.0))
+                        .ml(px(7.0))
+                        .pl(px(13.0))
+                        .border_l_1()
+                        .border_color(tokens.code_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(members(view.clone())),
+                )
+            }),
+    )
+    .into_any_element()
+}
+
+/// 子代理行（orca `NativeChatSubagentRun`）：单个是一条事件行（Bot 14 + 右下角运行中转圈 / 失败红 ✕
+/// 徽标 + 名称），多个是汇总行「Kicked off 3 subagents · 2 working +1 failed · 12s · 34k tokens」，
+/// 默认收起，展开逐个列出。打开子代理 sheet 属 B6，这里不放「Open」按钮。
+#[allow(clippy::too_many_arguments)]
+fn render_subagent_summary_row(
+    key: &str,
+    subagents: &[SubagentCallSummary],
+    now_ms: i64,
+    ix: usize,
+    compact_top: bool,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    expanded: &HashSet<String>,
+    text_style: &TextViewStyle,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let faint = tokens.text_subtle;
+    if let [single] = subagents {
+        return centered(
+            typo,
+            div()
+                .w_full()
+                .pt(row_top_gap(ix, compact_top))
+                .child(render_subagent_event_row(
+                    single, now_ms, ix, tokens, typo, expanded, text_style, view,
+                )),
+        )
+        .into_any_element();
+    }
+
+    let header = subagent_group_header(subagents);
+    let is_open = expanded.contains(key);
+    let toggle_key = key.to_string();
+    let group = SharedString::from(format!("sub-grp-{key}"));
+    let (verdict_state, verdict_count) = header.verdict();
+    let mut parts: Vec<String> = vec![subagent_group_headline(&header)];
+    parts.push(subagent_state_text(verdict_state, verdict_count, header.total));
+    let alert = header
+        .alert()
+        .map(|(state, count)| format!("+{}", subagent_state_text(state, count, header.total)));
+    let tail: Vec<String> = header
+        .elapsed_ms(now_ms)
+        .map(|ms| format_run_duration_secs(ms / 1000))
+        .into_iter()
+        .chain(header.tokens.map(subagent_tokens_text))
+        .collect();
+
+    centered(
+        typo,
+        div()
+            .w_full()
+            .pt(row_top_gap(ix, compact_top))
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .id(SharedString::from(format!("wl-hdr-{key}-{ix}")))
-                    .px(px(6.0))
-                    .py(px(3.5))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(tokens.hover_bg))
+                    .id(SharedString::from(format!("sub-grp-hdr-{key}-{ix}")))
+                    .group(group.clone())
+                    .w_full()
+                    .min_h(px(26.0))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .text_size(typo.xs_size())
-                    .text_color(if is_active {
-                        tokens.text_body
-                    } else {
-                        tokens.text_muted
-                    })
-                    .child(leading_indicator)
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .text_size(typo.body_size())
+                    .text_color(faint)
+                    .child(subagent_icon_with_badge(
+                        &format!("grp-{key}"),
+                        header.is_working(),
+                        header.failed > 0 && !header.is_working(),
+                        tokens,
+                    ))
                     .child(
                         div()
-                            .flex_none()
-                            .text_color(if is_active {
-                                tokens.text_strong
-                            } else {
-                                tokens.text_body
-                            })
-                            .child(summary_sentence.to_string()),
+                            .min_w_0()
+                            .truncate()
+                            .group_hover(group.clone(), move |s| s.text_color(tokens.text_body))
+                            .child(parts.join(" · ")),
                     )
-                    .when_some(failure_suffix, |el, suffix| {
+                    .when_some(alert, |el, alert| {
+                        el.child(div().flex_none().text_color(tokens.error).child(alert))
+                    })
+                    .when(!tail.is_empty(), |el| {
                         el.child(
                             div()
                                 .flex_none()
-                                .text_color(tokens.error)
-                                .child(suffix.to_string()),
+                                .text_size(typo.xs_size())
+                                .child(format!("· {}", tail.join(" · "))),
                         )
                     })
-                    .when(is_active, |el| {
-                        el.when_some(latest_call_preview, |el, preview| {
-                            el.child(
-                                ui::mono(div())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_subtle)
-                                    .child(format!("· {preview}")),
-                            )
-                        })
-                    })
-                    .when(!is_active || latest_call_preview.is_none(), |el| {
-                        el.child(div().flex_1())
-                    })
-                    .child(icon(
-                        if is_open {
-                            ICON_CHEVRON_DOWN
-                        } else {
-                            ICON_CHEVRON_RIGHT
-                        },
-                        12.0,
-                        tokens.text_muted,
-                    ))
+                    .child(div().flex_1())
+                    .child(disclosure_chevron(key, is_open, 14.0, faint))
                     .on_click({
                         let view = view.clone();
                         move |_, _window, cx| {
@@ -2648,131 +2972,26 @@ fn render_work_log(
                         }
                     }),
             )
-            .when(!is_open && !edited_diffs.is_empty(), |el| {
-                el.child(
-                    div()
-                        .ml(px(12.0))
-                        .pl(px(10.0))
-                        .border_l_1()
-                        .border_color(tokens.border_soft)
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(edited_diffs.iter().enumerate().map(|(didx, d)| {
-                            let target_cwd = cwd.to_path_buf();
-                            let raw = d.raw_path.clone();
-                            div()
-                                .id(SharedString::from(format!(
-                                    "wl-edit-chip-{}-{didx}",
-                                    d.entry_id
-                                )))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(tokens.pill_bg)
-                                .border_1()
-                                .border_color(tokens.border_soft)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(typo.xxs_size())
-                                .child(icon(ICON_FILE, 11.0, tokens.accent))
-                                .child(
-                                    ui::mono(div())
-                                        .text_color(tokens.text_body)
-                                        .child(d.display_path.clone()),
-                                )
-                                .child(
-                                    ui::mono(div())
-                                        .text_color(ui::diff_add_text())
-                                        .child(format!("+{}", d.added_lines)),
-                                )
-                                .child(
-                                    ui::mono(div())
-                                        .text_color(ui::diff_del_text())
-                                        .child(format!("−{}", d.removed_lines)),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let abs = resolve_file_in_cwd(&target_cwd, &raw);
-                                    let store = crate::store::AppStore::global(cx);
-                                    crate::workbench_area::open_active_file(
-                                        store, abs, None, window, cx,
-                                    );
-                                })
-                        })),
-                )
-            })
             .when(is_open, |el| {
-                let show_all_toggle = show_all_key.clone();
                 el.child(
                     div()
-                        .ml(px(10.0))
-                        .pl(px(12.0))
-                        .py(px(2.0))
+                        .mt(px(2.0))
+                        .ml(px(7.0))
+                        .pl(px(13.0))
                         .border_l_1()
-                        .border_color(tokens.border_soft)
+                        .border_color(tokens.code_border)
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .when(hidden_count > 0, |col| {
-                            let key_btn = show_all_toggle.clone();
-                            let view = view.clone();
-                            col.child(
-                                div()
-                                    .id(SharedString::from(format!("wl-more-{key}-{ix}")))
-                                    .px(px(6.0))
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_muted)
-                                    .child(tr!(
-                                        "agentSession",
-                                        "workLogShowEarlier",
-                                        count = hidden_count
-                                    ))
-                                    .on_click(move |_, _window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.toggle_expanded(&key_btn, cx);
-                                        });
-                                    }),
-                            )
-                        })
-                        .when(show_all && total_steps > MAX_VISIBLE_WORK_LOG, |col| {
-                            let key_btn = show_all_toggle;
-                            let view = view.clone();
-                            col.child(
-                                div()
-                                    .id(SharedString::from(format!("wl-less-{key}-{ix}")))
-                                    .px(px(6.0))
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_muted)
-                                    .child(t("agentSession", "workLogCollapseEarlier"))
-                                    .on_click(move |_, _window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.toggle_expanded(&key_btn, cx);
-                                        });
-                                    }),
-                            )
-                        })
-                        .children(visible_entries.iter().enumerate().map(|(eidx, entry)| {
-                            render_work_log_entry(
-                                entry,
+                        .children(subagents.iter().map(|sub| {
+                            render_subagent_event_row(
+                                sub,
+                                now_ms,
                                 ix,
-                                eidx,
-                                cwd,
                                 tokens,
                                 typo,
                                 expanded,
-                                copied_msg_id,
-                                diff_cache,
+                                text_style,
                                 view.clone(),
                             )
                         })),
@@ -2782,212 +3001,210 @@ fn render_work_log(
     .into_any_element()
 }
 
-/// 渲染子代理行内状态 / 多子代理汇总行（D4 / §5.3）。
+/// Bot 14px + 右下角徽标：运行中转圈、失败红 ✕。
+fn subagent_icon_with_badge(
+    anim_key: &str,
+    working: bool,
+    failed: bool,
+    tokens: ChatTokens,
+) -> AnyElement {
+    let faint = tokens.text_subtle;
+    div()
+        .relative()
+        .flex_none()
+        .size(px(14.0))
+        .child(icon(ICON_BOT, 14.0, faint))
+        .when(working, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(-3.0))
+                    .bottom(px(-3.0))
+                    .size(px(8.0))
+                    .rounded_full()
+                    .bg(tokens.card_bg)
+                    .child(
+                        icon(ICON_LOADER, 8.0, faint).with_animation(
+                            SharedString::from(format!("sub-spin-{anim_key}")),
+                            Animation::new(Duration::from_millis(1000)).repeat(),
+                            |el, delta| el.rotation(delta),
+                        ),
+                    ),
+            )
+        })
+        .when(failed, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(-3.0))
+                    .bottom(px(-3.0))
+                    .size(px(8.0))
+                    .rounded_full()
+                    .bg(tokens.card_bg)
+                    .child(icon(ICON_CLOSE, 8.0, tokens.error)),
+            )
+        })
+        .into_any_element()
+}
+
+/// 单个子代理事件行：展开后运行中显示当前动作，结束后显示结果（Markdown）+「角色 · 模型 · 12k tokens」。
 #[allow(clippy::too_many_arguments)]
-fn render_subagent_summary_row(
-    key: &str,
-    subagents: &[SubagentCallSummary],
+fn render_subagent_event_row(
+    sub: &SubagentCallSummary,
+    now_ms: i64,
     ix: usize,
-    compact_top: bool,
     tokens: ChatTokens,
     typo: ChatTypography,
     expanded: &HashSet<String>,
+    text_style: &TextViewStyle,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
-    let is_open = expanded.contains(key);
-    let working = subagents
-        .iter()
-        .filter(|s| matches!(s.status, ToolStatus::Running | ToolStatus::WaitingApproval))
-        .count();
-    let failed = subagents
-        .iter()
-        .filter(|s| matches!(s.status, ToolStatus::Failed | ToolStatus::Denied))
-        .count();
-    let total_dur_ms: u64 = subagents.iter().filter_map(|s| s.duration_ms).sum();
-
-    let title = if subagents.len() == 1 {
-        subagents[0].label.clone()
+    let faint = tokens.text_subtle;
+    let sub_key = format!("sub:{}", sub.id);
+    let is_open = expanded.contains(&sub_key);
+    let toggle_key = sub_key.clone();
+    let working = matches!(sub.status, ToolStatus::Running | ToolStatus::WaitingApproval);
+    let failed = sub.status == ToolStatus::Failed;
+    let name = if sub.label.trim().is_empty() {
+        t("agentSession", "subagentUnnamed").to_string()
     } else {
-        let mut parts = vec![tr!("agentSession", "subagentCount", count = subagents.len())];
-        if working > 0 {
-            parts.push(tr!("agentSession", "subagentWorking", count = working));
-        }
-        if failed > 0 {
-            parts.push(tr!("agentSession", "subagentFailed", count = failed));
-        }
-        parts.join(" · ")
+        sub.label.clone()
     };
+    let elapsed_ms = if working {
+        sub.started_at_ms
+            .map(|s| now_ms.saturating_sub(s).max(0) as u64)
+    } else {
+        sub.duration_ms.or(sub.meta.total_duration_ms)
+    };
+    let meta_line: Vec<String> = sub
+        .meta
+        .role
+        .clone()
+        .into_iter()
+        .chain(sub.meta.model.clone())
+        .chain(sub.meta.total_tokens.map(subagent_tokens_text))
+        .collect();
+    let group = SharedString::from(format!("sub-row-{}", sub.id));
 
-    let status_icon: AnyElement = if working > 0 {
-        div()
-            .child(StatusDot::new(StatusKind::AiWorking).size(px(7.5)))
-            .with_animation(
-                SharedString::from(format!("sub-pulse-{key}")),
-                Animation::new(Duration::from_millis(1200)).repeat(),
-                |el, delta| {
-                    let wave = (delta * std::f32::consts::PI).sin();
-                    el.opacity(0.35 + 0.65 * wave)
-                },
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(SharedString::from(format!("sub-row-{}-{ix}", sub.id)))
+                .group(group.clone())
+                .w_full()
+                .min_h(px(26.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(typo.body_size())
+                .child(subagent_icon_with_badge(&sub.id, working, failed, tokens))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(tokens.text_body)
+                        .group_hover(group.clone(), move |s| s.text_color(tokens.text_strong))
+                        .child(name),
+                )
+                .child(div().flex_1())
+                .when_some(elapsed_ms.filter(|&ms| ms > 0), |el, ms| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(typo.xs_size())
+                            .text_color(faint)
+                            .child(format_tool_duration(ms)),
+                    )
+                })
+                .child(disclosure_chevron(&sub_key, is_open, 14.0, faint))
+                .on_click(move |_, _window, cx| {
+                    view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
+                }),
+        )
+        .when(is_open, |el| {
+            let body: AnyElement = if working {
+                div()
+                    .text_size(typo.xs_size())
+                    .text_color(faint)
+                    .child(
+                        sub.last_child_action
+                            .clone()
+                            .unwrap_or_else(|| t("agentSession", "subagentNoSteps").to_string()),
+                    )
+                    .into_any_element()
+            } else if sub.output_preview.trim().is_empty() {
+                div()
+                    .text_size(typo.xs_size())
+                    .text_color(faint)
+                    .child(t("agentSession", "subagentNoReply"))
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(typo.body_size())
+                    .text_color(tokens.text_body)
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("sub-result-{}", sub.id)),
+                            SharedString::from(truncate_display(&sub.output_preview, 4000)),
+                        )
+                        .style(text_style.clone())
+                        .selectable(true),
+                    )
+                    .into_any_element()
+            };
+            el.child(
+                div()
+                    .ml(px(20.0))
+                    .mt(px(2.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(body)
+                    .when(!meta_line.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(typo.xs_size())
+                                .text_color(faint)
+                                .child(meta_line.join(" · ")),
+                        )
+                    }),
             )
-            .into_any_element()
-    } else if failed > 0 {
-        icon(ICON_CLOSE, 12.0, tokens.error).into_any_element()
-    } else {
-        icon(ICON_CHECK, 12.0, tokens.success).into_any_element()
-    };
+        })
+        .into_any_element()
+}
 
-    let toggle_key = key.to_string();
-    centered(
-        typo,
-        div()
-            .w_full()
-            .pt(row_top_gap(ix, compact_top))
+/// 工具行的名字部分：MCP 显示「Server / tool」（server 加粗、「/」弱色），其它显示原名。
+fn tool_name_element(raw_name: &str, mcp: Option<&McpIdentity>, tokens: ChatTokens) -> AnyElement {
+    match mcp {
+        Some(identity) => div()
+            .min_w_0()
+            .truncate()
             .flex()
-            .flex_col()
+            .items_center()
             .gap(px(4.0))
             .child(
                 div()
-                    .id(SharedString::from(format!("sub-hdr-{key}-{ix}")))
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.card_bg)
-                    .border_1()
-                    .border_color(tokens.border_soft)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(tokens.hover_bg))
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .text_size(typo.xs_size())
-                    .child(icon(ICON_BOT, 14.0, tokens.accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(tokens.text_strong)
-                            .child(title),
-                    )
-                    .when(subagents.len() == 1, |el| {
-                        el.when_some(subagents[0].last_child_action.as_ref(), |el, act| {
-                            el.child(
-                                ui::mono(div())
-                                    .max_w(px(220.0))
-                                    .truncate()
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_subtle)
-                                    .child(act.clone()),
-                            )
-                        })
-                    })
-                    .when(total_dur_ms > 0, |el| {
-                        el.child(
-                            ui::mono(div())
-                                .flex_none()
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_subtle)
-                                .child(format_tool_duration(total_dur_ms)),
-                        )
-                    })
-                    .child(status_icon)
-                    .child(icon(
-                        if is_open {
-                            ICON_CHEVRON_DOWN
-                        } else {
-                            ICON_CHEVRON_RIGHT
-                        },
-                        11.5,
-                        tokens.text_muted,
-                    ))
-                    .on_click(move |_, _window, cx| {
-                        view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
-                    }),
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(identity.server.clone()),
             )
-            .when(is_open, |el| {
-                el.child(
-                    div()
-                        .ml(px(12.0))
-                        .pl(px(10.0))
-                        .border_l_1()
-                        .border_color(tokens.border_soft)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .children(subagents.iter().map(|sub| {
-                            let badge = render_tool_status_badge(sub.status, tokens);
-                            div()
-                                .w_full()
-                                .p(px(8.0))
-                                .rounded(px(7.0))
-                                .bg(tokens.code_bg)
-                                .border_1()
-                                .border_color(tokens.code_border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(typo.xs_size())
-                                        .child(icon(ICON_BOT, 13.0, tokens.accent))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_color(tokens.text_strong)
-                                                .child(sub.label.clone()),
-                                        )
-                                        .when(sub.child_tool_count > 0, |d| {
-                                            d.child(
-                                                ui::mono(div())
-                                                    .text_size(typo.xxs_size())
-                                                    .text_color(tokens.text_subtle)
-                                                    .child(tr!(
-                                                        "agentSession",
-                                                        "workLogSteps",
-                                                        count = sub.child_tool_count
-                                                    )),
-                                            )
-                                        })
-                                        .when_some(sub.duration_ms, |d, ms| {
-                                            d.child(
-                                                ui::mono(div())
-                                                    .text_size(typo.xxs_size())
-                                                    .text_color(tokens.text_subtle)
-                                                    .child(format_tool_duration(ms)),
-                                            )
-                                        })
-                                        .child(badge),
-                                )
-                                .when_some(sub.last_child_action.as_ref(), |d, act| {
-                                    d.child(
-                                        ui::mono(div())
-                                            .text_size(typo.xxs_size())
-                                            .text_color(tokens.text_muted)
-                                            .child(act.clone()),
-                                    )
-                                })
-                                .when(!sub.output_preview.trim().is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(typo.xxs_size())
-                                            .line_height(relative(1.45))
-                                            .text_color(tokens.text_muted)
-                                            .child(truncate_display(&sub.output_preview, 600)),
-                                    )
-                                })
-                        })),
-                )
-            }),
-    )
-    .into_any_element()
+            .child(div().flex_none().text_color(tokens.text_subtle).child("/"))
+            .child(div().min_w_0().truncate().child(identity.tool.clone()))
+            .into_any_element(),
+        None => div()
+            .min_w_0()
+            .truncate()
+            .child(raw_name.to_string())
+            .into_any_element(),
+    }
 }
 
-/// 单条 Work Log 微行（推理块 + 14px 图标/三态动词/可点目标/红字 exit 码/耗时/可滚输出/Diff 卡）。
+/// 运行成员（orca `NativeChatToolRunMembers`）：推理行、任务清单行、编辑 diff 行、工具行。
 #[allow(clippy::too_many_arguments)]
 fn render_work_log_entry(
     entry: &WorkLogEntry,
@@ -3003,6 +3220,7 @@ fn render_work_log_entry(
 ) -> AnyElement {
     let entry_id = entry.id().to_string();
     let is_detail_open = expanded.contains(&entry_id);
+    let faint = tokens.text_subtle;
 
     match entry {
         WorkLogEntry::Thinking {
@@ -3013,11 +3231,12 @@ fn render_work_log_entry(
             ..
         } => {
             let toggle_id = entry_id.clone();
+            let has_text = !text.trim().is_empty();
             let title_el: AnyElement = if !*finished {
                 ShimmerText::new(t("agentSession", "thinkingRunning"))
                     .id(SharedString::from(format!("think-shimmer-{entry_id}-{row_ix}")))
-                    .text_size(typo.xs_size())
-                    .text_color(tokens.text_muted)
+                    .text_size(typo.body_size())
+                    .text_color(faint)
                     .into_any_element()
             } else {
                 let mut label = if let Some(ms) = duration_ms.filter(|&d| d > 0) {
@@ -3029,118 +3248,147 @@ fn render_work_log_entry(
                 if let Some(tok) = estimated_tokens.filter(|&n| n > 0) {
                     label.push_str(&format!(" · ~{tok} tok"));
                 }
-                div().flex_1().truncate().child(label).into_any_element()
+                div().truncate().child(label).into_any_element()
             };
 
             div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
                 .child(
                     div()
                         .id(SharedString::from(format!(
                             "wl-think-{entry_id}-{row_ix}-{entry_ix}"
                         )))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
+                        .w_full()
+                        .min_h(px(26.0))
+                        .rounded(px(6.0))
+                        .when(has_text, |el| el.cursor_pointer())
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .text_size(typo.xs_size())
-                        .text_color(tokens.text_muted)
-                        .child(icon(ICON_BRAIN, 13.0, tokens.text_muted))
+                        .text_size(typo.body_size())
+                        .text_color(faint)
+                        .hover(move |s| s.text_color(tokens.text_body))
+                        .child(icon(ICON_BRAIN, 14.0, faint))
                         .child(div().flex_1().min_w_0().child(title_el))
-                        .child(icon(
-                            if is_detail_open {
-                                ICON_CHEVRON_DOWN
-                            } else {
-                                ICON_CHEVRON_RIGHT
-                            },
-                            11.0,
-                            tokens.text_muted,
-                        ))
-                        .on_click(move |_, _window, cx| {
-                            view.update(cx, |this, cx| this.toggle_expanded(&toggle_id, cx));
+                        .when(has_text, |el| {
+                            el.child(disclosure_chevron(&entry_id, is_detail_open, 14.0, faint))
+                                .on_click(move |_, _window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.toggle_expanded(&toggle_id, cx);
+                                    });
+                                })
                         }),
                 )
-                .when(is_detail_open && !text.trim().is_empty(), |el| {
+                .when(is_detail_open && has_text, |el| {
                     el.child(
                         div()
-                            .ml(px(18.0))
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.code_bg)
-                            .border_1()
-                            .border_color(tokens.code_border)
+                            .ml(px(20.0))
+                            .mb(px(4.0))
                             .text_size(typo.xs_size())
                             .line_height(relative(1.5))
-                            .text_color(tokens.text_muted)
+                            .text_color(faint)
                             .child(truncate_display(text, 4000)),
                     )
                 })
                 .into_any_element()
         }
 
+        WorkLogEntry::TaskList {
+            id,
+            steps,
+            prev_steps,
+        } => render_task_list_member(
+            id, steps, prev_steps, row_ix, tokens, typo, expanded, view,
+        ),
+
+        WorkLogEntry::EditDiff { id, diff, .. } => {
+            let cached = diff_cache.get(&format!("tool-diff:{id}")).cloned();
+            render_edit_diff_row(
+                id,
+                diff,
+                cwd,
+                is_detail_open,
+                copied_msg_id,
+                cached,
+                tokens,
+                typo,
+                view,
+            )
+        }
+
         WorkLogEntry::Tool {
             category,
-            verb,
-            target,
-            is_mono_target,
-            clickable_path,
-            input_json,
+            raw_name,
+            label,
             output_text,
-            file_diff,
             status,
             exit_code,
             duration_ms,
+            web_results,
             ..
         } => {
             let toggle_id = entry_id.clone();
-            let has_detail =
-                !input_json.is_empty() || !output_text.is_empty() || file_diff.is_some();
-            let icon_color = match status {
-                ToolStatus::Running => ui::color_ai_working(),
-                ToolStatus::WaitingApproval => tokens.attention,
-                ToolStatus::Failed => tokens.error,
-                ToolStatus::Completed | ToolStatus::Denied | ToolStatus::Interrupted => {
-                    tokens.text_muted
-                }
-            };
-            let non_zero_exit = exit_code.filter(|&c| c != 0);
-            let full_cmd = if *category == ToolCategory::Shell {
-                extract_shell_command_from_input(input_json).or_else(|| {
-                    (!target.is_empty()).then(|| target.clone())
-                })
+            let failed = *status == ToolStatus::Failed;
+            let has_detail = !output_text.trim().is_empty()
+                || label.command_detail.is_some()
+                || !web_results.is_empty();
+            let icon_shape = if label.mcp.is_some() {
+                ICON_PLUG
             } else {
-                None
+                tool_category_icon(*category)
             };
+            let icon_color = if failed {
+                tokens.error_icon
+            } else {
+                faint
+            };
+            let group = SharedString::from(format!("tool-line-{entry_id}-{row_ix}"));
+            // 运行里的命令行只显示命令本身：运行头已经说了「跑过」，动词只留给读屏
+            let command_alone = label.is_command && label.verb.is_some() && !label.target.is_empty();
             let output_full_key = format!("output-full:{entry_id}");
             let show_full_output = expanded.contains(&output_full_key);
-            let output_char_len = output_text.chars().count();
-            let output_truncated = output_char_len > TOOL_OUTPUT_PREVIEW_CHARS && !show_full_output;
+            let output_truncated =
+                output_text.chars().count() > TOOL_OUTPUT_PREVIEW_CHARS && !show_full_output;
 
-            let target_el: Option<AnyElement> = if target.is_empty() {
+            let verb_el: Option<AnyElement> = if command_alone {
                 None
-            } else if let Some(raw_path) = clickable_path.clone() {
+            } else {
+                let el: AnyElement = match label.verb {
+                    Some(verb) => div()
+                        .flex_none()
+                        .child(tool_row_verb_text(verb))
+                        .into_any_element(),
+                    None => tool_name_element(raw_name, label.mcp.as_ref(), tokens),
+                };
+                Some(
+                    div()
+                        .min_w_0()
+                        .flex_none()
+                        .text_color(faint)
+                        .group_hover(group.clone(), move |s| s.text_color(tokens.text_body))
+                        .child(el)
+                        .into_any_element(),
+                )
+            };
+
+            let target_el: Option<AnyElement> = if label.target.is_empty() {
+                None
+            } else if let Some(raw_path) = label.file_path.clone() {
                 let abs = resolve_file_in_cwd(cwd, &raw_path);
-                let label_div = div()
-                    .truncate()
-                    .text_size(typo.xxs_size())
-                    .text_color(tokens.text_muted)
-                    .child(target.clone());
                 Some(
                     div()
                         .id(SharedString::from(format!(
                             "wl-target-{entry_id}-{row_ix}-{entry_ix}"
                         )))
-                        .flex_1()
-                        .min_w(px(0.0))
+                        .min_w_0()
+                        .truncate()
                         .cursor_pointer()
+                        .text_color(tokens.text_body)
                         .hover(move |s| s.underline().text_color(tokens.text_strong))
+                        .tip(label.title.clone())
+                        .child(label.target.clone())
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let store = crate::store::AppStore::global(cx);
@@ -3152,28 +3400,21 @@ fn render_work_log_entry(
                                 cx,
                             );
                         })
-                        .child(if *is_mono_target {
-                            ui::mono(label_div)
-                        } else {
-                            label_div
-                        })
                         .into_any_element(),
                 )
             } else {
-                let t_el = div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(typo.xxs_size())
-                    .text_color(tokens.text_muted)
-                    .child(target.clone());
                 Some(
-                    if *is_mono_target {
-                        ui::mono(t_el)
-                    } else {
-                        t_el
-                    }
-                    .into_any_element(),
+                    div()
+                        .id(SharedString::from(format!(
+                            "wl-tgt-{entry_id}-{row_ix}-{entry_ix}"
+                        )))
+                        .min_w_0()
+                        .truncate()
+                        .text_color(tokens.text_body)
+                        .group_hover(group.clone(), move |s| s.text_color(tokens.text_strong))
+                        .tip(label.title.clone())
+                        .child(label.target.clone())
+                        .into_any_element(),
                 )
             };
 
@@ -3181,90 +3422,55 @@ fn render_work_log_entry(
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
                 .child(
                     div()
                         .id(SharedString::from(format!(
                             "wl-tool-{entry_id}-{row_ix}-{entry_ix}"
                         )))
+                        .group(group.clone())
                         .w_full()
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .when(has_detail, |el| {
-                            el.cursor_pointer().hover(move |s| s.bg(tokens.hover_bg))
-                        })
+                        .min_h(px(26.0))
+                        .rounded(px(6.0))
+                        .when(has_detail, |el| el.cursor_pointer())
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .text_size(typo.xs_size())
-                        .child(icon(tool_category_icon(*category), 14.0, icon_color))
+                        .text_size(typo.body_size())
+                        .child(div().flex_none().child(icon(icon_shape, 14.0, icon_color)))
+                        .children(verb_el)
+                        .children(target_el)
                         .child(
                             div()
+                                .ml_auto()
+                                .pl(px(8.0))
                                 .flex_none()
-                                .text_color(if *status == ToolStatus::Failed {
-                                    tokens.error
-                                } else {
-                                    tokens.text_body
-                                })
-                                .child(verb.clone()),
-                        )
-                        .children(target_el)
-                        .when(target.is_empty(), |el| el.child(div().flex_1()))
-                        .when_some(file_diff.as_ref(), |el, diff| {
-                            el.child(
-                                ui::mono(div())
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(typo.xxs_size())
-                                    .child(
-                                        div()
-                                            .text_color(ui::diff_add_text())
-                                            .child(format!("+{}", diff.added_lines)),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(typo.xs_size())
+                                .when_some(*exit_code, |el, code| {
+                                    el.child(
+                                        ui::mono(div())
+                                            .text_color(if code == 0 { faint } else { tokens.error })
+                                            .child(tr!("agentSession", "toolExitCode", code = code)),
                                     )
-                                    .child(
-                                        div()
-                                            .text_color(ui::diff_del_text())
-                                            .child(format!("−{}", diff.removed_lines)),
-                                    ),
-                            )
-                        })
-                        .when_some(non_zero_exit, |el, code| {
-                            el.child(
-                                ui::mono(div())
-                                    .flex_none()
-                                    .px(px(4.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(ui::diff_del_bg())
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.error)
-                                    .child(tr!("agentSession", "exitCode", code = code)),
-                            )
-                        })
-                        .when_some(duration_ms.filter(|&d| d > 0), |el, ms| {
-                            el.child(
-                                ui::mono(div())
-                                    .flex_none()
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_subtle)
-                                    .child(format_tool_duration(ms)),
-                            )
-                        })
-                        .child(render_tool_status_badge(*status, tokens))
-                        .when(has_detail, |el| {
-                            el.child(icon(
-                                if is_detail_open {
-                                    ICON_CHEVRON_DOWN
-                                } else {
-                                    ICON_CHEVRON_RIGHT
-                                },
-                                11.0,
-                                tokens.text_muted,
-                            ))
-                        })
+                                })
+                                .when_some(*duration_ms, |el, ms| {
+                                    el.child(
+                                        ui::mono(div())
+                                            .text_color(faint)
+                                            .child(format_tool_duration(ms)),
+                                    )
+                                })
+                                .when(has_detail, |el| {
+                                    el.child(disclosure_chevron(
+                                        &entry_id,
+                                        is_detail_open,
+                                        14.0,
+                                        faint,
+                                    ))
+                                }),
+                        )
                         .when(has_detail, |el| {
                             let view = view.clone();
                             el.on_click(move |_, _window, cx| {
@@ -3274,65 +3480,45 @@ fn render_work_log_entry(
                             })
                         }),
                 )
-                .when(is_detail_open, |el| {
-                    let cache_key = format!("tool-diff:{entry_id}");
-                    let cached_diff = diff_cache.get(&cache_key).cloned();
+                .when(is_detail_open && has_detail, |el| {
                     let full_key_click = output_full_key.clone();
                     let view_full = view.clone();
                     el.child(
                         div()
-                            .ml(px(18.0))
+                            .ml(px(20.0))
+                            .mt(px(2.0))
+                            .mb(px(4.0))
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
-                            .when_some(file_diff.as_ref(), |d, diff| {
-                                d.child(render_inline_diff_card(
-                                    &cache_key,
-                                    diff,
-                                    cwd,
-                                    copied_msg_id,
-                                    cached_diff,
-                                    tokens,
-                                    typo,
-                                    view.clone(),
+                            .gap(px(6.0))
+                            .when(!web_results.is_empty(), |d| {
+                                d.child(render_web_results(
+                                    &entry_id, web_results, row_ix, tokens, typo,
                                 ))
                             })
-                            .when_some(full_cmd, |d, cmd| {
+                            .when_some(label.command_detail.clone(), |d, cmd| {
                                 d.child(
-                                    ui::mono(div())
-                                        .w_full()
-                                        .px(px(10.0))
-                                        .py(px(7.0))
-                                        .rounded(px(7.0))
-                                        .bg(tokens.code_header_bg)
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "wl-cmd-{entry_id}-{row_ix}-{entry_ix}"
+                                        )))
+                                        .max_h(px(256.0))
+                                        .overflow_y_scroll()
+                                        .rounded(px(8.0))
+                                        .bg(tokens.code_bg)
                                         .border_1()
                                         .border_color(tokens.code_border)
-                                        .text_size(typo.code_size())
-                                        .line_height(relative(1.45))
-                                        .text_color(tokens.text_strong)
-                                        .child(format!("$ {cmd}")),
+                                        .p(px(8.0))
+                                        .child(
+                                            ui::mono(div())
+                                                .text_size(typo.code_size())
+                                                .line_height(relative(1.5))
+                                                .text_color(tokens.text_strong)
+                                                .child(cmd),
+                                        ),
                                 )
                             })
-                            .when(
-                                !input_json.is_empty()
-                                    && file_diff.is_none()
-                                    && *category != ToolCategory::Shell,
-                                |d| {
-                                    d.child(
-                                        ui::mono(div())
-                                            .p(px(8.0))
-                                            .rounded(px(7.0))
-                                            .bg(tokens.code_bg)
-                                            .border_1()
-                                            .border_color(tokens.code_border)
-                                            .text_size(typo.xxs_size())
-                                            .line_height(relative(1.45))
-                                            .text_color(tokens.text_muted)
-                                            .child(truncate_display(input_json, 2000)),
-                                    )
-                                },
-                            )
-                            .when(!output_text.is_empty(), |d| {
+                            .when(!output_text.trim().is_empty(), |d| {
                                 let rendered_text = if output_truncated {
                                     truncate_display(output_text, TOOL_OUTPUT_PREVIEW_CHARS)
                                 } else {
@@ -3340,56 +3526,55 @@ fn render_work_log_entry(
                                 };
                                 d.child(
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "wl-out-scroll-{entry_id}-{row_ix}-{entry_ix}"
+                                        )))
                                         .w_full()
-                                        .rounded(px(7.0))
+                                        .max_h(px(256.0))
+                                        .overflow_y_scroll()
+                                        .rounded(px(8.0))
                                         .bg(tokens.code_bg)
                                         .border_1()
                                         .border_color(tokens.code_border)
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
+                                        .p(px(8.0))
                                         .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "wl-out-scroll-{entry_id}-{row_ix}-{entry_ix}"
-                                                )))
-                                                .max_h(px(256.0))
-                                                .overflow_y_scroll()
-                                                .p(px(8.0))
-                                                .child(
-                                                    ui::mono(div())
-                                                        .text_size(typo.xxs_size())
-                                                        .line_height(relative(1.45))
-                                                        .text_color(tokens.text_muted)
-                                                        .child(rendered_text),
-                                                ),
-                                        )
-                                        .when(output_truncated, |box_el| {
-                                            box_el.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "wl-out-full-{entry_id}-{row_ix}-{entry_ix}"
-                                                    )))
-                                                    .px(px(8.0))
-                                                    .py(px(5.0))
-                                                    .border_t_1()
-                                                    .border_color(tokens.code_border)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                                    .text_size(typo.xxs_size())
-                                                    .text_color(tokens.link)
-                                                    .child(t("agentSession", "showFullOutput"))
-                                                    .on_click(move |_, _window, cx| {
-                                                        view_full.update(cx, |this, cx| {
-                                                            this.toggle_expanded(
-                                                                &full_key_click,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )
-                                        }),
+                                            ui::mono(div())
+                                                .text_size(typo.code_size())
+                                                .line_height(relative(1.5))
+                                                .text_color(if failed {
+                                                    tokens.error
+                                                } else {
+                                                    tokens.text_muted
+                                                })
+                                                .child(rendered_text),
+                                        ),
                                 )
+                                .when(output_truncated, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "wl-out-full-{entry_id}-{row_ix}-{entry_ix}"
+                                            )))
+                                            .flex_none()
+                                            .h(px(24.0))
+                                            .px(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .text_size(typo.xs_size())
+                                            .text_color(faint)
+                                            .hover(move |s| {
+                                                s.bg(tokens.hover_bg).text_color(tokens.text_body)
+                                            })
+                                            .child(t("agentSession", "showFullOutput"))
+                                            .on_click(move |_, _window, cx| {
+                                                view_full.update(cx, |this, cx| {
+                                                    this.toggle_expanded(&full_key_click, cx);
+                                                });
+                                            }),
+                                    )
+                                })
                             }),
                     )
                 })
@@ -3398,30 +3583,54 @@ fn render_work_log_entry(
     }
 }
 
-fn extract_shell_command_from_input(input_json: &str) -> Option<String> {
-    let val = serde_json::from_str::<serde_json::Value>(input_json).ok()?;
-    for key in ["command", "CommandLine", "cmd"] {
-        if let Some(s) = val.get(key).and_then(serde_json::Value::as_str)
-            && !s.trim().is_empty()
-        {
-            return Some(s.trim().to_string());
-        }
-    }
-    None
-}
-
-fn render_tool_status_badge(status: ToolStatus, tokens: ChatTokens) -> AnyElement {
-    match status {
-        ToolStatus::Running => StatusDot::new(StatusKind::AiWorking)
-            .size(px(7.0))
-            .into_any_element(),
-        ToolStatus::WaitingApproval => icon(ICON_ALERT, 11.5, tokens.attention).into_any_element(),
-        ToolStatus::Failed => icon(ICON_CLOSE, 11.5, tokens.error).into_any_element(),
-        ToolStatus::Denied => icon(ICON_CLOSE, 11.0, tokens.text_muted).into_any_element(),
-        // 被 Stop 截断：不是失败，灰色停止标记
-        ToolStatus::Interrupted => icon(ICON_STOP, 9.0, tokens.text_muted).into_any_element(),
-        ToolStatus::Completed => div().into_any_element(),
-    }
+/// 网页搜索结果链接（orca `NativeChatToolAnnotations` 搜索结果框）：标题 + 弱色 URL，最多 5 条。
+fn render_web_results(
+    entry_id: &str,
+    results: &[WebSearchResult],
+    row_ix: usize,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+) -> AnyElement {
+    div()
+        .w_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(tokens.code_border)
+        .p(px(4.0))
+        .flex()
+        .flex_col()
+        .children(results.iter().take(5).enumerate().map(|(ridx, hit)| {
+            let url = hit.url.clone();
+            div()
+                .id(SharedString::from(format!("wl-web-{entry_id}-{row_ix}-{ridx}")))
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(tokens.hover_bg))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(typo.xs_size())
+                        .text_color(tokens.text_body)
+                        .child(if hit.title.trim().is_empty() {
+                            hit.url.clone()
+                        } else {
+                            hit.title.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(typo.xxs_size())
+                        .text_color(tokens.text_muted)
+                        .child(hit.url.clone()),
+                )
+                .on_click(move |_, _window, cx| cx.open_url(&url))
+        }))
+        .into_any_element()
 }
 
 fn footer_ghost_btn(
@@ -3516,6 +3725,7 @@ mod tests {
                     duration_ms: Some(150),
                     started_at_ms: Some(2000),
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 },
                 TimelineItem::ToolCall {
                     id: "tc2".into(),
@@ -3530,6 +3740,7 @@ mod tests {
                     duration_ms: Some(80),
                     started_at_ms: Some(2200),
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 },
                 TimelineItem::ToolCall {
                     id: "tc3".into(),
@@ -3544,6 +3755,7 @@ mod tests {
                     duration_ms: Some(30),
                     started_at_ms: Some(2300),
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 },
                 TimelineItem::AssistantText {
                     id: "a1".into(),
@@ -3594,13 +3806,19 @@ mod tests {
                 assert!(!is_active);
                 assert_eq!(entries.len(), 4);
                 assert!(!summary_sentence.is_empty());
-                if let WorkLogEntry::Tool { verb, .. } = &entries[2] {
-                    assert_eq!(verb, "ai-memory / memory_query");
+                // orca：MCP 不加动词，显示「Server / tool」
+                if let WorkLogEntry::Tool { label, .. } = &entries[2] {
+                    assert_eq!(label.verb, None);
+                    let mcp = label.mcp.as_ref().expect("mcp identity");
+                    assert_eq!(mcp.server, "Ai memory");
+                    assert_eq!(mcp.tool, "memory query");
                 } else {
                     panic!("expected mcp tool");
                 }
-                if let WorkLogEntry::Tool { target, .. } = &entries[3] {
-                    assert_eq!(target, "docs/plans/design.md");
+                // 读取目标是文件名，悬停 / 点击用完整路径
+                if let WorkLogEntry::Tool { label, .. } = &entries[3] {
+                    assert_eq!(label.target, "design.md");
+                    assert!(label.file_path.as_deref().is_some_and(|p| p.ends_with("design.md")));
                 } else {
                     panic!("expected read tool");
                 }
@@ -3627,6 +3845,7 @@ mod tests {
             duration_ms: None,
             started_at_ms: None,
             parent_tool_use_id: parent.map(String::from),
+            meta: Default::default(),
         }
     }
 
@@ -3687,16 +3906,28 @@ mod tests {
             })
             .collect();
         assert_eq!(markdown, vec!["Main reply."]);
+        // 子代理本身不进运行成员（它的内部工具 / 思考也不），这一段只剩子代理行
         let work_logs = rows
             .iter()
             .filter(|r| matches!(r, TimelineRow::WorkLog { .. }))
             .count();
-        assert_eq!(work_logs, 1, "子代理正文被工作过程段吸收，不把它拆成两段");
-        assert!(rows.iter().any(|r| matches!(
-            r,
+        assert_eq!(work_logs, 0);
+        let sub_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| matches!(r, TimelineRow::SubagentSummary { .. }).then_some(i))
+            .collect();
+        assert_eq!(sub_rows.len(), 1, "子代理只出一行，不在最终回复下再出一张卡");
+        assert!(matches!(
+            &rows[sub_rows[0]],
             TimelineRow::SubagentSummary { subagents, .. }
                 if subagents[0].output_preview == "SUB final words"
-        )));
+        ));
+        let main_ix = rows
+            .iter()
+            .position(|r| matches!(r, TimelineRow::MarkdownBlock { .. }))
+            .unwrap();
+        assert!(sub_rows[0] < main_ix, "子代理行排在所属运行的位置，在最终回复之前");
         // 最新一条助手消息的操作行属于主线正文
         assert!(rows.iter().any(|r| matches!(
             r,
@@ -3713,16 +3944,153 @@ mod tests {
             tool("c", ToolStatus::Interrupted, None),
             tool("d", ToolStatus::Completed, None),
         ];
-        let row = build_work_log_row(1, 0, false, &items, Path::new("/repo"), false, false)
-            .expect("work log");
-        let TimelineRow::WorkLog { failure_suffix, .. } = row else {
+        let row = build_work_log_row(1, 0, false, &items, false).expect("work log");
+        let TimelineRow::WorkLog {
+            counts_text,
+            succeeded,
+            header_category,
+            ..
+        } = row
+        else {
             panic!("expected WorkLog");
         };
         assert_eq!(
-            failure_suffix,
-            format_tool_run_failure_suffix(2, 1, false),
+            counts_text,
+            run_call_counts_text(2, 1),
             "两次失败（含被拒）+ 一次中断"
         );
+        assert!(!succeeded);
+        assert_eq!(header_category, Some(RunCategory::Command));
+    }
+
+    fn b3_state(status: TurnStatus, items: Vec<TimelineItem>) -> AgentThreadState {
+        let mut st = AgentThreadState::new(
+            AgentSessionId("s1".into()),
+            "p1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/repo"),
+            None,
+            1000,
+        );
+        st.turns.push(AgentTurn {
+            id: "t1".into(),
+            seq: 1,
+            status,
+            started_at_ms: 1000,
+            completed_at_ms: (status != TurnStatus::InProgress).then_some(9000),
+            items,
+            turn_diff: None,
+            cost_usd: None,
+            cli_anchor: None,
+        });
+        st
+    }
+
+    /// orca 运行规则：结束后只有一条命令时标题就是命令；提问工具不进运行；TodoWrite 化成任务清单成员；
+    /// 看过的图片挂在运行上；不再有 6 步上限。
+    #[test]
+    fn b3_work_log_members_follow_orca_run_rules() {
+        let mut cmd = tool("a", ToolStatus::Completed, None);
+        if let TimelineItem::ToolCall { input_json, .. } = &mut cmd {
+            *input_json = r#"{"command":"cargo test -p mt-app"}"#.into();
+        }
+        let mut ask = tool("ask", ToolStatus::Completed, None);
+        if let TimelineItem::ToolCall { name, category, .. } = &mut ask {
+            *name = "AskUserQuestion".into();
+            *category = ToolCategory::Other;
+        }
+        let row = build_work_log_row(1, 0, false, &[cmd.clone(), ask], false).unwrap();
+        let TimelineRow::WorkLog {
+            summary_sentence,
+            entries,
+            succeeded,
+            ..
+        } = row
+        else {
+            panic!("expected WorkLog");
+        };
+        assert_eq!(summary_sentence, "cargo test -p mt-app");
+        assert_eq!(entries.len(), 1, "AskUserQuestion 由等待输入行 / 回执占位");
+        assert!(succeeded);
+
+        let mut read = tool("img", ToolStatus::Completed, None);
+        if let TimelineItem::ToolCall {
+            name,
+            category,
+            meta,
+            ..
+        } = &mut read
+        {
+            *name = "Read".into();
+            *category = ToolCategory::Read;
+            meta.output_images = vec!["/repo/shot.png".into()];
+        }
+        let mut todo = tool("todo", ToolStatus::Completed, None);
+        if let TimelineItem::ToolCall { name, category, .. } = &mut todo {
+            *name = "TodoWrite".into();
+            *category = ToolCategory::Todo;
+        }
+        let plan = TimelineItem::Plan {
+            id: "plan".into(),
+            steps: vec![PlanStep {
+                label: "Ship".into(),
+                status: PlanStepStatus::InProgress,
+            }],
+            prev_steps: vec![],
+        };
+        let mut items = vec![read, todo, plan];
+        for n in 0..8 {
+            items.push(tool(&format!("c{n}"), ToolStatus::Completed, None));
+        }
+        let row = build_work_log_row(1, 1, false, &items, false).unwrap();
+        let TimelineRow::WorkLog {
+            entries,
+            viewed_images,
+            header_category,
+            ..
+        } = row
+        else {
+            panic!("expected WorkLog");
+        };
+        // 1 读 + 1 任务清单 + 8 命令，TodoWrite 本身不另起一行
+        assert_eq!(entries.len(), 10);
+        assert!(matches!(entries[1], WorkLogEntry::TaskList { .. }));
+        assert_eq!(viewed_images, vec!["/repo/shot.png".to_string()]);
+        assert_eq!(header_category, Some(RunCategory::Tool), "混合运行用扳手");
+    }
+
+    /// 提问挂着时时间线出「Awaiting user input」行、不再重复「等待回答」活动行；
+    /// 用户停下的最后一回合状态条带「Continue」。
+    #[test]
+    fn b3_awaiting_input_row_and_continue_on_interrupted_turn() {
+        let mut st = b3_state(TurnStatus::InProgress, vec![]);
+        st.status = AgentRunStatus::Working;
+        st.pending_interactions.push(PendingInteraction::UserQuestion {
+            request_id: "q1".into(),
+            tool_use_id: None,
+            questions: vec![InteractiveQuestion {
+                question: "Which DB?".into(),
+                ..Default::default()
+            }],
+        });
+        let rows = project_rows(&st, &HashSet::new(), 5000);
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::AwaitingInput { key, questions, .. }
+                if key == "awaiting-q1" && questions[0].question == "Which DB?"
+        )));
+        assert!(!rows.iter().any(|r| matches!(r, TimelineRow::ActivityLine { .. })));
+
+        let mut st = b3_state(TurnStatus::Interrupted, vec![tool("a", ToolStatus::Interrupted, None)]);
+        st.status = AgentRunStatus::Idle;
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::TurnStatusBar {
+                can_continue: true,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -3773,6 +4141,7 @@ mod tests {
             duration_ms: None,
             started_at_ms: Some(2000),
             parent_tool_use_id: None,
+            meta: Default::default(),
         });
         let rows = project_rows(&st, &HashSet::new(), 19_000);
         assert!(
@@ -3811,6 +4180,7 @@ mod tests {
                 duration_ms: None,
                 started_at_ms: Some(2000),
                 parent_tool_use_id: None,
+                meta: Default::default(),
             },
             TimelineItem::SystemNotice {
                 id: "approved-tc-ping".into(),
@@ -3819,6 +4189,7 @@ mod tests {
                 notice_kind: Default::default(),
                 details: None,
                 action: None,
+                record: None,
             },
         ];
         let rows = project_rows(&st, &HashSet::new(), 19_000);

@@ -1259,6 +1259,7 @@ fn p0_4_restart_reconciles_interrupted_turn_and_stopping_queues_messages() {
                     duration_ms: None,
                     started_at_ms: Some(1100),
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 },
             ],
             turn_diff: None,
@@ -2823,4 +2824,499 @@ fn agy_real_binary_handshake_and_switch_smoke() {
         mgr.close_tab(&s.id);
         tokio::time::sleep(Duration::from_millis(150)).await;
     });
+}
+
+/// B3：Claude 提问预览、子代理元数据、Read 图片、WebSearch 链接与审批记录的 mock。
+const MOCK_CLAUDE_B3_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const result = (id, content, extra = {}) => send({
+  type: 'user',
+  message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: false }] },
+  ...extra
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'claude-b3-sess', model: 'claude-opus-5-5', permissionMode: 'default' });
+    send({
+      type: 'control_request',
+      request_id: 'ask-b3',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'toolu_ask_b3',
+        input: {
+          questions: [
+            {
+              question: 'Which layout?',
+              header: 'Layout',
+              multiSelect: false,
+              options: [
+                { label: 'Grid', description: 'Two columns', preview: '+---+---+\n| a | b |\n+---+---+' },
+                { label: 'List', description: 'One column', preview: '   ' }
+              ]
+            },
+            {
+              question: 'Which extras?',
+              header: 'Extras',
+              multiSelect: true,
+              options: [{ label: 'Dark', description: '', preview: 'never shown' }, { label: 'Compact', description: '' }]
+            }
+          ]
+        }
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'ask-b3') {
+    send({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', id: 'toolu_task', name: 'Task', input: { description: 'Survey', prompt: 'look around', subagent_type: 'Explore', model: 'haiku' } },
+          { type: 'tool_use', id: 'toolu_img', name: 'Read', input: { file_path: 'shots/screen.png' } },
+          { type: 'tool_use', id: 'toolu_txt', name: 'Read', input: { file_path: 'README.md' } },
+          { type: 'tool_use', id: 'toolu_web', name: 'WebSearch', input: { query: 'gpui animation' } },
+          { type: 'tool_use', id: 'toolu_bash', name: 'Bash', input: { command: 'rm -rf build' } }
+        ]
+      }
+    });
+    // 子代理任务帧带实时用量；后台 shell 的帧（task_type=local_bash）不算子代理
+    send({ type: 'system', subtype: 'task_started', task_id: 't1', tool_use_id: 'toolu_task', task_type: 'local_agent', description: 'Survey' });
+    send({ type: 'system', subtype: 'task_progress', task_id: 't1', tool_use_id: 'toolu_task', usage: { total_tokens: 1200, tool_uses: 3, duration_ms: 4000 } });
+    send({ type: 'system', subtype: 'task_started', task_id: 't2', tool_use_id: 'toolu_bash', task_type: 'local_bash', usage: { total_tokens: 9 } });
+    send({
+      type: 'control_request',
+      request_id: 'bash-b3',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Bash',
+        tool_use_id: 'toolu_bash',
+        input: { command: 'rm -rf build' },
+        decision_reason: 'Deletes files'
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'bash-b3') {
+    send({
+      type: 'control_request',
+      request_id: 'write-b3',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Write',
+        tool_use_id: 'toolu_write_b3',
+        input: { file_path: 'notes.md', content: 'x\n' }
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'write-b3') {
+    result('toolu_img', [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }]);
+    result('toolu_txt', [{ type: 'text', text: '# readme' }]);
+    result('toolu_web', 'Web search results for query: "gpui animation"\n\nLinks: [{"title":"GPUI docs","url":"https://gpui.rs/docs"},{"title":"dup","url":"https://gpui.rs/docs"},{"url":"https://example.com/a"}]\n\nSummary text.');
+    result('toolu_task', 'survey done', {
+      tool_use_result: { status: 'completed', totalTokens: 34000, totalDurationMs: 12000, totalToolUseCount: 7 }
+    });
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'B3 DONE' }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// B3：Claude 驱动补报提问预览（仅单选）、子代理角色 / 模型 / 用量、Read 看过的图片、
+/// WebSearch 结果链接，manager 给审批（拒绝带理由 / 允许）与提问留下结构化记录。
+#[test]
+fn claude_b3_question_preview_tool_meta_and_interaction_records() {
+    use mt_app_core::agent_session::{
+        ApprovalRecordTone, InteractionRecord, QuestionRecordAnswer, ToolCallMeta,
+        WebSearchResult,
+    };
+
+    let dir = make_temp_dir("claude-b3");
+    let bin = write_node_mock_bin(&dir, "mock-claude-b3", MOCK_CLAUDE_B3_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "b3".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let wait_pending = |want: &'static str| {
+            let mgr = mgr.clone();
+            let id = s.id.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(p) = mgr.snapshot(&id).and_then(|snap| {
+                            snap.pending_interactions
+                                .iter()
+                                .find(|p| p.request_id() == want)
+                                .cloned()
+                        }) {
+                            return p;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("等待交互 {want} 超时"))
+            }
+        };
+
+        // 1. 提问：单选题的非空预览原样保留、空白预览丢掉；多选题不带预览
+        let PendingInteraction::UserQuestion { questions, .. } = wait_pending("ask-b3").await else {
+            panic!("应是提问");
+        };
+        assert_eq!(
+            questions[0].options[0].preview.as_deref(),
+            Some("+---+---+\n| a | b |\n+---+---+")
+        );
+        assert_eq!(questions[0].options[1].preview, None);
+        assert!(questions[0].shows_previews());
+        assert!(questions[1].options.iter().all(|o| o.preview.is_none()));
+        assert!(questions.iter().all(|q| q.allow_other && q.shows_answer_field()));
+        let mut answers = HashMap::new();
+        answers.insert("Which layout?".to_string(), "Grid".to_string());
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::QuestionAnswers {
+                request_id: "ask-b3".into(),
+                answers,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. Bash 审批：带理由拒绝
+        wait_pending("bash-b3").await;
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: "bash-b3".into(),
+                decision: ApprovalDecision::Deny {
+                    reason: Some("  use cargo clean  ".into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        // 3. Write 审批：允许本次
+        wait_pending("write-b3").await;
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: "write-b3".into(),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s.id).unwrap();
+                if st.status == AgentRunStatus::Idle
+                    && st.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("回合应完成");
+        let items = &snap.turns[0].items;
+        let meta_of = |want: &str| -> ToolCallMeta {
+            items
+                .iter()
+                .find_map(|it| match it {
+                    TimelineItem::ToolCall { id, meta, .. } if id == want => Some(meta.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("缺工具 {want}"))
+        };
+
+        // 子代理：角色 / 模型来自调用参数，用量以 tool_use_result 的整趟数字为准
+        let task = meta_of("toolu_task");
+        assert_eq!(task.subagent.role.as_deref(), Some("Explore"));
+        assert_eq!(task.subagent.model.as_deref(), Some("haiku"));
+        assert_eq!(task.subagent.total_tokens, Some(34000));
+        assert_eq!(task.subagent.total_duration_ms, Some(12000));
+        assert_eq!(task.subagent.tool_use_count, Some(7));
+        // 后台 shell 的任务帧不往 Bash 调用上挂子代理数据
+        assert!(meta_of("toolu_bash").is_empty());
+        // Read 读到图片才记路径；读文本不记
+        assert_eq!(meta_of("toolu_img").output_images, vec!["shots/screen.png".to_string()]);
+        assert!(meta_of("toolu_txt").is_empty());
+        // WebSearch：按 url 去重，缺标题用 url 顶上
+        assert_eq!(
+            meta_of("toolu_web").web_results,
+            vec![
+                WebSearchResult {
+                    title: "GPUI docs".into(),
+                    url: "https://gpui.rs/docs".into()
+                },
+                WebSearchResult {
+                    title: "https://example.com/a".into(),
+                    url: "https://example.com/a".into()
+                },
+            ]
+        );
+
+        let records: Vec<&InteractionRecord> = items
+            .iter()
+            .filter_map(|it| match it {
+                TimelineItem::SystemNotice {
+                    record: Some(r), ..
+                } => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(records.len(), 3, "提问 / 拒绝 / 允许各一条记录: {records:?}");
+        assert!(matches!(
+            records[0],
+            InteractionRecord::Questions { answers, cancelled: false, at_ms: Some(_) }
+                if answers == &vec![
+                    QuestionRecordAnswer { question: "Which layout?".into(), answer: "Grid".into(), secret: false },
+                    QuestionRecordAnswer { question: "Which extras?".into(), answer: String::new(), secret: false },
+                ]
+        ));
+        assert!(matches!(
+            records[1],
+            InteractionRecord::Approval {
+                tone: ApprovalRecordTone::Denied,
+                tool,
+                detail: Some(detail),
+                reason: Some(reason),
+                said: Some(said),
+                at_ms: Some(_),
+            } if tool == "Bash" && detail == "rm -rf build" && reason == "Deletes files" && said == "use cargo clean"
+        ));
+        assert!(matches!(
+            records[2],
+            InteractionRecord::Approval { tone: ApprovalRecordTone::Allowed, tool, said: None, .. }
+                if tool == "Write"
+        ));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// B3：Codex 提问的 isOther / isSecret / required / multiline / placeholder 与 imageView 条目。
+const MOCK_CODEX_B3_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let activeThread = null;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { userAgent: 'mock-codex/0.145.0', pid: process.pid } });
+  } else if (msg.method === 'model/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'skills/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: 'thr-b3' }, model: 'gpt-5.6-codex', approvalPolicy: 'untrusted', sandbox: { type: 'workspaceWrite' } } });
+  } else if (msg.method === 'turn/start') {
+    activeThread = msg.params.threadId;
+    send({ id: msg.id, result: { turn: { id: 'turn-b3', status: 'inProgress' } } });
+    send({ method: 'turn/started', params: { threadId: activeThread, turn: { id: 'turn-b3' } } });
+    // 只有 completed、没有 started 的 imageView 也要落成一条工具
+    send({ method: 'item/completed', params: { threadId: activeThread, item: { id: 'img-1', type: 'imageView', path: 'C:/tmp/look.png' } } });
+    send({ method: 'item/started', params: { threadId: activeThread, item: { id: 'img-2', type: 'imageView', path: 'C:/tmp/again.png' } } });
+    send({ method: 'item/completed', params: { threadId: activeThread, item: { id: 'img-2', type: 'imageView', path: 'C:/tmp/again.png' } } });
+    send({
+      id: 'srv-ask-b3',
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: activeThread, turnId: 'turn-b3', itemId: 'ask-item',
+        questions: [
+          { id: 'q_env', header: 'Env', question: 'Which env?', isOther: false, options: [{ label: 'prod', description: '' }, { label: 'dev', description: '' }] },
+          { id: 'q_token', header: 'Token', question: 'API token?', isOther: true, isSecret: true, required: true, placeholder: '  sk-...  ', options: null },
+          { id: 'q_notes', header: 'Notes', question: 'Notes?', multiline: true, placeholder: '   ' }
+        ]
+      }
+    });
+  } else if (msg.id === 'srv-ask-b3' && msg.result) {
+    send({ method: 'serverRequest/resolved', params: { threadId: activeThread, requestId: 'srv-ask-b3' } });
+    send({ method: 'item/agentMessage/delta', params: { threadId: activeThread, itemId: 'msg-b3', delta: 'ok' } });
+    send({ method: 'turn/completed', params: { threadId: activeThread, turn: { id: 'turn-b3', status: 'completed' } } });
+  } else if (msg.method === 'thread/unsubscribe') {
+    send({ id: msg.id, result: {} });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+#[test]
+fn codex_b3_question_flags_and_image_view_meta() {
+    use mt_app_core::agent_session::{InteractionRecord, QuestionRecordAnswer, ToolCategory};
+
+    let dir = make_temp_dir("codex-b3");
+    let bin = write_node_mock_bin(&dir, "mock-codex-b3", MOCK_CODEX_B3_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "b3".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let questions = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(PendingInteraction::UserQuestion { questions, .. }) = mgr
+                    .snapshot(&s.id)
+                    .and_then(|snap| snap.pending_interactions.first().cloned())
+                {
+                    return questions;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("应收到 Codex 提问");
+        let [env, token, notes] = &questions[..] else {
+            panic!("应有 3 题: {questions:?}");
+        };
+        // isOther=false 且有选项：不给手填框
+        assert!(!env.allow_other && !env.shows_answer_field());
+        assert!(!env.is_secret && !env.required && !env.multiline);
+        // 秘密 + 必答 + 占位去空白
+        assert!(token.allow_other && token.is_secret && token.required);
+        assert_eq!(token.placeholder.as_deref(), Some("sk-..."));
+        // 没写 isOther 的无选项题：仍显示手填框；空白占位当没给
+        assert!(!notes.allow_other && notes.options.is_empty() && notes.shows_answer_field());
+        assert!(notes.multiline && notes.placeholder.is_none());
+
+        let mut answers = HashMap::new();
+        answers.insert("q_env".to_string(), "prod".to_string());
+        answers.insert("q_token".to_string(), "sk-secret".to_string());
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::QuestionAnswers {
+                request_id: questions_request_id(&mgr, &s.id),
+                answers,
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s.id).unwrap();
+                if st.status == AgentRunStatus::Idle
+                    && st.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("回合应完成");
+        let items = &snap.turns[0].items;
+        for (want_id, want_path) in [("img-1", "C:/tmp/look.png"), ("img-2", "C:/tmp/again.png")] {
+            assert!(
+                items.iter().any(|it| matches!(
+                    it,
+                    TimelineItem::ToolCall { id, name, category: ToolCategory::Read, status: ToolStatus::Completed, meta, .. }
+                        if id == want_id && name == "view_image" && meta.output_images == vec![want_path.to_string()]
+                )),
+                "imageView {want_id} 应落成带图片的 Read 工具: {items:?}"
+            );
+        }
+        // 秘密答案进回执时打上 secret 标记，界面据此不回显原文
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice { record: Some(InteractionRecord::Questions { answers, .. }), .. }
+                if answers == &vec![
+                    QuestionRecordAnswer { question: "Which env?".into(), answer: "prod".into(), secret: false },
+                    QuestionRecordAnswer { question: "API token?".into(), answer: "sk-secret".into(), secret: true },
+                    QuestionRecordAnswer { question: "Notes?".into(), answer: String::new(), secret: false },
+                ]
+        )));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 当前挂着的提问的 request_id（Codex 的服务端请求 id 由驱动转写）。
+fn questions_request_id(
+    mgr: &std::sync::Arc<AgentSessionManager>,
+    id: &mt_app_core::agent_session::AgentSessionId,
+) -> String {
+    mgr.snapshot(id)
+        .and_then(|snap| snap.pending_interactions.first().map(|p| p.request_id().to_string()))
+        .expect("应有挂着的提问")
 }

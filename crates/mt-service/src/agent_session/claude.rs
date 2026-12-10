@@ -23,8 +23,8 @@ use mt_app_core::agent_session::{
     DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
     InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction,
     NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
-    SkillOption, SlashCommandOption, ToolStatus, TurnOutcome, build_unified_file_patch,
-    format_effort_label, plan_claude_skill_dispatch,
+    SkillOption, SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome,
+    WebSearchResult, build_unified_file_patch, format_effort_label, plan_claude_skill_dispatch,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -444,6 +444,11 @@ impl ClaudeSessionProcess {
             }
             "system" => {
                 let sub = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
+                // 子代理任务帧（task_started / task_progress / task_notification）带实时用量，
+                // 按 tool_use_id 并到对应的 Task 调用上；帧本身照旧走下面的分支
+                if let Some((item_id, meta)) = claude_task_frame_meta(&msg) {
+                    let _ = tx.send(DriverEvent::ToolMetaUpdated { item_id, meta });
+                }
                 match sub {
                     "init" => {
                         let sid = msg
@@ -655,6 +660,13 @@ impl ClaudeSessionProcess {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 if let Some(content) = msg.get("message").and_then(|m| m.get("content")) {
                     if let Some(blocks) = content.as_array() {
+                        // 顶层 `tool_use_result` 是整条消息一份：只有一个 tool_result 时才能确定归属
+                        let result_count = blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                            .count();
+                        let tool_use_result =
+                            msg.get("tool_use_result").filter(|_| result_count == 1);
                         for b in blocks {
                             if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                                 if let Some(tid) = b.get("tool_use_id").and_then(Value::as_str) {
@@ -673,6 +685,14 @@ impl ClaudeSessionProcess {
                                         exit_code,
                                         duration_ms,
                                     });
+                                    if let Some(meta) =
+                                        stream_state.take_tool_result_meta(tid, b, tool_use_result)
+                                    {
+                                        let _ = tx.send(DriverEvent::ToolMetaUpdated {
+                                            item_id: tid.to_string(),
+                                            meta,
+                                        });
+                                    }
                                 }
                             } else if b.get("type").and_then(Value::as_str) == Some("text")
                                 && let Some(t) = b.get("text").and_then(Value::as_str)
@@ -932,6 +952,10 @@ struct ClaudeStreamParser {
     /// 子代理各自的对账表（键是 Task 调用 id）。
     subagents: HashMap<String, StreamLane>,
     tool_started_at: HashMap<String, i64>,
+    /// 工具 id → 名称与 Read 的目标路径：tool_result 到达时据此补报看过的图片 / 搜索结果 /
+    /// 子代理用量（结果里只有 tool_use_id）。结果到了就摘掉；不随回合清，后台子代理的结果
+    /// 可能落在之后的回合。
+    tool_info: HashMap<String, ClaudeToolInfo>,
     saw_user_interrupt: bool,
     /// 本回合最后一条主线（非子代理）assistant transcript 条目的 `uuid`。
     last_main_assistant_uuid: Option<String>,
@@ -988,6 +1012,36 @@ impl ClaudeStreamParser {
 
     fn record_tool_start(&mut self, id: &str, now_ms: i64) -> i64 {
         *self.tool_started_at.entry(id.to_string()).or_insert(now_ms)
+    }
+
+    /// 记下工具名（流式 `content_block_start` 只有名字，整条 assistant 消息才带 input）。
+    fn record_tool_info(&mut self, id: &str, name: &str, input: Option<&Value>) {
+        let info = self
+            .tool_info
+            .entry(id.to_string())
+            .or_insert_with(|| ClaudeToolInfo {
+                name: name.to_string(),
+                read_path: None,
+            });
+        if let Some(path) = input
+            .filter(|_| name.eq_ignore_ascii_case("Read"))
+            .and_then(|i| i.get("file_path"))
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+        {
+            info.read_path = Some(path.to_string());
+        }
+    }
+
+    /// 某工具的结果到了：按工具名从结果块（与同条消息顶层的 `tool_use_result`）里抽附加数据。
+    fn take_tool_result_meta(
+        &mut self,
+        id: &str,
+        block: &Value,
+        tool_use_result: Option<&Value>,
+    ) -> Option<ToolCallMeta> {
+        let info = self.tool_info.remove(id)?;
+        claude_tool_result_meta(&info, block, tool_use_result)
     }
 
     fn finish_tool_duration(&mut self, id: &str, now_ms: i64) -> Option<u64> {
@@ -1047,6 +1101,7 @@ impl ClaudeStreamParser {
                             .to_string();
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         let started = self.record_tool_start(&id, now_ms);
+                        self.record_tool_info(&id, &name, None);
                         self.lane_mut(parent_tool_use_id)
                             .active_blocks
                             .insert(idx, ("tool_use".into(), id.clone()));
@@ -1199,10 +1254,12 @@ impl ClaudeStreamParser {
                             });
                         }
                     }
+                    self.record_tool_info(&id, &name, Some(input));
                     let summary = summarize_claude_tool(&name, input);
                     let file_diff = extract_claude_tool_diff(&name, input);
+                    let start_meta = claude_subagent_start_meta(&name, input);
                     out.push(DriverEvent::ToolStarted {
-                        item_id: id,
+                        item_id: id.clone(),
                         name,
                         summary,
                         input_json: serde_json::to_string_pretty(input).unwrap_or_default(),
@@ -1210,6 +1267,10 @@ impl ClaudeStreamParser {
                         started_at_ms: Some(started),
                         parent_tool_use_id: parent_tool_use_id.map(String::from),
                     });
+                    // 子代理的角色 / 模型来自调用参数，开跑就能补上
+                    if let Some(meta) = start_meta {
+                        out.push(DriverEvent::ToolMetaUpdated { item_id: id, meta });
+                    }
                 }
                 _ => {}
             }
@@ -1530,7 +1591,18 @@ fn build_claude_interaction(
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
-                                        Some(InteractiveQuestionOption { label, description })
+                                        // 选项预览（示意稿 / 代码片段）只对单选题有意义：orca
+                                        // 只在选中某项时在标签列下显示它
+                                        let preview = (!multi_select)
+                                            .then(|| o.get("preview").and_then(Value::as_str))
+                                            .flatten()
+                                            .filter(|p| !p.trim().is_empty())
+                                            .map(str::to_string);
+                                        Some(InteractiveQuestionOption {
+                                            label,
+                                            description,
+                                            preview,
+                                        })
                                     })
                                     .collect()
                             })
@@ -1541,6 +1613,9 @@ fn build_claude_interaction(
                             question,
                             multi_select,
                             options,
+                            // Claude 的 AskUserQuestion 总带「Other」手填
+                            allow_other: true,
+                            ..Default::default()
                         })
                     })
                     .collect()
@@ -1794,9 +1869,211 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
     serde_json::to_string_pretty(c).unwrap_or_default()
 }
 
+/// 解析器记下的一个工具调用：名字与 Read 的目标路径。
+#[derive(Debug, Clone)]
+struct ClaudeToolInfo {
+    name: String,
+    read_path: Option<String>,
+}
+
+/// 网页搜索结果最多带几条链接（orca 工具行展开内容同口径）。
+const MAX_WEB_RESULTS: usize = 5;
+
+fn is_claude_subagent_tool(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Task") || name.eq_ignore_ascii_case("Agent")
+}
+
+fn non_blank_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 子代理调用参数里的角色（`subagent_type`）与模型（`model`）。
+fn claude_subagent_start_meta(name: &str, input: &Value) -> Option<ToolCallMeta> {
+    if !is_claude_subagent_tool(name) {
+        return None;
+    }
+    let subagent = SubagentMeta {
+        role: non_blank_str(input.get("subagent_type")),
+        model: non_blank_str(input.get("model")),
+        ..Default::default()
+    };
+    (!subagent.is_empty()).then(|| ToolCallMeta {
+        subagent,
+        ..Default::default()
+    })
+}
+
+/// 工具结果里能补报的附加数据：Read 读到图片 → 看过的图片；WebSearch → 结果链接；
+/// 子代理 → 整趟用量（同条消息顶层 `tool_use_result` 的 `totalTokens` 等）。
+fn claude_tool_result_meta(
+    info: &ClaudeToolInfo,
+    block: &Value,
+    tool_use_result: Option<&Value>,
+) -> Option<ToolCallMeta> {
+    let mut meta = ToolCallMeta::default();
+    if let Some(path) = info.read_path.as_ref()
+        && block
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|i| i.get("type").and_then(Value::as_str) == Some("image"))
+            })
+    {
+        meta.output_images.push(path.clone());
+    }
+    if info.name.eq_ignore_ascii_case("WebSearch") {
+        meta.web_results = tool_use_result
+            .map(web_results_from_tool_use_result)
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| {
+                web_results_from_links_text(&extract_tool_result_text(block.get("content")))
+            });
+    }
+    if is_claude_subagent_tool(&info.name)
+        && let Some(r) = tool_use_result
+    {
+        meta.subagent.total_tokens = r.get("totalTokens").and_then(Value::as_u64);
+        meta.subagent.total_duration_ms = r.get("totalDurationMs").and_then(Value::as_u64);
+        meta.subagent.tool_use_count = r.get("totalToolUseCount").and_then(Value::as_u64);
+    }
+    (!meta.is_empty()).then_some(meta)
+}
+
+fn web_result_from_value(v: &Value) -> Option<WebSearchResult> {
+    let url = non_blank_str(v.get("url"))?;
+    let title = non_blank_str(v.get("title")).unwrap_or_else(|| url.clone());
+    Some(WebSearchResult { title, url })
+}
+
+fn push_web_result(out: &mut Vec<WebSearchResult>, hit: WebSearchResult) {
+    if out.len() < MAX_WEB_RESULTS && !out.iter().any(|h| h.url == hit.url) {
+        out.push(hit);
+    }
+}
+
+/// `tool_use_result.results[]`：对象项的 `content[]` 是 `{title, url}`，字符串项是模型写的摘要。
+fn web_results_from_tool_use_result(r: &Value) -> Vec<WebSearchResult> {
+    let mut out = Vec::new();
+    for item in r.get("results").and_then(Value::as_array).into_iter().flatten() {
+        for hit in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(hit) = web_result_from_value(hit) {
+                push_web_result(&mut out, hit);
+            }
+        }
+    }
+    out
+}
+
+/// 工具结果文本里的 `Links: [{"title":..,"url":..}, ...]`（Claude Code 的 WebSearch 结果正文）。
+fn web_results_from_links_text(text: &str) -> Vec<WebSearchResult> {
+    let mut out = Vec::new();
+    let Some(pos) = text.find("Links:") else {
+        return out;
+    };
+    let rest = text[pos + "Links:".len()..].trim_start();
+    if !rest.starts_with('[') {
+        return out;
+    }
+    let Some(Ok(Value::Array(items))) = serde_json::Deserializer::from_str(rest)
+        .into_iter::<Value>()
+        .next()
+    else {
+        return out;
+    };
+    for item in &items {
+        if let Some(hit) = web_result_from_value(item) {
+            push_web_result(&mut out, hit);
+        }
+    }
+    out
+}
+
+/// 子代理任务帧（`system` / `task_started|task_progress|task_notification|task_updated`）里按
+/// `tool_use_id` 归属的用量：`usage.total_tokens` / `tool_uses` / `duration_ms`，以及
+/// `subagent_type`（旧版）/ `agent_type` 作角色。
+fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
+    let sub = msg.get("subtype").and_then(Value::as_str)?;
+    if !matches!(
+        sub,
+        "task_started" | "task_progress" | "task_notification" | "task_updated"
+    ) {
+        return None;
+    }
+    // 只有 task_started 带 task_type：后台 shell / monitor 等不是子代理（orca
+    // `classifyClaudeBackgroundTaskKind`）
+    if let Some(kind) = msg.get("task_type").and_then(Value::as_str)
+        && !matches!(
+            kind,
+            "local_agent" | "local_subagent" | "subagent" | "teammate"
+        )
+    {
+        return None;
+    }
+    let tool_use_id = non_blank_str(msg.get("tool_use_id"))
+        .or_else(|| non_blank_str(msg.get("patch").and_then(|p| p.get("tool_use_id"))))?;
+    let usage = msg.get("usage");
+    let subagent = SubagentMeta {
+        role: non_blank_str(msg.get("subagent_type"))
+            .or_else(|| non_blank_str(msg.get("agent_type"))),
+        model: None,
+        total_tokens: usage.and_then(|u| u.get("total_tokens")).and_then(Value::as_u64),
+        total_duration_ms: usage.and_then(|u| u.get("duration_ms")).and_then(Value::as_u64),
+        tool_use_count: usage.and_then(|u| u.get("tool_uses")).and_then(Value::as_u64),
+    };
+    (!subagent.is_empty()).then(|| {
+        (
+            tool_use_id,
+            ToolCallMeta {
+                subagent,
+                ..Default::default()
+            },
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_search_links_prefer_tool_use_result_and_cap_at_five() {
+        let info = ClaudeToolInfo {
+            name: "WebSearch".into(),
+            read_path: None,
+        };
+        let hits: Vec<Value> = (0..7)
+            .map(|i| json!({ "title": format!("t{i}"), "url": format!("https://e.com/{i}") }))
+            .collect();
+        let tool_use_result = json!({
+            "query": "q",
+            "results": ["model summary text", { "tool_use_id": "srvtoolu_1", "content": hits }]
+        });
+        let block = json!({ "type": "tool_result", "content": "Links: [{\"title\":\"x\",\"url\":\"https://x\"}]" });
+        let meta = claude_tool_result_meta(&info, &block, Some(&tool_use_result)).unwrap();
+        assert_eq!(meta.web_results.len(), MAX_WEB_RESULTS);
+        assert_eq!(meta.web_results[0].url, "https://e.com/0");
+        // 顶层结果解析不出时回落到正文里的 Links
+        let meta = claude_tool_result_meta(&info, &block, Some(&json!({ "results": [] }))).unwrap();
+        assert_eq!(meta.web_results[0].url, "https://x");
+        // 正文没有 Links 也没顶层结果：不补报
+        let plain = json!({ "type": "tool_result", "content": "nothing" });
+        assert!(claude_tool_result_meta(&info, &plain, None).is_none());
+    }
+
+    #[test]
+    fn subagent_start_meta_only_for_task_and_agent_with_fields() {
+        let input = json!({ "subagent_type": "Explore", "model": " " });
+        let meta = claude_subagent_start_meta("Agent", &input).unwrap();
+        assert_eq!(meta.subagent.role.as_deref(), Some("Explore"));
+        assert_eq!(meta.subagent.model, None);
+        assert!(claude_subagent_start_meta("Task", &json!({ "description": "d" })).is_none());
+        assert!(claude_subagent_start_meta("Bash", &input).is_none());
+    }
 
     #[test]
     fn rate_limit_event_only_surfaces_warning_and_rejected() {

@@ -205,9 +205,30 @@ pub(super) struct ChatTokens {
     /// ring（44%）与聚焦描边（fg 50%）。
     pub ring: Hsla,
     pub focus_ring: Hsla,
-    /// 提问卡边框（亮 14% / 暗 16%）与选项边框（亮 16% / 暗 12%）。
-    pub question_border: Hsla,
+    /// 提问卡选项边框（亮 16% / 暗 12%）。
     pub question_option_border: Hsla,
+    /// 原生提问卡外框：orca `NativeChatQuestionCard` 的 `border-primary/28`（primary 28%）。
+    pub question_card_border: Hsla,
+    /// 提问卡头部色带：orca `bg-primary/9`（primary 9%）。
+    pub question_band: Hsla,
+    /// orca `bg-chat-foreground/5`：quiet 审批卡次按钮、选项瓦片、手填框、记录行工具 chip 的底。
+    pub chip_bg: Hsla,
+    /// orca `hover:bg-foreground/8`：选项瓦片悬停。
+    pub chip_hover_bg: Hsla,
+    /// orca `chat-foreground/10`：quiet 按钮悬停、记录行 / 回执的左边线。
+    pub quiet_hover_bg: Hsla,
+    /// orca `ring-foreground/45` / `outline-foreground/45`：选中瓦片内描边、键盘焦点外描边。
+    pub option_ring: Hsla,
+    /// orca `bg-status-success/16`：「Recommended」胶囊底。
+    pub success_soft_bg: Hsla,
+    /// orca `bg-primary/90`：实心主按钮悬停（primary 90%）。
+    pub primary_hover: Hsla,
+    /// orca `text-destructive/70`：失败工具行的图标。
+    pub error_icon: Hsla,
+    /// orca diff 行悬停 `hover:bg-accent/20`（accent 9% × 20%）。
+    pub row_hover_bg: Hsla,
+    /// orca 输入框上方任务清单的底 `bg-muted/30`（muted 7% × 30%）。
+    pub task_dock_bg: Hsla,
     /// 全屏 sheet 底（暗 3%，亮 = 画布）。
     pub sheet_bg: Hsla,
     /// 选区底：链接蓝按亮 30% / 暗 40% 混入画布。
@@ -336,8 +357,19 @@ impl ChatTokens {
             pill_bg: fg_at(0.07),
             ring: fg_at(0.44),
             focus_ring: fg_at(0.50),
-            question_border: fg_at(pick(0.14, 0.16)),
             question_option_border: fg_at(pick(0.16, 0.12)),
+            // primary 是单色强调前景（fg × strong），`primary/N` = 再乘 N%
+            question_card_border: fg_at(strong_mix * 0.28),
+            question_band: fg_at(strong_mix * 0.09),
+            chip_bg: fg_at(0.05),
+            chip_hover_bg: fg_at(0.08),
+            quiet_hover_bg: fg_at(0.10),
+            option_ring: fg_at(0.45),
+            success_soft_bg: ui::with_alpha(Hsla { a: 1.0, ..src.success }, 0.16),
+            primary_hover: fg_at(strong_mix * 0.90),
+            error_icon: ui::with_alpha(Hsla { a: 1.0, ..src.error }, 0.70),
+            row_hover_bg: fg_at(0.09 * 0.20),
+            task_dock_bg: fg_at(0.07 * 0.30),
             sheet_bg: surface(if is_dark { solid(0.03) } else { opaque_bg }, 0.92),
             selection_bg: mix_srgb(
                 canvas_solid,
@@ -429,7 +461,6 @@ mod tests {
         assert!(close(dark.border_soft.a, 0.07));
         assert!(close(dark.ring.a, 0.44));
         assert!(close(dark.focus_ring.a, 0.50));
-        assert!(close(dark.question_border.a, 0.16));
         assert!(close(dark.question_option_border.a, 0.12));
         // primary 是单色强调前景，primary-foreground 是画布
         assert!(close(dark.accent.a, 0.98));
@@ -441,7 +472,6 @@ mod tests {
         assert!(close(light.composer_border.a, 0.11));
         assert!(close(light.text_subtle.a, 0.62));
         assert!(close(light.text_hint.a, 0.62 * 0.72));
-        assert!(close(light.question_border.a, 0.14));
         // 亮色 composer 底就是画布
         assert_eq!(light.composer_bg, ui::with_alpha(mt_ui::rgb8(0xff, 0xff, 0xff), 1.0));
 
@@ -449,6 +479,30 @@ mod tests {
         let glass = ChatTokens::from_theme(dark_src(), true, true, 100);
         assert!(glass.user_bubble_bg.a >= 0.80);
         assert!(glass.composer_bg.a >= 0.80);
+    }
+
+    #[test]
+    fn 交互卡与工具行token按orca混比推导() {
+        let dark = ChatTokens::from_theme(dark_src(), true, false, 100);
+        // primary/N 跟着单色强调前景（strong 98%）走
+        assert!(close(dark.question_card_border.a, 0.98 * 0.28));
+        assert!(close(dark.question_band.a, 0.98 * 0.09));
+        assert!(close(dark.primary_hover.a, 0.98 * 0.90));
+        assert_eq!(dark.question_band.h, dark.accent.h);
+        assert!(close(dark.chip_bg.a, 0.05));
+        assert!(close(dark.chip_hover_bg.a, 0.08));
+        assert!(close(dark.quiet_hover_bg.a, 0.10));
+        assert!(close(dark.option_ring.a, 0.45));
+        assert!(close(dark.row_hover_bg.a, 0.018));
+        assert!(close(dark.task_dock_bg.a, 0.021));
+        // 语义色只调透明度，色相不变
+        assert!(close(dark.success_soft_bg.a, 0.16));
+        assert_eq!(dark.success_soft_bg.h, dark.success.h);
+        assert!(close(dark.error_icon.a, 0.70));
+        assert_eq!(dark.error_icon.h, dark.error.h);
+        // 对比度调低时 primary 系一起变淡
+        let soft = ChatTokens::from_theme(dark_src(), true, false, 50);
+        assert!(close(soft.question_band.a, 0.66 * 0.09));
     }
 
     #[test]

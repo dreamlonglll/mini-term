@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use super::model::{
-    AgentTurn, DiffChangeKind, PlanStep, PlanStepStatus, TimelineItem, ToolCategory, ToolStatus,
+    AgentTurn, DiffChangeKind, PlanStep, PlanStepStatus, SubagentMeta, TimelineItem, ToolCategory,
+    ToolStatus,
     TurnDiffRef,
 };
 
@@ -13,664 +14,658 @@ pub const TOOL_OUTPUT_PREVIEW_CHARS: usize = 4000;
 /// 回合 diff 汇总卡默认展开展示的最大文件数，超出折叠为「显示其余 N 个」。
 pub const TURN_DIFF_VISIBLE_FILE_LIMIT: usize = 20;
 
-/// 格式化工具耗时（<1s 展示毫秒，≥1s 展示秒/分）。
+/// 工具耗时（orca `formatToolDuration`）：<1000ms 显示 `Nms`，否则按秒向下取整走
+/// [`format_run_duration_secs`]（`Ns` / `Nm Ns` / `Nh Nm Ns`）。
 pub fn format_tool_duration(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
-    } else if ms < 10_000 {
-        format!("{:.1}s", (ms as f64) / 1000.0)
     } else {
-        let secs = ms / 1000;
-        if secs < 60 {
-            format!("{secs}s")
-        } else {
-            let mins = secs / 60;
-            let rem = secs % 60;
-            if rem == 0 {
-                format!("{mins}m")
-            } else {
-                format!("{mins}m {rem}s")
-            }
-        }
+        format_run_duration_secs(ms / 1000)
     }
 }
 
-/// 单个工具行的动词三态（进行中 / 已完成 / 失败尝试），中英文严格对齐 orca 语义。
-pub fn tool_action_verb(
-    category: ToolCategory,
-    raw_name: &str,
-    status: ToolStatus,
-    is_zh: bool,
+/// orca `formatNativeChatDuration`：`12s` / `3m 5s` / `1h 2m 3s`（分钟以上恒带秒，避免跳宽）。
+pub fn format_run_duration_secs(total_secs: u64) -> String {
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+    let minutes = total_secs / 60;
+    let secs = total_secs % 60;
+    if minutes < 60 {
+        return format!("{minutes}m {secs}s");
+    }
+    format!("{}h {}m {secs}s", minutes / 60, minutes % 60)
+}
+
+/// orca `NativeChatToolCategory`：运行摘要句、运行头图标与工具行共用的类别词表。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunCategory {
+    Read,
+    Search,
+    ListFiles,
+    /// shell 命令（orca `unknown`：未再细分的命令）。
+    Command,
+    FileChange,
+    /// 网页搜索与抓取共用一类（orca `webSearch`：WebFetch 也算「Searched the web」）。
+    WebSearch,
+    /// MCP 工具（orca `mcpToolCall`，文案「integration」）。
+    Integration,
+    Agent,
+    Plan,
+    Tool,
+}
+
+/// 把 reducer 的 [`ToolCategory`] 映射到 orca 运行类别；`mcp__server__tool` 恒归 MCP。
+pub fn run_category(category: ToolCategory, raw_name: &str) -> RunCategory {
+    if mcp_tool_identity(raw_name).is_some() {
+        return RunCategory::Integration;
+    }
+    match category {
+        ToolCategory::Read => RunCategory::Read,
+        ToolCategory::Search => RunCategory::Search,
+        ToolCategory::ListFiles => RunCategory::ListFiles,
+        ToolCategory::Shell => RunCategory::Command,
+        ToolCategory::Edit => RunCategory::FileChange,
+        ToolCategory::Web => RunCategory::WebSearch,
+        ToolCategory::Mcp => RunCategory::Integration,
+        ToolCategory::Subagent => RunCategory::Agent,
+        ToolCategory::Todo => RunCategory::Plan,
+        ToolCategory::Other => RunCategory::Tool,
+    }
+}
+
+/// 运行摘要里的一个分句：某类调用的次数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunClause {
+    pub category: RunCategory,
+    pub count: usize,
+}
+
+/// 按**首次出现顺序**数各类调用（orca `nativeChatToolRunClauses`：句子跟着工作走，不按次数排）。
+pub fn tool_run_clauses(categories: &[RunCategory]) -> Vec<RunClause> {
+    let mut out: Vec<RunClause> = Vec::new();
+    for &category in categories {
+        match out.iter_mut().find(|c| c.category == category) {
+            Some(clause) => clause.count += 1,
+            None => out.push(RunClause { category, count: 1 }),
+        }
+    }
+    out
+}
+
+/// 运行里的一次调用，供运行头取标题。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunCall<'a> {
+    pub category: RunCategory,
+    /// shell 调用的完整命令（非命令为 `None`）。
+    pub command: Option<&'a str>,
+}
+
+/// 运行头标题（orca `nativeChatToolRunSentence`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunHeadline {
+    /// 结束后只有一条 shell 调用：标题就是命令本身（不说「Ran 1 command」）。
+    Command(String),
+    /// 分句（由宿主按语言组句，见 [`join_run_clauses`]）。
+    Clauses(Vec<RunClause>),
+}
+
+/// 运行头标题；没有调用时 `None`（宿主回落到思考 / 「N tool calls」）。运行中不取命令作标题：
+/// 命令在旁边的最新调用里，另一条调用到达时标题形状不跳。
+pub fn tool_run_headline(calls: &[RunCall<'_>], live: bool) -> Option<RunHeadline> {
+    if calls.is_empty() {
+        return None;
+    }
+    if calls.len() == 1
+        && !live
+        && let Some(cmd) = calls[0].command.map(str::trim).filter(|c| !c.is_empty())
+    {
+        return Some(RunHeadline::Command(cmd.to_string()));
+    }
+    let cats: Vec<RunCategory> = calls.iter().map(|c| c.category).collect();
+    Some(RunHeadline::Clauses(tool_run_clauses(&cats)))
+}
+
+/// 把已本地化的分句拼成一句（orca `joinNativeChatToolRunClauses`）：两句用 `pair`，三句起前面的用
+/// `separator` 连起来再与最后一句交给 `list`；`lowercase_continuation` 为真时（英文）后续分句首字母小写。
+pub fn join_run_clauses(
+    clauses: &[String],
+    lowercase_continuation: bool,
+    pair: impl Fn(&str, &str) -> String,
+    list: impl Fn(&str, &str) -> String,
+    separator: &str,
 ) -> String {
-    if let Some(rest) = raw_name.strip_prefix("mcp__") {
-        let pretty = rest.replace("__", " / ");
-        return match status {
-            ToolStatus::Running | ToolStatus::WaitingApproval => {
-                if is_zh {
-                    format!("调用 {pretty}")
-                } else {
-                    format!("Calling {pretty}")
-                }
+    let continued: Vec<String> = clauses
+        .iter()
+        .enumerate()
+        .map(|(idx, clause)| {
+            if idx == 0 || !lowercase_continuation {
+                return clause.clone();
             }
-            ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Interrupted => {
-                if is_zh {
-                    format!("尝试调用 {pretty}")
-                } else {
-                    format!("Tried {pretty}")
-                }
+            let mut chars = clause.chars();
+            match chars.next() {
+                Some(first) => first.to_lowercase().chain(chars).collect(),
+                None => String::new(),
             }
-            ToolStatus::Completed => pretty,
+        })
+        .collect();
+    match continued.len() {
+        0 => String::new(),
+        1 => continued[0].clone(),
+        2 => pair(&continued[0], &continued[1]),
+        n => list(&continued[..n - 1].join(separator), &continued[n - 1]),
+    }
+}
+
+/// 整个运行只有一类调用时的头部图标类别（混合 / 空运行 `None`，宿主用扳手）。
+pub fn run_shared_category(categories: &[RunCategory]) -> Option<RunCategory> {
+    let first = *categories.first()?;
+    categories.iter().all(|&c| c == first).then_some(first)
+}
+
+/// MCP 工具的展示身份（orca `mcpToolIdentity`：server 首字母大写、`_`/`-` 转空格）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpIdentity {
+    pub server: String,
+    pub tool: String,
+}
+
+/// 从 `mcp__<server>__<tool>` 解析 MCP 身份；不是这个前缀就 `None`。
+pub fn mcp_tool_identity(name: &str) -> Option<McpIdentity> {
+    let rest = name.trim().strip_prefix("mcp__")?;
+    if rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let split = rest.find("__")?;
+    let (server, tool) = (&rest[..split], &rest[split + 2..]);
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    let pretty = |s: &str| {
+        s.split(['_', '-'])
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let server = pretty(server);
+    let mut chars = server.chars();
+    let first = chars.next()?;
+    let server = first.to_uppercase().chain(chars).collect();
+    Some(McpIdentity {
+        server,
+        tool: pretty(tool),
+    })
+}
+
+/// 工具行动词（orca `NATIVE_CHAT_TOOL_ROW_VERB_COPY` 的键）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolRowVerb {
+    Running,
+    Ran,
+    Reading,
+    Read,
+    TriedRead,
+    Editing,
+    Edited,
+    TriedEdit,
+    Subagent,
+    Searching,
+    Searched,
+    TriedSearch,
+    Listing,
+    Listed,
+    TriedList,
+    Fetching,
+    Fetched,
+    TriedFetch,
+    SearchingWeb,
+    SearchedWeb,
+    TriedSearchWeb,
+    UpdatingPlan,
+    UpdatedPlan,
+    Task,
+    Scheduling,
+    Scheduled,
+}
+
+/// 工具行要说的话（orca `nativeChatToolLineLabel`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolLineLabel {
+    /// `None`：不加动词，行上直接显示工具名（MCP 显示「Server / tool」）。
+    pub verb: Option<ToolRowVerb>,
+    /// 行内目标（读 / 编辑是文件名，命令是首行截短，抓取网页去掉协议头）。
+    pub target: String,
+    /// 悬停提示（完整路径 / 完整命令 / 完整 URL）。
+    pub title: String,
+    pub is_command: bool,
+    /// 可点击打开的文件（只有读 / 编辑）。
+    pub file_path: Option<String>,
+    /// 行内命令被截短时的完整命令（展开后显示）；没截就 `None`。
+    pub command_detail: Option<String>,
+    pub mcp: Option<McpIdentity>,
+}
+
+/// [`tool_line_label`] 的输入。
+#[derive(Clone, Copy, Debug)]
+pub struct ToolLineInput<'a> {
+    pub category: ToolCategory,
+    pub name: &'a str,
+    pub summary: &'a str,
+    pub input_json: &'a str,
+    pub status: ToolStatus,
+    pub exit_code: Option<i32>,
+    pub has_output: bool,
+    /// 编辑工具抽到的文件路径（优先于 summary）。
+    pub diff_path: Option<&'a str>,
+}
+
+/// 行内命令最多显示的字符数（orca `MAX_TOOL_PREVIEW_LENGTH` 量级），超出在词边界截断。
+pub const TOOL_LINE_PREVIEW_CHARS: usize = 120;
+
+fn input_value(input_json: &str) -> Option<serde_json::Value> {
+    let trimmed = input_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+fn input_text(value: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    let v = value?.get(key)?;
+    let s = match v {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .to_string(),
+        _ => return None,
+    };
+    (!s.is_empty()).then_some(s)
+}
+
+/// shell 调用的完整命令：input 的 `command` / `CommandLine` / `cmd`，没有就用摘要。
+pub fn tool_full_command(input_json: &str, summary: &str) -> Option<String> {
+    let value = input_value(input_json);
+    ["command", "CommandLine", "cmd"]
+        .iter()
+        .find_map(|k| input_text(value.as_ref(), k))
+        .or_else(|| {
+            let s = summary.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        })
+}
+
+/// 命令 / 预览截短：取首个非空行，超过 `max` 字符在最近的空白处截断并补「…」。
+pub fn clip_preview(text: &str, max: usize) -> String {
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let multi_line = text.trim().lines().count() > 1;
+    if first.chars().count() <= max {
+        return if multi_line {
+            format!("{first} …")
+        } else {
+            first.to_string()
         };
     }
+    let cut: String = first.chars().take(max).collect();
+    let at_word = cut
+        .rfind(char::is_whitespace)
+        .filter(|&i| i > max / 2)
+        .map(|i| cut[..i].trim_end().to_string())
+        .unwrap_or(cut);
+    format!("{at_word}…")
+}
 
-    let is_write = raw_name.eq_ignore_ascii_case("write")
-        || raw_name.eq_ignore_ascii_case("write_file");
-    let running = matches!(status, ToolStatus::Running | ToolStatus::WaitingApproval);
-    // 被 Stop 截断的调用与失败 / 被拒同用「尝试…」：动作没有完成（orca 的 interrupted 持久化为
-    // failed + endedAs，行内动词同 failed）。
+/// 路径的文件名部分（兼容 `\` 与 `/`）。
+pub fn path_basename(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+/// agy 计划工具里正在做的那一步（in_progress，否则第一条未完成的）。
+fn current_plan_step(value: Option<&serde_json::Value>) -> Option<String> {
+    let steps = value?.get("steps")?;
+    let parsed;
+    let steps = match steps {
+        serde_json::Value::String(s) => {
+            parsed = serde_json::from_str::<serde_json::Value>(s).ok()?;
+            &parsed
+        }
+        other => other,
+    };
+    let arr = steps.as_array()?;
+    let mut first_unfinished = None;
+    for entry in arr {
+        let status = entry.get("status").and_then(serde_json::Value::as_str);
+        let title = entry
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if status == Some("in_progress") {
+            if let Some(t) = title {
+                return Some(t.to_string());
+            }
+            continue;
+        }
+        let finished = matches!(status, Some("done" | "completed" | "skipped" | "failed"));
+        if first_unfinished.is_none() && !finished {
+            first_unfinished = title.map(str::to_string);
+        }
+    }
+    Some(first_unfinished.unwrap_or_default())
+}
+
+/// 计划正文的第一行纯文字（跳过代码围栏 / 分隔线 / 表格 / HTML 行，去掉标题与列表记号）。
+fn plan_opening_line(plan: &str) -> String {
+    let head: String = plan.chars().take(1000).collect();
+    for line in head.lines() {
+        let l = line.trim();
+        if l.is_empty()
+            || l.starts_with("```")
+            || l.starts_with("~~~")
+            || l.starts_with('<')
+            || l.starts_with('|')
+            || l.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '))
+        {
+            continue;
+        }
+        let stripped = l
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '+', '>'])
+            .trim();
+        if !stripped.is_empty() {
+            return stripped.replace("**", "").replace('`', "");
+        }
+    }
+    String::new()
+}
+
+/// 单个工具行的动词与目标（orca `nativeChatToolLineLabel`）：
+/// - shell 只有「Running / Ran」，没有「Tried to run」；
+/// - 读 / 编辑目标是**文件名**（`title` 为完整路径），Write 也算编辑；
+/// - 搜索 / 列目录 / 网页三态（WebFetch 是「Fetching」+ 去协议头的 URL，WebSearch 是「Searching the web」）；
+/// - 子代理「Subagent」+ description；MCP 与其它工具不加动词。
+pub fn tool_line_label(input: &ToolLineInput<'_>) -> ToolLineLabel {
+    let running = matches!(input.status, ToolStatus::Running | ToolStatus::WaitingApproval);
     let failed = matches!(
-        status,
+        input.status,
         ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Interrupted
     );
-
-    if is_zh {
-        match category {
-            ToolCategory::Read => {
-                if running {
-                    "正在读取"
-                } else if failed {
-                    "尝试读取"
-                } else {
-                    "已读取"
-                }
-            }
-            ToolCategory::Search => {
-                if running {
-                    "正在搜索"
-                } else if failed {
-                    "尝试搜索"
-                } else {
-                    "已搜索"
-                }
-            }
-            ToolCategory::ListFiles => {
-                if running {
-                    "正在列目录"
-                } else if failed {
-                    "尝试列目录"
-                } else {
-                    "已列目录"
-                }
-            }
-            ToolCategory::Edit => {
-                if is_write {
-                    if running {
-                        "正在写入"
-                    } else if failed {
-                        "尝试写入"
-                    } else {
-                        "已写入"
-                    }
-                } else if running {
-                    "正在编辑"
-                } else if failed {
-                    "尝试编辑"
-                } else {
-                    "已编辑"
-                }
-            }
-            ToolCategory::Shell => {
-                if running {
-                    "正在执行"
-                } else if failed {
-                    "尝试执行"
-                } else {
-                    "已执行"
-                }
-            }
-            ToolCategory::Web => {
-                if running {
-                    "正在访问网页"
-                } else if failed {
-                    "尝试访问网页"
-                } else {
-                    "已访问网页"
-                }
-            }
-            ToolCategory::Mcp => {
-                if running {
-                    "正在调用 MCP"
-                } else if failed {
-                    "尝试调用 MCP"
-                } else {
-                    "已调用 MCP"
-                }
-            }
-            ToolCategory::Subagent => {
-                if running {
-                    "子代理运行中"
-                } else if failed {
-                    "子代理失败"
-                } else {
-                    "子代理已完成"
-                }
-            }
-            ToolCategory::Todo => {
-                if running {
-                    "正在更新任务"
-                } else if failed {
-                    "尝试更新任务"
-                } else {
-                    "已更新任务"
-                }
-            }
-            ToolCategory::Other => {
-                if running {
-                    "正在调用"
-                } else if failed {
-                    "尝试调用"
-                } else {
-                    raw_name
-                }
-            }
-        }
-        .to_string()
-    } else {
-        match category {
-            ToolCategory::Read => {
-                if running {
-                    "Reading"
-                } else if failed {
-                    "Tried to read"
-                } else {
-                    "Read"
-                }
-            }
-            ToolCategory::Search => {
-                if running {
-                    "Searching"
-                } else if failed {
-                    "Tried to search"
-                } else {
-                    "Searched"
-                }
-            }
-            ToolCategory::ListFiles => {
-                if running {
-                    "Listing"
-                } else if failed {
-                    "Tried to list"
-                } else {
-                    "Listed"
-                }
-            }
-            ToolCategory::Edit => {
-                if is_write {
-                    if running {
-                        "Writing"
-                    } else if failed {
-                        "Tried to write"
-                    } else {
-                        "Wrote"
-                    }
-                } else if running {
-                    "Editing"
-                } else if failed {
-                    "Tried to edit"
-                } else {
-                    "Edited"
-                }
-            }
-            ToolCategory::Shell => {
-                if running {
-                    "Running"
-                } else if failed {
-                    "Tried to run"
-                } else {
-                    "Ran"
-                }
-            }
-            ToolCategory::Web => {
-                if running {
-                    "Fetching"
-                } else if failed {
-                    "Tried to fetch"
-                } else {
-                    "Fetched"
-                }
-            }
-            ToolCategory::Mcp => {
-                if running {
-                    "Calling"
-                } else if failed {
-                    "Tried"
-                } else {
-                    "Called"
-                }
-            }
-            ToolCategory::Subagent => {
-                if running {
-                    "Running subagent"
-                } else if failed {
-                    "Subagent failed"
-                } else {
-                    "Subagent"
-                }
-            }
-            ToolCategory::Todo => {
-                if running {
-                    "Updating tasks"
-                } else if failed {
-                    "Tried to update tasks"
-                } else {
-                    "Updated tasks"
-                }
-            }
-            ToolCategory::Other => {
-                if running {
-                    "Running"
-                } else if failed {
-                    "Tried"
-                } else {
-                    raw_name
-                }
-            }
-        }
-        .to_string()
-    }
-}
-
-/// 按类别首次出现顺序把一连串工具调用合成为一句自然摘要（orca §5.3）。
-///
-/// - 英文示例：`"Read 3 files, searched 2 times, and ran a command"`
-/// - 中文示例：`"读取了 3 个文件、搜索了 2 次并执行了 1 条命令"`
-pub fn format_tool_run_summary(
-    categories: &[ToolCategory],
-    thinking_count: usize,
-    is_active: bool,
-    is_zh: bool,
-) -> String {
-    let mut order: Vec<ToolCategory> = Vec::new();
-    let mut counts: HashMap<ToolCategory, usize> = HashMap::new();
-    for &cat in categories {
-        let c = counts.entry(cat).or_insert(0);
-        if *c == 0 {
-            order.push(cat);
-        }
-        *c += 1;
-    }
-
-    let mut phrases: Vec<String> = Vec::new();
-    for (idx, cat) in order.into_iter().enumerate() {
-        let count = counts[&cat];
-        let is_first = idx == 0;
-        let phrase = format_category_phrase(cat, count, is_active, is_zh, is_first);
-        phrases.push(phrase);
-    }
-
-    if phrases.is_empty() && thinking_count > 0 {
-        return if is_zh {
-            if is_active {
-                "正在思考".to_string()
-            } else {
-                "已完成思考".to_string()
-            }
-        } else if is_active {
-            "Thinking".to_string()
+    let completed = input.status == ToolStatus::Completed;
+    let phase = |r: ToolRowVerb, c: ToolRowVerb, f: ToolRowVerb| {
+        if running {
+            Some(r)
+        } else if completed {
+            Some(c)
+        } else if failed {
+            Some(f)
         } else {
-            "Thought".to_string()
-        };
-    }
-
-    if phrases.is_empty() {
-        return if is_zh {
-            if is_active {
-                "正在执行".to_string()
-            } else {
-                "已执行".to_string()
-            }
-        } else if is_active {
-            "Working".to_string()
-        } else {
-            "Worked".to_string()
-        };
-    }
-
-    if is_zh {
-        let joined = match phrases.len() {
-            1 => phrases.remove(0),
-            2 => format!("{}并{}", phrases[0], phrases[1]),
-            _ => {
-                let last = phrases.pop().unwrap();
-                format!("{}并{}", phrases.join("、"), last)
-            }
-        };
-        if is_active {
-            format!("正在{joined}")
-        } else {
-            joined
-        }
-    } else {
-        match phrases.len() {
-            1 => phrases.remove(0),
-            2 => format!("{} and {}", phrases[0], phrases[1]),
-            _ => {
-                let last = phrases.pop().unwrap();
-                format!("{}, and {}", phrases.join(", "), last)
-            }
-        }
-    }
-}
-
-fn format_category_phrase(
-    cat: ToolCategory,
-    count: usize,
-    is_active: bool,
-    is_zh: bool,
-    capitalize_en: bool,
-) -> String {
-    if is_zh {
-        return match cat {
-            ToolCategory::Read => {
-                if is_active {
-                    format!("读取 {count} 个文件")
-                } else {
-                    format!("读取了 {count} 个文件")
-                }
-            }
-            ToolCategory::Search => {
-                if is_active {
-                    format!("搜索 {count} 次")
-                } else {
-                    format!("搜索了 {count} 次")
-                }
-            }
-            ToolCategory::ListFiles => {
-                if is_active {
-                    format!("列出 {count} 个目录")
-                } else {
-                    format!("列出了 {count} 个目录")
-                }
-            }
-            ToolCategory::Edit => {
-                if is_active {
-                    format!("编辑 {count} 个文件")
-                } else {
-                    format!("编辑了 {count} 个文件")
-                }
-            }
-            ToolCategory::Shell => {
-                if is_active {
-                    format!("执行 {count} 条命令")
-                } else {
-                    format!("执行了 {count} 条命令")
-                }
-            }
-            ToolCategory::Web => {
-                if is_active {
-                    format!("访问 {count} 个网页")
-                } else {
-                    format!("访问了 {count} 个网页")
-                }
-            }
-            ToolCategory::Mcp => {
-                if is_active {
-                    format!("调用 {count} 个 MCP 工具")
-                } else {
-                    format!("调用了 {count} 个 MCP 工具")
-                }
-            }
-            ToolCategory::Subagent => {
-                if is_active {
-                    format!("运行 {count} 个子代理")
-                } else {
-                    format!("运行了 {count} 个子代理")
-                }
-            }
-            ToolCategory::Todo => {
-                if is_active {
-                    "更新任务清单".to_string()
-                } else {
-                    "更新了任务清单".to_string()
-                }
-            }
-            ToolCategory::Other => {
-                if is_active {
-                    format!("调用 {count} 个工具")
-                } else {
-                    format!("调用了 {count} 个工具")
-                }
-            }
-        };
-    }
-
-    let raw = match (cat, is_active) {
-        (ToolCategory::Read, true) => {
-            if count == 1 {
-                "reading a file".to_string()
-            } else {
-                format!("reading {count} files")
-            }
-        }
-        (ToolCategory::Read, false) => {
-            if count == 1 {
-                "read a file".to_string()
-            } else {
-                format!("read {count} files")
-            }
-        }
-        (ToolCategory::Search, true) => {
-            if count == 1 {
-                "searching".to_string()
-            } else {
-                format!("searching {count} times")
-            }
-        }
-        (ToolCategory::Search, false) => {
-            if count == 1 {
-                "searched once".to_string()
-            } else {
-                format!("searched {count} times")
-            }
-        }
-        (ToolCategory::ListFiles, true) => {
-            if count == 1 {
-                "listing files".to_string()
-            } else {
-                format!("listing {count} folders")
-            }
-        }
-        (ToolCategory::ListFiles, false) => {
-            if count == 1 {
-                "listed files".to_string()
-            } else {
-                format!("listed {count} folders")
-            }
-        }
-        (ToolCategory::Edit, true) => {
-            if count == 1 {
-                "editing a file".to_string()
-            } else {
-                format!("editing {count} files")
-            }
-        }
-        (ToolCategory::Edit, false) => {
-            if count == 1 {
-                "edited a file".to_string()
-            } else {
-                format!("edited {count} files")
-            }
-        }
-        (ToolCategory::Shell, true) => {
-            if count == 1 {
-                "running a command".to_string()
-            } else {
-                format!("running {count} commands")
-            }
-        }
-        (ToolCategory::Shell, false) => {
-            if count == 1 {
-                "ran a command".to_string()
-            } else {
-                format!("ran {count} commands")
-            }
-        }
-        (ToolCategory::Web, true) => {
-            if count == 1 {
-                "fetching a page".to_string()
-            } else {
-                format!("fetching {count} pages")
-            }
-        }
-        (ToolCategory::Web, false) => {
-            if count == 1 {
-                "fetched a page".to_string()
-            } else {
-                format!("fetched {count} pages")
-            }
-        }
-        (ToolCategory::Mcp, true) => {
-            if count == 1 {
-                "calling an MCP tool".to_string()
-            } else {
-                format!("calling {count} MCP tools")
-            }
-        }
-        (ToolCategory::Mcp, false) => {
-            if count == 1 {
-                "called an MCP tool".to_string()
-            } else {
-                format!("called {count} MCP tools")
-            }
-        }
-        (ToolCategory::Subagent, true) => {
-            if count == 1 {
-                "running a subagent".to_string()
-            } else {
-                format!("running {count} subagents")
-            }
-        }
-        (ToolCategory::Subagent, false) => {
-            if count == 1 {
-                "ran a subagent".to_string()
-            } else {
-                format!("ran {count} subagents")
-            }
-        }
-        (ToolCategory::Todo, true) => "updating tasks".to_string(),
-        (ToolCategory::Todo, false) => "updated tasks".to_string(),
-        (ToolCategory::Other, true) => {
-            if count == 1 {
-                "calling a tool".to_string()
-            } else {
-                format!("calling {count} tools")
-            }
-        }
-        (ToolCategory::Other, false) => {
-            if count == 1 {
-                "called a tool".to_string()
-            } else {
-                format!("called {count} tools")
-            }
+            None
         }
     };
-
-    if capitalize_en {
-        let mut chars = raw.chars();
-        match chars.next() {
-            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-            None => raw,
+    let summary = input.summary.trim().to_string();
+    let mut label = ToolLineLabel {
+        verb: None,
+        target: summary.clone(),
+        title: summary.clone(),
+        is_command: false,
+        file_path: None,
+        command_detail: None,
+        mcp: None,
+    };
+    if let Some(identity) = mcp_tool_identity(input.name) {
+        label.mcp = Some(identity);
+        return label;
+    }
+    let value = input_value(input.input_json);
+    let lower = input.name.trim().to_ascii_lowercase();
+    // agy 的计划 / 任务 / 定时工具说的是一步、一个任务或一段提示，不是工具参数
+    let task_row = match lower.as_str() {
+        "update_steps" => Some((
+            ToolRowVerb::UpdatingPlan,
+            ToolRowVerb::UpdatedPlan,
+            current_plan_step(value.as_ref()),
+        )),
+        "exit_plan_mode" | "exitplanmode" => Some((
+            ToolRowVerb::UpdatingPlan,
+            ToolRowVerb::UpdatedPlan,
+            input_text(value.as_ref(), "plan").map(|p| plan_opening_line(&p)),
+        )),
+        "manage_task" => Some((
+            ToolRowVerb::Task,
+            ToolRowVerb::Task,
+            input_text(value.as_ref(), "TaskId")
+                .map(|id| path_basename(&id).to_string())
+                .or_else(|| input_text(value.as_ref(), "Action")),
+        )),
+        "schedule" => Some((
+            ToolRowVerb::Scheduling,
+            ToolRowVerb::Scheduled,
+            input_text(value.as_ref(), "Prompt"),
+        )),
+        _ => None,
+    };
+    if let Some((run_verb, done_verb, target)) = task_row {
+        label.verb = if running {
+            Some(run_verb)
+        } else if completed {
+            Some(done_verb)
+        } else {
+            None
+        };
+        if let Some(t) = target {
+            let clipped = clip_preview(&t, TOOL_LINE_PREVIEW_CHARS);
+            label.target = clipped.clone();
+            label.title = clipped;
         }
-    } else {
-        raw
+        return label;
+    }
+
+    match input.category {
+        ToolCategory::Shell => {
+            label.is_command = true;
+            if let Some(full) = tool_full_command(input.input_json, input.summary) {
+                let target = clip_preview(&full, TOOL_LINE_PREVIEW_CHARS);
+                label.command_detail = (target != full).then(|| full.clone());
+                label.title = full;
+                label.target = target;
+            }
+            label.verb = if running {
+                Some(ToolRowVerb::Running)
+            } else if completed || input.has_output || input.exit_code.is_some() {
+                Some(ToolRowVerb::Ran)
+            } else {
+                None
+            };
+        }
+        ToolCategory::Read | ToolCategory::Edit => {
+            let read = input.category == ToolCategory::Read;
+            label.verb = if read {
+                phase(ToolRowVerb::Reading, ToolRowVerb::Read, ToolRowVerb::TriedRead)
+            } else {
+                phase(ToolRowVerb::Editing, ToolRowVerb::Edited, ToolRowVerb::TriedEdit)
+            };
+            let path = input
+                .diff_path
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .or_else(|| input_text(value.as_ref(), "file_path"))
+                .or_else(|| input_text(value.as_ref(), "path"))
+                .or_else(|| (!summary.is_empty()).then(|| summary.clone()));
+            if let Some(p) = path {
+                label.target = path_basename(&p).to_string();
+                label.title = p.clone();
+                label.file_path = Some(p);
+            }
+        }
+        ToolCategory::Subagent => {
+            label.verb = Some(ToolRowVerb::Subagent);
+            if let Some(desc) = input_text(value.as_ref(), "description") {
+                label.target = desc.clone();
+                label.title = desc;
+            }
+        }
+        ToolCategory::Search => {
+            label.verb = phase(
+                ToolRowVerb::Searching,
+                ToolRowVerb::Searched,
+                ToolRowVerb::TriedSearch,
+            );
+        }
+        ToolCategory::ListFiles => {
+            label.verb = phase(ToolRowVerb::Listing, ToolRowVerb::Listed, ToolRowVerb::TriedList);
+        }
+        ToolCategory::Web => {
+            if matches!(lower.as_str(), "webfetch" | "web_fetch" | "read_url_content" | "fetch") {
+                let url = input_text(value.as_ref(), "url").unwrap_or_else(|| summary.clone());
+                label.target = strip_url_scheme(&url).to_string();
+                label.title = url;
+                label.verb = phase(
+                    ToolRowVerb::Fetching,
+                    ToolRowVerb::Fetched,
+                    ToolRowVerb::TriedFetch,
+                );
+            } else {
+                if let Some(q) = input_text(value.as_ref(), "query") {
+                    label.target = q.clone();
+                    label.title = q;
+                }
+                label.verb = phase(
+                    ToolRowVerb::SearchingWeb,
+                    ToolRowVerb::SearchedWeb,
+                    ToolRowVerb::TriedSearchWeb,
+                );
+            }
+        }
+        ToolCategory::Todo => {
+            label.verb = if running {
+                Some(ToolRowVerb::UpdatingPlan)
+            } else if completed {
+                Some(ToolRowVerb::UpdatedPlan)
+            } else {
+                None
+            };
+        }
+        ToolCategory::Mcp | ToolCategory::Other => {}
+    }
+    label
+}
+
+fn strip_url_scheme(url: &str) -> &str {
+    match url.find("://") {
+        Some(idx)
+            if idx > 0
+                && url[..idx]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) =>
+        {
+            &url[idx + 3..]
+        }
+        _ => url,
     }
 }
 
-/// 摘要末尾的失败/中断后缀计数（如 `" · 1 failed, 2 interrupted"`）。
-pub fn format_tool_run_failure_suffix(
-    failed_count: usize,
-    interrupted_count: usize,
-    is_zh: bool,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if failed_count > 0 {
-        if is_zh {
-            parts.push(format!("{failed_count} 项失败"));
-        } else {
-            parts.push(format!("{failed_count} failed"));
-        }
-    }
-    if interrupted_count > 0 {
-        if is_zh {
-            parts.push(format!("{interrupted_count} 项中断"));
-        } else {
-            parts.push(format!("{interrupted_count} interrupted"));
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else if is_zh {
-        Some(format!(" · {}", parts.join("，")))
-    } else {
-        Some(format!(" · {}", parts.join(", ")))
-    }
+/// 提问工具（Claude `AskUserQuestion`、Codex `request_user_input`）：它的位置由
+/// 「Awaiting user input」行与提问回执占着，不进运行成员。
+pub fn is_ask_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "askuserquestion" | "request_user_input" | "requestuserinput" | "ask_question"
+    )
 }
 
-/// 任务清单相对上一版的增量变更类型。
+/// 任务清单相对上一版的一条变化（orca `NativeChatTaskChange`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanDeltaKind {
     Added,
+    Removed,
     Started,
     Completed,
-    Cancelled,
+    /// 任务被跳过 / 取消（模型里是 `Cancelled`）。
+    Skipped,
     Failed,
+    /// 回到待处理（「Marked pending: X」）。
+    Pending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanDeltaEntry {
     pub kind: PlanDeltaKind,
     pub label: String,
+    /// 该任务当前（被移除的为移除前）的状态，决定行首状态图标。
+    pub status: PlanStepStatus,
 }
 
-/// 计算任务清单新旧版本间的增量行（Added / Started / Completed / Cancelled / Failed）。
-pub fn diff_plan_steps(prev: &[PlanStep], next: &[PlanStep]) -> Vec<PlanDeltaEntry> {
-    let mut prev_map: HashMap<&str, PlanStepStatus> = HashMap::with_capacity(prev.len());
-    for step in prev {
-        prev_map.insert(step.label.as_str(), step.status);
+fn plan_status_change(status: PlanStepStatus) -> PlanDeltaKind {
+    match status {
+        PlanStepStatus::Completed => PlanDeltaKind::Completed,
+        PlanStepStatus::InProgress => PlanDeltaKind::Started,
+        PlanStepStatus::Cancelled => PlanDeltaKind::Skipped,
+        PlanStepStatus::Failed => PlanDeltaKind::Failed,
+        PlanStepStatus::Pending => PlanDeltaKind::Pending,
     }
+}
+
+/// 任务清单新旧两版的变化（orca `diffNativeChatTaskLists`）：身份是「内容 + 第几次出现」；
+/// 新增按新表顺序，状态变化按新状态归类，旧表里没被认领的记「Removed」排在最后。
+pub fn diff_plan_steps(prev: &[PlanStep], next: &[PlanStep]) -> Vec<PlanDeltaEntry> {
+    let mut by_label: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, step) in prev.iter().enumerate() {
+        by_label.entry(step.label.as_str()).or_default().push(idx);
+    }
+    let mut occurrences: HashMap<&str, usize> = HashMap::new();
+    let mut consumed = vec![false; prev.len()];
     let mut out = Vec::new();
     for step in next {
-        match prev_map.get(step.label.as_str()) {
-            None => {
-                let kind = match step.status {
-                    PlanStepStatus::InProgress => PlanDeltaKind::Started,
-                    PlanStepStatus::Completed => PlanDeltaKind::Completed,
-                    PlanStepStatus::Cancelled => PlanDeltaKind::Cancelled,
-                    PlanStepStatus::Failed => PlanDeltaKind::Failed,
-                    PlanStepStatus::Pending => PlanDeltaKind::Added,
-                };
-                out.push(PlanDeltaEntry {
-                    kind,
-                    label: step.label.clone(),
-                });
-            }
-            Some(&old_status) if old_status != step.status => {
-                let kind = match step.status {
-                    PlanStepStatus::InProgress => PlanDeltaKind::Started,
-                    PlanStepStatus::Completed => PlanDeltaKind::Completed,
-                    PlanStepStatus::Cancelled => PlanDeltaKind::Cancelled,
-                    PlanStepStatus::Failed => PlanDeltaKind::Failed,
-                    PlanStepStatus::Pending => PlanDeltaKind::Added,
-                };
-                out.push(PlanDeltaEntry {
-                    kind,
-                    label: step.label.clone(),
-                });
-            }
-            _ => {}
+        let occ = occurrences.entry(step.label.as_str()).or_insert(0);
+        let before = by_label
+            .get(step.label.as_str())
+            .and_then(|v| v.get(*occ))
+            .copied();
+        *occ += 1;
+        let Some(before) = before else {
+            out.push(PlanDeltaEntry {
+                kind: PlanDeltaKind::Added,
+                label: step.label.clone(),
+                status: step.status,
+            });
+            continue;
+        };
+        consumed[before] = true;
+        if prev[before].status != step.status {
+            out.push(PlanDeltaEntry {
+                kind: plan_status_change(step.status),
+                label: step.label.clone(),
+                status: step.status,
+            });
+        }
+    }
+    for (idx, step) in prev.iter().enumerate() {
+        if !consumed[idx] {
+            out.push(PlanDeltaEntry {
+                kind: PlanDeltaKind::Removed,
+                label: step.label.clone(),
+                status: step.status,
+            });
         }
     }
     out
+}
+
+/// 已完成的任务数（「3/5」的分子）。
+pub fn completed_plan_steps(steps: &[PlanStep]) -> usize {
+    steps
+        .iter()
+        .filter(|s| s.status == PlanStepStatus::Completed)
+        .count()
 }
 
 /// 构造规范的 unified diff 文本以便 `gpui_component::diff::DiffFile::parse_with` 精确渲染。
@@ -1027,6 +1022,10 @@ pub struct SubagentCallSummary {
     pub child_tool_count: usize,
     pub last_child_action: Option<String>,
     pub output_preview: String,
+    /// 子代理开始时刻（Task 调用的 `started_at_ms`）。
+    pub started_at_ms: Option<i64>,
+    /// 驱动补报的角色 / 模型 / tokens / 耗时。
+    pub meta: SubagentMeta,
 }
 
 /// 从一个回合的条目中聚合每个顶层子代理（`ToolCategory::Subagent`）及归属其下的子工具（`parent_tool_use_id == Some(sub_id)`）。
@@ -1068,7 +1067,9 @@ pub fn collect_subagent_summaries(items: &[TimelineItem]) -> Vec<SubagentCallSum
             output_text,
             status,
             duration_ms,
+            started_at_ms,
             parent_tool_use_id: None,
+            meta,
             ..
         } = item
         {
@@ -1112,10 +1113,123 @@ pub fn collect_subagent_summaries(items: &[TimelineItem]) -> Vec<SubagentCallSum
                 child_tool_count: kids.len(),
                 last_child_action,
                 output_preview,
+                started_at_ms: *started_at_ms,
+                meta: meta.subagent.clone(),
             });
         }
     }
     out
+}
+
+/// 子代理组汇总（orca `nativeChatSubagentGroupHeader`）：「Kicked off 3 subagents · 2 working +1 failed ·
+/// 12s · 34k tokens」，结束后「Ran 3 subagents · completed」。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentGroupHeader {
+    pub total: usize,
+    pub working: usize,
+    pub completed: usize,
+    pub failed: usize,
+    /// 被拒 / 被 Stop 截断。
+    pub stopped: usize,
+    /// 计时起点（最早开始的子代理）；有子代理结束了却不知道结束时刻时为 `None`（时长未知）。
+    pub clock_started_at_ms: Option<i64>,
+    /// 全部结束时的结束时刻（最晚的「开始 + 耗时」）。
+    pub settled_at_ms: Option<i64>,
+    /// 各子代理上报 tokens 之和；没有任何上报时 `None`。
+    pub tokens: Option<u64>,
+}
+
+/// 子代理组的结论状态（单个时不带数字，多个时带）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentGroupState {
+    Working,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl SubagentGroupHeader {
+    pub fn is_working(&self) -> bool {
+        self.working > 0
+    }
+
+    /// 结论：运行中是 working；全部结束后有失败报失败，有停止报停止，否则 completed。
+    pub fn verdict(&self) -> (SubagentGroupState, usize) {
+        if self.working > 0 {
+            (SubagentGroupState::Working, self.working)
+        } else if self.failed > 0 {
+            (SubagentGroupState::Failed, self.failed)
+        } else if self.stopped > 0 {
+            (SubagentGroupState::Stopped, self.stopped)
+        } else {
+            (SubagentGroupState::Completed, self.completed)
+        }
+    }
+
+    /// 还有子代理在跑时已经出现的坏结果（失败优先，其次停止），读屏不必等兄弟们收尾。
+    pub fn alert(&self) -> Option<(SubagentGroupState, usize)> {
+        if self.working == 0 {
+            return None;
+        }
+        if self.failed > 0 {
+            Some((SubagentGroupState::Failed, self.failed))
+        } else if self.stopped > 0 {
+            Some((SubagentGroupState::Stopped, self.stopped))
+        } else {
+            None
+        }
+    }
+
+    /// 组耗时（毫秒）：运行中算到 `now_ms`，结束后算到最晚结束；未知为 `None`。
+    pub fn elapsed_ms(&self, now_ms: i64) -> Option<u64> {
+        let start = self.clock_started_at_ms?;
+        let end = if self.working > 0 {
+            now_ms
+        } else {
+            self.settled_at_ms?
+        };
+        Some(end.saturating_sub(start).max(0) as u64)
+    }
+}
+
+pub fn subagent_group_header(agents: &[SubagentCallSummary]) -> SubagentGroupHeader {
+    let mut header = SubagentGroupHeader {
+        total: agents.len(),
+        ..Default::default()
+    };
+    let mut run_length_unknown = false;
+    let mut tokens: Option<u64> = None;
+    for agent in agents {
+        match agent.status {
+            ToolStatus::Running | ToolStatus::WaitingApproval => header.working += 1,
+            ToolStatus::Completed => header.completed += 1,
+            ToolStatus::Failed => header.failed += 1,
+            ToolStatus::Denied | ToolStatus::Interrupted => header.stopped += 1,
+        }
+        let settled = !matches!(agent.status, ToolStatus::Running | ToolStatus::WaitingApproval);
+        let duration = agent.duration_ms.or(agent.meta.total_duration_ms);
+        match (agent.started_at_ms, settled, duration) {
+            (Some(start), true, Some(d)) => {
+                let end = start.saturating_add(d as i64);
+                header.settled_at_ms = Some(header.settled_at_ms.map_or(end, |e| e.max(end)));
+            }
+            (_, true, _) => run_length_unknown = true,
+            _ => {}
+        }
+        if let Some(start) = agent.started_at_ms {
+            header.clock_started_at_ms =
+                Some(header.clock_started_at_ms.map_or(start, |s| s.min(start)));
+        }
+        if let Some(t) = agent.meta.total_tokens {
+            tokens = Some(tokens.unwrap_or(0).saturating_add(t));
+        }
+    }
+    if run_length_unknown {
+        header.clock_started_at_ms = None;
+        header.settled_at_ms = None;
+    }
+    header.tokens = tokens;
+    header
 }
 
 #[cfg(test)]
@@ -1123,91 +1237,290 @@ mod tests {
     use super::*;
     use crate::agent_session::model::{InlineFileDiff, TurnStatus};
 
+    fn step(label: &str, status: PlanStepStatus) -> PlanStep {
+        PlanStep {
+            label: label.into(),
+            status,
+        }
+    }
+
+    fn en_sentence(headline: &RunHeadline, live: bool) -> String {
+        match headline {
+            RunHeadline::Command(cmd) => cmd.clone(),
+            RunHeadline::Clauses(clauses) => {
+                let words: Vec<String> = clauses
+                    .iter()
+                    .map(|c| {
+                        let (one, many) = match (c.category, live) {
+                            (RunCategory::Read, false) => ("Read 1 file", "Read {n} files"),
+                            (RunCategory::Read, true) => ("Reading 1 file", "Reading {n} files"),
+                            (RunCategory::Search, false) => ("Searched 1 time", "Searched {n} times"),
+                            (RunCategory::Command, false) => ("Ran 1 command", "Ran {n} commands"),
+                            (RunCategory::Command, true) => {
+                                ("Running 1 command", "Running {n} commands")
+                            }
+                            _ => ("Used 1 tool", "Used {n} tools"),
+                        };
+                        if c.count == 1 {
+                            one.to_string()
+                        } else {
+                            many.replace("{n}", &c.count.to_string())
+                        }
+                    })
+                    .collect();
+                join_run_clauses(
+                    &words,
+                    true,
+                    |a, b| format!("{a} and {b}"),
+                    |a, b| format!("{a}, and {b}"),
+                    ", ",
+                )
+            }
+        }
+    }
+
     #[test]
-    fn tool_run_summary_preserves_first_seen_order_en_and_zh() {
-        let cats = vec![
-            ToolCategory::Read,
-            ToolCategory::Search,
-            ToolCategory::Read,
-            ToolCategory::Read,
-            ToolCategory::Search,
-            ToolCategory::Shell,
+    fn run_headline_counts_in_first_use_order_and_joins_like_orca() {
+        let call = |category| RunCall {
+            category,
+            command: None,
+        };
+        let calls = [
+            call(RunCategory::Read),
+            call(RunCategory::Search),
+            call(RunCategory::Read),
+            call(RunCategory::Read),
+            call(RunCategory::Search),
+            RunCall {
+                category: RunCategory::Command,
+                command: Some("cargo test"),
+            },
         ];
+        let settled = tool_run_headline(&calls, false).unwrap();
         assert_eq!(
-            format_tool_run_summary(&cats, 0, false, false),
-            "Read 3 files, searched 2 times, and ran a command"
+            en_sentence(&settled, false),
+            "Read 3 files, searched 2 times, and ran 1 command"
+        );
+        let pair = tool_run_headline(&calls[..2], true).unwrap();
+        assert_eq!(en_sentence(&pair, true), "Reading 1 file and used 1 tool");
+        // 中文不改大小写，顿号串联
+        let zh = join_run_clauses(
+            &["已读取 3 个文件".into(), "已搜索 2 次".into(), "已运行 1 条命令".into()],
+            false,
+            |a, b| format!("{a} 和 {b}"),
+            |a, b| format!("{a}、{b}"),
+            "、",
+        );
+        assert_eq!(zh, "已读取 3 个文件、已搜索 2 次、已运行 1 条命令");
+    }
+
+    #[test]
+    fn settled_lone_shell_call_uses_command_as_title() {
+        let calls = [RunCall {
+            category: RunCategory::Command,
+            command: Some("  git status  "),
+        }];
+        assert_eq!(
+            tool_run_headline(&calls, false),
+            Some(RunHeadline::Command("git status".into()))
+        );
+        // 运行中不换成命令：标题形状不随新调用跳动
+        assert_eq!(
+            tool_run_headline(&calls, true),
+            Some(RunHeadline::Clauses(vec![RunClause {
+                category: RunCategory::Command,
+                count: 1
+            }]))
+        );
+        assert_eq!(tool_run_headline(&[], false), None);
+        assert_eq!(
+            run_shared_category(&[RunCategory::Read, RunCategory::Read]),
+            Some(RunCategory::Read)
         );
         assert_eq!(
-            format_tool_run_summary(&cats, 0, true, false),
-            "Reading 3 files, searching 2 times, and running a command"
-        );
-        assert_eq!(
-            format_tool_run_summary(&cats, 0, false, true),
-            "读取了 3 个文件、搜索了 2 次并执行了 1 条命令"
-        );
-        assert_eq!(
-            format_tool_run_summary(&cats, 0, true, true),
-            "正在读取 3 个文件、搜索 2 次并执行 1 条命令"
+            run_shared_category(&[RunCategory::Read, RunCategory::Command]),
+            None
         );
     }
 
     #[test]
-    fn tool_run_failure_suffix_formats_failed_and_interrupted() {
-        assert_eq!(format_tool_run_failure_suffix(0, 0, false), None);
-        assert_eq!(
-            format_tool_run_failure_suffix(1, 2, false).as_deref(),
-            Some(" · 1 failed, 2 interrupted")
-        );
-        assert_eq!(
-            format_tool_run_failure_suffix(1, 2, true).as_deref(),
-            Some(" · 1 项失败，2 项中断")
-        );
+    fn tool_duration_matches_orca_format() {
+        assert_eq!(format_tool_duration(0), "0ms");
+        assert_eq!(format_tool_duration(999), "999ms");
+        assert_eq!(format_tool_duration(1500), "1s");
+        assert_eq!(format_tool_duration(59_999), "59s");
+        assert_eq!(format_tool_duration(60_000), "1m 0s");
+        assert_eq!(format_tool_duration(125_000), "2m 5s");
+        assert_eq!(format_tool_duration(3_723_000), "1h 2m 3s");
     }
 
     #[test]
-    fn plan_diff_detects_added_started_and_completed_entries() {
+    fn mcp_identity_prettifies_server_and_tool() {
+        assert_eq!(
+            mcp_tool_identity("mcp__chrome_devtools__take_snapshot"),
+            Some(McpIdentity {
+                server: "Chrome devtools".into(),
+                tool: "take snapshot".into(),
+            })
+        );
+        assert_eq!(mcp_tool_identity("Bash"), None);
+        assert_eq!(mcp_tool_identity("mcp__only"), None);
+        assert_eq!(
+            run_category(ToolCategory::Other, "mcp__github__create_issue"),
+            RunCategory::Integration
+        );
+    }
+
+    fn label(category: ToolCategory, name: &str, summary: &str, input: &str, status: ToolStatus) -> ToolLineLabel {
+        tool_line_label(&ToolLineInput {
+            category,
+            name,
+            summary,
+            input_json: input,
+            status,
+            exit_code: None,
+            has_output: false,
+            diff_path: None,
+        })
+    }
+
+    #[test]
+    fn tool_line_verbs_follow_orca_rules() {
+        // shell 没有「Tried to run」：失败且无结果时不加动词，只剩命令
+        let failed_cmd = label(ToolCategory::Shell, "Bash", "", r#"{"command":"cargo build"}"#, ToolStatus::Failed);
+        assert_eq!(failed_cmd.verb, None);
+        assert!(failed_cmd.is_command);
+        assert_eq!(failed_cmd.target, "cargo build");
+        assert_eq!(failed_cmd.command_detail, None);
+        let ran = label(ToolCategory::Shell, "Bash", "", r#"{"command":"cargo build"}"#, ToolStatus::Completed);
+        assert_eq!(ran.verb, Some(ToolRowVerb::Ran));
+        // 多行命令行内只显示首行，完整命令进展开详情
+        let multi = label(ToolCategory::Shell, "Bash", "", r#"{"command":"cd a\ncargo test"}"#, ToolStatus::Running);
+        assert_eq!(multi.verb, Some(ToolRowVerb::Running));
+        assert_eq!(multi.target, "cd a …");
+        assert_eq!(multi.command_detail.as_deref(), Some("cd a\ncargo test"));
+
+        // Write 归编辑；目标是文件名，title 是完整路径
+        let write = label(ToolCategory::Edit, "Write", "", r#"{"file_path":"D:\\repo\\src\\main.rs"}"#, ToolStatus::Completed);
+        assert_eq!(write.verb, Some(ToolRowVerb::Edited));
+        assert_eq!(write.target, "main.rs");
+        assert_eq!(write.file_path.as_deref(), Some("D:\\repo\\src\\main.rs"));
+        let read_fail = label(ToolCategory::Read, "Read", "src/lib.rs", "", ToolStatus::Interrupted);
+        assert_eq!(read_fail.verb, Some(ToolRowVerb::TriedRead));
+        assert_eq!(read_fail.target, "lib.rs");
+
+        // WebFetch 与 WebSearch 分开
+        let fetch = label(ToolCategory::Web, "WebFetch", "", r#"{"url":"https://example.com/a"}"#, ToolStatus::Running);
+        assert_eq!(fetch.verb, Some(ToolRowVerb::Fetching));
+        assert_eq!(fetch.target, "example.com/a");
+        assert_eq!(fetch.title, "https://example.com/a");
+        let search = label(ToolCategory::Web, "WebSearch", "", r#"{"query":"gpui"}"#, ToolStatus::Completed);
+        assert_eq!(search.verb, Some(ToolRowVerb::SearchedWeb));
+        assert_eq!(search.target, "gpui");
+
+        // MCP 与其它工具不加动词
+        let mcp = label(ToolCategory::Mcp, "mcp__github__list_prs", "repo", "", ToolStatus::Completed);
+        assert_eq!(mcp.verb, None);
+        assert_eq!(mcp.mcp.as_ref().map(|m| m.server.as_str()), Some("Github"));
+        let other = label(ToolCategory::Other, "NotebookEdit", "x", "", ToolStatus::Completed);
+        assert_eq!(other.verb, None);
+
+        // 子代理用 description
+        let sub = label(ToolCategory::Subagent, "Task", "Explore", r#"{"description":"Find callers"}"#, ToolStatus::Running);
+        assert_eq!(sub.verb, Some(ToolRowVerb::Subagent));
+        assert_eq!(sub.target, "Find callers");
+
+        // agy 计划工具说当前步骤
+        let plan = label(
+            ToolCategory::Todo,
+            "update_steps",
+            "",
+            r#"{"steps":[{"title":"A","status":"done"},{"title":"B","status":"in_progress"}]}"#,
+            ToolStatus::Completed,
+        );
+        assert_eq!(plan.verb, Some(ToolRowVerb::UpdatedPlan));
+        assert_eq!(plan.target, "B");
+        assert!(is_ask_tool_name("AskUserQuestion"));
+        assert!(!is_ask_tool_name("Bash"));
+    }
+
+    #[test]
+    fn plan_diff_reports_every_change_kind_like_orca() {
         let prev = vec![
-            PlanStep {
-                label: "Read schema".into(),
-                status: PlanStepStatus::InProgress,
-            },
-            PlanStep {
-                label: "Write tests".into(),
-                status: PlanStepStatus::Pending,
-            },
+            step("Read schema", PlanStepStatus::InProgress),
+            step("Write tests", PlanStepStatus::Pending),
+            step("Old task", PlanStepStatus::Pending),
+            step("Lint", PlanStepStatus::Completed),
+            step("Docs", PlanStepStatus::Pending),
         ];
         let next = vec![
-            PlanStep {
-                label: "Read schema".into(),
-                status: PlanStepStatus::Completed,
-            },
-            PlanStep {
-                label: "Write tests".into(),
-                status: PlanStepStatus::InProgress,
-            },
-            PlanStep {
-                label: "Update docs".into(),
-                status: PlanStepStatus::Pending,
-            },
+            step("Read schema", PlanStepStatus::Completed),
+            step("Write tests", PlanStepStatus::InProgress),
+            step("Update docs", PlanStepStatus::Pending),
+            step("Lint", PlanStepStatus::Pending),
+            step("Docs", PlanStepStatus::Cancelled),
         ];
         let delta = diff_plan_steps(&prev, &next);
+        let kinds: Vec<(PlanDeltaKind, &str)> =
+            delta.iter().map(|d| (d.kind, d.label.as_str())).collect();
         assert_eq!(
-            delta,
+            kinds,
             vec![
-                PlanDeltaEntry {
-                    kind: PlanDeltaKind::Completed,
-                    label: "Read schema".into(),
-                },
-                PlanDeltaEntry {
-                    kind: PlanDeltaKind::Started,
-                    label: "Write tests".into(),
-                },
-                PlanDeltaEntry {
-                    kind: PlanDeltaKind::Added,
-                    label: "Update docs".into(),
-                },
+                (PlanDeltaKind::Completed, "Read schema"),
+                (PlanDeltaKind::Started, "Write tests"),
+                (PlanDeltaKind::Added, "Update docs"),
+                (PlanDeltaKind::Pending, "Lint"),
+                (PlanDeltaKind::Skipped, "Docs"),
+                (PlanDeltaKind::Removed, "Old task"),
             ]
         );
+        assert!(diff_plan_steps(&next, &next).is_empty());
+        assert_eq!(completed_plan_steps(&next), 1);
+    }
+
+    fn sub(status: ToolStatus, start: Option<i64>, dur: Option<u64>, tokens: Option<u64>) -> SubagentCallSummary {
+        SubagentCallSummary {
+            id: "s".into(),
+            label: "x".into(),
+            status,
+            duration_ms: dur,
+            child_tool_count: 0,
+            last_child_action: None,
+            output_preview: String::new(),
+            started_at_ms: start,
+            meta: SubagentMeta {
+                total_tokens: tokens,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn subagent_group_header_counts_states_clock_and_tokens() {
+        let agents = [
+            sub(ToolStatus::Running, Some(1_000), None, None),
+            sub(ToolStatus::Running, Some(2_000), None, Some(10_000)),
+            sub(ToolStatus::Failed, Some(1_500), Some(500), Some(24_000)),
+        ];
+        let h = subagent_group_header(&agents);
+        assert!(h.is_working());
+        assert_eq!(h.verdict(), (SubagentGroupState::Working, 2));
+        assert_eq!(h.alert(), Some((SubagentGroupState::Failed, 1)));
+        assert_eq!(h.tokens, Some(34_000));
+        assert_eq!(h.elapsed_ms(13_000), Some(12_000));
+
+        let done = [
+            sub(ToolStatus::Completed, Some(1_000), Some(4_000), None),
+            sub(ToolStatus::Completed, Some(2_000), Some(9_000), None),
+        ];
+        let h = subagent_group_header(&done);
+        assert_eq!(h.verdict(), (SubagentGroupState::Completed, 2));
+        assert_eq!(h.alert(), None);
+        assert_eq!(h.elapsed_ms(99_999), Some(10_000));
+        assert_eq!(h.tokens, None);
+        // 有结束的子代理不知道结束时刻：时长未知
+        let unknown = [sub(ToolStatus::Completed, Some(1_000), None, None)];
+        assert_eq!(subagent_group_header(&unknown).elapsed_ms(5_000), None);
     }
 
     #[test]
@@ -1240,6 +1553,7 @@ mod tests {
                     duration_ms: Some(120),
                     started_at_ms: None,
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 },
                 TimelineItem::ToolCall {
                     id: "e2".into(),
@@ -1262,6 +1576,7 @@ mod tests {
                     duration_ms: Some(80),
                     started_at_ms: None,
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 },
                 TimelineItem::ToolCall {
                     id: "e3".into(),
@@ -1284,6 +1599,7 @@ mod tests {
                     duration_ms: Some(50),
                     started_at_ms: None,
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 },
             ],
             turn_diff: None,
@@ -1317,6 +1633,7 @@ mod tests {
                 duration_ms: Some(4200),
                 started_at_ms: None,
                 parent_tool_use_id: None,
+                meta: Default::default(),
             },
             TimelineItem::ToolCall {
                 id: "child-1".into(),
@@ -1331,6 +1648,7 @@ mod tests {
                 duration_ms: Some(20),
                 started_at_ms: None,
                 parent_tool_use_id: Some("sub-1".into()),
+                meta: Default::default(),
             },
         ];
         let subs = collect_subagent_summaries(&items);
@@ -1356,6 +1674,7 @@ mod tests {
             duration_ms: None,
             started_at_ms: None,
             parent_tool_use_id: None,
+            meta: Default::default(),
         };
         let prose = |id: &str, text: &str| TimelineItem::AssistantText {
             id: id.into(),

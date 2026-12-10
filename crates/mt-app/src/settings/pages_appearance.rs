@@ -277,9 +277,9 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// 「AI 聊天界面」段（orca `AppearanceChatSection` + 聊天行为两项）：对比度、字体（带预览）、
+    /// 「AI 聊天界面」段（orca `AppearanceChatSection` + 聊天行为三项）：对比度、字体（带预览）、
     /// 文字大小、代码文字大小、行高、宽度、重置聊天外观，再接发送时滚到最新 / 返回时标记新消息 /
-    /// 运行中按 Enter。与 ⚙ 菜单、Ctrl+= / Ctrl+- / Ctrl+0 读写同一份配置，实时双向同步。
+    /// 显示回合改动汇总 / 运行中按 Enter。与 ⚙ 菜单、Ctrl+= / Ctrl+- / Ctrl+0 读写同一份配置，实时双向同步。
     fn render_chat_appearance(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         use mt_app_core::agent_session::{
             CHAT_CODE_FONT_SIZE_MAX, CHAT_CODE_FONT_SIZE_MIN, CHAT_CONTRAST_MAX, CHAT_CONTRAST_MIN,
@@ -300,6 +300,7 @@ impl SettingsView {
                 store.chat_font_family().and_then(ui::first_font_family),
             )
         };
+        let show_turn_diffs = self.store.read(cx).chat_show_turn_diffs();
 
         let mut width_group = choice_group();
         for (value, label_key) in [
@@ -511,6 +512,19 @@ impl SettingsView {
                 |this, next, _window, cx| {
                     this.store
                         .update(cx, |store, cx| store.set_chat_mark_new_messages(next, cx));
+                },
+                cx,
+            ))
+            // 回合尾改动文件汇总卡：卡头「隐藏」写的就是这个键，这里可恢复（行为开关，重置外观不动它）
+            .child(toggle_row(
+                "chat-show-turn-diffs",
+                "appearance.chatShowTurnDiffs",
+                "appearance.chatShowTurnDiffsDesc",
+                show_turn_diffs,
+                false,
+                |this, next, _window, cx| {
+                    this.store
+                        .update(cx, |store, cx| store.set_chat_show_turn_diffs(next, cx));
                 },
                 cx,
             ))

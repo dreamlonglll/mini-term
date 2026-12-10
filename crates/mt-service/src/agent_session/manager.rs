@@ -12,8 +12,9 @@ use anyhow::{Context, Result, anyhow};
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
-    ApprovalDecision, ComposerDraft, ComposerSubmission, DriverEvent, InteractionReply,
-    MessageAttachment, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode,
+    ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
+    DriverEvent, InteractionRecord, InteractionReply, MessageAttachment, NoticeLevel,
+    PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
     QueuedEditOutcome, ReplyQuote, SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef,
     TurnOutcome, TurnStatus,
     collect_edit_touched_paths, is_skill_reload_command, reconcile_interrupted_on_load,
@@ -925,12 +926,18 @@ impl AgentSessionManager {
         }
         drop(guard);
 
+        let record = build_interaction_record(
+            target_interaction.as_ref(),
+            &reply,
+            chrono::Utc::now().timestamp_millis(),
+        );
         self.apply_driver_event(
             id,
             DriverEvent::InteractionResolved {
                 request_id: req_id,
                 denied,
                 summary_text,
+                record,
             },
         );
 
@@ -2401,4 +2408,239 @@ fn format_approval_decision_summary(
         ApprovalDecision::CancelTurn => format!("Cancelled turn at {subject}"),
     };
     Some(text)
+}
+
+/// 交互答完后留在时间线上的结构化记录（orca `NativeChatApprovalRecord` /
+/// `NativeChatResolutionReceipt`），句子由界面按 i18n 组。找不到这条交互就不留记录。
+fn build_interaction_record(
+    interaction: Option<&PendingInteraction>,
+    reply: &InteractionReply,
+    at_ms: i64,
+) -> Option<InteractionRecord> {
+    fn non_blank(s: Option<&str>) -> Option<String> {
+        s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+    match (interaction?, reply) {
+        (
+            PendingInteraction::ToolApproval {
+                tool_name,
+                detail,
+                decision_reason,
+                ..
+            },
+            InteractionReply::Approval { decision, .. },
+        ) => {
+            let (tone, said) = match decision {
+                ApprovalDecision::AllowOnce => (ApprovalRecordTone::Allowed, None),
+                // 建议规则（Claude `setMode` / Codex execpolicy）同样是「以后都放行」
+                ApprovalDecision::AllowForSession
+                | ApprovalDecision::AllowWithSuggestion { .. } => {
+                    (ApprovalRecordTone::AllowedForSession, None)
+                }
+                ApprovalDecision::Deny { reason } => {
+                    (ApprovalRecordTone::Denied, non_blank(reason.as_deref()))
+                }
+                ApprovalDecision::CancelTurn => (ApprovalRecordTone::Cancelled, None),
+            };
+            let (detail_text, detail_reason) = match detail {
+                ApprovalDetail::Command {
+                    command, reason, ..
+                } => (non_blank(Some(command)), reason.as_deref()),
+                ApprovalDetail::FileChange { path, reason, .. } => {
+                    (non_blank(Some(path)), reason.as_deref())
+                }
+                ApprovalDetail::Generic { description, .. } => {
+                    (non_blank(Some(description)), None)
+                }
+            };
+            Some(InteractionRecord::Approval {
+                tone,
+                tool: tool_name.clone(),
+                detail: detail_text,
+                reason: non_blank(decision_reason.as_deref()).or_else(|| non_blank(detail_reason)),
+                said,
+                at_ms: Some(at_ms),
+            })
+        }
+        (
+            PendingInteraction::PlanApproval { plan_markdown, .. },
+            InteractionReply::Approval { decision, .. },
+        ) => {
+            let (outcome, said) = match decision {
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowForSession
+                | ApprovalDecision::AllowWithSuggestion { .. } => (PlanRecordOutcome::Approved, None),
+                ApprovalDecision::Deny { reason } => {
+                    (PlanRecordOutcome::KeepPlanning, non_blank(reason.as_deref()))
+                }
+                ApprovalDecision::CancelTurn => (PlanRecordOutcome::Cancelled, None),
+            };
+            Some(InteractionRecord::Plan {
+                outcome,
+                plan: plan_markdown.clone(),
+                said,
+                at_ms: Some(at_ms),
+            })
+        }
+        (
+            PendingInteraction::UserQuestion { questions, .. },
+            InteractionReply::QuestionAnswers { answers, .. },
+        ) => Some(InteractionRecord::Questions {
+            answers: questions
+                .iter()
+                .map(|q| QuestionRecordAnswer {
+                    question: q.question.clone(),
+                    answer: answers
+                        .get(&q.key)
+                        .map(|a| a.trim().to_string())
+                        .unwrap_or_default(),
+                    secret: q.is_secret,
+                })
+                .collect(),
+            cancelled: false,
+            at_ms: Some(at_ms),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod interaction_record_tests {
+    use super::*;
+    use mt_app_core::agent_session::{ApprovalSuggestion, InteractiveQuestion};
+
+    fn bash_approval() -> PendingInteraction {
+        PendingInteraction::ToolApproval {
+            request_id: "r1".into(),
+            tool_use_id: None,
+            tool_name: "Bash".into(),
+            title: "Run a command?".into(),
+            detail: ApprovalDetail::Command {
+                command: "cargo test".into(),
+                cwd: None,
+                reason: Some("needs network".into()),
+            },
+            suggestions: vec![ApprovalSuggestion {
+                label: "always".into(),
+                payload_json: "{}".into(),
+            }],
+            decision_reason: None,
+            blocked_path: None,
+        }
+    }
+
+    fn approve(decision: ApprovalDecision) -> InteractionReply {
+        InteractionReply::Approval {
+            request_id: "r1".into(),
+            decision,
+        }
+    }
+
+    #[test]
+    fn 审批记录按决定定基调_建议规则算本会话允许_理由回落到请求详情() {
+        let p = bash_approval();
+        let rec = |d| build_interaction_record(Some(&p), &approve(d), 42).unwrap();
+        for (decision, tone) in [
+            (ApprovalDecision::AllowOnce, ApprovalRecordTone::Allowed),
+            (ApprovalDecision::AllowForSession, ApprovalRecordTone::AllowedForSession),
+            (
+                ApprovalDecision::AllowWithSuggestion {
+                    payload_json: "{}".into(),
+                },
+                ApprovalRecordTone::AllowedForSession,
+            ),
+            (ApprovalDecision::CancelTurn, ApprovalRecordTone::Cancelled),
+        ] {
+            assert_eq!(
+                rec(decision),
+                InteractionRecord::Approval {
+                    tone,
+                    tool: "Bash".into(),
+                    detail: Some("cargo test".into()),
+                    reason: Some("needs network".into()),
+                    said: None,
+                    at_ms: Some(42),
+                }
+            );
+        }
+        // 空白理由不算用户说了话
+        assert!(matches!(
+            rec(ApprovalDecision::Deny { reason: Some("   ".into()) }),
+            InteractionRecord::Approval { tone: ApprovalRecordTone::Denied, said: None, .. }
+        ));
+    }
+
+    #[test]
+    fn 计划审批记录_批准_继续规划带话_取消() {
+        let p = PendingInteraction::PlanApproval {
+            request_id: "r1".into(),
+            tool_use_id: None,
+            plan_markdown: "1. a\n2. b".into(),
+            restore_mode: None,
+        };
+        let rec = |d| build_interaction_record(Some(&p), &approve(d), 7).unwrap();
+        assert!(matches!(
+            rec(ApprovalDecision::AllowOnce),
+            InteractionRecord::Plan { outcome: PlanRecordOutcome::Approved, plan, said: None, at_ms: Some(7) }
+                if plan == "1. a\n2. b"
+        ));
+        assert!(matches!(
+            rec(ApprovalDecision::Deny { reason: Some("split step 2".into()) }),
+            InteractionRecord::Plan { outcome: PlanRecordOutcome::KeepPlanning, said: Some(s), .. }
+                if s == "split step 2"
+        ));
+        assert!(matches!(
+            rec(ApprovalDecision::CancelTurn),
+            InteractionRecord::Plan { outcome: PlanRecordOutcome::Cancelled, .. }
+        ));
+    }
+
+    #[test]
+    fn 提问回执按题目顺序_跳过记空串_找不到交互不留记录() {
+        let p = PendingInteraction::UserQuestion {
+            request_id: "q".into(),
+            tool_use_id: None,
+            questions: vec![
+                InteractiveQuestion {
+                    key: "k2".into(),
+                    question: "Second?".into(),
+                    ..Default::default()
+                },
+                InteractiveQuestion {
+                    key: "k1".into(),
+                    question: "Secret?".into(),
+                    is_secret: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        let mut answers = HashMap::new();
+        answers.insert("k1".to_string(), " hunter2 ".to_string());
+        let reply = InteractionReply::QuestionAnswers {
+            request_id: "q".into(),
+            answers,
+        };
+        assert_eq!(
+            build_interaction_record(Some(&p), &reply, 1),
+            Some(InteractionRecord::Questions {
+                answers: vec![
+                    QuestionRecordAnswer {
+                        question: "Second?".into(),
+                        answer: String::new(),
+                        secret: false,
+                    },
+                    QuestionRecordAnswer {
+                        question: "Secret?".into(),
+                        answer: "hunter2".into(),
+                        secret: true,
+                    },
+                ],
+                cancelled: false,
+                at_ms: Some(1),
+            })
+        );
+        assert_eq!(build_interaction_record(None, &reply, 1), None);
+        // 交互类型与回复对不上（审批收到了提问答案）也不留
+        assert_eq!(build_interaction_record(Some(&bash_approval()), &reply, 1), None);
+    }
 }

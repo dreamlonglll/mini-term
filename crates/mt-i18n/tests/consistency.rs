@@ -375,8 +375,13 @@ use mt_i18n::{
 /// 增减字号）、空态 / 加载中 / 加载失败态、pane 右键菜单（复制上下文 / 复制会话 ID / 关闭标签页）共 17 条，⚙ 自绘卡片
 /// 下线删去 `appearanceSettings` / `fontSizeLabel` / `runningEnter{,Queue,Steer}Label` / `sessionClosed` 6 条；
 /// 设置页聊天外观补字体、代码字号、行高、对比度、整体重置与两项行为开关共 20 条（+37 −6）。
+///
+/// 2395 → 2520：与 B1 并行开发的 B3（工具行 / 子代理行 / 交互卡对齐 orca）合入，两边增删的键互不重叠，按键三方
+/// 合并后原样叠加。B3 自身：`agentSession` 工具运行句式、行动词、任务清单变化、子代理组与中断后继续 +102、
+/// 旧 Work Log / PlanCard / 子代理卡文案 −13；交互卡 `prompt*` +42、旧审批 / 提问卡文案 −13；回合 diff 行与汇总卡
+/// +6 −1，设置页「显示回合改动汇总」`settings.appearance.chatShowTurnDiffs{,Desc}` +2（净 +125）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2395;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2520;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

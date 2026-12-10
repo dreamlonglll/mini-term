@@ -506,6 +506,7 @@ mod tests {
             duration_ms: None,
             started_at_ms: None,
             parent_tool_use_id: None,
+            meta: Default::default(),
         }
     }
 

@@ -654,6 +654,91 @@ impl<'de> Deserialize<'de> for ToolStatus {
     }
 }
 
+/// 网页搜索工具返回的一条结果链接（orca `NativeChatWebSearchResult`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WebSearchResult {
+    pub title: String,
+    pub url: String,
+}
+
+/// 子代理（Claude `Task` / `Agent`）跑完后驱动补报的元数据（orca 子代理行「角色 · 12k tokens」）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentMeta {
+    /// 子代理类型（Claude `subagent_type`，如 `Explore`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// 子代理整趟用掉的 token（Claude `tool_use_result.totalTokens`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    /// 子代理整趟耗时（Claude `tool_use_result.totalDurationMs`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<u64>,
+    /// 子代理调了多少次工具（Claude `tool_use_result.totalToolUseCount`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_count: Option<u64>,
+}
+
+impl SubagentMeta {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// 工具调用的附加展示数据（驱动按需补报，旧版本读到不认识的 `meta` 字段直接忽略）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolCallMeta {
+    /// agent 看过的图片（Claude Read 读到图片、Codex `imageView`）的本地路径：折叠的运行头下
+    /// 直接显示缩略图（orca `nativeChatToolRunViewedImages`）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output_images: Vec<String>,
+    /// 网页搜索结果链接（最多 5 条）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web_results: Vec<WebSearchResult>,
+    #[serde(skip_serializing_if = "SubagentMeta::is_empty")]
+    pub subagent: SubagentMeta,
+}
+
+impl ToolCallMeta {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 把后到的补报并进来：图片 / 链接按值去重追加，子代理字段有值才覆盖。
+    pub fn merge(&mut self, other: ToolCallMeta) {
+        for path in other.output_images {
+            if !self.output_images.contains(&path) {
+                self.output_images.push(path);
+            }
+        }
+        for hit in other.web_results {
+            if !self.web_results.iter().any(|h| h.url == hit.url) {
+                self.web_results.push(hit);
+            }
+        }
+        let sub = other.subagent;
+        if sub.role.is_some() {
+            self.subagent.role = sub.role;
+        }
+        if sub.model.is_some() {
+            self.subagent.model = sub.model;
+        }
+        if sub.total_tokens.is_some() {
+            self.subagent.total_tokens = sub.total_tokens;
+        }
+        if sub.total_duration_ms.is_some() {
+            self.subagent.total_duration_ms = sub.total_duration_ms;
+        }
+        if sub.tool_use_count.is_some() {
+            self.subagent.tool_use_count = sub.tool_use_count;
+        }
+    }
+}
+
 /// 编辑类工具抽取出的精简内联差异摘要（供卡片预览与跳 `DiffTab` / `FileViewer`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -729,6 +814,84 @@ pub enum NoticeAction {
     Continue,
 }
 
+/// 审批记录行的结论（orca `NativeChatApprovalRecordTone` + 句式）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalRecordTone {
+    /// 「You allowed <tool>」。
+    Allowed,
+    /// 「You allowed <tool> for this session」。
+    AllowedForSession,
+    /// 「You denied <tool>」。
+    Denied,
+    /// 「Request for <tool> cancelled」（✕ / Esc 取消了回合）。
+    Cancelled,
+}
+
+/// 计划审批的结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanRecordOutcome {
+    Approved,
+    KeepPlanning,
+    Cancelled,
+}
+
+/// 提问回执里的一题。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuestionRecordAnswer {
+    pub question: String,
+    /// 空串 = 跳过 / 空答案（回执显示「Empty answer」）。
+    pub answer: String,
+    /// 秘密答案：回执不回显原文。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+}
+
+/// 交互卡答完后留在时间线上的结构化记录（存在 `SystemNotice.record`；旧版本不认识这个字段，
+/// 照旧显示 `text` 那句英文兜底）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum InteractionRecord {
+    /// 工具审批：一行弱色记录（orca `NativeChatApprovalRecord`）。
+    Approval {
+        tone: ApprovalRecordTone,
+        /// 工具名（行内 chip）。
+        tool: String,
+        /// 命令 / 路径等请求正文，展开后显示。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// agent 给的理由（Reason）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// 用户随拒绝写的话，显示在行下。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        said: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<i64>,
+    },
+    /// 计划审批：保留完整回执（标题、计划前 3 行、结论与时间）。
+    Plan {
+        outcome: PlanRecordOutcome,
+        #[serde(default)]
+        plan: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        said: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<i64>,
+    },
+    /// 提问回执：「Asked:」+ 每题答案 + 「Resolved · Answered on this computer · 时间」。
+    Questions {
+        #[serde(default)]
+        answers: Vec<QuestionRecordAnswer>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancelled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<i64>,
+    },
+}
+
 /// 时间线上的原子展示条目。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -791,6 +954,9 @@ pub enum TimelineItem {
         /// 子代理归属标识（D4：Claude `--forward-subagent-text` 的 `parent_tool_use_id`）。
         #[serde(default)]
         parent_tool_use_id: Option<String>,
+        /// 驱动补报的附加展示数据（看过的图片、网页搜索结果、子代理元数据）。
+        #[serde(default, skip_serializing_if = "ToolCallMeta::is_empty")]
+        meta: ToolCallMeta,
     },
     Plan {
         id: String,
@@ -810,6 +976,9 @@ pub enum TimelineItem {
         details: Option<String>,
         #[serde(default)]
         action: Option<NoticeAction>,
+        /// 交互卡答完留下的结构化记录（审批记录行 / 计划回执 / 提问回执）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<InteractionRecord>,
     },
 }
 
@@ -961,11 +1130,14 @@ pub struct ApprovalSuggestion {
 pub struct InteractiveQuestionOption {
     pub label: String,
     pub description: String,
+    /// 选项预览（Claude `AskUserQuestion` 单选题的 `options[].preview`：示意稿 / 代码片段），
+    /// 原样按等宽显示，只在该选项被选中时出现（orca `NativeChatQuestionOption`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-#[derive(Default)]
 pub struct InteractiveQuestion {
     /// 协议侧用于回填 answers 的键（Codex 是 `id`，Claude `AskUserQuestion` 是 `question` 原文）。
     pub key: String,
@@ -973,6 +1145,51 @@ pub struct InteractiveQuestion {
     pub question: String,
     pub multi_select: bool,
     pub options: Vec<InteractiveQuestionOption>,
+    /// 是否接受选项以外的手填答案（Codex `isOther`；没有选项的题恒可手填）。缺省 `true`：
+    /// Claude 的 `AskUserQuestion` 总带「Other」。
+    pub allow_other: bool,
+    /// 手填答案是秘密（Codex `isSecret`）：输入框遮蔽显示，回执里不回显原文。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_secret: bool,
+    /// 必答：没答就不让「Skip」越过（orca `askUnansweredRequired`）。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// 手填答案是多行文本（Enter 换行，按钮提交）。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub multiline: bool,
+    /// 手填框占位（缺省「Type your answer」）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+}
+
+impl Default for InteractiveQuestion {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            header: String::new(),
+            question: String::new(),
+            multi_select: false,
+            options: Vec::new(),
+            allow_other: true,
+            is_secret: false,
+            required: false,
+            multiline: false,
+            placeholder: None,
+        }
+    }
+}
+
+impl InteractiveQuestion {
+    /// 卡上显示手填框（orca：`isOther` 或题目没有任何选项）。
+    pub fn shows_answer_field(&self) -> bool {
+        self.allow_other || self.options.is_empty()
+    }
+
+    /// 单选且至少一个选项带预览：选中只是选中，不自动跳题，数字键只聚焦该行（orca
+    /// `askQuestionShowsPreviews`）。
+    pub fn shows_previews(&self) -> bool {
+        !self.multi_select && self.options.iter().any(|o| o.preview.is_some())
+    }
 }
 
 /// 等待用户操作的挂起交互（非空时会话进入 Attention 黄灯态）。
@@ -1353,6 +1570,12 @@ pub enum DriverEvent {
         exit_code: Option<i32>,
         duration_ms: Option<u64>,
     },
+    /// 驱动给某个工具调用补报附加数据（看过的图片 / 搜索结果 / 子代理元数据），并进
+    /// `ToolCall.meta`。找不到这个调用就丢掉。
+    ToolMetaUpdated {
+        item_id: String,
+        meta: ToolCallMeta,
+    },
     PlanUpdated {
         item_id: String,
         steps: Vec<PlanStep>,
@@ -1365,6 +1588,8 @@ pub enum DriverEvent {
         request_id: String,
         denied: bool,
         summary_text: Option<String>,
+        /// 结构化记录（有它时时间线按 orca 记录行 / 回执渲染，`summary_text` 只作旧版兜底文本）。
+        record: Option<InteractionRecord>,
     },
     ModeChanged(PermissionMode),
     ModelChanged(String),
