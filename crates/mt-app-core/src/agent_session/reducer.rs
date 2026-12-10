@@ -2777,6 +2777,23 @@ mod tests {
         assert!(agy.reasoning_effort.is_none());
     }
 
+    /// 12-10 E2E：重启后还没唤醒的 Claude 会话（目录为空）模型名显示原始 ID。
+    #[test]
+    fn 目录为空时_claude_模型按家族显示友好名() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        for (raw, shown) in [
+            ("claude-haiku-5-5", "Haiku"),
+            ("claude-opus-5-5[1m]", "Opus"),
+            ("sonnet", "Sonnet"),
+            ("claude-fable-5", "Fable"),
+            ("claude-3-5-haiku-20241022", "claude-3-5-haiku-20241022"),
+            ("gpt-5.6", "gpt-5.6"),
+        ] {
+            st.model = Some(raw.into());
+            assert_eq!(st.display_model_label().as_deref(), Some(shown), "{raw}");
+        }
+    }
+
     #[test]
     fn coalesce_merges_adjacent_same_item_deltas_preserving_boundaries() {
         let coalesced = coalesce_driver_events(vec![

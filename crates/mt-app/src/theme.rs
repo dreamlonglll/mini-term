@@ -128,6 +128,12 @@ pub fn apply(config: &AppConfig, window: Option<&mut Window>, cx: &mut App) -> A
         let theme = gpui_component::Theme::global_mut(cx);
         theme.colors.overlay = gpui::hsla(0.0, 0.0, 0.0, 0.5);
     }
+    // 上面两处都是直接改 `Theme::global_mut`,而 Base 层(gpui-base)手里有自己的一份:
+    // `TextViewDefaults` 的代码块高亮器是 `Theme::change` 那一刻按**当时**的
+    // `highlight_theme` 捕获的。不同步的话,直接用 `gpui_base::TextView` 的地方(会话面板
+    // 的消息 / 推理 / 交互卡)拿的是上一次装配(切明暗前那套)的高亮表 —— 12-10 E2E:
+    // 暗色下参数名 a/b 画成亮色主题的近黑字、亮色下画成暗色主题的近白字。
+    gpui_component::Theme::sync_base(cx);
     applied
 }
 
@@ -240,8 +246,104 @@ fn builtin_tokens(palette: &Palette) -> ThemeTokens {
 /// 组件库只留了 serde 这一条构造路(它本来就是给 Zed 主题 JSON 用的)。
 /// 于是这里把颜色打成 `#rrggbbaa` 再 `from_value` —— 不是绕路,是唯一的公开入口。
 fn install_highlight_theme(palette: &Palette, appearance: Appearance, cx: &mut App) {
+    gpui_component::Theme::global_mut(cx).highlight_theme =
+        std::sync::Arc::new(highlight_theme_for(palette, appearance));
+}
+
+/// 正文字色与代码底的最低对比度(WCAG AA 正文档)。
+pub(crate) const CODE_TEXT_MIN_CONTRAST: f32 = 4.5;
+/// 注释 / 标点 / 运算符 / 补全提示的最低对比度(WCAG AA 大字与非正文档)。这几类本来就是
+/// 刻意压低的弱色(orca 的 light-plus / dark-plus 也把注释与标点放在次一级),读的时候
+/// 是「扫过去」而不是逐字读,放宽到 3:1;再低就真看不见了。
+pub(crate) const CODE_FAINT_MIN_CONTRAST: f32 = 3.0;
+
+/// 高亮名是否属于「放宽到 3:1」的弱色那几类（与 [`highlight_theme_for`] 里 `faint(..)` 的那几组对应，
+/// 单测按它选阈值）。
+#[cfg(test)]
+pub(crate) fn faint_highlight_name(name: &str) -> bool {
+    let head = name.split('.').next().unwrap_or(name);
+    matches!(
+        head,
+        "comment" | "preproc" | "punctuation" | "operator" | "hint" | "predictive"
+    )
+}
+
+/// 代码字要在这几种底上都读得清:文档页 / 编辑器的底(`bg_base`),和会话面板的代码块、
+/// 行内代码、代码块头 —— 它们是画布上再叠一层前景纱(最深约 11%,暗色下比 `bg_base` 亮
+/// 一截)。取 12% 作上界,外置皮肤也同口径。
+pub(crate) fn code_surfaces(palette: &Palette) -> [gpui::Hsla; 2] {
+    let base = opaque(palette.bg_base);
+    [base, mix_rgb(base, opaque(palette.text_primary), 0.12)]
+}
+
+fn opaque(c: gpui::Hsla) -> gpui::Hsla {
+    gpui::Hsla { a: 1.0, ..c }
+}
+
+/// sRGB 空间里把 `to` 按 `t` 混进 `from`(CSS `color-mix(in srgb, …)`)。
+fn mix_rgb(from: gpui::Hsla, to: gpui::Hsla, t: f32) -> gpui::Hsla {
+    let a = gpui::Rgba::from(from);
+    let b = gpui::Rgba::from(to);
+    let t = t.clamp(0.0, 1.0);
+    gpui::Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.0,
+    }
+    .into()
+}
+
+/// WCAG 相对亮度。
+fn luminance(c: gpui::Hsla) -> f32 {
+    let rgb = gpui::Rgba::from(opaque(c));
+    let lin = |v: f32| {
+        if v <= 0.039_28 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b)
+}
+
+/// 两色的 WCAG 对比度(1 ~ 21)。
+pub(crate) fn contrast(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// 把 `color` 往正文字色 `ink` 那头推,直到在每一种 `surfaces` 上都够 `min` 的对比度
+/// (色相大体保住,只是亮色主题下压暗、暗色主题下提亮一点);本来就够的原样返回。
+/// 推到 `ink` 还不够(外置皮肤自己的正文字色就不够)就停在 `ink`。
+fn readable_on(color: gpui::Hsla, ink: gpui::Hsla, surfaces: &[gpui::Hsla], min: f32) -> gpui::Hsla {
+    let worst = |c: gpui::Hsla| {
+        surfaces
+            .iter()
+            .map(|s| contrast(c, *s))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(color) >= min {
+        return color;
+    }
+    let base = opaque(color);
+    let ink = opaque(ink);
+    for step in 1..=50 {
+        let candidate = mix_rgb(base, ink, step as f32 / 50.0);
+        if worst(candidate) >= min {
+            return gpui::Hsla { a: color.a, ..candidate };
+        }
+    }
+    gpui::Hsla { a: color.a, ..ink }
+}
+
+/// 按壳配色算出整张语法高亮表(纯函数,单测直接调)。
+pub(crate) fn highlight_theme_for(
+    palette: &Palette,
+    appearance: Appearance,
+) -> gpui_component::highlighter::HighlightTheme {
+    use gpui_component::ThemeMode;
     use gpui_component::highlighter::{HighlightTheme, HighlightThemeStyle, SyntaxColors};
-    use gpui_component::{Theme, ThemeMode};
 
     /// `#rrggbbaa`。`Hsla` 的 `Deserialize` 走 `Rgba`,认的就是这种串。
     fn hex(color: gpui::Hsla) -> String {
@@ -267,7 +369,13 @@ fn install_highlight_theme(palette: &Palette, appearance: Appearance, cx: &mut A
         serde_json::from_value(obj).ok()
     }
 
-    let plain = |c: gpui::Hsla| style(c, false, false);
+    // 色板里的语义色是给状态灯 / 徽标定的,直接当字色在亮色代码底上不够读(亮色的绿 / 金 /
+    // 青 / 土黄都只有 3~4:1),这里统一按对比度兜一道:正文类 ≥4.5、弱色类 ≥3
+    let surfaces = code_surfaces(palette);
+    let ink = palette.text_primary;
+    let body = |c: gpui::Hsla| readable_on(c, ink, &surfaces, CODE_TEXT_MIN_CONTRAST);
+    let faint = |c: gpui::Hsla| readable_on(c, ink, &surfaces, CODE_FAINT_MIN_CONTRAST);
+    let plain = |c: gpui::Hsla| style(body(c), false, false);
 
     // 九组,逐条对着 `CodeEditor.tsx:75-103` 的 tag 清单分派
     let keyword = plain(palette.color_ai); // --syn-keyword
@@ -277,8 +385,8 @@ fn install_highlight_theme(palette: &Palette, appearance: Appearance, cx: &mut A
     let type_ = plain(palette.color_folder); // --syn-type(含 class/namespace/annotation)
     let property = plain(palette.color_info); // --syn-property(含 attribute/label/link)
     let tag = plain(palette.color_error); // --syn-tag
-    let comment = style(palette.text_muted, true, false); // --syn-comment,原版带斜体
-    let operator = plain(palette.text_secondary); // --syn-operator(含 punctuation/bracket)
+    let comment = style(faint(palette.text_muted), true, false); // --syn-comment,原版带斜体
+    let operator = style(faint(palette.text_secondary), false, false); // --syn-operator(含 punctuation/bracket)
     let primary = plain(palette.text_primary);
 
     let mut syntax = SyntaxColors::default();
@@ -316,15 +424,15 @@ fn install_highlight_theme(palette: &Palette, appearance: Appearance, cx: &mut A
     syntax.punctuation_list_marker = operator;
     syntax.punctuation_special = operator;
     // 标题在原版是 accent + 600(Markdown 源码态)
-    syntax.title = style(palette.accent, false, true);
+    syntax.title = style(body(palette.accent), false, true);
     syntax.emphasis = style(palette.text_primary, true, false);
     syntax.emphasis_strong = style(palette.text_primary, false, true);
     syntax.variable = primary;
     syntax.primary = primary;
     syntax.embedded = primary;
     // 补全提示类:灰掉(原版没有对应 tag,取 --text-muted 最接近)
-    syntax.hint = plain(palette.text_muted);
-    syntax.predictive = plain(palette.text_muted);
+    syntax.hint = style(faint(palette.text_muted), false, false);
+    syntax.predictive = style(faint(palette.text_muted), false, false);
     // 0.6.1 新增:Markdown 行内代码,与代码块同色
     syntax.text_code_span = primary;
 
@@ -349,7 +457,7 @@ fn install_highlight_theme(palette: &Palette, appearance: Appearance, cx: &mut A
         Appearance::Light => ThemeMode::Light,
     };
     theme.style = highlight_style;
-    Theme::global_mut(cx).highlight_theme = std::sync::Arc::new(theme);
+    theme
 }
 
 fn builtin_palette(appearance: Appearance) -> Palette {

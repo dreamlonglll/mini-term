@@ -518,6 +518,79 @@ mod tests {
         assert!(close(soft_light.text_body.a, 0.64));
     }
 
+    /// 12-10 E2E：代码块里参数名 / 类型名几乎看不见。高亮表里**每一个**名字（gpui-component
+    /// `HIGHLIGHT_NAMES` 全集，外加 tree-sitter 常见的带后缀名，经前缀回落到同一组），在内置
+    /// 亮暗两套主题下、会话代码块 / 行内代码 / 代码块头三种底与文档页底上，对比度都 ≥4.5；
+    /// 注释、标点、运算符、补全提示放宽到 ≥3（理由见 `crate::theme::CODE_FAINT_MIN_CONTRAST`）。
+    #[test]
+    fn 代码高亮每个名字在亮暗代码底上都读得清() {
+        use crate::theme::{
+            CODE_FAINT_MIN_CONTRAST, CODE_TEXT_MIN_CONTRAST, contrast, faint_highlight_name,
+            highlight_theme_for,
+        };
+        use mt_ui::theme_bridge::Appearance;
+        const NAMES: &[&str] = &[
+            "attribute", "boolean", "comment", "comment.doc", "constant", "constructor",
+            "embedded", "emphasis", "emphasis.strong", "enum", "function", "hint", "keyword",
+            "label", "link_text", "link_uri", "number", "operator", "predictive", "preproc",
+            "primary", "property", "punctuation", "punctuation.bracket", "punctuation.delimiter",
+            "punctuation.list_marker", "punctuation.special", "string", "string.escape",
+            "string.regex", "string.special", "string.special.symbol", "tag", "tag.doctype",
+            "text.code.span", "text.literal", "title", "type", "variable", "variable.special",
+            "variant",
+            // tree-sitter 查询里常见、表里没有、靠前缀回落的名字（`pub fn add(a: i32, b: i32)`
+            // 的参数名就是 `variable.parameter`，`i32` 是 `type.builtin`）
+            "variable.parameter", "variable.builtin", "variable.member", "type.builtin",
+            "function.method", "function.builtin", "function.macro", "keyword.function",
+            "keyword.modifier", "constant.builtin", "string.documentation", "comment.line",
+        ];
+        for (appearance, palette) in [
+            (Appearance::Dark, crate::ui::Palette::dark()),
+            (Appearance::Light, crate::ui::Palette::light()),
+        ] {
+            let is_dark = matches!(appearance, Appearance::Dark);
+            let chat = ChatTokens::from_theme(
+                ThemeSources {
+                    fg: palette.text_primary,
+                    bg: palette.bg_base,
+                    accent: palette.accent,
+                    link_blue: palette.color_info,
+                    success: palette.color_success,
+                    warning: palette.color_warning,
+                    error: palette.color_error,
+                    attention: palette.color_attention,
+                },
+                is_dark,
+                false,
+                mt_app_core::agent_session::CHAT_CONTRAST_DEFAULT,
+            );
+            let surfaces = [
+                ("代码块", chat.code_bg),
+                ("行内代码", chat.inline_code_bg),
+                ("代码块头", chat.code_header_bg),
+                ("文档页", palette.bg_base),
+            ];
+            let theme = highlight_theme_for(&palette, appearance);
+            for name in NAMES {
+                let Some(color) = theme.style.syntax.style(name).and_then(|s| s.color) else {
+                    panic!("{appearance:?}：高亮名 {name} 没有配色，会回落到组件库的默认色");
+                };
+                let min = if faint_highlight_name(name) {
+                    CODE_FAINT_MIN_CONTRAST
+                } else {
+                    CODE_TEXT_MIN_CONTRAST
+                };
+                for (what, bg) in surfaces {
+                    let ratio = contrast(color, bg);
+                    assert!(
+                        ratio >= min,
+                        "{appearance:?}：{name} 在{what}底上对比度 {ratio:.2} < {min}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn typography_scales_and_clamps_properly() {
         let def = ChatTypography::resolve(13, ChatContentWidth::Comfortable);

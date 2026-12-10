@@ -476,7 +476,8 @@ mod tests {
         st.reasoning_effort = Some("medium".into());
         st.capabilities.can_switch_effort = true;
         let label = model_pill_label(&st, "Default");
-        assert_eq!(label.model, "claude-sonnet-5-5");
+        // 目录缺席时按 orca 静态目录认出家族名（`claude_family_label`）
+        assert_eq!(label.model, "Sonnet");
         assert_eq!(label.options, "Med");
         st.capabilities.can_switch_effort = false;
         assert_eq!(model_pill_label(&st, "Default").options, "");

@@ -2862,8 +2862,12 @@ fn render_work_log_entry(
                                     &entry_id, web_results, row_ix, tokens, typo,
                                 ))
                             })
+                            // 内滚框：滚轮先滚框、到边界再交给时间线（`chained_scroll`）
                             .when_some(label.command_detail.clone(), |d, cmd| {
-                                d.child(
+                                d.child(super::chained_scroll::chained_scroll(
+                                    SharedString::from(format!(
+                                        "wl-cmd-chain-{entry_id}-{row_ix}-{entry_ix}"
+                                    )),
                                     div()
                                         .id(SharedString::from(format!(
                                             "wl-cmd-{entry_id}-{row_ix}-{entry_ix}"
@@ -2882,7 +2886,7 @@ fn render_work_log_entry(
                                                 .text_color(tokens.text_strong)
                                                 .child(cmd),
                                         ),
-                                )
+                                ))
                             })
                             .when(!output_text.trim().is_empty(), |d| {
                                 let rendered_text = if output_truncated {
@@ -2890,7 +2894,10 @@ fn render_work_log_entry(
                                 } else {
                                     output_text.clone()
                                 };
-                                d.child(
+                                d.child(super::chained_scroll::chained_scroll(
+                                    SharedString::from(format!(
+                                        "wl-out-chain-{entry_id}-{row_ix}-{entry_ix}"
+                                    )),
                                     div()
                                         .id(SharedString::from(format!(
                                             "wl-out-scroll-{entry_id}-{row_ix}-{entry_ix}"
@@ -2914,7 +2921,7 @@ fn render_work_log_entry(
                                                 })
                                                 .child(rendered_text),
                                         ),
-                                )
+                                ))
                                 .when(output_truncated, |d| {
                                     d.child(
                                         div()

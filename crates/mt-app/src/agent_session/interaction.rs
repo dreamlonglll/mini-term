@@ -50,7 +50,7 @@ use super::icons::{
     ICON_SHIELD_MINUS, ICON_SHIELD_QUESTION, ICON_SHIELD_X, ICON_SQUARE_TERMINAL, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
-use super::{AgentSessionView, AgentViewEvent};
+use super::{AgentSessionView, AgentViewEvent, DockCardPart};
 
 /// 提问卡换题时卡体的淡入时长（orca 换题高度动画 180ms 的近似，见模块注释）。
 const QUESTION_STEP_ANIM_MS: u64 = 180;
@@ -1868,6 +1868,7 @@ fn render_approval_card(
         .debug_selector(|| "agent-card-footer".into())
         .flex_none()
         .w_full()
+        .child(view.dock_card_probe(DockCardPart::Pinned))
         .flex()
         .flex_wrap()
         .items_end()
@@ -1912,25 +1913,31 @@ fn render_approval_card(
         .w_full()
         .px(px(pad_x))
         .pt(px(if quiet { 6.0 } else { 12.0 }))
+        .child(view.dock_card_probe(DockCardPart::Pinned))
         .child(header);
+    // 正文自己滚到边界再交给 dock（dock 整体滚动的终档里，滚轮停在正文上也能把页脚滚出来）
     let content = has_content.then(|| {
-        div()
-            .id("approval-content")
-            .debug_selector(|| "agent-card-body".into())
-            .w_full()
-            .mt(px(gap))
-            .px(px(pad_x))
-            .max_h(px(288.0))
-            .overflow_y_scroll()
-            .when(scrolls, |el| {
-                el.flex_shrink(1.0)
-                    .min_h(px(card_body_floor_px(typo, content_lines)))
-            })
-            .when(!scrolls, |el| el.flex_none())
-            .child(content)
+        super::chained_scroll::chained_scroll(
+            "approval-content-chain",
+            div()
+                .id("approval-content")
+                .debug_selector(|| "agent-card-body".into())
+                .w_full()
+                .mt(px(gap))
+                .px(px(pad_x))
+                .max_h(px(288.0))
+                .overflow_y_scroll()
+                .when(scrolls, |el| {
+                    el.flex_shrink(1.0)
+                        .min_h(px(card_body_floor_px(typo, content_lines)))
+                })
+                .when(!scrolls, |el| el.flex_none())
+                .child(content),
+        )
     });
 
     div()
+        .debug_selector(|| "agent-card-frame".into())
         .w_full()
         .flex()
         .flex_col()
@@ -1941,6 +1948,7 @@ fn render_approval_card(
         .border_color(tokens.border_card)
         .bg(tokens.card_bg)
         .when(!quiet, |el| el.shadow_xs())
+        .child(view.dock_card_probe(DockCardPart::Clip))
         .child(header)
         .children(content)
         .children(details_toggle)
@@ -2027,6 +2035,7 @@ fn render_question_card(
         .debug_selector(|| "agent-card-header".into())
         .flex_none()
         .w_full()
+        .child(view.dock_card_probe(DockCardPart::Pinned))
         .flex()
         .flex_wrap()
         .items_start()
@@ -2373,6 +2382,7 @@ fn render_question_card(
         .debug_selector(|| "agent-card-footer".into())
         .flex_none()
         .w_full()
+        .child(view.dock_card_probe(DockCardPart::Pinned))
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -2500,6 +2510,7 @@ fn render_question_card(
         );
 
     div()
+        .debug_selector(|| "agent-card-frame".into())
         .w_full()
         .flex()
         .flex_col()
@@ -2510,6 +2521,7 @@ fn render_question_card(
         .border_color(tokens.question_card_border)
         .bg(tokens.composer_bg)
         .shadow_sm()
+        .child(view.dock_card_probe(DockCardPart::Clip))
         .child(header)
         .child(body)
         .child(footer)
@@ -3483,5 +3495,104 @@ mod tests {
         );
         settle(vcx);
         check(vcx, "提问卡");
+    }
+
+    /// 12-10 合并版 E2E：窗口 420 高正常，压到 360 / 300 高时 dock 不滚动、审批卡页脚被卡体裁掉
+    /// （300 高完全看不见）。卡片外框收缩到放得进 dock、页脚溢出被裁时也算放不下，继续升档；
+    /// 任何高度下页脚要么整个落在窗口和卡体里，要么 dock 整体滚动、滚得到页脚。
+    #[gpui::test]
+    fn 矮窗口下审批卡页脚总能看见或滚得到(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        let command: String = (1..=30).map(|i| format!("echo step {i}\n")).collect();
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "run".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::ToolApproval {
+                    request_id: "r1".into(),
+                    tool_use_id: None,
+                    tool_name: "Bash".into(),
+                    title: String::new(),
+                    detail: ApprovalDetail::Command {
+                        command,
+                        cwd: None,
+                        reason: None,
+                    },
+                    suggestions: vec![],
+                    decision_reason: Some("needs approval".into()),
+                    blocked_path: None,
+                    available_decisions: Vec::new(),
+                }),
+            ],
+        );
+        let pump = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                vcx.update(|window, cx| {
+                    view.update(cx, |v, cx| v.refresh_rows_now(cx));
+                    let _ = window.draw(cx);
+                });
+                vcx.run_until_parked();
+            }
+        };
+        for window_h in [420.0_f32, 360.0, 300.0] {
+            vcx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(window_h)));
+            pump(vcx);
+            let level = view.read_with(vcx, |v, _| v.dock_fit.level());
+            let card = vcx.debug_bounds("agent-card-frame").expect("卡体画出来了");
+            let footer = vcx.debug_bounds("agent-card-footer").expect("页脚画出来了");
+            let header = vcx.debug_bounds("agent-card-header").expect("标题行画出来了");
+            // 页脚没被卡体裁掉（卡片可以整个落在 dock 的滚动内容里）
+            assert!(
+                footer.bottom() <= card.bottom() + gpui::px(0.5),
+                "{window_h}：页脚溢出卡体被裁掉 {footer:?} / 卡体 {card:?}（档位 {level:?}）"
+            );
+            if footer.bottom().as_f32() <= window_h + 0.5 {
+                assert!(header.top().as_f32() >= -0.5, "{window_h}：标题行被顶出窗口 {header:?}");
+                continue;
+            }
+            // 放不下就是 dock 整体滚动：在标题行上滚轮往下，页脚滚进窗口
+            assert!(level.dock_scrolls(), "{window_h}：页脚在窗口外却没升到 dock 滚动档（{level:?}）");
+            vcx.simulate_event(gpui::ScrollEvent {
+                position: header.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-2000.0))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            });
+            pump(vcx);
+            let footer = vcx.debug_bounds("agent-card-footer").expect("页脚画出来了");
+            assert!(
+                footer.bottom().as_f32() <= window_h + 0.5 && footer.top().as_f32() >= 0.0,
+                "{window_h}：dock 滚到底后页脚应在窗口里 {footer:?}"
+            );
+        }
     }
 }

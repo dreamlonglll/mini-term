@@ -55,6 +55,8 @@ struct PendingAcpPermission {
 struct AcpSessionStreamState {
     segment_seq: u64,
     active_thinking_id: Option<String>,
+    /// 当前思考段第一个 chunk 到达的时刻（推理时长的起点）。
+    thinking_started_ms: Option<i64>,
     active_text_id: Option<String>,
     tool_started_at: HashMap<String, i64>,
 }
@@ -62,6 +64,7 @@ struct AcpSessionStreamState {
 impl AcpSessionStreamState {
     fn reset_turn(&mut self) {
         self.active_thinking_id = None;
+        self.thinking_started_ms = None;
         self.active_text_id = None;
         self.tool_started_at.clear();
     }
@@ -73,15 +76,23 @@ impl AcpSessionStreamState {
         self.segment_seq += 1;
         let id = format!("agy-think-{}", self.segment_seq);
         self.active_thinking_id = Some(id.clone());
+        self.thinking_started_ms = Some(chrono::Utc::now().timestamp_millis());
         id
     }
 
+    /// 收尾当前思考段：时长 = 第一个 chunk 到下一个非思考块（正文 / 工具）开始或回合结束。
     fn finish_thinking(&mut self) -> Option<DriverEvent> {
+        let started = self.thinking_started_ms.take();
         self.active_thinking_id
             .take()
             .map(|item_id| DriverEvent::ThinkingFinished {
                 item_id,
-                duration_ms: None,
+                duration_ms: started.map(|s| {
+                    chrono::Utc::now()
+                        .timestamp_millis()
+                        .saturating_sub(s)
+                        .max(0) as u64
+                }),
             })
     }
 
@@ -1737,9 +1748,10 @@ mod tests {
             }),
             &mut st,
         );
+        // 思考段到下一个正文块开始时收尾，带上推理时长（12-10 E2E：标题一直是「思考过程」）
         assert!(matches!(
             e2.as_slice(),
-            [DriverEvent::ThinkingFinished { .. }, DriverEvent::TextDelta { .. }]
+            [DriverEvent::ThinkingFinished { duration_ms: Some(_), .. }, DriverEvent::TextDelta { .. }]
         ));
 
         let e3 = parse_acp_session_update(

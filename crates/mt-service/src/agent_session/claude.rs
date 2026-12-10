@@ -920,6 +920,11 @@ struct StreamLane {
     finished_thinking: u64,
     /// 当前思考块流式收到过增量：整块到达时不再补全文。
     thinking_streamed: bool,
+    /// 当前思考块第一次被看到（`content_block_start` / 首个增量）的时刻。只有流式看到过开头的
+    /// 块才有时长（orca `claude-streamed-thinking.ts`：only streaming gives us an observed end time）。
+    thinking_started_ms: Option<i64>,
+    /// 当前思考块在 `content_block_stop` 时量出的时长；随后那条整块 assistant 帧沿用它。
+    thinking_duration_ms: Option<u64>,
     /// 非流式整段正文的兜底 id 计数。
     final_text_seq: u64,
 }
@@ -968,6 +973,22 @@ impl StreamLane {
             self.finished_thinking += 1;
         }
         self.thinking_streamed = false;
+        self.thinking_started_ms = None;
+        self.thinking_duration_ms = None;
+    }
+
+    /// 流式看到思考块开头（重复调用不改起点）。
+    fn note_thinking_start(&mut self, now_ms: i64) {
+        self.thinking_started_ms.get_or_insert(now_ms);
+    }
+
+    /// 思考块到此结束的时长：`content_block_stop` 量过就用那次的，否则按流式起点算到现在；
+    /// 没流式看到开头的（子代理整块到达、历史回放）不报时长。
+    fn thinking_duration(&self, now_ms: i64) -> Option<u64> {
+        self.thinking_duration_ms.or_else(|| {
+            self.thinking_started_ms
+                .map(|start| now_ms.saturating_sub(start).max(0) as u64)
+        })
     }
 
     /// 子代理流的正文 / 思考事件包一层归属；主线原样返回。
@@ -1005,6 +1026,9 @@ struct ClaudeStreamParser {
     background_agents: HashSet<String>,
     /// 跨回合保留：`TaskCreate` / `TaskUpdate` 维护的任务清单（CLI 的清单是整个会话一份）。
     tasks: ClaudeTaskList,
+    /// 单测钉住的时钟（毫秒）；`None` 走系统时间。
+    #[cfg(test)]
+    clock_ms: Option<i64>,
 }
 
 /// 主线模型的自动压缩窗口：按「进程 × 模型」解析一次（CLI 也只在启动时读 `modelSettings`），
@@ -1042,6 +1066,14 @@ impl ClaudeStreamParser {
     /// 主线当前思考条目 id（`system/thinking_tokens` 只针对主线）。
     fn current_thinking_id(&mut self) -> String {
         self.main.current_thinking_id(self.turn_seq)
+    }
+
+    fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(t) = self.clock_ms {
+            return t;
+        }
+        chrono::Utc::now().timestamp_millis()
     }
 
     fn lane_mut(&mut self, parent_tool_use_id: Option<&str>) -> &mut StreamLane {
@@ -1236,6 +1268,7 @@ impl ClaudeStreamParser {
         parent_tool_use_id: Option<&str>,
     ) -> Vec<DriverEvent> {
         let turn_seq = self.turn_seq;
+        let now_ms = self.now_ms();
         let etype = ev.get("type").and_then(Value::as_str).unwrap_or("");
         match etype {
             "message_start" => {
@@ -1258,6 +1291,7 @@ impl ClaudeStreamParser {
                     "thinking" => {
                         let lane = self.lane_mut(parent_tool_use_id);
                         let id = lane.current_thinking_id(turn_seq);
+                        lane.note_thinking_start(now_ms);
                         lane.active_blocks.insert(idx, ("thinking".into(), id));
                     }
                     "tool_use" => {
@@ -1325,6 +1359,7 @@ impl ClaudeStreamParser {
                         let lane = self.lane_mut(parent_tool_use_id);
                         let id = lane.current_thinking_id(turn_seq);
                         lane.thinking_streamed = true;
+                        lane.note_thinking_start(now_ms);
                         vec![lane.attribute(DriverEvent::ThinkingDelta {
                             item_id: id,
                             delta: text.to_string(),
@@ -1339,9 +1374,12 @@ impl ClaudeStreamParser {
                 if let Some((btype, id)) = lane.active_blocks.remove(&idx)
                     && btype == "thinking"
                 {
+                    // 推理时长 = 块开头到块结束（orca 记的是开头到整块定稿帧，两者只差一帧）
+                    let duration_ms = lane.thinking_duration(now_ms);
+                    lane.thinking_duration_ms = duration_ms;
                     return vec![DriverEvent::ThinkingFinished {
                         item_id: id,
-                        duration_ms: None,
+                        duration_ms,
                     }];
                 }
                 Vec::new()
@@ -1356,7 +1394,7 @@ impl ClaudeStreamParser {
         parent_tool_use_id: Option<&str>,
     ) -> Vec<DriverEvent> {
         let mut out = Vec::new();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = self.now_ms();
         let turn_seq = self.turn_seq;
         for (idx, b) in blocks.iter().enumerate() {
             let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1398,7 +1436,7 @@ impl ClaudeStreamParser {
                     }
                     out.push(DriverEvent::ThinkingFinished {
                         item_id: id,
-                        duration_ms: None,
+                        duration_ms: lane.thinking_duration(now_ms),
                     });
                     lane.finish_thinking();
                 }
@@ -2741,6 +2779,56 @@ mod tests {
                 .contains("/deploy [The user invoked this skill. Follow the instructions at: /repo/.claude/skills/deploy/SKILL.md]")
         );
         assert_eq!(arr[1]["text"].as_str(), Some("/code-review 复核"));
+    }
+
+    /// 12-10 E2E：推理块结束后标题一直是「思考过程」。流式看到开头的思考块在 `content_block_stop`
+    /// 报出时长（开头 → 块结束），随后的整块 assistant 帧沿用同一个值；没流式看到开头的（子代理
+    /// 整块到达）不报时长（orca 同口径：只有流式才有观察到的结束时间）。
+    #[test]
+    fn claude_streamed_thinking_reports_its_duration() {
+        let mut p = ClaudeStreamParser {
+            clock_ms: Some(1_000),
+            ..Default::default()
+        };
+        let finished = |evs: &[DriverEvent]| {
+            evs.iter().find_map(|e| match e {
+                DriverEvent::ThinkingFinished { duration_ms, .. } => Some(*duration_ms),
+                _ => None,
+            })
+        };
+        p.on_stream_event(&json!({ "type": "message_start" }), None);
+        p.on_stream_event(
+            &json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "" } }),
+            None,
+        );
+        p.clock_ms = Some(2_000);
+        p.on_stream_event(
+            &json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "hmm" } }),
+            None,
+        );
+        p.clock_ms = Some(4_500);
+        let stop = p.on_stream_event(&json!({ "type": "content_block_stop", "index": 0 }), None);
+        assert_eq!(finished(&stop), Some(Some(3_500)), "块开头到块结束");
+        p.clock_ms = Some(4_700);
+        let fin = p.on_assistant_blocks(&[json!({ "type": "thinking", "thinking": "hmm" })], None);
+        assert_eq!(finished(&fin), Some(Some(3_500)), "整块帧沿用块结束时量的值");
+
+        // 子代理整块到达、没流式看到开头：不报时长
+        let sub = p.on_assistant_blocks(
+            &[json!({ "type": "thinking", "thinking": "sub thought" })],
+            Some("toolu_task"),
+        );
+        assert_eq!(finished(&sub), Some(None));
+
+        // 下一块重新计时
+        p.clock_ms = Some(10_000);
+        p.on_stream_event(
+            &json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "" } }),
+            None,
+        );
+        p.clock_ms = Some(10_800);
+        let fin = p.on_assistant_blocks(&[json!({ "type": "thinking", "thinking": "again" })], None);
+        assert_eq!(finished(&fin), Some(Some(800)), "没有块结束事件时按定稿帧算");
     }
 
     /// 主线与子代理的流式块交错到达、块序号相同：各记各的 id，子代理的正文 / 思考带归属，

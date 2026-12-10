@@ -57,7 +57,7 @@ use mt_app_core::agent_session::{
     quote_block_for_composer,
 };
 use mt_app_core::agent_session::chat_layout::{
-    DockFitApplies, DockFitMeasure, DockFitState, JUMP_BUTTON_BOTTOM_UNITS,
+    DockFitApplies, DockFitMeasure, DockFitState, DockSpan, JUMP_BUTTON_BOTTOM_UNITS,
     JUMP_BUTTON_HIDDEN_SHIFT_PX, JUMP_BUTTON_SIZE_PX, JUMP_BUTTON_TRANSITION_MS,
     PANE_HEADER_BUTTON_WIDTH_PX, PANE_HEADER_HEIGHT_PX, PANE_HEADER_ICON_PX, ReaderScroll,
     RootKey, RootKeyRoute, TRANSCRIPT_BOTTOM_UNITS, TRANSCRIPT_TOP_UNITS, WIDE_VIEWPORT_PX,
@@ -76,6 +76,7 @@ use crate::store::{AppStore, StoreEvent};
 use crate::toast;
 use crate::ui;
 
+mod chained_scroll;
 mod code_block;
 mod composer;
 mod context_ring;
@@ -148,6 +149,19 @@ struct DockProbe {
     dock_bottom: f32,
     /// dock 内容末尾探针的 y（内容按当前档排出来的自然底边）。
     content_bottom: f32,
+    /// 交互卡卡体（`overflow_hidden` 的裁剪框）的上下边；本帧没画卡片时为空（render 开头清掉）。
+    card_clip: DockSpan,
+    /// 交互卡钉住部件（标题行、页脚）合起来的上下边；同上。
+    card_pinned: DockSpan,
+}
+
+/// 交互卡里的 dock 探针挂在哪一层（见 [`AgentSessionView::dock_card_probe`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockCardPart {
+    /// 卡体：会裁掉溢出内容的那一层。
+    Clip,
+    /// 钉住的标题行 / 页脚。
+    Pinned,
 }
 
 /// 流式 delta 期间的渲染节流窗口（约 30Hz，避免每个 token 都触发整页重排）。
@@ -4540,8 +4554,10 @@ impl AgentSessionView {
                                         cx.notify();
                                     }
                                 }))
+                                // 勾选框不让文字列挤扁（12-10 E2E：不勾时被压成 2px 竖条）
                                 .child(
                                     div()
+                                        .flex_none()
                                         .mt(px(1.5))
                                         .w(px(14.0))
                                         .h(px(14.0))
@@ -4564,9 +4580,11 @@ impl AgentSessionView {
                                             el.child(icon(ICON_CHECK, 10.0, gpui::white()))
                                         }),
                                 )
+                                // 文字列可以窄于自身最长一行、按框宽折行（不溢出框右边）
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))
@@ -5091,10 +5109,53 @@ impl AgentSessionView {
             pane_height_px: probe.pane_height,
             dock_allotted_px: probe.dock_bottom - probe.dock_top,
             dock_content_px: probe.content_bottom - probe.dock_top,
+            pinned_clipped: mt_app_core::agent_session::chat_layout::dock_pinned_clipped(
+                DockSpan {
+                    top: probe.dock_top,
+                    bottom: probe.dock_bottom,
+                },
+                probe.card_clip,
+                probe.card_pinned,
+            ),
         };
         if self.dock_fit.observe(measure, applies, signature) {
             cx.notify();
         }
+    }
+
+    /// 交互卡里的 dock 探针：absolute 铺满所在的那一层，prepaint 时把它的上下边记进
+    /// `dock_probe`（卡体记成裁剪框，标题行 / 页脚并成一段钉住区间），给分级收缩判
+    /// 「钉住部件有没有被裁掉」（[`dock_pinned_clipped`](mt_app_core::agent_session::chat_layout::dock_pinned_clipped)）。
+    fn dock_card_probe(&self, part: DockCardPart) -> impl IntoElement {
+        let probe = Rc::clone(&self.dock_probe);
+        canvas(
+            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
+                let mut p = probe.get();
+                let span = DockSpan {
+                    top: bounds.top().as_f32(),
+                    bottom: bounds.bottom().as_f32(),
+                };
+                match part {
+                    DockCardPart::Clip => p.card_clip = span,
+                    DockCardPart::Pinned => {
+                        p.card_pinned = if p.card_pinned.bottom > p.card_pinned.top {
+                            DockSpan {
+                                top: p.card_pinned.top.min(span.top),
+                                bottom: p.card_pinned.bottom.max(span.bottom),
+                            }
+                        } else {
+                            span
+                        };
+                    }
+                }
+                probe.set(p);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 }
 
@@ -5450,6 +5511,13 @@ impl Render for AgentSessionView {
             .child(timeline_content);
 
         let plan_dock = self.render_plan_dock(&state, tokens, typo, cx);
+        // 交互卡的探针本帧重新量（这一帧没卡片就保持为空、不参与判定）
+        {
+            let mut p = self.dock_probe.get();
+            p.card_clip = DockSpan::default();
+            p.card_pinned = DockSpan::default();
+            self.dock_probe.set(p);
+        }
         let pending_el = interaction::render_pending_interaction(
             self,
             &state.pending_interactions,

@@ -289,16 +289,40 @@ pub fn next_dock_fit_level(current: DockFitLevel, applies: DockFitApplies) -> Do
         .unwrap_or(DockFitLevel::Dock)
 }
 
-/// 一帧的 dock 测量：面板总高、dock 实际分到的高、dock 内容按当前档排出来的自然高。
+/// 一帧的 dock 测量：面板总高、dock 实际分到的高、dock 内容按当前档排出来的自然高，
+/// 以及交互卡的钉住部件（标题行 / 页脚）有没有被裁掉（见 [`dock_pinned_clipped`]）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DockFitMeasure {
     pub pane_height_px: f32,
     pub dock_allotted_px: f32,
     pub dock_content_px: f32,
+    pub pinned_clipped: bool,
 }
 
 /// 测量误差容忍（`SLACK`）。
 const DOCK_FIT_SLACK_PX: f32 = 0.5;
+
+/// 一段竖直区间（窗口坐标，上边 / 下边）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DockSpan {
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// 交互卡的钉住部件（标题行到页脚这一整段）有没有被裁掉：必须整段落在 dock 框里，也落在
+/// 卡片自己的裁剪框（`overflow_hidden` 的卡体）里（orca `nativeChatDockFits` 的 pinned 检查）。
+///
+/// 只看 dock 内容的末尾放不放得下是不够的：卡片各层都能收缩（`min_h(0)`），正文又有两行保底，
+/// 放不下时收缩的是卡片外框、溢出的页脚被卡体裁掉，末尾探针却照样落在 dock 里 —— 分级收缩
+/// 就停在「交互卡内滚」档不往上走（12-10 E2E：窗口压到 360 / 300 高时页脚按钮被裁掉、看不见）。
+pub fn dock_pinned_clipped(dock: DockSpan, clip: DockSpan, pinned: DockSpan) -> bool {
+    if clip.bottom <= clip.top || pinned.bottom <= pinned.top {
+        return false;
+    }
+    let top_bound = dock.top.max(clip.top);
+    let bottom_bound = dock.bottom.min(clip.bottom);
+    pinned.top < top_bound - DOCK_FIT_SLACK_PX || pinned.bottom > bottom_bound + DOCK_FIT_SLACK_PX
+}
 
 /// dock 分级收缩的跨帧状态机。
 ///
@@ -340,7 +364,9 @@ impl DockFitState {
         if self.level.dock_scrolls() || measure.dock_allotted_px <= 0.0 {
             return false;
         }
-        if measure.dock_content_px <= measure.dock_allotted_px + DOCK_FIT_SLACK_PX {
+        if measure.dock_content_px <= measure.dock_allotted_px + DOCK_FIT_SLACK_PX
+            && !measure.pinned_clipped
+        {
             return false;
         }
         let next = next_dock_fit_level(self.level, applies);
@@ -642,6 +668,7 @@ mod tests {
             pane_height_px: 300.0,
             dock_allotted_px: 180.0,
             dock_content_px: 260.0,
+            pinned_clipped: false,
         };
         // 首帧放不下 → 折队列
         assert!(fit.observe(tight, applies, 1));
@@ -661,6 +688,7 @@ mod tests {
             pane_height_px: 200.0,
             dock_allotted_px: 100.0,
             dock_content_px: 170.0,
+            pinned_clipped: false,
         };
         assert!(fit.observe(shorter, applies, 1));
         assert_eq!(fit.level(), DockFitLevel::Transcript);
@@ -676,6 +704,47 @@ mod tests {
         assert_eq!(fit.level(), DockFitLevel::Queue);
         assert!(fit.observe(tight, applies, 2));
         assert_eq!(fit.level(), DockFitLevel::Fits);
+    }
+
+    /// 12-10 E2E：卡片外框收缩到放得进 dock、溢出的页脚被卡体裁掉时，末尾探针照样落在 dock 里；
+    /// 钉住部件被裁也算放不下，继续升档直到 dock 整体滚动。
+    #[test]
+    fn 交互卡页脚被裁也算放不下_继续升档() {
+        let dock = DockSpan { top: 100.0, bottom: 300.0 };
+        let card = DockSpan { top: 120.0, bottom: 290.0 };
+        // 标题行到页脚整段在卡里、在 dock 里
+        assert!(!dock_pinned_clipped(dock, card, DockSpan { top: 130.0, bottom: 285.0 }));
+        // 页脚溢出卡体（被 overflow_hidden 裁掉）
+        assert!(dock_pinned_clipped(dock, card, DockSpan { top: 130.0, bottom: 330.0 }));
+        // 标题行被顶出 dock 顶边
+        let tall_card = DockSpan { top: 60.0, bottom: 290.0 };
+        assert!(dock_pinned_clipped(dock, tall_card, DockSpan { top: 70.0, bottom: 280.0 }));
+        // 没有卡片 / 没量到钉住部件：不判
+        assert!(!dock_pinned_clipped(dock, DockSpan::default(), DockSpan { top: 0.0, bottom: 999.0 }));
+        assert!(!dock_pinned_clipped(dock, card, DockSpan { top: f32::INFINITY, bottom: f32::NEG_INFINITY }));
+
+        let applies = DockFitApplies {
+            card: true,
+            ..Default::default()
+        };
+        let mut fit = DockFitState::default();
+        let clipped = DockFitMeasure {
+            pane_height_px: 300.0,
+            dock_allotted_px: 200.0,
+            dock_content_px: 200.0,
+            pinned_clipped: true,
+        };
+        assert!(fit.observe(clipped, applies, 1));
+        assert_eq!(fit.level(), DockFitLevel::Card);
+        assert!(fit.observe(clipped, applies, 1));
+        assert_eq!(fit.level(), DockFitLevel::Transcript);
+        assert!(fit.observe(clipped, applies, 1));
+        assert_eq!(fit.level(), DockFitLevel::Dock);
+        // 钉住部件都露出来了 → 停在当前档
+        let mut fit = DockFitState::default();
+        assert!(fit.observe(clipped, applies, 1));
+        assert!(!fit.observe(DockFitMeasure { pinned_clipped: false, ..clipped }, applies, 1));
+        assert_eq!(fit.level(), DockFitLevel::Card);
     }
 
     #[test]

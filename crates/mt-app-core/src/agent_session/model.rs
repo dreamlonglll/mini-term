@@ -1565,11 +1565,16 @@ impl AgentThreadState {
     }
 
     /// 供底部 Composer 显示的友好模型名（命中目录时返回 `label`，否则回落原始 ID）。
+    ///
+    /// 目录要等 CLI 连上才有：重启后还没唤醒的 Claude 会话手里只有原始 ID（`claude-haiku-5-5`），
+    /// 按 orca 的静态目录（`CLAUDE_SESSION_OPTION_CATALOG` 只列 Fable / Opus / Sonnet / Haiku 四个
+    /// 家族别名）认出家族名，与连上之后 CLI 目录给的名字一致。
     pub fn display_model_label(&self) -> Option<String> {
         if let Some(opt) = self.active_model_option() {
             return Some(opt.label.clone());
         }
-        self.model.clone().filter(|s| !s.trim().is_empty())
+        let raw = self.model.clone().filter(|s| !s.trim().is_empty())?;
+        Some(claude_family_label(&raw).map(String::from).unwrap_or(raw))
     }
 
     /// 供底部 Composer 显示的友好推理强度名（命中 `available_efforts` 返回 `label`，否则格式化原 ID）。
@@ -1586,6 +1591,24 @@ impl AgentThreadState {
             return Some(opt.label.clone());
         }
         Some(format_effort_label(cur))
+    }
+}
+
+/// Claude 模型 ID / 别名 → orca 静态目录里的家族名（`claude-haiku-5-5`、`haiku`、
+/// `claude-opus-5-5[1m]` → Haiku / Opus）；认不出的返回 `None`。
+pub fn claude_family_label(model: &str) -> Option<&'static str> {
+    let id = model.trim().to_ascii_lowercase();
+    let rest = id.strip_prefix("claude-").unwrap_or(&id);
+    let family = rest
+        .split(['-', '[', '@'])
+        .next()
+        .unwrap_or("");
+    match family {
+        "fable" => Some("Fable"),
+        "opus" => Some("Opus"),
+        "sonnet" => Some("Sonnet"),
+        "haiku" => Some("Haiku"),
+        _ => None,
     }
 }
 

@@ -150,7 +150,7 @@ pub fn approval_title(
             ApprovalDetail::FileChange { .. } => ApprovalTitle::ApplyFileChanges,
             ApprovalDetail::Generic { .. } => ApprovalTitle::ApproveAction,
         },
-        AgentDriverKind::ClaudeStream | AgentDriverKind::AgyAcp => {
+        AgentDriverKind::ClaudeStream => {
             let name = tool_name.trim();
             if name.is_empty() {
                 ApprovalTitle::ApproveAction
@@ -158,6 +158,19 @@ pub fn approval_title(
                 ApprovalTitle::AllowTool(name.to_string())
             }
         }
+        // agy 的 `run_command` / `write_to_file` 是内部工具名：与审批记录（`approval_record_tool`）
+        // 同一套友好说法，卡片标题与之后那行记录对得上（12-10 E2E：卡片写「允许 run_command?」、
+        // 记录写「运行命令」）
+        AgentDriverKind::AgyAcp => match (approval_record_tool(tool_name), detail) {
+            (ApprovalRecordTool::Command, _) | (_, ApprovalDetail::Command { .. }) => {
+                ApprovalTitle::RunCommand
+            }
+            (ApprovalRecordTool::FileChanges, _) | (_, ApprovalDetail::FileChange { .. }) => {
+                ApprovalTitle::ApplyFileChanges
+            }
+            (ApprovalRecordTool::Action, _) => ApprovalTitle::ApproveAction,
+            (ApprovalRecordTool::Named(name), _) => ApprovalTitle::AllowTool(name),
+        },
     }
 }
 
@@ -657,6 +670,27 @@ mod tests {
         assert_eq!(
             approval_title(AgentDriverKind::ClaudeStream, "ExitPlanMode", &cmd, true),
             ApprovalTitle::ReviewPlan
+        );
+        // agy 的内部工具名换成与审批记录同一套友好说法
+        assert_eq!(
+            approval_title(AgentDriverKind::AgyAcp, "run_command", &cmd, false),
+            ApprovalTitle::RunCommand
+        );
+        assert_eq!(
+            approval_title(AgentDriverKind::AgyAcp, "write_to_file", &file, false),
+            ApprovalTitle::ApplyFileChanges
+        );
+        let generic = ApprovalDetail::Generic {
+            description: String::new(),
+            input_json: String::new(),
+        };
+        assert_eq!(
+            approval_title(AgentDriverKind::AgyAcp, "", &generic, false),
+            ApprovalTitle::ApproveAction
+        );
+        assert_eq!(
+            approval_title(AgentDriverKind::AgyAcp, "browser_open", &generic, false),
+            ApprovalTitle::AllowTool("browser_open".into())
         );
     }
 
