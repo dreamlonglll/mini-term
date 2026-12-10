@@ -5377,7 +5377,7 @@ dependencies = [
 
 [[package]]
 name = "mt-ai"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -5394,7 +5394,7 @@ dependencies = [
 
 [[package]]
 name = "mt-app"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5455,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "mt-app-core"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5479,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "mt-config"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -5503,7 +5503,7 @@ dependencies = [
 
 [[package]]
 name = "mt-extensions"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "dirs 6.0.0",
  "serde",
@@ -5514,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "mt-git-helper"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "mt-core",
@@ -5525,14 +5525,14 @@ dependencies = [
 
 [[package]]
 name = "mt-i18n"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mt-layout"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "mt-config",
@@ -5545,7 +5545,7 @@ dependencies = [
 
 [[package]]
 name = "mt-project"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5567,7 +5567,7 @@ dependencies = [
 
 [[package]]
 name = "mt-pty"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "mt-core",
@@ -5579,7 +5579,7 @@ dependencies = [
 
 [[package]]
 name = "mt-relay"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5608,7 +5608,7 @@ dependencies = [
 
 [[package]]
 name = "mt-remote"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "mt-ai",
@@ -5644,7 +5644,7 @@ dependencies = [
 
 [[package]]
 name = "mt-service"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5699,7 +5699,7 @@ dependencies = [
 
 [[package]]
 name = "mt-syntax-pack"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "mt-syntax-pack-abi",
  "tree-sitter",
@@ -5724,11 +5724,11 @@ dependencies = [
 
 [[package]]
 name = "mt-syntax-pack-abi"
-version = "1.14.21"
+version = "1.14.22-pre"
 
 [[package]]
 name = "mt-terminal"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -5742,7 +5742,7 @@ dependencies = [
 
 [[package]]
 name = "mt-theme-packs"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "anyhow",
  "serde",
@@ -5753,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "mt-ui"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5771,7 +5771,7 @@ dependencies = [
 
 [[package]]
 name = "mt-usage"
-version = "1.14.21"
+version = "1.14.22-pre"
 dependencies = [
  "chrono",
  "chrono-tz",
