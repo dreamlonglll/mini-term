@@ -2096,6 +2096,7 @@ mod tests {
                 suggestions: vec![],
                 decision_reason: Some("Needs shell execution".into()),
                 blocked_path: None,
+                available_decisions: Vec::new(),
             }),
         );
         assert!(st.needs_attention());
@@ -2180,6 +2181,7 @@ mod tests {
                 suggestions: vec![],
                 decision_reason: None,
                 blocked_path: None,
+                available_decisions: Vec::new(),
             }),
         );
         reduce_event(

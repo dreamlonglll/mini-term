@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2570;
+pub const ZH_ENTRY_COUNT: usize = 2571;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2570;
+pub const EN_ENTRY_COUNT: usize = 2571;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -145,6 +145,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("modelTip", "切换模型"),
     ("moreControlsTip", "更多聊天控件"),
     ("newMessagesDivider", "NEW"),
+    ("newSessionFirstMessage", "首条消息（可选，创建后立即发出）"),
     ("newSessionTip", "新建 AI GUI 会话"),
     ("newSessionTitle", "新建 AI 会话"),
     ("noChatContext", "没有可用的聊天上下文"),
@@ -559,6 +560,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("modelTip", "Switch model"),
     ("moreControlsTip", "More chat controls"),
     ("newMessagesDivider", "NEW"),
+    ("newSessionFirstMessage", "First message (optional, sent right after creating)"),
     ("newSessionTip", "New AI GUI session"),
     ("newSessionTitle", "New AI Session"),
     ("noChatContext", "No chat context is available."),

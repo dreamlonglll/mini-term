@@ -1203,6 +1203,7 @@ fn parse_acp_permission_request(
         suggestions,
         decision_reason,
         blocked_path,
+        available_decisions: Vec::new(),
     };
 
     Some((session_id, options, interaction))

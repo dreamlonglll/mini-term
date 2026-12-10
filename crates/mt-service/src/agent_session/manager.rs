@@ -2647,6 +2647,7 @@ mod interaction_record_tests {
             }],
             decision_reason: None,
             blocked_path: None,
+            available_decisions: Vec::new(),
         }
     }
 

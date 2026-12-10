@@ -138,6 +138,8 @@ struct RewindHereDialog {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DockProbe {
     pane_height: f32,
+    /// 面板顶边的窗口 y（与 `dock_top` 相减得时间线区的实际高度）。
+    pane_top: f32,
     dock_top: f32,
     dock_bottom: f32,
     /// dock 内容末尾探针的 y（内容按当前档排出来的自然底边）。
@@ -338,7 +340,7 @@ impl AgentSessionView {
         let saved_draft = manager.load_draft(&id);
         let composer_input = cx.new(|cx| {
             let mut st = TextareaState::new(window, cx)
-                .auto_grow(2, 8)
+                .auto_grow(1, 8)
                 .placeholder(initial_placeholder.clone());
             if let Some(draft) = saved_draft.as_ref()
                 && !draft.text.is_empty()
@@ -4581,10 +4583,16 @@ impl AgentSessionView {
         kind: ChatPlaceholder,
         title: SharedString,
         subtitle: Option<SharedString>,
-        compact: bool,
+        avail_h: f32,
         tokens: ChatTokens,
         typo: ChatTypography,
     ) -> gpui::Div {
+        // 紧凑档按空态所在区域自己的高度判（orca 容器查询 `height < 12rem`：藏图标、缩间距）；
+        // 再矮放不下副标题就只留标题，连标题都放不下时贴顶排（标题不被顶出可视区）
+        let compact = empty_state_compact(avail_h);
+        let tight = avail_h > 0.0 && avail_h < typo.sp(19.0).as_f32();
+        let cramped = avail_h > 0.0 && avail_h < typo.sp(10.0).as_f32();
+        let subtitle = subtitle.filter(|_| !tight);
         let (circle_bg, icon_color, shape) = match kind {
             ChatPlaceholder::Error => (ui::with_alpha(tokens.error, 0.10), tokens.error, ICON_ALERT),
             ChatPlaceholder::Empty | ChatPlaceholder::Loading => {
@@ -4599,7 +4607,8 @@ impl AgentSessionView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .justify_center()
+            .when(cramped, |el| el.justify_start())
+            .when(!cramped, |el| el.justify_center())
             .child(
                 div()
                     .w_full()
@@ -4624,6 +4633,7 @@ impl AgentSessionView {
                     })
                     .child(
                         div()
+                            .debug_selector(|| "agent-empty-title".into())
                             .text_size(typo.ui_size())
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(tokens.text_strong)
@@ -4656,6 +4666,7 @@ impl AgentSessionView {
                 let mut p = probe.get();
                 let height_changed = (p.pane_height - h).abs() >= 1.0;
                 p.pane_height = h;
+                p.pane_top = bounds.top().as_f32();
                 probe.set(p);
                 let old_w = width_cell.get();
                 let width_changed = w > 0.0
@@ -4707,7 +4718,9 @@ impl AgentSessionView {
             })
             .hash(&mut h);
         self.queued_collapsed.hash(&mut h);
+        self.queue_show_all.hash(&mut h);
         self.editing_queued.as_ref().map(|(id, _)| *id).hash(&mut h);
+        self.queue_edit_input.read(cx).value().lines().count().hash(&mut h);
         self.plan_dock_expanded.hash(&mut h);
         self.turn_diff_preview.as_ref().map(|(seq, _)| *seq).hash(&mut h);
         self.reply_quote.is_some().hash(&mut h);
@@ -4783,7 +4796,16 @@ impl Render for AgentSessionView {
         ));
         let root_id = SharedString::from(format!("agent-session-view-{}", self.id));
         let root_eid = gpui::ElementId::Name(root_id.clone());
-        let compact_placeholder = empty_state_compact(pane_height);
+        // 空态紧凑档按时间线区自己的高度判（orca 容器查询 `height < 12rem` 量的是空态容器，
+        // 不是整个面板；B0 E2E：面板恰 192px 时空态图标被顶出、副标题被输入框盖住）
+        let timeline_h = {
+            let p = self.dock_probe.get();
+            if p.dock_top > p.pane_top {
+                p.dock_top - p.pane_top
+            } else {
+                pane_height
+            }
+        };
 
         let Some(state) = self.snapshot(cx) else {
             // 会话记录读不出来（快照已不存在）：错误占位（orca `kind="error"`）
@@ -4799,7 +4821,7 @@ impl Render for AgentSessionView {
                     ChatPlaceholder::Error,
                     t("agentSession", "loadErrorTitle").into(),
                     Some(t("agentSession", "loadErrorSubtitle").into()),
-                    compact_placeholder,
+                    timeline_h,
                     tokens,
                     typo,
                 ))
@@ -4910,7 +4932,7 @@ impl Render for AgentSessionView {
                     ChatPlaceholder::Loading,
                     t("agentSession", "loadingTitle").into(),
                     Some(t("agentSession", "loadingSubtitle").into()),
-                    compact_placeholder,
+                    timeline_h,
                     tokens,
                     typo,
                 )
@@ -4924,7 +4946,7 @@ impl Render for AgentSessionView {
                     ChatPlaceholder::Empty,
                     tr!("agentSession", "emptyTitle", agent = agent).into(),
                     Some(tr!("agentSession", "emptySubtitle", agent = agent).into()),
-                    compact_placeholder,
+                    timeline_h,
                     tokens,
                     typo,
                 )
@@ -5158,11 +5180,23 @@ impl Render for AgentSessionView {
         let fit_observer = {
             let probe = Rc::clone(&self.dock_probe);
             let weak = cx.entity().downgrade();
+            let used_timeline_h = timeline_h;
+            let shows_placeholder = is_empty;
             canvas(
                 move |_: Bounds<Pixels>, _window: &mut Window, cx: &mut App| {
                     let p = probe.get();
                     let _ = weak.update(cx, |this, cx| {
                         this.observe_dock_fit(p, fit_applies, fit_signature, cx);
+                        // 空态按时间线区高度分档：这一帧量到的高度变了，下一帧按新高度排
+                        // （时间线区高度不随空态内容变，不会来回抖）
+                        let timeline_h = if p.dock_top > p.pane_top {
+                            p.dock_top - p.pane_top
+                        } else {
+                            p.pane_height
+                        };
+                        if shows_placeholder && (timeline_h - used_timeline_h).abs() >= 1.0 {
+                            cx.notify();
+                        }
                     });
                 },
                 |_, _, _, _| {},
@@ -6017,6 +6051,7 @@ mod tests {
             }],
             decision_reason: Some("Needs network access".into()),
             blocked_path: Some("/etc/hosts".into()),
+            available_decisions: Vec::new(),
         }];
         let plan_approval = vec![PendingInteraction::PlanApproval {
             request_id: "plan-1".into(),
@@ -6909,6 +6944,7 @@ mod tests {
                     suggestions: vec![],
                     decision_reason: Some("Needs approval".into()),
                     blocked_path: Some("/var/deploy".into()),
+                    available_decisions: Vec::new(),
                 }),
             ],
         );
@@ -7382,6 +7418,66 @@ mod tests {
     /// M4 验收（二）：
     /// 1. 上下文环（D7 用量分级色 + 150ms 悬停浮卡）、合并模型·effort 弹窗、权限模式弹窗与极窄屏溢出菜单渲染零 panic；
     /// 2. 排队卡编辑 / 重排 / 失败暂停与恢复全流程；
+    /// B0 E2E：面板很矮、dock 里只有输入框时，输入卡不能被截掉（矮于时间线最小高度时让出最小高度、
+    /// 再不行 dock 整体滚动）；面板恰在 192px 时空态的图标与标题不被输入框盖住。
+    #[gpui::test]
+    fn b4_矮面板只有输入框时输入卡不被截掉(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::AgentDriverKind;
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        for window_h in [150.0_f32, 170.0, 192.0, 260.0] {
+            vcx.simulate_resize(gpui::size(gpui::px(520.0), gpui::px(window_h)));
+            for _ in 0..10 {
+                vcx.update(|window, cx| {
+                    view.update(cx, |v, cx| v.refresh_rows_now(cx));
+                    let _ = window.draw(cx);
+                });
+                vcx.run_until_parked();
+            }
+            let card = vcx
+                .debug_bounds("agent-composer-card")
+                .expect("输入卡画出来了");
+            let level = view.read_with(vcx, |v, _| v.dock_fit.level());
+            assert!(
+                card.bottom().as_f32() <= window_h + 0.5 || level.dock_scrolls(),
+                "{window_h}px：输入卡底边在窗口里，或 dock 已整体可滚（{card:?}，{level:?}）"
+            );
+            assert!(
+                card.top().as_f32() >= -0.5 || level.dock_scrolls(),
+                "{window_h}px：输入卡顶边没被顶出窗口（{card:?}，{level:?}）"
+            );
+            if window_h >= 192.0
+                && let Some(title) = vcx.debug_bounds("agent-empty-title")
+            {
+                assert!(
+                    title.bottom() <= card.top() + gpui::px(0.5),
+                    "{window_h}px：空态标题不被输入卡盖住（{title:?} / {card:?}）"
+                );
+                assert!(title.top().as_f32() >= -0.5, "{window_h}px：空态标题没被顶出 {title:?}");
+            }
+        }
+    }
+
     /// B4：按住 Ctrl 满 150ms 主圆钮改形（不满不改、松开还原）；不支持插话的 agent（Claude）运行中
     /// Ctrl+Enter = 打断并发送：消息挪到队首、记下「打断后发它」、会话进入停止中。
     #[gpui::test]
@@ -8474,6 +8570,7 @@ mod tests {
                     suggestions: vec![],
                     decision_reason: None,
                     blocked_path: None,
+                    available_decisions: Vec::new(),
                 }),
             ],
         );
@@ -8560,6 +8657,7 @@ mod tests {
                     suggestions: vec![],
                     decision_reason: None,
                     blocked_path: None,
+                    available_decisions: Vec::new(),
                 }),
             ],
         );

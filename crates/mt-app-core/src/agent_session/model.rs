@@ -1301,6 +1301,11 @@ pub enum PendingInteraction {
         /// D5：被拦截访问的文件或目录路径（Needs access to）。
         #[serde(default)]
         blocked_path: Option<String>,
+        /// Codex 请求声明可选的决定（`availableDecisions`：accept / acceptForSession / decline /
+        /// cancel，按声明顺序）；空 = 没声明，四项全给（orca `codexApprovalOptions`）。
+        /// 前向兼容：旧数据没有这个字段，读出来是空。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        available_decisions: Vec<String>,
     },
     /// D5 / §5.4：Claude `ExitPlanMode` 计划审批请求。
     PlanApproval {

@@ -6,8 +6,8 @@ use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::{Input, InputState};
-use mt_app_core::agent_session::{AgentDriverKind, PermissionMode};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use mt_app_core::agent_session::{AgentDriverKind, ComposerSubmission, PermissionMode};
 use mt_service::agent_session::CreateSessionRequest;
 use mt_ui::icons::{AiVendor, BrandIcon};
 
@@ -31,6 +31,8 @@ struct NewAgentSessionForm {
     mode: PermissionMode,
     use_worktree: bool,
     branch_input: Entity<InputState>,
+    /// 首条消息（orca 新建会话面板里嵌的 launch prompt 输入框：1 行起、最多 6 行），可留空。
+    prompt_input: Entity<TextareaState>,
     error: Option<String>,
     busy: bool,
 }
@@ -186,6 +188,28 @@ impl Render for NewAgentSessionForm {
                         )
                     }),
             )
+            // 首条消息（可选）：创建后立即作为第一条消息发出
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_color(ui::text_secondary())
+                            .child(t("agentSession", "newSessionFirstMessage")),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(ui::border_subtle())
+                            .bg(ui::bg_surface())
+                            .child(Textarea::new(&self.prompt_input).appearance(false)),
+                    ),
+            )
             .when_some(self.error.as_ref(), |el, err| {
                 el.child(
                     div()
@@ -321,6 +345,11 @@ pub fn open_new_session_dialog_at(
         st
     });
 
+    let prompt_input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .auto_grow(1, 6)
+            .placeholder(t("agentSession", "composerPlaceholder"))
+    });
     let form = cx.new(|_| NewAgentSessionForm {
         project_id,
         project_name,
@@ -329,6 +358,7 @@ pub fn open_new_session_dialog_at(
         mode: PermissionMode::Manual,
         use_worktree: false,
         branch_input,
+        prompt_input,
         error: None,
         busy: false,
     });
@@ -351,8 +381,9 @@ pub fn open_new_session_dialog_at(
                     Some(t("prompt", "cancel")),
                 ))
                 .on_ok(move |_, window, cx| {
-                    let (pid, pname, ppath, driver, mode, use_wt, branch_raw, busy) = {
+                    let (pid, pname, ppath, driver, mode, use_wt, branch_raw, busy, first) = {
                         let f = form_confirm.read(cx);
+                        let first = f.prompt_input.read(cx).value().trim().to_string();
                         (
                             f.project_id.clone(),
                             f.project_name.clone(),
@@ -362,6 +393,7 @@ pub fn open_new_session_dialog_at(
                             f.use_worktree,
                             f.branch_input.read(cx).value().trim().to_string(),
                             f.busy,
+                            (!first.is_empty()).then_some(first),
                         )
                     };
                     if busy {
@@ -375,6 +407,7 @@ pub fn open_new_session_dialog_at(
                             ppath,
                             None,
                             mode,
+                            first,
                             anchor_ok.clone(),
                             new_panel,
                             window,
@@ -428,6 +461,7 @@ pub fn open_new_session_dialog_at(
                                         wt_path,
                                         Some(branch_raw),
                                         mode,
+                                        first,
                                         anchor_bg,
                                         new_panel,
                                         window,
@@ -463,6 +497,7 @@ fn launch_gui_session(
     cwd: PathBuf,
     worktree_branch: Option<String>,
     permission_mode: PermissionMode,
+    first_message: Option<String>,
     anchor_pane_id: Option<String>,
     new_panel: bool,
     window: &mut Window,
@@ -481,6 +516,7 @@ fn launch_gui_session(
         warm_connect: true,
         ephemeral: false,
     });
+    let session_id = created.id.clone();
     store.update(cx, |store, cx| {
         if new_panel {
             store.open_agent_panel(&project_id, created.id, window, cx);
@@ -489,4 +525,14 @@ fn launch_gui_session(
         }
     });
     crate::workbench_area::activate_terminal_page(window, cx);
+    // 首条消息：页签开好后立刻发出（还没连上时管理器先排队、连上后发）
+    if let Some(text) = first_message {
+        mgr.send_submission(
+            &session_id,
+            ComposerSubmission {
+                text,
+                ..ComposerSubmission::default()
+            },
+        );
+    }
 }

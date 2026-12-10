@@ -63,6 +63,18 @@
 - 行数：默认 6 行；有交互卡时 3 行；面板矮于 660px 时 1 行；多出来的「+N more / Show less」；列表最高 160px
   （编辑时 288px）可滚动。
 
+### 阶段 6（部分）：矮面板、空态、首条消息、Codex 审批选项
+
+- Codex 审批卡按请求的 `availableDecisions` 过滤（B3 E2E）：`PendingInteraction::ToolApproval` 加前向兼容字段
+  `available_decisions`（`serde(default, skip_serializing_if = "Vec::is_empty")`），Codex 驱动解析命令 / 文件 /
+  权限三类审批请求的声明（只留 accept / acceptForSession / decline / cancel、保持顺序），卡片用
+  `approval_options_for` 只列声明的决定；没声明或一项都不认得时回落四项。
+- 矮面板（B0 E2E 第 8 行）：编辑区改为 1 行起、外层最小 48px（输入卡 114 → 98px）；视图测试覆盖 150 / 170 /
+  192 / 260px 下输入卡不被截掉（矮到放不下时 dock 让出时间线最小高度，再不行整体滚动）。
+- 空态（B0 E2E 第 9 行）：紧凑档改按时间线区自己的高度判（orca 容器查询量的是空态容器，不是面板），放不下
+  副标题时只留标题、连标题都放不下时贴顶排；时间线区高度变化时补一帧重排。192px 下标题在可视区内、不被输入卡盖住。
+- 新会话首条消息（R1#56）：新建会话对话框加一个 1–6 行的输入框（可留空），创建后立即作为第一条消息发出。
+
 ## 进行中
 
 （无）

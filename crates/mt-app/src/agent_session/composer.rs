@@ -406,6 +406,7 @@ pub(super) fn render_composer(
         .child(
             apply_max_w(div().w_full())
                 .id("agent-composer-card")
+                .debug_selector(|| "agent-composer-card".into())
                 .p(px(6.0))
                 .rounded(px(14.0))
                 .bg(tokens.composer_bg)
@@ -416,12 +417,20 @@ pub(super) fn render_composer(
                 .flex_col()
                 .gap(px(4.0))
                 .children(attachments_bar)
+                // 编辑区最小 48px（`min-h-12`），点到单行下面的空白也聚焦输入框
                 .child(
                     div()
                         .px(px(8.0))
                         .py(px(4.0))
                         .min_h(px(48.0))
                         .text_color(tokens.text_strong)
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.focus_composer(window, cx);
+                            }),
+                        )
                         .child(textarea_el),
                 )
                 .child(toolbar),

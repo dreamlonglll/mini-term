@@ -1961,6 +1961,7 @@ fn build_claude_interaction(
         suggestions,
         decision_reason,
         blocked_path,
+        available_decisions: Vec::new(),
     }
 }
 

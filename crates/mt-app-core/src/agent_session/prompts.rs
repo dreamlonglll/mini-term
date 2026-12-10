@@ -59,6 +59,36 @@ pub fn approval_options(driver: AgentDriverKind, plan: bool) -> Vec<ApprovalOpti
     options
 }
 
+/// 带请求声明的审批选项（orca `codexApprovalOptions`）：Codex 请求声明了 `availableDecisions`
+/// 时只列声明的那几项、按声明顺序（accept → Allow、acceptForSession → Allow for this session、
+/// decline → Deny、cancel → Stop）；没声明或一项都不认得时回落固定集合。其他 agent 忽略声明。
+pub fn approval_options_for(
+    driver: AgentDriverKind,
+    available_decisions: &[String],
+) -> Vec<ApprovalOption> {
+    if driver == AgentDriverKind::CodexAppServer {
+        let offered: Vec<ApprovalOption> = available_decisions
+            .iter()
+            .filter_map(|d| match d.as_str() {
+                "accept" => Some(ApprovalOption::Allow),
+                "acceptForSession" => Some(ApprovalOption::AllowForSession),
+                "decline" => Some(ApprovalOption::Deny),
+                "cancel" => Some(ApprovalOption::Stop),
+                _ => None,
+            })
+            .fold(Vec::new(), |mut acc, opt| {
+                if !acc.contains(&opt) {
+                    acc.push(opt);
+                }
+                acc
+            });
+        if !offered.is_empty() {
+            return offered;
+        }
+    }
+    approval_options(driver, false)
+}
+
 /// 选项按钮的外观：实心默认项 / 幽灵按钮（页脚里的拒绝项）/ 其余为弱底按钮。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApprovalOptionLook {
@@ -514,6 +544,37 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// Codex 审批卡只列请求声明的决定（B3 E2E：固定四项没按 `availableDecisions` 过滤）。
+    #[test]
+    fn codex_approval_options_follow_available_decisions() {
+        let decl = |ds: &[&str]| ds.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            approval_options_for(AgentDriverKind::CodexAppServer, &decl(&["accept", "decline"])),
+            vec![ApprovalOption::Allow, ApprovalOption::Deny]
+        );
+        assert_eq!(
+            approval_options_for(
+                AgentDriverKind::CodexAppServer,
+                &decl(&["cancel", "acceptForSession", "somethingNew"])
+            ),
+            vec![ApprovalOption::Stop, ApprovalOption::AllowForSession]
+        );
+        // 没声明 / 一项都不认得：四项全给
+        assert_eq!(
+            approval_options_for(AgentDriverKind::CodexAppServer, &[]),
+            approval_options(AgentDriverKind::CodexAppServer, false)
+        );
+        assert_eq!(
+            approval_options_for(AgentDriverKind::CodexAppServer, &decl(&["weird"])).len(),
+            4
+        );
+        // 其他 agent 忽略声明
+        assert_eq!(
+            approval_options_for(AgentDriverKind::ClaudeStream, &decl(&["accept"])),
+            approval_options(AgentDriverKind::ClaudeStream, false)
+        );
     }
 
     #[test]

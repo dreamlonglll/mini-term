@@ -416,6 +416,7 @@ export const agentSession = {
     queueMoreRows: "还有 {count} 条",
     queueShowLess: "收起",
     queueReorderTip: "拖动重排",
+    newSessionFirstMessage: "首条消息（可选，创建后立即发出）",
   },
   en: {
     addToChat: "Add to chat",
@@ -833,5 +834,6 @@ export const agentSession = {
     queueMoreRows: "+{count} more",
     queueShowLess: "Show less",
     queueReorderTip: "Drag to reorder",
+    newSessionFirstMessage: "First message (optional, sent right after creating)",
   },
 } as const;

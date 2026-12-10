@@ -401,8 +401,10 @@ use mt_i18n::{
 /// Send all 与四种发不了的原因、「立即发送」三态 tooltip、删除、原地编辑「Editing message」与命令不能保存、
 /// 「+N more / Show less」、拖动重排提示（+17）；主输入框编辑横幅、上移 / 下移、文字版「立即发送」、
 /// 暂停横幅提示（−5）；`queuedCount` 改文案不改键（+12）。
+///
+/// 2570 → 2571：B4 新建会话对话框的首条消息输入框（`agentSession.newSessionFirstMessage`，+1）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2570;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2571;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

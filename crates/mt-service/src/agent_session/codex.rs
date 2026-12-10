@@ -931,6 +931,7 @@ fn parse_server_request(
                     suggestions,
                     decision_reason: reason,
                     blocked_path,
+                    available_decisions: codex_available_decisions(params),
                 },
             ))
         }
@@ -970,6 +971,7 @@ fn parse_server_request(
                     suggestions: Vec::new(),
                     decision_reason: reason,
                     blocked_path,
+                    available_decisions: codex_available_decisions(params),
                 },
             ))
         }
@@ -998,6 +1000,7 @@ fn parse_server_request(
                     suggestions: Vec::new(),
                     decision_reason: Some(reason),
                     blocked_path,
+                    available_decisions: codex_available_decisions(params),
                 },
             ))
         }
@@ -1953,9 +1956,54 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
     out
 }
 
+/// 审批请求声明的可选决定（orca `codexApprovalOptions`）：只留认得的四种（accept /
+/// acceptForSession / decline / cancel），保持声明顺序；没声明或一个都不认得时为空（卡片给四项）。
+fn codex_available_decisions(params: &Value) -> Vec<String> {
+    const KNOWN: [&str; 4] = ["accept", "acceptForSession", "decline", "cancel"];
+    params
+        .get("availableDecisions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|d| KNOWN.contains(d))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod sandbox_policy_tests {
     use super::*;
+
+    /// 命令审批请求声明的 `availableDecisions` 原样（只留认得的、按顺序）进 `ToolApproval`。
+    #[test]
+    fn command_approval_keeps_declared_decisions() {
+        let params = serde_json::json!({
+            "threadId": "thr-1",
+            "itemId": "item-1",
+            "command": ["cargo", "build"],
+            "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {}}, "decline"]
+        });
+        let (_, pending) =
+            parse_server_request("item/commandExecution/requestApproval", "7", &params).unwrap();
+        let PendingInteraction::ToolApproval {
+            available_decisions,
+            ..
+        } = pending
+        else {
+            panic!("expected a tool approval");
+        };
+        assert_eq!(available_decisions, vec!["accept", "decline"]);
+        let bare = serde_json::json!({ "threadId": "thr-1", "command": "ls" });
+        let (_, pending) =
+            parse_server_request("item/commandExecution/requestApproval", "8", &bare).unwrap();
+        assert!(matches!(
+            pending,
+            PendingInteraction::ToolApproval { available_decisions, .. } if available_decisions.is_empty()
+        ));
+    }
 
     /// 中途切到 Plan：不论线程建立时是什么写入策略，这一回合都必须只读。
     #[test]

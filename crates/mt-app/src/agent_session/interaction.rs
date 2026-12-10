@@ -32,7 +32,8 @@ use mt_app_core::agent_session::{
     ApprovalRecordTone, ApprovalRecordTool, ApprovalTitle, AskAdvance, AskConfirmAction, AskConfirmLabel,
     InteractionRecord, InteractionReply, InteractiveQuestion, PendingInteraction,
     PlanRecordOutcome, QUESTION_AUTO_ADVANCE_MS, QuestionForm, approval_detail_clamps,
-    approval_footer_options, approval_options, approval_quiet_detail, approval_record_detail,
+    approval_footer_options, approval_options, approval_options_for, approval_quiet_detail,
+    approval_record_detail,
     approval_record_tool, approval_title, ask_advance_or_submit, ask_confirm_action, ask_confirm_label,
     ask_unanswered_required, question_option_label,
 };
@@ -306,7 +307,10 @@ pub const QUESTION_LINE_CONTEXT: &str = "AgentQuestionLine";
 /// 交互卡用到的审批选项列表（按驱动与卡种）。
 fn options_for(pending: &PendingInteraction, driver: AgentDriverKind) -> Vec<ApprovalOption> {
     match pending {
-        PendingInteraction::ToolApproval { .. } => approval_options(driver, false),
+        PendingInteraction::ToolApproval {
+            available_decisions,
+            ..
+        } => approval_options_for(driver, available_decisions),
         PendingInteraction::PlanApproval { .. } => approval_options(driver, true),
         PendingInteraction::UserQuestion { .. } => Vec::new(),
     }
@@ -3218,6 +3222,7 @@ mod tests {
                     suggestions: vec![],
                     decision_reason: Some("why".into()),
                     blocked_path: Some("/etc".into()),
+                    available_decisions: Vec::new(),
                 }),
             ],
         );
