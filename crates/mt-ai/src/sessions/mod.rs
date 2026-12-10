@@ -53,9 +53,9 @@ pub use lineage::{
     scan_session_lineage,
 };
 pub use omp::{
-    OmpSessionMeta, find_omp_session_file, find_pi_session_file, newest_omp_session_file,
-    newest_pi_session_file, omp_message_from_line, omp_question_answer_from_line,
-    omp_question_from_line, omp_session_meta_from_line,
+    OmpSessionMeta, collect_pi_session_paths, collect_pi_session_paths_in, find_omp_session_file,
+    find_pi_session_file, newest_omp_session_file, newest_pi_session_file, omp_message_from_line,
+    omp_question_answer_from_line, omp_question_from_line, omp_session_meta_from_line,
 };
 pub use tool_activity::{
     AiToolCall, TOOL_TARGET_MAX_CHARS, agy_tool_calls_from_line, agy_tool_calls_from_step,

@@ -444,6 +444,71 @@ pub fn find_pi_session_file(project_path: &str, session_id: &str) -> Option<Path
     find_session_file(PiFlavor::Pi, project_path, session_id)
 }
 
+/// 桶目录名是否是 pi 使用的绝对路径编码（`--<encoded>--`，含 UNC `---...--`）。
+fn is_absolute_bucket_name(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("--") && name.ends_with("--")
+}
+
+/// 读文件前 8 行识别共享 `sessions/` 根目录下的归属（与 [`read_session_header`] 同口径）。
+fn file_recorded_flavor(path: &Path) -> Option<PiFlavor> {
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(8).map_while(Result::ok) {
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if let Some(flavor) = recorded_flavor(&record) {
+            return Some(flavor);
+        }
+    }
+    None
+}
+
+/// 枚举 `sessions_root` 下的全部 pi 会话 JSONL 路径（供用量账本全量同步使用）。
+///
+/// - 非共享目录（默认 `~/.pi/agent` 与 `~/.omp/agent` 分开）：零开销只做 `read_dir`；
+/// - 共享目录（`PI_CODING_AGENT_DIR` 让 pi 与 OMP 共用同一 `sessions/`）：只扫 `--…--`
+///   绝对路径桶并读前 8 行按 [`recorded_flavor`] 确认归属为 pi，排除 OMP 相对桶、
+///   OMP 格式记录与无法区分的旧记录，与桌面历史列表口径严格一致。
+pub fn collect_pi_session_paths_in(sessions_root: &Path, shared: bool, out: &mut Vec<PathBuf>) {
+    let Ok(groups) = fs::read_dir(sessions_root) else {
+        return;
+    };
+    for group in groups.flatten() {
+        let group_path = group.path();
+        if !group_path.is_dir() {
+            continue;
+        }
+        if shared
+            && group_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|name| !is_absolute_bucket_name(name))
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&group_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
+                continue;
+            }
+            if shared && file_recorded_flavor(&path) != Some(PiFlavor::Pi) {
+                continue;
+            }
+            out.push(path);
+        }
+    }
+}
+
+/// 枚举 `agent_dir/sessions` 下的全部 pi 会话 JSONL（自动探测是否与 OMP 共享目录）。
+pub fn collect_pi_session_paths(agent_dir: &Path, out: &mut Vec<PathBuf>) {
+    let shared = shared_sessions_root(PiFlavor::Pi, agent_dir);
+    collect_pi_session_paths_in(&agent_dir.join("sessions"), shared, out);
+}
+
 /// 无 Hook 时的启发式绑定(OMP)。
 pub fn newest_omp_session_file(project_path: &str) -> Option<(PathBuf, SystemTime)> {
     newest_session_file(PiFlavor::Omp, project_path)
@@ -823,5 +888,66 @@ mod tests {
         assert_eq!(names(r"D:\Projects\本地处理"), ["--D--Projects-本地处理--"]);
         assert_eq!(names("/home/u/proj"), ["--home-u-proj--"]);
         assert_eq!(names(r"\\?\D:\Git\proj\"), ["--D--Git-proj--"]);
+    }
+
+    /// 用量同步的 pi 会话枚举：非共享目录全收；共享目录只收 `--…--` 绝对桶里
+    /// 明确带 pi 证据的文件，跳过 OMP 相对桶、OMP 格式与无法区分的旧记录。
+    #[test]
+    fn collect_pi_session_paths_respects_shared_root_isolation() {
+        let root = std::env::temp_dir().join(format!(
+            "mini-term-pi-collect-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let abs_dir = root.join("--D--Git-proj--");
+        let rel_dir = root.join("-Git-proj");
+        fs::create_dir_all(&abs_dir).unwrap();
+        fs::create_dir_all(&rel_dir).unwrap();
+
+        let pi_file = abs_dir.join("2026-12-10T00-00-00Z_pi-1.jsonl");
+        let omp_abs = abs_dir.join("2026-12-10T00-00-01Z_omp-1.jsonl");
+        let legacy_abs = abs_dir.join("2026-12-10T00-00-02Z_old-1.jsonl");
+        let omp_rel = rel_dir.join("2026-12-10T00-00-03Z_omp-2.jsonl");
+
+        fs::write(
+            &pi_file,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"pi-1\",\"cwd\":\"D:\\\\Git\\\\proj\"}\n\
+             {\"type\":\"model_change\",\"id\":\"m1\",\"parentId\":null,\"provider\":\"deepseek\",\"modelId\":\"deepseek-v4\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &omp_abs,
+            "{\"type\":\"title\",\"title\":\"omp\"}\n\
+             {\"type\":\"session\",\"id\":\"omp-1\",\"cwd\":\"D:\\\\Git\\\\proj\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &legacy_abs,
+            "{\"type\":\"session\",\"id\":\"old-1\",\"cwd\":\"D:\\\\Git\\\\proj\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &omp_rel,
+            "{\"type\":\"session\",\"id\":\"omp-2\",\"cwd\":\"D:\\\\Git\\\\proj\"}\n\
+             {\"type\":\"model_change\",\"provider\":\"deepseek\",\"modelId\":\"deepseek-v4\"}\n",
+        )
+        .unwrap();
+
+        // 共享模式：只认绝对桶里的明确 pi 文件
+        let mut shared_out = Vec::new();
+        collect_pi_session_paths_in(&root, true, &mut shared_out);
+        assert_eq!(shared_out, vec![pi_file.clone()]);
+
+        // 非共享模式：全部 .jsonl 都收
+        let mut unshared_out = Vec::new();
+        collect_pi_session_paths_in(&root, false, &mut unshared_out);
+        unshared_out.sort();
+        let mut expected = vec![pi_file, omp_abs, legacy_abs, omp_rel];
+        expected.sort();
+        assert_eq!(unshared_out, expected);
+
+        fs::remove_dir_all(&root).ok();
     }
 }

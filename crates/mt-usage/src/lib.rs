@@ -6,13 +6,13 @@
 //! （`ledger::SyncEvent` / `ledger::SyncSink`，替原来的 `app.emit`）。
 //!
 //! ```text
-//! ~/.claude|.codex|{grok_home} 的 JSONL ─┐
-//! ~/.gemini/antigravity-cli(agy)索引库   ├─sync──▶ usage.db（sessions/turns/tool_events）
-//!   + transcript_full.jsonl ──────────────┘
-//!                                                       │
-//!                                      query ─▶ Aggregator + PricingTable
-//!                                                       ▼
-//!                                                UsageStatsPayload
+//! ~/.claude|.codex|{grok_home}|{pi_agent_dir} 的 JSONL ─┐
+//! ~/.gemini/antigravity-cli(agy)索引库                  ├─sync──▶ usage.db（sessions/turns/tool_events）
+//!   + transcript_full.jsonl ─────────────────────────────┘
+//!                                                                       │
+//!                                                      query ─▶ Aggregator + PricingTable
+//!                                                                       ▼
+//!                                                                UsageStatsPayload
 //! ```
 //!
 //! 查价表的来源(models.dev 价格表的归一 / 24h 磁盘缓存 / 降级链路)在
@@ -61,6 +61,8 @@ enum SessionJob {
         conv: mt_ai::sessions::AgyConversation,
         transcript: PathBuf,
     },
+    /// pi 一个会话 = 一份 JSONL（`{pi_agent_dir}/sessions/<绝对编码 cwd>/<ts>_<id>.jsonl`）
+    Pi { path: PathBuf },
 }
 
 impl SessionJob {
@@ -76,6 +78,7 @@ impl SessionJob {
             // 条目增删，正文追加不会推进它，增量同步会因此漏掉新回合
             SessionJob::Grok { dir } => turns::mtime_ms(&dir.join("updates.jsonl")),
             SessionJob::Agy { transcript, .. } => turns::mtime_ms(transcript),
+            SessionJob::Pi { path } => turns::mtime_ms(path),
         }
     }
 }
@@ -231,6 +234,10 @@ const USAGE_SOURCES: &[UsageSource] = &[
         kind: AgentKind::Agy,
         collect: collect_agy_jobs_at_home,
     },
+    UsageSource {
+        kind: AgentKind::Pi,
+        collect: collect_pi_jobs_at_home,
+    },
 ];
 
 /// 这一家接没接用量统计(设置页的「会话记录」据此标注停用它会影响到什么)。
@@ -249,6 +256,16 @@ fn collect_grok_jobs_at_home(_home: &Path, jobs: &mut Vec<SessionJob>) {
 fn collect_agy_jobs_at_home(_home: &Path, jobs: &mut Vec<SessionJob>) {
     if let Some(agy_dir) = mt_ai::sessions::agy_app_data_dir() {
         collect_agy_jobs(&agy_dir, jobs);
+    }
+}
+
+/// pi 的数据目录由 `mt_ai::hook_registry::pi_agent_dir()` 定位（兼容 `PI_CODING_AGENT_DIR`）；
+/// 共享目录时自动隔离 OMP 记录。
+fn collect_pi_jobs_at_home(_home: &Path, jobs: &mut Vec<SessionJob>) {
+    if let Some(pi_dir) = mt_ai::hook_registry::pi_agent_dir() {
+        let mut paths = Vec::new();
+        mt_ai::sessions::collect_pi_session_paths(&pi_dir, &mut paths);
+        jobs.extend(paths.into_iter().map(|path| SessionJob::Pi { path }));
     }
 }
 
@@ -290,6 +307,61 @@ const GROK_HOST: &str = "api.x.ai";
 /// 统一归到这里,与 grok 恒归官方 host 同口径。
 const AGY_HOST: &str = "daily-cloudcode-pa.googleapis.com";
 
+/// pi 常见内置 provider id → 官方 host（对齐 `@earendil-works/pi-ai` 内置目录）。
+/// 用户在 `{pi_agent_dir}/models.json` 中显式配置的 `baseUrl` 优先于本表；未命中时回落原 id。
+fn pi_builtin_host(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some("api.anthropic.com"),
+        "openai" => Some("api.openai.com"),
+        "openai-codex" => Some("chatgpt.com"),
+        "google" | "google-ai-ultra" => Some("generativelanguage.googleapis.com"),
+        "google-antigravity" | "google-gemini-cli" => Some(AGY_HOST),
+        "deepseek" => Some("api.deepseek.com"),
+        "xai" => Some(GROK_HOST),
+        "openrouter" => Some("openrouter.ai"),
+        "minimax" => Some("api.minimax.io"),
+        "minimax-cn" => Some("api.minimaxi.com"),
+        "moonshotai" => Some("api.moonshot.ai"),
+        "moonshotai-cn" => Some("api.moonshot.cn"),
+        "kimi-coding" => Some("api.kimi.com"),
+        "groq" => Some("api.groq.com"),
+        "mistral" => Some("api.mistral.ai"),
+        "cerebras" => Some("api.cerebras.ai"),
+        "fireworks" => Some("api.fireworks.ai"),
+        "together" => Some("api.together.ai"),
+        "github-copilot" => Some("api.individual.githubcopilot.com"),
+        "zai" => Some("api.z.ai"),
+        "zai-coding-cn" => Some("open.bigmodel.cn"),
+        "radius" => Some("radius.pi.dev"),
+        "opencode" | "opencode-go" => Some("opencode.ai"),
+        _ => None,
+    }
+}
+
+/// 从 `{pi_agent_dir}/models.json` 提取自定义 `providers.<id>.baseUrl` 的 host 映射。
+fn load_pi_hosts(models_json: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(text) = fs::read_to_string(models_json) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return out;
+    };
+    let Some(providers) = val.get("providers").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (id, cfg) in providers {
+        if let Some(host) = cfg
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .and_then(url_host)
+        {
+            out.insert(id.clone(), host);
+        }
+    }
+    out
+}
+
 /// 供应商归属解析（baseurl 维度排行）。
 /// - Claude 转录不记录 baseurl：整体按当前 ~/.claude/settings.json 的
 ///   env.ANTHROPIC_BASE_URL 归桶（缺省 api.anthropic.com）——历史会话按当前配置近似。
@@ -297,9 +369,12 @@ const AGY_HOST: &str = "daily-cloudcode-pa.googleapis.com";
 ///   model_providers.<id>.base_url；查不到回退 id（内置 "openai" → api.openai.com）。
 /// - Grok 恒为 `api.x.ai`（见 `GROK_HOST`）。
 /// - agy 恒为 `daily-cloudcode-pa.googleapis.com`（见 `AGY_HOST`）。
+/// - pi 按会话主 `provider` 先查 `{pi_agent_dir}/models.json` 的 `baseUrl`，再查常见内置
+///   host 映射，未命中则保留 provider 原 id；缺省为空串（UI 显示未知供应商）。
 struct ProviderResolver {
     claude_host: String,
     codex_hosts: HashMap<String, String>,
+    pi_hosts: HashMap<String, String>,
 }
 
 impl ProviderResolver {
@@ -326,7 +401,12 @@ impl ProviderResolver {
                 }
             }
         }
-        Self { claude_host, codex_hosts }
+        let pi_dir = std::env::var_os("PI_CODING_AGENT_DIR")
+            .filter(|v| !v.is_empty())
+            .and_then(|_| mt_ai::hook_registry::pi_agent_dir())
+            .unwrap_or_else(|| home.join(".pi").join("agent"));
+        let pi_hosts = load_pi_hosts(&pi_dir.join("models.json"));
+        Self { claude_host, codex_hosts, pi_hosts }
     }
 
     fn resolve(&self, s: &turns::ParsedSession) -> String {
@@ -334,6 +414,17 @@ impl ProviderResolver {
             Some(AgentKind::Claude) => return self.claude_host.clone(),
             Some(AgentKind::Grok) => return GROK_HOST.to_string(),
             Some(AgentKind::Agy) => return AGY_HOST.to_string(),
+            Some(AgentKind::Pi) => {
+                return match s.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(id) => self
+                        .pi_hosts
+                        .get(id)
+                        .cloned()
+                        .or_else(|| pi_builtin_host(id).map(str::to_string))
+                        .unwrap_or_else(|| id.to_string()),
+                    None => String::new(),
+                };
+            }
             _ => {}
         }
         match s.provider.as_deref() {
@@ -367,12 +458,13 @@ pub enum AgentFilter {
     Codex,
     Grok,
     Agy,
+    Pi,
 }
 
 /// 账本里存的 agent 字符串 → `ParsedSession` 要的 `&'static str`。
 /// 只认已接入用量统计的几家([`USAGE_SOURCES`],与 [`AgentFilter`] 同集);未知值
 /// 一律按 claude(账本只会写入这几种,兜底只为不 panic)。不借 agent 表的 `history`
-/// 位:pi 接了历史面板却没接用量统计,两件事不再同进同出。
+/// 位:omp 接了历史面板却没接用量统计,两件事不再同进同出。
 pub(crate) fn agent_from_db(agent: &str) -> &'static str {
     AgentKind::parse(agent)
         .filter(|k| has_usage_stats(*k))
@@ -399,22 +491,22 @@ mod tests {
         assert!(!session_in_scope(Some(r"D:\Git\proj2"), r"D:\Git\proj"));
     }
 
-    /// 账本 agent 串 → 解析器口径:只认接了用量统计的四家,其余按 claude(与改造前逐字相同)。
+    /// 账本 agent 串 → 解析器口径:只认接了用量统计的五家,其余按 claude。
     #[test]
-    fn agent_from_db_keeps_four_way_split() {
+    fn agent_from_db_keeps_supported_split() {
         assert_eq!(agent_from_db("claude"), "claude");
         assert_eq!(agent_from_db("codex"), "codex");
         assert_eq!(agent_from_db("grok"), "grok");
         assert_eq!(agent_from_db("agy"), "agy");
-        for other in ["", "omp", "pi", "opencode", "什么鬼"] {
+        assert_eq!(agent_from_db("pi"), "pi");
+        for other in ["", "omp", "opencode", "什么鬼"] {
             assert_eq!(agent_from_db(other), "claude", "{other:?}");
         }
     }
 
-    /// 用量来源表与改造前 `sync_round` 里的四次调用逐一对应(次序也不变),
-    /// 且与 [`AgentFilter`] 的四档同集。
+    /// 用量来源表与 [`AgentFilter`] 的五档同集。
     #[test]
-    fn usage_sources_cover_the_four_agents() {
+    fn usage_sources_cover_the_five_agents() {
         let kinds: Vec<AgentKind> = USAGE_SOURCES.iter().map(|s| s.kind).collect();
         assert_eq!(
             kinds,
@@ -422,7 +514,8 @@ mod tests {
                 AgentKind::Claude,
                 AgentKind::Codex,
                 AgentKind::Grok,
-                AgentKind::Agy
+                AgentKind::Agy,
+                AgentKind::Pi,
             ]
         );
         for kind in kinds {
@@ -462,12 +555,59 @@ mod tests {
         assert!(collect_jobs(Path::new("/no/such/home"), all_off).is_empty());
     }
 
-    /// 筛选项的 serde 口径:面板传 `"agy"`,认得出;未知值仍被拒收。
+    /// 筛选项的 serde 口径:面板传 `"agy"` / `"pi"`,认得出;未知值仍被拒收。
     #[test]
-    fn agent_filter_accepts_agy() {
+    fn agent_filter_accepts_agy_and_pi() {
         let f: AgentFilter = serde_json::from_str(r#""agy""#).unwrap();
         assert!(f == AgentFilter::Agy);
+        let pi: AgentFilter = serde_json::from_str(r#""pi""#).unwrap();
+        assert!(pi == AgentFilter::Pi);
         assert!(serde_json::from_str::<AgentFilter>(r#""gemini""#).is_err());
+    }
+
+    /// pi 供应商解析：models.json 的自定义 baseUrl 优先于内置表；未知 provider 保留原 id；
+    /// 缺失回落空串（不得误归 OpenAI）。
+    #[test]
+    fn provider_resolver_resolves_pi_custom_builtin_and_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "mini-term-usage-pi-provider-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let models = root.join("models.json");
+        fs::write(
+            &models,
+            r#"{"providers":{"deepseek":{"baseUrl":"https://relay.example.com:8443/v1"},"my-proxy":{"baseUrl":"http://127.0.0.1:9000/v1"}}}"#,
+        )
+        .unwrap();
+        let resolver = ProviderResolver {
+            claude_host: "api.anthropic.com".into(),
+            codex_hosts: HashMap::new(),
+            pi_hosts: load_pi_hosts(&models),
+        };
+        let make = |provider: Option<&str>| turns::ParsedSession {
+            agent: "pi",
+            session_id: "s1".into(),
+            cwd: None,
+            title: None,
+            provider: provider.map(str::to_string),
+            mtime_ms: 0,
+            turns: Vec::new(),
+            tool_uses: Vec::new(),
+        };
+        assert_eq!(resolver.resolve(&make(Some("deepseek"))), "relay.example.com:8443");
+        assert_eq!(resolver.resolve(&make(Some("my-proxy"))), "127.0.0.1:9000");
+        assert_eq!(
+            resolver.resolve(&make(Some("google-ai-ultra"))),
+            "generativelanguage.googleapis.com"
+        );
+        assert_eq!(resolver.resolve(&make(Some("minimax-cn"))), "api.minimaxi.com");
+        assert_eq!(resolver.resolve(&make(Some("unknown-vendor"))), "unknown-vendor");
+        assert_eq!(resolver.resolve(&make(None)), "");
+        fs::remove_dir_all(&root).ok();
     }
 
     /// 按 agy 1.5.12 的真实表结构建索引库:CLI 会话(含子代理)只要落了 transcript
