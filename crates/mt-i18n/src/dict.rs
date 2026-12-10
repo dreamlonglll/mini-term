@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2602;
+pub const ZH_ENTRY_COUNT: usize = 2604;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2602;
+pub const EN_ENTRY_COUNT: usize = 2604;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -135,6 +135,8 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("jumpToLatest", "跳到最新消息"),
     ("jumpToUserMessageTip", "跳转到：{preview}"),
     ("keepPlanning", "继续规划"),
+    ("linkFileNotFound", "找不到文件：{path}"),
+    ("linkUnresolved", "无法在当前工作区里解析 {path}"),
     ("loadErrorSubtitle", "无法读取记录"),
     ("loadErrorTitle", "无法加载对话"),
     ("loadOlderFailed", "没能加载更早的消息。"),
@@ -581,6 +583,8 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("jumpToLatest", "Jump to latest"),
     ("jumpToUserMessageTip", "Jump to: {preview}"),
     ("keepPlanning", "Keep planning"),
+    ("linkFileNotFound", "File not found: {path}"),
+    ("linkUnresolved", "Couldn't resolve {path} in this workspace"),
     ("loadErrorSubtitle", "The transcript could not be read."),
     ("loadErrorTitle", "Could not load conversation"),
     ("loadOlderFailed", "Couldn't load earlier messages."),

@@ -324,6 +324,8 @@ pub(super) enum WorkLogEntry {
     Thinking {
         id: String,
         text: String,
+        /// 定稿后把已核实存在的文件路径改写成链接的版本（R3#36：推理正文同样识别）；没有可改的为 `None`。
+        linked: Option<String>,
         estimated_tokens: Option<u64>,
         duration_ms: Option<u64>,
         finished: bool,
@@ -573,13 +575,14 @@ pub(super) fn project_rows_with_options(
                     )
                 });
                 let is_active = is_last_turn && turn_in_progress && (at_tail || seg_running);
-                if let Some(row) = build_work_log_row(
+                if let Some(mut row) = build_work_log_row(
                     turn.seq,
                     seg_idx,
                     is_active,
                     seg_items,
                     emitted_agent_in_turn,
                 ) {
+                    link_finished_reasoning(&mut row, opts.verified_file_paths);
                     rows.push(row);
                     emitted_agent_in_turn = true;
                     // 只有停在末尾的进行中摘要才顶替底部活动行；后面已经在出正文时活动行照常
@@ -801,6 +804,30 @@ pub(super) fn project_rows_with_options(
     }
 
     rows
+}
+
+/// 定稿的推理正文里已核实存在的文件路径改写成链接（存进 `linked`，查找仍按原文）。
+fn link_finished_reasoning(row: &mut TimelineRow, verified: &HashMap<String, String>) {
+    if verified.is_empty() {
+        return;
+    }
+    let TimelineRow::WorkLog { entries, .. } = row else {
+        return;
+    };
+    for entry in entries {
+        if let WorkLogEntry::Thinking {
+            text,
+            linked,
+            finished: true,
+            ..
+        } = entry
+        {
+            let out = linkify_verified_file_paths(text, verified);
+            if out != *text {
+                *linked = Some(out);
+            }
+        }
+    }
 }
 
 /// 时间线行在 NEW 判定里的样子（orca 只给有日志位置的正文行标：活动行、加载条、各种分隔线不算）。
@@ -1091,6 +1118,7 @@ fn build_work_log_row(
             } => entries.push(WorkLogEntry::Thinking {
                 id: id.clone(),
                 text: text.clone(),
+                linked: None,
                 estimated_tokens: *estimated_tokens,
                 duration_ms: *duration_ms,
                 finished: *finished,
@@ -1332,6 +1360,8 @@ pub(super) struct RowEnv<'a> {
     pub chat_busy: bool,
     /// 正在分叉的回合（Fork 钮转圈，其余 Fork 钮暂时不可点）。
     pub fork_pending: Option<u64>,
+    /// 消息里链接点击的上下文（相对路径基准、toast 归属）。
+    pub link_ctx: &'a std::sync::Arc<super::message_rows::MessageLinkCtx>,
 }
 
 /// 渲染单行扁平时间线条目（适配 `MessageScroller` 回调签名）。
@@ -1564,6 +1594,7 @@ pub(super) fn render_row(
             expanded,
             copied_msg_id,
             diff_cache,
+            env.link_ctx,
             view,
         ),
 
@@ -2263,6 +2294,7 @@ fn render_work_log(
     expanded: &HashSet<String>,
     copied_msg_id: Option<&str>,
     diff_cache: &HashMap<String, (Entity<DiffState>, usize)>,
+    link_ctx: &std::sync::Arc<super::message_rows::MessageLinkCtx>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
     let faint = tokens.text_subtle;
@@ -2281,6 +2313,7 @@ fn render_work_log(
                     expanded,
                     copied_msg_id,
                     diff_cache,
+                    link_ctx,
                     view.clone(),
                 )
             })
@@ -2775,6 +2808,7 @@ fn render_work_log_entry(
     expanded: &HashSet<String>,
     copied_msg_id: Option<&str>,
     diff_cache: &HashMap<String, (Entity<DiffState>, usize)>,
+    link_ctx: &std::sync::Arc<super::message_rows::MessageLinkCtx>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
     let entry_id = entry.id().to_string();
@@ -2785,12 +2819,13 @@ fn render_work_log_entry(
         // orca `NativeChatReasoningRow`：不显示 token 估算，`›` 悬停 / 展开时才出，正文是弱色 Markdown
         WorkLogEntry::Thinking {
             text,
+            linked,
             duration_ms,
             finished,
             ..
         } => render_reasoning_entry(
             &entry_id,
-            text,
+            linked.as_deref().unwrap_or(text),
             *duration_ms,
             *finished,
             row_ix,
@@ -2798,6 +2833,7 @@ fn render_work_log_entry(
             tokens,
             typo,
             is_detail_open,
+            link_ctx,
             view,
         ),
 

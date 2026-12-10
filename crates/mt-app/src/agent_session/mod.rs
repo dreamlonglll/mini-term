@@ -351,6 +351,8 @@ pub struct AgentSessionView {
     new_divider_arriving: bool,
     verified_file_paths: HashMap<String, String>,
     checked_file_paths: HashSet<String>,
+    /// 上次清「路径不存在」记录时最后一个已结束回合的 seq（回合结束后重查一遍，R3#36）。
+    path_recheck_seq: u64,
     rewind_dialog: Option<RewindHereDialog>,
     /// 正在「Fork from this response」的回合（后台复制会话期间 Fork 钮转圈，别的 Fork 钮不可点）。
     fork_pending: Option<u64>,
@@ -641,6 +643,7 @@ impl AgentSessionView {
             new_divider_arriving: false,
             verified_file_paths: HashMap::new(),
             checked_file_paths: HashSet::new(),
+            path_recheck_seq: 0,
             rewind_dialog: None,
             fork_pending: None,
             fork_source_missing: None,
@@ -1174,21 +1177,39 @@ impl AgentSessionView {
         }
     }
 
-    /// §5.2：从时间线助手正文中提取尚未检查过的候选文件路径，在后台线程批量 stat 并缓存存在项。
+    /// §5.2 / R3#36：从助手正文与推理正文里提取没检查过的候选路径，在后台批量 stat，存在的
+    /// 文件与目录记下来。每个回合结束时清掉「不存在」的记录重查一遍：本回合新建的文件也会变成链接。
     fn schedule_file_path_verification(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
+        let settled_seq = state
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.status != TurnStatus::InProgress)
+            .map_or(0, |t| t.seq);
+        if settled_seq > self.path_recheck_seq {
+            self.path_recheck_seq = settled_seq;
+            let verified = &self.verified_file_paths;
+            self.checked_file_paths.retain(|c| verified.contains_key(c));
+        }
         let mut to_check: Vec<String> = Vec::new();
         for turn in &state.turns {
             for item in &turn.items {
-                if let TimelineItem::AssistantText {
-                    markdown,
-                    finished: true,
-                    ..
-                } = item
-                {
-                    for cand in extract_candidate_file_paths(markdown) {
-                        if self.checked_file_paths.insert(cand.clone()) {
-                            to_check.push(cand);
-                        }
+                let text = match item {
+                    TimelineItem::AssistantText {
+                        markdown,
+                        finished: true,
+                        ..
+                    } => markdown,
+                    TimelineItem::Thinking {
+                        text,
+                        finished: true,
+                        ..
+                    } => text,
+                    _ => continue,
+                };
+                for cand in extract_candidate_file_paths(text) {
+                    if self.checked_file_paths.insert(cand.clone()) {
+                        to_check.push(cand);
                     }
                 }
             }
@@ -1206,7 +1227,7 @@ impl AgentSessionView {
                 } else {
                     cwd.join(p)
                 };
-                if abs.is_file() {
+                if abs.is_file() || abs.is_dir() {
                     verified.push((cand, abs.to_string_lossy().replace('\\', "/")));
                 }
             }
@@ -5563,6 +5584,11 @@ impl Render for AgentSessionView {
         let message_styles = message_rows::MessageStyles::new(tokens, typo);
         let landing_key = self.landing_row_key.clone();
         let fork_pending = self.fork_pending;
+        let link_ctx = Arc::new(message_rows::MessageLinkCtx {
+            cwd: state.cwd.clone(),
+            project_id: state.project_id.clone(),
+            title: state.title.clone(),
+        });
         let chat_busy = matches!(
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
@@ -5652,6 +5678,7 @@ impl Render for AgentSessionView {
                     landing_key: landing_key.as_deref(),
                     chat_busy,
                     fork_pending,
+                    link_ctx: &link_ctx,
                 };
                 div()
                     .w_full()

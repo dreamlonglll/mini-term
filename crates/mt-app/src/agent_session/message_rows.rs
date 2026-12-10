@@ -30,7 +30,7 @@ use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, CompactionSizes, MessageAttachment,
     MessageTimeLabel, NoticeAction, NoticeKind, NoticeLevel, ReplyQuote, TurnStatus,
     USER_MESSAGE_COLLAPSED_HEIGHT_PX, classify_message_time, clipboard_line_endings,
-    decode_mt_file_link, format_message_time_full, format_token_count_short, format_turn_elapsed,
+    MessageLinkTarget, classify_message_link, format_message_time_full, format_token_count_short, format_turn_elapsed,
     month_short_en, reply_quote_first_line, should_collapse_user_message,
 };
 use mt_ui::tooltip::TooltipExt as _;
@@ -185,12 +185,74 @@ pub(super) fn stream_motion() -> gpui_base::TextViewMotion {
 }
 
 /// 正文里的链接：`mt-file:` 打开工作区文件，http(s) 走系统浏览器，其余不动。
-pub(super) fn open_message_link(href: &SharedString, window: &mut Window, cx: &mut App) {
-    if let Some(local_path) = decode_mt_file_link(href.as_ref()) {
-        let store = crate::store::AppStore::global(cx);
-        crate::workbench_area::open_active_file(store, PathBuf::from(local_path), None, window, cx);
-    } else if href.starts_with("http://") || href.starts_with("https://") {
-        cx.open_url(href.as_ref());
+/// 会话消息里链接点击要用的上下文（相对路径的基准、失败 toast 挂在哪个项目下）。
+/// `TextView::on_link_click` 要求 `Send + Sync`，所以只放纯数据。
+#[derive(Clone, Debug, Default)]
+pub(super) struct MessageLinkCtx {
+    pub cwd: PathBuf,
+    pub project_id: String,
+    pub title: String,
+}
+
+/// 消息里的链接被点（R3#36 / #37）：网址交给浏览器；文件跳到对应行列，Shift+点击用系统
+/// 默认程序打开；目录在文件树里定位（不在项目里就交给文件管理器）；不存在 / 解析不了时 toast。
+pub(super) fn open_message_link(
+    href: &SharedString,
+    ev: &gpui::ClickEvent,
+    ctx: &MessageLinkCtx,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let toast = |msg: String, cx: &mut App| {
+        crate::toast::push_message(
+            crate::notify::ToastKind::Info,
+            ctx.project_id.clone(),
+            ctx.title.clone(),
+            msg,
+            cx,
+        );
+    };
+    match classify_message_link(href.as_ref(), &ctx.cwd) {
+        MessageLinkTarget::Web(url) => cx.open_url(&url),
+        MessageLinkTarget::Ignore => {}
+        MessageLinkTarget::File { path, line, .. } => {
+            if path.as_os_str().is_empty() {
+                toast(tr!("agentSession", "linkUnresolved", path = href.to_string()), cx);
+                return;
+            }
+            if !path.exists() {
+                toast(
+                    tr!("agentSession", "linkFileNotFound", path = path.display().to_string()),
+                    cx,
+                );
+                return;
+            }
+            if ev.modifiers().shift {
+                crate::fs_ops::open_external(crate::fs_ops::ExternalOpen::DefaultApp, path, cx);
+                return;
+            }
+            if path.is_dir() {
+                let store = crate::store::AppStore::global(cx);
+                let in_project = store
+                    .read(cx)
+                    .project(&ctx.project_id)
+                    .is_some_and(|p| path.starts_with(&p.path));
+                if in_project {
+                    crate::file_tree::reveal_in_tree(&ctx.project_id, path, cx);
+                } else {
+                    crate::fs_ops::open_external(crate::fs_ops::ExternalOpen::DefaultApp, path, cx);
+                }
+                return;
+            }
+            let store = crate::store::AppStore::global(cx);
+            crate::workbench_area::open_active_file(
+                store,
+                path,
+                line.map(crate::file_viewer::LineTarget::line),
+                window,
+                cx,
+            );
+        }
     }
 }
 
@@ -368,7 +430,10 @@ pub(super) fn render_assistant_message(
             tokens,
             Some(group.clone()),
         ))
-        .on_link_click(|href, _ev, window, cx| open_message_link(href, window, cx));
+        .on_link_click({
+            let link_ctx = env.link_ctx.clone();
+            move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+        });
 
     let menu_target = MessageMenuTarget {
         author: "assistant",
@@ -754,7 +819,10 @@ pub(super) fn render_user_bubble(
                     )
                     .style(env.md.user.clone())
                     .selectable(true)
-                    .on_link_click(|href, _ev, window, cx| open_message_link(href, window, cx)),
+                    .on_link_click({
+                        let link_ctx = env.link_ctx.clone();
+                        move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+                    }),
                 ),
         )
         .when(!is_expanded, |el| {
@@ -1873,6 +1941,7 @@ pub(super) fn render_reasoning_entry(
     tokens: ChatTokens,
     typo: ChatTypography,
     is_open: bool,
+    link_ctx: &std::sync::Arc<MessageLinkCtx>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
     let faint = tokens.text_subtle;
@@ -1945,7 +2014,11 @@ pub(super) fn render_reasoning_entry(
                     )
                     .style(message_markdown_style(tokens, typo, faint, true))
                     .selectable(true)
-                    .motion(stream_motion()),
+                    .motion(stream_motion())
+                    .on_link_click({
+                        let link_ctx = link_ctx.clone();
+                        move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+                    }),
                 ),
         )
     });

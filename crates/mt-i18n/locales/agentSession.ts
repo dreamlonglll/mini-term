@@ -448,6 +448,8 @@ export const agentSession = {
     forkedFromUnknown: "分叉自另一个会话",
     forkSourceGone: "源会话已经不在了。",
     slashForkDesc: "从最新一条回复分叉出新会话",
+    linkUnresolved: "无法在当前工作区里解析 {path}",
+    linkFileNotFound: "找不到文件：{path}",
   },
   en: {
     addToChat: "Add to chat",
@@ -897,5 +899,7 @@ export const agentSession = {
     forkedFromUnknown: "Forked from another chat",
     forkSourceGone: "The original chat is no longer available.",
     slashForkDesc: "Fork this chat from the latest response",
+    linkUnresolved: "Couldn't resolve {path} in this workspace",
+    linkFileNotFound: "File not found: {path}",
   },
 } as const;
