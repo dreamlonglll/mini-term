@@ -1439,7 +1439,11 @@ fn parse_acp_session_update(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            Some(SlashCommandOption { name, description })
+                            Some(SlashCommandOption {
+                                name,
+                                description,
+                                ..Default::default()
+                            })
                         })
                         .collect()
                 })

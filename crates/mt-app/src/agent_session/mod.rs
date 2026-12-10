@@ -2824,7 +2824,12 @@ impl AgentSessionView {
                             group: Some(CompletionGroup::Commands),
                             is_dir: false,
                             muted_prefix: None,
-                            label: format!("/{}", cmd.name),
+                            // 同 Claude Code 自己的菜单：`/clear (reset, new)`，敲别名搜到时看得出为什么
+                            label: if cmd.aliases.is_empty() {
+                                format!("/{}", cmd.name)
+                            } else {
+                                format!("/{} ({})", cmd.name, cmd.aliases.join(", "))
+                            },
                             description: cmd.description,
                             badge: None,
                             action: CompletionAction::InsertText(format!("/{} ", cmd.name)),

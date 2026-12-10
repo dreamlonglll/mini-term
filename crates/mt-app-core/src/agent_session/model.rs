@@ -297,6 +297,12 @@ pub struct ModelOption {
 pub struct SlashCommandOption {
     pub name: String,
     pub description: String,
+    /// CLI 自带的命令（Claude `initialize.commands[].builtin`），空查询时排在技能型命令前面。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
+    /// 同一命令的别名（Claude 报 `clear` 带 `["reset", "new"]`），补全时与主名同样可搜。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// 单个可用于 `/` 与 `$` 补全菜单的 Agent Skill 摘要（对标 t3code `ServerProviderSkill`）。

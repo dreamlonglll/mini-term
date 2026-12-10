@@ -67,6 +67,8 @@ pub enum BuiltinSlashCommand {
 }
 
 impl BuiltinSlashCommand {
+    pub const ALL: [Self; 1] = [Self::Model];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Model => "model",
@@ -323,27 +325,35 @@ pub fn skills_for_slash_menu(
     dedupe_skills_by_name(&visible)
 }
 
-/// 剔除与用户可调用 skill 同名的 Provider 原生命令（对齐 `getProviderSlashCommandsForSlashMenu`）。
+/// 剔除与用户可调用 skill 同名的 Provider 原生命令（对齐 `getProviderSlashCommandsForSlashMenu`），
+/// 并给出空查询时的展示顺序。
 ///
-/// Claude Code 会把每个 `user-invocable` skill 同时列进 `init.commands`，不剔除会导致 `/` 菜单重复两行。
+/// - Claude Code 会把每个 `user-invocable` skill 同时列进 `init.commands`，不剔除会导致 `/` 菜单重复两行；
+/// - 与客户端内置命令同名的（`/model`）也剔除，客户端那一行直接开选择器；
+/// - CLI 自带命令按名字排在前面，其余保持 CLI 上报顺序：Claude 把几十个技能型命令排在 `clear` /
+///   `compact` 之前，不重排的话只敲 `/` 时这些常用命令落在菜单截断线之外。
 pub fn slash_commands_for_slash_menu(
     commands: &[SlashCommandOption],
     skills: &[SkillOption],
 ) -> Vec<SlashCommandOption> {
-    let skill_names: HashSet<String> = skills
+    let mut hidden: HashSet<String> = skills
         .iter()
         .filter(|s| is_skill_user_invocable(s))
         .map(|s| s.name.trim().to_ascii_lowercase())
         .collect();
+    hidden.extend(BuiltinSlashCommand::ALL.iter().map(|c| c.name().to_string()));
     let mut seen_cmds = HashSet::new();
-    commands
+    let (mut builtin, rest): (Vec<_>, Vec<_>) = commands
         .iter()
         .filter(|cmd| {
             let key = cmd.name.trim().to_ascii_lowercase();
-            !key.is_empty() && !skill_names.contains(&key) && seen_cmds.insert(key)
+            !key.is_empty() && !hidden.contains(&key) && seen_cmds.insert(key)
         })
         .cloned()
-        .collect()
+        .partition(|cmd| cmd.builtin);
+    builtin.sort_by_cached_key(|cmd| cmd.name.to_ascii_lowercase());
+    builtin.extend(rest);
+    builtin
 }
 
 /// 归类技能来源（对齐 `resolveProviderSkillSourceKind`）。
@@ -618,6 +628,24 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
         SlashMenuItem::ProviderCommand(cmd) => {
             let primary = cmd.name.to_lowercase();
             let desc = cmd.description.to_lowercase();
+            // 别名与主名同档，只差 1 分：`/new` 精确命中别名时 `/clear` 排第一，
+            // 但比不过另一条主名正好叫 `new` 的命令
+            let alias_score = cmd
+                .aliases
+                .iter()
+                .filter_map(|alias| {
+                    score_query_match(QueryScoreSpec {
+                        value: &alias.to_lowercase(),
+                        query: query_lower,
+                        exact_base: 1,
+                        prefix_base: Some(3),
+                        boundary_base: Some(5),
+                        includes_base: Some(7),
+                        fuzzy_base: Some(101),
+                        boundary_markers: IDENT_BOUNDARIES,
+                    })
+                })
+                .min();
             [
                 score_query_match(QueryScoreSpec {
                     value: &primary,
@@ -629,6 +657,7 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
                     fuzzy_base: Some(100),
                     boundary_markers: IDENT_BOUNDARIES,
                 }),
+                alias_score,
                 score_query_match(QueryScoreSpec {
                     value: &desc,
                     query: query_lower,
@@ -650,8 +679,8 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
 fn slash_tie_breaker(item: &SlashMenuItem) -> (u8, String) {
     match item {
         SlashMenuItem::Builtin { command, .. } => (0, command.name().to_string()),
-        SlashMenuItem::ProviderCommand(cmd) => (1, cmd.name.to_lowercase()),
-        SlashMenuItem::Skill(skill) => (2, skill.name.to_lowercase()),
+        SlashMenuItem::ProviderCommand(cmd) => (if cmd.builtin { 1 } else { 2 }, cmd.name.to_lowercase()),
+        SlashMenuItem::Skill(skill) => (3, skill.name.to_lowercase()),
     }
 }
 
@@ -915,10 +944,12 @@ mod tests {
             SlashCommandOption {
                 name: "compact".into(),
                 description: "Compact context".into(),
+                ..Default::default()
             },
             SlashCommandOption {
                 name: "code-review".into(),
                 description: "Duplicate from Claude init".into(),
+                ..Default::default()
             },
         ];
         let mut hidden = skill("internal", "Hidden skill", "project");
@@ -945,6 +976,7 @@ mod tests {
             SlashMenuItem::ProviderCommand(SlashCommandOption {
                 name: "compact".into(),
                 description: "Compact context".into(),
+                ..Default::default()
             }),
             SlashMenuItem::Skill(skill("mini-term-release", "Release workflow", "project")),
             SlashMenuItem::Skill(skill("code-review", "Review code changes", "user")),
@@ -981,6 +1013,57 @@ mod tests {
             SlashMenuItem::Skill(s) => assert_eq!(s.name, "mini-term-release"),
             other => panic!("expected skill, got {other:?}"),
         }
+    }
+
+    fn cmd(name: &str, builtin: bool, aliases: &[&str]) -> SlashCommandOption {
+        SlashCommandOption {
+            name: name.into(),
+            description: format!("{name} command"),
+            builtin,
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn cli_builtins_lead_the_empty_query_menu_and_client_model_wins() {
+        // Claude `initialize.commands` 的实测顺序：技能型命令在前，CLI 自带命令在后
+        let cmds = vec![
+            cmd("caveman:caveman", false, &[]),
+            cmd("tdd", false, &[]),
+            cmd("simplify", true, &[]),
+            cmd("compact", true, &[]),
+            cmd("clear", true, &["reset", "new"]),
+            cmd("model", true, &[]),
+        ];
+        let names: Vec<String> = slash_commands_for_slash_menu(&cmds, &[])
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        // 自带命令按名字在前、`model` 让给客户端那一行，技能型命令保持 CLI 顺序在后
+        assert_eq!(names, ["clear", "compact", "simplify", "caveman:caveman", "tdd"]);
+    }
+
+    #[test]
+    fn slash_search_matches_command_aliases() {
+        let items: Vec<SlashMenuItem> = [
+            cmd("clear", true, &["reset", "new"]),
+            cmd("usage", true, &["cost", "stats"]),
+            cmd("newsletter", false, &[]),
+        ]
+        .into_iter()
+        .map(SlashMenuItem::ProviderCommand)
+        .collect();
+
+        let first = |q: &str| match &search_slash_menu_items(items.clone(), q)[0] {
+            SlashMenuItem::ProviderCommand(c) => c.name.clone(),
+            other => panic!("expected command, got {other:?}"),
+        };
+        // `/new` 精确命中 clear 的别名，排在仅前缀命中的 newsletter 前面
+        assert_eq!(first("new"), "clear");
+        assert_eq!(first("/reset"), "clear");
+        assert_eq!(first("cost"), "usage");
+        // 主名精确命中压过别名
+        assert_eq!(first("newsletter"), "newsletter");
     }
 
     #[test]

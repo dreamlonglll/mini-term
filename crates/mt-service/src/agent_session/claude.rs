@@ -1244,12 +1244,36 @@ fn parse_claude_commands(init: &Value) -> Vec<SlashCommandOption> {
                 .and_then(Value::as_str)
                 .or_else(|| c.as_str())?
                 .to_string();
+            // `__` 开头的是 CLI 内部用的（如 `__remote-workflow`），不给用户看
+            if name.starts_with("__") {
+                return None;
+            }
+            // 捆绑技能的 `description` 是整段技能说明，`menuDescription` 才是给菜单的短句
             let description = c
-                .get("description")
+                .get("menuDescription")
+                .or_else(|| c.get("description"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            Some(SlashCommandOption { name, description })
+            let builtin = c.get("builtin").and_then(Value::as_bool).unwrap_or(false);
+            let aliases = c
+                .get("aliases")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(SlashCommandOption {
+                name,
+                description,
+                builtin,
+                aliases,
+            })
         })
         .collect()
 }
@@ -1562,6 +1586,23 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_claude_commands_keeps_builtin_aliases_and_menu_description() {
+        // 形状取自 claude.exe 2.1.340 的 `initialize.commands`
+        let init = json!({ "commands": [
+            { "name": "tdd", "description": "Test-driven development. (user)", "argumentHint": "", "descriptionEnding": " (user)" },
+            { "name": "clear", "description": "Start a new session with empty context", "argumentHint": "[name]", "aliases": ["reset", "new"], "builtin": true },
+            { "name": "design-sync", "description": "Long bundled skill text", "menuDescription": "Sync your design system", "builtin": true },
+            { "name": "__remote-workflow", "description": "internal", "builtin": true }
+        ] });
+        let cmds = parse_claude_commands(&init);
+        assert_eq!(cmds.len(), 3, "`__` 开头的内部命令不进菜单");
+        assert!(!cmds[0].builtin && cmds[0].aliases.is_empty());
+        assert!(cmds[1].builtin);
+        assert_eq!(cmds[1].aliases, ["reset", "new"]);
+        assert_eq!(cmds[2].description, "Sync your design system");
+    }
 
     #[test]
     fn resume_args_truncating_resume_always_forks() {

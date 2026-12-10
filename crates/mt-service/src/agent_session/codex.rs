@@ -686,6 +686,8 @@ fn default_codex_slash_commands() -> Vec<SlashCommandOption> {
     vec![SlashCommandOption {
         name: "compact".into(),
         description: "Compact conversation context".into(),
+        builtin: true,
+        ..Default::default()
     }]
 }
 
