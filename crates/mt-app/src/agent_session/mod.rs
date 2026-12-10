@@ -264,7 +264,12 @@ pub struct AgentSessionView {
     /// 正在编辑的排队消息：稳定 id + 开始编辑时它的内容（保存时比较后写入）。编辑期间
     /// 管理器给这条挂着编辑租约，它不会被自动发出。
     pub(super) editing_queued: Option<(u64, ComposerSubmission)>,
-    saved_draft_before_queue_edit: Option<(InputContent, Vec<MessageAttachment>, Option<ReplyQuote>)>,
+    /// 排队卡里原地编辑那一行的输入框（orca `NativeChatQueuedMessageComposer`），与主输入框互不干扰。
+    pub(super) queue_edit_input: Entity<TextareaState>,
+    /// 原地编辑保存不了的原因（右对齐一行，如「Commands can't be saved in a queued message.」）。
+    pub(super) queue_edit_error: Option<&'static str>,
+    /// 排队卡「+N more」展开了全部行。
+    pub(super) queue_show_all: bool,
     pub(super) model_popover_open: bool,
     pub(super) model_search_input: Entity<InputState>,
     /// Effort 分档滑块自己的焦点：点一下滑块即聚焦，之后方向键 / Home / End / PageUp / PageDown
@@ -341,6 +346,14 @@ impl AgentSessionView {
                 let content = build_input_content_from_draft(&draft.text, &draft.tokens);
                 st.set_value(content, window, cx);
             }
+            st
+        });
+        let queue_edit_input = cx.new(|cx| {
+            let mut st = TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder(t("agentSession", "composerPlaceholderEdit"));
+            // Enter 保存、Shift+Enter 换行（orca 排队编辑框与主输入框同一套键）
+            st.set_submit_on_enter(true, cx);
             st
         });
         let model_search_input = cx.new(|cx| {
@@ -443,6 +456,20 @@ impl AgentSessionView {
                 }
             }),
         );
+        subs.push(cx.subscribe_in(
+            &queue_edit_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.save_edit_queued(window, cx),
+                InputEvent::Change => {
+                    if this.queue_edit_error.take().is_some() {
+                        cx.notify();
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
         subs.push(
             cx.subscribe_in(
                 &model_search_input,
@@ -508,7 +535,9 @@ impl AgentSessionView {
             card_was_shown: false,
             left_while_following: true,
             editing_queued: None,
-            saved_draft_before_queue_edit: None,
+            queue_edit_input,
+            queue_edit_error: None,
+            queue_show_all: false,
             model_popover_open: false,
             model_search_input,
             effort_slider_focus: cx.focus_handle().tab_stop(true),
@@ -1294,7 +1323,7 @@ impl AgentSessionView {
                     Ok(res) => {
                         // 回到此处清空了排队区（含编辑租约）：输入框换成回填内容，编辑态一并结束
                         this.editing_queued = None;
-                        this.saved_draft_before_queue_edit = None;
+                        this.queue_edit_error = None;
                         this.attachments = res.restored_attachments;
                         this.reply_quote = res.restored_reply_to;
                         this.new_divider_after_key = None;
@@ -1821,11 +1850,6 @@ impl AgentSessionView {
                 return;
             }
         }
-        // 正在编辑排队消息时按 Enter 直接保存修改
-        if self.editing_queued.is_some() && !shift {
-            self.save_edit_queued(window, cx);
-            return;
-        }
         let Some(state) = self.snapshot(cx) else {
             return;
         };
@@ -1866,10 +1890,6 @@ impl AgentSessionView {
 
     /// 主 32px 发送圆钮点击入口。
     pub(super) fn submit_composer_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_queued.is_some() {
-            self.save_edit_queued(window, cx);
-            return;
-        }
         let Some(state) = self.snapshot(cx) else {
             return;
         };
@@ -2005,9 +2025,8 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 开始编辑一条排队消息（按稳定 id）。管理器给它挂编辑租约：编辑期间回合收尾也不会自动
-    /// 发出它（orca 排队编辑口径）。编辑不清回复引用：输入框带上这条自己的引用，用户原草稿的
-    /// 引用随草稿一起暂存、编辑结束后还原。
+    /// 开始在排队卡里原地编辑一条排队消息（按稳定 id，orca `NativeChatQueuedMessageComposer`）。
+    /// 管理器给它挂编辑租约：编辑期间回合收尾也不会自动发出它。主输入框与它的草稿不受影响。
     pub(super) fn begin_edit_queued(
         &mut self,
         queue_id: u64,
@@ -2017,7 +2036,7 @@ impl AgentSessionView {
         let mgr = self.store.read(cx).agent_manager();
         if let Some(prev) = self.editing_queued.as_ref().map(|(id, _)| *id) {
             if prev == queue_id {
-                self.focus_composer(window, cx);
+                self.focus_queue_edit(window, cx);
                 return;
             }
             // 一次只编辑一条：换一条编辑时放开上一条的租约（上一条的改动不保存，同取消）
@@ -2025,69 +2044,61 @@ impl AgentSessionView {
             mgr.cancel_edit_queued_prompt(&self.id, prev);
         }
         let QueuedEditStart::Held(sub) = mgr.begin_edit_queued_prompt(&self.id, queue_id) else {
-            // 这条已经发走 / 删掉了；若刚放下了另一条的编辑，把用户原草稿还原
-            if self.saved_draft_before_queue_edit.is_some() {
-                self.restore_draft_after_queue_edit(window, cx);
-            }
+            // 这条已经发走 / 删掉了
             self.refresh_rows_now(cx);
             return;
         };
-        if self.saved_draft_before_queue_edit.is_none() {
-            let saved_content = self.composer_input.read(cx).content();
-            let saved_atts = self.attachments.clone();
-            let saved_quote = self.reply_quote.clone();
-            self.saved_draft_before_queue_edit = Some((saved_content, saved_atts, saved_quote));
-        }
-        self.attachments = sub.attachments.clone();
-        self.reply_quote = sub.reply_to.clone();
-        self.suppress_history_exit = true;
-        self.composer_input.update(cx, |inp, cx| {
+        self.queue_edit_error = None;
+        self.queue_edit_input.update(cx, |inp, cx| {
             let len = sub.text.len();
             inp.set_value(sub.text.clone(), window, cx);
             inp.set_selected_range(len..len, cx);
         });
-        self.suppress_history_exit = false;
         self.editing_queued = Some((queue_id, sub));
-        self.focus_composer(window, cx);
+        self.focus_queue_edit(window, cx);
         self.refresh_rows_now(cx);
         cx.notify();
     }
 
-    /// 保存排队消息的编辑：比较后写入。编辑期间这条被发走 / 删掉 / 改过时不写，
-    /// 把编辑内容并回输入框并提示（orca `editGone` / `editChanged`）。
+    fn focus_queue_edit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue_edit_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
+    /// 保存原地编辑：比较后写入。编辑期间这条被发走 / 删掉 / 改过时不写，把编辑内容接到主输入框
+    /// 草稿后面并提示（orca `editGone` / `editChanged`）；命令不能存进队列（只提示、不退出编辑）。
     pub(super) fn save_edit_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_queued.is_none() || self.block_send_for_missing_images(cx) {
-            return;
-        }
-        let Some((queue_id, expected)) = self.editing_queued.take() else {
+        let Some((queue_id, expected)) = self.editing_queued.clone() else {
             return;
         };
-        let draft = self.collect_current_draft(cx);
-        let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
-        let (text, attachments) = serialize_composer_submission(
-            &draft.text,
-            &draft.tokens,
-            &draft.attachments,
-            &cwd,
-        );
+        let text = self.queue_edit_input.read(cx).value().trim().to_string();
+        if text.starts_with('/') {
+            self.queue_edit_error = Some(t("agentSession", "queueEditCommand"));
+            cx.notify();
+            return;
+        }
+        self.editing_queued = None;
+        self.queue_edit_error = None;
         let mgr = self.store.read(cx).agent_manager();
         let outcome = mgr.save_edit_queued_prompt(
             &self.id,
             queue_id,
             &expected,
             ComposerSubmission {
-                text,
-                attachments,
+                text: text.clone(),
+                attachments: expected.attachments.clone(),
                 steer: false,
-                reply_to: self.reply_quote.clone(),
+                reply_to: expected.reply_to.clone(),
             },
         );
         match outcome {
             QueuedEditOutcome::Saved | QueuedEditOutcome::Removed => {
-                self.restore_draft_after_queue_edit(window, cx);
+                self.focus_composer(window, cx);
             }
             QueuedEditOutcome::Changed | QueuedEditOutcome::Gone => {
-                self.return_queue_edit_to_composer(window, cx);
+                self.return_queue_edit_to_composer(&text, &expected, window, cx);
                 let key = if outcome == QueuedEditOutcome::Gone {
                     "queuedEditGone"
                 } else {
@@ -2096,6 +2107,7 @@ impl AgentSessionView {
                 self.toast(ToastKind::Info, t("agentSession", key).to_string(), cx);
             }
         }
+        self.clear_queue_edit_input(window, cx);
         self.refresh_rows_now(cx);
     }
 
@@ -2103,47 +2115,39 @@ impl AgentSessionView {
         if let Some((queue_id, _)) = self.editing_queued.take() {
             let mgr = self.store.read(cx).agent_manager();
             mgr.cancel_edit_queued_prompt(&self.id, queue_id);
-            self.restore_draft_after_queue_edit(window, cx);
+            self.queue_edit_error = None;
+            self.clear_queue_edit_input(window, cx);
+            self.focus_composer(window, cx);
             self.refresh_rows_now(cx);
             cx.notify();
         }
     }
 
-    fn restore_draft_after_queue_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (content, atts, quote) = self
-            .saved_draft_before_queue_edit
-            .take()
-            .unwrap_or_else(|| (InputContent::new(""), Vec::new(), None));
-        self.attachments = atts;
-        self.reply_quote = quote;
-        self.suppress_history_exit = true;
-        self.composer_input.update(cx, |inp, cx| {
-            inp.set_value(content, window, cx);
+    fn clear_queue_edit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue_edit_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
         });
-        self.suppress_history_exit = false;
     }
 
-    /// 编辑没能写回（那条已发走 / 删除 / 被改过）：用户原草稿还原，编辑内容接在后面，
-    /// 附件与引用一并保留——什么都不丢。
-    fn return_queue_edit_to_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let edit = self.collect_current_draft(cx);
-        let edit_atts = std::mem::take(&mut self.attachments);
-        let edit_quote = self.reply_quote.take();
-        let (saved, saved_atts, saved_quote) = self
-            .saved_draft_before_queue_edit
-            .take()
-            .unwrap_or_else(|| (InputContent::new(""), Vec::new(), None));
-        let saved_tokens = draft_tokens_of(&saved);
-        let (text, tokens) =
-            append_draft_text(saved.text(), &saved_tokens, &edit.text, &edit.tokens);
-        let mut attachments = saved_atts;
-        for att in edit_atts {
-            if !attachments.contains(&att) {
-                attachments.push(att);
+    /// 编辑没能写回（那条已发走 / 删除 / 被改过）：编辑内容接在主输入框草稿后面，这条原有的
+    /// 附件并进附件区，回复引用在草稿没有引用时带上——什么都不丢。
+    fn return_queue_edit_to_composer(
+        &mut self,
+        edit_text: &str,
+        original: &ComposerSubmission,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.collect_current_draft(cx);
+        let (text, tokens) = append_draft_text(&current.text, &current.tokens, edit_text, &[]);
+        for att in &original.attachments {
+            if !self.attachments.contains(att) {
+                self.attachments.push(att.clone());
             }
         }
-        self.attachments = attachments;
-        self.reply_quote = saved_quote.or(edit_quote);
+        if self.reply_quote.is_none() {
+            self.reply_quote = original.reply_to.clone();
+        }
         let content = build_input_content_from_draft(&text, &tokens);
         self.suppress_history_exit = true;
         self.composer_input.update(cx, |inp, cx| {
@@ -2153,23 +2157,36 @@ impl AgentSessionView {
         });
         self.suppress_history_exit = false;
         self.schedule_draft_save(cx);
+        self.focus_composer(window, cx);
     }
 
-    /// 手柄 ↑ / ↓：按 id 把这条上移 / 下移一位。
-    pub(super) fn move_queued(&mut self, queue_id: u64, delta: isize, cx: &mut Context<Self>) {
-        let Some(from) = self
-            .manager
-            .snapshot(&self.id)
-            .and_then(|st| st.queued_index(queue_id))
-        else {
+    /// 拖拽重排落下：把拖的那条挪到落点行的位置（往下拖落在它之后、往上拖落在它之前）。
+    pub(super) fn drop_queued(
+        &mut self,
+        drag: &composer::QueuedDrag,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !drag.is_for(&self.id) {
             return;
-        };
-        let Some(to) = from.checked_add_signed(delta) else {
-            return;
-        };
+        }
         let mgr = self.store.read(cx).agent_manager();
-        mgr.reorder_queued_prompt(&self.id, queue_id, to);
+        mgr.reorder_queued_prompt(&self.id, drag.queue_id(), to);
         self.refresh_rows_now(cx);
+    }
+
+    /// 「Send all」：整队合成一条发出（发不了时管理器什么都不动）。
+    pub(super) fn send_all_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mgr = self.store.read(cx).agent_manager();
+        let route = mgr.send_all_queued(&self.id);
+        self.refresh_rows_now(cx);
+        self.follow_own_send(route, cx);
+        self.focus_composer(window, cx);
+    }
+
+    /// 面板高度（dock 测量量到的上一帧值；排队卡按它决定显示几行）。
+    pub(super) fn dock_pane_height(&self) -> f32 {
+        self.dock_probe.get().pane_height
     }
 
     pub(super) fn send_queued_now(
@@ -2178,10 +2195,11 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 立即发送正在编辑的那条：先放下编辑（输入框还原成原草稿），发的是队列里那份
+        // 立即发送正在编辑的那条：放下编辑，发的是队列里那份
         if self.editing_queued.as_ref().is_some_and(|(id, _)| *id == queue_id) {
             self.editing_queued = None;
-            self.restore_draft_after_queue_edit(window, cx);
+            self.queue_edit_error = None;
+            self.clear_queue_edit_input(window, cx);
         }
         let mgr = self.store.read(cx).agent_manager();
         let route = mgr.send_queued_now(&self.id, queue_id);
@@ -2191,7 +2209,8 @@ impl AgentSessionView {
 
     pub(super) fn clear_queued_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_queued.take().is_some() {
-            self.restore_draft_after_queue_edit(window, cx);
+            self.queue_edit_error = None;
+            self.clear_queue_edit_input(window, cx);
         }
         let mgr = self.store.read(cx).agent_manager();
         mgr.clear_queued_prompts(&self.id);
@@ -2205,10 +2224,13 @@ impl AgentSessionView {
         self.follow_own_send(route, cx);
     }
 
+    /// 删除一条排队消息。正在原地编辑的那一行没有删除钮（换成了 Save / Cancel），不会把
+    /// 编辑内容悄悄丢掉（B0 E2E「编辑时点 × 静默丢编辑」）。
     pub(super) fn remove_queued(&mut self, queue_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_queued.as_ref().is_some_and(|(id, _)| *id == queue_id) {
             self.editing_queued = None;
-            self.restore_draft_after_queue_edit(window, cx);
+            self.queue_edit_error = None;
+            self.clear_queue_edit_input(window, cx);
         }
         let mgr = self.store.read(cx).agent_manager();
         mgr.remove_queued_prompt(&self.id, queue_id);
@@ -4785,16 +4807,12 @@ impl Render for AgentSessionView {
         };
 
         // 占位文案（orca `nativeChatComposerPlaceholder`）：运行中不变；停止中发出的消息排进
-        // 队列，写「停止后排队」；在输入框里编辑排队消息时写「Edit message」
-        let desired_placeholder = if self.editing_queued.is_some() {
-            t("agentSession", "composerPlaceholderEdit")
-        } else {
-            match composer_placeholder(state.status) {
-                ComposerPlaceholder::QueueAfterStop => {
-                    t("agentSession", "composerPlaceholderQueueAfterStop")
-                }
-                ComposerPlaceholder::Default => t("agentSession", "composerPlaceholder"),
+        // 队列，写「停止后排队」（排队消息的原地编辑框自带「Edit message」）
+        let desired_placeholder = match composer_placeholder(state.status) {
+            ComposerPlaceholder::QueueAfterStop => {
+                t("agentSession", "composerPlaceholderQueueAfterStop")
             }
+            ComposerPlaceholder::Default => t("agentSession", "composerPlaceholder"),
         };
         if self.last_placeholder_text != desired_placeholder {
             self.last_placeholder_text = desired_placeholder.to_string();
@@ -7364,6 +7382,91 @@ mod tests {
     /// M4 验收（二）：
     /// 1. 上下文环（D7 用量分级色 + 150ms 悬停浮卡）、合并模型·effort 弹窗、权限模式弹窗与极窄屏溢出菜单渲染零 panic；
     /// 2. 排队卡编辑 / 重排 / 失败暂停与恢复全流程；
+    /// B4：按住 Ctrl 满 150ms 主圆钮改形（不满不改、松开还原）；不支持插话的 agent（Claude）运行中
+    /// Ctrl+Enter = 打断并发送：消息挪到队首、记下「打断后发它」、会话进入停止中。
+    #[gpui::test]
+    fn b4_按住ctrl改形与不支持插话时打断并发送(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{AgentDriverKind, DriverEvent};
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "第一问".into(),
+                    ..ComposerSubmission::default()
+                }),
+                now_ms: 1000,
+            }],
+        );
+        let ctrl = gpui::ModifiersChangedEvent {
+            modifiers: gpui::Modifiers::control(),
+            capslock: Default::default(),
+        };
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.focus_composer(window, cx);
+                v.composer_input
+                    .update(cx, |inp, cx| inp.set_value("插一句", window, cx));
+                v.on_composer_modifiers_changed(&ctrl, cx);
+                assert!(!v.steer_chord_held, "不满 150ms 不改形");
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(view.read(cx).steer_chord_held);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("agent-steer-preview-btn").is_some(),
+            "按住 Ctrl 满 150ms 主圆钮改形"
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                // 加按 Shift：还原
+                let shift = gpui::ModifiersChangedEvent {
+                    modifiers: gpui::Modifiers::control_shift(),
+                    capslock: Default::default(),
+                };
+                v.on_composer_modifiers_changed(&shift, cx);
+                assert!(!v.steer_chord_held);
+                // 默认「运行中 Enter 排队」：Ctrl+Enter = 插话；Claude 不支持插话 → 打断并发送
+                v.handle_composer_enter_action(true, false, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let snap = mgr.snapshot(&created.id).unwrap();
+        assert_eq!(snap.queued_prompts.len(), 1);
+        assert_eq!(snap.queued_prompts[0].text, "插一句");
+        assert_eq!(snap.send_after_interrupt, Some(snap.queued_prompts[0].id));
+        assert_eq!(snap.status, AgentRunStatus::Stopping);
+    }
+
     /// 3. 历史消息 ↑ / ↓ 取回与 Esc 优先级关闭浮层/取消编辑。
     #[gpui::test]
     fn m4_排队卡管理_历史取回_上下文环与模型effort弹窗验收(cx: &mut gpui::TestAppContext) {
@@ -7510,8 +7613,10 @@ mod tests {
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.refresh_rows_now(cx);
-                v.move_queued(ids[1], -1, cx);
-                // 用户自己的草稿与引用：编辑排队消息期间暂存，结束后原样还原
+                // 拖拽重排：把 B 拖到 A 的位置
+                let drag = composer::QueuedDrag::for_test(&created.id, ids[1], 1);
+                v.drop_queued(&drag, 0, cx);
+                // 用户自己的草稿与引用：排队消息在卡片里原地编辑，主输入框原样不动
                 v.reply_quote = Some(ReplyQuote {
                     author: "assistant".into(),
                     excerpt: "我的引用".into(),
@@ -7520,8 +7625,14 @@ mod tests {
                 v.composer_input.update(cx, |inp, cx| inp.set_value("我的草稿", window, cx));
                 v.begin_edit_queued(ids[1], window, cx);
                 assert_eq!(v.editing_queued.as_ref().map(|(id, _)| *id), Some(ids[1]));
-                assert_eq!(v.composer_input.read(cx).value().as_ref(), "排队 B");
-                v.composer_input.update(cx, |inp, cx| {
+                assert_eq!(v.queue_edit_input.read(cx).value().as_ref(), "排队 B");
+                assert_eq!(v.composer_input.read(cx).value().as_ref(), "我的草稿");
+                // 命令不能存进队列：提示原因、编辑不退出
+                v.queue_edit_input.update(cx, |inp, cx| inp.set_value("/compact", window, cx));
+                v.save_edit_queued(window, cx);
+                assert!(v.editing_queued.is_some());
+                assert!(v.queue_edit_error.is_some());
+                v.queue_edit_input.update(cx, |inp, cx| {
                     inp.set_value("排队 B（已改）", window, cx);
                 });
                 v.save_edit_queued(window, cx);
@@ -7544,7 +7655,7 @@ mod tests {
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.begin_edit_queued(ids[1], window, cx);
-                v.composer_input.update(cx, |inp, cx| {
+                v.queue_edit_input.update(cx, |inp, cx| {
                     inp.set_value("排队 B（再改）", window, cx);
                 });
             });

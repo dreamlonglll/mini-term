@@ -83,26 +83,6 @@ pub(super) const ICON_SEARCH: &[Shape] = &[
     ),
 ];
 
-/// 铅笔编辑（Edit / Write）。
-pub(super) const ICON_EDIT: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polygon(&[
-            (u(11.2), u(2.4)),
-            (u(13.6), u(4.8)),
-            (u(5.8), u(12.6)),
-            (u(2.6), u(13.4)),
-            (u(3.4), u(10.2)),
-        ]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(9.5), u(4.1)), (u(11.9), u(6.5))]),
-    ),
-];
-
 /// 星芒（思考 / 空态 / GUI Agent 会话页签标识）。
 pub(crate) const ICON_SPARKLE: &[Shape] = &[Shape::line(
     Ink::Current,

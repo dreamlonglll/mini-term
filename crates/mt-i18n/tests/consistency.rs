@@ -396,8 +396,13 @@ use mt_i18n::{
 /// 三种旧占位与插话占位 −4，下线的「切换权限模式 / 模型与推理强度」提示、「下一条消息生效」两条、
 /// 旧 effort 标题 −5（`sentNotConfirmed` 本批加了又撤回，不计）；`modeManual` / `modeAcceptEdits` /
 /// `modeAuto` / `modePlan` / `moreControlsTip` / `noMatchingModels` / `effortUnavailableHint` 等改文案不改键（+8）。
+///
+/// 2558 → 2570：B4 排队卡对齐 orca —— 卡头状态词（`queueStatus{Queued,Paused}`、`queuePausedCount`）、
+/// Send all 与四种发不了的原因、「立即发送」三态 tooltip、删除、原地编辑「Editing message」与命令不能保存、
+/// 「+N more / Show less」、拖动重排提示（+17）；主输入框编辑横幅、上移 / 下移、文字版「立即发送」、
+/// 暂停横幅提示（−5）；`queuedCount` 改文案不改键（+12）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2558;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2570;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

@@ -42,6 +42,27 @@
   （R2#34）；排队增删改都会写一次 meta。
 - IME（R1#57）：发送入口先问 `marked_text_range`，组字中的 Enter 不发送也不选补全。
 
+### 阶段 4：排队卡全套
+
+- 卡片：rounded-lg、边框、`muted/50` 底、xs 字、`shadow-xs`，外围与输入卡同列（左右 12 / 16、上 8）。
+- 卡头 32px：展开写「Queued / Paused」，折叠写「N queued / Paused · N queued」，chevron 上 / 下；暂停时
+  Clear all（Trash）+ Resume（Play、主按钮样式）；≥2 条且未暂停时 Send all（纸飞机），发不了时置灰并在卡头下
+  写原因（运行中 / 有待处理请求 / 正在编辑 / 含斜杠命令）。`AgentThreadState::send_all_block` /
+  `take_all_queued_merged` + `AgentSessionManager::send_all_queued`（正文空行隔开、附件去重、引用取首条）。
+- 行：左 14px ListEnd，悬停换成 GripVertical 把手（`cursor_grab`、「Drag to reorder」），拖到别的行上按方向画
+  2px 主色插入线，落下按 id 重排（`QueuedDrag` 载荷只认同一会话）；正文 text-sm 单行截断、悬停 tooltip 全文；
+  有图片时 Image 图标 + 数量；编辑（Pencil）/ 删除（Trash、「Delete」）只在行悬停时出现；右侧常驻「立即发送」
+  三态：可插话 = Steer（↳、「Send now, while the agent keeps working」）、不支持插话 = Interrupt & send
+  （CircleStop、「Stop the agent's current turn and send this message now」）、空闲 = Send（纸飞机）；运行中队首
+  tooltip 带 `Ctrl+Shift+Enter`；输入框按住 Ctrl 显示「Steer queued」时队首整行高亮。
+- 原地编辑（R2#7 / R1#50）：编辑改在卡片那一行里进行——独立的 `queue_edit_input`（1–6 行、Enter 保存、
+  Shift+Enter 换行、Esc 取消），顶部 Pencil +「Editing message」，右下 Cancel（ghost）+ Save；主输入框与它的草稿
+  完全不动（去掉旧的「正在编辑排队消息 #N」横幅与草稿暂存 / 还原）；命令不能存进队列（右对齐一行原因、不退出
+  编辑）；比较后写入冲突时编辑内容接到主输入框草稿后面并提示。编辑中的那一行没有删除钮——修掉「编辑时点 ×
+  静默丢编辑」（B0 E2E 第 3 行）。
+- 行数：默认 6 行；有交互卡时 3 行；面板矮于 660px 时 1 行；多出来的「+N more / Show less」；列表最高 160px
+  （编辑时 288px）可滚动。
+
 ## 进行中
 
 （无）

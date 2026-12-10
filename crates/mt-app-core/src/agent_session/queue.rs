@@ -22,7 +22,74 @@ pub enum QueuedEditOutcome {
     Gone,
 }
 
+/// 「Send all」发不了的原因（orca `QueuedMessages` 卡头 Send all 的禁用说明）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendAllBlock {
+    /// 「Wait for the agent to finish before sending the queue.」
+    AgentBusy,
+    /// 「Answer the pending request before sending the queue.」
+    PendingRequest,
+    /// 「Finish editing the queued message before sending the queue.」
+    Editing,
+    /// 「Queued slash commands must be sent on their own.」
+    SlashCommand,
+}
+
 impl AgentThreadState {
+    /// 「Send all」此刻能不能用（队列不足两条时卡头不显示按钮，由调用方判）。
+    pub fn send_all_block(&self) -> Option<SendAllBlock> {
+        if matches!(
+            self.status,
+            AgentRunStatus::Working | AgentRunStatus::Stopping | AgentRunStatus::Connecting
+        ) {
+            return Some(SendAllBlock::AgentBusy);
+        }
+        if !self.pending_interactions.is_empty() {
+            return Some(SendAllBlock::PendingRequest);
+        }
+        if self.queue_edit_hold.is_some() {
+            return Some(SendAllBlock::Editing);
+        }
+        if self
+            .queued_prompts
+            .iter()
+            .any(|q| q.text.trim_start().starts_with('/'))
+        {
+            return Some(SendAllBlock::SlashCommand);
+        }
+        None
+    }
+
+    /// 「Send all」：把整个队列按顺序合成一条取出（正文空行隔开、附件按序去重、回复引用取第一条
+    /// 带引用的），队列清空、暂停解除。发不了或不足两条时什么都不动、返回 `None`。
+    pub fn take_all_queued_merged(&mut self) -> Option<ComposerSubmission> {
+        if self.queued_prompts.len() < 2 || self.send_all_block().is_some() {
+            return None;
+        }
+        let items = std::mem::take(&mut self.queued_prompts);
+        self.queue_paused = false;
+        self.queue_drain_blocked = false;
+        let mut merged = ComposerSubmission::default();
+        let mut texts: Vec<String> = Vec::new();
+        for item in items {
+            let sub = item.submission;
+            let text = sub.text.trim();
+            if !text.is_empty() {
+                texts.push(text.to_string());
+            }
+            for att in sub.attachments {
+                if !merged.attachments.contains(&att) {
+                    merged.attachments.push(att);
+                }
+            }
+            if merged.reply_to.is_none() {
+                merged.reply_to = sub.reply_to;
+            }
+        }
+        merged.text = texts.join("\n\n");
+        Some(merged)
+    }
+
     /// 入队一条消息，返回它的稳定 id。
     pub fn enqueue_prompt(&mut self, submission: ComposerSubmission) -> u64 {
         let id = self.next_queue_id;
@@ -182,6 +249,31 @@ mod tests {
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    /// Send all（R2#20）：运行中 / 有待处理请求 / 编辑中 / 含斜杠命令时发不了；能发时整队合成一条，
+    /// 正文空行隔开，队列清空。
+    #[test]
+    fn send_all_merges_the_whole_queue_only_when_idle() {
+        let mut st = state();
+        st.enqueue_prompt(sub("A"));
+        let b = st.enqueue_prompt(sub("B"));
+        assert_eq!(st.send_all_block(), Some(SendAllBlock::AgentBusy));
+        assert!(st.take_all_queued_merged().is_none());
+        st.status = AgentRunStatus::Idle;
+        st.hold_queued_for_edit(b);
+        assert_eq!(st.send_all_block(), Some(SendAllBlock::Editing));
+        st.release_queued_hold(b);
+        let c = st.enqueue_prompt(sub("/compact"));
+        assert_eq!(st.send_all_block(), Some(SendAllBlock::SlashCommand));
+        st.take_queued(c);
+        assert_eq!(st.send_all_block(), None);
+        let merged = st.take_all_queued_merged().expect("idle queue merges");
+        assert_eq!(merged.text, "A\n\nB");
+        assert!(st.queued_prompts.is_empty());
+        // 只剩一条时不合并
+        st.enqueue_prompt(sub("solo"));
+        assert!(st.take_all_queued_merged().is_none());
     }
 
     #[test]

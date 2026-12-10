@@ -1475,6 +1475,13 @@ impl AgentSessionManager {
         route
     }
 
+    /// 「Send all」（orca 排队卡头）：会话空闲、没有待处理请求、没人在编辑、队里没有斜杠命令时，
+    /// 把整个队列合成一条发出。发不了时什么都不动，返回 `Dropped`。
+    pub fn send_all_queued(self: &Arc<Self>, id: &AgentSessionId) -> SubmissionRoute {
+        self.mutate_queue(id, |st| ((), st.take_all_queued_merged()))
+            .map_or(SubmissionRoute::Dropped, |(_, route)| route)
+    }
+
     /// §5.6：恢复因回合失败而暂停的排队发送；若会话当前空闲则立刻弹出队首发出
     /// （队首正被编辑时不发，等编辑结束）。返回实际去向。
     pub fn resume_queue(self: &Arc<Self>, id: &AgentSessionId) -> SubmissionRoute {

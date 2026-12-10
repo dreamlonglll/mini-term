@@ -20,11 +20,13 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::attachment::{Attachment, AttachmentMedia, AttachmentStatus};
-use gpui_component::input::{Enter, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea};
+use gpui_component::input::{
+    Enter, Escape, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea,
+};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerSendInput,
     ComposerSendState, InlinePillKind, MessageAttachment, ModelPillLabel, PermissionMode,
-    PrimaryButton, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
+    PrimaryButton, SendAllBlock, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
     composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
     fit_composer_toolbar, is_pasted_image_path, model_pill_label, steer_chord_preview,
     steer_preview_interrupts,
@@ -36,16 +38,18 @@ use crate::ui;
 
 use super::context_ring::{render_context_popover, render_context_ring_button};
 use super::icons::{
-    ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CIRCLE_STOP, ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT, ICON_EDIT,
-    ICON_ELLIPSIS, ICON_FILE, ICON_FILE_PEN_LINE, ICON_FOLDER, ICON_HAND, ICON_IMAGE,
-    ICON_LIST_END, ICON_PENCIL_RULER, ICON_PLUS, ICON_SHIELD_ALERT, ICON_SHIELD_CHECK,
-    ICON_SLIDERS, ICON_SPARKLE, ICON_STOP, ICON_X, icon,
+    ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_STOP,
+    ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT, ICON_ELLIPSIS, ICON_FILE, ICON_FILE_PEN_LINE, ICON_FOLDER, ICON_GRIP_VERTICAL,
+    ICON_HAND, ICON_IMAGE, ICON_LIST_END, ICON_PAPER_PLANE, ICON_PENCIL, ICON_PENCIL_RULER,
+    ICON_PLAY, ICON_PLUS, ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS, ICON_SPARKLE,
+    ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup};
 
 pub const COMPOSER_CONTEXT: &str = "AgentSessionComposer";
+/// 排队卡里原地编辑那一行的键位上下文（Enter 保存、Esc 取消）。
+pub const QUEUED_EDIT_CONTEXT: &str = "AgentQueuedEdit";
 /// Effort 分档滑块获得焦点时的键位上下文。
 pub const EFFORT_SLIDER_CONTEXT: &str = "AgentEffortSlider";
 
@@ -138,7 +142,6 @@ pub(super) fn render_composer(
             .children(queued_bar)
             .into_any_element();
     }
-    let is_editing_queued = view.editing_queued.is_some();
     let has_draft = view.composer_has_draft(cx);
     let blocked_reason = view.send_blocked_reason();
     let send_state = composer_send_state(ComposerSendInput {
@@ -154,21 +157,17 @@ pub(super) fn render_composer(
         .focus_handle(cx)
         .is_focused(window);
     // 按住 Ctrl/Cmd ≥150ms 的改形；Send 禁用时只有「立即发出队首」可改（orca 同口径）
-    let preview = if is_editing_queued {
-        None
-    } else {
-        steer_chord_preview(
-            view.steer_chord_held && composer_focused,
-            view.completion.is_some(),
-            send_state,
-            has_draft,
-            state.status == AgentRunStatus::Working && !state.queued_prompts.is_empty(),
-        )
-        .filter(|p| {
-            *p == SteerPreview::SteerQueued
-                || !matches!(send_state.primary, PrimaryButton::Send { disabled: true })
-        })
-    };
+    let preview = steer_chord_preview(
+        view.steer_chord_held && composer_focused,
+        view.completion.is_some(),
+        send_state,
+        has_draft,
+        state.status == AgentRunStatus::Working && !state.queued_prompts.is_empty(),
+    )
+    .filter(|p| {
+        *p == SteerPreview::SteerQueued
+            || !matches!(send_state.primary, PrimaryButton::Send { disabled: true })
+    });
 
     // ── 控件行分档（按上一帧量到的面板宽度与当前字号实测控件宽）──
     let gutter_x = composer_gutter_x(view.panel_width_px);
@@ -250,11 +249,6 @@ pub(super) fn render_composer(
         .completion
         .as_ref()
         .map(|popup| render_completion_popup(popup, tokens, typo, cx));
-    // 编辑中的那条按 id 找当前位置（队首发走后下标会前移）；已不在队列里时不显示序号
-    let editing_banner = view.editing_queued.as_ref().map(|(qid, _)| {
-        let idx = state.queued_index(*qid);
-        render_editing_queued_banner(idx, tokens, typo, cx)
-    });
 
     // 浮层（模型·effort / 权限 / 更多控件 / 上下文环详情）挂在输入卡正上方：
     // 模型弹层右对齐（pill 文字会变，只有右边缘稳定）；权限与「…」左对齐到各自按钮
@@ -351,11 +345,7 @@ pub(super) fn render_composer(
                     ),
             )
         });
-    let primary = if is_editing_queued {
-        render_save_edit_button(has_draft, tokens, cx)
-    } else {
-        render_primary_button(send_state, preview, blocked_reason, tokens, cx)
-    };
+    let primary = render_primary_button(send_state, preview, blocked_reason, tokens, cx);
     let right_group = div()
         .flex_1()
         .min_w_0()
@@ -420,11 +410,7 @@ pub(super) fn render_composer(
                 .rounded(px(14.0))
                 .bg(tokens.composer_bg)
                 .border_1()
-                .border_color(if is_editing_queued {
-                    tokens.accent
-                } else {
-                    tokens.composer_border
-                })
+                .border_color(tokens.composer_border)
                 .shadow_xs()
                 .flex()
                 .flex_col()
@@ -453,7 +439,6 @@ pub(super) fn render_composer(
                 .w_full()
                 .flex()
                 .flex_col()
-                .children(editing_banner)
                 .child(input_region)
                 .children(popover_layer),
         )
@@ -601,45 +586,6 @@ fn render_primary_button(
                 .into_any_element()
         }
     }
-}
-
-/// 在主输入框里编辑排队消息时的「保存」圆钮。
-fn render_save_edit_button(
-    has_draft: bool,
-    tokens: ChatTokens,
-    cx: &mut Context<AgentSessionView>,
-) -> AnyElement {
-    div()
-        .id("agent-send-btn")
-        .size(px(PRIMARY_BUTTON_PX))
-        .flex_none()
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(if has_draft {
-            tokens.accent
-        } else {
-            ui::with_alpha(tokens.text_strong, 0.12)
-        })
-        .tip(t("agentSession", "saveEdit"))
-        .child(icon(
-            ICON_CHECK,
-            15.0,
-            if has_draft {
-                tokens.primary_fg
-            } else {
-                tokens.text_muted
-            },
-        ))
-        .when(has_draft, |el| el.cursor_pointer().hover(|s| s.opacity(0.9)))
-        .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
-            if ev.click_count() > 1 {
-                return;
-            }
-            this.submit_composer_primary(window, cx);
-        }))
-        .into_any_element()
 }
 
 /// `+` 附件按钮（orca `NativeChatAttachButton`：32px ghost、「Attach file」，任意文件）。
@@ -1033,7 +979,52 @@ fn render_attachments_bar(
     )
 }
 
-/// 渲染输入框上方可折叠排队卡（`N queued` + 暂停横幅 + 重排/编辑/立即发送/清空）。
+/// 排队卡拖拽重排的载荷（只在同一会话的排队卡里有效）。
+#[derive(Clone)]
+pub(crate) struct QueuedDrag {
+    session: SharedString,
+    queue_id: u64,
+    from_index: usize,
+}
+
+impl QueuedDrag {
+    pub(super) fn is_for(&self, id: &mt_app_core::agent_session::AgentSessionId) -> bool {
+        self.session.as_ref() == id.0.as_str()
+    }
+
+    pub(super) fn queue_id(&self) -> u64 {
+        self.queue_id
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        id: &mt_app_core::agent_session::AgentSessionId,
+        queue_id: u64,
+        from_index: usize,
+    ) -> Self {
+        Self {
+            session: id.0.clone().into(),
+            queue_id,
+            from_index,
+        }
+    }
+}
+
+/// 排队卡显示几行（orca `QueuedMessages` 的行数上限）：默认 6；输入框上方有交互卡时 3；
+/// 面板矮于 660px 时 1。
+fn queue_visible_rows(card_shown: bool, pane_height_px: f32) -> usize {
+    if pane_height_px > 0.0 && pane_height_px < 660.0 {
+        1
+    } else if card_shown {
+        3
+    } else {
+        6
+    }
+}
+
+/// 排队卡（orca `NativeChatQueuedMessages`）：卡头 32px（展开写 Queued / Paused，折叠写 N queued），
+/// 暂停时 Clear all + Resume，≥2 条时 Send all；每行 ListEnd 图标（悬停换拖拽把手）+ 单行正文 +
+/// 悬停才出的编辑 / 删除 + 常驻「立即发送」三态钮；编辑在卡片那一行里原地进行。
 fn render_queued_card(
     view: &AgentSessionView,
     state: &AgentThreadState,
@@ -1048,261 +1039,549 @@ fn render_queued_card(
     let paused = state.queue_paused;
     let editing_id = view.editing_queued.as_ref().map(|(qid, _)| *qid);
     // dock 放不下时先折起排队列表（orca dock-fit 首档）；正在原地编辑的那条不折
-    let collapsed =
-        view.queued_collapsed || (view.queue_folded_by_fit && editing_id.is_none());
+    let collapsed = (view.queued_collapsed || view.queue_folded_by_fit) && editing_id.is_none();
+    let gutter_x = composer_gutter_x(view.panel_width_px);
+    let card_shown = !state.pending_interactions.is_empty();
+    let max_rows = queue_visible_rows(card_shown, view.dock_pane_height());
+    let shown_rows = if view.queue_show_all || editing_id.is_some() {
+        count
+    } else {
+        count.min(max_rows)
+    };
+    let hidden_rows = count - shown_rows;
+    let send_all_block = (count >= 2 && !paused).then(|| state.send_all_block());
+    let session: SharedString = state.id.0.clone().into();
+
+    let status_text: SharedString = match (collapsed, paused) {
+        (false, false) => t("agentSession", "queueStatusQueued").into(),
+        (false, true) => t("agentSession", "queueStatusPaused").into(),
+        (true, false) => tr!("agentSession", "queuedCount", count = count).into(),
+        (true, true) => tr!("agentSession", "queuePausedCount", count = count).into(),
+    };
+
+    let header = div()
+        .h(px(32.0))
+        .pl(px(6.0))
+        .pr(px(4.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id("agent-queue-toggle")
+                .h(px(24.0))
+                .px(px(4.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(tokens.hover_bg))
+                .text_color(tokens.text_muted)
+                .child(icon(
+                    if collapsed {
+                        ICON_CHEVRON_UP
+                    } else {
+                        ICON_CHEVRON_DOWN
+                    },
+                    12.0,
+                    tokens.text_muted,
+                ))
+                .child(status_text)
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.toggle_queued_collapsed(cx);
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .when(paused, |el| {
+                    el.child(
+                        div()
+                            .id("agent-queue-clear-all")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_color(tokens.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
+                            .when(editing_id.is_some(), |el| el.opacity(0.5))
+                            .child(icon(ICON_TRASH, 12.0, tokens.text_muted))
+                            .child(t("agentSession", "queueClearAll"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_queued_all(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("agent-queue-resume")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .bg(tokens.accent)
+                            .text_color(tokens.primary_fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(tokens.primary_hover))
+                            .child(icon(ICON_PLAY, 11.0, tokens.primary_fg))
+                            .child(t("agentSession", "queueResume"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.resume_queue(cx);
+                            })),
+                    )
+                })
+                .when_some(send_all_block, |el, block| {
+                    let enabled = block.is_none();
+                    el.child(
+                        div()
+                            .id("agent-queue-send-all")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_color(tokens.text_muted)
+                            .when(enabled, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(tokens.hover_bg).text_color(tokens.text_strong)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_all_queued(window, cx);
+                                    }))
+                            })
+                            .when(!enabled, |el| el.opacity(0.5))
+                            .child(icon(ICON_PAPER_PLANE, 12.0, tokens.text_muted))
+                            .child(t("agentSession", "queueSendAll")),
+                    )
+                }),
+        );
+    let send_all_reason = send_all_block.flatten().map(|block| {
+        let key = match block {
+            SendAllBlock::AgentBusy => "queueSendAllBusy",
+            SendAllBlock::PendingRequest => "queueSendAllPending",
+            SendAllBlock::Editing => "queueSendAllEditing",
+            SendAllBlock::SlashCommand => "queueSendAllSlash",
+        };
+        div()
+            .px(px(10.0))
+            .pb(px(4.0))
+            .text_size(typo.xxs_size())
+            .text_color(tokens.text_subtle)
+            .child(t("agentSession", key))
+    });
+
+    let head_highlight = view.steer_chord_held
+        && state.status == AgentRunStatus::Working
+        && !view.composer_has_draft(cx);
+    let rows = state
+        .queued_prompts
+        .iter()
+        .enumerate()
+        .take(shown_rows)
+        .map(|(qidx, sub)| {
+            if editing_id == Some(sub.id) {
+                render_queued_edit_row(view, sub, tokens, typo, cx)
+            } else {
+                render_queued_row(
+                    state,
+                    sub,
+                    qidx,
+                    session.clone(),
+                    qidx == 0 && head_highlight,
+                    tokens,
+                    typo,
+                    cx,
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    let more_toggle = (hidden_rows > 0 || (view.queue_show_all && count > max_rows)).then(|| {
+        div()
+            .id("agent-queue-more")
+            .mx(px(4.0))
+            .mb(px(4.0))
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .text_size(typo.xxs_size())
+            .text_color(tokens.text_muted)
+            .cursor_pointer()
+            .hover(move |s| s.bg(tokens.hover_bg))
+            .child(if hidden_rows > 0 {
+                SharedString::from(tr!("agentSession", "queueMoreRows", count = hidden_rows))
+            } else {
+                SharedString::from(t("agentSession", "queueShowLess"))
+            })
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.queue_show_all = !this.queue_show_all;
+                cx.notify();
+            }))
+    });
 
     let mut card = div()
         .w_full()
-        .rounded(px(10.0))
-        .overflow_hidden()
-        .bg(tokens.card_bg)
+        .rounded(px(8.0))
+        .bg(ui::with_alpha(tokens.muted_bg, tokens.muted_bg.a * 0.5))
         .border_1()
-        .border_color(if paused {
-            ui::with_alpha(tokens.warning, 0.55)
-        } else {
-            tokens.border_card
-        })
+        .border_color(tokens.border_card)
+        .shadow_xs()
+        .text_size(typo.xs_size())
         .flex()
-        .flex_col();
+        .flex_col()
+        .child(header)
+        .children(send_all_reason);
+    if !collapsed {
+        card = card
+            .child(
+                div()
+                    .id("agent-queue-list")
+                    .max_h(px(if editing_id.is_some() { 288.0 } else { 160.0 }))
+                    .overflow_y_scroll()
+                    .px(px(4.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+            .children(more_toggle);
+    }
     if let Some(w) = typo.max_width_px {
         card = card.max_w(px(w));
     }
-
     Some(
         div()
             .w_full()
             .flex()
             .justify_center()
-            .px(px(24.0))
-            .pb(px(6.0))
-            .child(
-                card
-                    // 卡头：折叠切换 + `N queued` + 暂停态提示/恢复 + 清空
-                    .child(
+            .px(px(gutter_x))
+            .pt(px(8.0))
+            .child(card),
+    )
+}
+
+/// 排队卡的一行（非编辑态）。
+#[allow(clippy::too_many_arguments)]
+fn render_queued_row(
+    state: &AgentThreadState,
+    sub: &mt_app_core::agent_session::QueuedPrompt,
+    qidx: usize,
+    session: SharedString,
+    highlighted: bool,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    // 操作一律按稳定 id 定位：渲染到点击之间队首可能已发走、下标前移
+    let qid = sub.id;
+    let group: SharedString = format!("agent-queued-row-{qid}").into();
+    let full_text: SharedString = sub.text.trim().to_string().into();
+    let preview: String = sub
+        .text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let images = sub
+        .attachments
+        .iter()
+        .filter(|a| matches!(a, MessageAttachment::LocalImage { .. }))
+        .count();
+    let working = state.status == AgentRunStatus::Working;
+    let busy = matches!(
+        state.status,
+        AgentRunStatus::Working | AgentRunStatus::Stopping
+    );
+    let (send_icon, send_tip) = if working && state.capabilities.can_steer {
+        (ICON_CORNER_DOWN_RIGHT, t("agentSession", "queueSteerTip"))
+    } else if busy {
+        (ICON_CIRCLE_STOP, t("agentSession", "queueInterruptTip"))
+    } else {
+        (ICON_PAPER_PLANE, t("agentSession", "queueSendTip"))
+    };
+    let send_tip: SharedString = if qidx == 0 && busy {
+        format!("{send_tip}  ·  Ctrl+Shift+Enter").into()
+    } else {
+        send_tip.into()
+    };
+    let drag_label: SharedString = preview.chars().take(40).collect::<String>().into();
+    let payload = QueuedDrag {
+        session,
+        queue_id: qid,
+        from_index: qidx,
+    };
+    let row_session = payload.session.clone();
+    div()
+        .id(SharedString::from(format!("agent-queued-row-{qid}")))
+        .group(group.clone())
+        .h(px(32.0))
+        .flex_none()
+        .pl(px(4.0))
+        .pr(px(4.0))
+        .rounded(px(6.0))
+        .border_t_2()
+        .border_b_2()
+        .border_color(gpui::transparent_black())
+        .when(highlighted, |row| row.bg(tokens.hover_bg))
+        .hover(move |s| s.bg(tokens.hover_bg))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        // 拖到这一行上：往下拖画在下沿、往上拖画在上沿（落点 = 这一行的位置）
+        .drag_over::<QueuedDrag>(move |style, drag, _window, _cx| {
+            if drag.session != row_session || drag.queue_id == qid {
+                return style;
+            }
+            if drag.from_index < qidx {
+                style.border_b_2().border_color(tokens.accent)
+            } else {
+                style.border_t_2().border_color(tokens.accent)
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &QueuedDrag, _window, cx| {
+            this.drop_queued(drag, qidx, cx);
+        }))
+        // 左侧 ListEnd，悬停换成拖拽把手
+        .child(
+            div()
+                .id(SharedString::from(format!("q-grip-{qid}")))
+                .w(px(20.0))
+                .h(px(28.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_grab()
+                .tip(t("agentSession", "queueReorderTip"))
+                .on_drag(payload, move |_drag, _offset, _window, cx| {
+                    crate::dnd::preview(
+                        drag_label.clone(),
+                        crate::dnd::PreviewIcon::File {
+                            name: "message.txt".into(),
+                            is_dir: false,
+                        },
+                        cx,
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .group_hover(group.clone(), |s| s.hidden())
+                        .child(icon(ICON_LIST_END, 14.0, tokens.text_muted)),
+                )
+                .child(
+                    div()
+                        .hidden()
+                        .group_hover(group.clone(), |s| s.flex())
+                        .child(icon(ICON_GRIP_VERTICAL, 14.0, tokens.text_muted)),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("q-text-{qid}")))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(typo.body_size())
+                .text_color(tokens.text_body)
+                .tip(full_text)
+                .child(preview),
+        )
+        .when(images > 0, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .text_color(tokens.text_muted)
+                    .child(icon(ICON_IMAGE, 12.0, tokens.text_muted))
+                    .child(images.to_string()),
+            )
+        })
+        // 编辑 / 删除：行悬停才出现
+        .child(
+            div()
+                .flex_none()
+                .hidden()
+                .group_hover(group, |s| s.flex())
+                .items_center()
+                .gap(px(2.0))
+                .child(queue_icon_btn(
+                    format!("q-edit-{qid}"),
+                    ICON_PENCIL,
+                    t("agentSession", "queueEdit"),
+                    tokens,
+                    cx.listener(move |this, _, window, cx| {
+                        this.begin_edit_queued(qid, window, cx);
+                    }),
+                ))
+                .child(queue_icon_btn(
+                    format!("rm-queue-{qid}"),
+                    ICON_TRASH,
+                    t("agentSession", "queueDelete"),
+                    tokens,
+                    cx.listener(move |this, _, window, cx| {
+                        this.remove_queued(qid, window, cx);
+                    }),
+                )),
+        )
+        // 「立即发送」三态：Steer / Interrupt & send / Send
+        .child(
+            queue_icon_btn(
+                format!("q-send-{qid}"),
+                send_icon,
+                "",
+                tokens,
+                cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    if ev.click_count() > 1 {
+                        return;
+                    }
+                    this.send_queued_now(qid, window, cx);
+                }),
+            )
+            .tip(send_tip),
+        )
+        .into_any_element()
+}
+
+/// 正在原地编辑的那一行（orca `NativeChatQueuedMessageComposer`）：Pencil +「Editing message」，
+/// 嵌套输入框，右下 Cancel（ghost）+ Save；不能保存时右对齐一行写原因。
+fn render_queued_edit_row(
+    view: &AgentSessionView,
+    sub: &mt_app_core::agent_session::QueuedPrompt,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let images = sub
+        .attachments
+        .iter()
+        .filter(|a| matches!(a, MessageAttachment::LocalImage { .. }))
+        .count();
+    let can_save = !view.queue_edit_input.read(cx).value().trim().is_empty();
+    div()
+        .id("agent-queued-edit-row")
+        .key_context(QUEUED_EDIT_CONTEXT)
+        .my(px(2.0))
+        .p(px(6.0))
+        .rounded(px(8.0))
+        .bg(tokens.composer_bg)
+        .border_1()
+        .border_color(tokens.composer_border)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+            this.cancel_edit_queued(window, cx);
+            cx.stop_propagation();
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(typo.xxs_size())
+                .text_color(tokens.text_muted)
+                .child(icon(ICON_PENCIL, 12.0, tokens.text_muted))
+                .child(t("agentSession", "queueEditing"))
+                .when(images > 0, |el| {
+                    el.child(
                         div()
-                            .px(px(10.0))
-                            .py(px(5.0))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("agent-queue-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .cursor_pointer()
-                                    .text_size(typo.xs_size())
-                                    .text_color(tokens.text_strong)
-                                    .child(icon(
-                                        if collapsed {
-                                            ICON_CHEVRON_RIGHT
-                                        } else {
-                                            ICON_CHEVRON_DOWN
-                                        },
-                                        11.0,
-                                        tokens.text_muted,
-                                    ))
-                                    .child(tr!("agentSession", "queuedCount", count = count))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.toggle_queued_collapsed(cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .when(paused, |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(typo.xxs_size())
-                                                .text_color(tokens.warning)
-                                                .child(icon(ICON_ALERT, 11.0, tokens.warning))
-                                                .child(t("agentSession", "queuePausedHint")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("agent-queue-resume")
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .bg(tokens.accent_subtle)
-                                                .text_size(typo.xxs_size())
-                                                .text_color(tokens.accent)
-                                                .cursor_pointer()
-                                                .hover(|s| s.opacity(0.9))
-                                                .child(t("agentSession", "queueResume"))
-                                                .on_click(cx.listener(|this, _, _window, cx| {
-                                                    this.resume_queue(cx);
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id("agent-queue-clear-all")
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .text_size(typo.xxs_size())
-                                            .text_color(tokens.text_muted)
-                                            .cursor_pointer()
-                                            .hover(move |s| {
-                                                s.bg(tokens.hover_bg)
-                                                    .text_color(tokens.text_strong)
-                                            })
-                                            .child(t("agentSession", "queueClearAll"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.clear_queued_all(window, cx);
-                                            })),
-                                    ),
-                            ),
+                            .gap(px(3.0))
+                            .child(icon(ICON_IMAGE, 11.0, tokens.text_muted))
+                            .child(images.to_string()),
                     )
-                    // 展开列表
-                    .when(!collapsed, |el| {
-                        el.child(
-                            div()
-                                .border_t_1()
-                                .border_color(tokens.border_soft)
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .children(state.queued_prompts.iter().enumerate().map(
-                                    |(qidx, sub)| {
-                                        // 操作一律按稳定 id 定位：渲染到点击之间队首可能已发走、下标前移
-                                        let qid = sub.id;
-                                        let preview: String = sub
-                                            .text
-                                            .lines()
-                                            .find(|l| !l.trim().is_empty())
-                                            .unwrap_or("")
-                                            .trim()
-                                            .chars()
-                                            .take(90)
-                                            .collect();
-                                        let is_editing = editing_id == Some(qid);
-                                        let can_up = qidx > 0;
-                                        let can_down = qidx + 1 < count;
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .when(is_editing, |row| {
-                                                row.bg(tokens.accent_subtle)
-                                                    .border_1()
-                                                    .border_color(ui::with_alpha(
-                                                        tokens.accent,
-                                                        0.45,
-                                                    ))
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(typo.xs_size())
-                                            .child(
-                                                ui::mono(div())
-                                                    .flex_none()
-                                                    .text_size(typo.xxs_size())
-                                                    .text_color(tokens.text_subtle)
-                                                    .child(format!("#{}", qidx + 1)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_color(tokens.text_body)
-                                                    .child(preview),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(2.0))
-                                                    .when(can_up, |row| {
-                                                        row.child(queue_icon_btn(
-                                                            format!("q-up-{qid}"),
-                                                            ICON_ARROW_UP,
-                                                            t("agentSession", "queueMoveUp"),
-                                                            tokens,
-                                                            cx.listener(
-                                                                move |this, _, _window, cx| {
-                                                                    this.move_queued(qid, -1, cx);
-                                                                },
-                                                            ),
-                                                        ))
-                                                    })
-                                                    .when(can_down, |row| {
-                                                        row.child(queue_icon_btn(
-                                                            format!("q-down-{qid}"),
-                                                            ICON_ARROW_DOWN,
-                                                            t("agentSession", "queueMoveDown"),
-                                                            tokens,
-                                                            cx.listener(
-                                                                move |this, _, _window, cx| {
-                                                                    this.move_queued(qid, 1, cx);
-                                                                },
-                                                            ),
-                                                        ))
-                                                    })
-                                                    .child(queue_icon_btn(
-                                                        format!("q-edit-{qid}"),
-                                                        ICON_EDIT,
-                                                        t("agentSession", "queueEdit"),
-                                                        tokens,
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            this.begin_edit_queued(
-                                                                qid, window, cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "q-send-{qid}"
-                                                            )))
-                                                            .px(px(6.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(4.0))
-                                                            .cursor_pointer()
-                                                            .text_size(typo.xxs_size())
-                                                            .text_color(tokens.accent)
-                                                            .hover(move |s| s.bg(tokens.hover_bg))
-                                                            .child(t(
-                                                                "agentSession",
-                                                                "queueSendNow",
-                                                            ))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.send_queued_now(
-                                                                        qid, window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(queue_icon_btn(
-                                                        format!("rm-queue-{qid}"),
-                                                        ICON_CLOSE,
-                                                        t("agentSession", "cancelEdit"),
-                                                        tokens,
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            this.remove_queued(qid, window, cx);
-                                                        }),
-                                                    )),
-                                            )
-                                    },
-                                )),
-                        )
-                    }),
-            ),
-    )
+                }),
+        )
+        .child(
+            div()
+                .px(px(4.0))
+                .min_h(px(28.0))
+                .text_size(typo.body_size())
+                .text_color(tokens.text_strong)
+                .child(Textarea::new(&view.queue_edit_input).appearance(false)),
+        )
+        .when_some(view.queue_edit_error, |el, reason| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .text_size(typo.xxs_size())
+                    .text_color(tokens.text_muted)
+                    .child(reason),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("agent-cancel-edit-queued")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .text_size(typo.xs_size())
+                        .text_color(tokens.text_muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
+                        .child(t("agentSession", "cancelEdit"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_edit_queued(window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("agent-save-edit-queued")
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .text_size(typo.xs_size())
+                        .bg(if can_save {
+                            tokens.accent
+                        } else {
+                            ui::with_alpha(tokens.text_strong, 0.12)
+                        })
+                        .text_color(if can_save {
+                            tokens.primary_fg
+                        } else {
+                            tokens.text_muted
+                        })
+                        .when(can_save, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(tokens.primary_hover))
+                        })
+                        .child(t("agentSession", "saveEdit"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if can_save {
+                                this.save_edit_queued(window, cx);
+                            }
+                        })),
+                ),
+        )
+        .into_any_element()
 }
 
 fn queue_icon_btn(
@@ -1314,106 +1593,17 @@ fn queue_icon_btn(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
-        .w(px(20.0))
-        .h(px(20.0))
-        .rounded(px(4.0))
+        .size(px(24.0))
+        .flex_none()
+        .rounded(px(6.0))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(move |s| s.bg(tokens.hover_bg))
-        .tip(tip_text)
-        .child(icon(shapes, 11.0, tokens.text_muted))
+        .when(!tip_text.is_empty(), |el| el.tip(tip_text))
+        .child(icon(shapes, 13.0, tokens.text_muted))
         .on_click(on_click)
-}
-
-/// 渲染「正在编辑排队消息 #N · 保存修改 / 取消」横幅。
-fn render_editing_queued_banner(
-    idx: Option<usize>,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-    cx: &mut Context<AgentSessionView>,
-) -> gpui::Div {
-    let mut inner = div()
-        .w_full()
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(8.0))
-        .bg(tokens.accent_subtle)
-        .border_1()
-        .border_color(ui::with_alpha(tokens.accent, 0.45))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0));
-    if let Some(w) = typo.max_width_px {
-        inner = inner.max_w(px(w));
-    }
-    div()
-        .w_full()
-        .flex()
-        .justify_center()
-        .px(px(24.0))
-        .pb(px(4.0))
-        .child(
-            inner
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(typo.xs_size())
-                        .text_color(tokens.accent)
-                        .child(icon(ICON_EDIT, 11.5, tokens.accent))
-                        .child(match idx {
-                            Some(i) => format!(
-                                "{} #{}",
-                                t("agentSession", "editingQueuedBanner"),
-                                i + 1
-                            ),
-                            None => t("agentSession", "editingQueuedBanner").to_string(),
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("agent-save-edit-queued")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(tokens.accent)
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.primary_fg)
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
-                                .child(t("agentSession", "saveEdit"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_edit_queued(window, cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("agent-cancel-edit-queued")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_muted)
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(tokens.hover_bg).text_color(tokens.text_strong)
-                                })
-                                .child(t("agentSession", "cancelEdit"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel_edit_queued(window, cx);
-                                })),
-                        ),
-                ),
-        )
 }
 
 /// 渲染 `@` / `/` / `$` 补全菜单（带分组标题、加载中/失败态、目录图标、文件名在前路径在后、鼠标移动防抖）。

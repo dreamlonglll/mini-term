@@ -28,7 +28,7 @@ pub use message_format::*;
 pub use model::*;
 pub use presentation::*;
 pub use prompts::*;
-pub use queue::QueuedEditOutcome;
+pub use queue::{QueuedEditOutcome, SendAllBlock};
 pub use reducer::{
     PersistDelta, ReduceEffects, SEND_FAILED_CODE, StatusChangeNotice, classify_error_notice,
     classify_tool_category, coalesce_driver_events, effective_notice_action,
