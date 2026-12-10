@@ -19,13 +19,14 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
-    AgentErrorInfo, ApprovalDecision, ApprovalDetail, CompactionSizes, ComposerSubmission,
-    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
+    AgentErrorInfo, ApprovalDecision, ApprovalDetail, ClaudeGoalReport, CompactionSizes,
+    ComposerSubmission, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
     InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction,
     NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
     SkillOption, SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome,
     WebSearchResult, build_unified_file_patch, compaction_details_json, format_effort_label,
-    plan_claude_skill_dispatch, retry_fallback_message, retry_is_server_busy,
+    parse_claude_goal_report, plan_claude_skill_dispatch, retry_fallback_message,
+    retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -670,6 +671,20 @@ impl ClaudeSessionProcess {
                     .get("parent_tool_use_id")
                     .and_then(Value::as_str)
                     .map(String::from);
+                // `/goal` 的合成回复（「Goal set: …」等）：只更新目标，不进时间线（orca 同样藏起
+                // 目标行，目标看输入框上方的横幅）
+                if parent_id.is_none()
+                    && let Some(report) = claude_goal_report(&msg)
+                {
+                    let _ = tx.send(DriverEvent::ClaudeGoalReported {
+                        objective: match report {
+                            ClaudeGoalReport::Set(objective) => Some(objective),
+                            ClaudeGoalReport::Cleared => None,
+                        },
+                        now_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                    return;
+                }
                 if parent_id.is_none()
                     && let Some(uuid) = msg.get("uuid").and_then(Value::as_str).filter(|u| !u.is_empty())
                 {
@@ -724,6 +739,11 @@ impl ClaudeSessionProcess {
             }
             "user" => {
                 let now_ms = chrono::Utc::now().timestamp_millis();
+                // CLI 注入的「Stop hook feedback:」（目标检查或别的 Stop hook）
+                if let Some(text) = claude_stop_hook_feedback(&msg) {
+                    let _ = tx.send(DriverEvent::StopHookFeedback { text });
+                    return;
+                }
                 if let Some(content) = msg.get("message").and_then(|m| m.get("content")) {
                     if let Some(blocks) = content.as_array() {
                         // 顶层 `tool_use_result` 是整条消息一份：只有一个 tool_result 时才能确定归属
@@ -866,6 +886,44 @@ impl ClaudeSessionProcess {
             _ => {}
         }
     }
+}
+
+/// 主线 `<synthetic>` assistant 消息里的 `/goal` 报告（orca `claude-thread-goal.ts`
+/// `syntheticReplyText` + `goalReport`）。
+fn claude_goal_report(msg: &Value) -> Option<ClaudeGoalReport> {
+    let reply = msg.get("message")?;
+    if reply.get("model").and_then(Value::as_str) != Some("<synthetic>") {
+        return None;
+    }
+    let text: String = reply
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    parse_claude_goal_report(&text)
+}
+
+/// 主线、只有一段文字、以「Stop hook feedback:」开头的用户消息（orca
+/// `claudeEnvelopeStopHookFeedbackRow`）。
+fn claude_stop_hook_feedback(msg: &Value) -> Option<String> {
+    if msg.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+        return None;
+    }
+    let content = msg.get("message")?.get("content")?;
+    let text = match content {
+        Value::String(s) => s.as_str(),
+        Value::Array(blocks) if blocks.len() == 1 => {
+            let block = &blocks[0];
+            if block.get("type").and_then(Value::as_str) != Some("text") {
+                return None;
+            }
+            block.get("text")?.as_str()?
+        }
+        _ => return None,
+    };
+    text.starts_with("Stop hook feedback:").then(|| text.to_string())
 }
 
 /// 一条挂起的 `can_use_tool`：回包要用到的原始请求部分。
@@ -2540,6 +2598,58 @@ fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R5#7：`/goal` 的合成回复认成目标报告；模型的正常回复、子代理的、别的合成消息都不算。
+    #[test]
+    fn 合成的目标回复与_stop_hook_反馈() {
+        let synthetic = |text: &str| {
+            json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": { "model": "<synthetic>", "content": [{ "type": "text", "text": text }] }
+            })
+        };
+        assert_eq!(
+            claude_goal_report(&synthetic("Goal set: 全绿")),
+            Some(ClaudeGoalReport::Set("全绿".into()))
+        );
+        assert_eq!(
+            claude_goal_report(&synthetic("No goal set. Usage: /goal <condition>")),
+            Some(ClaudeGoalReport::Cleared)
+        );
+        assert_eq!(claude_goal_report(&synthetic("API Error: 500")), None);
+        let real = json!({
+            "type": "assistant",
+            "message": { "model": "claude-opus-5-5", "content": [{ "type": "text", "text": "Goal set: x" }] }
+        });
+        assert_eq!(claude_goal_report(&real), None, "模型自己说的不算");
+
+        let feedback = json!({
+            "type": "user",
+            "parent_tool_use_id": null,
+            "message": { "role": "user", "content": [{ "type": "text", "text": "Stop hook feedback:\n[全绿]: 还差" }] }
+        });
+        assert_eq!(
+            claude_stop_hook_feedback(&feedback).as_deref(),
+            Some("Stop hook feedback:\n[全绿]: 还差")
+        );
+        let as_string = json!({
+            "type": "user",
+            "message": { "role": "user", "content": "Stop hook feedback:\n[x]: y" }
+        });
+        assert!(claude_stop_hook_feedback(&as_string).is_some());
+        let child = json!({
+            "type": "user",
+            "parent_tool_use_id": "toolu_1",
+            "message": { "content": [{ "type": "text", "text": "Stop hook feedback:\n[x]: y" }] }
+        });
+        assert_eq!(claude_stop_hook_feedback(&child), None, "子代理的不算");
+        let tool_result = json!({
+            "type": "user",
+            "message": { "content": [{ "type": "tool_result", "tool_use_id": "t", "content": "Stop hook feedback:" }] }
+        });
+        assert_eq!(claude_stop_hook_feedback(&tool_result), None);
+    }
 
     /// 安全口径（B4 E2E 第 11 项，照 orca `claudeStructuredPermissionOptions`）：只有完全访问档带
     /// `--dangerously-skip-permissions`，任何档都不带 `--allow-dangerously-skip-permissions`。

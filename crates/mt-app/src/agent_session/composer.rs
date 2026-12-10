@@ -215,6 +215,16 @@ pub(super) fn render_composer(
             compact_width: COMPACT_CONTROL_PX,
         });
     }
+    // Goal 模式芯片（R5#7，orca 与 Plan 芯片同优先级）
+    let in_goal = view.aux.goal_mode;
+    if in_goal {
+        left.push(ToolbarControl {
+            id: "goal",
+            priority: Some(4),
+            width: 8.0 + 12.0 + 4.0 + measure_text(window, t("agentSession", "goalChip"), xs) + 8.0,
+            compact_width: COMPACT_CONTROL_PX,
+        });
+    }
     let mut right = vec![ToolbarControl {
         id: "model",
         priority: None,
@@ -327,6 +337,9 @@ pub(super) fn render_composer(
         })
         .when(in_plan && !fit.hides("plan"), |el| {
             el.child(render_plan_chip(fit.compact, tokens, typo, cx))
+        })
+        .when(in_goal && !fit.hides("goal"), |el| {
+            el.child(super::goal::render_goal_chip(fit.compact, tokens, typo, cx))
         })
         .when(!fit.hidden.is_empty(), |el| {
             el.child(
@@ -766,7 +779,7 @@ fn composer_markdown_action(
 /// paint 时组已悬停、改按 flex 去画这棵没 prepaint 过的子树，gpui-fast 直接 abort
 /// 「must call prepaint before paint」（B4 E2E P0）。visibility / opacity 只在 paint 时生效，
 /// 子树每帧都照常 prepaint。`e2e_fix_tests` 里有扫源码的守门测试。
-fn hover_swap_icons(
+pub(super) fn hover_swap_icons(
     group: impl Into<SharedString>,
     size: f32,
     rest: impl IntoElement,
@@ -2765,6 +2778,21 @@ fn render_more_controls_popover(
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.more_controls_open = false;
                         this.exit_plan_mode(cx);
+                        this.focus_composer(window, cx);
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(fit.hides("goal"), |el| {
+            el.child(
+                row("more-exit-goal")
+                    .child(icon(super::icons::ICON_GOAL, 14.0, tokens.text_muted))
+                    .child(div().flex_1().child(t("agentSession", "goalChip")))
+                    .child(icon(ICON_X, 12.0, tokens.text_muted))
+                    .tip(t("agentSession", "goalExitMode"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.more_controls_open = false;
+                        this.exit_goal_mode(cx);
                         this.focus_composer(window, cx);
                         cx.notify();
                     })),

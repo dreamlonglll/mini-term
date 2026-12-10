@@ -155,3 +155,141 @@ fn 列表续写与嵌套_闭合围栏上右键跳出(cx: &mut gpui::TestAppConte
     assert_eq!(composer_text(vcx, &view), "```\nx\n```\n");
     assert!(queued_texts(&mgr, &id).is_empty(), "行键都不发送");
 }
+
+fn goal_mode(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> bool {
+    view.read_with(&*vcx, |v, _| v.aux.goal_mode)
+}
+
+fn drawn(vcx: &mut gpui::VisualTestContext, selector: &'static str) -> bool {
+    vcx.debug_bounds(selector).is_some()
+}
+
+/// R5#7：Claude 的 `/goal` 菜单项进 Goal 模式（占位、芯片），发送 = 发 `/goal 目标`；
+/// 合成回复报回目标后出横幅（Claude 没有暂停），回合在跑时清除钮不可点。
+#[gpui::test]
+fn claude_goal_菜单进模式_发送成_goal_命令_横幅出现(cx: &mut gpui::TestAppContext) {
+    use mt_app_core::agent_session::SlashCommandOption;
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::CommandsUpdated(vec![SlashCommandOption {
+            name: "goal".into(),
+            description: "Set a goal".into(),
+            builtin: true,
+            ..Default::default()
+        }])],
+    );
+    start_turn(&mgr, &id, "第一问");
+    settle(vcx, &view);
+    set_composer(vcx, &view, "");
+    vcx.simulate_input("/goal");
+    let menu_has_goal = view.read_with(&*vcx, |v, _| {
+        v.completion
+            .as_ref()
+            .is_some_and(|p| p.items.iter().any(|i| i.label == "/goal"))
+    });
+    assert!(menu_has_goal, "agent 自带 /goal 时菜单里有宿主那一行");
+    vcx.simulate_keystrokes("enter");
+    assert!(goal_mode(vcx, &view), "Enter 选中 /goal 进 Goal 模式");
+    assert_eq!(composer_text(vcx, &view), "", "命令本身从草稿里拿掉");
+    settle(vcx, &view);
+    assert!(drawn(vcx, "agent-goal-mode-chip"), "控件行出「目标」芯片");
+    let placeholder = view.read_with(&*vcx, |v, _| v.last_placeholder_text.clone());
+    assert_eq!(placeholder, t("agentSession", "goalPlaceholder"));
+
+    vcx.simulate_input("让 CI 全绿");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(queued_texts(&mgr, &id), ["/goal 让 CI 全绿"], "发成 agent 自己的 /goal");
+    assert!(!goal_mode(vcx, &view), "发出去就退出 Goal 模式");
+    assert_eq!(composer_text(vcx, &view), "");
+
+    // 合成回复报回目标：横幅出来；Claude 的目标没有暂停
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::ClaudeGoalReported {
+            objective: Some("让 CI 全绿".into()),
+            now_ms: 2_000,
+        }],
+    );
+    settle(vcx, &view);
+    assert!(drawn(vcx, "agent-goal-banner"));
+    assert!(drawn(vcx, "agent-goal-clear"));
+    assert!(!drawn(vcx, "agent-goal-pause"), "agent 自己的 /goal 没有暂停");
+    // 回合在跑：清除 = 一条要开新回合的消息，先不让点
+    let clear = vcx.debug_bounds("agent-goal-clear").unwrap();
+    vcx.simulate_click(clear.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(queued_texts(&mgr, &id), ["/goal 让 CI 全绿"], "没有多发 /goal clear");
+    // 展开看完整目标
+    let expand = vcx.debug_bounds("agent-goal-expand").unwrap();
+    vcx.simulate_click(expand.center(), gpui::Modifiers::none());
+    assert!(view.read_with(&*vcx, |v, _| v.aux.goal_expanded));
+
+    // 再进一次 Goal 模式，点芯片退出（只退模式，不动目标）
+    vcx.update(|window, cx| view.update(cx, |v, cx| v.enter_goal_mode(window, cx)));
+    settle(vcx, &view);
+    let chip = vcx.debug_bounds("agent-goal-mode-chip").unwrap();
+    vcx.simulate_click(chip.center(), gpui::Modifiers::none());
+    assert!(!goal_mode(vcx, &view));
+    assert!(mgr.snapshot(&id).unwrap().thread_goal.is_some());
+}
+
+/// Claude 上直接敲的 `/goal 目标` 不被宿主截下，原样发给 agent；没有自带 `/goal` 的 agent 菜单里
+/// 也没有这一行。
+#[gpui::test]
+fn claude_直接敲的_goal_原样发给_agent(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
+    start_turn(&mgr, &id, "第一问");
+    settle(vcx, &view);
+    set_composer(vcx, &view, "");
+    vcx.simulate_input("/go");
+    let menu_has_goal = view.read_with(&*vcx, |v, _| {
+        v.completion
+            .as_ref()
+            .is_some_and(|p| p.items.iter().any(|i| i.label == "/goal"))
+    });
+    assert!(!menu_has_goal, "agent 没有自带 /goal：菜单不给");
+    vcx.simulate_input("al 修完 lint");
+    assert_eq!(composer_text(vcx, &view), "/goal 修完 lint");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(queued_texts(&mgr, &id), ["/goal 修完 lint"]);
+    assert!(!goal_mode(vcx, &view));
+}
+
+/// Codex（宿主管目标）：光秃秃的 `/goal` 进 Goal 模式；目标快照来了出横幅，在跑的目标给暂停、
+/// 暂停的给恢复。
+#[gpui::test]
+fn codex_光秃秃的_goal_进模式_横幅给暂停与恢复(cx: &mut gpui::TestAppContext) {
+    use mt_app_core::agent_session::{ThreadGoal, ThreadGoalStatus};
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::CodexAppServer);
+    start_turn(&mgr, &id, "第一问");
+    settle(vcx, &view);
+    set_composer(vcx, &view, "/goal");
+    vcx.simulate_keystrokes("enter");
+    assert!(goal_mode(vcx, &view));
+    assert_eq!(composer_text(vcx, &view), "");
+    assert!(queued_texts(&mgr, &id).is_empty(), "宿主命令不发给 agent");
+
+    let mut goal = ThreadGoal::new_active("Inspect samples", 1_000);
+    goal.time_used_seconds = 75;
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::ThreadGoalUpdated {
+            goal: Some(goal.clone()),
+        }],
+    );
+    settle(vcx, &view);
+    assert!(drawn(vcx, "agent-goal-banner"));
+    assert!(drawn(vcx, "agent-goal-pause"));
+    goal.status = ThreadGoalStatus::Paused;
+    mgr.apply_driver_events_batch(&id, vec![DriverEvent::ThreadGoalUpdated { goal: Some(goal.clone()) }]);
+    settle(vcx, &view);
+    assert!(drawn(vcx, "agent-goal-resume"));
+    assert!(!drawn(vcx, "agent-goal-pause"));
+    goal.status = ThreadGoalStatus::Complete;
+    mgr.apply_driver_events_batch(&id, vec![DriverEvent::ThreadGoalUpdated { goal: Some(goal) }]);
+    settle(vcx, &view);
+    assert!(!drawn(vcx, "agent-goal-banner"), "完成的目标不出横幅");
+}

@@ -31,6 +31,8 @@ use super::claude::ClaudeSessionProcess;
 use super::codex::CodexServerPool;
 use super::store::{AgentPersistWriter, AgentSessionDb, ThreadWritePatch, TurnsPage, WriteStats};
 
+mod goal;
+
 /// 按用户消息「回到此处（Rewind）」的返回结果，供 UI 回填主输入框并展示提示。
 #[derive(Clone, Debug, Default)]
 pub struct RewindResult {
@@ -1323,6 +1325,8 @@ impl AgentSessionManager {
         let guard = slot.driver_handle.lock().await;
         match &*guard {
             ActiveDriverHandle::Codex { thread_id } => {
+                // 在跑的目标先暂停，否则打断后 Codex 马上又开下一回合
+                self.pause_codex_goal_for_stop(id, &cwd, thread_id).await;
                 if let Some(tid) = turn_id {
                     self.codex_pool.interrupt_turn(&cwd, thread_id, &tid).await?;
                 }

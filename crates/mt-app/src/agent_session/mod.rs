@@ -77,6 +77,7 @@ use crate::store::{AppStore, StoreEvent};
 use crate::toast;
 use crate::ui;
 
+mod aux_ui;
 #[cfg(test)]
 mod b7_tests;
 mod chained_scroll;
@@ -87,6 +88,7 @@ mod context_ring;
 mod diff_view;
 #[cfg(test)]
 mod e2e_fix_tests;
+mod goal;
 mod icons;
 mod interaction;
 mod markdown_keys;
@@ -98,6 +100,8 @@ mod timeline;
 mod tool_words;
 
 pub use composer::COMPOSER_CONTEXT;
+use goal::goal_mode_available;
+use mt_app_core::agent_session::is_bare_goal_command;
 pub(crate) use icons::ICON_SPARKLE;
 pub use interaction::{APPROVAL_CARD_CONTEXT, QUESTION_LINE_CONTEXT};
 pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
@@ -389,6 +393,8 @@ pub struct AgentSessionView {
     elapsed_timer_task: Option<Task<()>>,
     throttle_task: Option<Task<()>>,
     pick_task: Option<Task<()>>,
+    /// B7 起的输入框附加状态（Goal 模式、目标横幅……），见 `aux_ui`。
+    aux: aux_ui::AuxUi,
     _subs: Vec<Subscription>,
 }
 
@@ -683,6 +689,7 @@ impl AgentSessionView {
             elapsed_timer_task: None,
             throttle_task: None,
             pick_task: None,
+            aux: aux_ui::AuxUi::default(),
             _subs: subs,
         };
         if let Some(st) = initial_state.as_ref() {
@@ -2283,12 +2290,19 @@ impl AgentSessionView {
             return;
         }
         let draft = self.collect_current_draft(cx);
+        // Goal 模式（R5#7）：草稿是目标，不是消息（光秃秃的 `/goal` 例外，照常走下面的命令）
+        if self.aux.goal_mode && !is_bare_goal_command(&draft.text) {
+            self.submit_goal(draft, window, cx);
+            return;
+        }
         // 整条草稿就是一条宿主命令（`/model 名`、`/effort 级`、`/plan`、`/default`）：宿主执行，
-        // 不发给 agent；参数不对时报在提示条里、草稿留着（orca R1#43）
+        // 不发给 agent；参数不对时报在提示条里、草稿留着（orca R1#43）。`/goal …` 只在宿主管
+        // 目标的 agent（Codex）上是宿主命令，别的 agent 照常发给它自己的 `/goal`
         if draft.tokens.is_empty()
             && draft.attachments.is_empty()
             && self.reply_quote.is_none()
             && let Some(command) = parse_host_slash_command(&draft.text)
+            && (!matches!(command, HostSlashCommand::Goal(_)) || self.goal_is_host_command(cx))
         {
             if self.run_host_command(command, window, cx) {
                 self.completion = None;
@@ -3645,6 +3659,7 @@ impl AgentSessionView {
                 BuiltinSlashCommand::Plan => state.capabilities.can_switch_mode && !in_plan,
                 BuiltinSlashCommand::Default => in_plan,
                 BuiltinSlashCommand::Fork => !state.turns.is_empty(),
+                BuiltinSlashCommand::Goal => goal_mode_available(state),
             })
             .collect()
     }
@@ -3764,6 +3779,7 @@ impl AgentSessionView {
                         BuiltinSlashCommand::Plan => HostSlashCommand::Plan,
                         BuiltinSlashCommand::Default => HostSlashCommand::Default,
                         BuiltinSlashCommand::Fork => HostSlashCommand::Fork,
+                        BuiltinSlashCommand::Goal => HostSlashCommand::Goal(None),
                     };
                     self.run_host_command(cmd, window, cx);
                     self.schedule_draft_save(cx);
@@ -3903,6 +3919,7 @@ impl AgentSessionView {
                     false
                 }
             },
+            HostSlashCommand::Goal(arg) => self.run_goal_command(arg, window, cx),
         }
     }
 
@@ -5545,15 +5562,20 @@ impl Render for AgentSessionView {
         };
 
         // 占位文案（orca `nativeChatComposerPlaceholder`）：运行中不变；停止中发出的消息排进
-        // 队列，写「停止后排队」（排队消息的原地编辑框自带「Edit message」）
-        let desired_placeholder = match composer_placeholder(state.status) {
-            ComposerPlaceholder::QueueAfterStop => {
-                t("agentSession", "composerPlaceholderQueueAfterStop")
+        // 队列，写「停止后排队」（排队消息的原地编辑框自带「Edit message」）。Goal 模式等
+        // 另有说法的先说（`placeholder_override`）
+        let desired_placeholder: String = match self.placeholder_override(&state) {
+            Some(text) => text,
+            None => match composer_placeholder(state.status) {
+                ComposerPlaceholder::QueueAfterStop => {
+                    t("agentSession", "composerPlaceholderQueueAfterStop")
+                }
+                ComposerPlaceholder::Default => t("agentSession", "composerPlaceholder"),
             }
-            ComposerPlaceholder::Default => t("agentSession", "composerPlaceholder"),
+            .to_string(),
         };
         if self.last_placeholder_text != desired_placeholder {
-            self.last_placeholder_text = desired_placeholder.to_string();
+            self.last_placeholder_text = desired_placeholder.clone();
             self.composer_input.update(cx, |inp, cx| {
                 inp.set_placeholder(desired_placeholder, window, cx);
             });
@@ -5956,6 +5978,8 @@ impl Render for AgentSessionView {
             .children(plan_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(diff_sheet.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(pending_el)
+            // 目标横幅（R5#7）：交互卡顶替输入框时一起让位
+            .children((!card_shown).then(|| self.render_goal_banner(&state, tokens, typo, cx)).flatten())
             .child(composer_el)
             .child(dock_end_probe);
 
@@ -6154,6 +6178,7 @@ fn host_command_description(command: BuiltinSlashCommand) -> &'static str {
         BuiltinSlashCommand::Plan => t("agentSession", "slashPlanDesc"),
         BuiltinSlashCommand::Default => t("agentSession", "slashDefaultDesc"),
         BuiltinSlashCommand::Fork => t("agentSession", "slashForkDesc"),
+        BuiltinSlashCommand::Goal => t("agentSession", "slashGoalDesc"),
     }
 }
 

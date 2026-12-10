@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2615;
+pub const ZH_ENTRY_COUNT: usize = 2637;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2615;
+pub const EN_ENTRY_COUNT: usize = 2637;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -116,6 +116,27 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("forkTooltip", "从这条回复分叉。新会话包含这条回复，直到它所在回合结束。"),
     ("forkedFrom", "分叉自"),
     ("forkedFromUnknown", "分叉自另一个会话"),
+    ("goalAttachmentsUnsupported", "设定目标前先移除附件。"),
+    ("goalBlocked", "目标受阻"),
+    ("goalChangeFailed", "没能修改目标，请再试一次。"),
+    ("goalChangeUnsupported", "这个 agent 不支持这项目标操作。"),
+    ("goalChecksMany", "{count} 次检查"),
+    ("goalChecksOne", "1 次检查"),
+    ("goalChip", "目标"),
+    ("goalClear", "清除目标"),
+    ("goalCollapse", "收起完整目标"),
+    ("goalExitMode", "退出目标模式"),
+    ("goalExpand", "展开完整目标"),
+    ("goalLastCheck", "最近一次目标检查"),
+    ("goalLimited", "目标受限"),
+    ("goalNoGoal", "这个会话里没有可以修改的目标。用 /goal 加上目标内容来设定一个。"),
+    ("goalPause", "暂停目标"),
+    ("goalPaused", "目标已暂停"),
+    ("goalPlaceholder", "描述你的目标，写清可衡量的结果效果最好"),
+    ("goalPursuing", "正在推进目标"),
+    ("goalReplaceFailed", "已清除原来的目标，但没能设定新目标，请重新设定"),
+    ("goalResume", "恢复目标"),
+    ("goalSet", "已设定目标"),
     ("hiddenCharsRemoved", "去掉了 {count} 个隐藏字符（{kinds}）。隐藏字符可能夹带你看不见的指令。"),
     ("hiddenKindBidi", "文字方向控制符"),
     ("hiddenKindTag", "Tag 字符"),
@@ -371,6 +392,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("slashDefaultDesc", "退出计划模式"),
     ("slashEffortDesc", "切换推理强度"),
     ("slashForkDesc", "从最新一条回复分叉出新会话"),
+    ("slashGoalDesc", "设定一个目标，agent 会一直推进到达成"),
     ("slashModelDesc", "切换当前会话使用的模型"),
     ("slashPlanDesc", "进入计划模式"),
     ("statusConnecting", "连接中…"),
@@ -571,6 +593,27 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("forkTooltip", "Fork from this response. The new chat includes this whole response, up to the end of its turn."),
     ("forkedFrom", "Forked from"),
     ("forkedFromUnknown", "Forked from another chat"),
+    ("goalAttachmentsUnsupported", "Remove attachments before setting a goal."),
+    ("goalBlocked", "Goal blocked"),
+    ("goalChangeFailed", "Couldn't change the goal. Try again."),
+    ("goalChangeUnsupported", "This agent can't make that goal change."),
+    ("goalChecksMany", "{count} checks"),
+    ("goalChecksOne", "1 check"),
+    ("goalChip", "Goal"),
+    ("goalClear", "Clear goal"),
+    ("goalCollapse", "Hide full goal"),
+    ("goalExitMode", "Exit goal mode"),
+    ("goalExpand", "Show full goal"),
+    ("goalLastCheck", "Last goal check"),
+    ("goalLimited", "Goal limited"),
+    ("goalNoGoal", "There is no goal to change in this chat. Set one with /goal followed by the objective."),
+    ("goalPause", "Pause goal"),
+    ("goalPaused", "Goal paused"),
+    ("goalPlaceholder", "Describe your goal, define measurable outcomes for best results"),
+    ("goalPursuing", "Pursuing goal"),
+    ("goalReplaceFailed", "The previous goal was cleared but the new goal could not be set. Set the goal again to continue"),
+    ("goalResume", "Resume goal"),
+    ("goalSet", "Goal set"),
     ("hiddenCharsRemoved", "{count} hidden characters removed ({kinds}). Hidden characters can carry instructions you can't see."),
     ("hiddenKindBidi", "bidi controls"),
     ("hiddenKindTag", "tag characters"),
@@ -826,6 +869,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("slashDefaultDesc", "Leave plan mode"),
     ("slashEffortDesc", "Change reasoning effort"),
     ("slashForkDesc", "Fork this chat from the latest response"),
+    ("slashGoalDesc", "Set a goal for the agent to pursue until it's met"),
     ("slashModelDesc", "Switch response model for this session"),
     ("slashPlanDesc", "Switch to plan mode"),
     ("statusConnecting", "Connecting…"),

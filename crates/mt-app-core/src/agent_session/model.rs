@@ -1477,6 +1477,9 @@ pub struct AgentThreadState {
     /// 本会话是从哪个会话「Fork from this response」分叉出来的（R3#34；落库 `fork_json`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<super::fork::ForkOrigin>,
+    /// 会话目标（R5#7 / R1#45，见 `thread_goal`；落 `extras_json.threadGoal`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_goal: Option<super::thread_goal::ThreadGoal>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1527,6 +1530,7 @@ impl AgentThreadState {
             last_error: None,
             pending_rewind: None,
             forked_from: None,
+            thread_goal: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -1788,6 +1792,20 @@ pub enum DriverEvent {
     /// 压缩完成后的「Context compacted」分隔行由 `StructuredNotice{kind: ContextCompacted}` 另报。
     Compacting {
         active: bool,
+    },
+    /// 宿主管的目标快照（Codex `thread/goal/updated` / `thread/goal/cleared`、`thread/goal/set`
+    /// 的回包）；`None` = 目标没了。
+    ThreadGoalUpdated {
+        goal: Option<super::thread_goal::ThreadGoal>,
+    },
+    /// Claude `/goal` 的合成回复：`Some` = 目标在跑（新设或仍是这个），`None` = 清掉了。
+    ClaudeGoalReported {
+        objective: Option<String>,
+        now_ms: i64,
+    },
+    /// Claude 注入的「Stop hook feedback:」用户消息（目标检查或别的 Stop hook 反馈），原文。
+    StopHookFeedback {
+        text: String,
     },
     TurnCompleted {
         outcome: TurnOutcome,

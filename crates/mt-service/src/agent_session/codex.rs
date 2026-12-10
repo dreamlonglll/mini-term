@@ -24,7 +24,7 @@ use mt_app_core::agent_session::{
     PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus,
     TurnDiffRef, TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category,
     format_effort_label, normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
-    parse_retry_attempt_ratio, retry_is_server_busy,
+    parse_codex_thread_goal, parse_retry_attempt_ratio, retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -32,6 +32,8 @@ use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
+
+mod goal;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1306,6 +1308,11 @@ fn parse_notification(
             DriverEvent::Compacting { active: false },
             codex_compaction_notice(),
         ],
+        // 会话目标（R5#7）：读不懂的状态（更新的 Codex）整条忽略，不当成清掉
+        "thread/goal/updated" => vec![DriverEvent::ThreadGoalUpdated {
+            goal: Some(parse_codex_thread_goal(params.get("goal")?)?),
+        }],
+        "thread/goal/cleared" => vec![DriverEvent::ThreadGoalUpdated { goal: None }],
         "error" => {
             let err_obj = params.get("error").unwrap_or(params);
             let msg = err_obj
