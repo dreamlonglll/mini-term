@@ -123,10 +123,10 @@ pub struct SuggestionGate {
 
 /// 现在该显示的建议（orca `nativeChatComposerSendState.promptSuggestion` + 输入框的
 /// `placeholderSuggestion`）。
-pub fn visible_prompt_suggestion<'a>(
-    state: &'a AgentThreadState,
+pub fn visible_prompt_suggestion(
+    state: &AgentThreadState,
     gate: SuggestionGate,
-) -> Option<&'a str> {
+) -> Option<&str> {
     if !gate.enabled
         || !gate.draft_empty
         || gate.has_attachments

@@ -356,7 +356,7 @@ impl AgentSessionView {
                     .child(expand_btn),
             );
         let last_check = expanded
-            .then(|| goal.last_check.as_deref())
+            .then_some(goal.last_check.as_deref())
             .flatten()
             .map(|reason| {
                 div()
