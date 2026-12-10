@@ -24,7 +24,7 @@ use super::model::{
 use super::session_context::session_context_for_copy;
 
 /// 分叉出来的会话记着自己的来源（落库 `agent_threads.fork_json`，schema v7）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ForkOrigin {
     /// 源会话 id（`AgentSessionId` 的字符串）。
@@ -39,19 +39,6 @@ pub struct ForkOrigin {
     pub portable: bool,
     /// portable 分叉的历史还没交给 agent（首条消息送达后清掉）。
     pub owes_history: bool,
-}
-
-impl Default for ForkOrigin {
-    fn default() -> Self {
-        Self {
-            source_id: String::new(),
-            source_title: String::new(),
-            source_forked: false,
-            through_seq: 0,
-            portable: false,
-            owes_history: false,
-        }
-    }
 }
 
 /// 一次分叉用哪条路。

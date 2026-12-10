@@ -269,7 +269,8 @@ impl ImageLightbox {
         let dims = self.image.size(0);
         let (w, h) = (dims.width.0.max(0) as u32, dims.height.0.max(0) as u32);
         let mut rgba = bytes.to_vec();
-        for px in rgba.chunks_exact_mut(4) {
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for px in pixels {
             px.swap(0, 2);
         }
         let buf = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "bad frame".to_string())?;
