@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2591;
+pub const ZH_ENTRY_COUNT: usize = 2592;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2591;
+pub const EN_ENTRY_COUNT: usize = 2592;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -146,6 +146,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("modeFullAccess", "完全访问"),
     ("modeFullAccessDesc", "编辑与命令前从不询问"),
     ("modeFullAccessDescCodex", "从不询问，可编辑任意文件并联网"),
+    ("modeFullAccessNotLaunched", "这个 Claude 会话进程启动时没有开完全访问，暂按「{mode}」运行；下次启动会话进程时以完全访问启动"),
     ("modeManual", "请求审批"),
     ("modeManualDesc", "设置未允许的编辑与命令，执行前先询问"),
     ("modeManualDescShared", "尚未获准的编辑或命令，执行前先询问"),
@@ -581,6 +582,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("modeFullAccess", "Full access"),
     ("modeFullAccessDesc", "Never asks before edits or commands"),
     ("modeFullAccessDescCodex", "Never asks; can edit any file and use the network"),
+    ("modeFullAccessNotLaunched", "This Claude session was not started with Full access, so Claude uses {mode} for now. Full access applies the next time the session process starts."),
     ("modeManual", "Ask for approval"),
     ("modeManualDesc", "Asks before edits and commands your settings don't allow"),
     ("modeManualDescShared", "Asks before edits or commands it isn't already allowed to make"),

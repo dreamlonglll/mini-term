@@ -49,6 +49,46 @@ pub struct ClaudeSessionProcess {
     /// 本回合发过 `interrupt`：之后报错的工具结果与 `error_during_execution` 收尾都算「中断」
     /// 而不是「失败」。CLI 给被停掉的工具回的是普通 `is_error` 结果，单看结果分不出来。
     interrupt_requested: AtomicBool,
+    /// 以完全访问启动（带了 `--dangerously-skip-permissions`）：只有这样的进程中途才切得进
+    /// `bypassPermissions`，别的进程 Claude 回「session was not launched with --dangerously-skip-permissions」。
+    launched_full_access: bool,
+}
+
+/// 权限相关的启动参数，口径照 orca `claudeStructuredPermissionOptions`
+/// （`src/main/claude/structured/launch/claude-structured-permission-options.ts:25-35`）：
+/// - 完全访问：只加 `--dangerously-skip-permissions`（不带 `--permission-mode`，CLI 以 bypass 启动）；
+/// - 其余档：只传 `--permission-mode <mode>`。
+///
+/// **不再无条件加 `--allow-dangerously-skip-permissions`**：B4 为了「中途能切到完全访问」给每个
+/// Claude 进程都开了这道口子，等于任何档位的进程都能被一条 `set_permission_mode` 提成免审批；
+/// orca 从不传它（`claude-structured-launch-args.ts:20-21` 把它列为宿主独占参数、用户也加不进来）。
+/// 中途切完全访问的处理见 `AgentSessionManager::set_permission_mode`。
+/// 运行中切权限要依次写给进程的档位（最后一个被接受的生效），照 orca
+/// `claudePermissionModeLadder`（`src/main/claude/structured/permissions/claude-permission-mode-ladder.ts:93-114`）：
+/// 切完全访问而进程不是以完全访问启动的 —— Claude 必然拒绝 `bypassPermissions`
+/// （「session was not launched with --dangerously-skip-permissions」），就按
+/// 「请求审批 → 代我审批」依次退（代我审批被拒就停在请求审批）；用户选的完全访问照记在会话上，
+/// 下次启动进程时带上 `--dangerously-skip-permissions`。其余情况直接写目标档。
+pub(crate) fn claude_permission_ladder(
+    requested: PermissionMode,
+    launched_full_access: bool,
+) -> Vec<PermissionMode> {
+    if requested == PermissionMode::FullAccess && !launched_full_access {
+        vec![PermissionMode::Manual, PermissionMode::Auto]
+    } else {
+        vec![requested]
+    }
+}
+
+pub(crate) fn claude_permission_args(mode: PermissionMode) -> Vec<String> {
+    if mode == PermissionMode::FullAccess {
+        vec!["--dangerously-skip-permissions".to_string()]
+    } else {
+        vec![
+            "--permission-mode".to_string(),
+            mode.as_claude_cli_arg().to_string(),
+        ]
+    }
 }
 
 pub struct ClaudeInitResult {
@@ -83,15 +123,13 @@ impl ClaudeSessionProcess {
             "--verbose".to_string(),
             "--include-partial-messages".to_string(),
             "--replay-user-messages".to_string(),
-            "--permission-mode".to_string(),
-            permission_mode.as_claude_cli_arg().to_string(),
-            // 允许会话中途切到 Full access（`set_permission_mode bypassPermissions`）；不加的话
-            // Claude 会拒绝：「session was not launched with --dangerously-skip-permissions」
-            "--allow-dangerously-skip-permissions".to_string(),
+        ];
+        args.extend(claude_permission_args(permission_mode));
+        args.extend([
             "--permission-prompt-tool".to_string(),
             "stdio".to_string(),
             "--forward-subagent-text".to_string(),
-        ];
+        ]);
         args.extend(claude_resume_args(resume_session_id, fork_session, resume_at));
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             args.push("--model".to_string());
@@ -120,6 +158,7 @@ impl ClaudeSessionProcess {
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
             interrupt_requested: AtomicBool::new(false),
+            launched_full_access: permission_mode == PermissionMode::FullAccess,
         });
 
         // 后台 stdout 读取循环
@@ -264,6 +303,11 @@ impl ClaudeSessionProcess {
             }
         }))
         .await
+    }
+
+    /// 这个进程是不是以完全访问启动的（只有这样才切得进 `bypassPermissions`）。
+    pub fn launched_full_access(&self) -> bool {
+        self.launched_full_access
     }
 
     pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<()> {
@@ -2496,6 +2540,53 @@ fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 安全口径（B4 E2E 第 11 项，照 orca `claudeStructuredPermissionOptions`）：只有完全访问档带
+    /// `--dangerously-skip-permissions`，任何档都不带 `--allow-dangerously-skip-permissions`。
+    #[test]
+    fn 只有完全访问档带跳过权限参数_其余档只传权限模式() {
+        assert_eq!(
+            claude_permission_args(PermissionMode::FullAccess),
+            ["--dangerously-skip-permissions"]
+        );
+        for mode in [
+            PermissionMode::Manual,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Auto,
+        ] {
+            let args = claude_permission_args(mode);
+            assert_eq!(args, ["--permission-mode", mode.as_claude_cli_arg()], "{mode:?}");
+            assert!(
+                args.iter().all(|a| !a.contains("dangerously")),
+                "{mode:?} 不开跳过权限的口子：{args:?}"
+            );
+        }
+        for mode in PermissionMode::all() {
+            assert!(
+                !claude_permission_args(*mode)
+                    .iter()
+                    .any(|a| a == "--allow-dangerously-skip-permissions"),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 中途切完全访问_非完全访问启动的进程按请求审批再代我审批退() {
+        assert_eq!(
+            claude_permission_ladder(PermissionMode::FullAccess, false),
+            [PermissionMode::Manual, PermissionMode::Auto]
+        );
+        assert_eq!(
+            claude_permission_ladder(PermissionMode::FullAccess, true),
+            [PermissionMode::FullAccess]
+        );
+        for mode in [PermissionMode::Manual, PermissionMode::Auto, PermissionMode::Plan] {
+            assert_eq!(claude_permission_ladder(mode, false), [mode]);
+            assert_eq!(claude_permission_ladder(mode, true), [mode]);
+        }
+    }
 
     #[test]
     fn 本会话允许把建议规则全部改成会话范围_计划审批与无建议不带() {

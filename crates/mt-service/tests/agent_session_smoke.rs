@@ -2177,6 +2177,167 @@ fn claude_rewind_forks_at_kept_turn_anchor() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 权限启动参数验收用的 Claude mock（照真 CLI 的口径）：没带 `--dangerously-skip-permissions`
+/// 启动的进程拒绝 `set_permission_mode bypassPermissions`；用户消息 `EXIT` 让进程直接退出
+/// （模拟进程重启）。启动参数逐行记进 `argv.log`，收到的权限切换记进 `modes.log`。
+const MOCK_CLAUDE_PERMS_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+fs.appendFileSync(path.join(here, 'argv.log'), JSON.stringify(argv) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const flagged = argv.includes('--dangerously-skip-permissions');
+const pi = argv.indexOf('--permission-mode');
+let mode = flagged ? 'bypassPermissions' : (pi >= 0 ? argv[pi + 1] : 'default');
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request?.subtype;
+    if (sub === 'set_permission_mode') {
+      const want = msg.request.mode;
+      fs.appendFileSync(path.join(here, 'modes.log'), JSON.stringify(want) + '\n');
+      if (want === 'bypassPermissions' && !flagged) {
+        send({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id,
+          error: 'Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions' } });
+        return;
+      }
+      mode = want;
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode } } });
+      return;
+    }
+    const response = sub === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: mode }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    const text = JSON.stringify(msg.message?.content ?? '');
+    if (text.includes('EXIT')) process.exit(0);
+    n += 1;
+    send({ type: 'system', subtype: 'init', session_id: 'claude-perms', model: 'claude-opus-5-5', permissionMode: mode });
+    send({ type: 'assistant', uuid: `perms-asst-${n}`, message: { content: [{ type: 'text', text: `answer ${n}` }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// 安全口径（B4 E2E 第 11 项，照 orca）：非完全访问档启动不带任何跳过权限的参数；中途切完全访问时
+/// 进程拒绝 bypass → 按「请求审批 → 代我审批」退、出一条警告，下次拉起进程时以
+/// `--dangerously-skip-permissions` 启动（不带 `--permission-mode`）。
+#[test]
+fn claude_full_access_flag_only_on_full_access_launch_and_midway_falls_back() {
+    let dir = make_temp_dir("claude-perms");
+    let bin = write_node_mock_bin(&dir, "mock-claude-perms", MOCK_CLAUDE_PERMS_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        let first: Vec<String> = serde_json::from_value(argv[0].clone()).unwrap();
+        assert!(
+            first.iter().all(|a| !a.contains("dangerously")),
+            "请求审批档启动不开跳过权限的口子：{first:?}"
+        );
+        let pm = first.iter().position(|a| a == "--permission-mode").expect("带 --permission-mode");
+        assert_eq!(first[pm + 1], "manual");
+
+        // 中途切完全访问：bypass 被拒 → 依次写 manual、auto，停在 auto，并出警告
+        mgr.set_permission_mode(&s.id, PermissionMode::FullAccess);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mgr.snapshot(&s.id).unwrap().permission_mode == PermissionMode::Auto {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("退到代我审批");
+        let modes: Vec<String> = read_jsonl(&dir.join("modes.log"))
+            .into_iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(modes, ["manual", "auto"], "进程不是完全访问启动的，不去碰 bypass");
+        use mt_app_core::agent_session::NoticeLevel;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert!(
+            snap.turns.iter().flat_map(|t| t.items.iter()).any(|it| matches!(
+                it,
+                TimelineItem::SystemNotice { level: NoticeLevel::Warning, text, .. } if text.contains("Claude")
+            )),
+            "说明没切进完全访问、眼下按哪档跑"
+        );
+
+        // 进程退出后再发消息：以完全访问拉起
+        let _ = mgr
+            .send_submission_async(
+                &s.id,
+                ComposerSubmission {
+                    text: "EXIT".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                },
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status != AgentRunStatus::Working && snap.status != AgentRunStatus::Connecting {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("进程退出后回合收尾");
+        let turns = mgr.snapshot(&s.id).unwrap().turns.len();
+        send_and_wait_idle(&mgr, &s.id, "q3", turns + 1).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        assert_eq!(argv.len(), 2, "进程重新拉起过一次");
+        let second: Vec<String> = serde_json::from_value(argv[1].clone()).unwrap();
+        assert!(second.iter().any(|a| a == "--dangerously-skip-permissions"), "{second:?}");
+        assert!(
+            !second.iter().any(|a| a == "--permission-mode" || a == "--allow-dangerously-skip-permissions"),
+            "完全访问启动只带 --dangerously-skip-permissions：{second:?}"
+        );
+        assert_eq!(mgr.snapshot(&s.id).unwrap().permission_mode, PermissionMode::FullAccess);
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Codex：sandbox 逐回合下发（中途切 Plan 即只读，其余模式沿用线程自己的写入策略）；
 /// 「回到此处」后下次连接走 `thread/fork` + `lastTurnId = 保留回合的 id`。
 #[test]
