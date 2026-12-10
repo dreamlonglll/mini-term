@@ -180,17 +180,22 @@ pub(super) fn render_composer(
     let show_alt_send_chip = is_working && !is_editing_queued && has_text && can_steer;
     let alt_send_is_steer = enter_to_queue; // 默认 Enter 排队，则旁置「插话引导」；互换后旁置「排队」
 
-    div()
-        .flex_none()
-        .w_full()
-        .flex()
-        .flex_col()
-        .children(queued_bar)
-        .children(completion_popup)
-        .children(active_popover)
-        .children(editing_banner)
-        .child(
-            div()
+    // 补全浮层 / 各弹窗浮在输入卡（连同编辑排队横幅）正上方，绝对定位、不占布局高度：
+    // 放进文档流会把 Composer 撑高、压矮时间线，整页随之往上跳一截。各卡片自身 `occlude()`，
+    // 盖在时间线上时滚轮 / 悬停 / 点击不漏到下面的消息行；卡片两侧的透明区照常穿透。
+    let popover_layer = (completion_popup.is_some() || active_popover.is_some()).then(|| {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_full()
+            .flex()
+            .flex_col()
+            .children(completion_popup)
+            .children(active_popover)
+    });
+
+    let input_region = div()
                 .key_context(COMPOSER_CONTEXT)
                 .w_full()
                 .flex()
@@ -615,7 +620,23 @@ pub(super) fn render_composer(
                                         }),
                                 ),
                         ),
-                ),
+                );
+
+    div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children(queued_bar)
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(editing_banner)
+                .child(input_region)
+                .children(popover_layer),
         )
         .into_any_element()
 }
@@ -1352,6 +1373,7 @@ fn render_completion_popup(
         .pb(px(6.0))
         .child(
             box_div
+                .occlude()
                 .max_h(px(250.0))
                 .overflow_y_scroll()
                 .rounded(px(10.0))
@@ -1640,6 +1662,7 @@ fn render_model_effort_popover(
             wrapper.child(
                 div()
                     .id("agent-model-effort-popover")
+                    .occlude()
                     .w(px(300.0))
                     .p(px(10.0))
                     .rounded(px(10.0))
@@ -1807,6 +1830,7 @@ fn render_mode_popover(
             wrapper.child(
                 div()
                     .id("agent-mode-popover")
+                    .occlude()
                     .w(px(292.0))
                     .p(px(8.0))
                     .rounded(px(10.0))
@@ -1943,6 +1967,7 @@ fn render_more_controls_popover(
         .child(
             div()
                 .id("agent-more-controls-popover")
+                .occlude()
                 .w(px(260.0))
                 .p(px(8.0))
                 .rounded(px(10.0))

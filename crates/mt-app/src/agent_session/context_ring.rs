@@ -172,6 +172,7 @@ pub(super) fn render_context_popover(
     Some(
         div()
             .id("agent-context-popover")
+            .occlude()
             .w(px(236.0))
             .p(px(10.0))
             .rounded(px(10.0))
