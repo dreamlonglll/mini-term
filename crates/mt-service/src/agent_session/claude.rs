@@ -1756,6 +1756,7 @@ fn parse_claude_models(init: &Value) -> Vec<ModelOption> {
                 resolved_id,
                 supported_efforts,
                 default_effort: None,
+                is_default: false,
             })
         })
         .collect()

@@ -124,6 +124,7 @@ mod tests {
             resolved_id: None,
             supported_efforts: Vec::new(),
             default_effort: None,
+            is_default: false,
         }
     }
 

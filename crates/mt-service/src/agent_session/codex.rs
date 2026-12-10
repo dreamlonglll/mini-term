@@ -800,6 +800,7 @@ fn parse_model_list(v: &Value) -> Vec<ModelOption> {
                 resolved_id: None,
                 supported_efforts,
                 default_effort,
+                is_default: item.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect()
@@ -2067,5 +2068,19 @@ mod sandbox_policy_tests {
             replayed.as_slice(),
             [DriverEvent::ThinkingFinished { duration_ms: None, .. }]
         ));
+    }
+
+    /// R1#9：`model/list` 的 `isDefault` 进 `ModelOption::is_default`（模型弹层里默认那一行从不折叠）。
+    #[test]
+    fn model_list_keeps_is_default() {
+        let v = serde_json::json!({
+            "data": [
+                { "id": "gpt-6.1", "displayName": "GPT-6.1", "isDefault": true },
+                { "id": "gpt-5.4", "displayName": "GPT-5.4" }
+            ]
+        });
+        let models = parse_model_list(&v);
+        assert!(models[0].is_default);
+        assert!(!models[1].is_default);
     }
 }

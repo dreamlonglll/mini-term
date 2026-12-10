@@ -30,7 +30,7 @@ use mt_app_core::agent_session::{
     PrimaryButton, SendAllBlock, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
     composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
     fit_composer_toolbar, is_pasted_image_path, model_pill_label, steer_chord_preview,
-    steer_preview_interrupts,
+    steer_preview_interrupts, ModelPickerRow,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -2192,6 +2192,55 @@ fn render_reply_strip(
     )
 }
 
+/// 「More models (N)」/「Fewer models」切换行（orca `AgentPickerLegacyModelsToggle`：与模型行同高同
+/// 高亮，右侧 14px chevron，展开时朝下）。点它或高亮时 Enter 切换，弹层不关（R1#9）。
+fn render_legacy_models_toggle(
+    midx: usize,
+    highlight: usize,
+    total: usize,
+    expanded: bool,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let label = if expanded {
+        t("agentSession", "fewerModels").to_string()
+    } else {
+        tr!("agentSession", "moreModelsWithCount", total = total)
+    };
+    div()
+        .id("model-legacy-toggle")
+        .h(px(28.0))
+        .flex_none()
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .when(midx == highlight, |row| row.bg(tokens.hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _window, cx| {
+            if this.model_highlight != midx {
+                this.model_highlight = midx;
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(typo.xs_size())
+                .text_color(tokens.text_body)
+                .child(label),
+        )
+        .child(super::timeline::disclosure_chevron("model-legacy", expanded, 14.0, tokens.text_muted))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.toggle_legacy_models(expanded, cx);
+        }))
+        .into_any_element()
+}
+
 /// 模型 · effort 弹层（orca `NativeChatSessionOptionPickers`：384px、向上右对齐、搜索框自动获焦、
 /// 多词搜索、↑↓ / Enter 选择、选完不关、行内只放名称与右侧固定的 ✓ 位；底部一行 effort 轨道）。
 fn render_model_effort_popover(
@@ -2201,15 +2250,15 @@ fn render_model_effort_popover(
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let models = view.filtered_models(state, cx);
-    let highlight = view.model_highlight.min(models.len().saturating_sub(1));
+    let rows = view.model_rows(state, cx);
+    let highlight = view.model_highlight.min(rows.len().saturating_sub(1));
     let current_model_id = state
         .active_model_option()
         .map(|m| m.id.clone())
         .or_else(|| state.model.clone());
     let max_w = (view.panel_width_px - 2.0 * composer_gutter_x(view.panel_width_px)).max(200.0);
 
-    let list: AnyElement = if state.available_models.is_empty() || models.is_empty() {
+    let list: AnyElement = if state.available_models.is_empty() || rows.is_empty() {
         div()
             .px(px(8.0))
             .py(px(10.0))
@@ -2229,7 +2278,13 @@ fn render_model_effort_popover(
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .children(models.into_iter().enumerate().map(|(midx, m)| {
+            .children(rows.into_iter().enumerate().map(|(midx, row)| {
+                let m = match row {
+                    ModelPickerRow::Model(m) => m,
+                    ModelPickerRow::LegacyToggle { total, expanded } => {
+                        return render_legacy_models_toggle(midx, highlight, total, expanded, tokens, typo, cx);
+                    }
+                };
                 let selected = current_model_id
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case(&m.id));
@@ -2269,6 +2324,7 @@ fn render_model_effort_popover(
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_model(mid.clone(), window, cx);
                     }))
+                    .into_any_element()
             }))
             .into_any_element()
     };

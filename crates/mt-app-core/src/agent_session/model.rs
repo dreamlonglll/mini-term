@@ -318,6 +318,9 @@ pub struct ModelOption {
     pub supported_efforts: Vec<EffortOption>,
     /// 该模型推荐的默认推理强度（如 Codex `defaultReasoningEffort`）。
     pub default_effort: Option<String>,
+    /// CLI 标的默认模型（Codex `isDefault`）：模型弹层里从不折叠 / 隐藏（R1#9）。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

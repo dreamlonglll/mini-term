@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2670;
+pub const ZH_ENTRY_COUNT: usize = 2672;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2670;
+pub const EN_ENTRY_COUNT: usize = 2672;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -98,6 +98,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("exitCode", "退出 {code}"),
     ("exitPlanMode", "退出规划模式"),
     ("expandMessage", "显示全文"),
+    ("fewerModels", "收起模型"),
     ("filesLoadFailed", "扫描项目文件失败：{err}"),
     ("findCloseTip", "关闭"),
     ("findInChat", "在聊天中查找"),
@@ -185,6 +186,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("modePlanDesc", "只读分析与制定方案，批准后再开始修改"),
     ("modelTip", "切换模型"),
     ("moreControlsTip", "更多聊天控件"),
+    ("moreModelsWithCount", "更多模型（{total}）"),
     ("newMessagesDivider", "NEW"),
     ("newSessionFirstMessage", "首条消息（可选，创建后立即发出）"),
     ("newSessionTip", "新建 AI GUI 会话"),
@@ -608,6 +610,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("exitCode", "exit {code}"),
     ("exitPlanMode", "Exit plan mode"),
     ("expandMessage", "Show more"),
+    ("fewerModels", "Fewer models"),
     ("filesLoadFailed", "Failed to scan project files: {err}"),
     ("findCloseTip", "Close"),
     ("findInChat", "Find in chat"),
@@ -695,6 +698,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("modePlanDesc", "Read-only exploration and planning before applying edits"),
     ("modelTip", "Switch model"),
     ("moreControlsTip", "More chat controls"),
+    ("moreModelsWithCount", "More models ({total})"),
     ("newMessagesDivider", "NEW"),
     ("newSessionFirstMessage", "First message (optional, sent right after creating)"),
     ("newSessionTip", "New AI GUI session"),

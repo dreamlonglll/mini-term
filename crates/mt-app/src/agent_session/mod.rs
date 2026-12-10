@@ -36,8 +36,8 @@ use gpui_component::input::{
 };
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
-    AgentThreadState, FollowUpBehavior, ModelOption, STEER_CHORD_HOLD_MS, SteerPreview,
-    ComposerPlaceholder, ToolbarFit, composer_placeholder, model_option_search_matches,
+    AgentThreadState, FollowUpBehavior, STEER_CHORD_HOLD_MS, SteerPreview,
+    ComposerPlaceholder, ToolbarFit, composer_placeholder, ModelPickerRow, model_picker_rows,
     running_send_behavior,
     BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
     ComposerTriggerKind, DraftInlineToken, InlinePillKind, KeyedRow,
@@ -87,6 +87,8 @@ mod e2e_fix_tests;
 mod find;
 mod history_window;
 mod link_menu;
+#[cfg(test)]
+mod model_picker_tests;
 mod icons;
 mod interaction;
 mod message_rows;
@@ -325,6 +327,9 @@ pub struct AgentSessionView {
     pub(super) more_controls_open: bool,
     /// 模型弹层里键盘 / 悬停高亮的那一行（过滤后列表的下标）与列表滚动句柄。
     pub(super) model_highlight: usize,
+    /// 模型弹层里旧模型那一截：用户点过「More models / Fewer models」就按用户的（`None` = 没点过，
+    /// 当前模型是旧模型时自动展开）。每次打开弹层重来（R1#9）。
+    pub(super) legacy_models_choice: Option<bool>,
     pub(super) model_list_scroll: ScrollHandle,
     /// 权限下拉的焦点（打开即聚焦，↑↓ / 首字母 / Enter / Esc）与高亮行。
     pub(super) mode_menu_focus: FocusHandle,
@@ -646,6 +651,7 @@ impl AgentSessionView {
             mode_popover_open: false,
             more_controls_open: false,
             model_highlight: 0,
+            legacy_models_choice: None,
             model_list_scroll: ScrollHandle::new(),
             mode_menu_focus: cx.focus_handle(),
             mode_highlight: 0,
@@ -1857,6 +1863,7 @@ impl AgentSessionView {
                 inp.set_value(String::new(), window, cx);
                 inp.focus_handle(cx).focus(window, cx);
             });
+            self.legacy_models_choice = None;
             // 高亮落在当前模型上（cmdk 打开时选中当前值）
             self.model_highlight = self
                 .snapshot(cx)
@@ -1865,9 +1872,9 @@ impl AgentSessionView {
                         .active_model_option()
                         .map(|m| m.id.clone())
                         .or_else(|| st.model.clone())?;
-                    st.available_models
-                        .iter()
-                        .position(|m| m.id.eq_ignore_ascii_case(&current))
+                    self.model_rows(&st, cx).iter().position(|row| {
+                        matches!(row, ModelPickerRow::Model(m) if m.id.eq_ignore_ascii_case(&current))
+                    })
                 })
                 .unwrap_or(0);
         } else {
@@ -1898,15 +1905,35 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 模型弹层按当前搜索词过滤后的列表（渲染与键盘选择共用同一份）。
-    pub(super) fn filtered_models(&self, state: &AgentThreadState, cx: &App) -> Vec<ModelOption> {
+    /// 模型弹层按当前搜索词列出的行（渲染与键盘选择共用同一份）：隐藏的别名只在搜索时出，
+    /// 旧模型折进末尾的「More models (N)」（R1#9，见 `mt_app_core::agent_session::model_catalog`）。
+    pub(super) fn model_rows(&self, state: &AgentThreadState, cx: &App) -> Vec<ModelPickerRow> {
         let query = self.model_search_input.read(cx).value().to_string();
-        state
-            .available_models
-            .iter()
-            .filter(|m| model_option_search_matches(&query, m))
-            .cloned()
-            .collect()
+        let current = state
+            .active_model_option()
+            .map(|m| m.id.clone())
+            .or_else(|| state.model.clone());
+        model_picker_rows(
+            state.driver,
+            &state.available_models,
+            &query,
+            current.as_deref(),
+            self.legacy_models_choice,
+        )
+    }
+
+    /// 「More models (N)」/「Fewer models」：切换旧模型那一截，高亮留在切换行上。
+    pub(super) fn toggle_legacy_models(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.legacy_models_choice = Some(!expanded);
+        if let Some(state) = self.snapshot(cx)
+            && let Some(ix) = self
+                .model_rows(&state, cx)
+                .iter()
+                .position(|r| matches!(r, ModelPickerRow::LegacyToggle { .. }))
+        {
+            self.model_highlight = ix;
+        }
+        cx.notify();
     }
 
     pub(super) fn model_search_focused(&self, window: &Window, cx: &App) -> bool {
@@ -1921,7 +1948,7 @@ impl AgentSessionView {
         let Some(state) = self.snapshot(cx) else {
             return;
         };
-        let len = self.filtered_models(&state, cx).len();
+        let len = self.model_rows(&state, cx).len();
         if len == 0 {
             return;
         }
@@ -1937,10 +1964,17 @@ impl AgentSessionView {
         let Some(state) = self.snapshot(cx) else {
             return;
         };
-        let models = self.filtered_models(&state, cx);
-        if let Some(m) = models.get(self.model_highlight.min(models.len().saturating_sub(1))) {
-            let id = m.id.clone();
-            self.choose_model(id, window, cx);
+        let rows = self.model_rows(&state, cx);
+        match rows.get(self.model_highlight.min(rows.len().saturating_sub(1))) {
+            Some(ModelPickerRow::Model(m)) => {
+                let id = m.id.clone();
+                self.choose_model(id, window, cx);
+            }
+            Some(ModelPickerRow::LegacyToggle { expanded, .. }) => {
+                let expanded = *expanded;
+                self.toggle_legacy_models(expanded, cx);
+            }
+            None => {}
         }
     }
 
@@ -8446,6 +8480,7 @@ mod tests {
                             description: Some("Balanced".into()),
                             supported_efforts: vec![],
                             default_effort: None,
+                            is_default: false,
                         },
                         ModelOption {
                             id: "claude-opus-4-6".into(),
@@ -8454,6 +8489,7 @@ mod tests {
                             description: Some("Deep reasoning".into()),
                             supported_efforts: vec![],
                             default_effort: None,
+                            is_default: false,
                         },
                     ],
                     efforts: vec![
@@ -8780,6 +8816,7 @@ mod tests {
                         description: None,
                         supported_efforts: vec![],
                         default_effort: None,
+                        is_default: false,
                     }],
                     efforts: vec![
                         effort("low", "Low"),
