@@ -380,8 +380,13 @@ use mt_i18n::{
 /// 合并后原样叠加。B3 自身：`agentSession` 工具运行句式、行动词、任务清单变化、子代理组与中断后继续 +102、
 /// 旧 Work Log / PlanCard / 子代理卡文案 −13；交互卡 `prompt*` +42、旧审批 / 提问卡文案 −13；回合 diff 行与汇总卡
 /// +6 −1，设置页「显示回合改动汇总」`settings.appearance.chatShowTurnDiffs{,Desc}` +2（净 +125）。
+///
+/// 2520 → 2547：B2 消息与正文渲染对齐 orca —— `agentSession` 补代码块换行提示、压缩 / 清空分隔行与压缩前后
+/// token 数、限流重试活动行 6 种句式、消息时间分档、发送失败、粘贴文本附件名、推理块进行中、操作行「滚到开头」、
+/// 「回退对话和文件」与「会话空闲时可用」、发送中活动行（+27）；`rewindHereDesc` / `rewindHereOk` /
+/// `rewindRestoreFilesLabel` / `statusWorking` 改文案不改键。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2520;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2547;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
