@@ -272,18 +272,18 @@ impl CodexProcess {
 
         // 1. 响应客户端 RPC
         if has_id && method.is_none() {
-            if let Some(id_num) = msg.get("id").and_then(Value::as_i64) {
-                if let Some(tx) = self.pending_rpc.lock().remove(&id_num) {
-                    if let Some(err) = msg.get("error") {
-                        let emsg = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown rpc error");
-                        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
-                        let _ = tx.send(Err(anyhow!("codex rpc error ({code}): {emsg}")));
-                    } else {
-                        let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
-                    }
+            if let Some(id_num) = msg.get("id").and_then(Value::as_i64)
+                && let Some(tx) = self.pending_rpc.lock().remove(&id_num)
+            {
+                if let Some(err) = msg.get("error") {
+                    let emsg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown rpc error");
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                    let _ = tx.send(Err(anyhow!("codex rpc error ({code}): {emsg}")));
+                } else {
+                    let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                 }
             }
             return;
@@ -375,10 +375,10 @@ impl CodexServerPool {
 
     async fn ensure_process(&self, cwd: &Path) -> Result<Arc<CodexProcess>> {
         let mut guard = self.proc.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if existing.is_alive() {
-                return Ok(Arc::clone(existing));
-            }
+        if let Some(existing) = guard.as_ref()
+            && existing.is_alive()
+        {
+            return Ok(Arc::clone(existing));
         }
         let override_path = self.binary_override.lock().clone();
         let fresh = CodexProcess::spawn_and_initialize(override_path.as_deref(), cwd).await?;

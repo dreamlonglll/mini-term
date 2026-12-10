@@ -867,10 +867,8 @@ impl AgentSessionDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT id FROM agent_threads")?;
         let mut set = HashSet::new();
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            if let Ok(id) = row {
-                set.insert(id);
-            }
+        for id in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            set.insert(id);
         }
         Ok(set)
     }
@@ -962,7 +960,7 @@ impl AgentSessionDb {
 
 enum PersistCmd {
     Patch {
-        patch: ThreadWritePatch,
+        patch: Box<ThreadWritePatch>,
         immediate: bool,
     },
     SetTabOpen {
@@ -1017,7 +1015,10 @@ impl AgentPersistWriter {
     }
 
     pub fn enqueue(&self, patch: ThreadWritePatch, immediate: bool) {
-        let _ = self.tx.send(PersistCmd::Patch { patch, immediate });
+        let _ = self.tx.send(PersistCmd::Patch {
+            patch: Box::new(patch),
+            immediate,
+        });
     }
 
     pub fn set_tab_open(&self, id: AgentSessionId, is_open_tab: bool) {
@@ -1116,9 +1117,9 @@ fn run_writer_loop(
             PersistCmd::Patch { patch, immediate } => {
                 let sid = patch.thread_id.clone();
                 if let Some(existing) = pending.get_mut(&sid) {
-                    existing.merge_from(patch);
+                    existing.merge_from(*patch);
                 } else {
-                    pending.insert(sid, patch);
+                    pending.insert(sid, *patch);
                 }
                 if immediate {
                     flush_pending(&mut pending, &mut deadline);

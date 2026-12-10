@@ -5,7 +5,7 @@
 //!   即 token 数，可带 `k` / `M` 后缀；不足 100k 按 100k 下限；读不懂的值 CLI 忽略，这里也忽略。
 //!   设置文件 `env` 块里的同名变量会被 CLI 套进自己的进程环境，所以压过宿主进程环境。
 //! - 设置文件按 local（`<cwd>/.claude/settings.local.json`）> project（`<cwd>/.claude/settings.json`）
-//!   > user（`$CLAUDE_CONFIG_DIR/settings.json`，缺省 `~/.claude/settings.json`）逐个看，第一个对该
+//!   \> user（`$CLAUDE_CONFIG_DIR/settings.json`，缺省 `~/.claude/settings.json`）逐个看，第一个对该
 //!   模型给出值的文件说了算；同一文件里 `modelSettings.<模型>.autoCompactWindow` 压过顶层
 //!   `autoCompactWindow`。`modelSettings` 的键是规范模型名（`claude-opus-5-5`），会话报上来的
 //!   `[1m]` / 日期后缀 / 厂商前缀形式都要对得上。
@@ -215,7 +215,7 @@ mod tests {
             "modelSettings": { "claude-opus-5-5": { "effortLevel": "xhigh", "autoCompactWindow": 500000 } }
         });
         assert_eq!(
-            resolve_with(&no_env, &[user.clone()], "claude-opus-5-5"),
+            resolve_with(&no_env, std::slice::from_ref(&user), "claude-opus-5-5"),
             Some(500_000)
         );
         // 没有专属条目的模型落到顶层
@@ -239,7 +239,7 @@ mod tests {
             "anthropic/claude-opus-5-5",
         ] {
             assert_eq!(
-                resolve_with(&no_env, &[user.clone()], model),
+                resolve_with(&no_env, std::slice::from_ref(&user), model),
                 Some(500_000),
                 "{model}"
             );
@@ -252,7 +252,7 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                resolve_with(&no_env, &[user.clone()], model),
+                resolve_with(&no_env, std::slice::from_ref(&user), model),
                 None,
                 "{model}"
             );
@@ -266,7 +266,7 @@ mod tests {
             "claude-opus-5-5": { "autoCompactWindow": 600000 }
         } });
         assert_eq!(
-            resolve_with(&no_env, &[user.clone()], "claude-opus-5-5"),
+            resolve_with(&no_env, std::slice::from_ref(&user), "claude-opus-5-5"),
             Some(600_000)
         );
         assert_eq!(
@@ -363,7 +363,10 @@ mod tests {
 
         let user = json!({ "autoCompactWindow": 500000 });
         let env = |k: &str| (k == ENV_DISABLE_COMPACT).then(|| "1".to_string());
-        assert_eq!(resolve_with(&env, &[user.clone()], "claude-opus-5-5"), None);
+        assert_eq!(
+            resolve_with(&env, std::slice::from_ref(&user), "claude-opus-5-5"),
+            None
+        );
         let env_off = |k: &str| (k == ENV_DISABLE_COMPACT).then(|| "0".to_string());
         assert_eq!(
             resolve_with(&env_off, &[user], "claude-opus-5-5"),

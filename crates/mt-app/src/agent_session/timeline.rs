@@ -414,6 +414,7 @@ pub(super) struct ProjectOptions<'a> {
 }
 
 /// 兼容无附加选项的投影薄包装（用于单测及初始投影）。
+#[cfg(test)]
 pub(super) fn project_rows(
     state: &AgentThreadState,
     expanded_turns: &HashSet<u64>,

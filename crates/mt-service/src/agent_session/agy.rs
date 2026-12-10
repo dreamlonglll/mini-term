@@ -687,10 +687,10 @@ impl AgyAcpPool {
 
             match outcome_res {
                 Ok(Ok(val)) => {
-                    if let Some(usage) = val.get("usage") {
-                        if let Some(ev) = parse_acp_usage_event(usage) {
-                            proc_bg.emit_to(&sid_bg, ev);
-                        }
+                    if let Some(usage) = val.get("usage")
+                        && let Some(ev) = parse_acp_usage_event(usage)
+                    {
+                        proc_bg.emit_to(&sid_bg, ev);
                     }
 
                     let stop_reason = val

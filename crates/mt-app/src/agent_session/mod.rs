@@ -1430,9 +1430,8 @@ impl AgentSessionView {
             } => {
                 self.cached_rows = Rc::new(next);
                 self.scroller_state.update(cx, |scroller, cx| {
-                    if old_len == 0 && new_len > 0 {
-                        scroller.reset(new_len, cx);
-                    } else if !scroller.splice(old_range, new_count, cx) {
+                    let first_fill = old_len == 0 && new_len > 0;
+                    if first_fill || !scroller.splice(old_range, new_count, cx) {
                         scroller.reset(new_len, cx);
                     }
                 });
@@ -1674,12 +1673,12 @@ impl AgentSessionView {
 
     fn dismiss_new_divider(&mut self, cx: &mut Context<Self>) {
         self.new_divider_arriving = false;
-        if self.new_divider.take().is_some() {
-            if let Some(st) = self.snapshot(cx) {
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let next = self.project_rows_for_state(&st, now_ms);
-                self.apply_projected_rows(next, cx);
-            }
+        if self.new_divider.take().is_some()
+            && let Some(st) = self.snapshot(cx)
+        {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let next = self.project_rows_for_state(&st, now_ms);
+            self.apply_projected_rows(next, cx);
         }
     }
 

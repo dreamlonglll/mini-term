@@ -56,10 +56,10 @@ fn resolve_executable_in(
     override_path: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> ResolvedProgram {
-    if let Some(p) = override_path {
-        if !p.as_os_str().is_empty() {
-            return classify_path(p.to_path_buf());
-        }
+    if let Some(p) = override_path
+        && !p.as_os_str().is_empty()
+    {
+        return classify_path(p.to_path_buf());
     }
 
     let direct = Path::new(program);
@@ -82,17 +82,17 @@ fn resolve_executable_in(
                 return ResolvedProgram::Direct(local_bin);
             }
         }
-        if program.eq_ignore_ascii_case("codex") {
-            if let Some(local_app) = dirs::data_local_dir() {
-                let candidate = local_app
-                    .join("Programs")
-                    .join("OpenAI")
-                    .join("Codex")
-                    .join("bin")
-                    .join("codex.exe");
-                if candidate.is_file() {
-                    return ResolvedProgram::Direct(candidate);
-                }
+        if program.eq_ignore_ascii_case("codex")
+            && let Some(local_app) = dirs::data_local_dir()
+        {
+            let candidate = local_app
+                .join("Programs")
+                .join("OpenAI")
+                .join("Codex")
+                .join("bin")
+                .join("codex.exe");
+            if candidate.is_file() {
+                return ResolvedProgram::Direct(candidate);
             }
         }
         if program.eq_ignore_ascii_case("agy")
@@ -129,10 +129,10 @@ fn resolve_executable_in(
 fn classify_path(path: PathBuf) -> ResolvedProgram {
     #[cfg(windows)]
     {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
-                return ResolvedProgram::WindowsBatch(path);
-            }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        {
+            return ResolvedProgram::WindowsBatch(path);
         }
     }
     ResolvedProgram::Direct(path)

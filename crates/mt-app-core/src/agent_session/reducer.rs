@@ -221,15 +221,13 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
 pub fn derive_auto_title(text: &str) -> Option<String> {
     let first_line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     let mut out = String::new();
-    let mut count = 0usize;
     let mut truncated = false;
-    for g in first_line.graphemes(true) {
+    for (count, g) in first_line.graphemes(true).enumerate() {
         if count >= AUTO_TITLE_MAX_GRAPHEMES {
             truncated = true;
             break;
         }
         out.push_str(g);
-        count += 1;
     }
     if truncated {
         out.push('…');
@@ -409,10 +407,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     }
                     effects.persist_delta.replace_all_turns = true;
                 }
-                if !state.custom_title {
-                    if let Some(title) = first_user_title(&state.turns) {
-                        state.title = title;
-                    }
+                if !state.custom_title
+                    && let Some(title) = first_user_title(&state.turns)
+                {
+                    state.title = title;
                 }
             }
             effects.structural_changed = true;
@@ -471,10 +469,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                             .iter()
                             .any(|it| matches!(it, TimelineItem::UserMessage { .. }));
                         if !has_user {
-                            if !state.custom_title {
-                                if let Some(t) = derive_auto_title(&sub.text) {
-                                    state.title = t;
-                                }
+                            if !state.custom_title
+                                && let Some(t) = derive_auto_title(&sub.text)
+                            {
+                                state.title = t;
                             }
                             last.items.insert(
                                 0,
@@ -495,10 +493,11 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 let seq = state.turns.last().map(|t| t.seq + 1).unwrap_or(1);
                 let mut items = Vec::new();
                 if let Some(sub) = user_submission {
-                    if !state.custom_title && state.turns.is_empty() {
-                        if let Some(t) = derive_auto_title(&sub.text) {
-                            state.title = t;
-                        }
+                    if !state.custom_title
+                        && state.turns.is_empty()
+                        && let Some(t) = derive_auto_title(&sub.text)
+                    {
+                        state.title = t;
                     }
                     items.push(TimelineItem::UserMessage {
                         id: format!("user-{seq}"),
@@ -742,11 +741,11 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 },
             )) = found
             {
-                if let Some(text) = output_text {
-                    if !text.is_empty() {
-                        out.clear();
-                        append_capped(out, &text, MAX_TOOL_OUTPUT_BYTES);
-                    }
+                if let Some(text) = output_text
+                    && !text.is_empty()
+                {
+                    out.clear();
+                    append_capped(out, &text, MAX_TOOL_OUTPUT_BYTES);
                 }
                 if file_diff.is_some() {
                     *fd = file_diff;
@@ -846,15 +845,13 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 tool_use_id: Some(tid),
                 ..
             } = &interaction
+                && let Some(turn) = state.turns.last_mut()
             {
-                if let Some(turn) = state.turns.last_mut() {
-                    let seq = turn.seq;
-                    if let Some((idx, TimelineItem::ToolCall { status, .. })) =
-                        find_item_mut(turn, tid)
-                    {
-                        *status = ToolStatus::WaitingApproval;
-                        effects.persist_delta.mark_item(seq, idx);
-                    }
+                let seq = turn.seq;
+                if let Some((idx, TimelineItem::ToolCall { status, .. })) = find_item_mut(turn, tid)
+                {
+                    *status = ToolStatus::WaitingApproval;
+                    effects.persist_delta.mark_item(seq, idx);
                 }
             }
             if !state
@@ -884,19 +881,17 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 tool_use_id: Some(tid),
                 ..
             }) = &removed
+                && let Some(turn) = state.turns.last_mut()
             {
-                if let Some(turn) = state.turns.last_mut() {
-                    let seq = turn.seq;
-                    if let Some((idx, TimelineItem::ToolCall { status, .. })) =
-                        find_item_mut(turn, tid)
-                    {
-                        *status = if denied {
-                            ToolStatus::Denied
-                        } else {
-                            ToolStatus::Running
-                        };
-                        effects.persist_delta.mark_item(seq, idx);
-                    }
+                let seq = turn.seq;
+                if let Some((idx, TimelineItem::ToolCall { status, .. })) = find_item_mut(turn, tid)
+                {
+                    *status = if denied {
+                        ToolStatus::Denied
+                    } else {
+                        ToolStatus::Running
+                    };
+                    effects.persist_delta.mark_item(seq, idx);
                 }
             }
             // §5.4：审批答完后在时间线留一条轻量的决策记录（结构化 `record` 供 orca 记录行 /
@@ -1021,10 +1016,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             } else if let Some(v) = turn_cost_usd {
                 state.usage.total_cost_usd += v;
             }
-            if let Some(c) = turn_cost_usd {
-                if let Some(turn) = state.turns.last_mut() {
-                    turn.cost_usd = Some(c);
-                }
+            if let Some(c) = turn_cost_usd
+                && let Some(turn) = state.turns.last_mut()
+            {
+                turn.cost_usd = Some(c);
             }
             effects.content_changed = true;
             effects.persist_delta.thread_meta = true;
@@ -1347,10 +1342,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             settle_goal_on_turn_end(state, outcome, now_ms, &mut effects);
 
-            if let Some(c) = cost_usd {
-                if c > state.usage.total_cost_usd {
-                    state.usage.total_cost_usd = c;
-                }
+            if let Some(c) = cost_usd
+                && c > state.usage.total_cost_usd
+            {
+                state.usage.total_cost_usd = c;
             }
 
             match outcome {
@@ -1932,10 +1927,10 @@ fn should_adopt_driver_history(
 fn first_user_title(turns: &[AgentTurn]) -> Option<String> {
     for turn in turns {
         for item in &turn.items {
-            if let TimelineItem::UserMessage { text, .. } = item {
-                if let Some(t) = derive_auto_title(text) {
-                    return Some(t);
-                }
+            if let TimelineItem::UserMessage { text, .. } = item
+                && let Some(t) = derive_auto_title(text)
+            {
+                return Some(t);
             }
         }
     }

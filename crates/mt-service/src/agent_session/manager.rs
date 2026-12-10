@@ -520,12 +520,11 @@ impl AgentSessionManager {
         self: &Arc<Self>,
         req: ResumeSessionRequest,
     ) -> AgentThreadState {
-        if !req.fork {
-            if let Some((_, existing_id)) = self.find_open_by_cli_session_id(&req.cli_session_id) {
-                if let Some(snap) = self.snapshot(&existing_id) {
-                    return snap;
-                }
-            }
+        if !req.fork
+            && let Some((_, existing_id)) = self.find_open_by_cli_session_id(&req.cli_session_id)
+            && let Some(snap) = self.snapshot(&existing_id)
+        {
+            return snap;
         }
 
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -568,11 +567,10 @@ impl AgentSessionManager {
         state.updated_at_ms = now_ms;
 
         // 若本地尚无缓存回合，尝试借用 mt-ai 的本机历史阅读器做首屏快速填充
-        if state.turns.is_empty() {
-            if let Some(turns) = load_local_preview_turns(req.driver, &req.cli_session_id, &req.cwd)
-            {
-                state.turns = turns;
-            }
+        if state.turns.is_empty()
+            && let Some(turns) = load_local_preview_turns(req.driver, &req.cli_session_id, &req.cwd)
+        {
+            state.turns = turns;
         }
 
         let id = state.id.clone();
@@ -900,13 +898,13 @@ impl AgentSessionManager {
         // 正在运行的 Codex Steer 路径
         if is_working && submission.steer && driver_kind == AgentDriverKind::CodexAppServer {
             let guard = slot.driver_handle.lock().await;
-            if let ActiveDriverHandle::Codex { thread_id } = &*guard {
-                if let Some(tid) = active_turn_id {
-                    return self
-                        .codex_pool
-                        .steer_turn(&cwd, thread_id, &tid, &submission)
-                        .await;
-                }
+            if let ActiveDriverHandle::Codex { thread_id } = &*guard
+                && let Some(tid) = active_turn_id
+            {
+                return self
+                    .codex_pool
+                    .steer_turn(&cwd, thread_id, &tid, &submission)
+                    .await;
             }
         }
 
@@ -1153,7 +1151,8 @@ impl AgentSessionManager {
 
     /// 响应权限审批或提问表单。
     pub fn reply_interaction(self: &Arc<Self>, id: &AgentSessionId, reply: InteractionReply) {
-        let _ = self.reply_interaction_with_ack(id, reply);
+        // 回复已在 runtime 上 spawn 出去，这里不等回执：直接丢掉接收端
+        drop(self.reply_interaction_with_ack(id, reply));
     }
 
     pub async fn reply_interaction_async(
@@ -2414,7 +2413,7 @@ impl AgentSessionManager {
         let slots: Vec<Arc<SessionSlot>> = self.sessions.write().drain().map(|(_, s)| s).collect();
         let codex_pool = Arc::clone(&self.codex_pool);
         let agy_pool = Arc::clone(&self.agy_pool);
-        let _ = self.runtime.block_on(async move {
+        self.runtime.block_on(async move {
             for slot in slots {
                 if let Some(abort) = slot.pump_abort.lock().take() {
                     abort.abort();

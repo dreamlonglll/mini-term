@@ -251,9 +251,7 @@ pub fn decode_pill_token_id(id: &str) -> Option<InlinePillKind> {
         }
     }
     if let Some(rest) = id.strip_prefix(PILL_PREFIX_IMAGE) {
-        let mut parts = rest.splitn(2, '|');
-        let name = parts.next()?;
-        let path = parts.next()?;
+        let (name, path) = rest.split_once('|')?;
         if !path.is_empty() {
             return Some(InlinePillKind::Image {
                 path: path.to_string(),

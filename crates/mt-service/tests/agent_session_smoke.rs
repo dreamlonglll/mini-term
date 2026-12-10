@@ -612,12 +612,11 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
         // 等待服务端审批请求落进状态
         let req_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(snap) = mgr.snapshot(&s1.id) {
-                    if let Some(PendingInteraction::ToolApproval { request_id, .. }) =
+                if let Some(snap) = mgr.snapshot(&s1.id)
+                    && let Some(PendingInteraction::ToolApproval { request_id, .. }) =
                         snap.pending_interactions.first()
-                    {
-                        return request_id.clone();
-                    }
+                {
+                    return request_id.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -786,12 +785,11 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
         // 1. 收到 AskUserQuestion 交互卡
         let ask_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(snap) = mgr.snapshot(&s1.id) {
-                    if let Some(PendingInteraction::UserQuestion { request_id, .. }) =
+                if let Some(snap) = mgr.snapshot(&s1.id)
+                    && let Some(PendingInteraction::UserQuestion { request_id, .. }) =
                         snap.pending_interactions.first()
-                    {
-                        return request_id.clone();
-                    }
+                {
+                    return request_id.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -815,16 +813,15 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
         // （orca 只给 Allow / Allow for this session / Deny），由驱动留着，「本会话允许」时按 session 范围回传
         let write_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(snap) = mgr.snapshot(&s1.id) {
-                    if let Some(PendingInteraction::ToolApproval {
+                if let Some(snap) = mgr.snapshot(&s1.id)
+                    && let Some(PendingInteraction::ToolApproval {
                         request_id,
                         suggestions,
                         ..
                     }) = snap.pending_interactions.first()
-                    {
-                        assert!(suggestions.is_empty(), "建议不该挂到卡片上成为单独按钮");
-                        return request_id.clone();
-                    }
+                {
+                    assert!(suggestions.is_empty(), "建议不该挂到卡片上成为单独按钮");
+                    return request_id.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

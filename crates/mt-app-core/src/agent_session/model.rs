@@ -1016,6 +1016,8 @@ pub enum InteractionRecord {
 }
 
 /// 时间线上的原子展示条目。
+// 不 Box `ToolCall`：它是落盘 / 跨 crate 的 serde 类型，构造与解构点遍布三个 crate，换 Box 改动面过大
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum TimelineItem {

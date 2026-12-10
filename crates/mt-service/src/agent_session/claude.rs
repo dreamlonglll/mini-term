@@ -564,18 +564,18 @@ impl ClaudeSessionProcess {
         match mtype {
             "control_response" => {
                 let resp = msg.get("response").unwrap_or(&Value::Null);
-                if let Some(rid) = resp.get("request_id").and_then(Value::as_str) {
-                    if let Some(waiter) = self.pending_ctrl.lock().remove(rid) {
-                        if resp.get("subtype").and_then(Value::as_str) == Some("error") {
-                            let err_msg = resp
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("control_request error");
-                            let _ = waiter.send(Err(anyhow!("{err_msg}")));
-                        } else {
-                            let _ = waiter
-                                .send(Ok(resp.get("response").cloned().unwrap_or(Value::Null)));
-                        }
+                if let Some(rid) = resp.get("request_id").and_then(Value::as_str)
+                    && let Some(waiter) = self.pending_ctrl.lock().remove(rid)
+                {
+                    if resp.get("subtype").and_then(Value::as_str) == Some("error") {
+                        let err_msg = resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("control_request error");
+                        let _ = waiter.send(Err(anyhow!("{err_msg}")));
+                    } else {
+                        let _ =
+                            waiter.send(Ok(resp.get("response").cloned().unwrap_or(Value::Null)));
                     }
                 }
             }
@@ -848,39 +848,35 @@ impl ClaudeSessionProcess {
                     let _ = tx.send(DriverEvent::StopHookFeedback { text });
                     return;
                 }
-                if let Some(content) = msg.get("message").and_then(|m| m.get("content")) {
-                    if let Some(blocks) = content.as_array() {
-                        // 顶层 `tool_use_result` 是整条消息一份：只有一个 tool_result 时才能确定归属
-                        let result_count = blocks
-                            .iter()
-                            .filter(|b| {
-                                b.get("type").and_then(Value::as_str) == Some("tool_result")
-                            })
-                            .count();
-                        let tool_use_result =
-                            msg.get("tool_use_result").filter(|_| result_count == 1);
-                        for b in blocks {
-                            if b.get("type").and_then(Value::as_str) == Some("tool_result") {
-                                if let Some(tid) = b.get("tool_use_id").and_then(Value::as_str) {
-                                    let interrupted =
-                                        self.interrupt_requested.load(Ordering::SeqCst);
-                                    for ev in stream_state.on_tool_result(
-                                        tid,
-                                        b,
-                                        tool_use_result,
-                                        interrupted,
-                                        now_ms,
-                                    ) {
-                                        let _ = tx.send(ev);
-                                    }
+                if let Some(content) = msg.get("message").and_then(|m| m.get("content"))
+                    && let Some(blocks) = content.as_array()
+                {
+                    // 顶层 `tool_use_result` 是整条消息一份：只有一个 tool_result 时才能确定归属
+                    let result_count = blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                        .count();
+                    let tool_use_result = msg.get("tool_use_result").filter(|_| result_count == 1);
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            if let Some(tid) = b.get("tool_use_id").and_then(Value::as_str) {
+                                let interrupted = self.interrupt_requested.load(Ordering::SeqCst);
+                                for ev in stream_state.on_tool_result(
+                                    tid,
+                                    b,
+                                    tool_use_result,
+                                    interrupted,
+                                    now_ms,
+                                ) {
+                                    let _ = tx.send(ev);
                                 }
-                            } else if b.get("type").and_then(Value::as_str) == Some("text")
-                                && let Some(t) = b.get("text").and_then(Value::as_str)
-                                // 2.1.340 写的是 `[Request interrupted by user for tool use]`
-                                && t.contains("[Request interrupted by user")
-                            {
-                                stream_state.saw_user_interrupt = true;
                             }
+                        } else if b.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(t) = b.get("text").and_then(Value::as_str)
+                            // 2.1.340 写的是 `[Request interrupted by user for tool use]`
+                            && t.contains("[Request interrupted by user")
+                        {
+                            stream_state.saw_user_interrupt = true;
                         }
                     }
                 }
@@ -2508,7 +2504,7 @@ impl ClaudeTaskList {
     }
 }
 
-fn extract_claude_exit_code(block: &Value, text: &str, is_err: bool) -> Option<i32> {
+fn extract_claude_exit_code(block: &Value, text: &str, _is_err: bool) -> Option<i32> {
     if let Some(code) = block
         .get("exit_code")
         .or_else(|| block.get("exitCode"))
@@ -2536,7 +2532,7 @@ fn extract_claude_exit_code(block: &Value, text: &str, is_err: bool) -> Option<i
             }
         }
     }
-    if is_err { None } else { None }
+    None
 }
 
 fn extract_claude_tool_diff(name: &str, input: &Value) -> Option<InlineFileDiff> {

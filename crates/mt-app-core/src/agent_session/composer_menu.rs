@@ -816,9 +816,8 @@ fn is_skill_name_char(ch: char) -> bool {
 fn find_skill_mention_spans(text: &str) -> Vec<SkillMentionSpan> {
     let mut out = Vec::new();
     let mut prev_is_ws_or_start = true;
-    let mut iter = text.char_indices().peekable();
 
-    while let Some((idx, ch)) = iter.next() {
+    for (idx, ch) in text.char_indices() {
         if prev_is_ws_or_start && is_currency_symbol(ch) {
             let name_start = idx + ch.len_utf8();
             let rest = &text[name_start..];
