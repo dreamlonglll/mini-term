@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2641;
+pub const ZH_ENTRY_COUNT: usize = 2645;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2641;
+pub const EN_ENTRY_COUNT: usize = 2645;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -388,6 +388,9 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("sessionIdCopied", "已复制会话 ID"),
     ("showFullOutput", "显示完整输出"),
     ("showMoreFiles", "展开其余 {count} 个文件"),
+    ("sideChatNoReply", "有了第一条回复之后才能用。"),
+    ("sideChatReplyRunning", "这条回复结束后才能用。"),
+    ("sideChatTextOnly", "侧聊只能带文字。移除附件后再发送。"),
     ("skillSourceBuiltIn", "内置"),
     ("skillSourcePersonal", "个人"),
     ("skillSourcePlugin", "插件"),
@@ -399,6 +402,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("slashGoalDesc", "设定一个目标，agent 会一直推进到达成"),
     ("slashModelDesc", "切换当前会话使用的模型"),
     ("slashPlanDesc", "进入计划模式"),
+    ("slashSideDesc", "在旁边分叉出的会话里问个题外问题"),
     ("statusConnecting", "连接中…"),
     ("statusDetached", "待唤醒"),
     ("statusError", "异常"),
@@ -869,6 +873,9 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("sessionIdCopied", "Session ID copied"),
     ("showFullOutput", "Show full output"),
     ("showMoreFiles", "Show {count} more"),
+    ("sideChatNoReply", "Available after the first reply."),
+    ("sideChatReplyRunning", "Available when this reply finishes."),
+    ("sideChatTextOnly", "Side chats take text only. Remove attachments, then send it again."),
     ("skillSourceBuiltIn", "Built-in"),
     ("skillSourcePersonal", "Personal"),
     ("skillSourcePlugin", "Plugin"),
@@ -880,6 +887,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("slashGoalDesc", "Set a goal for the agent to pursue until it's met"),
     ("slashModelDesc", "Switch response model for this session"),
     ("slashPlanDesc", "Switch to plan mode"),
+    ("slashSideDesc", "Ask a side question in a fork beside this chat"),
     ("statusConnecting", "Connecting…"),
     ("statusDetached", "Detached"),
     ("statusError", "Error"),

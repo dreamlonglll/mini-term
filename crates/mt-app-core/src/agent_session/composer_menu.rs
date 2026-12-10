@@ -74,16 +74,22 @@ pub enum BuiltinSlashCommand {
     /// `/goal`：进入 Goal 模式（R5#7）。Codex 是宿主命令；Claude 等只在 agent 自带 `/goal` 时
     /// 出现，替掉 agent 那一行（orca `structuredAgentSessionPickEntersGoalMode`）。
     Goal,
+    /// `/side 问题`：在旁边分叉出的会话里问个题外问题（R1#46）。选中只补全成 `/side `，发送才执行。
+    Side,
+    /// `/btw 问题`：同 `/side`。
+    Btw,
 }
 
 impl BuiltinSlashCommand {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Model,
         Self::Effort,
         Self::Plan,
         Self::Default,
         Self::Fork,
         Self::Goal,
+        Self::Side,
+        Self::Btw,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -94,6 +100,8 @@ impl BuiltinSlashCommand {
             Self::Default => "default",
             Self::Fork => "fork",
             Self::Goal => "goal",
+            Self::Side => "side",
+            Self::Btw => "btw",
         }
     }
 
@@ -102,6 +110,7 @@ impl BuiltinSlashCommand {
         match self {
             Self::Model => "[model]",
             Self::Effort => "[level]",
+            Self::Side | Self::Btw => "<question>",
             Self::Plan | Self::Default | Self::Fork | Self::Goal => "",
         }
     }
@@ -110,8 +119,13 @@ impl BuiltinSlashCommand {
     pub const fn requires_prompt_start(self) -> bool {
         match self {
             Self::Model | Self::Effort => false,
-            Self::Plan | Self::Default | Self::Fork | Self::Goal => true,
+            Self::Plan | Self::Default | Self::Fork | Self::Goal | Self::Side | Self::Btw => true,
         }
+    }
+
+    /// 选中只补全成文本、等发送时才执行的命令（`/side`、`/btw` 后面要写问题）。
+    pub const fn completes_only(self) -> bool {
+        matches!(self, Self::Side | Self::Btw)
     }
 }
 
@@ -1200,6 +1214,9 @@ mod tests {
         };
         assert!(names(vec![cmd("goal", true, &[])]).is_empty());
         assert_eq!(names(vec![cmd("goal", false, &[])]), ["goal"]);
+        // `/side`、`/btw` 换成宿主的侧聊（orca 的行替掉 agent 自己的）
+        assert!(names(vec![cmd("btw", true, &[]), cmd("side", false, &[])]).is_empty());
+        assert!(BuiltinSlashCommand::Btw.completes_only() && !BuiltinSlashCommand::Fork.completes_only());
     }
 
     #[test]

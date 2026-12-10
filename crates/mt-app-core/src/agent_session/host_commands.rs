@@ -36,6 +36,18 @@ impl HostSlashCommand {
     }
 }
 
+/// `/side 问题` 或 `/btw 问题`（整条草稿就是它；问题可以为空 = 只开侧聊）→ 问题。orca
+/// `parseNativeChatSideChatDraft`。
+pub fn parse_side_chat_command(text: &str) -> Option<String> {
+    let rest = text.trim().strip_prefix('/')?;
+    let (name, question) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw"))
+        .then(|| question.to_string())
+}
+
 /// `/goal` 的参数 → 对目标的改动（orca `structuredAgentSessionGoalChange`）。
 pub fn goal_change_from_argument(argument: &str) -> super::thread_goal::GoalChange {
     use super::thread_goal::{GoalChange, GoalStatusChange};
@@ -179,6 +191,16 @@ mod tests {
             Some(HostSlashCommand::Goal(Some("修完 lint".into())))
         );
         assert_eq!(parse_host_slash_command("/goals"), None);
+    }
+
+    #[test]
+    fn 侧聊命令_整条草稿才算() {
+        assert_eq!(parse_side_chat_command("/btw 这个函数为什么慢？").as_deref(), Some("这个函数为什么慢？"));
+        assert_eq!(parse_side_chat_command(" /SIDE\n多行\n问题 ").as_deref(), Some("多行\n问题"));
+        assert_eq!(parse_side_chat_command("/side").as_deref(), Some(""));
+        assert_eq!(parse_side_chat_command("/sidebar x"), None);
+        assert_eq!(parse_side_chat_command("顺便 /btw x"), None);
+        assert_eq!(parse_host_slash_command("/btw x"), None, "不是 parse_host_slash_command 管的");
     }
 
     #[test]

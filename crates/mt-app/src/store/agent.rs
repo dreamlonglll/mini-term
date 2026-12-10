@@ -249,6 +249,53 @@ impl AppStore {
         Some(pane_id)
     }
 
+    /// 把 GUI Agent Session 开在锚点 pane 右侧新分出的一格里并聚焦（`/side` 侧聊开在源会话旁边，
+    /// orca `beginNativeChatSideChatPlacement` 把侧聊挪到源旁边一列）。锚点已经不在布局里时退回
+    /// [`Self::open_agent_pane`]（作为页签开在当前面板）。
+    pub fn open_agent_pane_beside(
+        &mut self,
+        project_id: &str,
+        id: AgentSessionId,
+        anchor_pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.sync_agent_summaries();
+        if let Some((owner_pid, existing_pane_id)) = self.find_agent_pane(&id) {
+            self.ensure_agent_view(&id, window, cx);
+            self.jump_to_pane(&owner_pid, &existing_pane_id, window, cx);
+            return Some(existing_pane_id);
+        }
+        let pane = self.build_agent_pane(&id)?;
+        let pane_id = pane.id.clone();
+        if self.active_project_id.as_deref() != Some(project_id) {
+            self.set_active_project(project_id, cx);
+        }
+        let inserted = self
+            .project_states
+            .get_mut(project_id)
+            .and_then(|state| {
+                let inserted = state.layout_of_pane_mut(anchor_pane_id)?.insert_split(
+                    anchor_pane_id,
+                    crate::tree::SplitDirection::Horizontal,
+                    SplitNode::leaf(pane),
+                );
+                // 最大化时新分出的格子在被隐藏的整树里，看不见：先还原
+                if inserted {
+                    state.maximized_pane_id = None;
+                }
+                Some(inserted)
+            })
+            .unwrap_or(false);
+        if !inserted {
+            return self.open_agent_pane(project_id, id, Some(anchor_pane_id.to_string()), window, cx);
+        }
+        self.ensure_agent_view(&id, window, cx);
+        self.after_layout_change(project_id, cx);
+        self.jump_to_pane(project_id, &pane_id, window, cx);
+        Some(pane_id)
+    }
+
     /// 新建一个项目级面板并以 GUI Agent Session 起步（供右侧 `TerminalsPanel` 的 `+` 菜单使用）。
     pub fn open_agent_panel(
         &mut self,

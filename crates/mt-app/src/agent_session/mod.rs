@@ -96,13 +96,14 @@ mod markdown_keys;
 mod message_rows;
 mod new_dialog;
 mod scroller;
+mod side_chat;
 mod theme;
 mod timeline;
 mod tool_words;
 
 pub use composer::COMPOSER_CONTEXT;
 use goal::goal_mode_available;
-use mt_app_core::agent_session::is_bare_goal_command;
+use mt_app_core::agent_session::{is_bare_goal_command, parse_side_chat_command};
 pub(crate) use icons::ICON_SPARKLE;
 pub use interaction::{APPROVAL_CARD_CONTEXT, QUESTION_LINE_CONTEXT};
 pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
@@ -2296,6 +2297,11 @@ impl AgentSessionView {
             self.submit_goal(draft, window, cx);
             return;
         }
+        // 侧聊（R1#46）：`/side 问题` / `/btw 问题` 在旁边分叉出的会话里问，不发给本会话的 agent
+        if let Some(question) = parse_side_chat_command(&draft.text) {
+            self.run_side_chat(question, draft, window, cx);
+            return;
+        }
         // 整条草稿就是一条宿主命令（`/model 名`、`/effort 级`、`/plan`、`/default`）：宿主执行，
         // 不发给 agent；参数不对时报在提示条里、草稿留着（orca R1#43）。`/goal …` 只在宿主管
         // 目标的 agent（Codex）上是宿主命令，别的 agent 照常发给它自己的 `/goal`
@@ -3661,6 +3667,7 @@ impl AgentSessionView {
                 BuiltinSlashCommand::Default => in_plan,
                 BuiltinSlashCommand::Fork => !state.turns.is_empty(),
                 BuiltinSlashCommand::Goal => goal_mode_available(state),
+                BuiltinSlashCommand::Side | BuiltinSlashCommand::Btw => true,
             })
             .collect()
     }
@@ -3766,7 +3773,7 @@ impl AgentSessionView {
                 insert_text(self, &format!("/{name} "), window, cx);
             }
             CompletionAction::Host(command) => {
-                if execute {
+                if execute && !command.completes_only() {
                     let (next_text, next_cursor) = replace_text_range(&cur, start, end, "");
                     self.composer_input.update(cx, |input, cx| {
                         input.set_value(next_text, window, cx);
@@ -3781,6 +3788,8 @@ impl AgentSessionView {
                         BuiltinSlashCommand::Default => HostSlashCommand::Default,
                         BuiltinSlashCommand::Fork => HostSlashCommand::Fork,
                         BuiltinSlashCommand::Goal => HostSlashCommand::Goal(None),
+                        // `completes_only` 的命令走不到这里（上面只补全文本）
+                        BuiltinSlashCommand::Side | BuiltinSlashCommand::Btw => return,
                     };
                     self.run_host_command(cmd, window, cx);
                     self.schedule_draft_save(cx);
@@ -6185,6 +6194,7 @@ fn host_command_description(command: BuiltinSlashCommand) -> &'static str {
         BuiltinSlashCommand::Default => t("agentSession", "slashDefaultDesc"),
         BuiltinSlashCommand::Fork => t("agentSession", "slashForkDesc"),
         BuiltinSlashCommand::Goal => t("agentSession", "slashGoalDesc"),
+        BuiltinSlashCommand::Side | BuiltinSlashCommand::Btw => t("agentSession", "slashSideDesc"),
     }
 }
 

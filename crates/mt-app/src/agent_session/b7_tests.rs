@@ -321,6 +321,188 @@ fn claude_直接敲的_goal_原样发给_agent(cx: &mut gpui::TestAppContext) {
     assert!(!goal_mode(vcx, &view));
 }
 
+/// 会话开在项目布局里（侧聊要在它旁边分屏），CLI 路径指向不存在的文件：分叉后的预热连接与问题
+/// 发送都会当场失败，不会真起 claude。
+fn open_project_view(
+    cx: &mut gpui::TestAppContext,
+) -> (
+    Entity<AgentSessionView>,
+    &mut gpui::VisualTestContext,
+    Arc<AgentSessionManager>,
+    AgentSessionId,
+    Entity<AppStore>,
+) {
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    cx.update(toast::init);
+    cx.update(crate::menu::init);
+    cx.update(crate::hotkeys::bind_keys);
+    let root = std::env::temp_dir();
+    let config = mt_config::AppConfig {
+        projects: vec![mt_config::ProjectConfig::new(
+            "p1",
+            "b7-proj",
+            root.to_string_lossy().into_owned(),
+        )],
+        last_active_project_id: Some("p1".into()),
+        ..Default::default()
+    };
+    let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+    cx.update(|cx| AppStore::set_global(store.clone(), cx));
+    let mgr = store.read_with(cx, |s, _| s.agent_manager());
+    let missing = root.join("mt-b7-no-such-cli.exe");
+    mgr.update_binaries(mt_service::agent_session::DriverBinaryConfig {
+        codex_path: Some(missing.clone()),
+        claude_path: Some(missing.clone()),
+        agy_path: Some(missing),
+    });
+    let created = mgr.create_session(CreateSessionRequest {
+        project_id: "p1".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: root,
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: true,
+    });
+    let id = created.id.clone();
+    struct Host(Entity<AgentSessionView>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+    let (host, vcx) = cx.add_window_view(|window, cx| {
+        Host(store.update(cx, |s, cx| {
+            s.open_agent_pane("p1", created.id.clone(), None, window, cx);
+            s.agent_view(&created.id).unwrap().clone()
+        }))
+    });
+    let view = host.read_with(&*vcx, |h, _| h.0.clone());
+    (view, vcx, mgr, id, store)
+}
+
+fn notice_texts(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> Vec<String> {
+    view.read_with(&*vcx, |v, _| {
+        v.composer_notices.ordered().into_iter().map(|n| n.text.clone()).collect()
+    })
+}
+
+/// R1#46：`/btw 问题` 从最新一条已结束的回复分叉，分叉开在源会话右侧新分出的一格，问题发到分叉；
+/// 源会话不多回合、不排队，草稿清掉。还没有回复时拒绝并提示；带附件时拒绝；菜单选中只补全。
+#[gpui::test]
+fn 侧聊_btw_分叉到右侧一格_问题发到分叉_源会话不动(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, mgr, id, store) = open_project_view(cx);
+    settle(vcx, &view);
+
+    // 还没有回复：拒绝，草稿留着
+    set_composer(vcx, &view, "/btw 先问一句");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(notice_texts(vcx, &view), [t("agentSession", "sideChatNoReply").to_string()]);
+    assert_eq!(composer_text(vcx, &view), "/btw 先问一句");
+    assert_eq!(mgr.all_snapshots().len(), 1, "没有分叉");
+
+    // 一个结束了的回合
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "第一问".into(),
+                    ..ComposerSubmission::default()
+                }),
+                now_ms: 1_000,
+            },
+            DriverEvent::TextDelta {
+                item_id: "a1".into(),
+                delta: "第一答".into(),
+            },
+            DriverEvent::TurnCompleted {
+                outcome: mt_app_core::agent_session::TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2_000,
+            },
+        ],
+    );
+    settle(vcx, &view);
+    let source_turns = mgr.snapshot(&id).unwrap().turns.len();
+
+    // 菜单里选中 /btw 只补全成「/btw 」，不执行
+    set_composer(vcx, &view, "");
+    vcx.simulate_input("/bt");
+    let menu_has_btw = view.read_with(&*vcx, |v, _| {
+        v.completion
+            .as_ref()
+            .is_some_and(|p| p.items.iter().any(|i| i.label == "/btw"))
+    });
+    assert!(menu_has_btw, "菜单里有 /btw");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(composer_text(vcx, &view), "/btw ");
+    assert_eq!(mgr.all_snapshots().len(), 1, "只补全，不分叉");
+
+    vcx.simulate_input("这个函数为什么慢？");
+    vcx.simulate_keystrokes("enter");
+    settle(vcx, &view);
+
+    let all = mgr.all_snapshots();
+    assert_eq!(all.len(), 2, "分叉出一个新会话");
+    let fork = all.iter().find(|s| s.id != id).unwrap();
+    assert_eq!(fork.forked_from.as_ref().unwrap().source_id, id.as_str());
+    let asked = |st: &mt_app_core::agent_session::AgentThreadState| {
+        st.queued_prompts.iter().any(|q| q.text == "这个函数为什么慢？")
+            || st.turns.iter().flat_map(|t| t.items.iter()).any(|it| {
+                matches!(it, TimelineItem::UserMessage { text, .. } if text == "这个函数为什么慢？")
+            })
+    };
+    assert!(asked(&mgr.snapshot(&fork.id).unwrap()), "问题发到分叉里");
+    let source = mgr.snapshot(&id).unwrap();
+    assert_eq!(source.turns.len(), source_turns, "源会话不多回合");
+    assert!(source.queued_prompts.is_empty() && !asked(&source), "源会话不收这个问题");
+    assert_eq!(composer_text(vcx, &view), "", "发出去了清草稿");
+
+    // 分叉开在源会话旁边新分出的一格（不是同一格里的页签）
+    let (src_pane, fork_pane) = (id.tracker_id(), fork.id.tracker_id());
+    store.read_with(&*vcx, |s, _| {
+        let state = s.project_state("p1").unwrap();
+        let panel = state.panel_id_of_pane(&src_pane).unwrap();
+        assert_eq!(state.panel_id_of_pane(&fork_pane), Some(panel), "同一个面板");
+        let layout = &state.panels.iter().find(|p| p.id == panel).unwrap().layout;
+        match layout {
+            crate::tree::SplitNode::Split {
+                direction, children, ..
+            } => {
+                assert_eq!(*direction, crate::tree::SplitDirection::Horizontal);
+                assert_eq!(children.len(), 2, "左右两格");
+                assert!(children[0].pane(&src_pane).is_some(), "源会话在左");
+                assert!(children[1].pane(&fork_pane).is_some(), "分叉在右");
+            }
+            other => panic!("应当分屏：{other:?}"),
+        }
+    });
+
+    // 草稿里带附件：拒绝
+    view.update(&mut *vcx, |v, _| {
+        v.attachments.push(MessageAttachment::FileMention {
+            path: "src/main.rs".into(),
+            display: "main.rs".into(),
+        });
+    });
+    set_composer(vcx, &view, "/side 带文件");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        notice_texts(vcx, &view).contains(&t("agentSession", "sideChatTextOnly").to_string()),
+        "只带文字"
+    );
+    assert_eq!(mgr.all_snapshots().len(), 2);
+}
+
 /// Codex（宿主管目标）：光秃秃的 `/goal` 进 Goal 模式；目标快照来了出横幅，在跑的目标给暂停、
 /// 暂停的给恢复。
 #[gpui::test]
