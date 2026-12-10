@@ -467,6 +467,20 @@ pub struct ReplyQuote {
     pub excerpt: String,
 }
 
+/// 限流重试的结构化状态（orca `NativeChatRetryStatus`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RateLimitRetry {
+    /// 第几次重试。
+    pub attempt: Option<u32>,
+    /// 共几次。
+    pub max_attempts: Option<u32>,
+    /// 下一次重试的时刻（Unix 毫秒）；驱动没报延迟时为 `None`（不显示倒计时）。
+    pub retry_at_ms: Option<i64>,
+    /// 服务端繁忙（529 / overloaded），文案用「Server busy」而不是「Rate limited」。
+    pub server_busy: bool,
+}
+
 /// Composer 提交负载。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
