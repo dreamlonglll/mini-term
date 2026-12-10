@@ -317,6 +317,124 @@ pub fn retry_status_parts(retry: &RateLimitRetry, now_ms: i64) -> RetryStatusPar
     }
 }
 
+/// 驱动报的重试是不是「服务端繁忙」而非限流（orca `provider-retry-activity.ts` `classifyRetryKind`）：
+/// HTTP 429、错误码属于限流一族、或没有状态码且原始消息里有 `429` / 「rate limit」字样的算限流，
+/// 其余（5xx / overloaded / 连不上）一律算繁忙。
+pub fn retry_is_server_busy(status: Option<u16>, error_code: Option<&str>, raw: &str) -> bool {
+    const RATE_LIMIT_CODES: &[&str] = &[
+        "rate_limit",
+        "rate_limit_exceeded",
+        "ratelimitexceeded",
+        "too_many_requests",
+        "toomanyrequests",
+    ];
+    if status == Some(429) {
+        return false;
+    }
+    if let Some(code) = error_code {
+        let code = code.trim().to_ascii_lowercase().replace('-', "_");
+        if RATE_LIMIT_CODES.contains(&code.as_str()) {
+            return false;
+        }
+    }
+    if status.is_none() {
+        let has_429 = raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "429");
+        let lower = raw.to_ascii_lowercase();
+        // orca 只认 `\b429\b`；Codex 的限流消息常常只有文字没有状态码，这里多认一种文字写法
+        if has_429 || lower.contains("rate limit") || lower.contains("too many requests") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Codex 重连状态 `Reconnecting... 2/5` 里的「第几次 / 共几次」（orca `parseRetryAttemptRatio`）。
+pub fn parse_retry_attempt_ratio(text: &str) -> Option<(u32, u32)> {
+    let trimmed = text.trim();
+    let head = trimmed.get(..12)?;
+    if !head.eq_ignore_ascii_case("reconnecting") {
+        return None;
+    }
+    let rest = &trimmed[12..];
+    let rest = rest
+        .strip_prefix("...")
+        .or_else(|| rest.strip_prefix('…'))?;
+    let (a, b) = rest.trim().split_once('/')?;
+    let attempt: u32 = a.trim().parse().ok()?;
+    let max: u32 = b.trim().parse().ok()?;
+    (attempt > 0 && max >= attempt).then_some((attempt, max))
+}
+
+/// 驱动没给原始消息时的兜底（orca：`429 Too Many Requests` / `529 Overloaded` 等）。
+pub fn retry_fallback_message(status: Option<u16>) -> Option<String> {
+    let status = status?;
+    let reason = match status {
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        529 => "Overloaded",
+        _ => return Some(status.to_string()),
+    };
+    Some(format!("{status} {reason}"))
+}
+
+/// 压缩前后的上下文 token 数（驱动报多少记多少，存进 `ContextCompacted` 通知的 `details`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactionSizes {
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
+/// 把压缩前后 token 数写成通知 `details` 存的 JSON（两样都没有返回 `None`）。
+pub fn compaction_details_json(sizes: CompactionSizes) -> Option<String> {
+    if sizes.before.is_none() && sizes.after.is_none() {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    if let Some(before) = sizes.before {
+        obj.insert("preTokens".into(), before.into());
+    }
+    if let Some(after) = sizes.after {
+        obj.insert("postTokens".into(), after.into());
+    }
+    Some(serde_json::Value::Object(obj).to_string())
+}
+
+/// 读回 [`compaction_details_json`] 写的 JSON；读不懂按「不知道大小」处理。
+pub fn parse_compaction_sizes(details: Option<&str>) -> CompactionSizes {
+    let Some(value) = details.and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+    else {
+        return CompactionSizes::default();
+    };
+    let read = |key: &str| value.get(key).and_then(serde_json::Value::as_u64).filter(|&n| n > 0);
+    CompactionSizes {
+        before: read("preTokens"),
+        after: read("postTokens"),
+    }
+}
+
+/// 压缩分隔行里的 token 数缩写：`950` / `9.8k` / `152k` / `1.2M`（orca 「152k → 9.8k tokens」）。
+pub fn format_token_count_short(n: u64) -> String {
+    fn trim_one_decimal(v: f64, unit: &str) -> String {
+        let s = format!("{v:.1}");
+        let s = s.strip_suffix(".0").unwrap_or(&s);
+        format!("{s}{unit}")
+    }
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 10_000 {
+        trim_one_decimal(n as f64 / 1_000.0, "k")
+    } else if n < 999_500 {
+        format!("{}k", (n as f64 / 1_000.0).round() as u64)
+    } else {
+        trim_one_decimal(n as f64 / 1_000_000.0, "M")
+    }
+}
+
 /// 回复引用摘录的上限（orca `EXCERPT_MAX`）。
 pub const REPLY_EXCERPT_MAX_CHARS: usize = 500;
 
@@ -426,6 +544,7 @@ mod tests {
             max_attempts: Some(10),
             retry_at_ms: Some(20_000),
             server_busy: false,
+            raw_message: None,
         };
         assert_eq!(
             retry_status_parts(&retry, 8_100),
@@ -441,6 +560,60 @@ mod tests {
             ..RateLimitRetry::default()
         };
         assert_eq!(retry_status_parts(&no_max, 0).attempt, None);
+    }
+
+    #[test]
+    fn 重试按状态码与错误码分限流和服务端繁忙() {
+        assert!(!retry_is_server_busy(Some(429), None, ""));
+        assert!(!retry_is_server_busy(None, Some("rate_limit_exceeded"), ""));
+        assert!(!retry_is_server_busy(None, Some("Rate-Limit"), ""));
+        assert!(!retry_is_server_busy(None, None, "HTTP 429 from upstream"));
+        // 有状态码时以状态码为准（orca 只在没有状态码时看原文里的 429）
+        assert!(retry_is_server_busy(Some(500), None, "HTTP 429 from upstream"));
+        assert!(retry_is_server_busy(None, None, "error 4290"), "4290 不是 429");
+        assert!(retry_is_server_busy(Some(529), Some("overloaded_error"), "Overloaded"));
+        assert!(retry_is_server_busy(Some(503), None, ""));
+        assert!(!retry_is_server_busy(None, None, "Rate limit reached, retrying"));
+        assert!(retry_is_server_busy(None, None, "server is overloaded"));
+        assert!(retry_is_server_busy(None, None, "Reconnecting... 2/5"));
+        assert_eq!(retry_fallback_message(Some(529)).as_deref(), Some("529 Overloaded"));
+        assert_eq!(
+            retry_fallback_message(Some(429)).as_deref(),
+            Some("429 Too Many Requests")
+        );
+        assert_eq!(retry_fallback_message(Some(418)).as_deref(), Some("418"));
+        assert_eq!(retry_fallback_message(None), None);
+        assert_eq!(parse_retry_attempt_ratio("Reconnecting... 2/5"), Some((2, 5)));
+        assert_eq!(parse_retry_attempt_ratio("  reconnecting… 1 / 3 "), Some((1, 3)));
+        assert_eq!(parse_retry_attempt_ratio("Reconnecting... 6/5"), None);
+        assert_eq!(parse_retry_attempt_ratio("Reconnecting 2/5"), None);
+        assert_eq!(parse_retry_attempt_ratio("stream error"), None);
+    }
+
+    #[test]
+    fn 压缩大小往返且缩写对齐orca() {
+        let sizes = CompactionSizes {
+            before: Some(152_000),
+            after: Some(9_800),
+        };
+        let json = compaction_details_json(sizes).unwrap();
+        assert_eq!(parse_compaction_sizes(Some(&json)), sizes);
+        assert_eq!(compaction_details_json(CompactionSizes::default()), None);
+        assert_eq!(parse_compaction_sizes(Some("not json")), CompactionSizes::default());
+        assert_eq!(parse_compaction_sizes(None), CompactionSizes::default());
+        assert_eq!(
+            parse_compaction_sizes(Some(r#"{"preTokens":0,"postTokens":12}"#)),
+            CompactionSizes {
+                before: None,
+                after: Some(12)
+            }
+        );
+        assert_eq!(format_token_count_short(950), "950");
+        assert_eq!(format_token_count_short(9_800), "9.8k");
+        assert_eq!(format_token_count_short(2_000), "2k");
+        assert_eq!(format_token_count_short(152_340), "152k");
+        assert_eq!(format_token_count_short(1_260_000), "1.3M");
+        assert_eq!(format_token_count_short(1_000_000), "1M");
     }
 
     #[test]

@@ -1384,7 +1384,7 @@ pub(super) fn render_row(
                         )
                         .on_click(move |_, window, cx| {
                             view_reply.update(cx, |this, cx| {
-                                this.start_reply_quote("user".into(), reply_text.clone(), window, cx);
+                                this.start_reply_quote("user".into(), reply_text.clone(), None, window, cx);
                             });
                         }),
                     )
@@ -1913,7 +1913,7 @@ pub(super) fn render_row(
                         )
                         .on_click(move |_, window, cx| {
                             view_reply.update(cx, |this, cx| {
-                                this.start_reply_quote("assistant".into(), rtext.clone(), window, cx);
+                                this.start_reply_quote("assistant".into(), rtext.clone(), None, window, cx);
                             });
                         })
                     })
@@ -2311,7 +2311,7 @@ fn show_message_context_menu(
                 .icon(|_, _| menu_icon(ICON_REPLY))
                 .on_click(move |window, cx| {
                     view_reply.update(cx, |this, cx| {
-                        this.start_reply_quote(author.into(), reply_excerpt.clone(), window, cx);
+                        this.start_reply_quote(author.into(), reply_excerpt.clone(), None, window, cx);
                     });
                 }),
         ));

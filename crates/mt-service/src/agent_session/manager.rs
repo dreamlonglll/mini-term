@@ -802,7 +802,7 @@ impl AgentSessionManager {
             DriverEvent::TurnCompleted {
                 outcome: TurnOutcome::Failed,
                 error: Some(AgentErrorInfo {
-                    code: "send_failed".into(),
+                    code: mt_app_core::agent_session::SEND_FAILED_CODE.into(),
                     message: format!("发送失败: {err:#}"),
                     auth_required: false,
                 }),
@@ -1610,6 +1610,8 @@ impl AgentSessionManager {
             st.queue_edit_hold = None;
             st.queue_drain_blocked = false;
             st.rate_limit_banner = None;
+            st.rate_limit_retry = None;
+            st.compacting = false;
             st.last_error = None;
             st.status = AgentRunStatus::Detached;
             st.pending_rewind = Some(pending);

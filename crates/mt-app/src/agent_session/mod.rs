@@ -45,7 +45,7 @@ use mt_app_core::agent_session::{
     count_missing_images, decode_pill_token_id, detect_composer_trigger, diff_keyed_rows,
     encode_pill_token_id, extend_replacement_range_for_trailing_space,
     extract_candidate_file_paths, normalize_patch_for_diff_viewer, rank_file_completions,
-    replace_text_range, resolve_composer_enter_action, resolve_skill_source_kind,
+    replace_text_range, reply_excerpt, resolve_composer_enter_action, resolve_skill_source_kind,
     search_skill_items, search_slash_menu_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
 };
@@ -340,6 +340,7 @@ impl AgentSessionView {
                 .map(|excerpt| ReplyQuote {
                     author: String::new(),
                     excerpt,
+                    message_id: None,
                 })
         });
         let interaction_card = InteractionCardState::new(window, cx);
@@ -1031,21 +1032,25 @@ impl AgentSessionView {
         }
     }
 
+    /// 「回复」：把被回复的消息摘成引用头挂到输入框上方。`message_id` 是那条消息在时间线上的
+    /// 定位键（`{回合序号}-{条目 id}`），发出去后气泡里的引用条点一下能跳回原消息。
     pub(super) fn start_reply_quote(
         &mut self,
         author: String,
         text: String,
+        message_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let excerpt = reply_excerpt(&text);
+        if excerpt.is_empty() {
             return;
         }
         self.dismiss_new_divider(cx);
         self.reply_quote = Some(ReplyQuote {
             author,
-            excerpt: trimmed.to_string(),
+            excerpt,
+            message_id,
         });
         self.schedule_draft_save(cx);
         self.focus_composer(window, cx);
@@ -6639,6 +6644,8 @@ mod tests {
                     retry_attempt: Some(1),
                     max_attempts: Some(3),
                     details: None,
+                    retry_at_ms: None,
+                    server_busy: false,
                 },
             ],
         );
@@ -7048,6 +7055,7 @@ mod tests {
                 v.reply_quote = Some(ReplyQuote {
                     author: "assistant".into(),
                     excerpt: "我的引用".into(),
+                    message_id: None,
                 });
                 v.composer_input.update(cx, |inp, cx| inp.set_value("我的草稿", window, cx));
                 v.begin_edit_queued(ids[1], window, cx);
@@ -7538,6 +7546,7 @@ mod tests {
                         reply_to: Some(ReplyQuote {
                             author: "assistant".into(),
                             excerpt: "已检查 Cargo.toml".into(),
+                            message_id: Some("1-a1".into()),
                         }),
                     }),
                     now_ms: 3000,

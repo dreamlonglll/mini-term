@@ -25,6 +25,7 @@ use mt_app_core::agent_session::{
     PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus,
     TurnDiffRef, TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category,
     format_effort_label, normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
+    parse_retry_attempt_ratio, retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -1302,8 +1303,14 @@ fn parse_notification(
                 retry_attempt: None,
                 max_attempts: None,
                 details: serde_json::to_string_pretty(params).ok(),
+                retry_at_ms: None,
+                server_busy: false,
             }]
         }
+        "thread/compacted" => vec![
+            DriverEvent::Compacting { active: false },
+            codex_compaction_notice(),
+        ],
         "error" => {
             let err_obj = params.get("error").unwrap_or(params);
             let msg = err_obj
@@ -1325,18 +1332,7 @@ fn parse_notification(
                 || msg.to_ascii_lowercase().contains("rate limit")
                 || msg.contains("429")
             {
-                vec![DriverEvent::RateLimited {
-                    message: msg,
-                    retry_attempt: params
-                        .get("attempt")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as u32),
-                    max_attempts: params
-                        .get("maxAttempts")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as u32),
-                    details: serde_json::to_string_pretty(params).ok(),
-                }]
+                vec![codex_retry_event(params, msg)]
             } else {
                 let info = AgentErrorInfo {
                     code: code.to_string(),
@@ -1403,6 +1399,58 @@ fn parse_notification(
     }
 }
 
+/// Codex 压缩完成的分隔行（`thread/compacted` 或 `contextCompaction` 条目收尾；两者都来时
+/// reducer 只留一条）。Codex 不报压缩前后的 token 数，分隔行只有文字。
+fn codex_compaction_notice() -> DriverEvent {
+    DriverEvent::StructuredNotice {
+        level: NoticeLevel::Info,
+        kind: NoticeKind::ContextCompacted,
+        text: "Context compacted".to_string(),
+        details: None,
+        action: None,
+    }
+}
+
+/// Codex `error` 通知 → 限流重试事件。`codexErrorInfo` 可能是字符串分类，也可能是带
+/// `httpStatusCode` 的对象（如 `{"responseStreamDisconnected": {"httpStatusCode": 503}}`）；
+/// 重连状态 `Reconnecting... 2/5` 里带次数（orca `parseRetryAttemptRatio`）。Codex 不报重试延迟。
+fn codex_retry_event(params: &Value, message: String) -> DriverEvent {
+    let err_obj = params.get("error").unwrap_or(params);
+    let info = err_obj.get("codexErrorInfo");
+    let error_code = info.and_then(Value::as_str);
+    let status = info
+        .and_then(Value::as_object)
+        .and_then(|obj| {
+            obj.values()
+                .find_map(|v| v.get("httpStatusCode").and_then(Value::as_u64))
+        })
+        .and_then(|s| u16::try_from(s).ok());
+    let ratio = parse_retry_attempt_ratio(&message).or_else(|| {
+        err_obj
+            .get("additionalDetails")
+            .and_then(Value::as_str)
+            .and_then(parse_retry_attempt_ratio)
+    });
+    let attempt = params
+        .get("attempt")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or(ratio.map(|r| r.0));
+    let max = params
+        .get("maxAttempts")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or(ratio.map(|r| r.1));
+    DriverEvent::RateLimited {
+        server_busy: retry_is_server_busy(status, error_code, &message),
+        message,
+        retry_attempt: attempt,
+        max_attempts: max,
+        details: serde_json::to_string_pretty(params).ok(),
+        retry_at_ms: None,
+    }
+}
+
 fn parse_codex_item_event(
     item: &Value,
     completed: bool,
@@ -1417,6 +1465,17 @@ fn parse_codex_item_event(
         .to_string();
 
     match item_type {
+        // 上下文压缩：开始时活动行显示「Compacting context…」，结束留一条分隔行
+        "contextCompaction" => {
+            if completed {
+                vec![
+                    DriverEvent::Compacting { active: false },
+                    codex_compaction_notice(),
+                ]
+            } else {
+                vec![DriverEvent::Compacting { active: true }]
+            }
+        }
         "agentMessage" => {
             let text = item
                 .get("text")
@@ -1792,6 +1851,17 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                                 parent_tool_use_id: None,
                             });
                         }
+                    }
+                    "contextCompaction" => {
+                        items.push(TimelineItem::SystemNotice {
+                            id: iid,
+                            level: NoticeLevel::Info,
+                            text: "Context compacted".to_string(),
+                            notice_kind: NoticeKind::ContextCompacted,
+                            details: None,
+                            action: None,
+                            record: None,
+                        });
                     }
                     "commandExecution" => {
                         let cmd = raw

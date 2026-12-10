@@ -234,6 +234,15 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
     let mut effects = ReduceEffects::default();
     let mut explicit_cause: Option<&'static str> = None;
 
+    if matches!(
+        event,
+        DriverEvent::ThinkingDelta { .. }
+            | DriverEvent::TextDelta { .. }
+            | DriverEvent::ToolStarted { .. }
+    ) {
+        note_stream_resumed(state, &mut effects);
+    }
+
     match event {
         DriverEvent::Connecting => {
             state.status = AgentRunStatus::Connecting;
@@ -955,24 +964,47 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             if created {
                 effects.persist_delta.mark_turn(seq);
             }
-            let id = format!("notice-{}-{}", turn.seq, turn.items.len());
-            turn.items.push(TimelineItem::SystemNotice {
-                id,
-                level,
-                text,
-                notice_kind: kind,
-                details,
-                action,
-                record: None,
-            });
-            effects.persist_delta.mark_item(seq, turn.items.len() - 1);
-            effects.content_changed = true;
+            // 同一次压缩可能来两条收尾（Codex `contextCompaction` 条目完成 + `thread/compacted`）：
+            // 紧挨着的第二条只补上大小，不再多画一条分隔行
+            let previous_compaction = match turn.items.iter_mut().enumerate().last() {
+                Some((
+                    idx,
+                    TimelineItem::SystemNotice {
+                        notice_kind: NoticeKind::ContextCompacted,
+                        details: prev_details,
+                        ..
+                    },
+                )) if kind == NoticeKind::ContextCompacted => Some((idx, prev_details)),
+                _ => None,
+            };
+            if let Some((idx, prev_details)) = previous_compaction {
+                if prev_details.is_none() && details.is_some() {
+                    *prev_details = details;
+                    effects.persist_delta.mark_item(seq, idx);
+                    effects.content_changed = true;
+                }
+            } else {
+                let id = format!("notice-{}-{}", turn.seq, turn.items.len());
+                turn.items.push(TimelineItem::SystemNotice {
+                    id,
+                    level,
+                    text,
+                    notice_kind: kind,
+                    details,
+                    action,
+                    record: None,
+                });
+                effects.persist_delta.mark_item(seq, turn.items.len() - 1);
+                effects.content_changed = true;
+            }
         }
         DriverEvent::RateLimited {
             message,
             retry_attempt,
             max_attempts,
             details,
+            retry_at_ms,
+            server_busy,
         } => {
             let banner = match (retry_attempt, max_attempts) {
                 (Some(cur), Some(max)) => format!("Rate limited · Retry {cur} of {max}"),
@@ -980,6 +1012,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 _ => "Rate limited · retrying".to_string(),
             };
             state.rate_limit_banner = Some(banner.clone());
+            let raw = message.trim();
+            state.rate_limit_retry = Some(RateLimitRetry {
+                attempt: retry_attempt,
+                max_attempts,
+                retry_at_ms,
+                server_busy,
+                raw_message: (!raw.is_empty()).then(|| truncate_chars(raw, RETRY_RAW_MESSAGE_MAX)),
+            });
             let display_text = if message.trim().is_empty() {
                 banner
             } else if let (Some(cur), Some(max)) = (retry_attempt, max_attempts) {
@@ -1027,6 +1067,12 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             effects.content_changed = true;
         }
+        DriverEvent::Compacting { active } => {
+            if state.compacting != active {
+                state.compacting = active;
+                effects.content_changed = true;
+            }
+        }
         DriverEvent::TurnCompleted {
             outcome,
             error,
@@ -1035,7 +1081,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         } => {
             state.updated_at_ms = now_ms;
             push_cancelled_interaction_records(state, Some(now_ms), &mut effects);
-            state.rate_limit_banner = None;
+            clear_transient_activity(state);
 
             if let Some(turn) = state.turns.last_mut() {
                 let seq = turn.seq;
@@ -1070,7 +1116,19 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                         _ => {}
                     }
                 }
-                if let Some(err) = &error {
+                // Codex 鉴权失效先报 `AuthExpired`（已推一张登录卡），随后的 `TurnCompleted`
+                // 又带 `auth_required` 错误：同一回合已有登录卡就不再推第二张（B0 E2E）。
+                let duplicate_auth_card = error.as_ref().is_some_and(|err| err.auth_required)
+                    && turn.items.iter().any(|item| {
+                        matches!(
+                            item,
+                            TimelineItem::SystemNotice {
+                                notice_kind: NoticeKind::AuthRequired,
+                                ..
+                            }
+                        )
+                    });
+                if let Some(err) = error.as_ref().filter(|_| !duplicate_auth_card) {
                     let (kind, action) = classify_error_notice(err);
                     let level = if err.auth_required {
                         NoticeLevel::AuthRequired
@@ -1135,7 +1193,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         }
         DriverEvent::AuthExpired { message } => {
             state.status = AgentRunStatus::Error;
-            state.rate_limit_banner = None;
+            clear_transient_activity(state);
             state.last_error = Some(AgentErrorInfo {
                 code: "unauthorized".to_string(),
                 message: message.clone(),
@@ -1169,7 +1227,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             stderr_tail,
         } => {
             push_cancelled_interaction_records(state, None, &mut effects);
-            state.rate_limit_banner = None;
+            clear_transient_activity(state);
             if graceful {
                 // 空闲回收或宿主主动关闭 stdin：静默回到 Detached，不丢内容也不报红
                 if state.status != AgentRunStatus::Error {
@@ -1371,6 +1429,36 @@ fn ensure_active_turn(state: &mut AgentThreadState) -> (&mut AgentTurn, bool) {
     (state.turns.last_mut().expect("turns non-empty"), created)
 }
 
+/// 发送失败（连接 / 握手没成，消息没到 CLI）的错误码，`TurnCompleted` 带它时推
+/// `NoticeKind::SendFailed`。mt-service 的乐观回合失败路径用同一个常量。
+pub const SEND_FAILED_CODE: &str = "send_failed";
+
+/// 活动行悬停提示里原始重试消息的上限（orca `MAX_RAW_MESSAGE_LENGTH`）。
+const RETRY_RAW_MESSAGE_MAX: usize = 280;
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
+/// 回合收尾 / 进程退出 / 重启修复时清掉活动行的瞬态：限流重试与压缩中。
+fn clear_transient_activity(state: &mut AgentThreadState) {
+    state.rate_limit_banner = None;
+    state.rate_limit_retry = None;
+    state.compacting = false;
+}
+
+/// 流式内容恢复（主线正文 / 思考 / 工具开始）：重试已经成功、压缩也已结束，活动行回到
+/// 「Thinking / Working…」（orca 在 `message_start` / `content_block_*` / `tool_progress` 清重试态）。
+fn note_stream_resumed(state: &mut AgentThreadState, effects: &mut ReduceEffects) {
+    if state.rate_limit_banner.is_some() || state.rate_limit_retry.is_some() || state.compacting {
+        clear_transient_activity(state);
+        effects.content_changed = true;
+    }
+}
+
 /// 思考增量。`parent` 是子代理归属（主线为 `None`），只在新建条目时记下。
 fn apply_thinking_delta(
     state: &mut AgentThreadState,
@@ -1538,6 +1626,10 @@ pub fn classify_error_notice(err: &AgentErrorInfo) -> (NoticeKind, Option<Notice
     if err.auth_required || err.code.eq_ignore_ascii_case("unauthorized") {
         return (NoticeKind::AuthRequired, Some(NoticeAction::SignIn));
     }
+    if err.code == SEND_FAILED_CODE {
+        // 消息根本没到 CLI（连接 / 握手失败）：画在用户气泡下的投递失败行，动作在那一行上
+        return (NoticeKind::SendFailed, None);
+    }
     let combined = format!("{} {}", err.code, err.message).to_ascii_lowercase();
     if combined.contains("rate limit")
         || combined.contains("rate_limit")
@@ -1669,7 +1761,8 @@ pub fn reconcile_interrupted_on_load(state: &mut AgentThreadState) -> bool {
         state.pending_interactions.clear();
         fixed_any = true;
     }
-    if state.rate_limit_banner.take().is_some() {
+    if state.rate_limit_banner.is_some() || state.rate_limit_retry.is_some() || state.compacting {
+        clear_transient_activity(state);
         fixed_any = true;
     }
     if matches!(
@@ -2661,5 +2754,240 @@ mod tests {
         assert!(!eff.persist_delta.thread_meta);
         assert!(eff.persist_delta.dirty_turns.is_empty());
         assert_eq!(eff.persist_delta.dirty_items, vec![(6, 1)]);
+    }
+
+    fn notice_kinds(st: &AgentThreadState) -> Vec<NoticeKind> {
+        st.turns
+            .last()
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::SystemNotice { notice_kind, .. } => Some(*notice_kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn codex_鉴权失效后回合失败不再推第二张登录卡() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        start_turn(&mut st);
+        reduce_event(
+            &mut st,
+            DriverEvent::AuthExpired {
+                message: "unauthorized".into(),
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed,
+                error: Some(AgentErrorInfo {
+                    code: "unauthorized".into(),
+                    message: "unauthorized".into(),
+                    auth_required: true,
+                }),
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        );
+        assert_eq!(notice_kinds(&st), vec![NoticeKind::AuthRequired]);
+        assert_eq!(st.status, AgentRunStatus::Error);
+
+        // 没先报 AuthExpired 的回合照常推一张
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        start_turn(&mut st);
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed,
+                error: Some(AgentErrorInfo {
+                    code: "unauthorized".into(),
+                    message: "unauthorized".into(),
+                    auth_required: true,
+                }),
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        );
+        assert_eq!(notice_kinds(&st), vec![NoticeKind::AuthRequired]);
+    }
+
+    #[test]
+    fn 限流重试记结构化状态且流式恢复或回合结束时清空() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        start_turn(&mut st);
+        reduce_event(
+            &mut st,
+            DriverEvent::RateLimited {
+                message: "  529 Overloaded  ".into(),
+                retry_attempt: Some(2),
+                max_attempts: Some(10),
+                details: None,
+                retry_at_ms: Some(9_000),
+                server_busy: true,
+            },
+        );
+        assert_eq!(
+            st.rate_limit_retry,
+            Some(RateLimitRetry {
+                attempt: Some(2),
+                max_attempts: Some(10),
+                retry_at_ms: Some(9_000),
+                server_busy: true,
+                raw_message: Some("529 Overloaded".into()),
+            })
+        );
+        assert!(st.rate_limit_banner.is_some());
+        // 正文恢复：重试成功，活动行回到 Working
+        reduce_event(
+            &mut st,
+            DriverEvent::TextDelta {
+                item_id: "a1".into(),
+                delta: "hi".into(),
+            },
+        );
+        assert_eq!(st.rate_limit_retry, None);
+        assert_eq!(st.rate_limit_banner, None);
+
+        reduce_event(
+            &mut st,
+            DriverEvent::RateLimited {
+                message: "x".repeat(400),
+                retry_attempt: None,
+                max_attempts: None,
+                details: None,
+                retry_at_ms: None,
+                server_busy: false,
+            },
+        );
+        let raw = st.rate_limit_retry.as_ref().unwrap().raw_message.clone().unwrap();
+        assert_eq!(raw.chars().count(), RETRY_RAW_MESSAGE_MAX + 1);
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 3000,
+            },
+        );
+        assert_eq!(st.rate_limit_retry, None);
+    }
+
+    #[test]
+    fn 压缩中状态随事件开关且回合结束兜底清空() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        start_turn(&mut st);
+        let eff = reduce_event(&mut st, DriverEvent::Compacting { active: true });
+        assert!(st.compacting);
+        assert!(eff.content_changed);
+        let eff = reduce_event(&mut st, DriverEvent::Compacting { active: true });
+        assert!(!eff.content_changed, "重复的同值事件不触发重绘");
+        reduce_event(&mut st, DriverEvent::Compacting { active: false });
+        assert!(!st.compacting);
+
+        reduce_event(&mut st, DriverEvent::Compacting { active: true });
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Interrupted,
+                error: None,
+                cost_usd: None,
+                now_ms: 3000,
+            },
+        );
+        assert!(!st.compacting);
+
+        // 重启修复也清掉压缩中
+        st.compacting = true;
+        assert!(reconcile_interrupted_on_load(&mut st));
+        assert!(!st.compacting);
+    }
+
+    #[test]
+    fn 同一次压缩的两条收尾只留一条分隔行() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        start_turn(&mut st);
+        let compacted = |details: Option<&str>| DriverEvent::StructuredNotice {
+            level: NoticeLevel::Info,
+            kind: NoticeKind::ContextCompacted,
+            text: "Context compacted".into(),
+            details: details.map(String::from),
+            action: None,
+        };
+        reduce_event(&mut st, compacted(None));
+        reduce_event(&mut st, compacted(Some(r#"{"preTokens":1000}"#)));
+        assert_eq!(notice_kinds(&st), vec![NoticeKind::ContextCompacted]);
+        let details = st.turns[0].items.iter().find_map(|item| match item {
+            TimelineItem::SystemNotice { details, .. } => details.clone(),
+            _ => None,
+        });
+        assert_eq!(details.as_deref(), Some(r#"{"preTokens":1000}"#));
+        // 中间隔了别的内容就是新的一次压缩
+        reduce_event(
+            &mut st,
+            DriverEvent::TextDelta {
+                item_id: "a1".into(),
+                delta: "x".into(),
+            },
+        );
+        reduce_event(&mut st, compacted(None));
+        assert_eq!(
+            notice_kinds(&st),
+            vec![NoticeKind::ContextCompacted, NoticeKind::ContextCompacted]
+        );
+    }
+
+    #[test]
+    fn 发送失败的回合推投递失败通知而不是通用错误卡() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        start_turn(&mut st);
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed,
+                error: Some(AgentErrorInfo {
+                    code: SEND_FAILED_CODE.into(),
+                    message: "发送失败: connection refused".into(),
+                    auth_required: false,
+                }),
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        );
+        let notice = st.turns[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::SystemNotice {
+                    notice_kind,
+                    level,
+                    action,
+                    ..
+                } => Some((*notice_kind, *level, *action)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(notice, (NoticeKind::SendFailed, NoticeLevel::Error, None));
+    }
+
+    #[test]
+    fn 通知分类反序列化宽容未知值读成通用() {
+        let kind: NoticeKind = serde_json::from_str("\"contextCompacted\"").unwrap();
+        assert_eq!(kind, NoticeKind::ContextCompacted);
+        let kind: NoticeKind = serde_json::from_str("\"sendFailed\"").unwrap();
+        assert_eq!(kind, NoticeKind::SendFailed);
+        let kind: NoticeKind = serde_json::from_str("\"somethingFromTheFuture\"").unwrap();
+        assert_eq!(kind, NoticeKind::Generic);
+        assert_eq!(
+            serde_json::to_string(&NoticeKind::ContextCleared).unwrap(),
+            "\"contextCleared\""
+        );
+        // 回复引用的跳转键可缺省，旧数据照读
+        let quote: ReplyQuote = serde_json::from_str(r#"{"author":"assistant","excerpt":"x"}"#).unwrap();
+        assert_eq!(quote.message_id, None);
+        assert!(!serde_json::to_string(&quote).unwrap().contains("messageId"));
     }
 }

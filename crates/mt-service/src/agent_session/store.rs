@@ -1143,6 +1143,8 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         pre_plan_mode: None,
         status: AgentRunStatus::Detached,
         rate_limit_banner: None,
+        rate_limit_retry: None,
+        compacting: false,
         capabilities: driver.default_capabilities(),
         available_models: Vec::new(),
         available_efforts: Vec::new(),
