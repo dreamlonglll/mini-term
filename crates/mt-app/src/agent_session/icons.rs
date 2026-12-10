@@ -913,6 +913,58 @@ pub(super) const ICON_PLAY: &[Shape] = &[tool_lucide_path("M6 3 20 12 6 21 6 3z"
 /// Lucide `loader-circle`（子代理运行中徽标，旋转使用）。
 pub(super) const ICON_LOADER: &[Shape] = &[tool_lucide_path("M21 12a9 9 0 1 1-6.219-8.56")];
 
+// ── B2 消息行图标（Lucide，viewBox 24） ──
+
+/// Lucide `minimize-2`（上下文压缩分隔行）。
+pub(super) const ICON_MINIMIZE: &[Shape] = &[
+    tool_lucide_path("M4 14h6v6"),
+    tool_lucide_path("M20 10h-6V4"),
+    tool_lucide_path("m14 10 7-7"),
+    tool_lucide_path("m3 21 7-7"),
+];
+
+/// Lucide `circle-alert`（错误通知 / 压缩失败）。
+pub(super) const ICON_CIRCLE_ALERT: &[Shape] = &[
+    tool_lucide_path(LUCIDE_CIRCLE),
+    tool_lucide_path("M12 8v4"),
+    tool_lucide_path("M12 16h.01"),
+];
+
+/// Lucide `triangle-alert`（警告通知）。
+pub(super) const ICON_TRIANGLE_ALERT: &[Shape] = &[
+    tool_lucide_path("m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"),
+    tool_lucide_path("M12 9v4"),
+    tool_lucide_path("M12 17h.01"),
+];
+
+/// Lucide `info`（普通通知 / 通用事件行）。
+pub(super) const ICON_INFO: &[Shape] = &[
+    tool_lucide_path(LUCIDE_CIRCLE),
+    tool_lucide_path("M12 16v-4"),
+    tool_lucide_path("M12 8h.01"),
+];
+
+/// Lucide `arrow-up`（操作行「把这条消息滚到顶部」）。
+pub(super) const ICON_SCROLL_TOP: &[Shape] = &[
+    tool_lucide_path("m5 12 7-7 7 7"),
+    tool_lucide_path("M12 19V5"),
+];
+
+/// Lucide `file-text`（已发送的文本附件卡）。
+pub(super) const ICON_FILE_TEXT: &[Shape] = &[
+    tool_lucide_path("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"),
+    tool_lucide_path("M14 2v4a2 2 0 0 0 2 2h4"),
+    tool_lucide_path("M10 9H8"),
+    tool_lucide_path("M16 13H8"),
+    tool_lucide_path("M16 17H8"),
+];
+
+/// Lucide `rotate-ccw`（投递失败行「重试」）。
+pub(super) const ICON_ROTATE_CCW: &[Shape] = &[
+    tool_lucide_path("M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"),
+    tool_lucide_path("M3 3v5h5"),
+];
+
 /// 运行头 / 工具行图标（orca `NATIVE_CHAT_TOOL_ICON_NAMES`）。
 pub(super) fn run_category_icon(category: mt_app_core::agent_session::RunCategory) -> &'static [Shape] {
     use mt_app_core::agent_session::RunCategory;
