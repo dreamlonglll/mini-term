@@ -171,28 +171,6 @@ pub(crate) const ICON_SPARKLE: &[Shape] = &[Shape::line(
     ]),
 )];
 
-/// 齿轮/通用工具（方框内点）。
-pub(super) const ICON_TOOL: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Rect {
-            x: u(3.0),
-            y: u(3.0),
-            w: u(10.0),
-            h: u(10.0),
-            round: u(2.5),
-        },
-    ),
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (u(8.0), u(8.0)),
-            r: u(1.5),
-        },
-    ),
-];
-
 /// 对勾。
 pub(super) const ICON_CHECK: &[Shape] = &[Shape::line(
     Ink::Current,
@@ -583,58 +561,6 @@ pub(super) const ICON_BOT: &[Shape] = &[
     ),
 ];
 
-/// 加号（新增文件 diff）。
-pub(super) const ICON_PLUS: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE,
-        Geom::Polyline(&[(u(8.0), u(3.5)), (u(8.0), u(12.5))]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE,
-        Geom::Polyline(&[(u(3.5), u(8.0)), (u(12.5), u(8.0))]),
-    ),
-];
-
-/// 垃圾桶/减号（删除文件 diff）。
-pub(super) const ICON_TRASH: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(3.2), u(4.8)), (u(12.8), u(4.8))]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polygon(&[
-            (u(4.6), u(4.8)),
-            (u(11.4), u(4.8)),
-            (u(10.8), u(13.2)),
-            (u(5.2), u(13.2)),
-        ]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(6.2), u(2.8)), (u(9.8), u(2.8))]),
-    ),
-];
-
-/// 右向箭头（文件改名 old -> new）。
-pub(super) const ICON_ARROW_RIGHT: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(3.2), u(8.0)), (u(12.6), u(8.0))]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(9.2), u(4.8)), (u(12.6), u(8.0)), (u(9.2), u(11.2))]),
-    ),
-];
-
 /// 向下箭头（排队下移）。
 pub(super) const ICON_ARROW_DOWN: &[Shape] = &[
     Shape::line(
@@ -724,18 +650,261 @@ pub(super) const ICON_MORE: &[Shape] = &[
     ),
 ];
 
+// ── B3 交互卡图标 ──
+
+/// 一笔 Lucide `path`（viewBox 24，ISC 许可；交互卡 / 记录行用）。
+const fn prompt_lucide_path(d: &'static str) -> Shape {
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Path {
+            d,
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    )
+}
+
+/// Lucide 的 `h.01` 圆点（线宽 2 / 24 的实心小圆），换算到单位坐标。
+const fn prompt_lucide_dot(x24: f32, y24: f32) -> Shape {
+    Shape::fill(
+        Ink::Current,
+        Geom::Circle {
+            c: (x24 / 24.0, y24 / 24.0),
+            r: 1.15 / 24.0,
+        },
+    )
+}
+
+const SHIELD_OUTLINE: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
+
+/// Lucide `shield-question`（审批卡标题、未决记录）。
+pub(super) const ICON_SHIELD_QUESTION: &[Shape] = &[
+    prompt_lucide_path(SHIELD_OUTLINE),
+    prompt_lucide_path("M9.1 9a3 3 0 0 1 5.82 1c0 2-3 3-3 3"),
+    prompt_lucide_dot(12.0, 17.0),
+];
+
+/// Lucide `shield-check`（记录行：已允许）。
+pub(super) const ICON_SHIELD_CHECK: &[Shape] = &[
+    prompt_lucide_path(SHIELD_OUTLINE),
+    prompt_lucide_path("m9 12 2 2 4-4"),
+];
+
+/// Lucide `shield-x`（记录行：已拒绝）。
+pub(super) const ICON_SHIELD_X: &[Shape] = &[
+    prompt_lucide_path(SHIELD_OUTLINE),
+    prompt_lucide_path("m14.5 9.5-5 5"),
+    prompt_lucide_path("m9.5 9.5 5 5"),
+];
+
+/// Lucide `shield-minus`（记录行：请求已取消）。
+pub(super) const ICON_SHIELD_MINUS: &[Shape] = &[
+    prompt_lucide_path(SHIELD_OUTLINE),
+    prompt_lucide_path("M9 12h6"),
+];
+
+/// Lucide `square-terminal`（记录行里的工具 chip）。
+pub(super) const ICON_SQUARE_TERMINAL: &[Shape] = &[
+    prompt_lucide_path("m7 11 2-2-2-2"),
+    prompt_lucide_path("M11 13h4"),
+    prompt_lucide_path("M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"),
+];
+
+/// Lucide `message-circle-question`（提问卡头部）。
+pub(super) const ICON_MESSAGE_QUESTION: &[Shape] = &[
+    prompt_lucide_path("M7.9 20A9 9 0 1 0 4 16.1L2 22Z"),
+    prompt_lucide_path("M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"),
+    prompt_lucide_dot(12.0, 17.0),
+];
+
+/// Lucide `message-square-more`（「Awaiting user input」行）。
+pub(super) const ICON_MESSAGE_MORE: &[Shape] = &[
+    prompt_lucide_path("M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"),
+    prompt_lucide_dot(8.0, 10.0),
+    prompt_lucide_dot(12.0, 10.0),
+    prompt_lucide_dot(16.0, 10.0),
+];
+
+/// Lucide `pencil`（提问卡手填框徽标）。
+pub(super) const ICON_PENCIL: &[Shape] = &[
+    prompt_lucide_path(
+        "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z",
+    ),
+    prompt_lucide_path("m15 5 4 4"),
+];
+
+/// Lucide `chevron-left`（提问卡上一题）。
+pub(super) const ICON_CHEVRON_LEFT: &[Shape] = &[prompt_lucide_path("m15 18-6-6 6-6")];
+
+/// Lucide `chevron-up`（折叠 strip 的展开按钮）。
+pub(super) const ICON_CHEVRON_UP: &[Shape] = &[prompt_lucide_path("m18 15-6-6-6 6")];
+
+// ── B3 diff 图标 ──
+
+/// 一笔 Lucide `path`（viewBox 24，ISC 许可；几何原样搬，线宽与本模块 `STROKE` 同档）。
+const fn diff_lucide_path(d: &'static str) -> Shape {
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Path {
+            d,
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    )
+}
+
+/// Lucide `file-plus-2`（diff 行：新增文件）。
+pub(super) const ICON_FILE_PLUS: &[Shape] = &[
+    diff_lucide_path("M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4"),
+    diff_lucide_path("M14 2v4a2 2 0 0 0 2 2h4"),
+    diff_lucide_path("M3 15h6"),
+    diff_lucide_path("M6 12v6"),
+];
+
+/// Lucide `file-minus-2`（diff 行：删除文件）。
+pub(super) const ICON_FILE_MINUS: &[Shape] = &[
+    diff_lucide_path("M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4"),
+    diff_lucide_path("M14 2v4a2 2 0 0 0 2 2h4"),
+    diff_lucide_path("M3 15h6"),
+];
+
+/// Lucide `file-pen`（diff 行：编辑 / 改名）。
+pub(super) const ICON_FILE_PEN: &[Shape] = &[
+    diff_lucide_path("M12.5 22H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v9.5"),
+    diff_lucide_path("M14 2v4a2 2 0 0 0 2 2h4"),
+    diff_lucide_path(
+        "M13.378 15.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z",
+    ),
+];
+
+/// Lucide `eye-off`（回合 diff 汇总卡头「隐藏」）。
+pub(super) const ICON_EYE_OFF: &[Shape] = &[
+    diff_lucide_path(
+        "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49",
+    ),
+    diff_lucide_path("M14.084 14.158a3 3 0 0 1-4.242-4.242"),
+    diff_lucide_path(
+        "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143",
+    ),
+    diff_lucide_path("m2 2 20 20"),
+];
+
+// ── B3 工具行图标 ──
+
+/// 一笔 Lucide `path`（viewBox 24，ISC 许可）：工具行 / 任务清单 / 子代理行用的 orca 同款图标。
+const fn tool_lucide_path(d: &'static str) -> Shape {
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Path {
+            d,
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    )
+}
+
+const LUCIDE_CIRCLE: &str = "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0";
+
+/// Lucide `eye`（读取类工具，orca `read`）。
+pub(super) const ICON_EYE: &[Shape] = &[
+    tool_lucide_path(
+        "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0",
+    ),
+    tool_lucide_path("M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0"),
+];
+
+// `ICON_PENCIL` / `ICON_SQUARE_TERMINAL` 与交互卡共用，定义在上面的交互卡分区。
+
+/// Lucide `plug`（MCP 集成，orca `mcpToolCall`）。
+pub(super) const ICON_PLUG: &[Shape] = &[
+    tool_lucide_path("M12 22v-5"),
+    tool_lucide_path("M9 8V2"),
+    tool_lucide_path("M15 8V2"),
+    tool_lucide_path("M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"),
+];
+
+/// Lucide `wrench`（其它工具 / 混合运行，orca `other`）。
+pub(super) const ICON_WRENCH: &[Shape] = &[tool_lucide_path(
+    "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+)];
+
+/// Lucide `list-checks`（任务清单）。
+pub(super) const ICON_LIST_CHECKS: &[Shape] = &[
+    tool_lucide_path("m3 17 2 2 4-4"),
+    tool_lucide_path("m3 7 2 2 4-4"),
+    tool_lucide_path("M13 6h8"),
+    tool_lucide_path("M13 12h8"),
+    tool_lucide_path("M13 18h8"),
+];
+
+/// Lucide `circle`（任务：待处理）。
+pub(super) const ICON_TASK_PENDING: &[Shape] = &[tool_lucide_path(LUCIDE_CIRCLE)];
+
+/// Lucide `circle-check`（任务：已完成）。
+pub(super) const ICON_TASK_DONE: &[Shape] = &[
+    tool_lucide_path(LUCIDE_CIRCLE),
+    tool_lucide_path("m9 12 2 2 4-4"),
+];
+
+/// Lucide `circle-dot`（任务：进行中）。
+pub(super) const ICON_TASK_ACTIVE: &[Shape] = &[
+    tool_lucide_path(LUCIDE_CIRCLE),
+    tool_lucide_path("M13 12a1 1 0 1 1-2 0 1 1 0 0 1 2 0"),
+];
+
+/// Lucide `circle-minus`（任务：跳过）。
+pub(super) const ICON_TASK_SKIPPED: &[Shape] = &[
+    tool_lucide_path(LUCIDE_CIRCLE),
+    tool_lucide_path("M8 12h8"),
+];
+
+/// Lucide `circle-x`（任务：失败）。
+pub(super) const ICON_TASK_FAILED: &[Shape] = &[
+    tool_lucide_path(LUCIDE_CIRCLE),
+    tool_lucide_path("m15 9-6 6"),
+    tool_lucide_path("m9 9 6 6"),
+];
+
+/// Lucide `play`（中断后「继续」）。
+pub(super) const ICON_PLAY: &[Shape] = &[tool_lucide_path("M6 3 20 12 6 21 6 3z")];
+
+/// Lucide `loader-circle`（子代理运行中徽标，旋转使用）。
+pub(super) const ICON_LOADER: &[Shape] = &[tool_lucide_path("M21 12a9 9 0 1 1-6.219-8.56")];
+
+/// 运行头 / 工具行图标（orca `NATIVE_CHAT_TOOL_ICON_NAMES`）。
+pub(super) fn run_category_icon(category: mt_app_core::agent_session::RunCategory) -> &'static [Shape] {
+    use mt_app_core::agent_session::RunCategory;
+    match category {
+        RunCategory::Read => ICON_EYE,
+        RunCategory::Search => ICON_SEARCH,
+        RunCategory::ListFiles => ICON_FOLDER,
+        RunCategory::Command => ICON_SQUARE_TERMINAL,
+        RunCategory::FileChange => ICON_PENCIL,
+        RunCategory::WebSearch => ICON_GLOBE,
+        RunCategory::Integration => ICON_PLUG,
+        RunCategory::Agent => ICON_BOT,
+        RunCategory::Plan => ICON_LIST_CHECKS,
+        RunCategory::Tool => ICON_WRENCH,
+    }
+}
+
 /// 按工具类别取对应的 14px 单色矢量图标（§5.3 完整 10 类）。
 pub(super) fn tool_category_icon(category: ToolCategory) -> &'static [Shape] {
+    // orca `NATIVE_CHAT_TOOL_ICON_NAMES`：读=eye、编辑=pencil、命令=square-terminal、MCP=plug、
+    // 计划=list-checks、其它=wrench
     match category {
-        ToolCategory::Read => ICON_FILE,
+        ToolCategory::Read => ICON_EYE,
         ToolCategory::Search => ICON_SEARCH,
         ToolCategory::ListFiles => ICON_FOLDER,
-        ToolCategory::Edit => ICON_EDIT,
-        ToolCategory::Shell => ICON_TERMINAL,
+        ToolCategory::Edit => ICON_PENCIL,
+        ToolCategory::Shell => ICON_SQUARE_TERMINAL,
         ToolCategory::Web => ICON_GLOBE,
-        ToolCategory::Mcp => ICON_MCP,
+        ToolCategory::Mcp => ICON_PLUG,
         ToolCategory::Subagent => ICON_BOT,
-        ToolCategory::Todo => ICON_PLAN,
-        ToolCategory::Other => ICON_TOOL,
+        ToolCategory::Todo => ICON_LIST_CHECKS,
+        ToolCategory::Other => ICON_WRENCH,
     }
 }

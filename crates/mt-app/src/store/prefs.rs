@@ -115,6 +115,21 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::Settings));
     }
 
+    /// 回合尾的改动文件汇总卡是否显示（orca `nativeChatTurnDiffSummary`）。
+    pub fn chat_show_turn_diffs(&self) -> bool {
+        self.config.resolved_chat_show_turn_diffs()
+    }
+
+    /// 汇总卡头「隐藏」与设置页开关共用：改配置 → 去抖落盘 → 发 `Config`（会话视图据此重测行高）。
+    pub fn set_chat_show_turn_diffs(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.chat_show_turn_diffs() == show && self.config.chat_show_turn_diffs.is_some() {
+            return;
+        }
+        self.config.chat_show_turn_diffs = Some(show);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
     // === 会话记录扫描范围 ===
 
     /// 当前配置下的扫描范围(停用名单见 `AppConfig::session_scan_disabled`)。

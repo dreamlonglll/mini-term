@@ -118,6 +118,8 @@ pub fn split_turn_work_and_answer(items: &[TimelineItem]) -> (bool, Option<usize
             TimelineItem::Thinking { .. }
                 | TimelineItem::ToolCall { .. }
                 | TimelineItem::AssistantText { .. }
+                // 任务清单是运行成员（orca），回合收起时跟着工作过程一起收
+                | TimelineItem::Plan { .. }
         )
     });
 
@@ -587,6 +589,7 @@ mod tests {
                 duration_ms: None,
                 started_at_ms: None,
                 parent_tool_use_id: None,
+                meta: Default::default(),
             },
             TimelineItem::AssistantText {
                 id: "a1".into(),
@@ -618,6 +621,18 @@ mod tests {
             },
         ];
         assert_eq!(split_turn_work_and_answer(&simple_qa), (false, Some(1)));
+
+        // 任务清单是运行成员：只有清单 + 回答的回合也要能收起 / 展开
+        let mut with_plan = simple_qa.clone();
+        with_plan.insert(
+            1,
+            TimelineItem::Plan {
+                id: "p1".into(),
+                steps: vec![],
+                prev_steps: vec![],
+            },
+        );
+        assert_eq!(split_turn_work_and_answer(&with_plan), (true, Some(2)));
     }
 
     /// 子代理的正文排在主回复之后也不能抢「最终答案」的位置，它算工作过程。
@@ -692,6 +707,7 @@ mod tests {
                     duration_ms: None,
                     started_at_ms: None,
                     parent_tool_use_id: None,
+                    meta: Default::default(),
                 }],
                 turn_diff: None,
                 cost_usd: None,
@@ -717,6 +733,7 @@ mod tests {
                         duration_ms: None,
                         started_at_ms: None,
                         parent_tool_use_id: None,
+                        meta: Default::default(),
                     },
                     TimelineItem::ToolCall {
                         id: "c3".into(),
@@ -734,6 +751,7 @@ mod tests {
                         duration_ms: None,
                         started_at_ms: None,
                         parent_tool_use_id: None,
+                        meta: Default::default(),
                     },
                 ],
                 turn_diff: None,

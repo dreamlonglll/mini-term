@@ -370,8 +370,12 @@ use mt_i18n::{
 /// 2359 → 2364：B0 功能缺陷修复，照 orca 文案补排队编辑冲突回填（`agentSession.queuedEdit{Changed,Gone}`）
 /// 与草稿缺图提示（`agentSession.{imageNotBroughtBack,pastedImageNotBroughtBack,removeImageToSend,
 /// removeImagesToSend}`），旧的 `agentSession.missingImageAttachment` 由 `imageNotBroughtBack` 取代（+6 −1）。
+///
+/// 2364 → 2489：B3 工具行 / 子代理行 / 交互卡对齐 orca。`agentSession` 工具运行句式、行动词、任务清单变化、
+/// 子代理组与中断后继续 +102、旧 Work Log / PlanCard / 子代理卡文案 −13；交互卡 `prompt*` +42、旧审批 / 提问卡文案 −13；
+/// 回合 diff 行与汇总卡 +6 −1，设置页「显示回合改动汇总」`settings.appearance.chatShowTurnDiffs{,Desc}` +2（净 +125）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2364;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2489;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

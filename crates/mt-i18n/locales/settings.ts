@@ -88,6 +88,8 @@ export const settings = {
       chatRunningEnterDesc: "选择 AI 执行期间按 Enter 与 Ctrl+Enter 的发送语义",
       chatEnterQueue: "Enter 排队 / Ctrl+Enter 插话",
       chatEnterSteer: "Enter 插话 / Ctrl+Enter 排队",
+      chatShowTurnDiffs: "显示回合改动汇总",
+      chatShowTurnDiffsDesc: "每个回合结束后在回复下方列出本回合改动的文件",
     },
     system: {
       trayGroup: "状态栏",
@@ -541,6 +543,8 @@ export const settings = {
       chatRunningEnterDesc: "Choose what Enter and Ctrl+Enter do while the agent is busy",
       chatEnterQueue: "Enter queues / Ctrl+Enter steers",
       chatEnterSteer: "Enter steers / Ctrl+Enter queues",
+      chatShowTurnDiffs: "Show turn diffs",
+      chatShowTurnDiffsDesc: "List the files each turn changed under its reply",
     },
     system: {
       trayGroup: "Status bar",

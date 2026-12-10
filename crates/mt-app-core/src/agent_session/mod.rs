@@ -5,8 +5,10 @@
 
 pub mod composer_logic;
 pub mod composer_menu;
+pub mod diff_rows;
 pub mod model;
 pub mod presentation;
+mod prompts;
 pub mod queue;
 pub mod reducer;
 pub mod row_diff;
@@ -15,8 +17,10 @@ pub mod tools;
 
 pub use composer_logic::*;
 pub use composer_menu::*;
+pub use diff_rows::*;
 pub use model::*;
 pub use presentation::*;
+pub use prompts::*;
 pub use queue::QueuedEditOutcome;
 pub use reducer::{
     PersistDelta, ReduceEffects, StatusChangeNotice, classify_error_notice, classify_tool_category,

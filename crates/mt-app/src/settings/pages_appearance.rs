@@ -249,6 +249,7 @@ impl SettingsView {
         let chat_font_size = self.store.read(cx).chat_font_size();
         let chat_width = self.store.read(cx).chat_content_width().to_string();
         let chat_enter_to_queue = self.store.read(cx).chat_enter_to_queue();
+        let chat_show_turn_diffs = self.store.read(cx).chat_show_turn_diffs();
 
         let mut width_group = choice_group();
         for (value, label_key) in [
@@ -371,6 +372,19 @@ impl SettingsView {
                         Some(ui::desc_text(t("settings", "appearance.chatRunningEnterDesc")).into_any_element()),
                         false,
                         send_mode_group,
+                    ))
+                    // 回合尾改动文件汇总卡：卡头「隐藏」写的就是这个键，这里可恢复
+                    .child(toggle_row(
+                        "chat-show-turn-diffs",
+                        "appearance.chatShowTurnDiffs",
+                        "appearance.chatShowTurnDiffsDesc",
+                        chat_show_turn_diffs,
+                        false,
+                        |this, next, _window, cx| {
+                            this.store
+                                .update(cx, |store, cx| store.set_chat_show_turn_diffs(next, cx));
+                        },
+                        cx,
                     )),
             )
             .child(self.render_theme_packs(window, cx))

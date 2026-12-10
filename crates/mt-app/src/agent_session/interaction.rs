@@ -1,83 +1,217 @@
-//! orca 风格粘性待办交互面板（§5.4）：
-//! - 权限审批卡（`ToolApproval`）：Allow / Allow for this session / Deny、首项主按钮默认获焦带 `↵`、
-//!   底部理由框「Or tell X what to do instead…」（有内容切为「Deny and send」、Esc 清空、在卡上打字自动进入）、
-//!   长命令默认 3 行 + Details、展示 Reason / Needs access to、`×` 取消回合、提交中全禁用、失败退回主输入框草稿；
-//! - 计划审批卡（`PlanApproval`）：Approve plan（批准后自动恢复原权限模式）/ Keep planning / Send and keep planning；
-//! - 提问卡（`UserQuestion`）：分步导航（`1 of 3`、`‹ ›`、已答 ✓）、数字徽标 1–9（选中变绿 ✓）、
-//!   绿色 `Recommended` 徽章、描述与代码预览、单选 200ms 自动下一题、多选手动确认、自由输入、Back / Skip→Next / Submit ↵；
-//! - 多待处理可折叠成输入框上方紧凑 strip；卡片顶替草稿时不抢焦点；忽略按键自动重复（`event.is_held`）。
+//! 交互卡（对齐 orca `native-chat/prompts/`）：
+//! - 工具审批 = **quiet 卡**（`NativeChatApprovalCard` quiet 档）：ShieldQuestion 14px + 「Allow Bash?」、
+//!   正文缩进 20px 弱色、命令 12px 等宽无底框按 3 行截断 + 按钮行尾「Details ⌄」、24px 按钮；
+//! - 计划审批 = **完整卡**：16/12px 内边距、`shadow-xs`、计划按 Markdown 渲染（最高 288px 可滚）；
+//! - 两种审批卡都带页脚回复行（`NativeChatApprovalReplyFooter`）：贯穿全卡的细线下自增高输入框，
+//!   选项**倒序**、默认项在最右带 ↵；打了字只剩实心「Deny and send / Send and keep planning」+「Cancel Esc」；
+//!   ✕ 与 Esc 都是取消回合，审批卡**不能折叠**；提交后全部按钮锁定，被点那颗显示旋转 spinner；
+//! - 提问卡（`NativeChatQuestionCard`）：`primary/9` 头部色带、图标翻页、选项瓦片（选中内描边 / 键盘焦点外描边）、
+//!   仅选中时出现的 preview、单选 200ms 自动跳题且末题自动提交、单一确认按钮 Skip / Skip and submit / Next / Submit ↵、
+//!   按驱动决定是否显示手填框 / 遮蔽 / 多行 / 占位；只有提问卡能折叠成 strip；
+//! - 时间线记录（`NativeChatApprovalRecord` / `NativeChatResolutionReceipt` / `NativeChatAwaitingInputRow`）
+//!   由 timeline.rs 调本文件的 [`render_interaction_record`] / [`render_awaiting_input_row`]。
+//!
+//! 颜色一律从 [`ChatTokens`] 按 orca 混色比例推导（见 [`PromptColors`]），不动 theme.rs。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, Entity, FocusHandle,
+    Focusable as _, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::Sizable as _;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::spinner::Spinner;
+use gpui_component::text::{TextView, TextViewStyle};
 use mt_app_core::agent_session::{
-    AgentDriverKind, ApprovalDecision, ApprovalDetail, InteractionReply, InteractiveQuestion,
-    PendingInteraction,
+    AgentDriverKind, ApprovalDecision, ApprovalDetail, ApprovalOption, ApprovalOptionLook,
+    ApprovalRecordTone, ApprovalTitle, AskAdvance, AskConfirmAction, AskConfirmLabel,
+    InteractionRecord, InteractionReply, InteractiveQuestion, PendingInteraction,
+    PlanRecordOutcome, QUESTION_AUTO_ADVANCE_MS, QuestionForm, approval_detail_clamps,
+    approval_footer_options, approval_options, approval_quiet_detail, approval_record_detail,
+    approval_title, ask_advance_or_submit, ask_confirm_action, ask_confirm_label,
+    ask_unanswered_required, question_option_label,
 };
+use mt_ui::tooltip::TooltipExt as _;
 
 use crate::i18n::{t, tr};
+use crate::notify::ToastKind;
+use crate::toast;
 use crate::ui;
 
-use super::AgentSessionView;
 use super::icons::{
-    ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_PLAN, icon,
+    ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP,
+    ICON_CLOSE, ICON_MESSAGE_MORE, ICON_MESSAGE_QUESTION, ICON_PENCIL, ICON_SHIELD_CHECK,
+    ICON_SHIELD_MINUS, ICON_SHIELD_QUESTION, ICON_SHIELD_X, ICON_SQUARE_TERMINAL, icon,
 };
-use super::theme::{ChatTokens, ChatTypography};
+use super::theme::{ChatTokens, ChatTypography, mix_srgb};
+use super::{AgentSessionView, AgentViewEvent};
 
-/// 单选选中后自动跳到下一题的停留延迟（orca §5.4：200ms）。
-const QUESTION_AUTO_ADVANCE_DELAY: Duration = Duration::from_millis(200);
+/// 提问卡换题时卡体的淡入时长（orca 换题高度动画 180ms 的近似，见模块注释）。
+const QUESTION_STEP_ANIM_MS: u64 = 180;
 
-/// 命令详情折叠前的最大展示行数（orca §5.4：3 行）。
-const APPROVAL_CMD_PREVIEW_LINES: usize = 3;
+/// 本文件按 orca 混色比例从现有 [`ChatTokens`] 推导的颜色（不改 theme.rs 的 token）。
+#[derive(Clone, Copy)]
+struct PromptColors {
+    /// orca `text-chat-foreground-faint`。
+    faint: Hsla,
+    /// orca `chat-foreground/5`：quiet 非默认按钮、选项瓦片、手填框、工具 chip 的底。
+    fg5: Hsla,
+    /// orca `foreground/8`：选项瓦片悬停。
+    fg8: Hsla,
+    /// orca `chat-foreground/10`：quiet 按钮悬停、记录行用户话语左边线。
+    fg10: Hsla,
+    /// orca `outline-foreground/45` / `ring-foreground/45`：键盘焦点外描边、选中瓦片内描边。
+    fg45: Hsla,
+    /// orca `text-chat-code-foreground`（fg 85%）。
+    code_fg: Hsla,
+    /// orca `border-primary/28`：提问卡外框。
+    question_border: Hsla,
+    /// orca `bg-primary/9`：提问卡头部色带。
+    question_band: Hsla,
+    /// orca `--question-option-border`（亮 fg 16% / 暗 fg 12%）：数字徽标描边、Skip 按钮描边。
+    option_border: Hsla,
+    /// orca `bg-accent`（选中瓦片底，亮 fg 8% / 暗 fg 12% 混入卡底）。
+    option_selected: Hsla,
+    /// orca `bg-status-success/16`：Recommended 胶囊底。
+    recommended_bg: Hsla,
+    /// orca `bg-primary/90`：实心按钮悬停。
+    primary_hover: Hsla,
+}
+
+fn prompt_colors(tokens: ChatTokens) -> PromptColors {
+    let fg = Hsla {
+        a: 1.0,
+        ..tokens.text_strong
+    };
+    let card = Hsla {
+        a: 1.0,
+        ..tokens.composer_bg
+    };
+    PromptColors {
+        faint: tokens.text_muted,
+        fg5: ui::with_alpha(fg, 0.05),
+        fg8: ui::with_alpha(fg, 0.08),
+        fg10: ui::with_alpha(fg, 0.10),
+        fg45: ui::with_alpha(fg, 0.45),
+        code_fg: ui::with_alpha(fg, 0.85),
+        question_border: ui::with_alpha(tokens.accent, 0.28),
+        question_band: ui::with_alpha(tokens.accent, 0.09),
+        option_border: ui::with_alpha(fg, if tokens.is_dark { 0.12 } else { 0.16 }),
+        option_selected: mix_srgb(card, fg, if tokens.is_dark { 0.12 } else { 0.08 }),
+        recommended_bg: ui::with_alpha(tokens.success, 0.16),
+        primary_hover: ui::with_alpha(tokens.accent, 0.90),
+    }
+}
 
 /// 挂在 `AgentSessionView` 上的交互卡状态机。
 pub(super) struct InteractionCardState {
     pub active_request_id: Option<String>,
+    /// 提问卡折叠成 strip（审批卡不能折叠）。
     pub collapsed: bool,
+    /// 正在提交的按钮标签（锁定全部按钮，被点那颗显示 spinner）。
     pub submitting_choice: Option<String>,
+    /// quiet 审批卡的「Details」展开。
     pub details_expanded: bool,
+    /// 审批卡键盘焦点所在选项（[`approval_options`] 的逻辑下标，0 = 默认项）。
     pub focused_btn_idx: usize,
-    pub reason_input: Entity<InputState>,
-    pub question_input: Entity<InputState>,
+    /// 键盘焦点环可见（卡刚获焦 / 键盘导航后；鼠标按下后隐藏）。
+    pub focus_visible: bool,
+    /// 审批卡页脚回复框（1–6 行自增高）。
+    pub reason_input: Entity<TextareaState>,
+    pub reason_focused: bool,
+    /// 提问卡手填框（单行题 1–6 行、多行题 3–12 行）。
+    pub question_input: Entity<TextareaState>,
+    /// `is_secret` 题的遮蔽输入框。
+    pub question_secret_input: Entity<InputState>,
+    pub field_focused: bool,
     pub question_step: usize,
-    pub question_focus_row: usize,
+    /// 提问卡键盘焦点行（选项下标；`None` = 卡本身）。
+    pub question_focus_row: Option<usize>,
+    pub question_form: QuestionForm,
+    /// 换题代号（驱动卡体淡入动画重新播放）。
+    pub step_generation: usize,
     /// 新卡顶替正在编辑的主输入框草稿时为 `true`，防止抢焦点/劫持打字。
     pub yielded_to_draft: bool,
     pub card_focus: FocusHandle,
     pub auto_advance_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl InteractionCardState {
     pub fn new(window: &mut Window, cx: &mut Context<AgentSessionView>) -> Self {
         let reason_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
                 .placeholder(tr!("agentSession", "approvalReasonPlaceholder", agent = "AI"))
         });
         let question_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t("agentSession", "questionOtherPlaceholder"))
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder(t("agentSession", "promptAnswerPlaceholder"))
         });
+        let question_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(t("agentSession", "promptAnswerPlaceholder"))
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &reason_input,
+                window,
+                |this, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Focus => {
+                        this.interaction_card.reason_focused = true;
+                        this.interaction_card.yielded_to_draft = false;
+                        cx.emit(AgentViewEvent::Focused);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        this.interaction_card.reason_focused = false;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &question_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    this.on_question_field_event(event, false, window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &question_secret_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    this.on_question_field_event(event, true, window, cx);
+                },
+            ),
+        ];
         Self {
             active_request_id: None,
             collapsed: false,
             submitting_choice: None,
             details_expanded: false,
             focused_btn_idx: 0,
+            focus_visible: false,
             reason_input,
+            reason_focused: false,
             question_input,
+            question_secret_input,
+            field_focused: false,
             question_step: 0,
-            question_focus_row: 0,
+            question_focus_row: None,
+            question_form: QuestionForm::default(),
+            step_generation: 0,
             yielded_to_draft: false,
             card_focus: cx.focus_handle(),
             auto_advance_task: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -92,6 +226,10 @@ impl InteractionCardState {
     ) {
         let next_id = first.map(|p| p.request_id().to_string());
         if self.active_request_id == next_id {
+            // 同一请求驱动补发了题目：补齐表单，不丢已答内容
+            if let Some(PendingInteraction::UserQuestion { questions, .. }) = first {
+                self.question_form.ensure_len(questions.len());
+            }
             return;
         }
         self.active_request_id = next_id;
@@ -100,41 +238,899 @@ impl InteractionCardState {
         self.details_expanded = false;
         self.focused_btn_idx = 0;
         self.question_step = 0;
-        self.question_focus_row = 0;
+        self.question_focus_row = None;
+        self.step_generation = 0;
         self.auto_advance_task = None;
         self.yielded_to_draft = composer_has_focus_or_draft;
+        self.question_form = match first {
+            Some(PendingInteraction::UserQuestion { questions, .. }) => {
+                QuestionForm::new(questions.len())
+            }
+            _ => QuestionForm::default(),
+        };
 
-        let agent_name = driver.label();
+        let plan = matches!(first, Some(PendingInteraction::PlanApproval { .. }));
+        let agent = driver.label();
+        let placeholder = if plan {
+            tr!("agentSession", "promptDeclinePlanPlaceholder", agent = agent)
+        } else {
+            tr!("agentSession", "approvalReasonPlaceholder", agent = agent)
+        };
         self.reason_input.update(cx, |inp, cx| {
             inp.set_value(String::new(), window, cx);
-            inp.set_placeholder(
-                tr!("agentSession", "approvalReasonPlaceholder", agent = agent_name),
-                window,
-                cx,
-            );
+            inp.set_placeholder(placeholder, window, cx);
         });
-        self.question_input.update(cx, |inp, cx| {
-            inp.set_value(String::new(), window, cx);
-        });
+        let first_question = match first {
+            Some(PendingInteraction::UserQuestion { questions, .. }) => questions.first(),
+            _ => None,
+        };
+        self.configure_question_field(first_question, "", window, cx);
 
-        // 未与草稿冲突时默认把键盘焦点交给新交互卡（首项主按钮默认获焦带 ↵）
+        // 未与草稿冲突时把键盘焦点交给新交互卡：审批卡落在默认项（焦点环可见），
+        // 没有选项的提问直接聚焦手填框（orca `takesFocus`）
+        self.focus_visible = false;
         if first.is_some() && !self.yielded_to_draft {
-            self.card_focus.focus(window, cx);
+            match first_question {
+                Some(q) if q.options.is_empty() && q.shows_answer_field() => {
+                    self.focus_question_field(q.is_secret, window, cx);
+                }
+                _ => {
+                    self.card_focus.focus(window, cx);
+                    self.focus_visible = !matches!(first, Some(PendingInteraction::UserQuestion { .. }));
+                }
+            }
+        }
+    }
+
+    /// 按当前题配置手填框：占位（驱动给的或缺省「Type your answer」）、单 / 多行高度与内容。
+    fn configure_question_field(
+        &mut self,
+        question: Option<&InteractiveQuestion>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<AgentSessionView>,
+    ) {
+        let placeholder: SharedString = question
+            .and_then(|q| q.placeholder.clone())
+            .filter(|p| !p.trim().is_empty())
+            .map(SharedString::from)
+            .unwrap_or_else(|| t("agentSession", "promptAnswerPlaceholder").into());
+        let multiline = question.is_some_and(|q| q.multiline);
+        let (min_rows, max_rows) = if multiline { (3, 12) } else { (1, 6) };
+        let value = text.to_string();
+        self.question_input.update(cx, |inp, cx| {
+            inp.set_auto_grow(min_rows, max_rows, cx);
+            inp.set_placeholder(placeholder.clone(), window, cx);
+            inp.set_value(value.clone(), window, cx);
+        });
+        self.question_secret_input.update(cx, |inp, cx| {
+            inp.set_placeholder(placeholder, window, cx);
+            inp.set_value(value, window, cx);
+        });
+    }
+
+    fn focus_question_field(
+        &mut self,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut Context<AgentSessionView>,
+    ) {
+        if secret {
+            self.question_secret_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else {
+            self.question_input.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 }
 
-/// 拆分选项标签中的 `(Recommended)` 标注，供绿色 Recommended 徽章展示。
-pub(super) fn split_recommended_label(raw: &str) -> (&str, bool) {
-    for suffix in ["(Recommended)", "(recommended)", "（推荐）", "(推荐)"] {
-        if let Some(stripped) = raw.trim().strip_suffix(suffix) {
-            return (stripped.trim_end(), true);
+/// 交互卡用到的审批选项列表（按驱动与卡种）。
+fn options_for(pending: &PendingInteraction, driver: AgentDriverKind) -> Vec<ApprovalOption> {
+    match pending {
+        PendingInteraction::ToolApproval { suggestions, .. } => {
+            approval_options(driver, false, suggestions.len())
         }
+        PendingInteraction::PlanApproval { .. } => approval_options(driver, true, 0),
+        PendingInteraction::UserQuestion { .. } => Vec::new(),
     }
-    (raw.trim(), false)
 }
 
-/// 渲染第一条待用户处理的交互卡（支持折叠 strip、审批卡、计划审批卡与分步提问卡）。
+/// 选项按钮的提交标签（锁定期间据此在被点的按钮上转 spinner）。
+fn option_tag(option: ApprovalOption) -> String {
+    match option {
+        ApprovalOption::Allow => "allow".into(),
+        ApprovalOption::AllowForSession => "allow_session".into(),
+        ApprovalOption::Suggestion(i) => format!("sug-{i}"),
+        ApprovalOption::Deny => "deny".into(),
+        ApprovalOption::Stop => "stop".into(),
+        ApprovalOption::ApprovePlan => "approve_plan".into(),
+        ApprovalOption::KeepPlanning => "keep_plan".into(),
+    }
+}
+
+impl AgentSessionView {
+    /// 当前挂着的第一条交互与驱动。
+    fn first_pending(&self, cx: &gpui::App) -> Option<(PendingInteraction, AgentDriverKind)> {
+        let st = self.snapshot(cx)?;
+        let driver = st.driver;
+        st.pending_interactions
+            .into_iter()
+            .next()
+            .map(|p| (p, driver))
+    }
+
+    fn current_questions(&self, cx: &gpui::App) -> Option<(String, Vec<InteractiveQuestion>)> {
+        match self.first_pending(cx)?.0 {
+            PendingInteraction::UserQuestion {
+                request_id,
+                questions,
+                ..
+            } => Some((request_id, questions)),
+            _ => None,
+        }
+    }
+
+    /// 带回执的交互卡提交：提交中锁定全部按钮防重复点击；失败时理由回到还开着的卡上，
+    /// 卡已关则追加进主输入框草稿（orca `useNativeChatApprovalDeclineWords.onSend`）。
+    pub(super) fn submit_interaction_reply(
+        &mut self,
+        tag: &str,
+        reply: InteractionReply,
+        fallback_reason_draft: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interaction_card.submitting_choice.is_some() {
+            return;
+        }
+        self.interaction_card.submitting_choice = Some(tag.to_string());
+        self.interaction_card.auto_advance_task = None;
+        let rid = match &reply {
+            InteractionReply::QuestionAnswers { request_id, .. }
+            | InteractionReply::Approval { request_id, .. } => request_id.clone(),
+        };
+        let is_question = matches!(reply, InteractionReply::QuestionAnswers { .. });
+        let mgr = self.store.read(cx).agent_manager();
+        let ack_rx = mgr.reply_interaction_with_ack(&self.id, reply);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = ack_rx
+                .await
+                .unwrap_or_else(|_| Err("interaction reply channel closed".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.interaction_card.submitting_choice = None;
+                match outcome {
+                    Ok(()) => {
+                        if is_question {
+                            this.question_drafts.remove(&rid);
+                        }
+                        this.interaction_card.reason_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        this.refresh_rows_now(cx);
+                    }
+                    Err(err) => {
+                        if let Some(reason) = fallback_reason_draft
+                            && !reason.trim().is_empty()
+                        {
+                            let card_open = this.interaction_card.active_request_id.as_deref()
+                                == Some(rid.as_str());
+                            if card_open {
+                                this.interaction_card.reason_input.update(cx, |inp, cx| {
+                                    inp.set_value(reason, window, cx);
+                                });
+                            } else {
+                                let cur_draft = this.composer_input.read(cx).value().to_string();
+                                let merged = if cur_draft.trim().is_empty() {
+                                    reason
+                                } else {
+                                    format!("{cur_draft}\n{reason}")
+                                };
+                                this.composer_input.update(cx, |inp, cx| {
+                                    inp.set_value(merged, window, cx);
+                                });
+                                this.focus_composer(window, cx);
+                            }
+                        }
+                        if let Some(st) = this.snapshot(cx) {
+                            toast::push_message(
+                                ToastKind::Error,
+                                st.project_id,
+                                st.title,
+                                err,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// ✕ / Esc / Codex「Stop」：取消当前回合（审批卡与提问卡同一动作）。
+    pub(super) fn cancel_pending_interaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((first, _)) = self.first_pending(cx) else {
+            return;
+        };
+        self.submit_interaction_reply(
+            "cancel",
+            InteractionReply::Approval {
+                request_id: first.request_id().to_string(),
+                decision: ApprovalDecision::CancelTurn,
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// 页脚回复框里的话随拒绝项一起发出（「Deny and send」/「Send and keep planning」）。
+    pub(super) fn send_decline_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reason = self
+            .interaction_card
+            .reason_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if reason.is_empty() {
+            return;
+        }
+        let Some((first, _)) = self.first_pending(cx) else {
+            return;
+        };
+        let tag = if matches!(first, PendingInteraction::PlanApproval { .. }) {
+            option_tag(ApprovalOption::KeepPlanning)
+        } else {
+            option_tag(ApprovalOption::Deny)
+        };
+        self.submit_interaction_reply(
+            &tag,
+            InteractionReply::Approval {
+                request_id: first.request_id().to_string(),
+                decision: ApprovalDecision::Deny {
+                    reason: Some(reason.clone()),
+                },
+            },
+            Some(reason),
+            window,
+            cx,
+        );
+    }
+
+    /// 点 / 按下审批卡上的一个选项。
+    pub(super) fn choose_approval_option(
+        &mut self,
+        option: ApprovalOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((first, _)) = self.first_pending(cx) else {
+            return;
+        };
+        let typed = !self
+            .interaction_card
+            .reason_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+        if option.takes_words() && typed {
+            self.send_decline_words(window, cx);
+            return;
+        }
+        let decision = match option {
+            ApprovalOption::Allow | ApprovalOption::ApprovePlan => ApprovalDecision::AllowOnce,
+            ApprovalOption::AllowForSession => ApprovalDecision::AllowForSession,
+            ApprovalOption::Suggestion(i) => {
+                let PendingInteraction::ToolApproval { suggestions, .. } = &first else {
+                    return;
+                };
+                let Some(sug) = suggestions.get(i) else {
+                    return;
+                };
+                ApprovalDecision::AllowWithSuggestion {
+                    payload_json: sug.payload_json.clone(),
+                }
+            }
+            ApprovalOption::Deny | ApprovalOption::KeepPlanning => {
+                ApprovalDecision::Deny { reason: None }
+            }
+            ApprovalOption::Stop => ApprovalDecision::CancelTurn,
+        };
+        self.submit_interaction_reply(
+            &option_tag(option),
+            InteractionReply::Approval {
+                request_id: first.request_id().to_string(),
+                decision,
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// 把作答表单镜像进 `question_drafts`（旧字段，保留给外部读取）。
+    fn mirror_question_drafts(&mut self, rid: &str, questions: &[InteractiveQuestion]) {
+        let answers = self.interaction_card.question_form.answers(questions);
+        self.question_drafts.insert(rid.to_string(), answers);
+    }
+
+    /// 手填框事件：改字同步进表单（非空即成为选中答案）；单行题把换行换成空格。
+    fn on_question_field_event(
+        &mut self,
+        event: &InputEvent,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Focus => {
+                self.interaction_card.field_focused = true;
+                self.interaction_card.yielded_to_draft = false;
+                self.interaction_card.question_focus_row = None;
+                cx.emit(AgentViewEvent::Focused);
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.interaction_card.field_focused = false;
+                cx.notify();
+            }
+            InputEvent::Change => {
+                let Some((rid, questions)) = self.current_questions(cx) else {
+                    return;
+                };
+                let step = self
+                    .interaction_card
+                    .question_step
+                    .min(questions.len().saturating_sub(1));
+                let Some(q) = questions.get(step) else {
+                    return;
+                };
+                if q.is_secret != secret {
+                    return;
+                }
+                let raw = if secret {
+                    self.interaction_card
+                        .question_secret_input
+                        .read(cx)
+                        .value()
+                        .to_string()
+                } else {
+                    self.interaction_card.question_input.read(cx).value().to_string()
+                };
+                let mut text = raw.clone();
+                if !q.multiline && text.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                    text = text.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ");
+                }
+                let form = &mut self.interaction_card.question_form;
+                form.ensure_len(questions.len());
+                if form.typed[step] == text && text == raw {
+                    return;
+                }
+                self.interaction_card.auto_advance_task = None;
+                self.interaction_card
+                    .question_form
+                    .set_typed(step, text.clone(), q.multi_select);
+                if text != raw {
+                    self.interaction_card.question_input.update(cx, |inp, cx| {
+                        inp.set_value(text, window, cx);
+                    });
+                }
+                self.mirror_question_drafts(&rid, &questions);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// 点进手填框：已有文字时把它重新选为答案（orca `onPointerChoose`）。
+    fn choose_typed_answer(&mut self, cx: &mut Context<Self>) {
+        let Some((rid, questions)) = self.current_questions(cx) else {
+            return;
+        };
+        let step = self.interaction_card.question_step;
+        let Some(q) = questions.get(step) else {
+            return;
+        };
+        self.interaction_card.auto_advance_task = None;
+        self.interaction_card
+            .question_form
+            .choose_typed(step, q.multi_select);
+        self.mirror_question_drafts(&rid, &questions);
+        cx.notify();
+    }
+
+    /// 选中一个选项（鼠标 / 数字键 / 行上回车）：单选且无预览时 200ms 后自动跳题，末题自动提交。
+    pub(super) fn pick_question_option(
+        &mut self,
+        option: usize,
+        via: PickVia,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interaction_card.submitting_choice.is_some() {
+            return;
+        }
+        let Some((rid, questions)) = self.current_questions(cx) else {
+            return;
+        };
+        let step = self
+            .interaction_card
+            .question_step
+            .min(questions.len().saturating_sub(1));
+        let Some(q) = questions.get(step).cloned() else {
+            return;
+        };
+        if option >= q.options.len() {
+            return;
+        }
+        let shows_previews = q.shows_previews();
+        if shows_previews && via == PickVia::Digit {
+            self.interaction_card.question_focus_row = Some(option);
+            self.interaction_card.focus_visible = true;
+        }
+        self.interaction_card.question_form.ensure_len(questions.len());
+        let chosen = self.interaction_card.question_form.picked[step].contains(&option);
+        // 行上回车：已选中的单选行（或带预览的行）= 按页脚确认
+        if chosen && (shows_previews || (via == PickVia::Enter && !q.multi_select)) {
+            if via == PickVia::Enter {
+                self.confirm_question(true, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let newly = self
+            .interaction_card
+            .question_form
+            .pick(step, option, q.multi_select, false);
+        self.mirror_question_drafts(&rid, &questions);
+        self.interaction_card.auto_advance_task = None;
+        if newly && !q.multi_select && !shows_previews {
+            let target_rid = rid.clone();
+            self.interaction_card.auto_advance_task =
+                Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(QUESTION_AUTO_ADVANCE_MS))
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.interaction_card.auto_advance_task = None;
+                        if this.interaction_card.question_step == step
+                            && this.interaction_card.active_request_id.as_deref()
+                                == Some(target_rid.as_str())
+                        {
+                            this.advance_or_submit_question(window, cx);
+                        }
+                    });
+                }));
+        }
+        cx.notify();
+    }
+
+    /// 换到第 `step` 题（保留每题已答内容，手填框回填该题文字）。
+    pub(super) fn set_question_step(
+        &mut self,
+        step: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.interaction_card.auto_advance_task = None;
+        let Some((_, questions)) = self.current_questions(cx) else {
+            return;
+        };
+        if questions.is_empty() {
+            return;
+        }
+        let next = step.min(questions.len() - 1);
+        let changed = next != self.interaction_card.question_step;
+        self.interaction_card.question_step = next;
+        self.interaction_card.question_focus_row = None;
+        if changed {
+            self.interaction_card.step_generation += 1;
+        }
+        let q = &questions[next];
+        let text = self
+            .interaction_card
+            .question_form
+            .typed
+            .get(next)
+            .cloned()
+            .unwrap_or_default();
+        self.interaction_card
+            .configure_question_field(Some(q), &text, window, cx);
+        if !self.interaction_card.yielded_to_draft {
+            if q.options.is_empty() && q.shows_answer_field() {
+                self.interaction_card
+                    .focus_question_field(q.is_secret, window, cx);
+            } else {
+                self.interaction_card.card_focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 非末题跳下一题；末题提交（还有必答题没答就跳过去）。
+    fn advance_or_submit_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, questions)) = self.current_questions(cx) else {
+            return;
+        };
+        let step = self.interaction_card.question_step;
+        match ask_advance_or_submit(&questions, &self.interaction_card.question_form, step) {
+            AskAdvance::GoTo(i) => self.set_question_step(i, window, cx),
+            AskAdvance::Submit => self.submit_question_answers(window, cx),
+        }
+    }
+
+    /// 页脚确认按钮 / 卡上回车（orca `confirm`）。
+    pub(super) fn confirm_question(
+        &mut self,
+        from_keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.interaction_card.auto_advance_task = None;
+        if self.interaction_card.submitting_choice.is_some() {
+            return;
+        }
+        let Some((_, questions)) = self.current_questions(cx) else {
+            return;
+        };
+        let total = questions.len().max(1);
+        let step = self.interaction_card.question_step.min(total - 1);
+        let form = &self.interaction_card.question_form;
+        let waits = questions.get(step).is_some_and(|q| q.required) && !form.answered_at(step);
+        match ask_confirm_action(step + 1 >= total, form.any_answered(), from_keyboard, waits) {
+            AskConfirmAction::Proceed => self.advance_or_submit_question(window, cx),
+            AskConfirmAction::Cancel => self.cancel_pending_interaction(window, cx),
+            AskConfirmAction::Stay => {}
+        }
+    }
+
+    pub(super) fn submit_question_answers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((rid, questions)) = self.current_questions(cx) else {
+            return;
+        };
+        let answers = self.interaction_card.question_form.answers(&questions);
+        if answers.is_empty() {
+            return;
+        }
+        self.question_drafts.insert(rid.clone(), answers.clone());
+        self.submit_interaction_reply(
+            "submit_answers",
+            InteractionReply::QuestionAnswers {
+                request_id: rid,
+                answers,
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// 提问卡折叠成 strip（提交中不折叠）；strip 接过焦点，Enter / Space 展开。
+    fn collapse_question_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.interaction_card.submitting_choice.is_some() {
+            return;
+        }
+        self.interaction_card.auto_advance_task = None;
+        self.interaction_card.collapsed = true;
+        self.interaction_card.card_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn expand_question_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.interaction_card.collapsed = false;
+        self.interaction_card.yielded_to_draft = false;
+        self.interaction_card.card_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// 交互卡键盘（orca `use-native-chat-prompt-card-focus` / `use-native-chat-question-keys`）：
+    /// - 一律忽略按键自动重复（`event.is_held`）；
+    /// - 审批卡：Tab / Shift+Tab 在选项间移动（默认项起步），Enter / Space 执行，Esc 取消回合，
+    ///   直接打字进入页脚回复框；回复框里 Enter 发送、Shift+Enter 换行、Esc 先清空再取消；
+    /// - 提问卡：数字键 1–9 选项，↑↓ 在选项与手填框间循环，←→ 换题，Enter 确认已答的题，Esc 折叠成 strip。
+    pub(super) fn handle_interaction_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.is_held {
+            return;
+        }
+        let Some((first, driver)) = self.first_pending(cx) else {
+            return;
+        };
+        match first {
+            PendingInteraction::UserQuestion { questions, .. } => {
+                self.handle_question_key(event, &questions, window, cx)
+            }
+            other => self.handle_approval_key(event, &other, driver, window, cx),
+        }
+    }
+
+    fn handle_approval_key(
+        &mut self,
+        event: &KeyDownEvent,
+        pending: &PendingInteraction,
+        driver: AgentDriverKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        let submitting = self.interaction_card.submitting_choice.is_some();
+        let reason_text = self.interaction_card.reason_input.read(cx).value().to_string();
+        let typed = !reason_text.trim().is_empty();
+        let reason_focused = self
+            .interaction_card
+            .reason_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if reason_focused {
+            match key {
+                "enter" if plain && !ks.modifiers.shift => {
+                    cx.stop_propagation();
+                    if !submitting && typed {
+                        self.send_decline_words(window, cx);
+                    }
+                }
+                "escape" => {
+                    cx.stop_propagation();
+                    if !reason_text.is_empty() {
+                        self.interaction_card.reason_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        cx.notify();
+                    } else if !submitting {
+                        self.cancel_pending_interaction(window, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.interaction_card.yielded_to_draft {
+            return;
+        }
+        let options = options_for(pending, driver);
+        let visual = approval_footer_options(&options, typed);
+        match key {
+            "tab" => {
+                cx.stop_propagation();
+                if visual.is_empty() {
+                    return;
+                }
+                let focused = options.get(self.interaction_card.focused_btn_idx).copied();
+                let pos = visual.iter().position(|(o, _)| Some(*o) == focused);
+                let len = visual.len();
+                let next = match pos {
+                    None => len - 1,
+                    Some(p) if ks.modifiers.shift => (p + len - 1) % len,
+                    Some(p) => (p + 1) % len,
+                };
+                let target = visual[next].0;
+                if let Some(idx) = options.iter().position(|o| *o == target) {
+                    self.interaction_card.focused_btn_idx = idx;
+                }
+                self.interaction_card.focus_visible = true;
+                cx.notify();
+            }
+            "enter" | "space" if plain && !ks.modifiers.shift => {
+                cx.stop_propagation();
+                if submitting {
+                    return;
+                }
+                let focused = options
+                    .get(self.interaction_card.focused_btn_idx)
+                    .copied()
+                    .unwrap_or(ApprovalOption::Allow);
+                // 打了字时页脚只剩拒绝项：回车就是发送
+                let option = if typed {
+                    options
+                        .iter()
+                        .copied()
+                        .find(|o| o.takes_words())
+                        .unwrap_or(focused)
+                } else {
+                    focused
+                };
+                self.choose_approval_option(option, window, cx);
+            }
+            "escape" => {
+                cx.stop_propagation();
+                if !submitting {
+                    self.cancel_pending_interaction(window, cx);
+                }
+            }
+            _ => {
+                if submitting {
+                    return;
+                }
+                // 焦点在卡上直接敲可打印字符 → 聚焦页脚回复框并写入该字符
+                if let Some(ch) = super::printable_typing_char(ks) {
+                    self.interaction_card.reason_input.update(cx, |inp, cx| {
+                        let cur = inp.value().to_string();
+                        inp.set_value(format!("{cur}{ch}"), window, cx);
+                        inp.focus_handle(cx).focus(window, cx);
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn handle_question_key(
+        &mut self,
+        event: &KeyDownEvent,
+        questions: &[InteractiveQuestion],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        let total = questions.len().max(1);
+        let step = self.interaction_card.question_step.min(total - 1);
+        let Some(q) = questions.get(step) else {
+            return;
+        };
+        if self.interaction_card.collapsed {
+            if matches!(key, "enter" | "space") && plain {
+                cx.stop_propagation();
+                self.expand_question_card(window, cx);
+            }
+            return;
+        }
+        let input_focused = self
+            .interaction_card
+            .question_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let secret_focused = self
+            .interaction_card
+            .question_secret_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if input_focused || secret_focused {
+            let (cursor, len) = if secret_focused {
+                let inp = self.interaction_card.question_secret_input.read(cx);
+                (inp.cursor(), inp.value().len())
+            } else {
+                let inp = self.interaction_card.question_input.read(cx);
+                (inp.cursor(), inp.value().len())
+            };
+            match key {
+                "enter" if plain && !q.multiline => {
+                    // 单行题：Enter 确认、Shift+Enter 也不换行
+                    cx.stop_propagation();
+                    if !ks.modifiers.shift {
+                        self.confirm_question(true, window, cx);
+                    }
+                }
+                // 文字框里的 Esc 是编辑，不折叠卡片（orca `foldNativeChatQuestionOnEscape`）
+                "escape" => cx.stop_propagation(),
+                "up" if plain && cursor == 0 && !q.options.is_empty() => {
+                    cx.stop_propagation();
+                    self.interaction_card.question_focus_row = Some(q.options.len() - 1);
+                    self.interaction_card.focus_visible = true;
+                    self.interaction_card.card_focus.focus(window, cx);
+                    cx.notify();
+                }
+                "down" if plain && cursor >= len && !q.options.is_empty() => {
+                    cx.stop_propagation();
+                    self.interaction_card.question_focus_row = Some(0);
+                    self.interaction_card.focus_visible = true;
+                    self.interaction_card.card_focus.focus(window, cx);
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.interaction_card.yielded_to_draft || !plain {
+            return;
+        }
+        let field_shown = q.shows_answer_field();
+        match key {
+            "left" => {
+                cx.stop_propagation();
+                if step > 0 {
+                    self.set_question_step(step - 1, window, cx);
+                }
+            }
+            "right" => {
+                cx.stop_propagation();
+                if step + 1 < total {
+                    self.set_question_step(step + 1, window, cx);
+                }
+            }
+            "up" | "down" => {
+                cx.stop_propagation();
+                let rows = q.options.len();
+                let stops = rows + usize::from(field_shown);
+                if stops == 0 {
+                    return;
+                }
+                let up = key == "up";
+                let current = self.interaction_card.question_focus_row;
+                let next = match current {
+                    None if up => stops - 1,
+                    None => 0,
+                    Some(c) if up => (c + stops - 1) % stops,
+                    Some(c) => (c + 1) % stops,
+                };
+                if next >= rows {
+                    self.interaction_card.question_focus_row = None;
+                    self.interaction_card
+                        .focus_question_field(q.is_secret, window, cx);
+                } else {
+                    self.interaction_card.question_focus_row = Some(next);
+                    self.interaction_card.focus_visible = true;
+                }
+                cx.notify();
+            }
+            "enter" if !ks.modifiers.shift => {
+                cx.stop_propagation();
+                match self.interaction_card.question_focus_row {
+                    Some(row) if row < q.options.len() => {
+                        self.pick_question_option(row, PickVia::Enter, window, cx);
+                    }
+                    _ => {
+                        if self.interaction_card.question_form.answered_at(step) {
+                            self.confirm_question(true, window, cx);
+                        }
+                    }
+                }
+            }
+            "space" => {
+                if let Some(row) = self.interaction_card.question_focus_row
+                    && row < q.options.len()
+                {
+                    cx.stop_propagation();
+                    self.pick_question_option(row, PickVia::Pointer, window, cx);
+                }
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.collapse_question_card(window, cx);
+            }
+            digit if !ks.modifiers.shift => {
+                if let Ok(d) = digit.parse::<usize>()
+                    && (1..=9).contains(&d)
+                    && d <= q.options.len()
+                {
+                    cx.stop_propagation();
+                    self.pick_question_option(d - 1, PickVia::Digit, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 选项是怎么被选中的（orca `pickOption` 的 `via`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PickVia {
+    Pointer,
+    Digit,
+    Enter,
+}
+
+// ───────────────────────────── 渲染：待处理卡 ─────────────────────────────
+
+/// 渲染第一条待用户处理的交互卡（审批卡两档、提问卡、提问卡折叠 strip）。
 pub(super) fn render_pending_interaction(
     view: &AgentSessionView,
     pending: &[PendingInteraction],
@@ -143,9 +1139,13 @@ pub(super) fn render_pending_interaction(
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> Option<AnyElement> {
+    let _ = drafts;
     let first = pending.first()?;
-    let total = pending.len();
-    let extra = total.saturating_sub(1);
+    let driver = view
+        .snapshot(cx)
+        .map(|st| st.driver)
+        .unwrap_or(AgentDriverKind::ClaudeStream);
+    let colors = prompt_colors(tokens);
     let card_state = &view.interaction_card;
 
     let apply_max_w = move |d: gpui::Div| -> gpui::Div {
@@ -155,129 +1155,67 @@ pub(super) fn render_pending_interaction(
             d
         }
     };
+    let card_focus = card_state.card_focus.clone();
+    let frame = |bottom: f32, child: AnyElement| -> AnyElement {
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(px(24.0))
+            .pt(px(8.0))
+            .pb(px(bottom))
+            .child(apply_max_w(div().w_full()).child(child))
+            .into_any_element()
+    };
 
-    // 折叠态：输入框上方一条紧凑 strip，保留待处理计数与快捷展开入口
-    if card_state.collapsed {
-        let strip_title = match first {
-            PendingInteraction::ToolApproval { title, tool_name, .. } => {
-                if title.trim().is_empty() {
-                    tool_name.clone()
-                } else {
-                    title.clone()
-                }
-            }
-            PendingInteraction::PlanApproval { .. } => {
-                t("agentSession", "planApprovalTitle").to_string()
-            }
-            PendingInteraction::UserQuestion { questions, .. } => questions
-                .first()
-                .map(|q| q.question.clone())
-                .unwrap_or_else(|| t("agentSession", "questionTitle").to_string()),
-        };
-
-        return Some(
-            div()
-                .flex_none()
-                .w_full()
-                .flex()
-                .justify_center()
-                .px(px(24.0))
-                .pb(px(6.0))
-                .child(
-                    apply_max_w(div().w_full()).child(
-                        div()
-                            .id("interaction-collapsed-strip")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(10.0))
-                            .bg(tokens.card_bg)
-                            .border_1()
-                            .border_color(tokens.attention)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(tokens.hover_bg))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.interaction_card.collapsed = false;
-                                this.interaction_card.yielded_to_draft = false;
-                                this.interaction_card.card_focus.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(icon(ICON_ALERT, 13.0, tokens.attention))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(typo.xs_size())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.text_strong)
-                                    .child(tr!(
-                                        "agentSession",
-                                        "approvalCardCollapsed",
-                                        count = total
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_muted)
-                                    .child(strip_title),
-                            )
-                            .child(icon(ICON_CHEVRON_RIGHT, 12.0, tokens.text_muted)),
-                    ),
-                )
-                .into_any_element(),
-        );
+    // 只有提问卡能折叠：strip = 问题文本 + 展开按钮（orca `NativeChatPromptStrip`）
+    if card_state.collapsed && let PendingInteraction::UserQuestion { questions, .. } = first {
+        let title = questions
+            .first()
+            .map(|q| q.question.clone())
+            .unwrap_or_default();
+        let strip = div()
+            .id("interaction-collapsed-strip")
+            .track_focus(&card_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_interaction_key_down(event, window, cx);
+            }))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(tokens.composer_border)
+            .bg(tokens.card_bg)
+            .shadow_xs()
+            .py(px(4.0))
+            .pr(px(6.0))
+            .pl(px(14.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(typo.ui_px))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.text_strong)
+                    .child(title),
+            )
+            .child(
+                icon_button("interaction-strip-expand", ICON_CHEVRON_UP, false, tokens, colors)
+                    .tip(t("agentSession", "promptExpand"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.expand_question_card(window, cx);
+                    })),
+            )
+            .into_any_element();
+        return Some(frame(16.0, strip));
     }
 
-    let is_submitting = card_state.submitting_choice.is_some();
-    let submitting_tag = card_state.submitting_choice.clone();
-
-    let card_inner = match first {
-        PendingInteraction::ToolApproval {
-            request_id,
-            tool_name,
-            title,
-            detail,
-            suggestions,
-            decision_reason,
-            blocked_path,
-            ..
-        } => render_tool_approval_card(
-            view,
-            request_id,
-            tool_name,
-            title,
-            detail,
-            suggestions,
-            decision_reason.as_deref(),
-            blocked_path.as_deref(),
-            extra,
-            is_submitting,
-            submitting_tag.as_deref(),
-            tokens,
-            typo,
-            cx,
-        ),
-        PendingInteraction::PlanApproval {
-            request_id,
-            plan_markdown,
-            ..
-        } => render_plan_approval_card(
-            view,
-            request_id,
-            plan_markdown,
-            extra,
-            is_submitting,
-            submitting_tag.as_deref(),
-            tokens,
-            typo,
-            cx,
-        ),
+    let text_style = super::timeline::session_markdown_style(tokens, typo, true, cx);
+    let card = match first {
         PendingInteraction::UserQuestion {
             request_id,
             questions,
@@ -286,1342 +1224,1903 @@ pub(super) fn render_pending_interaction(
             view,
             request_id,
             questions,
-            drafts.get(request_id),
-            extra,
-            is_submitting,
             tokens,
             typo,
+            colors,
+            &text_style,
             cx,
         ),
+        other => render_approval_card(view, other, driver, tokens, typo, colors, &text_style, cx),
     };
-
-    let card_focus = card_state.card_focus.clone();
-
-    Some(
-        div()
-            .flex_none()
-            .w_full()
-            .flex()
-            .justify_center()
-            .px(px(24.0))
-            .pb(px(8.0))
-            .child(
-                apply_max_w(div().w_full()).child(
-                    div()
-                        .id("agent-interaction-card-root")
-                        .track_focus(&card_focus)
-                        .w_full()
-                        .rounded(px(12.0))
-                        .bg(tokens.card_bg)
-                        .border_1()
-                        .border_color(tokens.border_card)
-                        .shadow_md()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _window, _cx| {
-                                this.interaction_card.yielded_to_draft = false;
-                            }),
-                        )
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                            this.handle_interaction_key_down(event, window, cx);
-                        }))
-                        .child(card_inner),
-                ),
-            )
-            .into_any_element(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_tool_approval_card(
-    view: &AgentSessionView,
-    request_id: &str,
-    tool_name: &str,
-    title: &str,
-    detail: &ApprovalDetail,
-    suggestions: &[mt_app_core::agent_session::ApprovalSuggestion],
-    decision_reason: Option<&str>,
-    blocked_path: Option<&str>,
-    extra: usize,
-    is_submitting: bool,
-    submitting_tag: Option<&str>,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-    cx: &mut Context<AgentSessionView>,
-) -> gpui::Div {
-    let reason_text = view.interaction_card.reason_input.read(cx).value().to_string();
-    let has_reason = !reason_text.trim().is_empty();
-    let details_expanded = view.interaction_card.details_expanded;
-    let focused_idx = view.interaction_card.focused_btn_idx;
-
-    let effective_reason = decision_reason.or(match detail {
-        ApprovalDetail::Command { reason, .. } | ApprovalDetail::FileChange { reason, .. } => {
-            reason.as_deref()
-        }
-        ApprovalDetail::Generic { .. } => None,
-    });
-
-    let detail_view = match detail {
-        ApprovalDetail::Command { command, cwd, .. } => {
-            let total_lines = command.lines().count();
-            let is_long = total_lines > APPROVAL_CMD_PREVIEW_LINES;
-            let shown_cmd = if is_long && !details_expanded {
-                let head: String = command
-                    .lines()
-                    .take(APPROVAL_CMD_PREVIEW_LINES)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!("{head}\n…")
-            } else {
-                command.clone()
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .rounded(px(7.0))
-                        .bg(tokens.code_bg)
-                        .border_1()
-                        .border_color(tokens.code_border)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            ui::mono(div())
-                                .p(px(9.0))
-                                .text_size(typo.code_size())
-                                .line_height(relative(1.45))
-                                .text_color(tokens.text_strong)
-                                .child(format!("$ {shown_cmd}")),
-                        )
-                        .when(is_long, |el| {
-                            el.child(
-                                div()
-                                    .id("approval-cmd-details-toggle")
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .border_t_1()
-                                    .border_color(tokens.code_border)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.link)
-                                    .child(if details_expanded {
-                                        t("agentSession", "approvalHideDetails")
-                                    } else {
-                                        t("agentSession", "approvalDetails")
-                                    })
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.interaction_card.details_expanded =
-                                            !this.interaction_card.details_expanded;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
-                .when_some(cwd.as_ref(), |el, c| {
-                    el.child(
-                        ui::mono(div())
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(format!("cwd: {c}")),
-                    )
-                })
-        }
-        ApprovalDetail::FileChange { path, preview, .. } => div()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .child(
-                ui::mono(div())
-                    .text_size(typo.code_size())
-                    .text_color(tokens.text_strong)
-                    .child(path.clone()),
-            )
-            .when(!preview.is_empty(), |el| {
-                let limit = if details_expanded { 40 } else { 8 };
-                let snippet: String = preview.lines().take(limit).collect::<Vec<_>>().join("\n");
-                let has_more = preview.lines().count() > 8;
-                el.child(
-                    div()
-                        .rounded(px(7.0))
-                        .bg(tokens.code_bg)
-                        .border_1()
-                        .border_color(tokens.code_border)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            ui::mono(div())
-                                .p(px(8.0))
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_body)
-                                .child(snippet),
-                        )
-                        .when(has_more, |d| {
-                            d.child(
-                                div()
-                                    .id("approval-file-details-toggle")
-                                    .px(px(8.0))
-                                    .py(px(3.5))
-                                    .border_t_1()
-                                    .border_color(tokens.code_border)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.link)
-                                    .child(if details_expanded {
-                                        t("agentSession", "approvalHideDetails")
-                                    } else {
-                                        t("agentSession", "approvalDetails")
-                                    })
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.interaction_card.details_expanded =
-                                            !this.interaction_card.details_expanded;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
+    let is_question = matches!(first, PendingInteraction::UserQuestion { .. });
+    let root = div()
+        .id("agent-interaction-card-root")
+        .track_focus(&card_focus)
+        .w_full()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _window, cx| {
+                this.interaction_card.yielded_to_draft = false;
+                this.interaction_card.focus_visible = false;
+                cx.notify();
             }),
-        ApprovalDetail::Generic {
-            description,
-            input_json,
-        } => div()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .text_size(typo.xs_size())
-                    .text_color(tokens.text_body)
-                    .child(description.clone()),
-            )
-            .when(!input_json.is_empty(), |el| {
-                let limit = if details_expanded { 30 } else { 5 };
-                let snippet: String = input_json
-                    .lines()
-                    .take(limit)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                el.child(
-                    ui::mono(div())
-                        .p(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(tokens.code_bg)
-                        .border_1()
-                        .border_color(tokens.code_border)
-                        .text_size(typo.xxs_size())
-                        .text_color(tokens.text_muted)
-                        .child(snippet),
-                )
-            }),
-    };
-
-    let rid_allow = request_id.to_string();
-    let rid_sess = request_id.to_string();
-    let rid_deny = request_id.to_string();
-    let rid_cancel = request_id.to_string();
-    let rid_deny_send = request_id.to_string();
-
-    div()
-        .p(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        // 头部：图标 + 标题 + 工具名 + 队列余量 + 折叠 + × 取消回合
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .child(icon(ICON_ALERT, 14.0, tokens.attention))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(typo.xs_size())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_strong)
-                        .child(format!("{title} · {tool_name}")),
-                )
-                .when(extra > 0, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(tokens.pill_bg)
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(tr!("agentSession", "pendingMore", count = extra)),
-                    )
-                })
-                .child(
-                    div()
-                        .id("approval-collapse-btn")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .child(icon(ICON_CHEVRON_DOWN, 11.5, tokens.text_muted))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.interaction_card.collapsed = true;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("approval-cancel-x-btn")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(!is_submitting, |el| {
-                            el.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.submit_interaction_reply(
-                                        "cancel",
-                                        InteractionReply::Approval {
-                                            request_id: rid_cancel.clone(),
-                                            decision: ApprovalDecision::CancelTurn,
-                                        },
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })
-                        .child(icon(ICON_CLOSE, 11.5, tokens.text_muted)),
-                ),
         )
-        // D5: Reason 与 Needs access to 元信息行
-        .when(effective_reason.is_some() || blocked_path.is_some(), |el| {
-            el.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .when_some(effective_reason, |col, r| {
-                        col.child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(6.0))
-                                .text_size(typo.xxs_size())
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(tokens.text_subtle)
-                                        .child(format!("{}:", t("agentSession", "approvalReason"))),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_color(tokens.text_body)
-                                        .child(r.to_string()),
-                                ),
-                        )
-                    })
-                    .when_some(blocked_path, |col, path| {
-                        col.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(typo.xxs_size())
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(tokens.text_subtle)
-                                        .child(format!(
-                                            "{}:",
-                                            t("agentSession", "approvalNeedsAccess")
-                                        )),
-                                )
-                                .child(
-                                    ui::mono(div())
-                                        .flex_1()
-                                        .truncate()
-                                        .text_color(tokens.warning)
-                                        .child(path.to_string()),
-                                ),
-                        )
-                    }),
-            )
-        })
-        .child(detail_view)
-        // 底部理由框：输入后只剩「Deny and send」，Esc 清空
-        .child(
-            div()
-                .w_full()
-                .rounded(px(7.0))
-                .bg(tokens.code_bg)
-                .border_1()
-                .border_color(tokens.border_soft)
-                .px(px(6.0))
-                .py(px(2.0))
-                .child(
-                    Input::new(&view.interaction_card.reason_input)
-                        .appearance(false)
-                        .small(),
-                ),
-        )
-        // 按钮区：输入理由时仅显示单一实心「Deny and send」，否则展示 Allow(主/↵) / Allow session / 建议 / Deny
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .when(has_reason, |el| {
-                    let reason_owned = reason_text.trim().to_string();
-                    let label = if submitting_tag == Some("deny_send") {
-                        t("agentSession", "approvalSubmitting")
-                    } else {
-                        t("agentSession", "denyAndSend")
-                    };
-                    el.child(
-                        primary_action_btn(
-                            "approve-deny-send",
-                            label,
-                            true,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                let r = reason_owned.clone();
-                                this.submit_interaction_reply(
-                                    "deny_send",
-                                    InteractionReply::Approval {
-                                        request_id: rid_deny_send.clone(),
-                                        decision: ApprovalDecision::Deny {
-                                            reason: Some(r.clone()),
-                                        },
-                                    },
-                                    Some(r),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
-                })
-                .when(!has_reason, |el| {
-                    let allow_label = if submitting_tag == Some("allow_once") {
-                        t("agentSession", "approvalSubmitting")
-                    } else {
-                        t("agentSession", "allowOnce")
-                    };
-                    let sess_label = if submitting_tag == Some("allow_session") {
-                        t("agentSession", "approvalSubmitting")
-                    } else {
-                        t("agentSession", "allowSession")
-                    };
-                    let deny_label = if submitting_tag == Some("deny") {
-                        t("agentSession", "approvalSubmitting")
-                    } else {
-                        t("agentSession", "deny")
-                    };
-                    el.child(
-                        primary_action_btn(
-                            "approve-once",
-                            allow_label,
-                            focused_idx == 0,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                this.submit_interaction_reply(
-                                    "allow_once",
-                                    InteractionReply::Approval {
-                                        request_id: rid_allow.clone(),
-                                        decision: ApprovalDecision::AllowOnce,
-                                    },
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
-                    .child(
-                        secondary_action_btn(
-                            "approve-session",
-                            sess_label,
-                            focused_idx == 1,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                this.submit_interaction_reply(
-                                    "allow_session",
-                                    InteractionReply::Approval {
-                                        request_id: rid_sess.clone(),
-                                        decision: ApprovalDecision::AllowForSession,
-                                    },
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
-                    .children(suggestions.iter().enumerate().map(|(sidx, sug)| {
-                        let rid = request_id.to_string();
-                        let payload = sug.payload_json.clone();
-                        let tag = format!("sug-{sidx}");
-                        secondary_action_btn(
-                            SharedString::from(format!("approve-sug-{sidx}")),
-                            sug.label.clone(),
-                            false,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                this.submit_interaction_reply(
-                                    &tag,
-                                    InteractionReply::Approval {
-                                        request_id: rid.clone(),
-                                        decision: ApprovalDecision::AllowWithSuggestion {
-                                            payload_json: payload.clone(),
-                                        },
-                                    },
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        })
-                    }))
-                    .child(
-                        secondary_action_btn(
-                            "approve-deny",
-                            deny_label,
-                            focused_idx == 2,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                this.submit_interaction_reply(
-                                    "deny",
-                                    InteractionReply::Approval {
-                                        request_id: rid_deny.clone(),
-                                        decision: ApprovalDecision::Deny { reason: None },
-                                    },
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
-                }),
-        )
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.handle_interaction_key_down(event, window, cx);
+        }))
+        .child(card)
+        .into_any_element();
+    Some(frame(if is_question { 16.0 } else { 8.0 }, root))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_plan_approval_card(
-    view: &AgentSessionView,
-    request_id: &str,
-    plan_markdown: &str,
-    extra: usize,
-    is_submitting: bool,
-    submitting_tag: Option<&str>,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-    cx: &mut Context<AgentSessionView>,
-) -> gpui::Div {
-    let reason_text = view.interaction_card.reason_input.read(cx).value().to_string();
-    let has_reason = !reason_text.trim().is_empty();
-    let details_expanded = view.interaction_card.details_expanded;
-    let focused_idx = view.interaction_card.focused_btn_idx;
-
-    let rid_approve = request_id.to_string();
-    let rid_keep = request_id.to_string();
-    let rid_keep_send = request_id.to_string();
-    let rid_cancel = request_id.to_string();
-
-    let preview_lines = if details_expanded { 40 } else { 6 };
-    let total_lines = plan_markdown.lines().count();
-    let snippet: String = plan_markdown
-        .lines()
-        .take(preview_lines)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    div()
-        .p(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .child(icon(ICON_PLAN, 14.0, tokens.accent))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(typo.xs_size())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_strong)
-                        .child(t("agentSession", "planApprovalTitle")),
-                )
-                .when(extra > 0, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(tokens.pill_bg)
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(tr!("agentSession", "pendingMore", count = extra)),
-                    )
-                })
-                .child(
-                    div()
-                        .id("plan-approval-collapse")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .child(icon(ICON_CHEVRON_DOWN, 11.5, tokens.text_muted))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.interaction_card.collapsed = true;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("plan-approval-cancel")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(!is_submitting, |el| {
-                            el.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.submit_interaction_reply(
-                                        "cancel",
-                                        InteractionReply::Approval {
-                                            request_id: rid_cancel.clone(),
-                                            decision: ApprovalDecision::CancelTurn,
-                                        },
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })
-                        .child(icon(ICON_CLOSE, 11.5, tokens.text_muted)),
-                ),
-        )
-        .when(!plan_markdown.trim().is_empty(), |el| {
-            el.child(
-                div()
-                    .rounded(px(7.0))
-                    .bg(tokens.code_bg)
-                    .border_1()
-                    .border_color(tokens.code_border)
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .p(px(9.0))
-                            .text_size(typo.xs_size())
-                            .line_height(relative(1.5))
-                            .text_color(tokens.text_body)
-                            .child(snippet),
-                    )
-                    .when(total_lines > 6, |d| {
-                        d.child(
-                            div()
-                                .id("plan-approval-details-toggle")
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .border_t_1()
-                                .border_color(tokens.code_border)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.link)
-                                .child(if details_expanded {
-                                    t("agentSession", "approvalHideDetails")
-                                } else {
-                                    t("agentSession", "approvalDetails")
-                                })
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.interaction_card.details_expanded =
-                                        !this.interaction_card.details_expanded;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-        })
-        .child(
-            div()
-                .w_full()
-                .rounded(px(7.0))
-                .bg(tokens.code_bg)
-                .border_1()
-                .border_color(tokens.border_soft)
-                .px(px(6.0))
-                .py(px(2.0))
-                .child(
-                    Input::new(&view.interaction_card.reason_input)
-                        .appearance(false)
-                        .small(),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .when(has_reason, |el| {
-                    let reason_owned = reason_text.trim().to_string();
-                    let label = if submitting_tag == Some("keep_send") {
-                        t("agentSession", "approvalSubmitting")
-                    } else {
-                        t("agentSession", "sendAndKeepPlanning")
-                    };
-                    el.child(
-                        primary_action_btn(
-                            "plan-send-keep",
-                            label,
-                            true,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                let r = reason_owned.clone();
-                                this.submit_interaction_reply(
-                                    "keep_send",
-                                    InteractionReply::Approval {
-                                        request_id: rid_keep_send.clone(),
-                                        decision: ApprovalDecision::Deny {
-                                            reason: Some(r.clone()),
-                                        },
-                                    },
-                                    Some(r),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
-                })
-                .when(!has_reason, |el| {
-                    let approve_lbl = if submitting_tag == Some("approve_plan") {
-                        t("agentSession", "approvalSubmitting")
-                    } else {
-                        t("agentSession", "approvePlan")
-                    };
-                    let keep_lbl = if submitting_tag == Some("keep_plan") {
-                        t("agentSession", "approvalSubmitting")
-                    } else {
-                        t("agentSession", "keepPlanning")
-                    };
-                    el.child(
-                        primary_action_btn(
-                            "plan-approve",
-                            approve_lbl,
-                            focused_idx == 0,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                this.submit_interaction_reply(
-                                    "approve_plan",
-                                    InteractionReply::Approval {
-                                        request_id: rid_approve.clone(),
-                                        decision: ApprovalDecision::AllowOnce,
-                                    },
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
-                    .child(
-                        secondary_action_btn(
-                            "plan-keep",
-                            keep_lbl,
-                            focused_idx == 1,
-                            is_submitting,
-                            tokens,
-                            typo,
-                        )
-                        .when(!is_submitting, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                this.submit_interaction_reply(
-                                    "keep_plan",
-                                    InteractionReply::Approval {
-                                        request_id: rid_keep.clone(),
-                                        decision: ApprovalDecision::Deny { reason: None },
-                                    },
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
-                }),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_question_card(
-    view: &AgentSessionView,
-    request_id: &str,
-    questions: &[InteractiveQuestion],
-    draft: Option<&HashMap<String, String>>,
-    extra: usize,
-    is_submitting: bool,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-    cx: &mut Context<AgentSessionView>,
-) -> gpui::Div {
-    let total_q = questions.len().max(1);
-    let step = view.interaction_card.question_step.min(total_q - 1);
-    let focus_row = view.interaction_card.question_focus_row;
-    let Some(q) = questions.get(step) else {
-        return div();
-    };
-
-    let current_ans = draft.and_then(|d| d.get(&q.key)).cloned().unwrap_or_default();
-    let is_answered = !current_ans.trim().is_empty();
-    let any_answered = draft.is_some_and(|d| d.values().any(|v| !v.trim().is_empty()))
-        || !view
-            .interaction_card
-            .question_input
-            .read(cx)
-            .value()
-            .trim()
-            .is_empty();
-    let is_last = step + 1 >= total_q;
-    let rid_submit = request_id.to_string();
-    let rid_cancel = request_id.to_string();
-
-    div()
-        .p(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(9.0))
-        // 头部：问号图标 + 问题 + "1 of 3" + ‹ › + 已答 ✓ + 折叠 + ×
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .rounded_full()
-                        .bg(tokens.accent_subtle)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(typo.xxs_size())
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(tokens.accent)
-                        .child("?"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(typo.xs_size())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_strong)
-                        .child(q.question.clone()),
-                )
-                .when(is_answered, |el| {
-                    el.child(icon(ICON_CHECK, 12.5, tokens.success))
-                })
-                .when(total_q > 1, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                ui::mono(div())
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_muted)
-                                    .child(tr!(
-                                        "agentSession",
-                                        "questionOf",
-                                        current = step + 1,
-                                        total = total_q
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("q-nav-prev")
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(typo.xs_size())
-                                    .text_color(if step > 0 {
-                                        tokens.text_body
-                                    } else {
-                                        tokens.text_subtle
-                                    })
-                                    .when(step > 0, |b| {
-                                        b.cursor_pointer()
-                                            .hover(move |s| s.bg(tokens.hover_bg))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.navigate_question_step(-1, window, cx);
-                                            }))
-                                    })
-                                    .child("‹"),
-                            )
-                            .child(
-                                div()
-                                    .id("q-nav-next")
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(typo.xs_size())
-                                    .text_color(if !is_last {
-                                        tokens.text_body
-                                    } else {
-                                        tokens.text_subtle
-                                    })
-                                    .when(!is_last, |b| {
-                                        b.cursor_pointer()
-                                            .hover(move |s| s.bg(tokens.hover_bg))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.navigate_question_step(1, window, cx);
-                                            }))
-                                    })
-                                    .child("›"),
-                            ),
-                    )
-                })
-                .when(extra > 0, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(tokens.pill_bg)
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(tr!("agentSession", "pendingMore", count = extra)),
-                    )
-                })
-                .child(
-                    div()
-                        .id("q-collapse-btn")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .child(icon(ICON_CHEVRON_DOWN, 11.5, tokens.text_muted))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.interaction_card.collapsed = true;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("q-cancel-btn")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(!is_submitting, |el| {
-                            el.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.submit_interaction_reply(
-                                        "cancel",
-                                        InteractionReply::Approval {
-                                            request_id: rid_cancel.clone(),
-                                            decision: ApprovalDecision::CancelTurn,
-                                        },
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })
-                        .child(icon(ICON_CLOSE, 11.5, tokens.text_muted)),
-                ),
-        )
-        // 选项瓦片列表（数字徽标 1–9，选中变绿 ✓，Recommended 绿色徽章，描述与可选代码预览）
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .children(q.options.iter().enumerate().map(|(oidx, opt)| {
-                    let selected = if q.multi_select {
-                        current_ans.split(", ").any(|p| p == opt.label)
-                    } else {
-                        current_ans == opt.label
-                    };
-                    let focused = focus_row == oidx;
-                    let (clean_label, is_recommended) = split_recommended_label(&opt.label);
-                    let rid = request_id.to_string();
-                    let qkey = q.key.clone();
-                    let label_val = opt.label.clone();
-                    let multi = q.multi_select;
-                    let has_code_preview = opt.description.contains("```")
-                        || opt.description.contains('\n');
-
-                    div()
-                        .id(SharedString::from(format!("q-tile-{step}-{oidx}")))
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(if selected {
-                            tokens.accent_subtle
-                        } else if focused {
-                            tokens.hover_bg
-                        } else {
-                            tokens.code_bg
-                        })
-                        .border_1()
-                        .border_color(if selected {
-                            tokens.accent
-                        } else if focused {
-                            tokens.border_card
-                        } else {
-                            tokens.border_soft
-                        })
-                        .when(!is_submitting, |el| {
-                            el.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.interaction_card.question_focus_row = oidx;
-                                    this.select_question_option_and_maybe_advance(
-                                        &rid,
-                                        &qkey,
-                                        &label_val,
-                                        multi,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })
-                        .flex()
-                        .items_start()
-                        .gap(px(8.0))
-                        // 数字徽标 / 选中绿 ✓
-                        .child(
-                            div()
-                                .flex_none()
-                                .mt(px(1.0))
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded(px(5.0))
-                                .bg(if selected {
-                                    tokens.success
-                                } else {
-                                    tokens.pill_bg
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if selected {
-                                    icon(ICON_CHECK, 11.0, gpui::white()).into_any_element()
-                                } else {
-                                    ui::mono(div())
-                                        .text_size(typo.xxs_size())
-                                        .text_color(tokens.text_muted)
-                                        .child(format!("{}", oidx + 1))
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.5))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_size(typo.xs_size())
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(tokens.text_strong)
-                                                .child(clean_label.to_string()),
-                                        )
-                                        .when(is_recommended, |el| {
-                                            el.child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(ui::diff_add_bg())
-                                                    .text_size(typo.xxs_size())
-                                                    .text_color(tokens.success)
-                                                    .child(t("agentSession", "questionRecommended")),
-                                            )
-                                        }),
-                                )
-                                .when(!opt.description.trim().is_empty(), |el| {
-                                    if has_code_preview {
-                                        el.child(
-                                            ui::mono(div())
-                                                .mt(px(2.0))
-                                                .p(px(6.0))
-                                                .rounded(px(5.0))
-                                                .bg(tokens.code_header_bg)
-                                                .text_size(typo.xxs_size())
-                                                .text_color(tokens.text_muted)
-                                                .child(opt.description.trim().to_string()),
-                                        )
-                                    } else {
-                                        el.child(
-                                            div()
-                                                .text_size(typo.xxs_size())
-                                                .text_color(tokens.text_muted)
-                                                .child(opt.description.trim().to_string()),
-                                        )
-                                    }
-                                }),
-                        )
-                })),
-        )
-        // 自由输入栏「Type your answer…」
-        .child(
-            div()
-                .w_full()
-                .rounded(px(7.0))
-                .bg(tokens.code_bg)
-                .border_1()
-                .border_color(if focus_row == q.options.len() {
-                    tokens.accent
-                } else {
-                    tokens.border_soft
-                })
-                .px(px(6.0))
-                .py(px(2.0))
-                .child(
-                    Input::new(&view.interaction_card.question_input)
-                        .appearance(false)
-                        .small(),
-                ),
-        )
-        // 底部导航与提交行：Back / Skip→Next / Submit ↵
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(step > 0, |el| {
-                            el.child(
-                                secondary_action_btn(
-                                    "q-back-btn",
-                                    t("agentSession", "questionBack"),
-                                    false,
-                                    is_submitting,
-                                    tokens,
-                                    typo,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.navigate_question_step(-1, window, cx);
-                                })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(!is_last, |el| {
-                            let label = if is_answered {
-                                t("agentSession", "questionNext")
-                            } else {
-                                t("agentSession", "questionSkip")
-                            };
-                            el.child(
-                                secondary_action_btn(
-                                    "q-next-skip-btn",
-                                    label,
-                                    false,
-                                    is_submitting,
-                                    tokens,
-                                    typo,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.navigate_question_step(1, window, cx);
-                                })),
-                            )
-                        })
-                        .child(
-                            primary_action_btn(
-                                "q-submit-btn",
-                                t("agentSession", "submitAnswers"),
-                                is_last,
-                                is_submitting || !any_answered,
-                                tokens,
-                                typo,
-                            )
-                            .when(!is_submitting && any_answered, |b| {
-                                b.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.commit_current_question_freeform(window, cx);
-                                    this.submit_question_answers_with_ack(&rid_submit, window, cx);
-                                }))
-                            }),
-                        ),
-                ),
-        )
-}
-
-fn primary_action_btn(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    show_enter_hint: bool,
+/// 24px 图标按钮（✕ / 折叠 / 翻页）。
+fn icon_button(
+    id: impl Into<gpui::ElementId>,
+    shapes: &'static [mt_ui::icons::Shape],
     disabled: bool,
     tokens: ChatTokens,
-    typo: ChatTypography,
+    colors: PromptColors,
 ) -> gpui::Stateful<gpui::Div> {
     div()
-        .id(id.into())
-        .px(px(12.0))
-        .py(px(5.0))
-        .rounded(px(7.0))
-        .bg(if disabled {
-            tokens.pill_bg
-        } else {
-            tokens.accent
-        })
-        .text_size(typo.xs_size())
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if disabled {
-            tokens.text_subtle
-        } else {
-            gpui::white()
-        })
+        .id(id)
+        .flex_none()
+        .size(px(24.0))
+        .rounded(px(6.0))
         .flex()
         .items_center()
+        .justify_center()
+        .text_color(tokens.text_muted)
+        .when(disabled, |el| el.opacity(0.5))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(colors.fg5).text_color(tokens.text_body))
+        })
+        .child(icon(shapes, 14.0, if disabled { tokens.text_subtle } else { tokens.text_muted }))
+}
+
+/// 审批选项按钮外观（orca `NativeChatApprovalOption`）。
+#[allow(clippy::too_many_arguments)]
+fn option_button(
+    id: impl Into<gpui::ElementId>,
+    label: SharedString,
+    look: ApprovalOptionLook,
+    quiet: bool,
+    focused: bool,
+    disabled: bool,
+    sending: bool,
+    enter_hint: bool,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    colors: PromptColors,
+) -> gpui::Stateful<gpui::Div> {
+    let (bg, fg, hover_bg, hover_fg, border) = if look.primary {
+        (
+            tokens.accent,
+            gpui::white(),
+            colors.primary_hover,
+            gpui::white(),
+            gpui::transparent_black(),
+        )
+    } else if look.ghost {
+        (
+            gpui::transparent_black(),
+            tokens.text_muted,
+            tokens.hover_bg,
+            tokens.text_strong,
+            gpui::transparent_black(),
+        )
+    } else if quiet {
+        (
+            colors.fg5,
+            tokens.text_body,
+            colors.fg10,
+            tokens.text_body,
+            gpui::transparent_black(),
+        )
+    } else {
+        (
+            tokens.canvas_bg,
+            tokens.text_strong,
+            tokens.hover_bg,
+            tokens.text_strong,
+            tokens.border_card,
+        )
+    };
+    let ring = if focused { tokens.accent } else { border };
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
         .gap(px(6.0))
-        .when(!disabled, |el| el.cursor_pointer().hover(|s| s.opacity(0.92)))
-        .child(label.into())
-        .when(show_enter_hint && !disabled, |el| {
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(ring)
+        .bg(bg)
+        .text_color(fg)
+        .when(quiet, |el| {
+            el.h(px(24.0))
+                .px(px(10.0))
+                .text_size(px(typo.xs_px))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!quiet, |el| {
+            el.px(px(16.0))
+                .py(px(6.0))
+                .text_size(px(typo.ui_px))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(disabled, |el| el.opacity(0.5))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        })
+        .when(sending, |el| {
             el.child(
-                ui::mono(div())
-                    .text_size(typo.xxs_size())
-                    .opacity(0.85)
+                Spinner::new()
+                    .with_size(px(14.0))
+                    .color(fg),
+            )
+        })
+        .child(label)
+        .when(enter_hint, |el| {
+            el.child(
+                div()
+                    .text_size(px((typo.xxs_px - 1.0).max(9.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .opacity(0.7)
                     .child("↵"),
             )
         })
 }
 
-fn secondary_action_btn(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    focused: bool,
-    disabled: bool,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(7.0))
-        .bg(if focused && !disabled {
-            tokens.hover_bg
-        } else {
-            tokens.pill_bg
-        })
-        .border_1()
-        .border_color(if focused && !disabled {
-            tokens.accent
-        } else {
-            tokens.border_soft
-        })
-        .text_size(typo.xs_size())
-        .text_color(if disabled {
-            tokens.text_subtle
-        } else {
-            tokens.text_body
-        })
-        .when(!disabled, |el| {
-            el.cursor_pointer()
-                .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
-        })
-        .child(label.into())
+fn approval_option_label(option: ApprovalOption, pending: &PendingInteraction) -> SharedString {
+    match option {
+        ApprovalOption::Allow => t("agentSession", "promptAllow").into(),
+        ApprovalOption::AllowForSession => t("agentSession", "promptAllowForSession").into(),
+        ApprovalOption::Suggestion(i) => match pending {
+            PendingInteraction::ToolApproval { suggestions, .. } => suggestions
+                .get(i)
+                .map(|s| SharedString::from(s.label.clone()))
+                .unwrap_or_default(),
+            _ => SharedString::default(),
+        },
+        ApprovalOption::Deny => t("agentSession", "deny").into(),
+        ApprovalOption::Stop => t("agentSession", "promptStop").into(),
+        ApprovalOption::ApprovePlan => t("agentSession", "approvePlan").into(),
+        ApprovalOption::KeepPlanning => t("agentSession", "keepPlanning").into(),
+    }
 }
 
-/// 单选选中后等待 200ms 自动推进的延迟常量供 `mod.rs` 使用。
-pub(super) const fn question_auto_advance_delay() -> Duration {
-    QUESTION_AUTO_ADVANCE_DELAY
+fn approval_title_text(title: &ApprovalTitle) -> String {
+    match title {
+        ApprovalTitle::AllowTool(tool) => {
+            tr!("agentSession", "promptAllowTool", tool = tool.as_str()).to_string()
+        }
+        ApprovalTitle::ReviewPlan => t("agentSession", "promptReviewPlan").to_string(),
+        ApprovalTitle::RunCommand => t("agentSession", "promptRunCommand").to_string(),
+        ApprovalTitle::ApplyFileChanges => t("agentSession", "promptApplyFileChanges").to_string(),
+        ApprovalTitle::ApproveAction => t("agentSession", "promptApproveAction").to_string(),
+    }
+}
+
+/// 一行「<b>Label:</b> 正文」。
+fn labelled_line(
+    label: SharedString,
+    body: AnyElement,
+    label_color: Hsla,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(label_color)
+                .child(format!("{label}:")),
+        )
+        .child(div().flex_1().min_w_0().child(body))
+}
+
+/// 审批卡（工具审批 quiet 档 / 计划审批完整档）。
+#[allow(clippy::too_many_arguments)]
+fn render_approval_card(
+    view: &AgentSessionView,
+    pending: &PendingInteraction,
+    driver: AgentDriverKind,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    colors: PromptColors,
+    text_style: &TextViewStyle,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let state = &view.interaction_card;
+    let plan = matches!(pending, PendingInteraction::PlanApproval { .. });
+    let quiet = !plan;
+    let is_submitting = state.submitting_choice.is_some();
+    let submitting_tag = state.submitting_choice.clone();
+    let reason_text = state.reason_input.read(cx).value().to_string();
+    let typed = !reason_text.trim().is_empty();
+    let options = options_for(pending, driver);
+    let focused_option = options.get(state.focused_btn_idx).copied();
+    let show_ring = state.focus_visible && !state.yielded_to_draft && !state.reason_focused;
+
+    let (tool_name, detail, decision_reason, blocked_path) = match pending {
+        PendingInteraction::ToolApproval {
+            tool_name,
+            detail,
+            decision_reason,
+            blocked_path,
+            ..
+        } => (
+            tool_name.as_str(),
+            Some(detail),
+            decision_reason.clone().or_else(|| match detail {
+                ApprovalDetail::Command { reason, .. } | ApprovalDetail::FileChange { reason, .. } => {
+                    reason.clone()
+                }
+                ApprovalDetail::Generic { .. } => None,
+            }),
+            blocked_path.clone(),
+        ),
+        _ => ("", None, None, None),
+    };
+    let title = approval_title_text(&approval_title(
+        driver,
+        tool_name,
+        detail.unwrap_or(&ApprovalDetail::Generic {
+            description: String::new(),
+            input_json: String::new(),
+        }),
+        plan,
+    ));
+
+    // ── 头部：盾牌 + 标题（最多 2 行）+ ✕ 取消回合
+    let header = div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(px(if quiet { 6.0 } else { 8.0 }))
+        .when(quiet, |el| el.min_h(px(24.0)))
+        .child(
+            div()
+                .flex_none()
+                .mt(px(if quiet { 5.0 } else { 2.0 }))
+                .child(icon(
+                    ICON_SHIELD_QUESTION,
+                    if quiet { 14.0 } else { 16.0 },
+                    tokens.text_muted,
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .line_clamp(2)
+                .text_size(px(typo.ui_px))
+                .when(quiet, |el| {
+                    el.font_weight(FontWeight::MEDIUM)
+                        .line_height(relative(1.625))
+                        .text_color(tokens.text_body)
+                })
+                .when(!quiet, |el| {
+                    el.font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text_strong)
+                })
+                .child(title),
+        )
+        .child(
+            icon_button("approval-cancel-x-btn", ICON_CLOSE, is_submitting, tokens, colors)
+                .tip(t("agentSession", "promptCancel"))
+                .when(!is_submitting, |el| {
+                    el.on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_pending_interaction(window, cx);
+                    }))
+                }),
+        );
+
+    // ── 正文：说明 / Reason / Needs access to / 命令（quiet）或计划 Markdown（完整卡）
+    let label_color = if quiet {
+        tokens.text_body
+    } else {
+        tokens.text_strong
+    };
+    let quiet_detail = detail.map(approval_quiet_detail).unwrap_or_default();
+    let detail_text = quiet_detail.text.clone();
+    let clamps = detail_text.as_deref().is_some_and(approval_detail_clamps);
+    let details_open = state.details_expanded;
+    let mut content = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .text_size(px(typo.ui_px))
+        .when(quiet, |el| el.gap(px(6.0)).pl(px(20.0)).text_color(colors.faint))
+        .when(!quiet, |el| el.gap(px(8.0)).text_color(tokens.text_muted));
+    let mut has_content = false;
+    if let Some(desc) = quiet_detail.description.clone() {
+        has_content = true;
+        content = content.child(div().w_full().whitespace_normal().child(desc));
+    }
+    if let Some(reason) = decision_reason.clone() {
+        has_content = true;
+        content = content.child(labelled_line(
+            t("agentSession", "approvalReason").into(),
+            div().child(reason).into_any_element(),
+            label_color,
+        ));
+    }
+    if let Some(path) = blocked_path.clone() {
+        has_content = true;
+        content = content.child(labelled_line(
+            t("agentSession", "approvalNeedsAccess").into(),
+            ui::mono(div()).child(path).into_any_element(),
+            label_color,
+        ));
+    }
+    if let PendingInteraction::PlanApproval {
+        request_id,
+        plan_markdown,
+        ..
+    } = pending
+        && !plan_markdown.trim().is_empty()
+    {
+        has_content = true;
+        content = content.child(
+            div()
+                .id("approval-plan-body")
+                .w_full()
+                .max_h(px(288.0))
+                .overflow_y_scroll()
+                .text_color(tokens.text_body)
+                .child(
+                    TextView::markdown(
+                        SharedString::from(format!("approval-plan-{request_id}")),
+                        SharedString::from(plan_markdown.clone()),
+                    )
+                    .style(text_style.clone())
+                    .selectable(true),
+                ),
+        );
+    } else if let Some(text) = detail_text.clone() {
+        has_content = true;
+        content = content.child(
+            ui::mono(div())
+                .id("approval-detail-text")
+                .w_full()
+                .text_size(typo.code_size())
+                .line_height(relative(1.45))
+                .text_color(colors.code_fg)
+                .whitespace_normal()
+                .when(!details_open, |el| el.line_clamp(3))
+                .when(details_open, |el| el.max_h(px(288.0)).overflow_y_scroll())
+                .child(text),
+        );
+    }
+
+    // ── Details 切换（quiet 卡正文被截时）
+    let details_toggle = (quiet && clamps).then(|| {
+        div()
+            .w_full()
+            .flex()
+            .pl(px(20.0))
+            .child(
+                div()
+                    .id("approval-details-toggle")
+                    .h(px(24.0))
+                    .px(px(6.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .text_size(px(typo.xs_px))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.faint)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(colors.fg5).text_color(tokens.text_body))
+                    .child(t("agentSession", "promptDetails"))
+                    .child(icon(
+                        if details_open {
+                            ICON_CHEVRON_UP
+                        } else {
+                            ICON_CHEVRON_DOWN
+                        },
+                        14.0,
+                        colors.faint,
+                    ))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.interaction_card.details_expanded =
+                            !this.interaction_card.details_expanded;
+                        cx.notify();
+                    })),
+            )
+    });
+
+    // ── 页脚：细线下的回复框 + 倒序选项（默认项最右）
+    let footer_options = approval_footer_options(&options, typed);
+    let mut buttons = div()
+        .ml_auto()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(if quiet { 6.0 } else { 8.0 }));
+    if typed {
+        buttons = buttons.child(
+            div()
+                .id("approval-cancel-words")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(6.0))
+                .text_color(tokens.text_muted)
+                .when(quiet, |el| {
+                    el.h(px(24.0))
+                        .px(px(8.0))
+                        .text_size(px(typo.xs_px))
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!quiet, |el| {
+                    el.px(px(12.0))
+                        .py(px(6.0))
+                        .text_size(px(typo.ui_px))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(is_submitting, |el| el.opacity(0.5))
+                .when(!is_submitting, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.interaction_card.reason_input.update(cx, |inp, cx| {
+                                inp.set_value(String::new(), window, cx);
+                                inp.focus_handle(cx).focus(window, cx);
+                            });
+                            cx.notify();
+                        }))
+                })
+                .child(t("agentSession", "promptCancelWords"))
+                .child(
+                    div()
+                        .text_size(px((typo.xxs_px - 1.0).max(9.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .opacity(0.7)
+                        .child(t("agentSession", "promptEscKey")),
+                ),
+        );
+    }
+    for (option, look) in footer_options {
+        let label = if typed && option.takes_words() {
+            if plan {
+                t("agentSession", "sendAndKeepPlanning").into()
+            } else {
+                t("agentSession", "denyAndSend").into()
+            }
+        } else {
+            approval_option_label(option, pending)
+        };
+        let tag = option_tag(option);
+        let sending = is_submitting && submitting_tag.as_deref() == Some(tag.as_str());
+        let focused = show_ring && !typed && focused_option == Some(option);
+        buttons = buttons.child(
+            option_button(
+                SharedString::from(format!("approval-opt-{tag}")),
+                label,
+                look,
+                quiet,
+                focused,
+                is_submitting,
+                sending,
+                look.primary,
+                tokens,
+                typo,
+                colors,
+            )
+            .when(!is_submitting, |el| {
+                el.on_click(cx.listener(move |this, _, window, cx| {
+                    this.choose_approval_option(option, window, cx);
+                }))
+            }),
+        );
+    }
+    let footer = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .gap_x(px(8.0))
+        .gap_y(px(4.0))
+        .border_t_1()
+        .border_color(if state.reason_focused {
+            tokens.accent
+        } else {
+            tokens.border_card
+        })
+        .when(quiet, |el| el.mt(px(2.0)).py(px(6.0)).pr(px(8.0)).pl(px(30.0)))
+        .when(!quiet, |el| el.mt(px(4.0)).px(px(16.0)).py(px(8.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(192.0))
+                .py(px(if quiet { 2.0 } else { 6.0 }))
+                .text_size(px(typo.ui_px))
+                .text_color(tokens.text_strong)
+                .child(Textarea::new(&state.reason_input).appearance(false)),
+        )
+        .child(buttons);
+
+    let body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .when(quiet, |el| el.gap(px(6.0)).px(px(10.0)).pt(px(6.0)).pb(px(6.0)))
+        .when(!quiet, |el| el.gap(px(8.0)).px(px(16.0)).pt(px(12.0)).pb(px(8.0)))
+        .child(header)
+        .when(has_content, |el| el.child(content))
+        .children(details_toggle);
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(tokens.border_card)
+        .bg(tokens.card_bg)
+        .when(!quiet, |el| el.shadow_xs())
+        .child(body)
+        .child(footer)
+        .into_any_element()
+}
+
+/// 问题文本里有 Markdown 记号时走 Markdown 渲染（orca `NativeChatQuestionText`），否则按纯文本折行，
+/// 保住「sm medium」的字重。
+fn question_text_element(
+    id: String,
+    text: &str,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    text_style: &TextViewStyle,
+) -> AnyElement {
+    let markdownish = text.contains(['`', '*', '_', '[', '#', '\n', '|', '>']);
+    if markdownish {
+        div()
+            .w_full()
+            .text_color(tokens.text_strong)
+            .child(
+                TextView::markdown(SharedString::from(id), SharedString::from(text.to_string()))
+                    .style(text_style.clone())
+                    .selectable(true),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .whitespace_normal()
+            .text_size(px(typo.ui_px))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(tokens.text_strong)
+            .child(text.to_string())
+            .into_any_element()
+    }
+}
+
+/// 提问卡（orca `NativeChatQuestionCard`）。
+#[allow(clippy::too_many_arguments)]
+fn render_question_card(
+    view: &AgentSessionView,
+    request_id: &str,
+    questions: &[InteractiveQuestion],
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    colors: PromptColors,
+    text_style: &TextViewStyle,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let state = &view.interaction_card;
+    let total = questions.len().max(1);
+    let step = state.question_step.min(total - 1);
+    let Some(q) = questions.get(step) else {
+        return div().into_any_element();
+    };
+    let form = &state.question_form;
+    let is_submitting = state.submitting_choice.is_some();
+    let is_last = step + 1 >= total;
+    let current_answered = form.answered_at(step);
+    let any_answered = form.any_answered();
+    let waits_for_answer = q.required && !current_answered;
+    let unanswered_required = ask_unanswered_required(questions, |i| form.answered_at(i));
+    let confirm_label = ask_confirm_label(
+        current_answered || waits_for_answer,
+        is_last,
+        any_answered,
+        unanswered_required.is_some_and(|i| i != step),
+    );
+    let confirm_blocked =
+        ask_confirm_action(is_last, any_answered, false, waits_for_answer) == AskConfirmAction::Stay;
+    let skip_and_submit = confirm_label == AskConfirmLabel::Submit
+        && !current_answered
+        && total > 1
+        && !waits_for_answer;
+    let confirm_answered = confirm_label != AskConfirmLabel::Skip && !skip_and_submit;
+    let enter_hint = current_answered && !is_submitting && !q.multi_select && !q.multiline;
+    let show_ring = state.focus_visible && !state.yielded_to_draft;
+
+    // ── 头部色带
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(6.0))
+        .min_h(px(36.0))
+        .bg(colors.question_band)
+        .py(px(8.0))
+        .pr(px(6.0))
+        .pl(px(14.0))
+        .text_size(px(typo.xs_px))
+        .child(
+            div()
+                .flex_none()
+                .mt(px(3.0))
+                .child(icon(ICON_MESSAGE_QUESTION, 14.0, tokens.accent)),
+        )
+        .child(div().flex_1().min_w(px(160.0)).child(question_text_element(
+            format!("question-text-{request_id}-{step}"),
+            &q.question,
+            tokens,
+            typo,
+            text_style,
+        )))
+        .child(
+            div()
+                .ml_auto()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .when(total > 1 && current_answered, |el| {
+                    el.child(icon(ICON_CHECK, 12.0, tokens.success))
+                })
+                .when(total > 1, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text_muted)
+                            .child(tr!(
+                                "agentSession",
+                                "promptStepOf",
+                                index = step + 1,
+                                total = total
+                            )),
+                    )
+                    .child(
+                        icon_button(
+                            "question-prev",
+                            ICON_CHEVRON_LEFT,
+                            is_submitting || step == 0,
+                            tokens,
+                            colors,
+                        )
+                        .tip(t("agentSession", "promptPrevQuestion"))
+                        .when(!is_submitting && step > 0, |el| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_question_step(step - 1, window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        icon_button(
+                            "question-next",
+                            ICON_CHEVRON_RIGHT,
+                            is_submitting || is_last,
+                            tokens,
+                            colors,
+                        )
+                        .tip(t("agentSession", "promptNextQuestion"))
+                        .when(!is_submitting && !is_last, |el| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_question_step(step + 1, window, cx);
+                            }))
+                        }),
+                    )
+                })
+                .child(
+                    icon_button("question-collapse", ICON_CHEVRON_DOWN, is_submitting, tokens, colors)
+                        .tip(format!(
+                            "{}  {}",
+                            t("agentSession", "promptCollapse"),
+                            t("agentSession", "promptEscKey")
+                        ))
+                        .when(!is_submitting, |el| {
+                            el.on_click(cx.listener(|this, _, window, cx| {
+                                this.collapse_question_card(window, cx);
+                            }))
+                        }),
+                )
+                .child(
+                    icon_button("question-cancel", ICON_CLOSE, false, tokens, colors)
+                        .tip(t("agentSession", "promptCancel"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.interaction_card.auto_advance_task = None;
+                            this.cancel_pending_interaction(window, cx);
+                        })),
+                ),
+        );
+
+    // ── 选项瓦片
+    let picked = form.picked.get(step).cloned().unwrap_or_default();
+    let options_el = (!q.options.is_empty()).then(|| {
+        let mut col = div().w_full().flex().flex_col().gap(px(6.0));
+        for (i, opt) in q.options.iter().enumerate() {
+            let selected = picked.contains(&i);
+            let focused = show_ring && state.question_focus_row == Some(i);
+            let (shown, recommended) = question_option_label(&opt.label);
+            let preview = opt.preview.clone().filter(|p| !p.is_empty() && selected);
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("question-opt-{request_id}-{step}-{i}")))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.0))
+                    .border_2()
+                    .border_color(if focused {
+                        tokens.accent
+                    } else if selected {
+                        colors.fg45
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .bg(if selected {
+                        colors.option_selected
+                    } else {
+                        colors.fg5
+                    })
+                    .when(!selected && !is_submitting, |el| {
+                        el.hover(move |s| s.bg(colors.fg8))
+                    })
+                    .when(!is_submitting, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                            this.interaction_card.question_focus_row = Some(i);
+                            this.pick_question_option(i, PickVia::Pointer, window, cx);
+                        }))
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(typo.xs_px))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(selected, |el| {
+                                        el.bg(tokens.accent)
+                                            .child(icon(ICON_CHECK, 14.0, gpui::white()))
+                                    })
+                                    .when(!selected, |el| {
+                                        el.bg(tokens.composer_bg)
+                                            .border_1()
+                                            .border_color(colors.option_border)
+                                            .text_color(tokens.text_strong)
+                                            .child(format!("{}", i + 1))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(typo.ui_px))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.text_strong)
+                                            .child(div().whitespace_normal().child(shown.to_string()))
+                                            .when(recommended, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .rounded_full()
+                                                        .px(px(6.0))
+                                                        .bg(colors.recommended_bg)
+                                                        .text_color(tokens.success)
+                                                        .text_size(px(typo.xxs_px))
+                                                        .line_height(px(16.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(t("agentSession", "questionRecommended")),
+                                                )
+                                            }),
+                                    )
+                                    .when(!opt.description.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .whitespace_normal()
+                                                .text_size(px(typo.ui_px * 13.0 / 14.0))
+                                                .line_height(relative(1.375))
+                                                .text_color(tokens.text_muted)
+                                                .child(opt.description.clone()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when_some(preview, |el, preview| {
+                        el.child(
+                            ui::mono(div())
+                                .id(SharedString::from(format!(
+                                    "question-preview-{request_id}-{step}-{i}"
+                                )))
+                                .mt(px(-6.0))
+                                .mr(px(10.0))
+                                .mb(px(8.0))
+                                .ml(px(42.0))
+                                .max_h(px(224.0))
+                                .overflow_scroll()
+                                .rounded(px(6.0))
+                                .bg(tokens.code_bg)
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .text_size(typo.code_size())
+                                .line_height(relative(1.375))
+                                .text_color(tokens.text_body)
+                                .whitespace_nowrap()
+                                .child(preview),
+                        )
+                    }),
+            );
+        }
+        div().w_full().px(px(14.0)).pt(px(10.0)).pb(px(4.0)).child(col)
+    });
+
+    // ── 手填框（驱动允许 / 无选项时）
+    let typed_chosen = form.typed_answer_chosen(step);
+    let field_el = q.shows_answer_field().then(|| {
+        let input: AnyElement = if q.is_secret {
+            Input::new(&state.question_secret_input)
+                .appearance(false)
+                .into_any_element()
+        } else {
+            Textarea::new(&state.question_input)
+                .appearance(false)
+                .into_any_element()
+        };
+        div()
+            .id("question-answer-field")
+            .mx(px(14.0))
+            .mt(px(8.0))
+            .flex()
+            .when(q.multiline, |el| el.items_start())
+            .when(!q.multiline, |el| el.items_center())
+            .gap(px(10.0))
+            .rounded(px(10.0))
+            .border_2()
+            .border_color(if state.field_focused {
+                colors.fg45
+            } else {
+                gpui::transparent_black()
+            })
+            .bg(colors.fg5)
+            .px(px(10.0))
+            .py(px(6.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.choose_typed_answer(cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(22.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(typed_chosen, |el| {
+                        el.bg(tokens.accent)
+                            .child(icon(ICON_CHECK, 14.0, gpui::white()))
+                    })
+                    .when(!typed_chosen, |el| {
+                        el.child(icon(ICON_PENCIL, 14.0, tokens.text_muted))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(typo.ui_px))
+                    .text_color(if typed_chosen || form.typed_text(step).is_empty() {
+                        tokens.text_strong
+                    } else {
+                        tokens.text_muted
+                    })
+                    .child(input),
+            )
+    });
+
+    // ── 页脚：Back（非首题）+ 单一确认按钮
+    let confirm_text: SharedString = if is_submitting {
+        t("agentSession", "promptQuestionSending").into()
+    } else if skip_and_submit {
+        t("agentSession", "promptQuestionSkipAndSubmit").into()
+    } else {
+        match confirm_label {
+            AskConfirmLabel::Submit => t("agentSession", "promptQuestionSubmit").into(),
+            AskConfirmLabel::Next => t("agentSession", "promptQuestionNext").into(),
+            AskConfirmLabel::Skip => t("agentSession", "promptQuestionSkip").into(),
+        }
+    };
+    let confirm_disabled = is_submitting || confirm_blocked;
+    let text_13 = px(typo.ui_px * 13.0 / 14.0);
+    let footer = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .pt(px(12.0))
+        .pb(px(14.0))
+        .when(step > 0, |el| {
+            el.child(
+                div()
+                    .id("question-back")
+                    .flex_none()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .text_size(text_13)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_muted)
+                    .when(is_submitting, |el| el.opacity(0.5))
+                    .when(!is_submitting, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(colors.fg5).text_color(tokens.text_strong))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_question_step(step - 1, window, cx);
+                            }))
+                    })
+                    .child(t("agentSession", "promptQuestionBack")),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("question-confirm")
+                .flex_none()
+                .h(px(32.0))
+                .min_w(px(92.0))
+                .px(px(14.0))
+                .rounded(px(8.0))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .text_size(text_13)
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(confirm_answered, |el| {
+                    el.border_color(tokens.accent)
+                        .bg(tokens.accent)
+                        .text_color(gpui::white())
+                        .when(!confirm_disabled, |el| {
+                            el.hover(move |s| s.bg(colors.primary_hover))
+                        })
+                })
+                .when(!confirm_answered, |el| {
+                    el.border_color(colors.option_border)
+                        .text_color(tokens.text_strong)
+                        .when(!confirm_disabled, |el| el.hover(move |s| s.bg(colors.fg5)))
+                })
+                .when(is_submitting, |el| {
+                    el.child(
+                        div()
+                            .mr(px(6.0))
+                            .child(Spinner::new().with_size(px(14.0)).color(
+                                if confirm_answered {
+                                    gpui::white()
+                                } else {
+                                    tokens.text_strong
+                                },
+                            )),
+                    )
+                })
+                .child(confirm_text)
+                .when(enter_hint, |el| {
+                    el.child(
+                        div()
+                            .ml(px(6.0))
+                            .text_size(px(typo.xxs_px))
+                            .font_weight(FontWeight::MEDIUM)
+                            .opacity(0.7)
+                            .child("↵"),
+                    )
+                })
+                .when(confirm_disabled, |el| el.opacity(0.5))
+                .when(!confirm_disabled, |el| {
+                    el.cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_question(false, window, cx);
+                        }))
+                }),
+        );
+
+    // 换题时卡体按 180ms 淡入（orca 换题高度动画的近似，见模块注释）
+    let generation = state.step_generation;
+    let body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children(options_el)
+        .children(field_el)
+        .with_animation(
+            SharedString::from(format!("question-step-{request_id}-{generation}")),
+            Animation::new(Duration::from_millis(QUESTION_STEP_ANIM_MS))
+                .with_easing(gpui::ease_out_quint()),
+            move |el, delta| {
+                if generation == 0 {
+                    el
+                } else {
+                    el.opacity(0.35 + 0.65 * delta)
+                }
+            },
+        );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(colors.question_border)
+        .bg(tokens.composer_bg)
+        .shadow_sm()
+        .child(header)
+        .child(body)
+        .child(footer)
+        .into_any_element()
+}
+
+// ───────────────────────────── 渲染：时间线记录 ─────────────────────────────
+
+fn format_hhmm(ts_ms: Option<i64>) -> Option<String> {
+    let ts = ts_ms.filter(|&t| t > 0)?;
+    use chrono::TimeZone as _;
+    let dt = chrono::Local.timestamp_millis_opt(ts).single()?;
+    Some(dt.format("%H:%M").to_string())
+}
+
+/// 把 i18n 句式按 `{tool}` 拆成前后两段（工具名以 chip 嵌在中间）。
+fn split_tool_sentence(template: &str) -> (String, String) {
+    match template.split_once("{tool}") {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (format!("{template} "), String::new()),
+    }
+}
+
+/// 审批记录行 / 计划回执 / 提问回执（SystemNotice 带 record 时 timeline.rs 调用；返回内容列整宽元素，外层 centered 由 timeline 包）。
+/// 展开状态 key 一律以 `format!("record:{notice_key}")` 开头，切换用 `view.update(cx, |this, cx| this.toggle_expanded(&key, cx))`。
+pub(super) fn render_interaction_record(
+    notice_key: &str,
+    record: &InteractionRecord,
+    expanded: &HashSet<String>,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    text_style: &TextViewStyle,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let colors = prompt_colors(tokens);
+    let key = format!("record:{notice_key}");
+    let open = expanded.contains(&key);
+    match record {
+        InteractionRecord::Approval {
+            tone,
+            tool,
+            detail,
+            reason,
+            said,
+            at_ms,
+        } => render_approval_record(
+            &key,
+            open,
+            *tone,
+            tool,
+            detail.as_deref(),
+            reason.as_deref(),
+            said.as_deref(),
+            *at_ms,
+            tokens,
+            typo,
+            colors,
+            view,
+        ),
+        InteractionRecord::Plan {
+            outcome,
+            plan,
+            said,
+            at_ms,
+        } => {
+            let answer: String = match outcome {
+                PlanRecordOutcome::Approved => t("agentSession", "approvePlan").to_string(),
+                PlanRecordOutcome::KeepPlanning => t("agentSession", "keepPlanning").to_string(),
+                PlanRecordOutcome::Cancelled => String::new(),
+            };
+            let cancelled = *outcome == PlanRecordOutcome::Cancelled;
+            receipt_frame(typo, colors)
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(t("agentSession", "promptReviewPlan")),
+                )
+                .when(!plan.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .line_clamp(3)
+                            .whitespace_normal()
+                            .child(plan.trim().to_string()),
+                    )
+                })
+                .when(!answer.is_empty(), |el| {
+                    el.child(div().w_full().line_clamp(3).child(answer))
+                })
+                .when_some(said.clone().filter(|s| !s.trim().is_empty()), |el, said| {
+                    el.child(div().w_full().line_clamp(3).whitespace_normal().child(said))
+                })
+                .child(receipt_footer(cancelled, *at_ms))
+                .into_any_element()
+        }
+        InteractionRecord::Questions {
+            answers,
+            cancelled,
+            at_ms,
+        } => {
+            let single = answers.len() == 1;
+            let subject: Option<String> = if answers.is_empty() {
+                None
+            } else if single {
+                Some(answers[0].question.clone())
+            } else {
+                Some(tr!("agentSession", "promptQuestionCount", count = answers.len()).to_string())
+            };
+            let mut frame = receipt_frame(typo, colors).child(ask_row(
+                &key,
+                open,
+                false,
+                subject,
+                single.then(|| answers[0].question.clone()),
+                None,
+                tokens,
+                typo,
+                colors,
+                text_style,
+                view,
+            ));
+            for answer in answers {
+                let text: String = if answer.secret {
+                    t("agentSession", "promptReceiptHiddenAnswer").to_string()
+                } else if answer.answer.trim().is_empty() {
+                    t("agentSession", "promptReceiptEmptyAnswer").to_string()
+                } else {
+                    answer.answer.clone()
+                };
+                frame = frame.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .when(!single && !answer.question.trim().is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .text_color(tokens.text_body)
+                                    .child(answer.question.clone()),
+                            )
+                        })
+                        .child(div().w_full().line_clamp(3).whitespace_normal().child(text)),
+                );
+            }
+            frame.child(receipt_footer(*cancelled, *at_ms)).into_any_element()
+        }
+    }
+}
+
+/// 回执外框：左 1px 边线 + `pl-3 text-xs` 弱色（orca `NativeChatResolutionReceipt`）。
+fn receipt_frame(typo: ChatTypography, colors: PromptColors) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .border_l_1()
+        .border_color(colors.fg10)
+        .pl(px(12.0))
+        .text_size(px(typo.xs_px))
+        .text_color(colors.faint)
+}
+
+/// 回执末行「Resolved · Answered on this computer · 12:30」。
+fn receipt_footer(cancelled: bool, at_ms: Option<i64>) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(8.0))
+        .gap_y(px(4.0))
+        .child(if cancelled {
+            t("agentSession", "promptReceiptCancelled")
+        } else {
+            t("agentSession", "promptReceiptResolved")
+        })
+        .child(if cancelled {
+            t("agentSession", "promptReceiptCancelledHere")
+        } else {
+            t("agentSession", "promptReceiptAnsweredHere")
+        })
+        .children(format_hhmm(at_ms))
+}
+
+/// 审批记录行（orca `NativeChatApprovalRecord`）。
+#[allow(clippy::too_many_arguments)]
+fn render_approval_record(
+    key: &str,
+    open: bool,
+    tone: ApprovalRecordTone,
+    tool: &str,
+    detail: Option<&str>,
+    reason: Option<&str>,
+    said: Option<&str>,
+    at_ms: Option<i64>,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    colors: PromptColors,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let (shield, template) = match tone {
+        ApprovalRecordTone::Allowed => (ICON_SHIELD_CHECK, t("agentSession", "promptRecordAllowed")),
+        ApprovalRecordTone::AllowedForSession => (
+            ICON_SHIELD_CHECK,
+            t("agentSession", "promptRecordAllowedForSession"),
+        ),
+        ApprovalRecordTone::Denied => (ICON_SHIELD_X, t("agentSession", "promptRecordDenied")),
+        ApprovalRecordTone::Cancelled => {
+            (ICON_SHIELD_MINUS, t("agentSession", "promptRecordCancelled"))
+        }
+    };
+    let (before, after) = split_tool_sentence(template);
+    let detail = detail
+        .map(approval_record_detail)
+        .filter(|d| !d.trim().is_empty());
+    let reason = reason.map(str::to_string).filter(|r| !r.trim().is_empty());
+    let opens = detail.is_some() || reason.is_some();
+    let toggle_key = key.to_string();
+    let tool_label = if tool.trim().is_empty() {
+        "tool".to_string()
+    } else {
+        tool.to_string()
+    };
+    let chip = div()
+        .flex_none()
+        .max_w(px(256.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .rounded(px(6.0))
+        .bg(colors.fg5)
+        .px(px(6.0))
+        .text_size(px(typo.xs_px))
+        .line_height(px(20.0))
+        .text_color(tokens.text_body)
+        .child(icon(ICON_SQUARE_TERMINAL, 12.0, tokens.text_body))
+        .child(div().min_w_0().truncate().child(tool_label));
+    let sentence = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(4.0))
+        .when(!before.trim().is_empty(), |el| el.child(before.trim().to_string()))
+        .child(chip)
+        .when(!after.trim().is_empty(), |el| el.child(after.trim().to_string()));
+    let row = div()
+        .w_full()
+        .min_h(px(24.0))
+        .flex()
+        .items_start()
+        .gap(px(6.0))
+        .text_size(px(typo.ui_px))
+        .line_height(relative(1.625))
+        .text_color(colors.faint)
+        .child(div().flex_none().mt(px(5.0)).child(icon(shield, 14.0, colors.faint)))
+        .child(sentence)
+        .when(opens, |el| {
+            let view = view.clone();
+            el.child(
+                div()
+                    .id(SharedString::from(format!("{key}-toggle")))
+                    .flex_none()
+                    .mt(px(3.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .tip(if open {
+                        t("agentSession", "promptRecordShowLess")
+                    } else {
+                        t("agentSession", "promptRecordShowMore")
+                    })
+                    .child(icon(
+                        if open {
+                            ICON_CHEVRON_DOWN
+                        } else {
+                            ICON_CHEVRON_RIGHT
+                        },
+                        14.0,
+                        colors.faint,
+                    ))
+                    .on_click(move |_, _window, cx| {
+                        view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
+                    }),
+            )
+        })
+        .children(format_hhmm(at_ms).map(|time| {
+            div()
+                .flex_none()
+                .mt(px(3.0))
+                .text_size(px(typo.xs_px))
+                .child(time)
+        }));
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(row)
+        .when_some(said.map(str::to_string).filter(|s| !s.trim().is_empty()), |el, said| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("{key}-said")))
+                    .ml(px(20.0))
+                    .max_h(px(160.0))
+                    .overflow_y_scroll()
+                    .border_l_2()
+                    .border_color(colors.fg10)
+                    .pl(px(8.0))
+                    .text_size(px(typo.ui_px))
+                    .text_color(tokens.text_body)
+                    .whitespace_normal()
+                    .child(said),
+            )
+        })
+        .when(open, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .pl(px(20.0))
+                    .text_size(px(typo.xs_px))
+                    .text_color(colors.faint)
+                    .when_some(reason, |el, reason| {
+                        el.child(labelled_line(
+                            t("agentSession", "approvalReason").into(),
+                            div().whitespace_normal().child(reason).into_any_element(),
+                            colors.faint,
+                        ))
+                    })
+                    .when_some(detail, |el, detail| {
+                        el.child(
+                            ui::mono(div())
+                                .id(SharedString::from(format!("{key}-detail")))
+                                .w_full()
+                                .max_h(px(288.0))
+                                .overflow_y_scroll()
+                                .text_size(typo.code_size())
+                                .whitespace_normal()
+                                .child(detail),
+                        )
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+/// 「Awaiting user input: …」/「Asked: …」行（orca `NativeChatAwaitingInputRow`）。
+#[allow(clippy::too_many_arguments)]
+fn ask_row(
+    key: &str,
+    open: bool,
+    pending: bool,
+    subject: Option<String>,
+    single_question: Option<String>,
+    listed: Option<Vec<String>>,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    colors: PromptColors,
+    text_style: &TextViewStyle,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let _ = text_style;
+    let label = if !pending {
+        t("agentSession", "promptAsked")
+    } else if subject.is_none() {
+        t("agentSession", "promptAwaitingUnnamed")
+    } else {
+        t("agentSession", "promptAwaiting")
+    };
+    let toggles = single_question.is_some() || listed.is_some();
+    let hide_subject = toggles && open && single_question.is_some();
+    let group = SharedString::from(format!("{key}-group"));
+    let label_el = div().flex_none().child(label);
+    let label_el: AnyElement = if pending {
+        label_el
+            .with_animation(
+                SharedString::from(format!("{key}-pulse")),
+                Animation::new(Duration::from_millis(2000)).repeat(),
+                |el, delta| {
+                    let wave = (delta * std::f32::consts::TAU).cos();
+                    el.opacity(0.75 + 0.25 * wave)
+                },
+            )
+            .into_any_element()
+    } else {
+        label_el.into_any_element()
+    };
+    let toggle_key = key.to_string();
+    let header = div()
+        .id(SharedString::from(format!("{key}-row")))
+        .group(group.clone())
+        .w_full()
+        .min_h(px(24.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .text_size(px(typo.ui_px))
+        .line_height(relative(1.625))
+        .text_color(colors.faint)
+        .child(div().flex_none().child(icon(ICON_MESSAGE_MORE, 14.0, colors.faint)))
+        .child(label_el)
+        .when_some(subject.filter(|_| !hide_subject), |el, subject| {
+            el.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tokens.text_body)
+                    .child(subject),
+            )
+        })
+        .when(toggles, |el| {
+            let view = view.clone();
+            el.cursor_pointer()
+                .child(
+                    div()
+                        .flex_none()
+                        .when(!open, |d| {
+                            d.invisible()
+                                .group_hover(group.clone(), |s| s.visible())
+                        })
+                        .child(icon(
+                            if open {
+                                ICON_CHEVRON_DOWN
+                            } else {
+                                ICON_CHEVRON_RIGHT
+                            },
+                            14.0,
+                            colors.faint,
+                        )),
+                )
+                .on_click(move |_, _window, cx| {
+                    view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
+                })
+        });
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .when(open, |el| {
+            el.when_some(single_question, |el, question| {
+                el.child(
+                    div()
+                        .w_full()
+                        .pl(px(22.0))
+                        .whitespace_normal()
+                        .text_size(px(typo.ui_px))
+                        .line_height(relative(1.625))
+                        .text_color(tokens.text_body)
+                        .child(question),
+                )
+            })
+            .when_some(listed, |el, list| {
+                el.child(
+                    div()
+                        .w_full()
+                        .pl(px(22.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .text_size(px(typo.ui_px))
+                        .line_height(relative(1.625))
+                        .text_color(tokens.text_body)
+                        .children(list.into_iter().enumerate().map(|(i, q)| {
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(colors.faint)
+                                        .child(format!("{}.", i + 1)),
+                                )
+                                .child(div().flex_1().min_w_0().whitespace_normal().child(q))
+                        })),
+                )
+            })
+        })
+        .into_any_element()
+}
+
+/// 「Awaiting user input」时间线行（#13）；展开 key 以 `format!("awaiting:{row_key}")` 开头。
+pub(super) fn render_awaiting_input_row(
+    row_key: &str,
+    questions: &[InteractiveQuestion],
+    expanded: &HashSet<String>,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    text_style: &TextViewStyle,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let colors = prompt_colors(tokens);
+    let key = format!("awaiting:{row_key}");
+    let open = expanded.contains(&key);
+    let named: Vec<String> = questions
+        .iter()
+        .map(|q| q.question.trim().to_string())
+        .filter(|q| !q.is_empty())
+        .collect();
+    let (subject, single, listed) = match named.len() {
+        0 => (None, None, None),
+        1 => (Some(named[0].clone()), Some(named[0].clone()), None),
+        n => (
+            Some(tr!("agentSession", "promptQuestionCount", count = n).to_string()),
+            None,
+            Some(named),
+        ),
+    };
+    ask_row(
+        &key, open, true, subject, single, listed, tokens, typo, colors, text_style, view,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+        Window, div,
+    };
+    use mt_app_core::agent_session::{
+        AgentDriverKind, ApprovalDetail, ApprovalRecordTone, ChatContentWidth, ComposerSubmission,
+        DriverEvent, InteractionRecord, InteractiveQuestion, InteractiveQuestionOption,
+        PendingInteraction, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
+    };
+    use mt_service::agent_session::CreateSessionRequest;
+
+    use super::super::AgentSessionView;
+    use super::super::theme::{ChatTokens, ChatTypography};
+    use super::{render_awaiting_input_row, render_interaction_record};
+    use crate::store::AppStore;
+    use crate::toast;
+
+    /// 只为把记录行 / 等待输入行真正画一遍（布局 + 绘制阶段的 id / hover / 动画都会跑到）。
+    struct RecordsHost {
+        view: Entity<AgentSessionView>,
+        records: Vec<(String, InteractionRecord)>,
+        questions: Vec<InteractiveQuestion>,
+        expanded: HashSet<String>,
+    }
+
+    impl Render for RecordsHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tokens = ChatTokens::resolve(false);
+            let typo = ChatTypography::resolve(13, ChatContentWidth::Comfortable);
+            let style = super::super::timeline::session_markdown_style(tokens, typo, true, cx);
+            let mut root = div().w(gpui::px(640.0));
+            for (key, record) in &self.records {
+                root = root.child(render_interaction_record(
+                    key,
+                    record,
+                    &self.expanded,
+                    tokens,
+                    typo,
+                    &style,
+                    self.view.clone(),
+                ));
+            }
+            root.child(render_awaiting_input_row(
+                "a1",
+                &self.questions,
+                &self.expanded,
+                tokens,
+                typo,
+                &style,
+                self.view.clone(),
+            ))
+            .child(render_awaiting_input_row(
+                "a2",
+                &self.questions[..1],
+                &self.expanded,
+                tokens,
+                typo,
+                &style,
+                self.view.clone(),
+            ))
+        }
+    }
+
+    fn question(key: &str, options: &[(&str, Option<&str>)]) -> InteractiveQuestion {
+        InteractiveQuestion {
+            key: key.into(),
+            question: format!("{key}?"),
+            options: options
+                .iter()
+                .map(|(label, preview)| InteractiveQuestionOption {
+                    label: (*label).into(),
+                    description: "desc".into(),
+                    preview: preview.map(str::to_string),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn b3_交互卡各形态与记录行可完整绘制(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| v.refresh_rows_now(cx));
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Codex 命令审批（quiet 卡，长命令 → Details）+ 页脚打字 → 只剩「Deny and send」
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "go".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::ToolApproval {
+                    request_id: "r1".into(),
+                    tool_use_id: None,
+                    tool_name: "shell".into(),
+                    title: String::new(),
+                    detail: ApprovalDetail::Command {
+                        command: "a\nb\nc\nd\ne".into(),
+                        cwd: None,
+                        reason: None,
+                    },
+                    suggestions: vec![],
+                    decision_reason: Some("why".into()),
+                    blocked_path: Some("/etc".into()),
+                }),
+            ],
+        );
+        draw(vcx);
+        view.update(vcx, |v, _| {
+            assert_eq!(v.interaction_card.focused_btn_idx, 0, "默认项是 Allow");
+            assert!(v.interaction_card.focus_visible, "卡出现时默认项显示焦点环");
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.interaction_card.details_expanded = true;
+                v.interaction_card.reason_input.update(cx, |inp, cx| {
+                    inp.set_value("use dry run".to_string(), window, cx);
+                });
+            });
+        });
+        draw(vcx);
+
+        // 2. 计划审批（完整卡，Markdown 计划）
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::InteractionResolved {
+                    request_id: "r1".into(),
+                    denied: true,
+                    summary_text: None,
+                    record: None,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::PlanApproval {
+                    request_id: "p1".into(),
+                    tool_use_id: None,
+                    plan_markdown: "# Plan\n\n1. read\n2. `patch`\n".into(),
+                    restore_mode: None,
+                }),
+            ],
+        );
+        draw(vcx);
+
+        // 3. 提问卡：带预览的单选（选中后预览出现、不自动跳题）、秘密手填题；再折叠成 strip
+        let mut secret = question("token", &[]);
+        secret.question = "Paste the `API` token".into();
+        secret.is_secret = true;
+        secret.required = true;
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::InteractionResolved {
+                    request_id: "p1".into(),
+                    denied: false,
+                    summary_text: None,
+                    record: None,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::UserQuestion {
+                    request_id: "q1".into(),
+                    tool_use_id: None,
+                    questions: vec![
+                        question("layout", &[("Grid (Recommended)", Some("[ ][ ]")), ("List", None)]),
+                        secret,
+                    ],
+                }),
+            ],
+        );
+        draw(vcx);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.interaction_card.yielded_to_draft = false;
+                v.pick_question_option(0, super::PickVia::Pointer, window, cx);
+            });
+        });
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
+        draw(vcx);
+        view.update(vcx, |v, _| {
+            assert_eq!(v.interaction_card.question_step, 0, "带预览的题选中不自动跳题");
+            assert_eq!(v.interaction_card.question_form.picked[0], vec![0]);
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_question_step(1, window, cx));
+        });
+        draw(vcx);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                // 必答题没答：确认按钮原地不动（不会提交，也不会取消回合）
+                v.confirm_question(false, window, cx);
+                assert!(v.interaction_card.submitting_choice.is_none());
+                v.collapse_question_card(window, cx);
+            });
+        });
+        draw(vcx);
+        view.update(vcx, |v, _| assert!(v.interaction_card.collapsed));
+
+        // 4. 时间线记录：审批记录（展开）、计划回执、提问回执、等待输入行（单题 / 多题，展开）
+        let records = vec![
+            (
+                "n1".to_string(),
+                InteractionRecord::Approval {
+                    tone: ApprovalRecordTone::Denied,
+                    tool: "Bash".into(),
+                    detail: Some(r#"{"command":"rm -rf build"}"#.into()),
+                    reason: Some("cleanup".into()),
+                    said: Some("use cargo clean".into()),
+                    at_ms: Some(1_700_000_000_000),
+                },
+            ),
+            (
+                "n2".to_string(),
+                InteractionRecord::Approval {
+                    tone: ApprovalRecordTone::AllowedForSession,
+                    tool: "Read".into(),
+                    detail: None,
+                    reason: None,
+                    said: None,
+                    at_ms: None,
+                },
+            ),
+            (
+                "n3".to_string(),
+                InteractionRecord::Plan {
+                    outcome: PlanRecordOutcome::KeepPlanning,
+                    plan: "1. a\n2. b\n3. c\n4. d".into(),
+                    said: Some("smaller steps".into()),
+                    at_ms: Some(1_700_000_000_000),
+                },
+            ),
+            (
+                "n4".to_string(),
+                InteractionRecord::Questions {
+                    answers: vec![
+                        QuestionRecordAnswer {
+                            question: "layout?".into(),
+                            answer: "Grid".into(),
+                            secret: false,
+                        },
+                        QuestionRecordAnswer {
+                            question: "token?".into(),
+                            answer: "s3cr3t".into(),
+                            secret: true,
+                        },
+                    ],
+                    cancelled: false,
+                    at_ms: Some(1_700_000_000_000),
+                },
+            ),
+        ];
+        let questions = vec![question("a", &[]), question("b", &[])];
+        let expanded: HashSet<String> = ["record:n1", "record:n3", "awaiting:a1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let view_for_host = view.clone();
+        let (_host, hcx) = cx.add_window_view(move |_window, _cx| RecordsHost {
+            view: view_for_host,
+            records,
+            questions,
+            expanded,
+        });
+        hcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
 }

@@ -1,0 +1,668 @@
+//! 交互卡（审批卡 / 提问卡）的纯规则，对齐 orca：
+//! - 审批卡：选项集合与顺序（`claude-structured-prompt-items.ts` / `codex-structured-prompt-items.ts`）、
+//!   标题、页脚倒序与默认项（`NativeChatApprovalActions.tsx`）、详情预览（`approvalDetailPreview`）；
+//! - 提问卡：`askConfirmLabel` / `askConfirmAction` / `askUnansweredRequired` / `toggleAskOption`
+//!   （`native-chat-ask-card-rules.ts`）、「(Recommended)」拆分、单张卡的作答表单。
+//!
+//! 只返回结构化结果，文案由 mt-app 走 i18n 组句。
+
+use std::collections::HashMap;
+
+use super::model::{AgentDriverKind, ApprovalDetail, InteractiveQuestion};
+
+/// 单选选中后停留多久再自动跳题 / 提交（orca `NATIVE_CHAT_QUESTION_AUTO_ADVANCE_MS`）。
+pub const QUESTION_AUTO_ADVANCE_MS: u64 = 200;
+
+/// quiet 审批卡上请求正文收起时最多显示的行数（orca `line-clamp-3`）。
+pub const APPROVAL_DETAIL_CLAMP_LINES: usize = 3;
+
+/// 审批卡上的一个选项（顺序即驱动给出的顺序，第一项是默认项）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ApprovalOption {
+    /// 「Allow」。
+    Allow,
+    /// 「Allow for this session」。
+    AllowForSession,
+    /// 协议给的进阶放行建议（`PendingInteraction::ToolApproval.suggestions` 下标）。
+    Suggestion(usize),
+    /// 「Deny」：带理由框时它就是收理由的那一项。
+    Deny,
+    /// Codex「Stop」：取消整个回合（与卡上 ✕ 同一动作）。
+    Stop,
+    /// 计划审批「Approve plan」。
+    ApprovePlan,
+    /// 计划审批「Keep planning」：带理由时变「Send and keep planning」。
+    KeepPlanning,
+}
+
+impl ApprovalOption {
+    /// 理由框的话随这一项发出（orca `approvalDeclineOptionId`）。
+    pub fn takes_words(self) -> bool {
+        matches!(self, Self::Deny | Self::KeepPlanning)
+    }
+}
+
+/// 一张审批卡的选项列表（逻辑顺序，第一项为默认项）。
+pub fn approval_options(
+    driver: AgentDriverKind,
+    plan: bool,
+    suggestion_count: usize,
+) -> Vec<ApprovalOption> {
+    if plan {
+        return vec![ApprovalOption::ApprovePlan, ApprovalOption::KeepPlanning];
+    }
+    let mut options = vec![ApprovalOption::Allow, ApprovalOption::AllowForSession];
+    options.extend((0..suggestion_count).map(ApprovalOption::Suggestion));
+    options.push(ApprovalOption::Deny);
+    if driver == AgentDriverKind::CodexAppServer {
+        options.push(ApprovalOption::Stop);
+    }
+    options
+}
+
+/// 选项按钮的外观：实心默认项 / 幽灵按钮（页脚里的拒绝项）/ 其余为弱底按钮。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalOptionLook {
+    pub primary: bool,
+    pub ghost: bool,
+}
+
+/// 带理由框的审批卡页脚：选项**倒序**、默认项在最右；输入了理由就只剩收理由的那一项并变实心
+/// （orca `NativeChatApprovalActions` 的 `footerOptions`）。返回视觉顺序（左 → 右）。
+pub fn approval_footer_options(
+    options: &[ApprovalOption],
+    typed: bool,
+) -> Vec<(ApprovalOption, ApprovalOptionLook)> {
+    options
+        .iter()
+        .enumerate()
+        .filter(|(_, opt)| !typed || opt.takes_words())
+        .rev()
+        .map(|(i, opt)| {
+            let declines = opt.takes_words();
+            (
+                *opt,
+                ApprovalOptionLook {
+                    primary: if typed { declines } else { i == 0 },
+                    ghost: !typed && declines,
+                },
+            )
+        })
+        .collect()
+}
+
+/// 审批卡标题（orca 驱动侧 `title`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalTitle {
+    /// 「Allow {tool}?」。
+    AllowTool(String),
+    /// 「Review proposed plan」。
+    ReviewPlan,
+    /// Codex 命令审批「Run a command?」。
+    RunCommand,
+    /// Codex 改文件审批「Apply file changes?」。
+    ApplyFileChanges,
+    /// 其它「Approve this action?」。
+    ApproveAction,
+}
+
+pub fn approval_title(
+    driver: AgentDriverKind,
+    tool_name: &str,
+    detail: &ApprovalDetail,
+    plan: bool,
+) -> ApprovalTitle {
+    if plan {
+        return ApprovalTitle::ReviewPlan;
+    }
+    match driver {
+        AgentDriverKind::CodexAppServer => match detail {
+            ApprovalDetail::Command { .. } => ApprovalTitle::RunCommand,
+            ApprovalDetail::FileChange { .. } => ApprovalTitle::ApplyFileChanges,
+            ApprovalDetail::Generic { .. } => ApprovalTitle::ApproveAction,
+        },
+        AgentDriverKind::ClaudeStream | AgentDriverKind::AgyAcp => {
+            let name = tool_name.trim();
+            if name.is_empty() {
+                ApprovalTitle::ApproveAction
+            } else {
+                ApprovalTitle::AllowTool(name.to_string())
+            }
+        }
+    }
+}
+
+/// quiet 审批卡的请求正文：等宽文本（shell 调用只显示命令本身），可选一行说明与其余参数。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalQuietDetail {
+    /// 正文前的一段普通说明（`Generic.description`）。
+    pub description: Option<String>,
+    /// 等宽正文（命令 / 路径 + 改动预览 / 参数 JSON）。
+    pub text: Option<String>,
+}
+
+pub fn approval_quiet_detail(detail: &ApprovalDetail) -> ApprovalQuietDetail {
+    let non_empty = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    match detail {
+        // 去掉首尾空行，免得开头的空行把命令挤到收起的三行之外
+        ApprovalDetail::Command { command, .. } => ApprovalQuietDetail {
+            description: None,
+            text: non_empty(command),
+        },
+        ApprovalDetail::FileChange { path, preview, .. } => {
+            let text = match (non_empty(path), non_empty(preview)) {
+                (Some(p), Some(pre)) => Some(format!("{p}\n{pre}")),
+                (p, pre) => p.or(pre),
+            };
+            ApprovalQuietDetail {
+                description: None,
+                text,
+            }
+        }
+        ApprovalDetail::Generic {
+            description,
+            input_json,
+        } => ApprovalQuietDetail {
+            description: non_empty(description),
+            text: non_empty(input_json),
+        },
+    }
+}
+
+/// 请求正文的预览（orca `approvalDetailPreview`）：最多前 512 字、前 4 行，截了就补「…」。
+pub fn approval_detail_preview(detail: &str) -> String {
+    let head: String = detail.chars().take(512).collect();
+    let prefix = head.split('\n').take(4).collect::<Vec<_>>().join("\n");
+    if prefix.len() == detail.len() || prefix.trim_end() == detail.trim_end() {
+        return detail.to_string();
+    }
+    format!("{}…", prefix.trim_end())
+}
+
+/// quiet 卡收起时正文是否会被截（决定是否出「Details」）。GPUI 拿不到渲染后的行数，
+/// 按「超过 3 行或预览已截断，或单行长到明显会折行」近似 orca 的 `scrollHeight > clientHeight`。
+pub fn approval_detail_clamps(text: &str) -> bool {
+    const APPROX_CHARS_PER_LINE: usize = 96;
+    let lines = text.lines().count();
+    let wrapped: usize = text
+        .lines()
+        .map(|l| l.chars().count().div_ceil(APPROX_CHARS_PER_LINE).max(1))
+        .sum();
+    lines > APPROVAL_DETAIL_CLAMP_LINES
+        || wrapped > APPROVAL_DETAIL_CLAMP_LINES
+        || approval_detail_preview(text) != text
+}
+
+/// 审批记录展开里的正文：工具入参 JSON 里有 `command` / `cmd` 就只显示命令（orca
+/// `approvalRecordDetail`）。
+pub fn approval_record_detail(detail: &str) -> String {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(detail) {
+        for key in ["command", "cmd"] {
+            if let Some(cmd) = map.get(key).and_then(|v| v.as_str())
+                && !cmd.trim().is_empty()
+            {
+                return cmd.to_string();
+            }
+        }
+    }
+    detail.to_string()
+}
+
+/// 拆分选项标签末尾的「(Recommended)」（大小写不敏感；兼容中文「（推荐）」），答案仍用完整标签。
+pub fn question_option_label(label: &str) -> (&str, bool) {
+    let trimmed = label.trim_end();
+    for suffix in ["（推荐）", "(推荐)"] {
+        if let Some(shown) = trimmed.strip_suffix(suffix) {
+            let shown = shown.trim_end();
+            if !shown.is_empty() {
+                return (shown, true);
+            }
+        }
+    }
+    const SUFFIX: &str = "(recommended)";
+    if trimmed.len() >= SUFFIX.len() {
+        let cut = trimmed.len() - SUFFIX.len();
+        if trimmed.is_char_boundary(cut) && trimmed[cut..].eq_ignore_ascii_case(SUFFIX) {
+            let shown = trimmed[..cut].trim_end();
+            if !shown.is_empty() {
+                return (shown, true);
+            }
+        }
+    }
+    (label, false)
+}
+
+/// 选中 / 取消一个选项（orca `toggleAskOption`）：多选按选项顺序排；`keep_chosen` 时再点已选项保持选中。
+pub fn toggle_ask_option(
+    picked: &[usize],
+    option_index: usize,
+    multi_select: bool,
+    keep_chosen: bool,
+) -> Vec<usize> {
+    if picked.contains(&option_index) {
+        return if keep_chosen {
+            picked.to_vec()
+        } else {
+            picked
+                .iter()
+                .copied()
+                .filter(|&i| i != option_index)
+                .collect()
+        };
+    }
+    if multi_select {
+        let mut next = picked.to_vec();
+        next.push(option_index);
+        next.sort_unstable();
+        next
+    } else {
+        vec![option_index]
+    }
+}
+
+/// 确认按钮按下后的去向（orca `askConfirmAction`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskConfirmAction {
+    /// 跳下一题，末题则提交。
+    Proceed,
+    /// 末题且一题没答的「Skip」：撤下这次提问（取消回合）。
+    Cancel,
+    /// 原地不动（必答题没答 / 键盘 Enter 在空的末题上）。
+    Stay,
+}
+
+pub fn ask_confirm_action(
+    is_last: bool,
+    any_answered: bool,
+    from_keyboard: bool,
+    waits_for_answer: bool,
+) -> AskConfirmAction {
+    if waits_for_answer && (!is_last || any_answered) {
+        return AskConfirmAction::Stay;
+    }
+    if !is_last || any_answered {
+        return AskConfirmAction::Proceed;
+    }
+    if from_keyboard {
+        AskConfirmAction::Stay
+    } else {
+        AskConfirmAction::Cancel
+    }
+}
+
+/// 确认按钮的文案档（orca `askConfirmLabel`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskConfirmLabel {
+    Submit,
+    Next,
+    Skip,
+}
+
+pub fn ask_confirm_label(
+    current_answered: bool,
+    is_last: bool,
+    any_answered: bool,
+    returns_to_required: bool,
+) -> AskConfirmLabel {
+    if is_last {
+        return if any_answered {
+            if returns_to_required {
+                AskConfirmLabel::Next
+            } else {
+                AskConfirmLabel::Submit
+            }
+        } else {
+            AskConfirmLabel::Skip
+        };
+    }
+    if current_answered {
+        AskConfirmLabel::Next
+    } else {
+        AskConfirmLabel::Skip
+    }
+}
+
+/// 第一道还没答的必答题（orca `askUnansweredRequired`）。
+pub fn ask_unanswered_required(
+    questions: &[InteractiveQuestion],
+    answered: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    questions
+        .iter()
+        .enumerate()
+        .position(|(i, q)| q.required && !answered(i))
+}
+
+/// 一张提问卡的作答表单：每题已选的选项、手填文本，以及手填文本是否是选中的答案
+/// （单选里选项与手填互斥，但改选选项不清空已打的字，orca `TYPED_ANSWER`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionForm {
+    pub picked: Vec<Vec<usize>>,
+    pub typed: Vec<String>,
+    pub typed_chosen: Vec<bool>,
+}
+
+impl QuestionForm {
+    pub fn new(count: usize) -> Self {
+        Self {
+            picked: vec![Vec::new(); count],
+            typed: vec![String::new(); count],
+            typed_chosen: vec![false; count],
+        }
+    }
+
+    /// 题数变了（驱动补发同一请求）时补齐，不丢已答内容。
+    pub fn ensure_len(&mut self, count: usize) {
+        if self.picked.len() < count {
+            self.picked.resize(count, Vec::new());
+            self.typed.resize(count, String::new());
+            self.typed_chosen.resize(count, false);
+        }
+    }
+
+    pub fn typed_text(&self, q: usize) -> &str {
+        self.typed.get(q).map(|s| s.trim()).unwrap_or("")
+    }
+
+    /// 手填文本是这一题的选中答案（且非空）。
+    pub fn typed_answer_chosen(&self, q: usize) -> bool {
+        self.typed_chosen.get(q).copied().unwrap_or(false) && !self.typed_text(q).is_empty()
+    }
+
+    pub fn answered_at(&self, q: usize) -> bool {
+        self.picked.get(q).is_some_and(|p| !p.is_empty()) || self.typed_answer_chosen(q)
+    }
+
+    pub fn any_answered(&self) -> bool {
+        (0..self.picked.len()).any(|q| self.answered_at(q))
+    }
+
+    /// 点一个选项，返回这次是否**新选中**了它（供单选自动跳题判断）。单选里选项会顶掉手填答案。
+    pub fn pick(&mut self, q: usize, option: usize, multi_select: bool, keep_chosen: bool) -> bool {
+        self.ensure_len(q + 1);
+        let was = self.picked[q].contains(&option);
+        self.picked[q] = toggle_ask_option(&self.picked[q], option, multi_select, keep_chosen);
+        let now = self.picked[q].contains(&option);
+        if now && !multi_select {
+            self.typed_chosen[q] = false;
+        }
+        !was && now
+    }
+
+    /// 手填框内容变了：非空就成为选中答案（单选里顶掉已选选项）。
+    pub fn set_typed(&mut self, q: usize, text: String, multi_select: bool) {
+        self.ensure_len(q + 1);
+        self.typed[q] = text;
+        if !self.typed_text(q).is_empty() {
+            self.choose_typed(q, multi_select);
+        }
+    }
+
+    /// 点进手填框：已有文字时把它重新选为答案。
+    pub fn choose_typed(&mut self, q: usize, multi_select: bool) {
+        self.ensure_len(q + 1);
+        if self.typed_text(q).is_empty() {
+            return;
+        }
+        self.typed_chosen[q] = true;
+        if !multi_select {
+            self.picked[q].clear();
+        }
+    }
+
+    /// 一题的答案文本：选中的选项标签（按选项顺序）加手填答案，`", "` 拼接；没答返回 `None`。
+    pub fn answer_text(&self, q: usize, question: &InteractiveQuestion) -> Option<String> {
+        let mut parts: Vec<String> = self
+            .picked
+            .get(q)
+            .map(|p| {
+                p.iter()
+                    .filter_map(|&i| question.options.get(i).map(|o| o.label.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.typed_answer_chosen(q) {
+            parts.push(self.typed_text(q).to_string());
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// 交给驱动的答案表：`question.key -> 答案`，没答的题不出现。
+    pub fn answers(&self, questions: &[InteractiveQuestion]) -> HashMap<String, String> {
+        questions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, q)| self.answer_text(i, q).map(|a| (q.key.clone(), a)))
+            .collect()
+    }
+}
+
+/// 末题提交前的去向：还有必答题没答就跳过去，否则提交（orca `advanceOrSubmit`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskAdvance {
+    /// 跳到这一题。
+    GoTo(usize),
+    /// 提交全部答案。
+    Submit,
+}
+
+pub fn ask_advance_or_submit(
+    questions: &[InteractiveQuestion],
+    form: &QuestionForm,
+    step: usize,
+) -> AskAdvance {
+    let total = questions.len();
+    if total == 0 || step + 1 >= total {
+        return match ask_unanswered_required(questions, |i| form.answered_at(i)) {
+            Some(i) => AskAdvance::GoTo(i),
+            None => AskAdvance::Submit,
+        };
+    }
+    AskAdvance::GoTo(step + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_session::InteractiveQuestionOption;
+
+    fn q(key: &str, options: &[&str], multi: bool, required: bool) -> InteractiveQuestion {
+        InteractiveQuestion {
+            key: key.into(),
+            question: format!("{key}?"),
+            multi_select: multi,
+            required,
+            options: options
+                .iter()
+                .map(|l| InteractiveQuestionOption {
+                    label: (*l).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn 审批选项按驱动给出_codex多一个stop_计划只有两项() {
+        use ApprovalOption::*;
+        assert_eq!(
+            approval_options(AgentDriverKind::ClaudeStream, false, 0),
+            vec![Allow, AllowForSession, Deny]
+        );
+        assert_eq!(
+            approval_options(AgentDriverKind::CodexAppServer, false, 1),
+            vec![Allow, AllowForSession, Suggestion(0), Deny, Stop]
+        );
+        assert_eq!(
+            approval_options(AgentDriverKind::ClaudeStream, true, 3),
+            vec![ApprovePlan, KeepPlanning]
+        );
+    }
+
+    #[test]
+    fn 页脚选项倒序_默认项最右_打字后只剩拒绝项且实心() {
+        use ApprovalOption::*;
+        let opts = approval_options(AgentDriverKind::CodexAppServer, false, 0);
+        let footer = approval_footer_options(&opts, false);
+        let order: Vec<_> = footer.iter().map(|(o, _)| *o).collect();
+        assert_eq!(order, vec![Stop, Deny, AllowForSession, Allow]);
+        assert!(footer.last().unwrap().1.primary, "默认项 Allow 在最右且实心");
+        assert_eq!(
+            footer[1].1,
+            ApprovalOptionLook {
+                primary: false,
+                ghost: true
+            },
+            "未打字时 Deny 是幽灵按钮"
+        );
+        let typed = approval_footer_options(&opts, true);
+        assert_eq!(
+            typed,
+            vec![(
+                Deny,
+                ApprovalOptionLook {
+                    primary: true,
+                    ghost: false
+                }
+            )]
+        );
+        let plan = approval_footer_options(&[ApprovePlan, KeepPlanning], true);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].0, KeepPlanning);
+    }
+
+    #[test]
+    fn 审批标题按驱动与请求种类() {
+        let cmd = ApprovalDetail::Command {
+            command: "ls".into(),
+            cwd: None,
+            reason: None,
+        };
+        assert_eq!(
+            approval_title(AgentDriverKind::ClaudeStream, "Bash", &cmd, false),
+            ApprovalTitle::AllowTool("Bash".into())
+        );
+        assert_eq!(
+            approval_title(AgentDriverKind::CodexAppServer, "shell", &cmd, false),
+            ApprovalTitle::RunCommand
+        );
+        let file = ApprovalDetail::FileChange {
+            path: "a.rs".into(),
+            preview: String::new(),
+            reason: None,
+        };
+        assert_eq!(
+            approval_title(AgentDriverKind::CodexAppServer, "", &file, false),
+            ApprovalTitle::ApplyFileChanges
+        );
+        assert_eq!(
+            approval_title(AgentDriverKind::ClaudeStream, "", &cmd, false),
+            ApprovalTitle::ApproveAction
+        );
+        assert_eq!(
+            approval_title(AgentDriverKind::ClaudeStream, "ExitPlanMode", &cmd, true),
+            ApprovalTitle::ReviewPlan
+        );
+    }
+
+    #[test]
+    fn 详情预览与截断判定() {
+        assert_eq!(approval_detail_preview("a\nb"), "a\nb");
+        assert_eq!(approval_detail_preview("1\n2\n3\n4\n5"), "1\n2\n3\n4…");
+        let long = "x".repeat(600);
+        assert!(approval_detail_preview(&long).ends_with('…'));
+        assert!(!approval_detail_clamps("echo 1\necho 2\necho 3"));
+        assert!(approval_detail_clamps("echo 1\necho 2\necho 3\necho 4"));
+        assert!(approval_detail_clamps(&"y".repeat(400)));
+        let quiet = approval_quiet_detail(&ApprovalDetail::Command {
+            command: "\n\n  npm test  \n".into(),
+            cwd: Some("/tmp".into()),
+            reason: None,
+        });
+        assert_eq!(quiet.text.as_deref(), Some("npm test"));
+        assert_eq!(approval_record_detail(r#"{"command":"ls -la"}"#), "ls -la");
+        assert_eq!(approval_record_detail("plain"), "plain");
+    }
+
+    #[test]
+    fn recommended_后缀拆分() {
+        assert_eq!(question_option_label("Tabs (Recommended)"), ("Tabs", true));
+        assert_eq!(question_option_label("Tabs (recommended)"), ("Tabs", true));
+        assert_eq!(question_option_label("稳妥（推荐）"), ("稳妥", true));
+        assert_eq!(question_option_label("(Recommended)"), ("(Recommended)", false));
+        assert_eq!(question_option_label("Spaces"), ("Spaces", false));
+    }
+
+    #[test]
+    fn 选项切换_多选按选项顺序_保持已选() {
+        assert_eq!(toggle_ask_option(&[2], 0, true, false), vec![0, 2]);
+        assert_eq!(toggle_ask_option(&[0, 2], 2, true, false), vec![0]);
+        assert_eq!(toggle_ask_option(&[1], 0, false, false), vec![0]);
+        assert_eq!(toggle_ask_option(&[1], 1, false, false), Vec::<usize>::new());
+        assert_eq!(toggle_ask_option(&[1], 1, false, true), vec![1]);
+    }
+
+    #[test]
+    fn 确认按钮文案与去向() {
+        use AskConfirmAction::*;
+        use AskConfirmLabel::*;
+        assert_eq!(ask_confirm_label(false, false, false, false), Skip);
+        assert_eq!(ask_confirm_label(true, false, true, false), Next);
+        assert_eq!(ask_confirm_label(false, true, true, false), Submit);
+        assert_eq!(ask_confirm_label(false, true, true, true), Next);
+        assert_eq!(ask_confirm_label(false, true, false, false), Skip);
+
+        assert_eq!(ask_confirm_action(false, false, false, false), Proceed);
+        assert_eq!(ask_confirm_action(true, false, false, false), Cancel);
+        assert_eq!(ask_confirm_action(true, false, true, false), Stay);
+        assert_eq!(ask_confirm_action(false, false, false, true), Stay);
+        assert_eq!(ask_confirm_action(true, true, false, false), Proceed);
+    }
+
+    #[test]
+    fn 表单_单选选项与手填互斥但不清空文字_答案表() {
+        let qs = vec![
+            q("env", &["Staging", "Prod"], false, false),
+            q("tags", &["a", "b", "c"], true, false),
+        ];
+        let mut form = QuestionForm::new(2);
+        assert!(!form.any_answered());
+        assert!(form.pick(0, 1, false, false), "新选中");
+        assert_eq!(form.answer_text(0, &qs[0]).as_deref(), Some("Prod"));
+        form.set_typed(0, "Canary".into(), false);
+        assert!(form.picked[0].is_empty(), "单选里手填顶掉选项");
+        assert_eq!(form.answer_text(0, &qs[0]).as_deref(), Some("Canary"));
+        form.pick(0, 0, false, false);
+        assert_eq!(form.typed[0], "Canary", "改选选项不清空已打的字");
+        assert_eq!(form.answer_text(0, &qs[0]).as_deref(), Some("Staging"));
+        form.choose_typed(0, false);
+        assert_eq!(form.answer_text(0, &qs[0]).as_deref(), Some("Canary"));
+
+        form.pick(1, 2, true, false);
+        form.pick(1, 0, true, false);
+        form.set_typed(1, "  z ".into(), true);
+        assert_eq!(form.answer_text(1, &qs[1]).as_deref(), Some("a, c, z"));
+        let answers = form.answers(&qs);
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers["tags"], "a, c, z");
+    }
+
+    #[test]
+    fn 末题提交前先跳到未答的必答题() {
+        let qs = vec![q("a", &["x"], false, true), q("b", &["y"], false, false)];
+        let mut form = QuestionForm::new(2);
+        assert_eq!(ask_advance_or_submit(&qs, &form, 0), AskAdvance::GoTo(1));
+        form.pick(1, 0, false, false);
+        assert_eq!(ask_advance_or_submit(&qs, &form, 1), AskAdvance::GoTo(0));
+        form.pick(0, 0, false, false);
+        assert_eq!(ask_advance_or_submit(&qs, &form, 1), AskAdvance::Submit);
+        assert_eq!(
+            ask_unanswered_required(&qs, |i| form.answered_at(i)),
+            None
+        );
+    }
+}
