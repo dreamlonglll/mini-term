@@ -34,7 +34,7 @@ use mt_app_core::agent_session::{
     extract_candidate_file_paths, fork_context_floor, format_run_duration_secs, format_tool_duration,
     format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index,
     parse_compaction_sizes, NewRowsAnchor, NewRowsRow, MessageSegment, classify_chat_image_src,
-    split_standalone_images,
+    split_standalone_images, split_streaming_images,
     retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
     subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
 };
@@ -678,11 +678,14 @@ pub(super) fn project_rows_with_options(
                         timestamp_ms: turn.completed_at_ms,
                         is_latest: latest_holder == Some((turn.seq, id.as_str())),
                     });
-                    // 独占一行的图片只在定稿后拎出来（流式期间换结构会打断淡入）
-                    let segments = finished
-                        .then(|| split_standalone_images(markdown))
-                        .flatten()
-                        .map(|segs| row_segments(segs, &state.cwd, opts.verified_file_paths));
+                    // 独占一行的图片与 mermaid：定稿后整段切；流式中只切已经收尾的行（R3#20，
+                    // 前面各段下标不变，正在长的那段一直是同一个 TextView，淡入不被打断）
+                    let segments = if *finished {
+                        split_standalone_images(markdown)
+                    } else {
+                        split_streaming_images(markdown)
+                    }
+                    .map(|segs| row_segments(segs, &state.cwd, opts.verified_file_paths, *finished));
                     rows.push(TimelineRow::AssistantMessage {
                         key: format!("md-{}-{id}", turn.seq),
                         message_id: format!("{}-{id}", turn.seq),
@@ -938,20 +941,24 @@ pub(super) fn project_subagent_rows(
     })
 }
 
-/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化）再加路径链接，图片按来源分类。
+/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化），定稿后再加路径链接（`linkify`，
+/// 流式期间改写前文会让淡入退化成整段直出），图片按来源分类。
 fn row_segments(
     segments: Vec<MessageSegment>,
     cwd: &Path,
     verified: &HashMap<String, String>,
+    linkify: bool,
 ) -> Vec<RowSegment> {
     segments
         .into_iter()
         .map(|seg| match seg {
             MessageSegment::Text(text) => {
                 let sanitized = sanitize_session_markdown(&escape_single_tildes(&text));
-                RowSegment::Markdown(SharedString::from(linkify_verified_file_paths(
-                    &sanitized, verified,
-                )))
+                RowSegment::Markdown(SharedString::from(if linkify {
+                    linkify_verified_file_paths(&sanitized, verified)
+                } else {
+                    sanitized
+                }))
             }
             MessageSegment::Mermaid { code, fence } => RowSegment::Mermaid {
                 code: std::sync::Arc::from(code),
@@ -3724,13 +3731,30 @@ mod tests {
             TimelineRow::AssistantMessage { segments: Some(_), .. }
         )));
 
-        // 流式中不切
+        // 流式中：图片那一行还在写（没换行）不切
         let st = b3_state(TurnStatus::InProgress, vec![reply("a1", "![shot](a.png)", false)]);
         let rows = project_rows(&st, &HashSet::new(), 10_000);
         assert!(rows.iter().all(|r| !matches!(
             r,
             TimelineRow::AssistantMessage { segments: Some(_), .. }
         )));
+        // 流式中：那一行写完了就拎出来，后面正在写的半行是最后一段文字（不加路径链接）
+        let mut st = b3_state(
+            TurnStatus::InProgress,
+            vec![reply("a1", "看图：\n\n![shot](out/a.png)\n继续写", false)],
+        );
+        st.cwd = PathBuf::from("/proj");
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        let segs = rows
+            .iter()
+            .find_map(|r| match r {
+                TimelineRow::AssistantMessage { segments: Some(s), .. } => Some(s.clone()),
+                _ => None,
+            })
+            .expect("流式中已收尾的图片行切开");
+        assert_eq!(segs.len(), 3);
+        assert!(matches!(&segs[1], RowSegment::Images(imgs) if imgs.len() == 1));
+        assert!(matches!(&segs[2], RowSegment::Markdown(t) if t.as_ref() == "继续写"));
     }
 
     #[test]

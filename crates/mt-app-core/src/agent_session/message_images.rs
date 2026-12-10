@@ -223,6 +223,24 @@ pub fn split_standalone_images(markdown: &str) -> Option<Vec<MessageSegment>> {
     Some(segments)
 }
 
+/// 流式中的切法（R3#20）：只切**已经收尾的行**（后面跟了换行）里的独占一行图片与闭合的
+/// mermaid 围栏；还在写的最后一行接在最后一段文字后面（没有文字段时自成一段）。
+///
+/// 已收尾的部分只会在末尾长，所以前面各段的下标不会变：渲染层按下标给每段文字配
+/// `TextView`，正在长的那段一直是同一个，流式淡入不被打断。
+pub fn split_streaming_images(markdown: &str) -> Option<Vec<MessageSegment>> {
+    let settled_len = markdown.rfind('\n').map(|i| i + 1)?;
+    let (settled, tail) = markdown.split_at(settled_len);
+    let mut segments = split_standalone_images(settled)?;
+    if !tail.is_empty() {
+        match segments.last_mut() {
+            Some(MessageSegment::Text(text)) => text.push_str(tail),
+            _ => segments.push(MessageSegment::Text(tail.to_string())),
+        }
+    }
+    Some(segments)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +300,60 @@ mod tests {
         // 没闭合的围栏、别的语言不切
         assert_eq!(split_standalone_images("```mermaid\ngraph TD\n"), None);
         assert_eq!(split_standalone_images("```rust\nfn a() {}\n```\n"), None);
+    }
+
+    #[test]
+    fn streaming_splits_only_settled_lines() {
+        // 图片那一行还在写（没有换行）：不切
+        assert_eq!(split_streaming_images("看图：\n\n![shot](a.png)"), None);
+        assert_eq!(split_streaming_images("![shot](a.pn"), None);
+        // 那一行写完了：图片拎出来，后面正在写的半行接成最后一段文字
+        assert_eq!(
+            split_streaming_images("看图：\n\n![shot](a.png)\n继续写"),
+            Some(vec![
+                MessageSegment::Text("看图：\n\n".into()),
+                MessageSegment::Images(vec![image("shot", "a.png")]),
+                MessageSegment::Text("继续写".into()),
+            ])
+        );
+        // 已收尾的文字段与正在写的半行并成同一段（下标不变）
+        assert_eq!(
+            split_streaming_images("![shot](a.png)\n第一行\n第二"),
+            Some(vec![
+                MessageSegment::Images(vec![image("shot", "a.png")]),
+                MessageSegment::Text("第一行\n第二".into()),
+            ])
+        );
+        // 刚写完图片行、后面还没字：只有图片段
+        assert_eq!(
+            split_streaming_images("![shot](a.png)\n"),
+            Some(vec![MessageSegment::Images(vec![image("shot", "a.png")])])
+        );
+        // 还没闭合的代码围栏里的图片行不切
+        assert_eq!(split_streaming_images("```\n![x](a.png)\n"), None);
+    }
+
+    #[test]
+    fn streaming_segment_indices_only_grow_at_the_end() {
+        let full = "前言\n\n![a](a.png)\n![b](b.png)\n\n中段\n```mermaid\ngraph TD\n  A-->B\n```\n尾巴";
+        let mut prev: Vec<MessageSegment> = Vec::new();
+        for end in (0..=full.len()).filter(|i| full.is_char_boundary(*i)) {
+            let Some(segs) = split_streaming_images(&full[..end]) else {
+                continue;
+            };
+            // 前面已经出现过的段：种类不变（文字段只会变长、图片组只会多图）
+            for (i, old) in prev.iter().enumerate().take(segs.len().saturating_sub(1)) {
+                let same_kind = matches!(
+                    (old, &segs[i]),
+                    (MessageSegment::Text(_), MessageSegment::Text(_))
+                        | (MessageSegment::Images(_), MessageSegment::Images(_))
+                        | (MessageSegment::Mermaid { .. }, MessageSegment::Mermaid { .. })
+                );
+                assert!(same_kind || i + 1 == prev.len(), "第 {i} 段变了种类：{old:?} → {:?}", segs[i]);
+            }
+            prev = segs;
+        }
+        assert_eq!(prev, split_standalone_images(full).unwrap());
     }
 
     #[test]
