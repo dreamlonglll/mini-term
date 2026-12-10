@@ -133,6 +133,58 @@ impl AppStore {
         }
     }
 
+    /// 正显示在界面上的 GUI 会话：活动项目的活动面板里，每一格的活动页签（最大化时只看那一格）。
+    /// 与 [`Self::is_agent_pane_visible`] 同一口径，只是没挂进 pane 的会话不算。
+    pub fn visible_agent_sessions(&self) -> Vec<AgentSessionId> {
+        let Some(state) = self
+            .active_project_id
+            .as_deref()
+            .and_then(|pid| self.project_states.get(pid))
+        else {
+            return Vec::new();
+        };
+        let Some(panel) = state.active_panel() else {
+            return Vec::new();
+        };
+        let shown = |leaf: &SplitNode| -> Option<AgentSessionId> {
+            let SplitNode::Leaf {
+                panes,
+                active_pane_id,
+                ..
+            } = leaf
+            else {
+                return None;
+            };
+            panes
+                .iter()
+                .find(|p| &p.id == active_pane_id)
+                .or_else(|| panes.first())
+                .and_then(|p| p.agent_session_id.clone())
+        };
+        let leaves = panel.layout.leaves();
+        match state.maximized_pane_id.as_deref() {
+            Some(max_pane_id) => leaves
+                .into_iter()
+                .find(|leaf| {
+                    matches!(
+                        leaf,
+                        SplitNode::Leaf { panes, .. } if panes.iter().any(|p| p.id == max_pane_id)
+                    )
+                })
+                .and_then(shown)
+                .into_iter()
+                .collect(),
+            None => leaves.into_iter().filter_map(shown).collect(),
+        }
+    }
+
+    /// 把正显示着的会话推给管理器当提示建议的「读者」（R1#42，orca `suggestionReaders`）：只给有人
+    /// 在看的会话生成，后台会话的 Claude 暂停、Codex 不采样。集合没变时管理器什么都不做。
+    pub(super) fn sync_prompt_suggestion_readers(&self) {
+        self.agent_manager
+            .set_prompt_suggestion_readers(self.visible_agent_sessions());
+    }
+
     /// 懒创建并缓存 `Entity<AgentSessionView>`，订阅焦点事件并登记弱焦点句柄。
     pub fn ensure_agent_view(
         &mut self,

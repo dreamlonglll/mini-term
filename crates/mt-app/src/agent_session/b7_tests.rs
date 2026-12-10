@@ -582,6 +582,93 @@ fn placeholder(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView
     view.read_with(&*vcx, |v, _| v.last_placeholder_text.clone())
 }
 
+/// R1#42（照 orca `suggestionReaders`）：只把正显示着的会话报给管理器当提示建议的读者，后台会话
+/// 不生成（Claude 暂停、Codex 不采样）—— 同一格里只算活动页签，分屏两格都算，最大化只算铺满的
+/// 那一格，切到别的项目谁都不算。
+#[gpui::test]
+fn 提示建议_只把正显示着的会话报给管理器当读者(cx: &mut gpui::TestAppContext) {
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    cx.update(toast::init);
+    cx.update(crate::menu::init);
+    let root = std::env::temp_dir().to_string_lossy().into_owned();
+    let config = mt_config::AppConfig {
+        projects: vec![
+            mt_config::ProjectConfig::new("p1", "readers-a", &root),
+            mt_config::ProjectConfig::new("p2", "readers-b", &root),
+        ],
+        last_active_project_id: Some("p1".into()),
+        ..Default::default()
+    };
+    let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+    cx.update(|cx| AppStore::set_global(store.clone(), cx));
+    let mgr = store.read_with(cx, |s, _| s.agent_manager());
+    let session = |driver| {
+        mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        })
+        .id
+    };
+    let a = session(AgentDriverKind::ClaudeStream);
+    let b = session(AgentDriverKind::CodexAppServer);
+    let c = session(AgentDriverKind::CodexAppServer);
+    let readers = |vcx: &mut gpui::VisualTestContext| -> Vec<&'static str> {
+        vcx.run_until_parked();
+        [(&a, "a"), (&b, "b"), (&c, "c")]
+            .into_iter()
+            .filter(|(id, _)| mgr.is_prompt_suggestion_reader(id))
+            .map(|(_, name)| name)
+            .collect()
+    };
+    let vcx = cx.add_empty_window();
+    assert!(readers(vcx).is_empty(), "还没挂进 pane：谁都不算");
+
+    // 同一格两个页签：只算活动的那个
+    vcx.update(|window, cx| {
+        store.update(cx, |s, cx| {
+            s.open_agent_pane("p1", a.clone(), None, window, cx);
+            s.open_agent_pane("p1", b.clone(), None, window, cx);
+        });
+    });
+    assert_eq!(readers(vcx), ["b"]);
+    vcx.update(|window, cx| {
+        store.update(cx, |s, cx| s.activate_pane("p1", &a.tracker_id(), window, cx));
+    });
+    assert_eq!(readers(vcx), ["a"], "切页签");
+
+    // 分出右侧一格：两格都显示
+    vcx.update(|window, cx| {
+        store.update(cx, |s, cx| {
+            s.open_agent_pane_beside("p1", c.clone(), &a.tracker_id(), window, cx);
+        });
+    });
+    assert_eq!(readers(vcx), ["a", "c"], "分屏两格都在看");
+
+    // 最大化右侧那格：只算它；还原后两格都算
+    vcx.update(|_, cx| {
+        store.update(cx, |s, cx| s.toggle_maximized_leaf("p1", &c.tracker_id(), cx));
+    });
+    assert_eq!(readers(vcx), ["c"], "最大化");
+    vcx.update(|_, cx| {
+        store.update(cx, |s, cx| s.toggle_maximized_leaf("p1", &c.tracker_id(), cx));
+    });
+    assert_eq!(readers(vcx), ["a", "c"]);
+
+    // 切到别的项目：谁都不算；切回来恢复
+    vcx.update(|_, cx| store.update(cx, |s, cx| s.set_active_project("p2", cx)));
+    assert!(readers(vcx).is_empty(), "别的项目");
+    vcx.update(|_, cx| store.update(cx, |s, cx| s.set_active_project("p1", cx)));
+    assert_eq!(readers(vcx), ["a", "c"]);
+}
+
 /// R1#42：回合结束后 agent 猜的下一句显示成空输入框的占位，右上角有 Tab 键帽；Tab / → / 点键帽
 /// 把它填进草稿（不发送）；有草稿、新回合开始、关掉设置时都不显示。
 #[gpui::test]

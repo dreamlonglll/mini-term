@@ -57,6 +57,9 @@ pub struct ClaudeSessionProcess {
     launched_full_access: bool,
     /// initialize 时开了提示建议（R1#42）：只有这样的进程才需要、也才认 `set_prompt_suggestions_paused`。
     prompt_suggestions: bool,
+    /// 上次告诉这个进程的暂停态（orca `ClaudePromptSuggestionPause.paused`；新进程不暂停）。异步锁
+    /// 顺带把几次同步串起来，见 [`Self::sync_prompt_suggestions_paused`]。
+    suggestions_paused: AsyncMutex<bool>,
 }
 
 /// 权限相关的启动参数，口径照 orca `claudeStructuredPermissionOptions`
@@ -177,6 +180,7 @@ impl ClaudeSessionProcess {
             interrupt_requested: AtomicBool::new(false),
             launched_full_access: permission_mode == PermissionMode::FullAccess,
             prompt_suggestions,
+            suggestions_paused: AsyncMutex::new(false),
         });
 
         // 后台 stdout 读取循环
@@ -323,14 +327,26 @@ impl ClaudeSessionProcess {
         .await
     }
 
-    /// 运行中暂停 / 恢复提示建议（`set_prompt_suggestions_paused`）。启动时没开建议的进程不用管；
-    /// 不认识这个请求的旧 CLI 回错，忽略。
-    pub async fn set_prompt_suggestions_paused(&self, paused: bool) {
+    /// 按「要不要建议」同步暂停态（`set_prompt_suggestions_paused`，orca
+    /// `syncClaudePromptSuggestionPause`）：只给有人在看的会话生成。启动时没开建议的进程不用管；
+    /// 跟上次告诉它的一样就不发；被拒 / 丢了不重试，暂停态按已告知的记（同 orca）。不认识这个
+    /// 请求的旧 CLI 回错，忽略。
+    ///
+    /// `wanted` 在拿到串行锁之后才求值：几次同步排着队时（读者进进出出），每一次都按那一刻的
+    /// 最新状态比对，最后落定的一定是最新的。只等请求写进 stdin、不等答复（orca 也是发了不管）：
+    /// 连接时在第一条消息之前调，不为它多等一个来回，写入顺序就是生效顺序。
+    pub async fn sync_prompt_suggestions_paused(&self, wanted: impl FnOnce() -> bool) {
         if !self.prompt_suggestions {
             return;
         }
+        let mut told = self.suggestions_paused.lock().await;
+        let paused = !wanted();
+        if *told == paused {
+            return;
+        }
+        *told = paused;
         if let Err(err) = self
-            .send_control(json!({
+            .send_control_detached(json!({
                 "subtype": "set_prompt_suggestions_paused",
                 "paused": paused,
             }))
@@ -338,6 +354,37 @@ impl ClaudeSessionProcess {
         {
             tracing::debug!(target: "mt_service::claude", error = %err, "暂停 / 恢复提示建议未成");
         }
+    }
+
+    /// 发一条 control_request、不等答复：写进 stdin 就返回，答复（或超时）在后台收掉、只记日志。
+    async fn send_control_detached(&self, request: Value) -> Result<()> {
+        let req_id = format!("mt_{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        self.pending_ctrl.lock().insert(req_id.clone(), tx);
+        let frame = json!({
+            "type": "control_request",
+            "request_id": req_id,
+            "request": request,
+        });
+        if let Err(err) = self.send_raw(&frame).await {
+            self.pending_ctrl.lock().remove(&req_id);
+            return Err(err);
+        }
+        let pending = Arc::clone(&self.pending_ctrl);
+        tokio::spawn(async move {
+            let outcome = match tokio::time::timeout(CTRL_TIMEOUT, rx).await {
+                Ok(Ok(res)) => res.map(|_| ()),
+                Ok(Err(_)) => Err(anyhow!("claude control_request 通道关闭")),
+                Err(_) => {
+                    pending.lock().remove(&req_id);
+                    Err(anyhow!("claude control_request 超时"))
+                }
+            };
+            if let Err(err) = outcome {
+                tracing::debug!(target: "mt_service::claude", error = %err, "control_request 未成");
+            }
+        });
+        Ok(())
     }
 
     /// 这个进程是不是以完全访问启动的（只有这样才切得进 `bypassPermissions`）。

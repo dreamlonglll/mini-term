@@ -117,6 +117,18 @@ impl StoreEvent {
         )
     }
 
+    /// 哪些 GUI 会话正显示着（活动项目 / 活动面板 / 各格活动页签 / 最大化 / 会话页签增删）可能变了：
+    /// 宿主据此重推提示建议的读者（R1#42，只给有人在看的会话生成）。
+    pub fn touches_agent_readers(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveProjectChanged
+                | Self::ProjectsChanged
+                | Self::LayoutChanged
+                | Self::AgentSessionsChanged
+        )
+    }
+
     /// 文档页签的来源身份可能失效了。
     pub fn touches_document_sources(self) -> bool {
         matches!(
@@ -479,6 +491,21 @@ mod tests {
             ]
         );
         assert!(!StoreEvent::PaneTitleChanged.touches_relay_sync());
+    }
+
+    #[test]
+    fn 提示建议读者认活动项目布局与会话页签() {
+        assert_eq!(
+            accepted(StoreEvent::touches_agent_readers),
+            vec![
+                StoreEvent::ActiveProjectChanged,
+                StoreEvent::ProjectsChanged,
+                StoreEvent::LayoutChanged,
+                StoreEvent::AgentSessionsChanged,
+            ]
+        );
+        assert!(!StoreEvent::AgentSessionContentChanged.touches_agent_readers(), "热路径不重算");
+        assert!(!StoreEvent::PaneTitleChanged.touches_agent_readers());
     }
 
     #[test]

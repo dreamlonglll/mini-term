@@ -33,6 +33,25 @@ fn make_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+/// 等 mock Claude 记下的提示建议暂停请求（按到达顺序）变成 `expected`。
+async fn wait_suggest_pause_log(dir: &Path, expected: &[&str]) {
+    let log = dir.join("suggest-pause.log");
+    let read = || -> Vec<String> {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let ok = tokio::time::timeout(Duration::from_secs(5), async {
+        while read() != expected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "暂停请求应为 {expected:?}，实际 {:?}", read());
+}
+
 /// 生成可在当前平台直接执行的 Node mock 脚本包装文件。
 fn write_node_mock_bin(dir: &Path, name: &str, js_source: &str) -> PathBuf {
     let js_path = dir.join(format!("{name}.mjs"));
@@ -148,6 +167,7 @@ rl.on('close', () => process.exit(0));
 "#;
 
 const MOCK_CLAUDE_JS: &str = r#"
+import fs from 'node:fs';
 import readline from 'node:readline';
 
 if (process.env.MINITERM_PTY_ID) {
@@ -164,6 +184,8 @@ if (idx === -1 || argv[idx + 1] !== 'stdio') {
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 let interruptedExit = false;
 let suggests = false;
+// 提示建议的暂停态（宿主只给有人在看的会话生成），每次请求按到达顺序记进 cwd 下的日志
+let suggestionsPaused = false;
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
@@ -208,6 +230,8 @@ rl.on('line', (line) => {
     } else if (sub === 'set_prompt_suggestions_paused') {
       // 只有 initialize 开了建议的进程才该收到暂停 / 恢复
       if (!suggests || typeof msg.request.paused !== 'boolean') process.exit(94);
+      suggestionsPaused = msg.request.paused;
+      fs.appendFileSync('suggest-pause.log', String(msg.request.paused) + '\n');
       send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
     } else if (sub === 'set_permission_mode') {
       send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode: msg.request.mode } } });
@@ -321,8 +345,8 @@ rl.on('line', (line) => {
       usage: { input_tokens: 2600, output_tokens: 730, cache_read_input_tokens: 126900, cache_creation_input_tokens: 2000 },
       modelUsage: { 'claude-opus-5-5': { contextWindow: 200000 } }
     });
-    // 提示建议（R1#42）：initialize 开了才发，在 result 之后
-    if (suggests) {
+    // 提示建议（R1#42）：initialize 开了、没被暂停才发，在 result 之后
+    if (suggests && !suggestionsPaused) {
       send({ type: 'prompt_suggestion', suggestion: 'Commit demo.txt', uuid: 'sugg-1', session_id: 'claude-sess-77' });
     }
   }
@@ -651,7 +675,14 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
             Some(TurnDiffRef::UnifiedPatch { ref patch }) if patch.contains("+let ok = true;")
         ));
 
-        // 提示建议（R1#42）：回合正常结束后问一次 `thread/sample`，回包成了会话的建议
+        // 提示建议（R1#42）：没人在看的会话回合结束不问 `thread/sample`（不白花额度）……
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            mgr.snapshot(&s1.id).unwrap().prompt_suggestion.is_none(),
+            "没人在看：不采样"
+        );
+        // ……有人来看了才补问这个回合，回包成了会话的建议
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
         let suggested = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(s) = mgr.snapshot(&s1.id).unwrap().prompt_suggestion {
@@ -732,6 +763,8 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
             warm_connect: false,
             ephemeral: true,
         });
+        // 有人在看（宿主推进来的读者）：进程起来后不暂停建议
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
 
         mgr.send_submission_async(
             &s1.id,
@@ -887,10 +920,39 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
         .await
         .expect("expected Claude prompt suggestion");
         assert_eq!(suggested.text, "Commit demo.txt");
+        assert!(
+            !dir.join("suggest-pause.log").exists(),
+            "一直有人在看：没发过暂停 / 恢复"
+        );
+        // 只给有人在看的会话生成（orca `suggestionReaders`）：切走 → 暂停，切回 → 恢复；
+        // 关设置也暂停；每次只在和上次告诉进程的不一样时才发
+        mgr.set_prompt_suggestion_readers([]);
+        wait_suggest_pause_log(&dir, &["true"]).await;
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
+        wait_suggest_pause_log(&dir, &["true", "false"]).await;
         mgr.set_prompt_suggestions(false);
         assert!(mgr.snapshot(&s1.id).unwrap().prompt_suggestion.is_none());
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        wait_suggest_pause_log(&dir, &["true", "false", "true"]).await;
+        mgr.set_prompt_suggestion_readers([]);
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
         mgr.set_prompt_suggestions(true);
+        wait_suggest_pause_log(&dir, &["true", "false", "true", "false"]).await;
+
+        // 没人看的会话：进程一起来（initialize 答复后、第一条消息之前）就暂停
+        let hidden = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.ensure_connected(&hidden.id).await.unwrap();
+        wait_suggest_pause_log(&dir, &["true", "false", "true", "false", "true"]).await;
+        mgr.close_tab(&hidden.id);
 
         // 4. 动态切换模型 / 推理强度 / 模式 + 中断后优雅关闭（退码 1 不可误报 Error）
         mgr.set_model(&s1.id, "sonnet".into());

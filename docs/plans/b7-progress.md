@@ -101,7 +101,12 @@ orca 的「Format Markdown as you type」是 ProseMirror 装饰：纯文本不�
 
 - 数学公式不认 `\(…\)` / `\[…\]` 定界（markdown-rs 把 `\(` 当转义）；要支持得在送进 TextView 前改写原文（注意代码块 / 行内
   代码里不能改），留作后续。
-- 提示建议 orca 只给「有读者在看」的会话生成（切走的会话暂停）；这里按全局开关一刀切（GUI 会话开着就有视图）。
+- ~~提示建议 orca 只给「有读者在看」的会话生成（切走的会话暂停）；这里按全局开关一刀切~~ —— 合入 B6b 后已补齐：
+  `AppStore` 按「活动项目 / 活动面板里每格的活动页签（最大化只算铺满那格）」把正显示着的会话推给管理器当读者
+  （`set_prompt_suggestion_readers`，布局 / 活动项目 / 会话页签事件触发）。Claude 进程 initialize 答复后、第一条消息前按
+  「开关 && 有读者」同步一次暂停，之后读者进出发 `set_prompt_suggestions_paused`（只在变了时发、不等答复）；Codex 没读者
+  时结束的回合只记下，读者回来、会话仍闲着且仍是那个回合才补问 `thread/sample`。仍与 orca 不同的一点：工作区切到文件 /
+  diff 文档页时终端页被盖住，但会话仍按显示中算（可见性口径同 `is_agent_pane_visible`，不看文档页）。
 - 侧聊 orca 有专门的侧聊面板布局（`beginNativeChatSideChatPlacement` 挪到源旁边一列并记住放置）；这里是普通分屏格，
   关掉就是关掉。
 - Goal：orca 在开始干活的改动前先把输入框选的模型 / effort 装到线程上（`appliedSettings.install`）；这里沿用上一回合

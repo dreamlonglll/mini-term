@@ -214,6 +214,11 @@ pub struct AgentSessionManager {
     tab_order_seq: AtomicI64,
     /// 设置 →「提示建议」（R1#42，缺省开；宿主启动后按配置推进来）。
     prompt_suggestions: AtomicBool,
+    /// 有人在看的会话（orca `suggestionReaders`）：只给这些会话生成提示建议。宿主按「显示在某个
+    /// pane 里、且是该处的活动页签」推进来（[`Self::set_prompt_suggestion_readers`]）。
+    prompt_suggestion_readers: RwLock<HashSet<AgentSessionId>>,
+    /// Codex：没人看时正常结束的回合（orca `unreadTurnId`），读者回来时补问一次。
+    codex_unread_suggestion_turns: parking_lot::Mutex<HashMap<AgentSessionId, String>>,
 }
 
 impl AgentSessionManager {
@@ -261,6 +266,8 @@ impl AgentSessionManager {
             checkpoint_ns,
             tab_order_seq: AtomicI64::new(0),
             prompt_suggestions: AtomicBool::new(true),
+            prompt_suggestion_readers: RwLock::new(HashSet::new()),
+            codex_unread_suggestion_turns: parking_lot::Mutex::new(HashMap::new()),
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -2179,6 +2186,7 @@ impl AgentSessionManager {
     pub fn close_tab(self: &Arc<Self>, id: &AgentSessionId) {
         let removed = self.sessions.write().remove(id);
         self.persist.set_tab_open(id.clone(), false);
+        self.codex_unread_suggestion_turns.lock().remove(id);
         let Some(slot) = removed else {
             return;
         };
@@ -2478,6 +2486,14 @@ impl AgentSessionManager {
             Err(err) => return Err(err),
         };
         drop(drv_tx);
+        // 提示建议（R1#42，orca `readyClaudePromptSuggestionPause`）：initialize 已答复，按「要不要」
+        // 同步一次暂停 —— 没人在看的会话在第一条消息（含移动端写穿、队列冲刷）之前就停住
+        if let ActiveDriverHandle::Claude(process) = &handle {
+            let process = Arc::clone(process);
+            process
+                .sync_prompt_suggestions_paused(|| self.prompt_suggestions_wanted(id))
+                .await;
+        }
         *handle_guard = handle;
         drop(handle_guard);
 

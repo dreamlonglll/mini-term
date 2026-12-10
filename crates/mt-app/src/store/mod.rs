@@ -212,6 +212,8 @@ pub struct AppStore {
     agent_subs: HashMap<AgentSessionId, Subscription>,
     /// App 级事件泵：持续把 `AgentSessionManager` 事件送回 `AppStore` 与提醒中心。
     _agent_event_pump: Task<()>,
+    /// 哪些 GUI 会话正显示着变了就重推提示建议的读者（[`Self::sync_prompt_suggestion_readers`]）。
+    _agent_readers_sub: Subscription,
 
     /// 防抖保存的代号:只有最后一次排上的任务才真写盘。
     save_generation: u64,
@@ -361,6 +363,13 @@ impl AppStore {
             }
         });
 
+        // 提示建议只给正显示着的会话生成：布局 / 活动项目 / 会话页签一变就重推读者
+        let agent_readers_sub = cx.subscribe_self(|store: &mut Self, event: &StoreEvent, _cx| {
+            if event.touches_agent_readers() {
+                store.sync_prompt_suggestion_readers();
+            }
+        });
+
         let mut store = Self {
             config,
             token,
@@ -410,11 +419,13 @@ impl AppStore {
             agent_views: HashMap::new(),
             agent_subs: HashMap::new(),
             _agent_event_pump: agent_event_pump,
+            _agent_readers_sub: agent_readers_sub,
             save_generation: 0,
             _save_task: None,
         };
         store.sync_agent_summaries();
         store.reconcile_agent_panes_on_startup();
+        store.sync_prompt_suggestion_readers();
         store
     }
 
