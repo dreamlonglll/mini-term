@@ -363,10 +363,13 @@ impl MarkdownPlugin for MathBlockPlugin {
                     .py(px(4.0))
                     .overflow_x_scroll()
                     .flex()
-                    .justify_center()
+                    // 居中靠子元素的 auto 外边距而不是 justify_center：比栏宽还宽时 auto 外边距
+                    // 归零、溢出只朝右，横向滚动从公式开头滚得到（justify_center 会两头溢出，
+                    // 左边那截永远滚不到）
                     .child(
                         div()
                             .debug_selector(|| "agent-math-block-formula".into())
+                            .mx_auto()
                             .flex_none()
                             .w(px(math.width))
                             .h(px(math.height))

@@ -86,6 +86,34 @@ fn 单行双美元公式居中显示_同段带文字的仍是行内(cx: &mut gpu
     );
 }
 
+/// 复测发现：比栏宽还宽的展示式公式居中后，左边溢出的那截滚不到（`justify_center` 两头溢出）。
+/// 宽公式要从行首开始画，溢出只朝右，横向滚动能看到开头。
+#[gpui::test]
+fn 比栏宽还宽的展示式公式从行首画起_左边不溢出(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
+    let terms = (1..=120)
+        .map(|k| format!("x_{{{k}}}^{{2}}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    finished_turn(&mgr, &id, 1, "长公式", &format!("$${terms}$$\n"));
+    settle(vcx, &view);
+    settle(vcx, &view);
+    let row = vcx
+        .debug_bounds("agent-math-block")
+        .expect("宽公式也画成展示式");
+    let formula = vcx
+        .debug_bounds("agent-math-block-formula")
+        .expect("展示式公式本体");
+    assert!(
+        formula.size.width > row.size.width,
+        "测试前提：公式比整行宽：{formula:?} / {row:?}"
+    );
+    assert!(
+        formula.origin.x >= row.origin.x - px(0.5),
+        "宽公式从行首画起，左边不溢出到滚不到的地方：{formula:?} / {row:?}"
+    );
+}
+
 /// 小项 6：旧回复的操作行悬停才出、绝对定位在正文下方 16px 的空隙里；紧跟着的系统提示行原先贴着
 /// 上一行（8px），操作行一出来就盖住它的上半截。现在那一行退回整档间距，操作行整个在它上方。
 #[gpui::test]
