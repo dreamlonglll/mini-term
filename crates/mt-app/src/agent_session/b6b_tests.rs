@@ -1,5 +1,5 @@
-//! 模型弹层的旧模型折叠 / 隐藏别名（R1#9）视图测试。单放一个文件，免得与输入框那几个大文件的
-//! 并行改动撞车。
+//! B6b 补齐项的视图测试（模型弹层旧模型折叠 R1#9、输入卡闪一次 R1#51 等）。单放一个文件，
+//! 免得与输入框那几个大文件的并行改动撞车。
 
 use gpui::{AppContext as _, TestAppContext};
 use mt_app_core::agent_session::{AgentDriverKind, DriverEvent, ModelOption, ModelPickerRow, PermissionMode};
@@ -121,4 +121,44 @@ fn r1_9_模型弹层折叠旧模型_隐藏同族别名_搜索时全出(cx: &mut 
         })
     });
     assert_eq!(ids(&rows(vcx)).last().cloned(), Some("<toggle 1 false>".to_string()));
+}
+
+/// R1#51：「Add to chat」把文字交给输入框时输入卡闪一次（记下起点、画得出阴影），再触发从头来。
+#[gpui::test]
+fn r1_51_add_to_chat_输入卡闪一次(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    cx.update(crate::toast::init);
+    cx.update(crate::menu::init);
+    let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+    cx.update(|cx| AppStore::set_global(store.clone(), cx));
+    let mgr = store.read_with(cx, |s, _| s.agent_manager());
+    let created = mgr.create_session(CreateSessionRequest {
+        project_id: "p1".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: std::env::temp_dir(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: true,
+    });
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+    });
+    assert!(view.read_with(&*vcx, |v, _| v.composer_glow_at.is_none()));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.append_quote_to_composer("引用这一段", window, cx));
+        let _ = window.draw(cx);
+    });
+    let first = view.read_with(&*vcx, |v, _| v.composer_glow_at).expect("闪一次");
+    let text = view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string());
+    assert!(text.contains("> 引用这一段"), "{text}");
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.append_quote_to_composer("再来一段", window, cx));
+        let _ = window.draw(cx);
+    });
+    let second = view.read_with(&*vcx, |v, _| v.composer_glow_at).unwrap();
+    assert!(second >= first, "再触发从头来");
 }

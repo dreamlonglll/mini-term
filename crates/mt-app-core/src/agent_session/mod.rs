@@ -6,6 +6,7 @@
 pub mod background_tasks;
 pub mod chat_layout;
 pub mod composer_controls;
+pub mod composer_glow;
 pub mod composer_logic;
 pub mod composer_menu;
 pub mod composer_notices;
@@ -33,6 +34,7 @@ pub mod transcript_nav;
 pub use background_tasks::*;
 pub use chat_layout::*;
 pub use composer_controls::*;
+pub use composer_glow::*;
 pub use composer_logic::*;
 pub use composer_menu::*;
 pub use composer_notices::*;

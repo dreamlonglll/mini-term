@@ -88,7 +88,7 @@ mod find;
 mod history_window;
 mod link_menu;
 #[cfg(test)]
-mod model_picker_tests;
+mod b6b_tests;
 mod icons;
 mod interaction;
 mod message_rows;
@@ -330,6 +330,8 @@ pub struct AgentSessionView {
     /// 模型弹层里旧模型那一截：用户点过「More models / Fewer models」就按用户的（`None` = 没点过，
     /// 当前模型是旧模型时自动展开）。每次打开弹层重来（R1#9）。
     pub(super) legacy_models_choice: Option<bool>,
+    /// 输入卡闪一次的起点（R1#51：「Add to chat」、回到此处回填时触发，见 `composer_glow_strength`）。
+    pub(super) composer_glow_at: Option<std::time::Instant>,
     pub(super) model_list_scroll: ScrollHandle,
     /// 权限下拉的焦点（打开即聚焦，↑↓ / 首字母 / Enter / Esc）与高亮行。
     pub(super) mode_menu_focus: FocusHandle,
@@ -652,6 +654,7 @@ impl AgentSessionView {
             more_controls_open: false,
             model_highlight: 0,
             legacy_models_choice: None,
+            composer_glow_at: None,
             model_list_scroll: ScrollHandle::new(),
             mode_menu_focus: cx.focus_handle(),
             mode_highlight: 0,
@@ -1651,6 +1654,13 @@ impl AgentSessionView {
         });
         self.schedule_draft_save(cx);
         self.focus_composer(window, cx);
+        self.glow_composer(cx);
+        cx.notify();
+    }
+
+    /// 输入卡闪一次（R1#51，orca `glowNativeChatComposer`）：再触发从头来。
+    pub(super) fn glow_composer(&mut self, cx: &mut Context<Self>) {
+        self.composer_glow_at = Some(std::time::Instant::now());
         cx.notify();
     }
 
@@ -1741,6 +1751,7 @@ impl AgentSessionView {
                         this.schedule_draft_save(cx);
                         this.refresh_rows_now(cx);
                         this.focus_composer(window, cx);
+                        this.glow_composer(cx);
                         // 驱动没法从截断点续接时，agent 会忘掉保留下来的对话：必须说清楚
                         let msg = if res.context_reset {
                             t("agentSession", "rewindHereDoneContextReset")

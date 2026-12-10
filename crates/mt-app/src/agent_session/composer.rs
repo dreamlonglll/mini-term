@@ -113,6 +113,42 @@ pub(super) fn shown_permission_mode(state: &AgentThreadState) -> PermissionMode 
     }
 }
 
+/// 输入卡闪一次（R1#51）这一帧的阴影：1px ring + 16px 光晕（正文色 35%），强度按
+/// `composer_glow_strength` 淡出；播着就要下一帧。
+fn composer_glow_shadow(
+    view: &AgentSessionView,
+    tokens: ChatTokens,
+    window: &mut Window,
+) -> Option<Vec<gpui::BoxShadow>> {
+    let started = view.composer_glow_at?;
+    let elapsed = started.elapsed().as_millis() as u64;
+    let strength = mt_app_core::agent_session::composer_glow_strength(
+        elapsed,
+        mt_ui::motion::reduce_motion(),
+    )?;
+    window.request_animation_frame();
+    let mut ring = tokens.ring;
+    ring.a *= strength;
+    let mut halo = tokens.text_strong;
+    halo.a *= 0.35 * strength;
+    Some(vec![
+        gpui::BoxShadow {
+            color: ring,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(1.0),
+            inset: false,
+        },
+        gpui::BoxShadow {
+            color: halo,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(16.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ])
+}
+
 /// 渲染底部居中浮空 Composer（排队卡 + 补全浮层 + 浮出弹窗 + 输入卡）。
 ///
 /// `input_visible = false`：有待处理的审批 / 提问，交互卡顶替了输入框（orca `composerShown =
@@ -436,6 +472,7 @@ pub(super) fn render_composer(
                 .border_1()
                 .border_color(tokens.composer_border)
                 .shadow_xs()
+                .when_some(composer_glow_shadow(view, tokens, window), |el, shadow| el.shadow(shadow))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
