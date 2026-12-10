@@ -1430,7 +1430,7 @@ impl Element for TerminalElement {
                     ..self.theme.foreground
                 };
                 self.paint_link_underline(prepared, link, weak, window);
-                let label = self.link_hint.as_ref().map(|label| label());
+                let label = self.link_hint.as_ref().map(|label| label(link.kind()));
                 self.paint_link_bubble(
                     prepared,
                     link,
