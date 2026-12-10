@@ -9,8 +9,14 @@
 //! 3. **Windows 无黑窗 + Job Object 防孤儿**：设置 `CREATE_NO_WINDOW` 避免闪烁控制台窗，
 //!    并把子进程加入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象，宿主崩溃也不留僵尸进程。
 //! 4. **严格 `\n` 帧定界**：拒绝把 Unicode 行分隔符当消息边界，单行上限 32 MiB 防异常 OOM。
+//! 5. **与终端同一份基础环境**（[`mt_pty::terminal_base_env`]）：Windows 上终端 pane 由
+//!    portable-pty 叠上注册表的最新系统 / 用户环境，子进程若只继承宿主进程环境就会两边不一致。
+//!    实测：mini-term 从 Git Bash 启动时 PATH 里 `Git\mingw64\bin` 排在 `Git\cmd` 前，Claude Code
+//!    由那份 `git.exe` 推不出 `bash.exe`，hook 改用 PowerShell 跑、`PreToolUse` 失败把工具调用全拦了，
+//!    同机终端里的 claude 却正常。可执行文件也在这份 PATH 里找。
 
 use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -36,11 +42,20 @@ pub enum ResolvedProgram {
     WindowsBatch(PathBuf),
 }
 
-/// 解析目标 CLI 的实际可执行路径。
+/// 解析目标 CLI 的实际可执行路径（按本进程的 `PATH` 查找）。
 ///
 /// 优先级：`override_path`（显式配置/测试替身） → `PATH` 中真实可执行文件（Windows 优先 `.exe`）
 /// → Windows 回退 `.cmd`/`.bat` → 原名兜底。
 pub fn resolve_executable(program: &str, override_path: Option<&Path>) -> ResolvedProgram {
+    resolve_executable_in(program, override_path, std::env::var_os("PATH").as_deref())
+}
+
+/// 同 [`resolve_executable`]，但在给定的 `PATH` 里查找（子进程实际拿到的那份）。
+fn resolve_executable_in(
+    program: &str,
+    override_path: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> ResolvedProgram {
     if let Some(p) = override_path {
         if !p.as_os_str().is_empty() {
             return classify_path(p.to_path_buf());
@@ -54,7 +69,7 @@ pub fn resolve_executable(program: &str, override_path: Option<&Path>) -> Resolv
 
     #[cfg(windows)]
     {
-        if let Some(found) = search_windows_path(program) {
+        if let Some(found) = path_var.and_then(|p| search_windows_path(program, p)) {
             return found;
         }
         // 常见用户本地目录补充探测（部分环境启动 PATH 尚未刷新）
@@ -89,8 +104,8 @@ pub fn resolve_executable(program: &str, override_path: Option<&Path>) -> Resolv
 
     #[cfg(not(windows))]
     {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
+        if let Some(path_var) = path_var {
+            for dir in std::env::split_paths(path_var) {
                 let candidate = dir.join(program);
                 if candidate.is_file() {
                     return ResolvedProgram::Direct(candidate);
@@ -121,12 +136,11 @@ fn classify_path(path: PathBuf) -> ResolvedProgram {
 }
 
 #[cfg(windows)]
-fn search_windows_path(program: &str) -> Option<ResolvedProgram> {
-    let path_var = std::env::var_os("PATH")?;
+fn search_windows_path(program: &str, path_var: &OsStr) -> Option<ResolvedProgram> {
     let has_ext = Path::new(program).extension().is_some();
     let mut batch_fallback: Option<PathBuf> = None;
 
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(path_var) {
         if has_ext {
             let p = dir.join(program);
             if p.is_file() {
@@ -266,6 +280,20 @@ impl ManagedChildHandle {
     }
 }
 
+/// 在环境变量表里按名字找值（Windows 环境变量名不分大小写，`Path` / `PATH` 都认）。
+pub(crate) fn env_lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+/// 子进程要覆盖上的基础环境：剔除 `MINITERM_PTY_ID`——基础环境取自本进程，mini-term 自己
+/// 从 mini-term 终端里启动时会带着它，原样覆盖回去就等于又继承了。
+fn base_env_overrides(base: Vec<(String, String)>) -> impl Iterator<Item = (String, String)> {
+    base.into_iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("MINITERM_PTY_ID"))
+}
+
 /// 拉起结构化协议子进程（非 PTY）。
 pub fn spawn_stdio_process(
     program: &str,
@@ -274,7 +302,15 @@ pub fn spawn_stdio_process(
     override_path: Option<&Path>,
     extra_env: &[(&str, &str)],
 ) -> Result<SpawnedTransport> {
-    let resolved = resolve_executable(program, override_path);
+    // 与终端 pane 同一份基础环境（Windows 上叠了注册表的最新系统 / 用户环境），
+    // 可执行文件也在这份 PATH 里找
+    let base_env = mt_pty::terminal_base_env();
+    let base_path = env_lookup(&base_env, "PATH").map(OsString::from);
+    let resolved = resolve_executable_in(
+        program,
+        override_path,
+        base_path.as_deref().or(std::env::var_os("PATH").as_deref()),
+    );
     let mut cmd = match &resolved {
         ResolvedProgram::Direct(path) => {
             let mut c = Command::new(path);
@@ -288,6 +324,7 @@ pub fn spawn_stdio_process(
         }
     };
 
+    cmd.envs(base_env_overrides(base_env));
     cmd.current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -413,5 +450,84 @@ mod tests {
         let p = Path::new(r"C:\tools\codex.cmd");
         let resolved = resolve_executable("codex", Some(p));
         assert_eq!(resolved, ResolvedProgram::WindowsBatch(p.to_path_buf()));
+    }
+
+    #[test]
+    fn base_env_overrides_drop_host_pty_id_in_any_case() {
+        let base = vec![
+            ("Path".to_string(), "C:\\bin".to_string()),
+            ("MINITERM_PTY_ID".to_string(), "7".to_string()),
+            ("miniterm_pty_id".to_string(), "8".to_string()),
+            ("HOME".to_string(), "C:\\Users\\me".to_string()),
+        ];
+        let kept: Vec<String> = base_env_overrides(base).map(|(k, _)| k).collect();
+        assert_eq!(kept, ["Path", "HOME"]);
+    }
+
+    #[test]
+    fn env_lookup_ignores_key_case() {
+        let env = vec![("Path".to_string(), "a;b".to_string())];
+        assert_eq!(env_lookup(&env, "PATH"), Some("a;b"));
+        assert_eq!(env_lookup(&env, "HOME"), None);
+    }
+
+    /// 可执行文件按调用方给的 PATH 找（子进程拿到的那份），不看本进程的 PATH。
+    #[test]
+    fn resolve_executable_searches_the_given_path() {
+        let dir = std::env::temp_dir().join(format!("mt-transport-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_name = if cfg!(windows) { "mt-fake-cli.exe" } else { "mt-fake-cli" };
+        let bin = dir.join(file_name);
+        std::fs::write(&bin, b"").unwrap();
+
+        let path_var = std::env::join_paths([dir.clone()]).unwrap();
+        let resolved = resolve_executable_in("mt-fake-cli", None, Some(&path_var));
+        assert_eq!(resolved, ResolvedProgram::Direct(bin));
+        // 本进程 PATH 里没有它：只按原名兜底
+        assert_eq!(
+            resolve_executable("mt-fake-cli", None),
+            ResolvedProgram::Direct(PathBuf::from("mt-fake-cli"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端：GUI 会话子进程拿到的 PATH 就是终端 pane 那份基础环境的 PATH
+    /// （Windows 上取注册表的系统 + 用户 Path），而不是宿主进程启动时继承的那份。
+    #[cfg(windows)]
+    #[test]
+    fn spawned_child_gets_terminal_base_path() {
+        let expected = env_lookup(&mt_pty::terminal_base_env(), "PATH")
+            .expect("终端基础环境里应有 PATH")
+            .to_string();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let args = ["/d", "/c", "set", "PATH"].map(String::from);
+            let mut t = spawn_stdio_process("cmd", &args, &std::env::temp_dir(), None, &[])
+                .expect("spawn cmd");
+            let mut buf = Vec::new();
+            let mut child_path = None;
+            while let Some(line) = read_jsonl_line(&mut t.stdout, &mut buf).await.unwrap() {
+                let line = line.trim_end_matches('\r');
+                if let Some((k, v)) = line.split_once('=')
+                    && k.eq_ignore_ascii_case("PATH")
+                {
+                    child_path = Some(v.to_string());
+                }
+            }
+            let got = child_path.expect("子进程应输出 PATH");
+            // `cmd` 的 `set` 按控制台代码页输出，非 ASCII 条目（如中文目录）读回来对不上字节，
+            // 只逐条比 ASCII 条目；条目数与顺序照样要一致
+            let got: Vec<&str> = got.split(';').collect();
+            let expected: Vec<&str> = expected.split(';').collect();
+            assert_eq!(got.len(), expected.len(), "PATH 条目数不一致");
+            for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+                if e.is_ascii() {
+                    assert_eq!(g, e, "PATH 第 {i} 条不一致");
+                }
+            }
+        });
     }
 }

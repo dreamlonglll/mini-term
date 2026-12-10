@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::transport::env_lookup;
+
 const ENV_WINDOW: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 const ENV_DISABLE_COMPACT: &str = "DISABLE_COMPACT";
 const MIN_WINDOW: u64 = 100_000;
@@ -30,13 +32,17 @@ enum WindowSetting {
     Tokens(u64),
 }
 
-/// 按宿主进程环境与 `cwd` 下的设置文件解析 `model` 的自动压缩窗口；`None` = 交回模型自身窗口。
+/// 按 Claude 子进程实际拿到的环境与 `cwd` 下的设置文件解析 `model` 的自动压缩窗口；
+/// `None` = 交回模型自身窗口。环境取终端基础环境（transport 拉起子进程时用的同一份），
+/// 不读宿主进程启动时继承的那份，口径才与子进程一致。
 pub fn resolve_autocompact_window(cwd: &Path, model: &str) -> Option<u64> {
-    let files: Vec<Value> = settings_paths(cwd)
+    let env = mt_pty::terminal_base_env();
+    let lookup = |key: &str| env_lookup(&env, key).map(String::from);
+    let files: Vec<Value> = settings_paths(cwd, lookup("CLAUDE_CONFIG_DIR"))
         .iter()
         .filter_map(|p| read_json(p))
         .collect();
-    resolve_with(&|key| std::env::var(key).ok(), &files, model)
+    resolve_with(&lookup, &files, model)
 }
 
 /// 小写、去掉 `[1m]` 一类方括号后缀，用作模型身份比较。
@@ -49,8 +55,8 @@ pub(crate) fn normalize_model(raw: &str) -> String {
 }
 
 /// 优先级从高到低：local、project、user。
-fn settings_paths(cwd: &Path) -> Vec<PathBuf> {
-    let user_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+fn settings_paths(cwd: &Path, claude_config_dir: Option<String>) -> Vec<PathBuf> {
+    let user_dir = claude_config_dir
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));

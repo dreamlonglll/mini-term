@@ -105,6 +105,21 @@ pub use launch::{
 pub use ssh::SshAutofill;
 pub use ssh_key::{cleanup_ssh_temp_keys, prepare_ssh_key, restrict_permissions, temp_keys_dir};
 
+/// 终端 pane 拉起 shell 时拿到的那份基础环境（portable-pty `CommandBuilder` 的 base env）。
+///
+/// Windows 上是「本进程环境 + 注册表当前的系统 / 用户环境覆盖」，`PATH` 取注册表的系统 Path +
+/// 用户 Path（已展开）：mini-term 从 Git Bash 这类改过 PATH 的 shell 里启动、或启动后改过系统
+/// 环境变量时，终端照样拿到最新值。非 PTY 子进程（GUI 会话的 Agent CLI）也用这一份，免得
+/// 「终端里能跑、GUI 会话里不行」——实例：Git Bash 把 `Git\mingw64\bin` 排在 PATH 最前，
+/// Claude Code 由那份 `git.exe` 推不出 `bash.exe`，hook 落到 PowerShell 跑、工具调用全被拦。
+/// 非 UTF-8 的条目不在里面（调用方只拿它覆盖、不清空继承环境，那些条目照常继承）。
+pub fn terminal_base_env() -> Vec<(String, String)> {
+    CommandBuilder::new_default_prog()
+        .iter_full_env_as_str()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
 /// reader 单次读取的缓冲区大小。
 ///
 /// 比原实现的 4KB 大一档:那个尺寸是为了配合「有界 channel + 16ms 批缓冲」把
