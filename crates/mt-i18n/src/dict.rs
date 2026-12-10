@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2604;
+pub const ZH_ENTRY_COUNT: usize = 2614;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2604;
+pub const EN_ENTRY_COUNT: usize = 2614;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -125,8 +125,10 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("hostModelAmbiguous", "「{name}」匹配到多个模型：{options}"),
     ("hostModelNotFound", "找不到模型「{name}」"),
     ("hostModelUnsupported", "这个 agent 不支持切换模型"),
+    ("imageActionFailed", "图片操作失败：{error}"),
+    ("imageCopiedPng", "已复制为 PNG"),
     ("imageNotBroughtBack", "{name} 没能随草稿一起恢复。请重新附加，或把它移除。"),
-    ("imagePreviewTitle", "图片预览"),
+    ("imageSaved", "已保存到 {path}"),
     ("increaseFontSize", "增大字体大小"),
     ("interruptAndSend", "打断并发送"),
     ("interruptedContinue", "继续"),
@@ -267,6 +269,10 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("queuedEditGone", "这条消息已经发出或被移除，你的修改已放回输入框。"),
     ("reasoningLive", "推理中"),
     ("relogin", "重新登录"),
+    ("remoteImageCopied", "已复制地址"),
+    ("remoteImageCopyUrl", "复制图片地址"),
+    ("remoteImageLoad", "加载图片"),
+    ("remoteImageOpenBrowser", "在浏览器中打开"),
     ("remoteNotSupportedYet", "GUI 会话暂仅支持本地项目"),
     ("removeImageToSend", "有一张图片没能恢复，移除后才能发送。"),
     ("removeImagesToSend", "有几张图片没能恢复，移除后才能发送。"),
@@ -573,8 +579,10 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("hostModelAmbiguous", "\"{name}\" matches several models: {options}"),
     ("hostModelNotFound", "No model matches \"{name}\""),
     ("hostModelUnsupported", "This agent can't switch models"),
+    ("imageActionFailed", "Couldn't finish that: {error}"),
+    ("imageCopiedPng", "Copied as PNG"),
     ("imageNotBroughtBack", "{name} couldn't be brought back with this draft. Attach it again or remove it."),
-    ("imagePreviewTitle", "Image preview"),
+    ("imageSaved", "Saved to {path}"),
     ("increaseFontSize", "Increase font size"),
     ("interruptAndSend", "Interrupt & send"),
     ("interruptedContinue", "Continue"),
@@ -715,6 +723,10 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("queuedEditGone", "This message was already sent or removed. Your edit is in the chat box."),
     ("reasoningLive", "Reasoning"),
     ("relogin", "Sign in again"),
+    ("remoteImageCopied", "Copied URL"),
+    ("remoteImageCopyUrl", "Copy image URL"),
+    ("remoteImageLoad", "Load image"),
+    ("remoteImageOpenBrowser", "Open in browser"),
     ("remoteNotSupportedYet", "GUI sessions currently support local projects only"),
     ("removeImageToSend", "An image couldn't be brought back. Remove it to send."),
     ("removeImagesToSend", "Some images couldn't be brought back. Remove them to send."),
@@ -1550,9 +1562,13 @@ static FILE_VIEWER_ZH: &[(&str, &str)] = &[
     ("keepMine", "保留我的"),
     ("keepMineTip", "收起提示，继续编辑；下次保存将覆盖磁盘上的版本"),
     ("lightboxClose", "关闭（Esc）"),
+    ("lightboxCopy", "复制图片"),
+    ("lightboxDownload", "下载"),
     ("lightboxFit", "适应窗口"),
     ("lightboxHint", "滚轮缩放 · 拖动平移 · 双击切换原始大小与适应窗口 · Esc 关闭"),
+    ("lightboxNext", "下一张（→）"),
     ("lightboxOpen", "点击放大查看"),
+    ("lightboxPrev", "上一张（←）"),
     ("lightboxZoomIn", "放大"),
     ("lightboxZoomOut", "缩小"),
     ("linkTargetMissing", "链接指向的文件不存在"),
@@ -1634,9 +1650,13 @@ static FILE_VIEWER_EN: &[(&str, &str)] = &[
     ("keepMine", "Keep mine"),
     ("keepMineTip", "Dismiss and keep editing; the next save overwrites the version on disk"),
     ("lightboxClose", "Close (Esc)"),
+    ("lightboxCopy", "Copy image"),
+    ("lightboxDownload", "Download"),
     ("lightboxFit", "Fit to window"),
     ("lightboxHint", "Scroll to zoom · Drag to pan · Double-click toggles actual size / fit · Esc to close"),
+    ("lightboxNext", "Next (→)"),
     ("lightboxOpen", "Click to enlarge"),
+    ("lightboxPrev", "Previous (←)"),
     ("lightboxZoomIn", "Zoom in"),
     ("lightboxZoomOut", "Zoom out"),
     ("linkTargetMissing", "The linked file does not exist"),

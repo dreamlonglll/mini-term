@@ -47,7 +47,7 @@ use super::icons::{
 };
 use super::theme::{ChatTokens, ChatTypography};
 use super::timeline::{
-    AssistantActions, MessageMenuTarget, RowEnv, centered, disclosure_chevron, row_top_gap,
+    AssistantActions, MessageMenuTarget, RowEnv, RowSegment, centered, disclosure_chevron, row_top_gap,
     show_message_context_menu, truncate_display, wrap_search_highlight,
 };
 
@@ -400,6 +400,7 @@ pub(super) fn render_assistant_message(
     key: &str,
     message_id: &str,
     content: &SharedString,
+    segments: Option<&[RowSegment]>,
     raw_markdown: &str,
     actions: Option<&AssistantActions>,
     fork_seq: Option<u64>,
@@ -420,20 +421,45 @@ pub(super) fn render_assistant_message(
         env.md.body.clone()
     };
     let group = SharedString::from(format!("asst-msg-{message_id}"));
-    let body = gpui_base::TextView::markdown(SharedString::from(key.to_string()), content.clone())
-        .style(style)
-        .selectable(true)
-        .motion(stream_motion())
-        .code_block_actions(session_code_block_actions(
-            env.code_feedback,
-            scope,
-            tokens,
-            Some(group.clone()),
-        ))
-        .on_link_click({
-            let link_ctx = env.link_ctx.clone();
-            move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
-        });
+    let markdown = |id: SharedString, text: SharedString| {
+        gpui_base::TextView::markdown(id, text)
+            .style(style.clone())
+            .selectable(true)
+            .motion(stream_motion())
+            .code_block_actions(session_code_block_actions(
+                env.code_feedback,
+                scope,
+                tokens,
+                Some(group.clone()),
+            ))
+            .on_link_click({
+                let link_ctx = env.link_ctx.clone();
+                move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+            })
+    };
+    // 有独占一行的图片：文字段与图片组交替（R3#20），否则整段一个 TextView
+    let body = match segments {
+        Some(segments) => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(segments.iter().enumerate().map(|(i, seg)| match seg {
+                RowSegment::Markdown(text) => markdown(
+                    SharedString::from(format!("{key}-seg{i}")),
+                    text.clone(),
+                )
+                .into_any_element(),
+                RowSegment::Images(images) => super::chat_images::render_image_group(
+                    &format!("{key}-seg{i}"),
+                    images,
+                    tokens,
+                    typo,
+                    view.clone(),
+                ),
+            }))
+            .into_any_element(),
+        None => markdown(SharedString::from(key.to_string()), content.clone()).into_any_element(),
+    };
 
     let menu_target = MessageMenuTarget {
         author: "assistant",
@@ -1079,6 +1105,17 @@ fn render_sent_attachments(
     let tokens = env.tokens;
     let typo = env.typo;
     let cwd = env.cwd.to_path_buf();
+    // 这条消息里还在的图片：点哪张都进同一个画廊（R3#22 / #23）
+    let gallery: Vec<(PathBuf, String)> = attachments
+        .iter()
+        .filter_map(|att| match att {
+            MessageAttachment::LocalImage { name, path } if Path::new(path).is_file() => Some((
+                PathBuf::from(path),
+                if name.is_empty() { path.clone() } else { name.clone() },
+            )),
+            _ => None,
+        })
+        .collect();
     div()
         .flex()
         .flex_wrap()
@@ -1090,21 +1127,27 @@ fn render_sent_attachments(
                 let path_buf = PathBuf::from(path);
                 if path_buf.is_file() {
                     let view = view.clone();
-                    let open_path = path_buf.clone();
-                    let open_name = label.clone();
+                    let gallery = gallery.clone();
+                    let index = gallery
+                        .iter()
+                        .position(|(p, _)| *p == path_buf)
+                        .unwrap_or(0);
+                    // orca `NativeChatImageTile`：80px 方形 cover、6px 圆角、悬停描边提亮
                     div()
                         .id(SharedString::from(format!("user-img-{id}-{aix}-{ix}")))
                         .size(px(80.0))
-                        .rounded(px(8.0))
+                        .rounded(px(6.0))
                         .overflow_hidden()
                         .border_1()
                         .border_color(tokens.code_border)
+                        .hover(move |s| s.border_color(tokens.text_subtle))
                         .cursor_pointer()
                         .tip(label)
                         .child(img(path_buf).size_full().object_fit(ObjectFit::Cover))
-                        .on_click(move |_, _window, cx| {
+                        .on_click(move |_, window, cx| {
+                            let gallery = gallery.clone();
                             view.update(cx, |this, cx| {
-                                this.open_image_preview(open_path.clone(), open_name.clone(), cx);
+                                this.open_image_preview(gallery, index, window, cx);
                             });
                         })
                         .into_any_element()

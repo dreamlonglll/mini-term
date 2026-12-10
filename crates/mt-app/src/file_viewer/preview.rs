@@ -1037,7 +1037,10 @@ impl FileViewer {
             &lightbox,
             window,
             |this: &mut Self, _, event, _window, cx| {
-                let ImageLightboxEvent::Dismissed = event;
+                // 文件预览不开画廊 / 图片操作,只认关闭
+                if !matches!(event, ImageLightboxEvent::Dismissed) {
+                    return;
+                }
                 // 只丢实体、不动 `_lightbox_sub` —— 那是正在跑的这条订阅自己,
                 // 实体一没它也不会再触发,真正的清理在下一次 open_lightbox 开头
                 this.lightbox = None;

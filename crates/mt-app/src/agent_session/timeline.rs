@@ -33,7 +33,8 @@ use mt_app_core::agent_session::{
     collect_subagent_summaries, completed_plan_steps, diff_plan_steps, escape_single_tildes,
     extract_candidate_file_paths, fork_context_floor, format_run_duration_secs, format_tool_duration,
     format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index,
-    parse_compaction_sizes, NewRowsAnchor, NewRowsRow,
+    parse_compaction_sizes, NewRowsAnchor, NewRowsRow, MessageSegment, classify_chat_image_src,
+    split_standalone_images,
     retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
     subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
 };
@@ -67,6 +68,14 @@ use super::tool_words::{
     subagent_state_text, subagent_tokens_text, tool_row_verb_text,
 };
 use mt_ui::tooltip::TooltipExt as _;
+
+/// 助手正文按独占一行的图片切开后的一段（见 `mt_app_core::agent_session::split_standalone_images`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum RowSegment {
+    /// 清洗 + 路径链接后的 Markdown。
+    Markdown(SharedString),
+    Images(Vec<super::chat_images::RowImage>),
+}
 
 /// 顶部历史加载条的固定高度（orca 的哨兵 40px）。
 const HISTORY_LOADER_HEIGHT_PX: f32 = 32.0;
@@ -197,6 +206,8 @@ pub(super) enum TimelineRow {
         actions: Option<AssistantActions>,
         /// 这条回复所在回合可以「Fork from this response」（操作行的 Fork 钮 / 右键菜单），值是回合 seq。
         fork_seq: Option<u64>,
+        /// 定稿正文里有独占一行的图片时按图片切开的几段（R3#20）；没有时 `None`，照旧整段画 `content`。
+        segments: Option<Vec<RowSegment>>,
         compact_top: bool,
     },
     /// 上下文压缩分隔行（orca `NativeChatCompactionRow`）：压缩完成 / 压缩失败。
@@ -656,6 +667,11 @@ pub(super) fn project_rows_with_options(
                         timestamp_ms: turn.completed_at_ms,
                         is_latest: latest_holder == Some((turn.seq, id.as_str())),
                     });
+                    // 独占一行的图片只在定稿后拎出来（流式期间换结构会打断淡入）
+                    let segments = finished
+                        .then(|| split_standalone_images(markdown))
+                        .flatten()
+                        .map(|segs| row_segments(segs, &state.cwd, opts.verified_file_paths));
                     rows.push(TimelineRow::AssistantMessage {
                         key: format!("md-{}-{id}", turn.seq),
                         message_id: format!("{}-{id}", turn.seq),
@@ -665,6 +681,7 @@ pub(super) fn project_rows_with_options(
                         finished: *finished,
                         actions,
                         fork_seq,
+                        segments,
                         compact_top: emitted_agent_in_turn,
                     });
                     emitted_agent_in_turn = true;
@@ -804,6 +821,35 @@ pub(super) fn project_rows_with_options(
     }
 
     rows
+}
+
+/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化）再加路径链接，图片按来源分类。
+fn row_segments(
+    segments: Vec<MessageSegment>,
+    cwd: &Path,
+    verified: &HashMap<String, String>,
+) -> Vec<RowSegment> {
+    segments
+        .into_iter()
+        .map(|seg| match seg {
+            MessageSegment::Text(text) => {
+                let sanitized = sanitize_session_markdown(&escape_single_tildes(&text));
+                RowSegment::Markdown(SharedString::from(linkify_verified_file_paths(
+                    &sanitized, verified,
+                )))
+            }
+            MessageSegment::Images(images) => RowSegment::Images(
+                images
+                    .into_iter()
+                    .map(|image| super::chat_images::RowImage {
+                        src: classify_chat_image_src(&image.src, cwd),
+                        alt: image.alt,
+                        href: image.href,
+                    })
+                    .collect(),
+            ),
+        })
+        .collect()
 }
 
 /// 定稿的推理正文里已核实存在的文件路径改写成链接（存进 `linked`，查找仍按原文）。
@@ -1669,12 +1715,14 @@ pub(super) fn render_row(
             raw_markdown,
             actions,
             fork_seq,
+            segments,
             compact_top,
             ..
         } => render_assistant_message(
             key,
             message_id,
             content,
+            segments.as_deref(),
             raw_markdown,
             actions.as_ref(),
             *fork_seq,
@@ -3521,6 +3569,73 @@ mod tests {
 
     /// Fork（R3#33 / R3#34）：已结束回合的回复带 `fork_seq`，进行中的不带；分叉会话在继承的最后一个
     /// 回合之后画「Forked from」分隔线，继承回合一个都没载入时画在最前。
+    /// R3#20：定稿回复里独占一行的图片拎成图片段（相对路径按 cwd 解析，网址进闸），
+    /// 流式中不切；没有独占一行图片的回复不切。
+    #[test]
+    fn standalone_images_split_finished_replies_into_segments() {
+        use super::super::chat_images::RowImage;
+        use mt_app_core::agent_session::ChatImageSrc;
+        let reply = |id: &str, md: &str, finished: bool| TimelineItem::AssistantText {
+            id: id.into(),
+            markdown: md.into(),
+            finished,
+            parent_tool_use_id: None,
+        };
+        let mut st = b3_state(
+            TurnStatus::Completed,
+            vec![reply(
+                "a1",
+                "看图：\n\n![shot](out/a.png)\n![](https://x.dev/b.png)\n\n完。",
+                true,
+            )],
+        );
+        st.cwd = PathBuf::from("/proj");
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        let segs: Vec<Option<Vec<RowSegment>>> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::AssistantMessage { segments, .. } => Some(segments.clone()),
+                _ => None,
+            })
+            .collect();
+        let first = segs[0].as_ref().expect("第一条有独占一行的图片");
+        assert_eq!(first.len(), 3);
+        assert!(matches!(&first[0], RowSegment::Markdown(t) if t.contains("看图")));
+        assert_eq!(
+            first[1],
+            RowSegment::Images(vec![
+                RowImage {
+                    alt: "shot".into(),
+                    src: ChatImageSrc::Local(PathBuf::from("/proj/out/a.png")),
+                    href: None,
+                },
+                RowImage {
+                    alt: String::new(),
+                    src: ChatImageSrc::RemoteHttps {
+                        url: "https://x.dev/b.png".into(),
+                        host: "x.dev".into(),
+                    },
+                    href: None,
+                },
+            ])
+        );
+        // 行内夹在文字里的图片不切
+        let st = b3_state(TurnStatus::Completed, vec![reply("a2", "行内 ![x](a.png) 不切", true)]);
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        assert!(rows.iter().all(|r| !matches!(
+            r,
+            TimelineRow::AssistantMessage { segments: Some(_), .. }
+        )));
+
+        // 流式中不切
+        let st = b3_state(TurnStatus::InProgress, vec![reply("a1", "![shot](a.png)", false)]);
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        assert!(rows.iter().all(|r| !matches!(
+            r,
+            TimelineRow::AssistantMessage { segments: Some(_), .. }
+        )));
+    }
+
     #[test]
     fn fork_offer_and_forked_from_divider_follow_the_inherited_boundary() {
         use mt_app_core::agent_session::ForkOrigin;

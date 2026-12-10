@@ -962,13 +962,15 @@ fn render_attachments_bar(
                         if exists {
                             let preview_path = path_buf.clone();
                             let preview_name = label.clone();
-                            card = card.on_click(move |_, _window, cx| {
+                            card = card.on_click(move |_, window, cx| {
                                 let _ = weak_click.update(cx, |this, cx| {
-                                    this.open_image_preview(
-                                        preview_path.clone(),
-                                        preview_name.clone(),
-                                        cx,
-                                    );
+                                    let (gallery, index) = this.composer_image_gallery(&preview_path);
+                                    let (gallery, index) = if gallery.is_empty() {
+                                        (vec![(preview_path.clone(), preview_name.clone())], 0)
+                                    } else {
+                                        (gallery, index)
+                                    };
+                                    this.open_image_preview(gallery, index, window, cx);
                                 });
                             });
                         } else if !pasted {

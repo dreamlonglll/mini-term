@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
     EntityInputHandler as _, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled,
-    StyledImage as _, Subscription, Task, Window, actions, canvas, div, img,
+    Subscription, Task, Window, actions, canvas, div,
     prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::Sizable as _;
@@ -78,6 +78,7 @@ use crate::toast;
 use crate::ui;
 
 mod chained_scroll;
+mod chat_images;
 mod code_block;
 mod composer;
 mod context_ring;
@@ -335,7 +336,12 @@ pub struct AgentSessionView {
     drag_over_active: bool,
     pub(super) applied_turn_mode: Option<PermissionMode>,
     pasted_preview: Option<(String, usize, String)>,
-    image_preview: Option<(PathBuf, String)>,
+    /// 图片查看器（R2#24 / R3#23：画廊 + 复制 PNG + 下载）与它的画廊、还在等图的打开 / 翻页请求。
+    media_lightbox: Option<Entity<crate::image_lightbox::ImageLightbox>>,
+    _media_sub: Option<Subscription>,
+    media_items: Vec<chat_images::MediaItem>,
+    pending_media: Option<(Vec<chat_images::MediaItem>, usize)>,
+    pending_media_nav: Option<usize>,
     // M5：历史分页、NEW 分隔线、文件路径校验缓存、回到此处弹窗、会话内查找
     older_loading: bool,
     older_spinner_visible: bool,
@@ -632,7 +638,11 @@ impl AgentSessionView {
             drag_over_active: false,
             applied_turn_mode: initial_applied_mode,
             pasted_preview: None,
-            image_preview: None,
+            media_lightbox: None,
+            _media_sub: None,
+            media_items: Vec::new(),
+            pending_media: None,
+            pending_media_nav: None,
             older_loading: false,
             older_spinner_visible: false,
             older_spinner_task: None,
@@ -1227,6 +1237,11 @@ impl AgentSessionView {
                 } else {
                     cwd.join(p)
                 };
+                // 工作目录之外的网络共享路径不去 stat（Windows 上会发起 SMB 连接、交出 NTLM 凭据）
+                let unc = cand.starts_with("//") || cand.starts_with("\\\\");
+                if unc && !abs.starts_with(&cwd) {
+                    continue;
+                }
                 if abs.is_file() || abs.is_dir() {
                     verified.push((cand, abs.to_string_lossy().replace('\\', "/")));
                 }
@@ -1814,7 +1829,6 @@ impl AgentSessionView {
             || self.more_controls_open
             || self.context_popover_open
             || self.pasted_preview.is_some()
-            || self.image_preview.is_some()
             || self.rewind_dialog.is_some();
         self.model_popover_open = false;
         self.mode_popover_open = false;
@@ -1822,7 +1836,6 @@ impl AgentSessionView {
         self.context_popover_open = false;
         self.context_hover_task = None;
         self.pasted_preview = None;
-        self.image_preview = None;
         self.rewind_dialog = None;
         any
     }
@@ -2609,10 +2622,35 @@ impl AgentSessionView {
         }
     }
 
-    pub(super) fn open_image_preview(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
-        self.close_all_popovers();
-        self.image_preview = Some((path, name));
-        cx.notify();
+    /// 点开一张本地图片（输入框附件 / 消息缩略图 / 图片胶囊）：同一组里的其它图片进画廊。
+    pub(super) fn open_image_preview(
+        &mut self,
+        gallery: Vec<(PathBuf, String)>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = gallery
+            .into_iter()
+            .map(|(path, name)| chat_images::MediaItem::local(path, name))
+            .collect();
+        self.open_media_viewer(items, index, window, cx);
+    }
+
+    /// 输入框里的图片附件（存在的那些），以及 `path` 在其中的位置（画廊）。
+    pub(super) fn composer_image_gallery(&self, path: &Path) -> (Vec<(PathBuf, String)>, usize) {
+        let gallery: Vec<(PathBuf, String)> = self
+            .attachments
+            .iter()
+            .filter_map(|a| match a {
+                MessageAttachment::LocalImage { name, path } if Path::new(path).is_file() => {
+                    Some((PathBuf::from(path), name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let index = gallery.iter().position(|(p, _)| p == path).unwrap_or(0);
+        (gallery, index)
     }
 
     /// 缺失图片附件点击「重试」时，弹出文件选择器替换该索引位置的图片。
@@ -2691,7 +2729,7 @@ impl AgentSessionView {
                 cx.notify();
             }
             InlinePillKind::Image { path, name } => {
-                self.open_image_preview(PathBuf::from(path), name, cx);
+                self.open_image_preview(vec![(PathBuf::from(path), name)], 0, window, cx);
             }
             InlinePillKind::Skill { .. } => {}
         }
@@ -4354,101 +4392,6 @@ impl AgentSessionView {
         )
     }
 
-    fn render_image_preview_overlay(
-        &self,
-        tokens: ChatTokens,
-        typo: ChatTypography,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        let (path, name) = self.image_preview.as_ref()?;
-        Some(
-            div()
-                .id("agent-image-preview-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(ui::with_alpha(gpui::black(), 0.65))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(28.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _window, cx| {
-                        this.image_preview = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("agent-image-preview-card")
-                        .max_w(px(720.0))
-                        .max_h(px(540.0))
-                        .rounded(px(12.0))
-                        .bg(tokens.card_bg)
-                        .border_1()
-                        .border_color(tokens.border_card)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .border_b_1()
-                                .border_color(tokens.border_soft)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(typo.xs_size())
-                                        .text_color(tokens.text_strong)
-                                        .child(format!(
-                                            "{} · {name}",
-                                            t("agentSession", "imagePreviewTitle")
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id("close-image-preview")
-                                        .p(px(3.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(tokens.hover_bg))
-                                        .child(icon(ICON_CLOSE, 12.0, tokens.text_muted))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.image_preview = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p(px(12.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    img(path.clone())
-                                        .max_w(px(680.0))
-                                        .max_h(px(460.0))
-                                        .rounded(px(8.0))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
-                        ),
-                ),
-        )
-    }
-
     /// 拖入文件时的遮罩（orca `NativeChatDropOverlay`）：盖满面板、画布色 80%；居中一张卡（圆角 14、
     /// fg/30 虚线、卡片底、左右 32 上下 20、浮起阴影）：36px 圆底里 18px 回形针 + 粗体标题 + 灰色副标题。
     /// 不拦鼠标（拖放事件照常落到面板上）。
@@ -5439,6 +5382,7 @@ impl AgentSessionView {
 
 impl Render for AgentSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retry_pending_media(window, cx);
         if self.dirty_while_hidden
             || self.manager.session_revision(&self.id) != self.last_seen_revision
         {
@@ -5835,7 +5779,6 @@ impl Render for AgentSessionView {
             cx,
         );
         let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
-        let image_preview_overlay = self.render_image_preview_overlay(tokens, typo, cx);
         let drop_overlay = self.render_drop_overlay(tokens, typo);
         let find_bar = self.render_find_bar(tokens, typo, cx);
         let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, chat_busy, cx);
@@ -5990,7 +5933,8 @@ impl Render for AgentSessionView {
             .child(header)
             .children(find_bar)
             .children(pasted_preview_overlay)
-            .children(image_preview_overlay)
+            // 图片查看器整窗浮层（deferred，不受祖先裁剪）
+            .children(self.media_lightbox.clone())
             .children(rewind_here_overlay)
             .children(drop_overlay)
             .child(fit_observer)

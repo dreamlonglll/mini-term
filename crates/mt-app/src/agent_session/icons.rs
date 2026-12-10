@@ -1071,59 +1071,9 @@ pub(super) const ICON_GIT_FORK: &[Shape] = &[
     tool_lucide_path("M12 12v3"),
 ];
 
-/// Lucide `zoom-in`（图片查看器放大）。
-pub(super) const ICON_ZOOM_IN: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE,
-        Geom::Circle {
-            c: (u(7.333), u(7.333)),
-            r: u(5.333),
-        },
-    ),
-    tool_lucide_path("m21 21-4.3-4.3"),
-    tool_lucide_path("M11 8v6"),
-    tool_lucide_path("M8 11h6"),
-];
-
-/// Lucide `zoom-out`（图片查看器缩小）。
-pub(super) const ICON_ZOOM_OUT: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE,
-        Geom::Circle {
-            c: (u(7.333), u(7.333)),
-            r: u(5.333),
-        },
-    ),
-    tool_lucide_path("m21 21-4.3-4.3"),
-    tool_lucide_path("M8 11h6"),
-];
-
-/// Lucide `scan`（图片查看器「适应窗口」）。
-pub(super) const ICON_SCAN: &[Shape] = &[
-    tool_lucide_path("M3 7V5a2 2 0 0 1 2-2h2"),
-    tool_lucide_path("M17 3h2a2 2 0 0 1 2 2v2"),
-    tool_lucide_path("M21 17v2a2 2 0 0 1-2 2h-2"),
-    tool_lucide_path("M7 21H5a2 2 0 0 1-2-2v-2"),
-];
-
-/// Lucide `download`（图片另存为）。
-pub(super) const ICON_DOWNLOAD: &[Shape] = &[
-    tool_lucide_path("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"),
-    tool_lucide_path("m7 10 5 5 5-5"),
-    tool_lucide_path("M12 15V3"),
-];
-
 /// Lucide `external-link`（远程图片「在浏览器中打开」）。
 pub(super) const ICON_EXTERNAL_LINK: &[Shape] = &[
     tool_lucide_path("M15 3h6v6"),
     tool_lucide_path("M10 14 21 3"),
     tool_lucide_path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"),
-];
-
-/// Lucide `link`（远程图片卡「复制 URL」）。
-pub(super) const ICON_LINK: &[Shape] = &[
-    tool_lucide_path("M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"),
-    tool_lucide_path("M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"),
 ];
