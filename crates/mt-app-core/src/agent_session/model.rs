@@ -680,6 +680,11 @@ pub struct SubagentMeta {
     /// 子代理调了多少次工具（Claude `tool_use_result.totalToolUseCount`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_use_count: Option<u64>,
+    /// 后台子代理（Claude `run_in_background` / 任务帧 `is_backgrounded`）：调用本身立刻返回
+    /// 「Async agent launched」，真正的回答与耗时随之后的 `task_notification` 才到。回合收尾时
+    /// 不跟着结算（还在跑），等通知或进程退出。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 impl SubagentMeta {
@@ -735,6 +740,9 @@ impl ToolCallMeta {
         }
         if sub.tool_use_count.is_some() {
             self.subagent.tool_use_count = sub.tool_use_count;
+        }
+        if sub.background {
+            self.subagent.background = true;
         }
     }
 }

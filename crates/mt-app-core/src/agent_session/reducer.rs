@@ -199,7 +199,10 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
         "task" | "agent" | "subagent" | "collabagenttoolcall" | "invoke_subagent" => {
             ToolCategory::Subagent
         }
-        "todowrite" | "todo_write" | "update_plan" => ToolCategory::Todo,
+        // Claude Code 2.1.3xx 起用 TaskCreate / TaskUpdate 一条条维护任务清单，取代 TodoWrite
+        "todowrite" | "todo_write" | "update_plan" | "taskcreate" | "taskupdate" => {
+            ToolCategory::Todo
+        }
         _ => ToolCategory::Other,
     }
 }
@@ -661,18 +664,23 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             duration_ms,
         } => {
             let (turn, created) = ensure_active_turn(state);
-            let seq = turn.seq;
             if created {
+                let seq = turn.seq;
                 effects.persist_delta.mark_turn(seq);
             }
-            if let Some((idx, TimelineItem::ToolCall {
+            // 一般落在最后一个回合；后台子代理的收尾可能晚到几个回合之后，所以往前找
+            let found = state.turns.iter_mut().rev().find_map(|turn| {
+                let seq = turn.seq;
+                find_item_mut(turn, &item_id).map(|(idx, item)| (seq, idx, item))
+            });
+            if let Some((seq, idx, TimelineItem::ToolCall {
                 output_text: out,
                 file_diff: fd,
                 status: st,
                 exit_code: ec,
                 duration_ms: dur,
                 ..
-            })) = find_item_mut(turn, &item_id)
+            })) = found
             {
                 if let Some(text) = output_text {
                     if !text.is_empty() {
@@ -1055,6 +1063,9 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                             *finished = true;
                             effects.persist_delta.mark_item(seq, idx);
                         }
+                        // 后台子代理不随回合结算：它还在跑，回答与耗时随之后的任务通知到
+                        TimelineItem::ToolCall { status, meta, .. }
+                            if *status == ToolStatus::Running && meta.subagent.background => {}
                         TimelineItem::ToolCall { status, .. }
                             if matches!(*status, ToolStatus::Running | ToolStatus::WaitingApproval) =>
                         {
@@ -1170,6 +1181,19 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         } => {
             push_cancelled_interaction_records(state, None, &mut effects);
             state.rate_limit_banner = None;
+            // 进程没了，后台子代理也跟着没了：还挂着「运行中」的记「中断」（不管落在哪个回合）
+            for turn in state.turns.iter_mut() {
+                let seq = turn.seq;
+                for (idx, item) in turn.items.iter_mut().enumerate() {
+                    if let TimelineItem::ToolCall { status, meta, .. } = item
+                        && *status == ToolStatus::Running
+                        && meta.subagent.background
+                    {
+                        *status = ToolStatus::Interrupted;
+                        effects.persist_delta.mark_item(seq, idx);
+                    }
+                }
+            }
             if graceful {
                 // 空闲回收或宿主主动关闭 stdin：静默回到 Detached，不丢内容也不报红
                 if state.status != AgentRunStatus::Error {
@@ -2184,6 +2208,115 @@ mod tests {
             .expect("tool item")
     }
 
+    fn start_background_agent(st: &mut AgentThreadState, id: &str) {
+        reduce_event(
+            st,
+            DriverEvent::ToolStarted {
+                item_id: id.into(),
+                name: "Agent".into(),
+                summary: "Return function names".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(1000),
+                parent_tool_use_id: None,
+            },
+        );
+        reduce_event(
+            st,
+            DriverEvent::ToolMetaUpdated {
+                item_id: id.into(),
+                meta: ToolCallMeta {
+                    subagent: SubagentMeta {
+                        background: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        );
+        // 发起即返回：驱动把「Async agent launched」当成仍在运行
+        reduce_event(
+            st,
+            DriverEvent::ToolCompleted {
+                item_id: id.into(),
+                output_text: None,
+                file_diff: None,
+                status: ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+            },
+        );
+    }
+
+    /// 后台子代理：回合收尾不结算它；几个回合之后到的收尾（任务通知）照样并回原来那一行；
+    /// 进程退出时还没收尾的记「中断」。
+    #[test]
+    fn background_subagent_outlives_its_turn_and_settles_on_notification() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        start_turn(&mut st);
+        start_background_agent(&mut st, "bg-1");
+        start_tool(&mut st, "fg-1");
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        );
+        assert_eq!(tool_status(&st, "bg-1"), ToolStatus::Running);
+        assert_eq!(tool_status(&st, "fg-1"), ToolStatus::Completed);
+
+        // 用户又发了一轮；后台子代理的收尾落在之后
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "t2".into(),
+                user_submission: None,
+                now_ms: 3000,
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::ToolCompleted {
+                item_id: "bg-1".into(),
+                output_text: Some("add\nsub".into()),
+                file_diff: None,
+                status: ToolStatus::Completed,
+                exit_code: None,
+                duration_ms: Some(5447),
+            },
+        );
+        let first_turn_bg = st.turns[0].items.iter().find_map(|it| match it {
+            TimelineItem::ToolCall {
+                id,
+                output_text,
+                duration_ms,
+                status,
+                ..
+            } if id == "bg-1" => Some((output_text.clone(), *duration_ms, *status)),
+            _ => None,
+        });
+        assert_eq!(
+            first_turn_bg,
+            Some(("add\nsub".to_string(), Some(5447), ToolStatus::Completed))
+        );
+
+        // 另一个后台子代理没等到通知，进程就退了
+        start_background_agent(&mut st, "bg-2");
+        reduce_event(
+            &mut st,
+            DriverEvent::ProcessExited {
+                graceful: true,
+                exit_code: Some(0),
+                stderr_tail: None,
+            },
+        );
+        assert_eq!(tool_status(&st, "bg-2"), ToolStatus::Interrupted);
+        assert_eq!(tool_status(&st, "bg-1"), ToolStatus::Completed);
+    }
+
     /// Stop 收尾：还在跑的调用记「中断」，已被拒的保持「被拒」，二者不混。
     #[test]
     fn stop_marks_running_tools_interrupted_and_keeps_denied_ones() {
@@ -2397,6 +2530,8 @@ mod tests {
         assert_eq!(classify_tool_category("WebFetch"), ToolCategory::Web);
         assert_eq!(classify_tool_category("webSearch"), ToolCategory::Web);
         assert_eq!(classify_tool_category("TodoWrite"), ToolCategory::Todo);
+        assert_eq!(classify_tool_category("TaskCreate"), ToolCategory::Todo);
+        assert_eq!(classify_tool_category("TaskUpdate"), ToolCategory::Todo);
         assert!(!classify_tool_category("Edit").is_collapsible_readonly());
         assert_eq!(classify_tool_category("Write"), ToolCategory::Edit);
         assert_eq!(classify_tool_category("PowerShell"), ToolCategory::Shell);

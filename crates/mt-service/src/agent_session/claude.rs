@@ -9,7 +9,7 @@
 //! 4. **中断后优雅退码为 `1`**：`graceful_shutdown` 置位后关闭 `stdin`，`code = 0 | 1` 均视为正常收场；
 //! 5. **严禁使用 `--bare`**：否则会跳过 OAuth/Keychain 破坏订阅登录态；必须移除 `MINITERM_PTY_ID`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -476,8 +476,8 @@ impl ClaudeSessionProcess {
                 let sub = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
                 // 子代理任务帧（task_started / task_progress / task_notification）带实时用量，
                 // 按 tool_use_id 并到对应的 Task 调用上；帧本身照旧走下面的分支
-                if let Some((item_id, meta)) = claude_task_frame_meta(&msg) {
-                    let _ = tx.send(DriverEvent::ToolMetaUpdated { item_id, meta });
+                for ev in stream_state.on_task_frame(&msg) {
+                    let _ = tx.send(ev);
                 }
                 match sub {
                     "init" => {
@@ -700,28 +700,16 @@ impl ClaudeSessionProcess {
                         for b in blocks {
                             if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                                 if let Some(tid) = b.get("tool_use_id").and_then(Value::as_str) {
-                                    let is_err =
-                                        b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                                    let text = extract_tool_result_text(b.get("content"));
-                                    let exit_code = extract_claude_exit_code(b, &text, is_err);
-                                    let duration_ms = stream_state.finish_tool_duration(tid, now_ms);
                                     let interrupted =
                                         self.interrupt_requested.load(Ordering::SeqCst);
-                                    let _ = tx.send(DriverEvent::ToolCompleted {
-                                        item_id: tid.to_string(),
-                                        output_text: Some(text),
-                                        file_diff: None,
-                                        status: claude_tool_result_status(is_err, interrupted),
-                                        exit_code,
-                                        duration_ms,
-                                    });
-                                    if let Some(meta) =
-                                        stream_state.take_tool_result_meta(tid, b, tool_use_result)
-                                    {
-                                        let _ = tx.send(DriverEvent::ToolMetaUpdated {
-                                            item_id: tid.to_string(),
-                                            meta,
-                                        });
+                                    for ev in stream_state.on_tool_result(
+                                        tid,
+                                        b,
+                                        tool_use_result,
+                                        interrupted,
+                                        now_ms,
+                                    ) {
+                                        let _ = tx.send(ev);
                                     }
                                 }
                             } else if b.get("type").and_then(Value::as_str) == Some("text")
@@ -1020,6 +1008,11 @@ struct ClaudeStreamParser {
     last_main_assistant_uuid: Option<String>,
     /// 跨回合保留：主线模型的自动压缩窗口。
     autocompact: AutoCompactState,
+    /// 跨回合保留：已发起、还没收到 `task_notification` 的后台子代理（Task / Agent 调用 id）。
+    /// 调用本身立刻回「Async agent launched」，真正的回答、状态与耗时随通知才到。
+    background_agents: HashSet<String>,
+    /// 跨回合保留：`TaskCreate` / `TaskUpdate` 维护的任务清单（CLI 的清单是整个会话一份）。
+    tasks: ClaudeTaskList,
 }
 
 /// 主线模型的自动压缩窗口：按「进程 × 模型」解析一次（CLI 也只在启动时读 `modelSettings`），
@@ -1106,6 +1099,134 @@ impl ClaudeStreamParser {
     fn finish_tool_duration(&mut self, id: &str, now_ms: i64) -> Option<u64> {
         let start = self.tool_started_at.remove(id)?;
         now_ms.checked_sub(start).map(|d| d.max(0) as u64)
+    }
+
+    /// 任务清单的当前全量（`TaskCreate` / `TaskUpdate` 每变一次报一次）。
+    fn task_plan_event(&self) -> DriverEvent {
+        DriverEvent::PlanUpdated {
+            item_id: format!("claude-plan-{}", self.turn_seq),
+            steps: self.tasks.steps(),
+        }
+    }
+
+    /// 一个工具结果到了：把它化成要发的事件（结果、补报、任务清单、后台子代理）。
+    ///
+    /// 后台子代理（`run_in_background`）的调用立刻回「Async agent launched」，那只是发起回执：
+    /// 行保持运行中、不记 179ms 这类发起耗时，也不显示回执正文；真正的回答、状态与耗时随之后的
+    /// `task_notification` 并回这一行（见 [`Self::on_task_notification`]）。
+    fn on_tool_result(
+        &mut self,
+        tool_use_id: &str,
+        block: &Value,
+        tool_use_result: Option<&Value>,
+        interrupted: bool,
+        now_ms: i64,
+    ) -> Vec<DriverEvent> {
+        let mut out = Vec::new();
+        let is_err = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        let text = extract_tool_result_text(block.get("content"));
+        let duration_ms = self.finish_tool_duration(tool_use_id, now_ms);
+        let tool_name = self.tool_info.get(tool_use_id).map(|i| i.name.clone());
+        if tool_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("TaskCreate"))
+            && self
+                .tasks
+                .on_create_result(tool_use_id, is_err, &text, tool_use_result)
+        {
+            out.push(self.task_plan_event());
+        }
+        // `task_started(is_backgrounded)` 先到时已经记下了；回执正文 / `tool_use_result` 也认
+        let async_launch = !is_err
+            && tool_name.as_deref().is_some_and(is_claude_subagent_tool)
+            && (self.background_agents.contains(tool_use_id)
+                || is_claude_async_agent_launch(&text, tool_use_result));
+        if async_launch {
+            self.background_agents.insert(tool_use_id.to_string());
+            // 先标后台，回合收尾时这一行才不会被跟着结算
+            out.push(DriverEvent::ToolMetaUpdated {
+                item_id: tool_use_id.to_string(),
+                meta: ToolCallMeta {
+                    subagent: SubagentMeta {
+                        background: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            });
+            out.push(DriverEvent::ToolCompleted {
+                item_id: tool_use_id.to_string(),
+                output_text: None,
+                file_diff: None,
+                status: ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+            });
+        } else {
+            let exit_code = extract_claude_exit_code(block, &text, is_err);
+            out.push(DriverEvent::ToolCompleted {
+                item_id: tool_use_id.to_string(),
+                output_text: Some(text),
+                file_diff: None,
+                status: claude_tool_result_status(is_err, interrupted),
+                exit_code,
+                duration_ms,
+            });
+        }
+        if let Some(meta) = self.take_tool_result_meta(tool_use_id, block, tool_use_result) {
+            out.push(DriverEvent::ToolMetaUpdated {
+                item_id: tool_use_id.to_string(),
+                meta,
+            });
+        }
+        out
+    }
+
+    /// 子代理任务帧（`system` / `task_started|task_progress|task_notification|task_updated`）：
+    /// 实时用量按 `tool_use_id` 并到对应的 Task 调用上；`task_started(is_backgrounded)` 记下后台
+    /// 子代理，`task_notification` 把后台子代理的回答与耗时并回那一行。
+    fn on_task_frame(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        let mut out = Vec::new();
+        if let Some((item_id, meta)) = claude_task_frame_meta(msg) {
+            if meta.subagent.background {
+                self.background_agents.insert(item_id.clone());
+            }
+            out.push(DriverEvent::ToolMetaUpdated { item_id, meta });
+        }
+        if msg.get("subtype").and_then(Value::as_str) == Some("task_notification")
+            && let Some(done) = self.on_task_notification(msg)
+        {
+            out.push(done);
+        }
+        out
+    }
+
+    /// `system/task_notification`：后台子代理跑完（或失败 / 被停）。`summary` 就是它的最终回答，
+    /// `usage.duration_ms` 是整趟耗时，一并回到发起它的那一行。前台子代理的通知不归这里管
+    /// （它的回答随 tool_result 到）。
+    fn on_task_notification(&mut self, msg: &Value) -> Option<DriverEvent> {
+        let tool_use_id = non_blank_str(msg.get("tool_use_id"))?;
+        if !self.background_agents.remove(&tool_use_id) {
+            return None;
+        }
+        let status = match msg.get("status").and_then(Value::as_str) {
+            Some("failed" | "error") => ToolStatus::Failed,
+            Some("killed" | "stopped" | "cancelled" | "canceled" | "interrupted") => {
+                ToolStatus::Interrupted
+            }
+            _ => ToolStatus::Completed,
+        };
+        Some(DriverEvent::ToolCompleted {
+            item_id: tool_use_id,
+            output_text: non_blank_str(msg.get("summary")),
+            file_diff: None,
+            status,
+            exit_code: None,
+            duration_ms: msg
+                .get("usage")
+                .and_then(|u| u.get("duration_ms"))
+                .and_then(Value::as_u64),
+        })
     }
 
     fn reset_for_next_turn(&mut self) {
@@ -1311,6 +1432,19 @@ impl ClaudeStreamParser {
                                 item_id: format!("claude-plan-{}", self.turn_seq),
                                 steps,
                             });
+                        }
+                    }
+                    // 2.1.3xx 的 TaskCreate / TaskUpdate：一条条维护会话级任务清单，每变一次报全量
+                    if parent_tool_use_id.is_none() {
+                        let changed = if name.eq_ignore_ascii_case("TaskCreate") {
+                            self.tasks.on_create(&id, input)
+                        } else if name.eq_ignore_ascii_case("TaskUpdate") {
+                            self.tasks.on_update(input)
+                        } else {
+                            false
+                        };
+                        if changed {
+                            out.push(self.task_plan_event());
                         }
                     }
                     self.record_tool_info(&id, &name, Some(input));
@@ -1802,16 +1936,186 @@ fn parse_claude_todo_steps(input: &Value) -> Vec<PlanStep> {
             if label.is_empty() {
                 return None;
             }
-            let status = match item.get("status").and_then(Value::as_str) {
-                Some("completed" | "done") => PlanStepStatus::Completed,
-                Some("in_progress" | "inProgress" | "working") => PlanStepStatus::InProgress,
-                Some("cancelled" | "canceled") => PlanStepStatus::Cancelled,
-                Some("failed" | "error") => PlanStepStatus::Failed,
-                _ => PlanStepStatus::Pending,
-            };
+            let status = claude_plan_status(item.get("status").and_then(Value::as_str));
             Some(PlanStep { label, status })
         })
         .collect()
+}
+
+fn claude_plan_status(raw: Option<&str>) -> PlanStepStatus {
+    match raw {
+        Some("completed" | "done") => PlanStepStatus::Completed,
+        Some("in_progress" | "inProgress" | "working") => PlanStepStatus::InProgress,
+        Some("cancelled" | "canceled") => PlanStepStatus::Cancelled,
+        Some("failed" | "error") => PlanStepStatus::Failed,
+        _ => PlanStepStatus::Pending,
+    }
+}
+
+/// 任务号：CLI 给的是字符串（`"1"`），模型偶尔写成数字。
+fn claude_task_id(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => Some(s.trim().trim_start_matches('#').to_string()).filter(|s| !s.is_empty()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// `TaskCreate` / `TaskUpdate` 维护的任务清单。Claude Code 2.1.3xx 起不再提供 TodoWrite，改成
+/// 一次建 / 改一条、整个会话共用一份的任务清单；orca 只认 TodoWrite / `update_plan`，这里把
+/// 它折回同一个 `PlanUpdated` 出口（全量步骤），任务清单 dock 与时间线不必分辨来源。
+#[derive(Default)]
+struct ClaudeTaskList {
+    entries: Vec<ClaudeTaskEntry>,
+}
+
+struct ClaudeTaskEntry {
+    /// CLI 分配的任务号；`TaskCreate` 的结果回来之前为空。
+    id: Option<String>,
+    /// 发起创建的工具调用 id：结果据此回填任务号。
+    create_tool_id: Option<String>,
+    subject: String,
+    status: PlanStepStatus,
+}
+
+impl ClaudeTaskList {
+    fn steps(&self) -> Vec<PlanStep> {
+        self.entries
+            .iter()
+            .map(|e| PlanStep {
+                label: e.subject.clone(),
+                status: e.status,
+            })
+            .collect()
+    }
+
+    /// 模型发起 `TaskCreate`：先按调用参数挂上（`pending`），任务号等结果回填。清单变了返回 true。
+    fn on_create(&mut self, tool_id: &str, input: &Value) -> bool {
+        let Some(subject) = non_blank_str(input.get("subject"))
+            .or_else(|| non_blank_str(input.get("description")))
+            .map(|s| s.lines().next().unwrap_or("").trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self
+            .entries
+            .iter()
+            .any(|e| e.create_tool_id.as_deref() == Some(tool_id))
+        {
+            return false;
+        }
+        self.entries.push(ClaudeTaskEntry {
+            id: None,
+            create_tool_id: Some(tool_id.to_string()),
+            subject,
+            status: PlanStepStatus::Pending,
+        });
+        true
+    }
+
+    /// `TaskCreate` 的结果：成功则回填任务号（`tool_use_result.task.id`，或正文
+    /// `Task #N created successfully`）；失败则撤掉挂上的那条。清单变了返回 true。
+    fn on_create_result(
+        &mut self,
+        tool_id: &str,
+        is_err: bool,
+        text: &str,
+        tool_use_result: Option<&Value>,
+    ) -> bool {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.create_tool_id.as_deref() == Some(tool_id))
+        else {
+            return false;
+        };
+        if is_err {
+            self.entries.remove(pos);
+            return true;
+        }
+        let id = tool_use_result
+            .and_then(|r| {
+                claude_task_id(r.get("task").and_then(|t| t.get("id")))
+                    .or_else(|| claude_task_id(r.get("taskId")))
+            })
+            .or_else(|| {
+                let rest = text.trim_start().strip_prefix("Task #")?;
+                let (id, tail) = rest.split_once(char::is_whitespace)?;
+                tail.starts_with("created successfully")
+                    .then(|| id.to_string())
+                    .filter(|id| !id.is_empty())
+            });
+        let Some(id) = id else {
+            return false;
+        };
+        // 压缩后 CLI 的任务号计数可能从头来过：同号的旧条目让位给新建的这条
+        let stale = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(i, e)| *i != pos && e.id.as_deref() == Some(id.as_str()))
+            .map(|(i, _)| i);
+        let entry = &mut self.entries[pos];
+        entry.id = Some(id);
+        entry.create_tool_id = None;
+        if let Some(i) = stale {
+            self.entries.remove(i);
+            return true;
+        }
+        false
+    }
+
+    /// 模型发起 `TaskUpdate`：按任务号改状态 / 标题，`deleted` 摘掉。不认识的任务号带了标题就
+    /// 补一条（续接前建的任务），没带标题就不猜。清单变了返回 true。
+    fn on_update(&mut self, input: &Value) -> bool {
+        let Some(id) = claude_task_id(input.get("taskId")) else {
+            return false;
+        };
+        let status = input.get("status").and_then(Value::as_str);
+        let subject = non_blank_str(input.get("subject"));
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id.as_deref() == Some(id.as_str()));
+        if status == Some("deleted") {
+            return match pos {
+                Some(i) => {
+                    self.entries.remove(i);
+                    true
+                }
+                None => false,
+            };
+        }
+        let Some(i) = pos else {
+            let Some(subject) = subject else {
+                return false;
+            };
+            self.entries.push(ClaudeTaskEntry {
+                id: Some(id),
+                create_tool_id: None,
+                subject,
+                status: claude_plan_status(status),
+            });
+            return true;
+        };
+        let entry = &mut self.entries[i];
+        let mut changed = false;
+        if let Some(raw) = status {
+            let next = claude_plan_status(Some(raw));
+            if entry.status != next {
+                entry.status = next;
+                changed = true;
+            }
+        }
+        if let Some(subject) = subject
+            && entry.subject != subject
+        {
+            entry.subject = subject;
+            changed = true;
+        }
+        changed
+    }
 }
 
 fn extract_claude_exit_code(block: &Value, text: &str, is_err: bool) -> Option<i32> {
@@ -1921,6 +2225,15 @@ const MAX_WEB_RESULTS: usize = 5;
 
 fn is_claude_subagent_tool(name: &str) -> bool {
     name.eq_ignore_ascii_case("Task") || name.eq_ignore_ascii_case("Agent")
+}
+
+/// 子代理调用的结果只是后台发起回执：`tool_use_result { isAsync: true, status: "async_launched" }`，
+/// 正文 `Async agent launched successfully. …`（2.1.280 / 2.1.340 实测同口径）。
+fn is_claude_async_agent_launch(text: &str, tool_use_result: Option<&Value>) -> bool {
+    tool_use_result.is_some_and(|r| {
+        r.get("isAsync").and_then(Value::as_bool) == Some(true)
+            || r.get("status").and_then(Value::as_str) == Some("async_launched")
+    }) || text.trim_start().starts_with("Async agent launched")
 }
 
 fn non_blank_str(v: Option<&Value>) -> Option<String> {
@@ -2064,6 +2377,8 @@ fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
         total_tokens: usage.and_then(|u| u.get("total_tokens")).and_then(Value::as_u64),
         total_duration_ms: usage.and_then(|u| u.get("duration_ms")).and_then(Value::as_u64),
         tool_use_count: usage.and_then(|u| u.get("tool_uses")).and_then(Value::as_u64),
+        // 只有 task_started 带 `is_backgrounded`
+        background: msg.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
     };
     (!subagent.is_empty()).then(|| {
         (
@@ -2431,6 +2746,271 @@ mod tests {
             extract_claude_exit_code(&json!({ "exit_code": 127 }), "", true),
             Some(127)
         );
+    }
+
+    fn completed_events(events: &[DriverEvent]) -> Vec<(&str, ToolStatus, Option<&str>, Option<u64>)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                DriverEvent::ToolCompleted {
+                    item_id,
+                    output_text,
+                    status,
+                    duration_ms,
+                    ..
+                } => Some((item_id.as_str(), *status, output_text.as_deref(), *duration_ms)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 真实帧：orca `claude-subagent-permission-frames.json` 的 bg-allow 场景（Claude Code
+    /// 2.1.280 抓帧；2.1.340 的 E2E 回执正文与 `tool_use_result` 同口径）。
+    #[test]
+    fn 后台子代理_发起回执不结算_通知并回回答与耗时() {
+        let tid = "toolu_0113cofGsD2kJXoxmbapdZbE";
+        let mut parser = ClaudeStreamParser::default();
+        parser.on_assistant_blocks(
+            &[json!({
+                "type": "tool_use", "id": tid, "name": "Agent",
+                "input": {
+                    "description": "Touch probe file", "subagent_type": "general-purpose",
+                    "run_in_background": true, "prompt": "touch c9-probe-bg.txt"
+                },
+                "caller": { "type": "direct" }
+            })],
+            None,
+        );
+        let started = parser.on_task_frame(&json!({
+            "type": "system", "subtype": "task_started", "task_id": "abf3e75543ca0d2a2",
+            "tool_use_id": tid, "description": "Touch probe file",
+            "subagent_type": "general-purpose", "is_backgrounded": true, "spawn_depth": 1,
+            "task_type": "local_agent", "prompt": "touch c9-probe-bg.txt"
+        }));
+        assert!(started.iter().any(|e| matches!(
+            e,
+            DriverEvent::ToolMetaUpdated { item_id, meta } if item_id == tid && meta.subagent.background
+        )));
+
+        let receipt = json!({
+            "tool_use_id": tid, "type": "tool_result",
+            "content": [{ "type": "text", "text": "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\nagentId: abf3e75543ca0d2a2 (internal ID - do not mention to user. Use SendMessage with to: 'abf3e75543ca0d2a2', summary: '<5-10 word recap>' to continue this agent.)\nThe agent is working in the background. You will be notified automatically when it completes." }]
+        });
+        let tool_use_result = json!({
+            "isAsync": true, "status": "async_launched", "agentId": "abf3e75543ca0d2a2",
+            "description": "Touch probe file", "resolvedModel": "claude-opus-5-5[1m]",
+            "outputFile": "/private/tmp/tasks/abf3e75543ca0d2a2.output", "canReadOutputFile": true
+        });
+        let launched = parser.on_tool_result(tid, &receipt, Some(&tool_use_result), false, i64::MAX);
+        // 回执不进行、不记发起耗时，行保持运行中
+        assert_eq!(
+            completed_events(&launched),
+            vec![(tid, ToolStatus::Running, None, None)]
+        );
+        let bg_pos = launched
+            .iter()
+            .position(|e| matches!(e, DriverEvent::ToolMetaUpdated { meta, .. } if meta.subagent.background))
+            .expect("回执也标后台");
+        let done_pos = launched
+            .iter()
+            .position(|e| matches!(e, DriverEvent::ToolCompleted { .. }))
+            .unwrap();
+        assert!(bg_pos < done_pos, "先标后台，回合收尾才不会把它结算掉");
+
+        // 主线回合收尾后，子代理还在跑：进度帧只补用量
+        parser.reset_for_next_turn();
+        let progress = parser.on_task_frame(&json!({
+            "type": "system", "subtype": "task_progress", "task_id": "abf3e75543ca0d2a2",
+            "tool_use_id": tid, "description": "Running Create empty probe file",
+            "subagent_type": "general-purpose",
+            "usage": { "total_tokens": 13595, "tool_uses": 1, "duration_ms": 2339 },
+            "last_tool_name": "Bash"
+        }));
+        assert!(completed_events(&progress).is_empty());
+        // task_updated 只有 task_id，没有 tool_use_id：不归任何一行
+        assert!(parser
+            .on_task_frame(&json!({
+                "type": "system", "subtype": "task_updated", "task_id": "abf3e75543ca0d2a2",
+                "patch": { "status": "completed", "end_time": 1790237089606u64 }
+            }))
+            .is_empty());
+
+        let summary = "Created `c9-probe-bg.txt` in `/Users/user/orca-qa/c9/capture/work`.";
+        let notification = json!({
+            "type": "system", "subtype": "task_notification", "task_id": "abf3e75543ca0d2a2",
+            "tool_use_id": tid, "status": "completed",
+            "output_file": "/private/tmp/tasks/abf3e75543ca0d2a2.output",
+            "summary": summary,
+            "usage": { "total_tokens": 17106, "tool_uses": 1, "duration_ms": 10017 }
+        });
+        let finished = parser.on_task_frame(&notification);
+        assert_eq!(
+            completed_events(&finished),
+            vec![(tid, ToolStatus::Completed, Some(summary), Some(10017))]
+        );
+        assert!(finished.iter().any(|e| matches!(
+            e,
+            DriverEvent::ToolMetaUpdated { meta, .. }
+                if meta.subagent.total_tokens == Some(17106) && meta.subagent.total_duration_ms == Some(10017)
+        )));
+        // 同一条通知再来一次不重复结算
+        assert!(completed_events(&parser.on_task_frame(&notification)).is_empty());
+    }
+
+    #[test]
+    fn 后台子代理_没有任务帧也认回执_被停算中断_前台子代理照常结算() {
+        let mut parser = ClaudeStreamParser::default();
+        parser.on_assistant_blocks(
+            &[
+                json!({ "type": "tool_use", "id": "bg", "name": "Task",
+                        "input": { "description": "d", "prompt": "p", "run_in_background": true } }),
+                json!({ "type": "tool_use", "id": "fg", "name": "Agent",
+                        "input": { "description": "d", "prompt": "p" } }),
+            ],
+            None,
+        );
+        // 没有 task_started、一条消息里多个结果（顶层 tool_use_result 归属不定）：只看回执正文
+        let launched = parser.on_tool_result(
+            "bg",
+            &json!({ "tool_use_id": "bg", "type": "tool_result",
+                     "content": "Async agent launched successfully.\nagentId: a1" }),
+            None,
+            false,
+            0,
+        );
+        assert_eq!(completed_events(&launched), vec![("bg", ToolStatus::Running, None, None)]);
+        let report = "[Subagent hand-back] The subagent finished. The report follows:\n  all good\nagentId: a2";
+        let fg = parser.on_tool_result(
+            "fg",
+            &json!({ "tool_use_id": "fg", "type": "tool_result", "content": [{ "type": "text", "text": report }] }),
+            Some(&json!({ "status": "completed", "totalTokens": 900, "totalDurationMs": 4200, "totalToolUseCount": 2 })),
+            false,
+            0,
+        );
+        assert_eq!(completed_events(&fg)[0].1, ToolStatus::Completed);
+        assert_eq!(completed_events(&fg)[0].2, Some(report), "包装由时间线剥，驱动原样交");
+        // 前台子代理的通知不归这里结算
+        assert!(completed_events(&parser.on_task_frame(&json!({
+            "type": "system", "subtype": "task_notification", "tool_use_id": "fg",
+            "status": "completed", "summary": "x"
+        })))
+        .is_empty());
+        let killed = parser.on_task_frame(&json!({
+            "type": "system", "subtype": "task_notification", "tool_use_id": "bg",
+            "status": "killed", "usage": { "total_tokens": 10, "tool_uses": 0, "duration_ms": 800 }
+        }));
+        assert_eq!(
+            completed_events(&killed),
+            vec![("bg", ToolStatus::Interrupted, None, Some(800))]
+        );
+    }
+
+    fn last_plan(events: &[DriverEvent]) -> Option<(&str, Vec<(String, PlanStepStatus)>)> {
+        events.iter().rev().find_map(|e| match e {
+            DriverEvent::PlanUpdated { item_id, steps } => Some((
+                item_id.as_str(),
+                steps.iter().map(|s| (s.label.clone(), s.status)).collect(),
+            )),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn 任务清单_taskcreate_taskupdate_折成全量计划_todowrite_照旧() {
+        let mut parser = ClaudeStreamParser::default();
+        let create = |id: &str, subject: &str| {
+            json!({ "type": "tool_use", "id": id, "name": "TaskCreate",
+                    "input": { "subject": subject, "description": format!("do {subject}"),
+                               "activeForm": format!("Doing {subject}") } })
+        };
+        let events = parser.on_assistant_blocks(
+            &[create("tc1", "Step A"), create("tc2", "Step B"), create("tc3", "Step C")],
+            None,
+        );
+        let (_, steps) = last_plan(&events).expect("建一条报一次全量");
+        assert_eq!(steps.len(), 3);
+        assert!(steps.iter().all(|(_, s)| *s == PlanStepStatus::Pending));
+
+        // 任务号：顶层 tool_use_result.task.id，或正文 `Task #N created successfully`
+        let r1 = parser.on_tool_result(
+            "tc1",
+            &json!({ "tool_use_id": "tc1", "type": "tool_result",
+                     "content": "Task #1 created successfully: Step A" }),
+            Some(&json!({ "task": { "id": "1", "subject": "Step A" } })),
+            false,
+            0,
+        );
+        assert!(last_plan(&r1).is_none(), "回填任务号不改清单");
+        parser.on_tool_result(
+            "tc2",
+            &json!({ "tool_use_id": "tc2", "type": "tool_result",
+                     "content": [{ "type": "text", "text": "Task #2 created successfully: Step B" }] }),
+            None,
+            false,
+            0,
+        );
+        // 建失败：撤掉挂上的那条
+        let r3 = parser.on_tool_result(
+            "tc3",
+            &json!({ "tool_use_id": "tc3", "type": "tool_result", "is_error": true,
+                     "content": "<tool_use_error>InputValidationError</tool_use_error>" }),
+            None,
+            false,
+            0,
+        );
+        assert_eq!(last_plan(&r3).unwrap().1.len(), 2);
+
+        let update = |id: &str, input: Value| {
+            json!({ "type": "tool_use", "id": id, "name": "TaskUpdate", "input": input })
+        };
+        let ev = parser.on_assistant_blocks(
+            &[update("tu1", json!({ "taskId": "1", "status": "in_progress" }))],
+            None,
+        );
+        assert_eq!(
+            last_plan(&ev).unwrap().1,
+            vec![
+                ("Step A".to_string(), PlanStepStatus::InProgress),
+                ("Step B".to_string(), PlanStepStatus::Pending)
+            ]
+        );
+        // 跨回合：清单是会话级的，下一回合接着改
+        parser.reset_for_next_turn();
+        let ev = parser.on_assistant_blocks(
+            &[
+                update("tu2", json!({ "taskId": 1, "status": "completed" })),
+                update("tu3", json!({ "taskId": "2", "status": "deleted" })),
+            ],
+            None,
+        );
+        let (item_id, steps) = last_plan(&ev).unwrap();
+        assert_eq!(item_id, "claude-plan-1");
+        assert_eq!(steps, vec![("Step A".to_string(), PlanStepStatus::Completed)]);
+        // 状态没变、不认识又没标题的任务号、子代理的任务：都不报
+        let ev = parser.on_assistant_blocks(
+            &[
+                update("tu4", json!({ "taskId": "1", "status": "completed" })),
+                update("tu5", json!({ "taskId": "9", "status": "in_progress" })),
+            ],
+            None,
+        );
+        assert!(last_plan(&ev).is_none());
+        let ev = parser.on_assistant_blocks(&[create("sub-tc", "Sub step")], Some("toolu_parent"));
+        assert!(last_plan(&ev).is_none());
+        // 续接前建的任务：带标题的 TaskUpdate 补一条
+        let ev = parser.on_assistant_blocks(
+            &[update("tu6", json!({ "taskId": "7", "subject": "Earlier", "status": "in_progress" }))],
+            None,
+        );
+        assert_eq!(last_plan(&ev).unwrap().1.len(), 2);
+
+        // 旧版 TodoWrite 照旧整份替换
+        let ev = parser.on_assistant_blocks(
+            &[json!({ "type": "tool_use", "id": "todo", "name": "TodoWrite",
+                      "input": { "todos": [{ "content": "x", "status": "pending" }] } })],
+            None,
+        );
+        assert_eq!(last_plan(&ev).unwrap().1, vec![("x".to_string(), PlanStepStatus::Pending)]);
     }
 
     #[test]
