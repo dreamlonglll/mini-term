@@ -210,6 +210,37 @@ pub fn approval_record_detail(detail: &str) -> String {
     detail.to_string()
 }
 
+/// 审批记录里「你允许了 {tool}」的那个 tool（orca `approvalRecordTool`：provider 给了工具名就用工具名，
+/// 否则用审批卡的标题）。Codex 的 `commandExecution` / `fileChange` / `permissions` 是条目类型、
+/// agy 的 `run_command` 之类是内部工具名，都不是给人看的名字 —— orca 对 Codex 没有工具名、记录里
+/// 写的就是卡片标题「Run a command」，这里同样换成卡片标题的说法（去掉问号）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalRecordTool {
+    /// 工具自己的名字（Claude 的 `Bash` / `Edit`、MCP 工具等），原样显示。
+    Named(String),
+    /// 运行命令（Codex `commandExecution`、agy `run_command` …）。
+    Command,
+    /// 应用文件改动（Codex `fileChange`、agy `write_to_file` …）。
+    FileChanges,
+    /// 其它操作 / 额外权限（Codex `permissions`、空名）。
+    Action,
+}
+
+pub fn approval_record_tool(tool: &str) -> ApprovalRecordTool {
+    let name = tool.trim();
+    match name.to_ascii_lowercase().as_str() {
+        "" | "permissions" => ApprovalRecordTool::Action,
+        "commandexecution" | "execcommand" | "exec_command" | "run_command" | "runcommand" => {
+            ApprovalRecordTool::Command
+        }
+        "filechange" | "applypatch" | "apply_patch" | "write_to_file" | "write_file"
+        | "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
+            ApprovalRecordTool::FileChanges
+        }
+        _ => ApprovalRecordTool::Named(name.to_string()),
+    }
+}
+
 /// 拆分选项标签末尾的「(Recommended)」（大小写不敏感；兼容中文「（推荐）」），答案仍用完整标签。
 pub fn question_option_label(label: &str) -> (&str, bool) {
     let trimmed = label.trim_end();
@@ -585,6 +616,28 @@ mod tests {
         assert_eq!(quiet.text.as_deref(), Some("npm test"));
         assert_eq!(approval_record_detail(r#"{"command":"ls -la"}"#), "ls -la");
         assert_eq!(approval_record_detail("plain"), "plain");
+    }
+
+    /// 审批记录的工具名：Codex 条目类型 / agy 内部工具名换成卡片标题的说法，Claude 工具名原样。
+    #[test]
+    fn 审批记录工具名_内部名换成友好说法() {
+        assert_eq!(approval_record_tool("commandExecution"), ApprovalRecordTool::Command);
+        assert_eq!(approval_record_tool("run_command"), ApprovalRecordTool::Command);
+        assert_eq!(approval_record_tool("fileChange"), ApprovalRecordTool::FileChanges);
+        assert_eq!(
+            approval_record_tool("replace_file_content"),
+            ApprovalRecordTool::FileChanges
+        );
+        assert_eq!(approval_record_tool("permissions"), ApprovalRecordTool::Action);
+        assert_eq!(approval_record_tool("  "), ApprovalRecordTool::Action);
+        assert_eq!(
+            approval_record_tool("Bash"),
+            ApprovalRecordTool::Named("Bash".into())
+        );
+        assert_eq!(
+            approval_record_tool("mcp__github__create_issue"),
+            ApprovalRecordTool::Named("mcp__github__create_issue".into())
+        );
     }
 
     #[test]

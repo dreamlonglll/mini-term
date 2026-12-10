@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2520;
+pub const ZH_ENTRY_COUNT: usize = 2523;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2520;
+pub const EN_ENTRY_COUNT: usize = 2523;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -181,6 +181,9 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("promptRecordDenied", "你拒绝了 {tool}"),
     ("promptRecordShowLess", "收起"),
     ("promptRecordShowMore", "展开"),
+    ("promptRecordToolAction", "这项操作"),
+    ("promptRecordToolCommand", "运行命令"),
+    ("promptRecordToolFileChanges", "应用文件改动"),
     ("promptReviewPlan", "审阅拟定的计划"),
     ("promptRunCommand", "运行命令？"),
     ("promptStepOf", "{index} / {total}"),
@@ -545,6 +548,9 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("promptRecordDenied", "You denied {tool}"),
     ("promptRecordShowLess", "Show less"),
     ("promptRecordShowMore", "Show more"),
+    ("promptRecordToolAction", "this action"),
+    ("promptRecordToolCommand", "Run a command"),
+    ("promptRecordToolFileChanges", "Apply file changes"),
     ("promptReviewPlan", "Review proposed plan"),
     ("promptRunCommand", "Run a command?"),
     ("promptStepOf", "{index} of {total}"),

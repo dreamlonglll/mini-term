@@ -29,11 +29,11 @@ use gpui_component::spinner::Spinner;
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_app_core::agent_session::{
     AgentDriverKind, ApprovalDecision, ApprovalDetail, ApprovalOption, ApprovalOptionLook,
-    ApprovalRecordTone, ApprovalTitle, AskAdvance, AskConfirmAction, AskConfirmLabel,
+    ApprovalRecordTone, ApprovalRecordTool, ApprovalTitle, AskAdvance, AskConfirmAction, AskConfirmLabel,
     InteractionRecord, InteractionReply, InteractiveQuestion, PendingInteraction,
     PlanRecordOutcome, QUESTION_AUTO_ADVANCE_MS, QuestionForm, approval_detail_clamps,
     approval_footer_options, approval_options, approval_quiet_detail, approval_record_detail,
-    approval_title, ask_advance_or_submit, ask_confirm_action, ask_confirm_label,
+    approval_record_tool, approval_title, ask_advance_or_submit, ask_confirm_action, ask_confirm_label,
     ask_unanswered_required, question_option_label,
 };
 use mt_ui::tooltip::TooltipExt as _;
@@ -74,6 +74,11 @@ pub(super) struct InteractionCardState {
     pub question_input: Entity<TextareaState>,
     /// `is_secret` 题的遮蔽输入框。
     pub question_secret_input: Entity<InputState>,
+    /// 页脚回复框 / 手填框的占位字。组件库 Input 每帧把占位色投成全局主题的 `muted_foreground`
+    /// （暗色下对比度只有 2.5–2.9），没法按元素改；这几个框的组件占位一律清空，改由
+    /// [`placeholder_overlay`] 按 orca `placeholder:text-muted-foreground`（`tokens.text_muted`）画。
+    pub reason_placeholder: SharedString,
+    pub question_placeholder: SharedString,
     pub field_focused: bool,
     pub question_step: usize,
     /// 提问卡键盘焦点行（选项下标；`None` = 卡本身）。
@@ -90,21 +95,10 @@ pub(super) struct InteractionCardState {
 
 impl InteractionCardState {
     pub fn new(window: &mut Window, cx: &mut Context<AgentSessionView>) -> Self {
-        let reason_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 6)
-                .placeholder(tr!("agentSession", "approvalReasonPlaceholder", agent = "AI"))
-        });
-        let question_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 6)
-                .placeholder(t("agentSession", "promptAnswerPlaceholder"))
-        });
-        let question_secret_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(t("agentSession", "promptAnswerPlaceholder"))
-        });
+        // 占位字不交给组件画（见 `reason_placeholder` 字段注释）
+        let reason_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+        let question_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+        let question_secret_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let subscriptions = vec![
             cx.subscribe_in(
                 &reason_input,
@@ -150,6 +144,8 @@ impl InteractionCardState {
             reason_focused: false,
             question_input,
             question_secret_input,
+            reason_placeholder: tr!("agentSession", "approvalReasonPlaceholder", agent = "AI").into(),
+            question_placeholder: t("agentSession", "promptAnswerPlaceholder").into(),
             field_focused: false,
             question_step: 0,
             question_focus_row: None,
@@ -204,14 +200,14 @@ impl InteractionCardState {
 
         let plan = matches!(first, Some(PendingInteraction::PlanApproval { .. }));
         let agent = driver.label();
-        let placeholder = if plan {
+        self.reason_placeholder = if plan {
             tr!("agentSession", "promptDeclinePlanPlaceholder", agent = agent)
         } else {
             tr!("agentSession", "approvalReasonPlaceholder", agent = agent)
-        };
+        }
+        .into();
         self.reason_input.update(cx, |inp, cx| {
             inp.set_value(String::new(), window, cx);
-            inp.set_placeholder(placeholder, window, cx);
         });
         let first_question = match first {
             Some(PendingInteraction::UserQuestion { questions, .. }) => questions.first(),
@@ -248,7 +244,7 @@ impl InteractionCardState {
         window: &mut Window,
         cx: &mut Context<AgentSessionView>,
     ) {
-        let placeholder: SharedString = question
+        self.question_placeholder = question
             .and_then(|q| q.placeholder.clone())
             .filter(|p| !p.trim().is_empty())
             .map(SharedString::from)
@@ -258,11 +254,9 @@ impl InteractionCardState {
         let value = text.to_string();
         self.question_input.update(cx, |inp, cx| {
             inp.set_auto_grow(min_rows, max_rows, cx);
-            inp.set_placeholder(placeholder.clone(), window, cx);
             inp.set_value(value.clone(), window, cx);
         });
         self.question_secret_input.update(cx, |inp, cx| {
-            inp.set_placeholder(placeholder, window, cx);
             inp.set_value(value, window, cx);
         });
     }
@@ -302,6 +296,12 @@ impl InteractionCardState {
 /// 的 onKeyDown）永远收不到。`hotkeys::internal_bindings` 在这个 context（及卡内 Input）上
 /// 绑 `NoAction`，按键退回 `handle_approval_key`。
 pub const APPROVAL_CARD_CONTEXT: &str = "AgentApprovalCard";
+
+/// 提问卡**单行题**手填框外层的 key context（多行题不挂）。手填框是多行 Textarea，组件库 Input 的
+/// enter 会先插换行、`handle_question_key` 收不到；`hotkeys::internal_bindings` 在 `这个 > Input`
+/// 上把 enter / shift-enter 绑成 `NoAction`，按键退回卡片：单行题 Enter（含 Shift+Enter）就是确认
+/// （orca `NativeChatQuestionAnswerField` 单行档的 onKeyDown）。
+pub const QUESTION_LINE_CONTEXT: &str = "AgentQuestionLine";
 
 /// 交互卡用到的审批选项列表（按驱动与卡种）。
 fn options_for(pending: &PendingInteraction, driver: AgentDriverKind) -> Vec<ApprovalOption> {
@@ -1075,11 +1075,9 @@ impl AgentSessionView {
             };
             match key {
                 "enter" if plain && !q.multiline => {
-                    // 单行题：Enter 确认、Shift+Enter 也不换行
+                    // 单行题：Enter / Shift+Enter 都是确认、不换行（orca 单行手填框 `e.key === 'Enter'`）
                     cx.stop_propagation();
-                    if !ks.modifiers.shift {
-                        self.confirm_question(true, window, cx);
-                    }
+                    self.confirm_question(true, window, cx);
                 }
                 // 文字框里的 Esc 是编辑，不折叠卡片（orca `foldNativeChatQuestionOnEscape`）
                 "escape" => cx.stop_propagation(),
@@ -1200,8 +1198,10 @@ pub(super) enum PickVia {
 // ───────────────────────────── 渲染：待处理卡 ─────────────────────────────
 
 /// 渲染第一条待用户处理的交互卡（审批卡两档、提问卡、提问卡折叠 strip），挂在 dock 里顶替输入框。
-/// `scroll_body`：dock 分级收缩到「交互卡内滚」档（orca `data-dock-fit~=card`）时卡片可压矮、内部滚动
-/// （折叠 strip 本身就矮，不参与）。
+/// `scroll_body`：dock 分级收缩到「交互卡内滚」档（orca `data-dock-fit~=card`）时卡片可压矮：标题行与
+/// 页脚钉住，只有正文收缩并在卡内滚动，正文至少留两行（orca `data-native-chat-dock-floor-lines=2`；
+/// 再放不下就交给下一档）。dock 整体滚动的终档由调用方传 `false`（orca `dock-scrolls > * { shrink-0 }`）。
+/// 折叠 strip 本身就矮，不参与。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_pending_interaction(
     view: &AgentSessionView,
@@ -1228,19 +1228,24 @@ pub(super) fn render_pending_interaction(
         }
     };
     let card_focus = card_state.card_focus.clone();
+    // 竖排一路 `min_h(0)` + 可收缩传到卡片：卡片内部再把标题行与页脚钉住、只让正文收缩内滚
+    // （orca `approvalCardFrameClasses` 的 `min-h-0 shrink overflow-hidden` / `h-full max-h-full`）
     let frame = |bottom: f32, scrolls: bool, child: AnyElement| -> AnyElement {
         div()
             .when(!scrolls, |el| el.flex_none())
             .when(scrolls, |el| el.flex_shrink(1.0).min_h(px(0.0)))
             .w_full()
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
             .px(px(24.0))
             .pt(px(8.0))
             .pb(px(bottom))
             .child(
                 apply_max_w(div().w_full())
-                    .when(scrolls, |el| el.min_h(px(0.0)).flex().flex_col())
+                    .flex()
+                    .flex_col()
+                    .when(scrolls, |el| el.flex_shrink(1.0).min_h(px(0.0)))
                     .child(child),
             )
             .into_any_element()
@@ -1301,12 +1306,22 @@ pub(super) fn render_pending_interaction(
             view,
             request_id,
             questions,
+            scroll_body,
             tokens,
             typo,
             &text_style,
             cx,
         ),
-        other => render_approval_card(view, other, driver, tokens, typo, &text_style, cx),
+        other => render_approval_card(
+            view,
+            other,
+            driver,
+            scroll_body,
+            tokens,
+            typo,
+            &text_style,
+            cx,
+        ),
     };
     let is_question = matches!(first, PendingInteraction::UserQuestion { .. });
     let root = div()
@@ -1315,9 +1330,9 @@ pub(super) fn render_pending_interaction(
         .when(!is_question, |el| el.key_context(APPROVAL_CARD_CONTEXT))
         .track_focus(&card_focus)
         .w_full()
-        .when(scroll_body, |el| {
-            el.flex_shrink(1.0).min_h(px(0.0)).overflow_y_scroll()
-        })
+        .flex()
+        .flex_col()
+        .when(scroll_body, |el| el.flex_shrink(1.0).min_h(px(0.0)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _window, cx| {
@@ -1405,17 +1420,17 @@ fn option_button(
             tokens.border_card,
         )
     };
-    let ring = if focused { tokens.accent } else { border };
-    div()
-        .id(id)
-        .flex_none()
+    // 键盘焦点环（orca `focus-visible:ring-2 ring-ring`）：按钮外圈 2px 的 ring 色（fg 44%）。默认项
+    // 「允许」本身是实心 primary 底，环若跟它同色（旧写法 `tokens.accent`）就看不见；画在按钮外面、
+    // 用负外边距抵掉，布局与没获焦时一样
+    let inner = div()
         .flex()
         .items_center()
         .justify_center()
         .gap(px(6.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(ring)
+        .border_color(border)
         .bg(bg)
         .text_color(fg)
         .when(quiet, |el| {
@@ -1451,7 +1466,19 @@ fn option_button(
                     .opacity(0.7)
                     .child("↵"),
             )
+        });
+    div()
+        .id(id)
+        .flex_none()
+        .m(px(-2.0))
+        .rounded(px(8.0))
+        .border_2()
+        .border_color(if focused {
+            tokens.ring
+        } else {
+            gpui::transparent_black()
         })
+        .child(inner)
 }
 
 fn approval_option_label(option: ApprovalOption) -> SharedString {
@@ -1501,10 +1528,37 @@ fn labelled_line(
 
 /// 审批卡（工具审批 quiet 档 / 计划审批完整档）。
 #[allow(clippy::too_many_arguments)]
+/// 输入框占位字叠层：叠在 `appearance(false)`、Medium 尺寸的组件库输入框上，位置照组件自己
+/// 画占位的地方（多行：编辑区内边距上 8 / 左 10；单行：左 10、竖直居中），字号 `text_sm`、
+/// 行高 1.25rem 同组件。颜色按 orca `placeholder:text-muted-foreground`。不挂任何监听、不注册
+/// 命中区，点击与光标照常落到下面的输入框。
+fn placeholder_overlay(text: SharedString, multiline: bool, color: Hsla) -> gpui::Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .when(multiline, |el| el.pt(px(8.0)))
+        .when(!multiline, |el| el.bottom_0().flex().items_center())
+        .px(px(10.0))
+        .text_sm()
+        .line_height(gpui::rems(1.25))
+        .text_color(color)
+        .child(div().w_full().truncate().child(text))
+}
+
+/// 交互卡正文在 dock 收缩时至少留几行的高（orca `data-native-chat-dock-floor-lines`）：按卡片
+/// 正文字号的 1.6 倍行高估，正文本来就更短时只留它自己的行数，免得压出空白。
+fn card_body_floor_px(typo: ChatTypography, lines: usize) -> f32 {
+    (typo.ui_px * 1.6 * lines.clamp(1, 2) as f32).ceil()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_approval_card(
     view: &AgentSessionView,
     pending: &PendingInteraction,
     driver: AgentDriverKind,
+    scrolls: bool,
     tokens: ChatTokens,
     typo: ChatTypography,
     text_style: &TextViewStyle,
@@ -1613,12 +1667,16 @@ fn render_approval_card(
         .when(quiet, |el| el.gap(px(6.0)).pl(px(20.0)).text_color(tokens.text_subtle))
         .when(!quiet, |el| el.gap(px(8.0)).text_color(tokens.text_muted));
     let mut has_content = false;
+    // 正文估计有几行：只用来定 dock 收缩时的保底高（最多两行）
+    let mut content_lines = 0usize;
     if let Some(desc) = quiet_detail.description.clone() {
         has_content = true;
+        content_lines += desc.lines().count().max(1);
         content = content.child(div().w_full().whitespace_normal().child(desc));
     }
     if let Some(reason) = decision_reason.clone() {
         has_content = true;
+        content_lines += 1;
         content = content.child(labelled_line(
             t("agentSession", "approvalReason").into(),
             div().child(reason).into_any_element(),
@@ -1627,6 +1685,7 @@ fn render_approval_card(
     }
     if let Some(path) = blocked_path.clone() {
         has_content = true;
+        content_lines += 1;
         content = content.child(labelled_line(
             t("agentSession", "approvalNeedsAccess").into(),
             ui::mono(div()).child(path).into_any_element(),
@@ -1641,12 +1700,11 @@ fn render_approval_card(
         && !plan_markdown.trim().is_empty()
     {
         has_content = true;
+        content_lines += 2;
+        // 最高 288px 的滚动交给外层正文区（整块正文一起滚，不再套一层滚动）
         content = content.child(
             div()
-                .id("approval-plan-body")
                 .w_full()
-                .max_h(px(288.0))
-                .overflow_y_scroll()
                 .text_color(tokens.text_body)
                 .child(
                     TextView::markdown(
@@ -1659,6 +1717,7 @@ fn render_approval_card(
         );
     } else if let Some(text) = detail_text.clone() {
         has_content = true;
+        content_lines += text.lines().count().max(1);
         content = content.child(
             ui::mono(div())
                 .id("approval-detail-text")
@@ -1668,17 +1727,21 @@ fn render_approval_card(
                 .text_color(tokens.code_fg)
                 .whitespace_normal()
                 .when(!details_open, |el| el.line_clamp(3))
-                .when(details_open, |el| el.max_h(px(288.0)).overflow_y_scroll())
                 .child(text),
         );
     }
 
     // ── Details 切换（quiet 卡正文被截时）
+    let pad_x = if quiet { 10.0 } else { 16.0 };
+    let gap = if quiet { 6.0 } else { 8.0 };
     let details_toggle = (quiet && clamps).then(|| {
         div()
+            .flex_none()
             .w_full()
             .flex()
-            .pl(px(20.0))
+            .mt(px(gap))
+            .pl(px(pad_x + 20.0))
+            .pr(px(pad_x))
             .child(
                 div()
                     .id("approval-details-toggle")
@@ -1798,6 +1861,8 @@ fn render_approval_card(
         );
     }
     let footer = div()
+        .debug_selector(|| "agent-card-footer".into())
+        .flex_none()
         .w_full()
         .flex()
         .flex_wrap()
@@ -1819,31 +1884,63 @@ fn render_approval_card(
                 .py(px(if quiet { 2.0 } else { 6.0 }))
                 .text_size(px(typo.ui_px))
                 .text_color(tokens.text_strong)
-                .child(Textarea::new(&state.reason_input).appearance(false)),
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(Textarea::new(&state.reason_input).appearance(false))
+                        .when(reason_text.is_empty(), |el| {
+                            el.child(placeholder_overlay(
+                                state.reason_placeholder.clone(),
+                                true,
+                                tokens.text_muted,
+                            ))
+                        }),
+                ),
         )
         .child(buttons);
 
-    let body = div()
+    // 标题行与页脚钉住，只有正文区收缩、内滚（orca 正文 `max-h-72 min-h-0 shrink overflow-auto`，
+    // dock 收缩时至少留两行）
+    let header = div()
+        .debug_selector(|| "agent-card-header".into())
+        .flex_none()
         .w_full()
-        .flex()
-        .flex_col()
-        .when(quiet, |el| el.gap(px(6.0)).px(px(10.0)).pt(px(6.0)).pb(px(6.0)))
-        .when(!quiet, |el| el.gap(px(8.0)).px(px(16.0)).pt(px(12.0)).pb(px(8.0)))
-        .child(header)
-        .when(has_content, |el| el.child(content))
-        .children(details_toggle);
+        .px(px(pad_x))
+        .pt(px(if quiet { 6.0 } else { 12.0 }))
+        .child(header);
+    let content = has_content.then(|| {
+        div()
+            .id("approval-content")
+            .debug_selector(|| "agent-card-body".into())
+            .w_full()
+            .mt(px(gap))
+            .px(px(pad_x))
+            .max_h(px(288.0))
+            .overflow_y_scroll()
+            .when(scrolls, |el| {
+                el.flex_shrink(1.0)
+                    .min_h(px(card_body_floor_px(typo, content_lines)))
+            })
+            .when(!scrolls, |el| el.flex_none())
+            .child(content)
+    });
 
     div()
         .w_full()
         .flex()
         .flex_col()
         .overflow_hidden()
+        .when(scrolls, |el| el.flex_shrink(1.0).min_h(px(0.0)))
         .rounded(px(8.0))
         .border_1()
         .border_color(tokens.border_card)
         .bg(tokens.card_bg)
         .when(!quiet, |el| el.shadow_xs())
-        .child(body)
+        .child(header)
+        .children(content)
+        .children(details_toggle)
+        .child(div().flex_none().h(px(gap)))
         .child(footer)
         .into_any_element()
 }
@@ -1886,6 +1983,7 @@ fn render_question_card(
     view: &AgentSessionView,
     request_id: &str,
     questions: &[InteractiveQuestion],
+    scrolls: bool,
     tokens: ChatTokens,
     typo: ChatTypography,
     text_style: &TextViewStyle,
@@ -1920,8 +2018,10 @@ fn render_question_card(
     let enter_hint = current_answered && !is_submitting && !q.multi_select && !q.multiline;
     let show_ring = state.focus_visible && !state.yielded_to_draft;
 
-    // ── 头部色带
+    // ── 头部色带（dock 收缩时钉住，只有选项 / 手填区内滚）
     let header = div()
+        .debug_selector(|| "agent-card-header".into())
+        .flex_none()
         .w_full()
         .flex()
         .flex_wrap()
@@ -1939,7 +2039,11 @@ fn render_question_card(
                 .mt(px(3.0))
                 .child(icon(ICON_MESSAGE_QUESTION, 14.0, tokens.accent)),
         )
-        .child(div().flex_1().min_w(px(160.0)).child(question_text_element(
+        // 钉住的标题行不能被超长问题撑满：dock 收缩时问题文字最多四行、在自己的框里滚
+        // （orca `.native-chat-question-card-question` 的 `overflow-y-auto`）
+        .child(div().id("question-text-box").flex_1().min_w(px(160.0)).when(scrolls, |el| {
+            el.max_h(px((typo.ui_px * 1.6 * 4.0).ceil())).overflow_y_scroll()
+        }).child(question_text_element(
             format!("question-text-{request_id}-{step}"),
             &q.question,
             tokens,
@@ -2166,17 +2270,35 @@ fn render_question_card(
     // ── 手填框（驱动允许 / 无选项时）
     let typed_chosen = form.typed_answer_chosen(step);
     let field_el = q.shows_answer_field().then(|| {
-        let input: AnyElement = if q.is_secret {
-            Input::new(&state.question_secret_input)
-                .appearance(false)
-                .into_any_element()
+        let (input, field_empty): (AnyElement, bool) = if q.is_secret {
+            (
+                Input::new(&state.question_secret_input)
+                    .appearance(false)
+                    .into_any_element(),
+                state.question_secret_input.read(cx).value().is_empty(),
+            )
         } else {
-            Textarea::new(&state.question_input)
-                .appearance(false)
-                .into_any_element()
+            (
+                Textarea::new(&state.question_input)
+                    .appearance(false)
+                    .into_any_element(),
+                state.question_input.read(cx).value().is_empty(),
+            )
         };
+        let input = div()
+            .relative()
+            .w_full()
+            .child(input)
+            .when(field_empty, |el| {
+                el.child(placeholder_overlay(
+                    state.question_placeholder.clone(),
+                    !q.is_secret,
+                    tokens.text_muted,
+                ))
+            });
         div()
             .id("question-answer-field")
+            .when(!q.multiline, |el| el.key_context(QUESTION_LINE_CONTEXT))
             .mx(px(14.0))
             .mt(px(8.0))
             .flex()
@@ -2244,6 +2366,8 @@ fn render_question_card(
     let confirm_disabled = is_submitting || confirm_blocked;
     let text_13 = px(typo.ui_px * 13.0 / 14.0);
     let footer = div()
+        .debug_selector(|| "agent-card-footer".into())
+        .flex_none()
         .w_full()
         .flex()
         .items_center()
@@ -2337,12 +2461,25 @@ fn render_question_card(
                 }),
         );
 
+    // dock 收缩时正文保底：有选项留住第一个选项瓦片（orca `data-native-chat-dock-floor-first-item`），
+    // 只有手填框时留两行
+    let body_floor = if q.options.is_empty() {
+        card_body_floor_px(typo, 2)
+    } else {
+        (10.0 + 16.0 + (typo.ui_px * 1.6).max(22.0)).ceil()
+    };
     // 换题时卡体按 180ms 淡入（orca 换题高度动画的近似，见模块注释）
     let generation = state.step_generation;
     let body = div()
+        .id("question-card-body")
+        .debug_selector(|| "agent-card-body".into())
         .w_full()
         .flex()
         .flex_col()
+        .when(scrolls, |el| {
+            el.flex_shrink(1.0).min_h(px(body_floor)).overflow_y_scroll()
+        })
+        .when(!scrolls, |el| el.flex_none())
         .children(options_el)
         .children(field_el)
         .with_animation(
@@ -2363,6 +2500,7 @@ fn render_question_card(
         .flex()
         .flex_col()
         .overflow_hidden()
+        .when(scrolls, |el| el.flex_shrink(1.0).min_h(px(0.0)))
         .rounded(px(12.0))
         .border_1()
         .border_color(tokens.question_card_border)
@@ -2437,21 +2575,74 @@ pub(super) fn render_interaction_record(
                 PlanRecordOutcome::Cancelled => String::new(),
             };
             let cancelled = *outcome == PlanRecordOutcome::Cancelled;
+            let plan_body = plan.trim();
+            // 计划是 Markdown：按 Markdown 渲染（orca 回执是 `line-clamp-3` 的纯文本，会把 `#` / `-`
+            // 这些源码原样露出来）。收起时只露三行左右，长计划给「展开 / 收起」
+            let long_plan = plan_body.lines().filter(|l| !l.trim().is_empty()).count() > 3
+                || plan_body.chars().count() > 240;
+            let plan_el = (!plan_body.is_empty()).then(|| {
+                let mut style = text_style.clone();
+                style.heading_base_font_size = px(typo.xs_px);
+                style.paragraph_gap = gpui::rems(0.4);
+                let style = style.heading_font_size(|level, base| {
+                    if level <= 2 { base * 1.08 } else { base }
+                });
+                let toggle_key = key.clone();
+                let view = view.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .when(long_plan && !open, |el| {
+                                el.max_h(px((typo.xs_px * 1.6 * 3.0).ceil())).overflow_hidden()
+                            })
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!("{key}-plan")),
+                                    SharedString::from(plan_body.to_string()),
+                                )
+                                .style(style)
+                                .selectable(true),
+                            ),
+                    )
+                    .when(long_plan, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("{key}-plan-toggle")))
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(tokens.text_body))
+                                .child(if open {
+                                    t("agentSession", "promptRecordShowLess")
+                                } else {
+                                    t("agentSession", "promptRecordShowMore")
+                                })
+                                .child(icon(
+                                    if open { ICON_CHEVRON_UP } else { ICON_CHEVRON_DOWN },
+                                    12.0,
+                                    tokens.text_muted,
+                                ))
+                                .on_click(move |_, _window, cx| {
+                                    view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
+                                }),
+                        )
+                    })
+            });
             receipt_frame(typo, tokens)
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .child(t("agentSession", "promptReviewPlan")),
                 )
-                .when(!plan.trim().is_empty(), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .line_clamp(3)
-                            .whitespace_normal()
-                            .child(plan.trim().to_string()),
-                    )
-                })
+                .children(plan_el)
                 .when(!answer.is_empty(), |el| {
                     el.child(div().w_full().line_clamp(3).child(answer))
                 })
@@ -2585,10 +2776,14 @@ fn render_approval_record(
     let reason = reason.map(str::to_string).filter(|r| !r.trim().is_empty());
     let opens = detail.is_some() || reason.is_some();
     let toggle_key = key.to_string();
-    let tool_label = if tool.trim().is_empty() {
-        "tool".to_string()
-    } else {
-        tool.to_string()
+    // Codex / agy 的审批只带内部类名（`commandExecution` / `run_command` …）：换成说人话的名字
+    let tool_label = match approval_record_tool(tool) {
+        ApprovalRecordTool::Named(name) => name,
+        ApprovalRecordTool::Command => t("agentSession", "promptRecordToolCommand").to_string(),
+        ApprovalRecordTool::FileChanges => {
+            t("agentSession", "promptRecordToolFileChanges").to_string()
+        }
+        ApprovalRecordTool::Action => t("agentSession", "promptRecordToolAction").to_string(),
     };
     let chip = div()
         .flex_none()
@@ -3183,5 +3378,105 @@ mod tests {
         hcx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+    }
+
+    /// 12-10 B3 E2E：矮窗口下计划审批卡 / 提问卡高度没封顶。dock 收缩到「交互卡内滚」档后，
+    /// 标题行与页脚钉在窗口里，只有正文收缩内滚，正文至少留两行。
+    #[gpui::test]
+    fn b3_矮窗口下交互卡钉住标题与页脚_正文卡内滚(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        let window_h = 340.0;
+        vcx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(window_h)));
+        // 分级收缩一帧升一档：多画几帧让它停在放得下的那一档
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                vcx.update(|window, cx| {
+                    view.update(cx, |v, cx| v.refresh_rows_now(cx));
+                    let _ = window.draw(cx);
+                });
+                vcx.run_until_parked();
+            }
+        };
+        let check = |vcx: &mut gpui::VisualTestContext, what: &str| {
+            let level = view.read_with(vcx, |v, _| v.dock_fit.level());
+            assert!(level.card_scrolls(), "{what}：dock 收缩到了交互卡内滚档（实际 {level:?}）");
+            let header = vcx.debug_bounds("agent-card-header").expect("标题行画出来了");
+            let body = vcx.debug_bounds("agent-card-body").expect("正文画出来了");
+            let footer = vcx.debug_bounds("agent-card-footer").expect("页脚画出来了");
+            assert!(header.top().as_f32() >= -0.5, "{what}：标题行没被顶出窗口 {header:?}");
+            assert!(
+                footer.bottom().as_f32() <= window_h + 0.5,
+                "{what}：页脚钉在窗口里 {footer:?}"
+            );
+            assert!(body.top() >= header.bottom() && footer.top() >= body.bottom(), "{what}：正文夹在中间");
+            assert!(body.size.height.as_f32() >= 30.0, "{what}：正文至少两行 {body:?}");
+        };
+
+        let plan: String = (1..=60).map(|i| format!("{i}. step number {i}\n")).collect();
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "plan".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::PlanApproval {
+                    request_id: "p1".into(),
+                    tool_use_id: None,
+                    plan_markdown: format!("# Plan\n\n{plan}"),
+                    restore_mode: None,
+                }),
+            ],
+        );
+        settle(vcx);
+        check(vcx, "计划审批卡");
+
+        let options: Vec<(String, Option<&str>)> =
+            (1..=10).map(|i| (format!("Option {i}"), None)).collect();
+        let options: Vec<(&str, Option<&str>)> =
+            options.iter().map(|(l, p)| (l.as_str(), *p)).collect();
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::InteractionResolved {
+                    request_id: "p1".into(),
+                    denied: false,
+                    summary_text: None,
+                    record: None,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::UserQuestion {
+                    request_id: "q1".into(),
+                    tool_use_id: None,
+                    questions: vec![question("pick", &options)],
+                }),
+            ],
+        );
+        settle(vcx);
+        check(vcx, "提问卡");
     }
 }

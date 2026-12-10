@@ -380,8 +380,11 @@ use mt_i18n::{
 /// 合并后原样叠加。B3 自身：`agentSession` 工具运行句式、行动词、任务清单变化、子代理组与中断后继续 +102、
 /// 旧 Work Log / PlanCard / 子代理卡文案 −13；交互卡 `prompt*` +42、旧审批 / 提问卡文案 −13；回合 diff 行与汇总卡
 /// +6 −1，设置页「显示回合改动汇总」`settings.appearance.chatShowTurnDiffs{,Desc}` +2（净 +125）。
+///
+/// 2520 → 2523：B3 隐藏桌面 E2E 修复，审批记录里 Codex / agy 的内部工具名换成说人话的名字
+/// （`agentSession.promptRecordTool{Command,FileChanges,Action}`，+3）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2520;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2523;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

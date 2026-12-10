@@ -83,7 +83,7 @@ mod tool_words;
 
 pub use composer::COMPOSER_CONTEXT;
 pub(crate) use icons::ICON_SPARKLE;
-pub use interaction::APPROVAL_CARD_CONTEXT;
+pub use interaction::{APPROVAL_CARD_CONTEXT, QUESTION_LINE_CONTEXT};
 pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
 
 actions!(
@@ -4623,7 +4623,8 @@ impl Render for AgentSessionView {
             self,
             &state.pending_interactions,
             &self.question_drafts,
-            fit_level.card_scrolls(),
+            // 终档 dock 整体滚动，各部件按自然高排（orca `dock-scrolls > * { shrink-0 }`）
+            fit_level.card_scrolls() && !fit_level.dock_scrolls(),
             tokens,
             typo,
             cx,

@@ -2003,6 +2003,24 @@ fn internal_bindings() -> Vec<KeyBinding> {
             Some(approval_card_input.as_str()),
         ));
     }
+    // 理由框里的 Enter 是发送（orca `NativeChatApprovalReplyFooter`：Enter 发送、Shift+Enter 换行）：
+    // 同深度压掉组件库 Input 自带的 enter → 插换行，按键退回 `handle_approval_key` 发「拒绝并发送指示」
+    // （计划审批卡是「发送并继续规划」）。Shift+Enter 不压，照旧换行。
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(approval_card_input.as_str()),
+    ));
+    // 提问卡单行题的手填框（orca `NativeChatQuestionAnswerField` 单行档）：Enter / Shift+Enter 都是
+    // 确认、不换行。多行题不挂这个 context，Enter 照旧换行。
+    let question_line_input = format!("{} > Input", crate::agent_session::QUESTION_LINE_CONTEXT);
+    for keystroke in ["enter", "shift-enter"] {
+        bindings.push(KeyBinding::new(
+            keystroke,
+            NoAction,
+            Some(question_line_input.as_str()),
+        ));
+    }
 
     bindings
 }
@@ -2624,6 +2642,42 @@ mod tests {
             Some(&InputIndentStub.name())
         );
         assert_eq!(hits(&keymap, "tab", &contexts(&["Root", WORKSPACE])).len(), 1);
+    }
+
+    // 组件库 Input 自带 enter / shift-enter → `Enter { shift }`（多行框插换行）的替身
+    gpui::actions!(input_stub, [InputEnterStub, InputShiftEnterStub]);
+
+    /// 审批卡理由框里 Enter 匹配不出 action（按键落到卡片的 `handle_approval_key` 发送），Shift+Enter
+    /// 照旧是 Input 的换行；提问卡单行题的手填框 Enter / Shift+Enter 都落到卡片（确认），多行题照旧换行。
+    #[test]
+    fn 审批卡理由框与单行手填框的_enter_压得过换行() {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new("enter", InputEnterStub, Some("Input")),
+            KeyBinding::new("shift-enter", InputShiftEnterStub, Some("Input")),
+        ]);
+        keymap.add_bindings(table_bindings(Platform::Other));
+        keymap.add_bindings(internal_bindings());
+        let card = crate::agent_session::APPROVAL_CARD_CONTEXT;
+        let in_reason = contexts(&["Root", WORKSPACE, card, "Input"]);
+        assert!(hits(&keymap, "enter", &in_reason).is_empty());
+        assert_eq!(
+            hits(&keymap, "shift-enter", &in_reason).first(),
+            Some(&InputShiftEnterStub.name())
+        );
+        let line = crate::agent_session::QUESTION_LINE_CONTEXT;
+        let in_line = contexts(&["Root", WORKSPACE, line, "Input"]);
+        for keystroke in ["enter", "shift-enter"] {
+            assert!(
+                hits(&keymap, keystroke, &in_line).is_empty(),
+                "{keystroke} 在单行手填框里不该匹配到 action"
+            );
+        }
+        // 反面:多行题(不挂单行 context)与卡片之外的输入框照旧换行
+        let plain = contexts(&["Root", WORKSPACE, "Input"]);
+        assert_eq!(
+            hits(&keymap, "enter", &plain).first(),
+            Some(&InputEnterStub.name())
+        );
     }
 
     /// Git diff 吸附栏(`git_diff::dock`):单文件 diff 形态里 Esc 先清行勾选、没有勾选才落到
