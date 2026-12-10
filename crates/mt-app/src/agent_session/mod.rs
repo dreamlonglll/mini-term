@@ -81,6 +81,8 @@ mod code_block;
 mod composer;
 mod context_ring;
 mod diff_view;
+#[cfg(test)]
+mod e2e_fix_tests;
 mod icons;
 mod interaction;
 mod message_rows;
@@ -186,6 +188,14 @@ pub(super) enum CompletionKind {
     File,
     Command,
     Skill,
+}
+
+/// 输入框要截下来的导航键（见 `handle_composer_nav_key`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComposerNavKey {
+    Up,
+    Down,
+    Tab,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +327,9 @@ pub struct AgentSessionView {
     /// 单独按住 Ctrl/Cmd 已满 150ms（主圆钮改形，orca `useNativeChatSteerChordPreview`）。
     pub(super) steer_chord_held: bool,
     steer_chord_task: Option<Task<()>>,
+    /// 鼠标停在哪一条排队行上（按稳定 id 记）：编辑 / 删除钮只在这一行渲染。不用
+    /// `group_hover` 切 display —— 显隐在 paint 阶段才翻转，新显示的元素没 prepaint，gpui abort。
+    pub(super) hovered_queued_row: Option<u64>,
     /// 上一帧控件行的分档（「…」弹层开着时沿用，成员不变）。
     pub(super) last_toolbar_fit: RefCell<ToolbarFit>,
     context_ring_hovered: bool,
@@ -601,6 +614,7 @@ impl AgentSessionView {
             mode_highlight: 0,
             steer_chord_held: false,
             steer_chord_task: None,
+            hovered_queued_row: None,
             last_toolbar_fit: RefCell::new(ToolbarFit::default()),
             context_ring_hovered: false,
             context_popover_hovered: false,
@@ -2789,73 +2803,99 @@ impl AgentSessionView {
             return;
         }
 
-        // 补全浮层打开时，支持 ↑ / ↓ / Tab 快速选择
-        if let Some(popup) = self.completion.as_mut() {
-            if !popup.items.is_empty() {
-                let len = popup.items.len();
-                match ks.key.as_str() {
-                    "up" => {
-                        popup.selected = if popup.selected == 0 {
-                            len - 1
-                        } else {
-                            popup.selected - 1
-                        };
-                        self.scroll_completion_to_selected();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "down" => {
-                        popup.selected = (popup.selected + 1) % len;
-                        self.scroll_completion_to_selected();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "tab" => {
-                        // Tab 只补全（命令不派发，orca `use-native-chat-composer-keydown`）
-                        let idx = popup.selected;
-                        cx.stop_propagation();
-                        self.apply_completion_with(idx, false, window, cx);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            return;
-        }
-
-        // 补全关闭且无修饰键时：↑ / ↓ 历史消息取回（§5.6）
+        let nav = match ks.key.as_str() {
+            "up" => Some(ComposerNavKey::Up),
+            "down" => Some(ComposerNavKey::Down),
+            "tab" => Some(ComposerNavKey::Tab),
+            _ => None,
+        };
         let no_mods = !ks.modifiers.control
             && !ks.modifiers.alt
             && !ks.modifiers.platform
             && !ks.modifiers.shift;
-        // 有附件时不进历史浏览（取回会把附件晾在一边，orca 同样禁用）
-        if no_mods && ks.key.as_str() == "up" && self.attachments.is_empty() {
-            let (cur_text, on_first_line) = {
-                let inp = self.composer_input.read(cx);
-                (inp.value().to_string(), inp.cursor_position().line == 0)
-            };
-            if let Some(st) = self.snapshot(cx)
-                && let Some(hist) = self
-                    .history_cursor
-                    .navigate_up(&st.turns, &cur_text, on_first_line)
-            {
-                self.show_recalled_history(hist, window, cx);
-                cx.stop_propagation();
+        if let Some(nav) = nav
+            && self.handle_composer_nav_key(nav, no_mods, window, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    /// 输入框里的 ↑ / ↓ / Tab：补全菜单打开时移动选中项 / 补全（不论修饰键）；菜单关着时无修饰键的
+    /// ↑ / ↓ 浏览历史（§5.6）。返回是否用掉了这个键（用掉了就别再交给输入框移光标 / 缩进）。
+    ///
+    /// 真机上这三个键先被 Textarea 自己的 `MoveUp` / `MoveDown` / `IndentInline` 绑定接走、
+    /// 冒泡阶段的 `on_key_down` 收不到，所以输入卡在捕获阶段拦这三个动作再调到这里
+    /// （`composer.rs` 的 `input_region`）；`handle_composer_key_down` 也走这里，单测口径不变。
+    pub(super) fn handle_composer_nav_key(
+        &mut self,
+        key: ComposerNavKey,
+        no_mods: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 补全浮层打开时，支持 ↑ / ↓ / Tab 快速选择；菜单开着时不进历史浏览
+        if let Some(popup) = self.completion.as_mut() {
+            if popup.items.is_empty() {
+                return false;
             }
-        } else if no_mods && ks.key.as_str() == "down" && self.history_cursor.is_active() {
-            let on_last_line = {
-                let inp = self.composer_input.read(cx);
-                let last_line = inp.value().matches('\n').count();
-                inp.cursor_position().line as usize >= last_line
-            };
-            if let Some(st) = self.snapshot(cx)
-                && let Some(hist) = self.history_cursor.navigate_down(&st.turns, on_last_line)
-            {
-                self.show_recalled_history(hist, window, cx);
-                cx.stop_propagation();
+            let len = popup.items.len();
+            match key {
+                ComposerNavKey::Up => {
+                    popup.selected = if popup.selected == 0 {
+                        len - 1
+                    } else {
+                        popup.selected - 1
+                    };
+                }
+                ComposerNavKey::Down => popup.selected = (popup.selected + 1) % len,
+                ComposerNavKey::Tab => {
+                    // Tab 只补全（命令不派发，orca `use-native-chat-composer-keydown`）
+                    let idx = popup.selected;
+                    self.apply_completion_with(idx, false, window, cx);
+                    return true;
+                }
             }
+            self.scroll_completion_to_selected();
+            cx.notify();
+            return true;
+        }
+
+        // 补全关闭且无修饰键时：↑ / ↓ 历史消息取回（§5.6）
+        if !no_mods {
+            return false;
+        }
+        match key {
+            // 有附件时不进历史浏览（取回会把附件晾在一边，orca 同样禁用）
+            ComposerNavKey::Up if self.attachments.is_empty() => {
+                let (cur_text, on_first_line) = {
+                    let inp = self.composer_input.read(cx);
+                    (inp.value().to_string(), inp.cursor_position().line == 0)
+                };
+                if let Some(st) = self.snapshot(cx)
+                    && let Some(hist) = self
+                        .history_cursor
+                        .navigate_up(&st.turns, &cur_text, on_first_line)
+                {
+                    self.show_recalled_history(hist, window, cx);
+                    return true;
+                }
+                false
+            }
+            ComposerNavKey::Down if self.history_cursor.is_active() => {
+                let on_last_line = {
+                    let inp = self.composer_input.read(cx);
+                    let last_line = inp.value().matches('\n').count();
+                    inp.cursor_position().line as usize >= last_line
+                };
+                if let Some(st) = self.snapshot(cx)
+                    && let Some(hist) = self.history_cursor.navigate_down(&st.turns, on_last_line)
+                {
+                    self.show_recalled_history(hist, window, cx);
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
     }
 

@@ -21,7 +21,7 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::attachment::{Attachment, AttachmentMedia, AttachmentStatus};
 use gpui_component::input::{
-    Enter, Escape, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea,
+    Enter, Escape, IndentInline, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea,
 };
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerNoticeKind,
@@ -48,7 +48,7 @@ use super::icons::{
     ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
-use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup};
+use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup, ComposerNavKey};
 
 pub const COMPOSER_CONTEXT: &str = "AgentSessionComposer";
 /// 排队卡里原地编辑那一行的键位上下文（Enter 保存、Esc 取消）。
@@ -401,6 +401,18 @@ pub(super) fn render_composer(
                 cx.stop_propagation();
             }
         }))
+        // ↑ / ↓ / Tab 在 Textarea 里绑着 `MoveUp` / `MoveDown` / `IndentInline`，动作处理完按键就不再
+        // 冒泡，下面的 `on_key_down` 收不到 —— 补全菜单与历史浏览要在捕获阶段先截（同模型弹层）。
+        // 只认主输入框有焦点：排队编辑框、弹层里的搜索框也在这棵子树下，它们的方向键归它们自己
+        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+            composer_nav_action(this, ComposerNavKey::Up, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+            composer_nav_action(this, ComposerNavKey::Down, window, cx);
+        }))
+        .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+            composer_nav_action(this, ComposerNavKey::Tab, window, cx);
+        }))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             this.handle_composer_key_down(event, window, cx);
         }))
@@ -680,6 +692,71 @@ fn render_permission_button(
         .into_any_element()
 }
 
+/// 输入卡捕获阶段截下的 `MoveUp` / `MoveDown` / `IndentInline`：主输入框有焦点、补全菜单或
+/// 历史浏览用掉了这个键时停止传播（输入框就不再移光标 / 插缩进），否则原样放行。
+fn composer_nav_action(
+    this: &mut AgentSessionView,
+    key: ComposerNavKey,
+    window: &mut Window,
+    cx: &mut Context<AgentSessionView>,
+) {
+    if !this
+        .composer_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window)
+    {
+        return;
+    }
+    // 动作不经 `on_key_down`：「按了别的键就还原 Ctrl 改形」在这里补上
+    this.cancel_steer_chord(cx);
+    if this.handle_composer_nav_key(key, true, window, cx) {
+        cx.stop_propagation();
+    }
+}
+
+/// 两枚同尺寸图标叠放，组悬停时从 `rest` 换成 `hovered`（orca `group-hover:hidden` /
+/// `hidden group-hover:block`）。
+///
+/// 只切 visibility，**不能在 `group_hover` 里切 display**：gpui 在 prepaint 阶段还拿不到组的
+/// hitbox（组 hitbox 在 paint 时才登记），按「没悬停」把 `display: none` 的子树整枝跳过 prepaint；
+/// paint 时组已悬停、改按 flex 去画这棵没 prepaint 过的子树，gpui-fast 直接 abort
+/// 「must call prepaint before paint」（B4 E2E P0）。visibility / opacity 只在 paint 时生效，
+/// 子树每帧都照常 prepaint。`e2e_fix_tests` 里有扫源码的守门测试。
+fn hover_swap_icons(
+    group: impl Into<SharedString>,
+    size: f32,
+    rest: impl IntoElement,
+    hovered: impl IntoElement,
+) -> gpui::Div {
+    let group = group.into();
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .group_hover(group.clone(), |s| s.invisible())
+                .child(rest),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .invisible()
+                .group_hover(group, |s| s.visible())
+                .child(hovered),
+        )
+}
+
 /// Plan 芯片（orca `NativeChatComposerPlanChip`：secondary xs、PencilRuler 悬停换成 X、
 /// 「Exit plan mode」；点击只退出 Plan，权限档保持原值）。
 fn render_plan_chip(
@@ -690,6 +767,7 @@ fn render_plan_chip(
 ) -> AnyElement {
     div()
         .id("agent-plan-mode-chip")
+        .debug_selector(|| "agent-plan-mode-chip".into())
         .group("agent-plan-chip")
         .h(px(24.0))
         .flex_none()
@@ -704,18 +782,12 @@ fn render_plan_chip(
         .cursor_pointer()
         .hover(move |s| s.bg(tokens.hover_bg))
         .tip(t("agentSession", "exitPlanMode"))
-        .child(
-            div()
-                .flex()
-                .group_hover("agent-plan-chip", |s| s.hidden())
-                .child(icon(ICON_PENCIL_RULER, 12.0, tokens.text_body)),
-        )
-        .child(
-            div()
-                .hidden()
-                .group_hover("agent-plan-chip", |s| s.flex())
-                .child(icon(ICON_X, 12.0, tokens.text_body)),
-        )
+        .child(hover_swap_icons(
+            "agent-plan-chip",
+            12.0,
+            icon(ICON_PENCIL_RULER, 12.0, tokens.text_body),
+            icon(ICON_X, 12.0, tokens.text_body),
+        ))
         .when(!compact, |el| el.child(t("agentSession", "modePlan")))
         .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
             if ev.click_count() > 1 {
@@ -1253,6 +1325,7 @@ fn render_queued_card(
                     qidx,
                     session.clone(),
                     qidx == 0 && head_highlight,
+                    view.hovered_queued_row == Some(sub.id),
                     tokens,
                     typo,
                     cx,
@@ -1334,6 +1407,7 @@ fn render_queued_row(
     qidx: usize,
     session: SharedString,
     highlighted: bool,
+    hovered: bool,
     tokens: ChatTokens,
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
@@ -1380,6 +1454,7 @@ fn render_queued_row(
     let row_session = payload.session.clone();
     div()
         .id(SharedString::from(format!("agent-queued-row-{qid}")))
+        .debug_selector(move || format!("agent-queued-row-{qidx}"))
         .group(group.clone())
         .h(px(32.0))
         .flex_none()
@@ -1391,6 +1466,19 @@ fn render_queued_row(
         .border_color(gpui::transparent_black())
         .when(highlighted, |row| row.bg(tokens.hover_bg))
         .hover(move |s| s.bg(tokens.hover_bg))
+        .on_hover(cx.listener(move |this, h: &bool, _window, cx| {
+            let next = if *h {
+                Some(qid)
+            } else if this.hovered_queued_row == Some(qid) {
+                None
+            } else {
+                return;
+            };
+            if this.hovered_queued_row != next {
+                this.hovered_queued_row = next;
+                cx.notify();
+            }
+        }))
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -1430,18 +1518,12 @@ fn render_queued_row(
                         cx,
                     )
                 })
-                .child(
-                    div()
-                        .flex()
-                        .group_hover(group.clone(), |s| s.hidden())
-                        .child(icon(ICON_LIST_END, 14.0, tokens.text_muted)),
-                )
-                .child(
-                    div()
-                        .hidden()
-                        .group_hover(group.clone(), |s| s.flex())
-                        .child(icon(ICON_GRIP_VERTICAL, 14.0, tokens.text_muted)),
-                ),
+                .child(hover_swap_icons(
+                    group.clone(),
+                    14.0,
+                    icon(ICON_LIST_END, 14.0, tokens.text_muted),
+                    icon(ICON_GRIP_VERTICAL, 14.0, tokens.text_muted),
+                )),
         )
         .child(
             div()
@@ -1466,12 +1548,13 @@ fn render_queued_row(
                     .child(images.to_string()),
             )
         })
-        // 编辑 / 删除：行悬停才出现
-        .child(
+        // 编辑 / 删除：行悬停才出现、平时不占地方（orca 不给它们留位）。按 `on_hover` 记下的
+        // 行按条件渲染，不在 `group_hover` 里切 display（见 `hover_swap_icons`）
+        .when(hovered, |row| {
+            row.child(
             div()
                 .flex_none()
-                .hidden()
-                .group_hover(group, |s| s.flex())
+                .flex()
                 .items_center()
                 .gap(px(2.0))
                 .child(queue_icon_btn(
@@ -1492,7 +1575,8 @@ fn render_queued_row(
                         this.remove_queued(qid, window, cx);
                     }),
                 )),
-        )
+            )
+        })
         // 「立即发送」三态：Steer / Interrupt & send / Send
         .child(
             queue_icon_btn(
