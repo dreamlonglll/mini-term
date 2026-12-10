@@ -10,7 +10,7 @@
 //! 5. **严禁使用 `--bare`**：否则会跳过 OAuth/Keychain 破坏订阅登录态；必须移除 `MINITERM_PTY_ID`。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
+use super::claude_autocompact::{normalize_model, resolve_autocompact_window};
 use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
 
 const CTRL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -118,9 +119,11 @@ impl ClaudeSessionProcess {
         let mut child = transport.child;
         let reader_proc = Arc::clone(&proc_arc);
         let event_tx = tx.clone();
+        let parser_cwd = cwd.to_path_buf();
         tokio::spawn(async move {
             let mut line_buf = Vec::with_capacity(8192);
             let mut stream_state = ClaudeStreamParser::default();
+            stream_state.autocompact.cwd = Some(parser_cwd);
 
             loop {
                 match read_jsonl_line(&mut reader, &mut line_buf).await {
@@ -441,6 +444,9 @@ impl ClaudeSessionProcess {
                             .and_then(Value::as_str)
                             .map(String::from);
                         let model = msg.get("model").and_then(Value::as_str).map(String::from);
+                        if let Some(m) = model.as_deref() {
+                            stream_state.autocompact.observe_model(m);
+                        }
                         let mode = msg
                             .get("permissionMode")
                             .and_then(Value::as_str)
@@ -612,6 +618,15 @@ impl ClaudeSessionProcess {
                 {
                     stream_state.last_main_assistant_uuid = Some(uuid.to_string());
                 }
+                // 主线 assistant 的 `message.model` 跟得上运行中 `set_model` 切换的模型
+                if parent_id.is_none()
+                    && let Some(m) = msg
+                        .get("message")
+                        .and_then(|m| m.get("model"))
+                        .and_then(Value::as_str)
+                {
+                    stream_state.autocompact.observe_model(m);
+                }
                 if let Some(usage) = msg.get("message").and_then(|m| m.get("usage")) {
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
@@ -632,7 +647,7 @@ impl ClaudeSessionProcess {
                             turn_cost_usd: None,
                             total_cost_usd: None,
                             context_used_tokens: (ctx_used > 0).then_some(ctx_used),
-                            context_window_tokens: None,
+                            context_window_tokens: stream_state.autocompact.effective(),
                         });
                     }
                 }
@@ -734,6 +749,12 @@ impl ClaudeSessionProcess {
                             .filter(|&w| w > 0)
                             .max()
                     });
+                // 上下文环的分母是用户设的自动压缩窗口（封顶到模型窗口），没设才是模型窗口
+                if model_context_window.is_some() {
+                    stream_state.autocompact.model_window = model_context_window;
+                }
+                let context_window_tokens =
+                    stream_state.autocompact.effective().or(model_context_window);
 
                 if let Some(usage) = msg.get("usage") {
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
@@ -754,9 +775,9 @@ impl ClaudeSessionProcess {
                         turn_cost_usd: cost_usd,
                         total_cost_usd: cost_usd,
                         context_used_tokens: (ctx_used > 0).then_some(ctx_used),
-                        context_window_tokens: model_context_window,
+                        context_window_tokens,
                     });
-                } else if model_context_window.is_some() || cost_usd.is_some() {
+                } else if context_window_tokens.is_some() || cost_usd.is_some() {
                     let _ = tx.send(DriverEvent::UsageUpdated {
                         input_tokens: None,
                         output_tokens: None,
@@ -764,7 +785,7 @@ impl ClaudeSessionProcess {
                         turn_cost_usd: cost_usd,
                         total_cost_usd: cost_usd,
                         context_used_tokens: None,
-                        context_window_tokens: model_context_window,
+                        context_window_tokens,
                     });
                 }
 
@@ -818,6 +839,39 @@ struct ClaudeStreamParser {
     saw_user_interrupt: bool,
     /// 本回合最后一条主线（非子代理）assistant transcript 条目的 `uuid`。
     last_main_assistant_uuid: Option<String>,
+    /// 跨回合保留：主线模型的自动压缩窗口。
+    autocompact: AutoCompactState,
+}
+
+/// 主线模型的自动压缩窗口：按「进程 × 模型」解析一次（CLI 也只在启动时读 `modelSettings`），
+/// 再用 CLI 上报的模型窗口封顶。`cwd` 为空（单测直接构造解析器）时不读任何设置文件。
+#[derive(Default)]
+struct AutoCompactState {
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    window: Option<u64>,
+    model_window: Option<u64>,
+}
+
+impl AutoCompactState {
+    fn observe_model(&mut self, raw: &str) {
+        let Some(cwd) = self.cwd.as_deref() else {
+            return;
+        };
+        let model = normalize_model(raw);
+        // `<synthetic>` 是 CLI 自己合成的消息（API 报错 / 中断），不代表换了模型
+        if model.is_empty() || model.starts_with('<') || self.model.as_deref() == Some(&model) {
+            return;
+        }
+        self.window = resolve_autocompact_window(cwd, &model);
+        self.model = Some(model);
+        self.model_window = None;
+    }
+
+    fn effective(&self) -> Option<u64> {
+        let window = self.window?;
+        Some(self.model_window.map_or(window, |mw| window.min(mw)))
+    }
 }
 
 impl ClaudeStreamParser {

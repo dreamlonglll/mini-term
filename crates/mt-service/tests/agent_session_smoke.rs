@@ -655,6 +655,14 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
 fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
     let dir = make_temp_dir("claude-smoke");
     let claude_bin = write_node_mock_bin(&dir, "mock-claude", MOCK_CLAUDE_JS);
+    // 项目级 local 设置压过本机 ~/.claude/settings.json：上下文环分母取它的自动压缩窗口
+    // （150k，低于 mock 上报的 200k 模型窗口，不被封顶），也让断言不随跑测试的机器变
+    fs::create_dir_all(dir.join(".claude")).unwrap();
+    fs::write(
+        dir.join(".claude").join("settings.local.json"),
+        r#"{ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 150000 } } }"#,
+    )
+    .unwrap();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -770,7 +778,7 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
 
         assert_eq!(snap.cli_session_id.as_deref(), Some("claude-sess-77"));
         assert_eq!(snap.usage.context_used_tokens, Some(23000));
-        assert_eq!(snap.usage.context_window_tokens, Some(200000));
+        assert_eq!(snap.usage.context_window_tokens, Some(150000));
         assert_eq!(snap.display_model_label().as_deref(), Some("Opus"));
         assert_eq!(snap.available_efforts.len(), 5);
         assert_eq!(snap.available_commands[0].name, "commit");

@@ -5,6 +5,7 @@
 
 pub mod agy;
 pub mod claude;
+mod claude_autocompact;
 pub mod codex;
 pub mod manager;
 pub mod store;
