@@ -217,7 +217,9 @@ fn 切语言后_gui_会话页签名按新语言重拼(cx: &mut gpui::TestAppCont
 /// 偶发没滚过去）。根因：回到实时要 `reset` 列表，各行都没测；跳过去之后的第一次跟随判定在排版
 /// 之前，离底距离算出来是 0，当场接回跟随，下一帧又贴回底部。
 #[gpui::test]
-fn 查找从历史窗口_shift_enter_跳回实时_命中滚进视野(cx: &mut gpui::TestAppContext) {
+fn 查找从历史窗口_shift_enter_跳回实时_命中滚进视野(
+    cx: &mut gpui::TestAppContext,
+) {
     const MID: usize = 85;
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);

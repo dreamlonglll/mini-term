@@ -171,7 +171,9 @@ impl RemoteNotifyForm {
             (&self.tg_chat, "remoteNotify.telegram.chatPlaceholder"),
             (&self.hook_body, "remoteNotify.webhook.bodyPlaceholder"),
         ] {
-            input.update(cx, |s, cx| s.set_placeholder(t("settings", key), window, cx));
+            input.update(cx, |s, cx| {
+                s.set_placeholder(t("settings", key), window, cx)
+            });
         }
     }
 

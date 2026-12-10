@@ -1022,7 +1022,12 @@ mod tests {
             v.cached_rows
                 .iter()
                 .rev()
-                .find(|r| matches!(r, super::super::timeline::TimelineRow::AssistantMessage { .. }))
+                .find(|r| {
+                    matches!(
+                        r,
+                        super::super::timeline::TimelineRow::AssistantMessage { .. }
+                    )
+                })
                 .map(|r| mt_app_core::agent_session::KeyedRow::row_key(r).to_string())
                 .unwrap()
         });

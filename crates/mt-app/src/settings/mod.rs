@@ -948,7 +948,9 @@ impl SettingsView {
             (&self.editor_command, "editor.newEditorCommandPlaceholder"),
         ];
         for (input, key) in placeholders {
-            input.update(cx, |s, cx| s.set_placeholder(t("settings", key), window, cx));
+            input.update(cx, |s, cx| {
+                s.set_placeholder(t("settings", key), window, cx)
+            });
         }
         self.remote.relocalize(window, cx);
         cx.notify();
