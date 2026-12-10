@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
-    ForkOrigin, PendingRewind, PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, ToolStatus,
-    TurnDiffRef, TurnStatus, apply_thread_extras, encode_thread_extras, estimate_turn_visual_rows,
+    ForkOrigin, MessageAttachment, PendingRewind, PermissionMode, PersistDelta, RailOutlineEntry,
+    ThreadUsageSummary, TimelineItem, ToolStatus, TurnDiffRef, TurnStatus, apply_thread_extras,
+    assistant_reply_prose, encode_thread_extras, estimate_turn_visual_rows, rail_message_preview,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -601,6 +602,76 @@ impl AgentSessionDb {
     ) -> Result<TurnsPage> {
         let conn = self.conn.lock();
         load_turns_page_conn(&conn, thread_id, before_seq, row_budget)
+    }
+
+    /// 已加载窗口之前（`seq < before_seq`）各回合的用户消息大纲（rail 覆盖整个会话，R5#3）：
+    /// 每条带该回合最后一条主线回复的预览。只解码用户消息与助手正文两类条目。
+    pub fn user_message_outline(
+        &self,
+        thread_id: &AgentSessionId,
+        before_seq: u64,
+    ) -> Result<Vec<RailOutlineEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT i.turn_seq, t.started_at_ms, i.item_json
+             FROM agent_items i
+             JOIN agent_turns t ON t.thread_id = i.thread_id AND t.seq = i.turn_seq
+             WHERE i.thread_id = ?1 AND i.turn_seq < ?2
+               AND (i.item_json LIKE '%\"kind\":\"userMessage\"%'
+                    OR i.item_json LIKE '%\"kind\":\"assistantText\"%')
+             ORDER BY i.turn_seq ASC, i.item_idx ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id.as_str(), before_seq as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out: Vec<RailOutlineEntry> = Vec::new();
+        // 本回合的用户消息在 out 里的起点：回复预览填给它们
+        let mut turn_start = 0usize;
+        let mut current_seq: Option<u64> = None;
+        for (seq, started_at, raw) in rows {
+            let seq = seq.max(0) as u64;
+            if current_seq != Some(seq) {
+                current_seq = Some(seq);
+                turn_start = out.len();
+            }
+            match decode_item_json(&raw) {
+                Some(TimelineItem::UserMessage {
+                    id,
+                    text,
+                    attachments,
+                    ..
+                }) => out.push(RailOutlineEntry {
+                    message_id: format!("{seq}-{id}"),
+                    turn_seq: seq,
+                    text: rail_message_preview(&text),
+                    has_images: attachments
+                        .iter()
+                        .any(|a| matches!(a, MessageAttachment::LocalImage { .. })),
+                    timestamp_ms: started_at,
+                    reply: String::new(),
+                }),
+                Some(TimelineItem::AssistantText {
+                    markdown,
+                    parent_tool_use_id: None,
+                    ..
+                }) => {
+                    let prose = assistant_reply_prose(&markdown);
+                    if !prose.is_empty() {
+                        for entry in &mut out[turn_start..] {
+                            entry.reply = prose.clone();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
     /// 库里有没有这个会话（含已关掉的页签）：「Forked from」分隔线判断源会话还能不能打开。
@@ -1637,6 +1708,66 @@ mod tests {
         let reopened = db.load_thread_paged(&src.id, 300).unwrap().unwrap();
         assert_eq!(reopened.turns.len(), 3);
         assert_eq!(reopened.forked_from, None);
+    }
+
+    #[test]
+    fn user_message_outline_lists_older_prompts_with_reply_previews() {
+        let db = AgentSessionDb::open_in_memory().unwrap();
+        let mut st = AgentThreadState::new(
+            AgentSessionId("rail".into()),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/workspace/demo"),
+            None,
+            1000,
+        );
+        st.turns = (1..=3)
+            .map(|seq| AgentTurn {
+                id: format!("t{seq}"),
+                seq,
+                status: TurnStatus::Completed,
+                started_at_ms: 1000 + seq as i64,
+                items: vec![
+                    TimelineItem::UserMessage {
+                        id: format!("u{seq}"),
+                        text: format!("问题\n  {seq}"),
+                        attachments: if seq == 2 {
+                            vec![MessageAttachment::LocalImage {
+                                path: "a.png".into(),
+                                name: "a.png".into(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        reply_to: None,
+                    },
+                    // 子代理正文不算主线回复
+                    TimelineItem::AssistantText {
+                        id: format!("s{seq}"),
+                        markdown: "子代理".into(),
+                        finished: true,
+                        parent_tool_use_id: Some("task".into()),
+                    },
+                    TimelineItem::AssistantText {
+                        id: format!("a{seq}"),
+                        markdown: format!("**答复** {seq}"),
+                        finished: true,
+                        parent_tool_use_id: None,
+                    },
+                ],
+                ..AgentTurn::default()
+            })
+            .collect();
+        db.save_thread(&st, true, 0).unwrap();
+        let outline = db.user_message_outline(&st.id, 3).unwrap();
+        assert_eq!(outline.len(), 2, "只要已加载窗口（seq 3 起）之前的回合");
+        assert_eq!(outline[0].message_id, "1-u1");
+        assert_eq!(outline[0].text, "问题 1");
+        assert_eq!(outline[0].reply, "答复 1");
+        assert_eq!(outline[0].timestamp_ms, 1001);
+        assert!(!outline[0].has_images);
+        assert!(outline[1].has_images);
+        assert!(db.user_message_outline(&st.id, 1).unwrap().is_empty());
     }
 
     fn tool_call(id: &str, status: ToolStatus) -> TimelineItem {

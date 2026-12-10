@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2614;
+pub const ZH_ENTRY_COUNT: usize = 2618;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2614;
+pub const EN_ENTRY_COUNT: usize = 2618;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -135,7 +135,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("interruptedContinueFailed", "无法继续此聊天，请重试，或发送一条消息"),
     ("interruptedContinueTip", "继续后，代理会先检查其上一步是否已完成"),
     ("jumpToLatest", "跳到最新消息"),
-    ("jumpToUserMessageTip", "跳转到：{preview}"),
     ("keepPlanning", "继续规划"),
     ("linkFileNotFound", "找不到文件：{path}"),
     ("linkUnresolved", "无法在当前工作区里解析 {path}"),
@@ -267,6 +266,11 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("queuedCount", "{count} 条排队"),
     ("queuedEditChanged", "这条消息在你编辑期间有了变动，你的修改已放回输入框。"),
     ("queuedEditGone", "这条消息已经发出或被移除，你的修改已放回输入框。"),
+    ("railEmptyMessage", "消息"),
+    ("railFilterPlaceholder", "筛选你的消息"),
+    ("railImageMessage", "图片附件"),
+    ("railMatchCount", "{count} / {total}"),
+    ("railNoMatches", "没有匹配的消息"),
     ("reasoningLive", "推理中"),
     ("relogin", "重新登录"),
     ("remoteImageCopied", "已复制地址"),
@@ -589,7 +593,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("interruptedContinueFailed", "Couldn't continue this chat. Try again, or send a message."),
     ("interruptedContinueTip", "Continue, and the agent first checks whether its last step finished."),
     ("jumpToLatest", "Jump to latest"),
-    ("jumpToUserMessageTip", "Jump to: {preview}"),
     ("keepPlanning", "Keep planning"),
     ("linkFileNotFound", "File not found: {path}"),
     ("linkUnresolved", "Couldn't resolve {path} in this workspace"),
@@ -721,6 +724,11 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("queuedCount", "{count} queued"),
     ("queuedEditChanged", "This message changed while you were editing. Your edit is in the chat box."),
     ("queuedEditGone", "This message was already sent or removed. Your edit is in the chat box."),
+    ("railEmptyMessage", "Message"),
+    ("railFilterPlaceholder", "Filter your messages"),
+    ("railImageMessage", "Image attachment"),
+    ("railMatchCount", "{count} of {total}"),
+    ("railNoMatches", "No messages match"),
     ("reasoningLive", "Reasoning"),
     ("relogin", "Sign in again"),
     ("remoteImageCopied", "Copied URL"),

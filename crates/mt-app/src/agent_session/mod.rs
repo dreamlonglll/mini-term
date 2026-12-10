@@ -87,6 +87,7 @@ mod icons;
 mod interaction;
 mod message_rows;
 mod new_dialog;
+mod rail;
 mod scroller;
 mod theme;
 mod timeline;
@@ -364,6 +365,8 @@ pub struct AgentSessionView {
     fork_pending: Option<u64>,
     /// 分叉会话的源会话还在不在库里（`None` = 还没查）：不在时分隔线只写「Forked from another chat」。
     fork_source_missing: Option<bool>,
+    /// 消息导航 rail（R5#3）：悬停 / 键盘 / 列表面板 / 全史大纲。
+    rail: rail::RailState,
     find_bar_open: bool,
     find_input: Entity<InputState>,
     find_matches: Vec<usize>,
@@ -429,6 +432,7 @@ impl AgentSessionView {
                 })
         });
         let interaction_card = InteractionCardState::new(window, cx);
+        let rail_state = rail::RailState::new(window, cx);
         let code_feedback = cx.new(|_| SessionCodeFeedback::default());
 
         let expanded_turns = HashSet::new();
@@ -657,6 +661,7 @@ impl AgentSessionView {
             rewind_dialog: None,
             fork_pending: None,
             fork_source_missing: None,
+            rail: rail_state,
             find_bar_open: false,
             find_input,
             find_matches: Vec::new(),
@@ -671,6 +676,7 @@ impl AgentSessionView {
         if let Some(st) = initial_state.as_ref() {
             view.schedule_file_path_verification(st, cx);
         }
+        view.subscribe_rail_filter(window, cx);
         view.sync_background_timers(initial_state.as_ref(), false, cx);
         view
     }
@@ -1097,11 +1103,13 @@ impl AgentSessionView {
                         this.older_autoload_paused = page.turns.is_empty();
                         if let Some(st) = this.snapshot(cx) {
                             this.apply_older_page(&st, cx);
+                            this.continue_rail_jump(st.has_older_turns, cx);
                         }
                     }
                     Err(err) => {
                         this.older_load_error = Some(err.to_string());
                         this.older_autoload_paused = true;
+                        this.cancel_rail_jump();
                         this.refresh_history_loader_row(cx);
                     }
                 }
@@ -4588,93 +4596,6 @@ impl AgentSessionView {
         )
     }
 
-    /// 右侧精简用户消息导航 rail（M5：仅在存在 >=2 条用户消息时显示，点节点跳对应行）。
-    fn render_message_nav_rail(
-        &self,
-        tokens: ChatTokens,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        let nodes: Vec<(usize, String)> = self
-            .cached_rows
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, row)| match row {
-                TimelineRow::UserBubble { text, .. } => {
-                    let preview: String = text
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(36)
-                        .collect();
-                    Some((ix, preview))
-                }
-                _ => None,
-            })
-            .collect();
-        if nodes.len() < 2 {
-            return None;
-        }
-        let top_ix = self.scroller_state.read(cx).logical_scroll_top().item_ix;
-        // 找离当前视口顶部最近的用户消息节点作为激活点
-        let active_node = nodes
-            .iter()
-            .rposition(|(row_ix, _)| *row_ix <= top_ix + 2)
-            .unwrap_or(0);
-        let current_find_row = self.find_matches.get(self.find_current).copied();
-
-        Some(
-            div()
-                .absolute()
-                .top(px(48.0))
-                .bottom(px(24.0))
-                .right(px(6.0))
-                .w(px(14.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(5.0))
-                .children(nodes.into_iter().enumerate().map(|(nidx, (row_ix, preview))| {
-                    let is_active = nidx == active_node;
-                    let is_find_hit = current_find_row == Some(row_ix);
-                    let color = if is_find_hit {
-                        tokens.search_current_bg
-                    } else if is_active {
-                        tokens.accent
-                    } else {
-                        tokens.text_subtle
-                    };
-                    let tip_label =
-                        tr!("agentSession", "jumpToUserMessageTip", preview = preview);
-                    div()
-                        .id(SharedString::from(format!("agent-nav-node-{nidx}")))
-                        .w(px(12.0))
-                        .h(px(if is_active { 12.0 } else { 8.0 }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .tip(tip_label)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.scroller_state.update(cx, |sc, cx| {
-                                sc.scroll_to_item(row_ix, cx);
-                            });
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(if is_active { 4.0 } else { 3.0 }))
-                                .h(px(if is_active { 10.0 } else { 5.0 }))
-                                .rounded_full()
-                                .bg(color)
-                                .opacity(if is_active || is_find_hit { 0.95 } else { 0.45 }),
-                        )
-                })),
-        )
-    }
-
     /// §5.2「回到此处（Rewind to here?）」模态确认框（含可选「同时回滚工作区文件」勾选框）。
     ///
     /// orca `NativeChatRewindDialog`：标题 + 说明；有快照时多一个默认勾上的「同时回滚工作区文件」；
@@ -5471,6 +5392,10 @@ impl Render for AgentSessionView {
 
         // R5#21：离开底部后滚到接近顶部时自动预取更早一页历史
         self.maybe_prefetch_older_turns(&state, cx);
+        // R5#3：rail 覆盖整个会话，有更早历史时读一次大纲
+        if rail_visible {
+            self.ensure_rail_outline(state.has_older_turns, cx);
+        }
 
         // ── 交互卡顶替输入框（orca：提问 / 审批卡出现时输入框整个让位，草稿留在输入框实体里）──
         let card_shown = !state.pending_interactions.is_empty();
@@ -5547,11 +5472,8 @@ impl Render for AgentSessionView {
         } else {
             None
         };
-        let nav_rail = if rail_visible {
-            self.render_message_nav_rail(tokens, cx)
-        } else {
-            None
-        };
+        let nav_rail =
+            self.render_message_rail(rail_visible && !is_empty, &root_eid, tokens, typo, window, cx);
 
         let timeline_content = if is_empty {
             let loading = self.connecting_spinner_visible
@@ -9345,6 +9267,106 @@ mod tests {
                 },
             ],
         );
+    }
+
+    /// R5#3：消息导航 rail 的键盘操作走真实按键分发 —— 焦点在刻度栏上时 Home / ↓ / End 在全部消息
+    /// 间移动并预览、Enter 跳转；消息多于刻度容量时 Alt+↓ 打开列表、筛选后 Enter 跳过去、Esc 关列表
+    /// 并把焦点还给刻度栏。
+    #[gpui::test]
+    fn b6_消息导航rail键盘移动预览跳转与列表筛选(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        for n in 1..=3 {
+            b1_finished_turn(&mgr, &id, &format!("问题 q{n}"), &format!("回答 a{n}"));
+        }
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        let items = view.read_with(&*vcx, |v, _| v.rail_items());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].text, "问题 q1");
+        let ids: Vec<String> = items.iter().map(|i| i.message_id.clone()).collect();
+
+        vcx.update(|window, cx| {
+            let focus = view.read(cx).rail.focus.clone();
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let focus_and_preview = |vcx: &mut gpui::VisualTestContext| {
+            view.read_with(&*vcx, |v, _| {
+                (
+                    v.rail.focus_id().map(str::to_string),
+                    v.rail.preview_id().map(str::to_string),
+                )
+            })
+        };
+        vcx.simulate_keystrokes("home");
+        assert_eq!(focus_and_preview(vcx), (Some(ids[0].clone()), Some(ids[0].clone())));
+        vcx.simulate_keystrokes("down");
+        assert_eq!(focus_and_preview(vcx).0.as_deref(), Some(ids[1].as_str()));
+        vcx.simulate_keystrokes("end");
+        assert_eq!(focus_and_preview(vcx).0.as_deref(), Some(ids[2].as_str()));
+        vcx.simulate_keystrokes("up");
+        assert_eq!(focus_and_preview(vcx).0.as_deref(), Some(ids[1].as_str()));
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.rail.clicked_id().map(str::to_string)),
+            Some(ids[1].clone()),
+            "Enter 跳到键盘焦点那条"
+        );
+        assert!(
+            view.read_with(&*vcx, |v, _| v.rail.preview_id().is_none()),
+            "跳转收掉预览卡"
+        );
+
+        // 长会话：消息多于刻度容量（最多 20 根）→ 列表模式，Alt+↓ 打开列表并聚焦筛选框
+        for n in 4..=30 {
+            b1_finished_turn(&mgr, &id, &format!("问题 q{n}"), &format!("回答 a{n}"));
+        }
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let focus = view.read(cx).rail.focus.clone();
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let items = view.read_with(&*vcx, |v, _| v.rail_items());
+        assert_eq!(items.len(), 30);
+        vcx.simulate_keystrokes("alt-down");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.rail.list_mode()),
+            Some(rail::RailListMode::Focus)
+        );
+        assert!(vcx.update(|window, cx| {
+            view.read(cx).rail.filter.read(cx).focus_handle(cx).is_focused(window)
+        }));
+        vcx.simulate_input("q27");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.rail.list_mode()), None, "选中后关列表");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.rail.clicked_id().map(str::to_string)),
+            Some(items[26].message_id.clone())
+        );
+        assert!(vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)), "焦点还给刻度栏");
+
+        // Esc：有查询先清查询，再按一次关列表
+        vcx.simulate_keystrokes("alt-down");
+        vcx.simulate_input("zz");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(
+            view.read_with(&*vcx, |v, cx| v.rail.filter.read(cx).value().to_string()),
+            ""
+        );
+        assert!(view.read_with(&*vcx, |v, _| v.rail.list_mode().is_some()));
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.rail.list_mode()), None);
+        assert!(vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)));
     }
 
     /// R5#12：⚙ 菜单 = 「文字大小 … N px」标签行 + 增大 / 减小 / 重置（执行后不关菜单、数值与禁用态
