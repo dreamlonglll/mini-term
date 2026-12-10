@@ -77,6 +77,8 @@ use crate::store::{AppStore, StoreEvent};
 use crate::toast;
 use crate::ui;
 
+#[cfg(test)]
+mod b7_tests;
 mod chained_scroll;
 mod chat_images;
 mod code_block;
@@ -87,6 +89,7 @@ mod diff_view;
 mod e2e_fix_tests;
 mod icons;
 mod interaction;
+mod markdown_keys;
 mod message_rows;
 mod new_dialog;
 mod scroller;
@@ -2210,6 +2213,13 @@ impl AgentSessionView {
                 return;
             }
         }
+        // Markdown 行键（R1#41）：围栏代码块里 Enter 换行、不发送
+        if !ctrl_or_cmd
+            && !shift
+            && self.try_markdown_key(mt_app_core::agent_session::MarkdownKey::Enter, false, window, cx)
+        {
+            return;
+        }
         let Some(state) = self.snapshot(cx) else {
             return;
         };
@@ -3170,6 +3180,20 @@ impl AgentSessionView {
         // 补全关闭且无修饰键时：↑ / ↓ 历史消息取回（§5.6）
         if !no_mods {
             return false;
+        }
+        // Markdown 行键（R1#41）：Tab 缩进代码行 / 嵌套列表项；草稿末尾闭合围栏上 ↓ 跳出代码块
+        // （正在浏览历史时 ↓ 归历史，orca `recallingDown`）
+        let md_key = match key {
+            ComposerNavKey::Tab => Some(mt_app_core::agent_session::MarkdownKey::Tab),
+            ComposerNavKey::Down if !self.history_cursor.is_active() => {
+                Some(mt_app_core::agent_session::MarkdownKey::ArrowDown)
+            }
+            _ => None,
+        };
+        if let Some(md_key) = md_key
+            && self.try_markdown_key(md_key, false, window, cx)
+        {
+            return true;
         }
         match key {
             // 有附件时不进历史浏览（取回会把附件晾在一边，orca 同样禁用）

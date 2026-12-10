@@ -21,12 +21,14 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::attachment::{Attachment, AttachmentMedia, AttachmentStatus};
 use gpui_component::input::{
-    Enter, Escape, IndentInline, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea,
+    Enter, Escape, IndentInline, InlineTokenContext, Input, MoveDown, MoveRight, MoveUp,
+    OutdentInline, Paste, Textarea,
 };
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerNoticeKind,
     ComposerSendInput,
-    ComposerSendState, InlinePillKind, MessageAttachment, ModelPillLabel, PermissionMode,
+    ComposerSendState, InlinePillKind, MarkdownKey, MessageAttachment, ModelPillLabel,
+    PermissionMode,
     PrimaryButton, SendAllBlock, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
     composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
     fit_composer_toolbar, is_pasted_image_path, model_pill_label, steer_chord_preview,
@@ -413,6 +415,26 @@ pub(super) fn render_composer(
         .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
             composer_nav_action(this, ComposerNavKey::Tab, window, cx);
         }))
+        // Markdown 行键（R1#41）：Shift+Enter 续写列表 / 代码块换行，Shift+Tab 反缩进，
+        // 草稿末尾闭合围栏上 → 跳出代码块（这几个键同样被 Textarea 绑成动作，捕获阶段先截）
+        .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+            if action.shift
+                && !action.secondary
+                && composer_markdown_action(this, MarkdownKey::Enter, true, window, cx)
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+            if composer_markdown_action(this, MarkdownKey::Tab, true, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
+            if composer_markdown_action(this, MarkdownKey::ArrowRight, false, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             this.handle_composer_key_down(event, window, cx);
         }))
@@ -713,6 +735,27 @@ fn composer_nav_action(
     if this.handle_composer_nav_key(key, true, window, cx) {
         cx.stop_propagation();
     }
+}
+
+/// 输入卡捕获阶段截下的 Markdown 行键动作：只认主输入框有焦点（排队编辑框、弹层搜索框也在这棵
+/// 子树下）；命中就返回 `true`，调用方停止传播。
+fn composer_markdown_action(
+    this: &mut AgentSessionView,
+    key: MarkdownKey,
+    shift: bool,
+    window: &mut Window,
+    cx: &mut Context<AgentSessionView>,
+) -> bool {
+    if !this
+        .composer_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window)
+    {
+        return false;
+    }
+    this.cancel_steer_chord(cx);
+    this.try_markdown_key(key, shift, window, cx)
 }
 
 /// 两枚同尺寸图标叠放，组悬停时从 `rest` 换成 `hovered`（orca `group-hover:hidden` /

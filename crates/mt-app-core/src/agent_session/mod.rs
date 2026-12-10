@@ -11,6 +11,7 @@ pub mod composer_notices;
 pub mod diff_rows;
 pub mod fork;
 pub mod host_commands;
+pub mod markdown_line_edits;
 pub mod message_format;
 pub mod message_images;
 pub mod message_links;
@@ -33,6 +34,9 @@ pub use composer_notices::*;
 pub use diff_rows::*;
 pub use fork::*;
 pub use host_commands::*;
+pub use markdown_line_edits::{
+    MarkdownKey, MarkdownTextChange, MarkdownTextEdit, apply_markdown_text_edit, markdown_key_edit,
+};
 pub use message_format::*;
 pub use message_images::*;
 pub use message_links::*;
