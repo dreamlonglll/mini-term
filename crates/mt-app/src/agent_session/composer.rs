@@ -113,6 +113,25 @@ pub(super) fn shown_permission_mode(state: &AgentThreadState) -> PermissionMode 
     }
 }
 
+/// 「草稿未保存」图标占的宽（16px 图标，orca `size-4`）。
+const DRAFT_UNSAVED_PX: f32 = 16.0;
+
+/// 草稿没存进去时控件行上那枚 16px 警告色 CircleAlert，悬停说明会一直重试（R1#48 / R2#25，
+/// orca「This draft couldn't be saved yet. Orca keeps trying.」）。
+fn render_draft_unsaved_icon(tokens: ChatTokens) -> AnyElement {
+    div()
+        .id("agent-draft-unsaved")
+        .debug_selector(|| "agent-draft-unsaved".into())
+        .flex_none()
+        .size(px(DRAFT_UNSAVED_PX))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tip(t("agentSession", "draftUnsaved"))
+        .child(icon(ICON_CIRCLE_ALERT, DRAFT_UNSAVED_PX, tokens.warning))
+        .into_any_element()
+}
+
 /// 输入卡闪一次（R1#51）这一帧的阴影：1px ring + 16px 光晕（正文色 35%），强度按
 /// `composer_glow_strength` 淡出；播着就要下一帧。
 fn composer_glow_shadow(
@@ -263,6 +282,16 @@ pub(super) fn render_composer(
             compact_width: CONTEXT_RING_PX,
         });
     }
+    // R1#48：草稿没存进去（orca 控件行收缩优先级 1 的那枚图标）
+    let draft_unsaved = view.manager.draft_unsaved(&view.id);
+    if draft_unsaved {
+        right.push(ToolbarControl {
+            id: "draft-unsaved",
+            priority: Some(1),
+            width: DRAFT_UNSAVED_PX,
+            compact_width: DRAFT_UNSAVED_PX,
+        });
+    }
     // 菜单开着时成员不变（orca：`…` 弹层打开期间不重新分档），弹层挂着的那个控件也不收
     let fit = if view.more_controls_open {
         view.last_toolbar_fit.borrow().clone()
@@ -394,6 +423,9 @@ pub(super) fn render_composer(
         .items_center()
         .justify_end()
         .gap(px(6.0))
+        .when(draft_unsaved && !fit.hides("draft-unsaved"), |el| {
+            el.child(render_draft_unsaved_icon(tokens))
+        })
         .child(render_model_pill(view, &pill, fit.compact, tokens, typo, cx))
         .when(!fit.hides("context"), |el| el.children(context_ring_el))
         .child(primary);
@@ -2818,6 +2850,22 @@ fn render_more_controls_popover(
                         this.focus_composer(window, cx);
                         cx.notify();
                     })),
+            )
+        })
+        // 收进「…」的「草稿未保存」：一行说明，不可点（R1#48）
+        .when(fit.hides("draft-unsaved"), |el| {
+            el.child(
+                div()
+                    .id("more-draft-unsaved")
+                    .min_h(px(30.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(typo.xs_size())
+                    .text_color(tokens.text_muted)
+                    .child(icon(ICON_CIRCLE_ALERT, 14.0, tokens.warning))
+                    .child(div().flex_1().child(t("agentSession", "draftUnsaved"))),
             )
         })
         .children(context_summary)

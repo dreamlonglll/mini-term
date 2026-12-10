@@ -1792,6 +1792,11 @@ impl AgentSessionManager {
     }
 
     /// §5.6：读取指定会话草稿（优先内存缓存，缺失时查 SQLite）。
+    /// 这个会话的草稿最近一次没能落盘（R1#48，输入框显示「草稿未保存」图标；之后存成功即复位）。
+    pub fn draft_unsaved(&self, id: &AgentSessionId) -> bool {
+        self.persist.draft_unsaved(id)
+    }
+
     pub fn load_draft(&self, id: &AgentSessionId) -> Option<ComposerDraft> {
         if let Some(cached) = self.drafts.read().get(id).cloned() {
             return (!cached.is_empty()).then_some(cached);

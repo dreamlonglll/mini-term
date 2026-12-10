@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2672;
+pub const ZH_ENTRY_COUNT: usize = 2673;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2672;
+pub const EN_ENTRY_COUNT: usize = 2673;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -86,6 +86,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("diffRenamed", "重命名"),
     ("diffTruncated", "差异已截断"),
     ("dismissNotice", "关闭"),
+    ("draftUnsaved", "这份草稿暂时没能保存，会一直重试。"),
     ("dropFilesOverlay", "拖放到这里，附加到此会话"),
     ("dropFilesOverlayHint", "文件以路径形式加入消息，agent 可以自己读取。"),
     ("effortDefault", "默认"),
@@ -598,6 +599,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("diffRenamed", "Renamed"),
     ("diffTruncated", "Diff truncated"),
     ("dismissNotice", "Dismiss"),
+    ("draftUnsaved", "This draft couldn't be saved yet. Mini-Term keeps trying."),
     ("dropFilesOverlay", "Drop to attach to this chat"),
     ("dropFilesOverlayHint", "Files are added to your message as paths the agent can read."),
     ("effortDefault", "Default"),

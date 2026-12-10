@@ -940,6 +940,8 @@ enum PersistCmd {
 pub struct AgentPersistWriter {
     tx: mpsc::Sender<PersistCmd>,
     join: Mutex<Option<JoinHandle<()>>>,
+    /// 最近一次草稿落盘失败、还没成功补上的会话（R1#48：输入框控件行的「草稿未保存」图标）。
+    draft_failures: Arc<Mutex<HashSet<AgentSessionId>>>,
 }
 
 impl AgentPersistWriter {
@@ -949,14 +951,22 @@ impl AgentPersistWriter {
 
     pub fn spawn_with_window(db: Arc<AgentSessionDb>, window: Duration) -> Self {
         let (tx, rx) = mpsc::channel::<PersistCmd>();
+        let draft_failures: Arc<Mutex<HashSet<AgentSessionId>>> = Arc::default();
+        let failures = Arc::clone(&draft_failures);
         let handle = thread::Builder::new()
             .name("mt-agent-db-writer".into())
-            .spawn(move || run_writer_loop(db, rx, window))
+            .spawn(move || run_writer_loop(db, rx, window, failures))
             .expect("spawn agent db writer thread");
         Self {
             tx,
             join: Mutex::new(Some(handle)),
+            draft_failures,
         }
+    }
+
+    /// 这个会话的草稿最近一次没存进去（之后成功存过、或删掉了草稿就复位）。
+    pub fn draft_unsaved(&self, id: &AgentSessionId) -> bool {
+        self.draft_failures.lock().contains(id)
     }
 
     pub fn enqueue(&self, patch: ThreadWritePatch, immediate: bool) {
@@ -1009,6 +1019,7 @@ fn run_writer_loop(
     db: Arc<AgentSessionDb>,
     rx: mpsc::Receiver<PersistCmd>,
     window: Duration,
+    draft_failures: Arc<Mutex<HashSet<AgentSessionId>>>,
 ) {
     let mut pending: HashMap<AgentSessionId, ThreadWritePatch> = HashMap::new();
     let mut deadline: Option<Instant> = None;
@@ -1082,8 +1093,14 @@ fn run_writer_loop(
             }
             PersistCmd::SaveDraft { id, draft } => {
                 flush_pending(&mut pending, &mut deadline);
-                if let Err(err) = db.save_draft(&id, &draft) {
-                    tracing::warn!(error = %err, "保存 agent_drafts 失败");
+                match db.save_draft(&id, &draft) {
+                    Ok(()) => {
+                        draft_failures.lock().remove(&id);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "保存 agent_drafts 失败");
+                        draft_failures.lock().insert(id);
+                    }
                 }
             }
             PersistCmd::DeleteDraft { id } => {
@@ -1091,6 +1108,8 @@ fn run_writer_loop(
                 if let Err(err) = db.delete_draft(&id) {
                     tracing::warn!(error = %err, "删除 agent_drafts 失败");
                 }
+                // 草稿清空了：没有「没存进去的内容」可提示
+                draft_failures.lock().remove(&id);
             }
             PersistCmd::Flush(ack) => {
                 flush_pending(&mut pending, &mut deadline);
@@ -2184,5 +2203,46 @@ mod tests {
         }
         let expected: Vec<u64> = (1..=120).collect();
         assert_eq!(collected, expected);
+    }
+    /// R1#48：草稿落盘失败记在写线程上（`draft_unsaved`），之后存成功或删掉草稿就复位。
+    #[test]
+    fn draft_save_failure_is_reported_until_a_later_save_succeeds() {
+        let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
+        let writer = AgentPersistWriter::spawn(Arc::clone(&db));
+        let id = AgentSessionId("draft-fail".into());
+        let st = AgentThreadState::new(
+            id.clone(),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/repo"),
+            None,
+            1000,
+        );
+        db.save_thread(&st, true, 0).unwrap();
+        let draft = ComposerDraft {
+            text: "还没发的话".into(),
+            ..Default::default()
+        };
+        writer.save_draft(id.clone(), draft.clone());
+        writer.flush();
+        assert!(!writer.draft_unsaved(&id));
+
+        db.conn.lock().execute_batch("ALTER TABLE agent_drafts RENAME TO agent_drafts_gone").unwrap();
+        writer.save_draft(id.clone(), draft.clone());
+        writer.flush();
+        assert!(writer.draft_unsaved(&id), "写不进去：报未保存");
+
+        db.conn.lock().execute_batch("ALTER TABLE agent_drafts_gone RENAME TO agent_drafts").unwrap();
+        writer.save_draft(id.clone(), draft);
+        writer.flush();
+        assert!(!writer.draft_unsaved(&id), "之后存成功：复位");
+
+        db.conn.lock().execute_batch("ALTER TABLE agent_drafts RENAME TO agent_drafts_gone").unwrap();
+        writer.save_draft(id.clone(), ComposerDraft { text: "x".into(), ..Default::default() });
+        writer.flush();
+        assert!(writer.draft_unsaved(&id));
+        writer.delete_draft(id.clone());
+        writer.flush();
+        assert!(!writer.draft_unsaved(&id), "草稿清空：不再提示");
     }
 }

@@ -185,6 +185,10 @@ const CONNECTING_SPINNER_DELAY: Duration = Duration::from_millis(250);
 const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// 草稿自动落盘防抖窗口（§5.6：250ms）。
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+/// 存完多久回头看写线程的结果（R1#48）。
+const DRAFT_SAVE_CHECK: Duration = Duration::from_millis(400);
+/// 草稿没存进去时隔多久重存一次（R1#48）。
+const DRAFT_SAVE_RETRY: Duration = Duration::from_secs(5);
 /// 上下文环悬停打开延迟（§5.6：150ms 防滑过误闪）。
 const CONTEXT_HOVER_OPEN_DELAY: Duration = Duration::from_millis(150);
 /// 上下文环鼠标移出关闭宽限期（允许鼠标移入浮卡）。
@@ -1827,16 +1831,36 @@ impl AgentSessionView {
         if self.editing_queued.is_some() {
             return;
         }
+        // 存完隔一会儿看写线程有没有存进去：没存进去就亮「草稿未保存」图标、每 5s 重存一次，
+        // 存进去了图标随重画消失（R1#48，orca「Orca keeps trying」）
         self.draft_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |this, cx| {
-                this.draft_save_task = None;
-                if this.editing_queued.is_some() {
+            loop {
+                let saved = this
+                    .update(cx, |this, cx| {
+                        if this.editing_queued.is_some() {
+                            return false;
+                        }
+                        let draft = this.collect_current_draft(cx);
+                        this.manager.save_draft(&this.id, draft);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !saved {
                     return;
                 }
-                let draft = this.collect_current_draft(cx);
-                this.manager.save_draft(&this.id, draft);
-            });
+                cx.background_executor().timer(DRAFT_SAVE_CHECK).await;
+                let unsaved = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        this.manager.draft_unsaved(&this.id)
+                    })
+                    .unwrap_or(false);
+                if !unsaved {
+                    return;
+                }
+                cx.background_executor().timer(DRAFT_SAVE_RETRY).await;
+            }
         }));
     }
 
