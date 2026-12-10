@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2655;
+pub const ZH_ENTRY_COUNT: usize = 2668;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2655;
+pub const EN_ENTRY_COUNT: usize = 2668;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -138,7 +138,20 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("interruptedContinueTip", "继续后，代理会先检查其上一步是否已完成"),
     ("jumpToLatest", "跳到最新消息"),
     ("keepPlanning", "继续规划"),
+    ("linkCopiedFilePath", "已复制文件路径"),
+    ("linkCopiedLink", "已复制链接"),
+    ("linkCopyFilePath", "复制文件路径"),
+    ("linkCopyLink", "复制链接"),
     ("linkFileNotFound", "找不到文件：{path}"),
+    ("linkInAppPreview", "应用内预览"),
+    ("linkOpenContainingFolder", "打开所在文件夹"),
+    ("linkOpenDefaultApp", "用默认程序打开"),
+    ("linkOpenFile", "打开文件"),
+    ("linkOpenFolder", "打开文件夹"),
+    ("linkRevealInExplorer", "在资源管理器中显示"),
+    ("linkRevealInFinder", "在访达中显示"),
+    ("linkRevealInTree", "在文件树中定位"),
+    ("linkSystemBrowser", "系统浏览器"),
     ("linkUnresolved", "无法在当前工作区里解析 {path}"),
     ("loadErrorSubtitle", "无法读取记录"),
     ("loadErrorTitle", "无法加载对话"),
@@ -633,7 +646,20 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("interruptedContinueTip", "Continue, and the agent first checks whether its last step finished."),
     ("jumpToLatest", "Jump to latest"),
     ("keepPlanning", "Keep planning"),
+    ("linkCopiedFilePath", "Copied file path"),
+    ("linkCopiedLink", "Copied link"),
+    ("linkCopyFilePath", "Copy file path"),
+    ("linkCopyLink", "Copy link"),
     ("linkFileNotFound", "File not found: {path}"),
+    ("linkInAppPreview", "In-app Preview"),
+    ("linkOpenContainingFolder", "Open Containing Folder"),
+    ("linkOpenDefaultApp", "Open with default app"),
+    ("linkOpenFile", "Open file"),
+    ("linkOpenFolder", "Open folder"),
+    ("linkRevealInExplorer", "Reveal in File Explorer"),
+    ("linkRevealInFinder", "Reveal in Finder"),
+    ("linkRevealInTree", "Reveal in file tree"),
+    ("linkSystemBrowser", "System Browser"),
     ("linkUnresolved", "Couldn't resolve {path} in this workspace"),
     ("loadErrorSubtitle", "The transcript could not be read."),
     ("loadErrorTitle", "Could not load conversation"),

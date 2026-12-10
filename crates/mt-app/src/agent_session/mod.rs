@@ -86,6 +86,7 @@ mod diff_view;
 mod e2e_fix_tests;
 mod find;
 mod history_window;
+mod link_menu;
 mod icons;
 mod interaction;
 mod message_rows;
