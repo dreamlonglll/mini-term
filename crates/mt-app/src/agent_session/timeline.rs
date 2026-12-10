@@ -415,6 +415,7 @@ pub(super) fn project_rows_with_options(
         }
 
         // 3. 遍历本回合非用户条目
+        let mut active_work_log_shown = false;
         let mut i = first_non_user;
         while i < items.len() {
             let is_final_answer = Some(i) == final_answer_idx;
@@ -446,6 +447,7 @@ pub(super) fn project_rows_with_options(
                 ) {
                     rows.push(row);
                     emitted_agent_in_turn = true;
+                    active_work_log_shown |= is_active;
                     seg_idx += 1;
                 }
                 continue;
@@ -597,17 +599,21 @@ pub(super) fn project_rows_with_options(
             });
         }
 
-        // 5. 运行中回合在末尾放一条 ShimmerText 活动行 + 等宽计时
+        // 5. 运行中回合在末尾放一条 ShimmerText 活动行 + 等宽计时。末尾已有进行中的工具摘要行
+        //    （自带脉冲点、「正在…」与最新调用）时，普通的「运行中 Xs」/「思考中」就是在重复
+        //    「正在跑」，省掉；等审批 / 提问 / 停止中 / 限流 / 连接中说的是别的事，照常显示
         if turn_in_progress {
             let elapsed_ms = now_ms.saturating_sub(turn.started_at_ms).max(0) as u64;
             let elapsed_secs = elapsed_ms / 1000;
-            let label = active_turn_activity_label(state, turn, elapsed_secs);
-            rows.push(TimelineRow::ActivityLine {
-                key: format!("activity-{}", turn.seq),
-                label,
-                started_at_ms: turn.started_at_ms,
-                elapsed_secs,
-            });
+            let (label, distinct) = active_turn_activity_label(state, turn, elapsed_secs);
+            if distinct || !active_work_log_shown {
+                rows.push(TimelineRow::ActivityLine {
+                    key: format!("activity-{}", turn.seq),
+                    label,
+                    started_at_ms: turn.started_at_ms,
+                    elapsed_secs,
+                });
+            }
         }
     }
 
@@ -692,40 +698,41 @@ pub(super) fn find_matching_rows(rows: &[TimelineRow], query: &str) -> Vec<usize
         .collect()
 }
 
+/// 运行中回合活动行的文案；第二项为 `true` 表示它说的是「正在跑」之外的事
+/// （停止中 / 等审批 / 等回答 / 限流 / 连接中），末尾有进行中的工具摘要时也要显示。
 fn active_turn_activity_label(
     state: &AgentThreadState,
     turn: &mt_app_core::agent_session::AgentTurn,
     elapsed_secs: u64,
-) -> String {
+) -> (String, bool) {
     if state.status == AgentRunStatus::Stopping {
-        return t("agentSession", "statusStopping").to_string();
+        return (t("agentSession", "statusStopping").to_string(), true);
     }
     if let Some(first) = state.pending_interactions.first() {
-        return match first {
+        let label = match first {
             PendingInteraction::ToolApproval { .. } | PendingInteraction::PlanApproval { .. } => {
-                t("agentSession", "waitingApproval").to_string()
+                t("agentSession", "waitingApproval")
             }
-            PendingInteraction::UserQuestion { .. } => {
-                t("agentSession", "waitingQuestion").to_string()
-            }
+            PendingInteraction::UserQuestion { .. } => t("agentSession", "waitingQuestion"),
         };
+        return (label.to_string(), true);
     }
     if let Some(banner) = state.rate_limit_banner.as_deref()
         && !banner.trim().is_empty()
     {
-        return banner.to_string();
+        return (banner.to_string(), true);
     }
     if state.status == AgentRunStatus::Connecting {
-        return t("agentSession", "connectingSession").to_string();
+        return (t("agentSession", "connectingSession").to_string(), true);
     }
     if matches!(
         turn.items.last(),
         Some(TimelineItem::Thinking { finished: false, .. })
     ) {
-        return t("agentSession", "thinkingRunning").to_string();
+        return (t("agentSession", "thinkingRunning").to_string(), false);
     }
     let dur = format_turn_elapsed(elapsed_secs * 1000);
-    tr!("agentSession", "turnWorkingFor", duration = dur)
+    (tr!("agentSession", "turnWorkingFor", duration = dur), false)
 }
 
 fn is_work_log_item(item: &TimelineItem) -> bool {
@@ -3556,6 +3563,76 @@ mod tests {
             }
             other => panic!("expected WorkLog, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn 末尾有进行中的工具摘要时不再重复运行中活动行() {
+        let cwd = PathBuf::from(r"D:\Git\mini-term");
+        let mut st = AgentThreadState::new(
+            AgentSessionId("s1".into()),
+            "p1".into(),
+            AgentDriverKind::ClaudeStream,
+            cwd,
+            None,
+            1000,
+        );
+        let user = TimelineItem::UserMessage {
+            id: "u1".into(),
+            text: "测试gui".into(),
+            attachments: vec![],
+            reply_to: None,
+        };
+        st.turns.push(AgentTurn {
+            id: "t1".into(),
+            seq: 1,
+            status: TurnStatus::InProgress,
+            started_at_ms: 1000,
+            completed_at_ms: None,
+            items: vec![user.clone()],
+            turn_diff: None,
+            cost_usd: None,
+            cli_anchor: None,
+        });
+        let has_activity =
+            |rows: &[TimelineRow]| rows.iter().any(|r| matches!(r, TimelineRow::ActivityLine { .. }));
+
+        // 1. 刚开跑、还没任何过程：活动行是唯一的「正在跑」提示
+        assert!(has_activity(&project_rows(&st, &HashSet::new(), 19_000)));
+
+        // 2. 末尾是进行中的工具摘要：它自带脉冲点与最新调用，不再追加「运行中 18s」
+        st.turns[0].items.push(TimelineItem::ToolCall {
+            id: "tc1".into(),
+            category: ToolCategory::Mcp,
+            name: "mcp__ai-memory__memory_read_page".into(),
+            summary: "page".into(),
+            input_json: String::new(),
+            output_text: String::new(),
+            file_diff: None,
+            status: ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            started_at_ms: Some(2000),
+            parent_tool_use_id: None,
+        });
+        let rows = project_rows(&st, &HashSet::new(), 19_000);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, TimelineRow::WorkLog { is_active: true, .. }))
+        );
+        assert!(!has_activity(&rows), "进行中的工具摘要下不应再有运行中活动行");
+
+        // 3. 停止中说的是别的事：即便末尾是工具摘要也照常显示
+        st.status = AgentRunStatus::Stopping;
+        assert!(has_activity(&project_rows(&st, &HashSet::new(), 19_000)));
+        st.status = AgentRunStatus::Working;
+
+        // 4. 工具后面开始输出正文：末尾不再是工具摘要，活动行回来
+        st.turns[0].items.push(TimelineItem::AssistantText {
+            id: "a1".into(),
+            markdown: "查到了".into(),
+            finished: false,
+        });
+        assert!(has_activity(&project_rows(&st, &HashSet::new(), 19_000)));
     }
 
     #[test]
