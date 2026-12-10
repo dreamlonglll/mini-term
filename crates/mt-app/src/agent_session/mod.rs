@@ -84,6 +84,7 @@ mod tool_words;
 
 pub use composer::COMPOSER_CONTEXT;
 pub(crate) use icons::ICON_SPARKLE;
+pub use interaction::APPROVAL_CARD_CONTEXT;
 pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
 
 actions!(

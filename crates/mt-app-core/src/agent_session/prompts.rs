@@ -21,10 +21,10 @@ pub const APPROVAL_DETAIL_CLAMP_LINES: usize = 3;
 pub enum ApprovalOption {
     /// 「Allow」。
     Allow,
-    /// 「Allow for this session」。
+    /// 「Allow for this session」。Claude 的 `permission_suggestions` 全部并进这一项、
+    /// 落点改成 `session` 回传（orca `claude-structured-prompt-replies.ts` 的
+    /// `sessionScopedPermission`）：建议不单独成按钮，也绝不写进 settings 文件。
     AllowForSession,
-    /// 协议给的进阶放行建议（`PendingInteraction::ToolApproval.suggestions` 下标）。
-    Suggestion(usize),
     /// 「Deny」：带理由框时它就是收理由的那一项。
     Deny,
     /// Codex「Stop」：取消整个回合（与卡上 ✕ 同一动作）。
@@ -42,18 +42,17 @@ impl ApprovalOption {
     }
 }
 
-/// 一张审批卡的选项列表（逻辑顺序，第一项为默认项）。
-pub fn approval_options(
-    driver: AgentDriverKind,
-    plan: bool,
-    suggestion_count: usize,
-) -> Vec<ApprovalOption> {
+/// 一张审批卡的选项列表（逻辑顺序，第一项为默认项）。orca 三家都是固定集合：
+/// Claude「Allow / Allow for this session / Deny」、Codex 再加「Stop」、计划审批两项。
+pub fn approval_options(driver: AgentDriverKind, plan: bool) -> Vec<ApprovalOption> {
     if plan {
         return vec![ApprovalOption::ApprovePlan, ApprovalOption::KeepPlanning];
     }
-    let mut options = vec![ApprovalOption::Allow, ApprovalOption::AllowForSession];
-    options.extend((0..suggestion_count).map(ApprovalOption::Suggestion));
-    options.push(ApprovalOption::Deny);
+    let mut options = vec![
+        ApprovalOption::Allow,
+        ApprovalOption::AllowForSession,
+        ApprovalOption::Deny,
+    ];
     if driver == AgentDriverKind::CodexAppServer {
         options.push(ApprovalOption::Stop);
     }
@@ -490,15 +489,15 @@ mod tests {
     fn 审批选项按驱动给出_codex多一个stop_计划只有两项() {
         use ApprovalOption::*;
         assert_eq!(
-            approval_options(AgentDriverKind::ClaudeStream, false, 0),
+            approval_options(AgentDriverKind::ClaudeStream, false),
             vec![Allow, AllowForSession, Deny]
         );
         assert_eq!(
-            approval_options(AgentDriverKind::CodexAppServer, false, 1),
-            vec![Allow, AllowForSession, Suggestion(0), Deny, Stop]
+            approval_options(AgentDriverKind::CodexAppServer, false),
+            vec![Allow, AllowForSession, Deny, Stop]
         );
         assert_eq!(
-            approval_options(AgentDriverKind::ClaudeStream, true, 3),
+            approval_options(AgentDriverKind::ClaudeStream, true),
             vec![ApprovePlan, KeepPlanning]
         );
     }
@@ -506,7 +505,7 @@ mod tests {
     #[test]
     fn 页脚选项倒序_默认项最右_打字后只剩拒绝项且实心() {
         use ApprovalOption::*;
-        let opts = approval_options(AgentDriverKind::CodexAppServer, false, 0);
+        let opts = approval_options(AgentDriverKind::CodexAppServer, false);
         let footer = approval_footer_options(&opts, false);
         let order: Vec<_> = footer.iter().map(|(o, _)| *o).collect();
         assert_eq!(order, vec![Stop, Deny, AllowForSession, Allow]);

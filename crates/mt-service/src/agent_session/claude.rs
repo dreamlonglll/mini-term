@@ -19,8 +19,8 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
-    AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, CompactionSizes,
-    ComposerSubmission, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
+    AgentErrorInfo, ApprovalDecision, ApprovalDetail, CompactionSizes, ComposerSubmission,
+    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
     InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction,
     NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
     SkillOption, SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome,
@@ -42,8 +42,8 @@ pub struct ClaudeSessionProcess {
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     req_seq: AtomicU64,
     pending_ctrl: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>,
-    /// 挂起的 `can_use_tool` 原始 `input`（回发 `allow` 时必须原样或追加 `answers` 附在 `updatedInput` 里）。
-    pending_tool_inputs: Arc<Mutex<HashMap<String, (String, Value)>>>,
+    /// 挂起的 `can_use_tool`（回发 `allow` 时原始 `input` 必须原样或追加 `answers` 附在 `updatedInput` 里）。
+    pending_tool_inputs: Arc<Mutex<HashMap<String, PendingToolUse>>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     /// 本回合发过 `interrupt`：之后报错的工具结果与 `error_during_execution` 收尾都算「中断」
@@ -104,7 +104,7 @@ impl ClaudeSessionProcess {
         let stdin = Arc::new(AsyncMutex::new(Some(transport.stdin)));
         let pending_ctrl: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_tool_inputs: Arc<Mutex<HashMap<String, (String, Value)>>> =
+        let pending_tool_inputs: Arc<Mutex<HashMap<String, PendingToolUse>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let graceful = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
@@ -309,26 +309,45 @@ impl ClaudeSessionProcess {
                 request_id,
                 decision,
             } => {
-                let (tool_name, orig_input) = self
+                let PendingToolUse {
+                    tool_name,
+                    input: orig_input,
+                    suggestions,
+                } = self
                     .pending_tool_inputs
                     .lock()
                     .remove(request_id)
-                    .unwrap_or_else(|| (String::new(), json!({})));
+                    .unwrap_or_default();
 
                 let mut denied = false;
                 let resp_body = match decision {
-                    ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession => json!({
+                    ApprovalDecision::AllowOnce => json!({
                         "behavior": "allow",
                         "updatedInput": orig_input,
                     }),
-                    ApprovalDecision::AllowWithSuggestion { payload_json } => {
-                        let parsed = serde_json::from_str::<Value>(payload_json).ok();
+                    ApprovalDecision::AllowForSession => {
                         let mut body = json!({
                             "behavior": "allow",
                             "updatedInput": orig_input,
                         });
-                        if let Some(suggestion) = parsed {
-                            body["updatedPermissions"] = json!([suggestion]);
+                        if let Some(rules) = session_scoped_permissions(&tool_name, &suggestions) {
+                            body["updatedPermissions"] = rules;
+                        }
+                        body
+                    }
+                    // 界面已不再产生这一项（建议并进 AllowForSession），留着兼容旧调用；
+                    // 同样只按会话范围回传，不写 settings 文件
+                    ApprovalDecision::AllowWithSuggestion { payload_json } => {
+                        let parsed: Vec<Value> = serde_json::from_str::<Value>(payload_json)
+                            .ok()
+                            .into_iter()
+                            .collect();
+                        let mut body = json!({
+                            "behavior": "allow",
+                            "updatedInput": orig_input,
+                        });
+                        if let Some(rules) = session_scoped_permissions(&tool_name, &parsed) {
+                            body["updatedPermissions"] = rules;
                         }
                         body
                     }
@@ -364,11 +383,12 @@ impl ClaudeSessionProcess {
                 request_id,
                 answers,
             } => {
-                let (_, mut orig_input) = self
+                let mut orig_input = self
                     .pending_tool_inputs
                     .lock()
                     .remove(request_id)
-                    .unwrap_or_else(|| ("AskUserQuestion".into(), json!({})));
+                    .map(|p| p.input)
+                    .unwrap_or_else(|| json!({}));
                 if let Some(obj) = orig_input.as_object_mut() {
                     obj.insert("answers".into(), json!(answers));
                 }
@@ -436,9 +456,19 @@ impl ClaudeSessionProcess {
                         .unwrap_or("Tool")
                         .to_string();
                     let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
-                    self.pending_tool_inputs
-                        .lock()
-                        .insert(req_id.clone(), (tool_name.clone(), input.clone()));
+                    let suggestions = req
+                        .get("permission_suggestions")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.pending_tool_inputs.lock().insert(
+                        req_id.clone(),
+                        PendingToolUse {
+                            tool_name: tool_name.clone(),
+                            input: input.clone(),
+                            suggestions,
+                        },
+                    );
                     let interaction = build_claude_interaction(&req_id, &tool_name, req, &input);
                     let _ = tx.send(DriverEvent::InteractionRequested(interaction));
                 }
@@ -801,6 +831,35 @@ impl ClaudeSessionProcess {
             _ => {}
         }
     }
+}
+
+/// 一条挂起的 `can_use_tool`：回包要用到的原始请求部分。
+#[derive(Debug, Default)]
+struct PendingToolUse {
+    tool_name: String,
+    input: Value,
+    /// CLI 给的 `permission_suggestions` 原样留着，「Allow for this session」时用。
+    suggestions: Vec<Value>,
+}
+
+/// 「Allow for this session」的 `updatedPermissions`（orca `claude-structured-prompt-replies.ts`
+/// `sessionScopedPermission`）：Claude 建议的规则可能落 `localSettings` / `userSettings`，
+/// 这里一律改成 `session`，只在本会话生效、绝不写进 settings 文件。计划审批与没有建议时不带。
+fn session_scoped_permissions(tool_name: &str, suggestions: &[Value]) -> Option<Value> {
+    if tool_name == "ExitPlanMode" || suggestions.is_empty() {
+        return None;
+    }
+    let rules: Vec<Value> = suggestions
+        .iter()
+        .map(|s| {
+            let mut rule = s.clone();
+            if let Some(obj) = rule.as_object_mut() {
+                obj.insert("destination".into(), Value::String("session".into()));
+            }
+            rule
+        })
+        .collect();
+    Some(Value::Array(rules))
 }
 
 /// 拒绝审批时回给 Claude 的 `deny.message`。Claude 的 `can_use_tool` 回包本身就能带话，
@@ -1752,28 +1811,9 @@ fn build_claude_interaction(
         },
     };
 
-    let suggestions = req
-        .get("permission_suggestions")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|s| {
-                    let label = match (
-                        s.get("type").and_then(Value::as_str),
-                        s.get("mode").and_then(Value::as_str),
-                    ) {
-                        (Some("setMode"), Some("acceptEdits")) => "本会话自动允许编辑".into(),
-                        (Some("setMode"), Some(m)) => format!("切换为 {m} 模式"),
-                        _ => "记住本会话规则".into(),
-                    };
-                    ApprovalSuggestion {
-                        label,
-                        payload_json: s.to_string(),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // `permission_suggestions` 不单独成按钮（orca 只给 Allow / Allow for this session / Deny），
+    // 由驱动留着、「Allow for this session」时按会话范围整体回传（`session_scoped_permissions`）
+    let suggestions = Vec::new();
 
     PendingInteraction::ToolApproval {
         request_id: req_id.to_string(),
@@ -2092,6 +2132,23 @@ fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 本会话允许把建议规则全部改成会话范围_计划审批与无建议不带() {
+        let suggestions = vec![
+            json!({ "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "ls:*" }],
+                    "behavior": "allow", "destination": "localSettings" }),
+            json!({ "type": "setMode", "mode": "acceptEdits", "destination": "userSettings" }),
+        ];
+        let rules = session_scoped_permissions("Bash", &suggestions).unwrap();
+        let rules = rules.as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().all(|r| r["destination"] == "session"), "绝不写 settings 文件");
+        assert_eq!(rules[0]["rules"][0]["ruleContent"], "ls:*", "其余字段原样");
+        assert_eq!(rules[1]["mode"], "acceptEdits");
+        assert!(session_scoped_permissions("ExitPlanMode", &suggestions).is_none());
+        assert!(session_scoped_permissions("Bash", &[]).is_none());
+    }
 
     #[test]
     fn web_search_links_prefer_tool_use_result_and_cap_at_five() {

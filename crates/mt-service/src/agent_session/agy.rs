@@ -41,7 +41,6 @@ const CTRL_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Clone, Debug)]
 struct AcpPermissionOption {
     option_id: String,
-    name: String,
     kind: String,
 }
 
@@ -1164,11 +1163,6 @@ fn parse_acp_permission_request(
             arr.iter()
                 .filter_map(|o| {
                     let option_id = o.get("optionId").and_then(Value::as_str)?.to_string();
-                    let opt_name = o
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&option_id)
-                        .to_string();
                     let opt_kind = o
                         .get("kind")
                         .and_then(Value::as_str)
@@ -1176,7 +1170,6 @@ fn parse_acp_permission_request(
                         .to_string();
                     Some(AcpPermissionOption {
                         option_id,
-                        name: opt_name,
                         kind: opt_kind,
                     })
                 })
@@ -1184,15 +1177,9 @@ fn parse_acp_permission_request(
         })
         .unwrap_or_default();
 
-    // 除常规 allow_once / reject_once 外的附加选项作为建议策略呈现
-    let suggestions: Vec<ApprovalSuggestion> = options
-        .iter()
-        .filter(|o| o.kind == "allow_always" && !o.name.is_empty())
-        .map(|o| ApprovalSuggestion {
-            label: o.name.clone(),
-            payload_json: json!({ "optionId": o.option_id }).to_string(),
-        })
-        .collect();
+    // allow_always 由卡上的「Allow for this session」选中（`resolve_permission_outcome`），
+    // 不再另出一个同义的建议按钮
+    let suggestions: Vec<ApprovalSuggestion> = Vec::new();
 
     let decision_reason = tool_call
         .get("reason")
