@@ -454,6 +454,58 @@ pub fn rail_list_highlight(
     )
 }
 
+/// 点过刻度后的「落地保持」（B6 遗留「rail 落点小偏移」，口径照 orca `settleFoldLanding`）：
+/// 跳转后视口要几帧才停稳（上方的行头一回量高、被夹在底部），停稳前位置变了只算还在落地；连续
+/// [`RAIL_LANDING_STABLE_FRAMES`] 帧不动、或离第一帧满 [`RAIL_LANDING_SETTLE_MS`]（orca 是最多 12 帧；gpui 闲着
+/// 不出帧，所以按时间算）才算落地，之后视口一动就放手。保持期间当前项一直是点的那条——被夹在底部的跳转
+/// 落不到视口顶，按滚动位置会亮成别的。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RailLandingHold {
+    started_ms: Option<u64>,
+    stable: u8,
+    settled: bool,
+    pos: Option<(usize, f32)>,
+}
+
+/// 连续几帧不动算停稳（orca `alignedFrames === 2`）。
+pub const RAIL_LANDING_STABLE_FRAMES: u8 = 2;
+/// 最多等多久（orca `MAX_FOLD_LANDING_FRAMES` = 12 帧，按 60fps 折算）。
+pub const RAIL_LANDING_SETTLE_MS: u64 = 200;
+/// 视口位置（行内偏移）差多少以内算没动。
+const RAIL_LANDING_SLACK_PX: f32 = 2.0;
+
+impl RailLandingHold {
+    /// 每帧报一次视口顶位置（行下标、行内偏移）与当前时刻，返回这一帧还保不保持。
+    pub fn observe(&mut self, pos: (usize, f32), now_ms: u64) -> bool {
+        let same = self
+            .pos
+            .is_some_and(|(ix, off)| ix == pos.0 && (off - pos.1).abs() <= RAIL_LANDING_SLACK_PX);
+        let started = *self.started_ms.get_or_insert(now_ms);
+        // 过了等待期才来的这一帧按「已落地」判：闲着时视口不会自己挪，变了就是用户动过
+        if !self.settled && self.pos.is_some() && now_ms.saturating_sub(started) >= RAIL_LANDING_SETTLE_MS {
+            self.settled = true;
+        }
+        if self.settled {
+            return same;
+        }
+        if same {
+            self.stable += 1;
+        } else {
+            self.pos = Some(pos);
+            self.stable = 0;
+        }
+        if self.stable >= RAIL_LANDING_STABLE_FRAMES {
+            self.settled = true;
+        }
+        true
+    }
+
+    /// 已经停稳（测试与调试用）。
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+}
+
 /// 子代理 sheet 正文跟不跟着新内容滚到底（B6 遗留「sheet 正文不自动跟随」）：子代理还在跑、且上一帧
 /// 贴着底（离底不超过 [`SHEET_FOLLOW_SLACK_PX`]）才跟；用户往上翻过就不抢滚动。`scrolled_px` 是已经往下
 /// 滚了多少，`max_scroll_px` 是上一帧量到的最大可滚距离。
@@ -467,6 +519,48 @@ pub const SHEET_FOLLOW_SLACK_PX: f32 = 8.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rail_落地保持_停稳前位置变动不放手_停稳后一动就放手() {
+        let mut hold = RailLandingHold::default();
+        // 跳转后几帧还在挪（上方行量高、被夹到底）：都保持
+        assert!(hold.observe((10, 0.0), 0));
+        assert!(hold.observe((10, 37.0), 16));
+        assert!(hold.observe((9, 120.0), 32));
+        assert!(!hold.is_settled());
+        // 连续两帧不动：停稳
+        assert!(hold.observe((9, 121.0), 48));
+        assert!(hold.observe((9, 120.5), 64));
+        assert!(hold.is_settled());
+        // 停稳后没动：继续保持；动了：放手
+        assert!(hold.observe((9, 120.0), 80));
+        assert!(!hold.observe((9, 60.0), 96));
+    }
+
+    #[test]
+    fn rail_落地保持_一直在挪到时也算停稳_闲着后再来的帧按已落地判() {
+        let mut hold = RailLandingHold::default();
+        let mut t = 0;
+        let mut off = 0.0;
+        while t < RAIL_LANDING_SETTLE_MS {
+            assert!(hold.observe((5, off), t), "{t}ms 还在落地");
+            t += 16;
+            off += 10.0;
+        }
+        // 到时这一帧：与上一帧比，动了就放手
+        assert!(!hold.observe((5, off), t));
+
+        // 跳转后只出了两帧就闲着（gpui 不再出帧），隔一阵用户滚了：放手；没滚：保持
+        let mut idle = RailLandingHold::default();
+        assert!(idle.observe((10, 0.0), 0));
+        assert!(idle.observe((8, 30.0), 16));
+        assert!(idle.observe((8, 30.0), 1_000), "闲着后视口没动：保持");
+        assert!(!idle.observe((8, 90.0), 1_200), "之后用户滚了：放手");
+        let mut moved = RailLandingHold::default();
+        assert!(moved.observe((10, 0.0), 0));
+        assert!(moved.observe((8, 30.0), 16));
+        assert!(!moved.observe((7, 0.0), 2_000), "隔了很久再来的帧动了：放手");
+    }
 
     #[test]
     fn sheet_跑着且贴底才跟随() {

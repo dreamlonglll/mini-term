@@ -23,7 +23,8 @@ use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDo
 use mt_app_core::agent_session::{
     RAIL_LIST_CLOSE_MS, RAIL_LIST_OPEN_MS, RAIL_LIST_PAD_PX, RAIL_LIST_ROW_PX, RAIL_PANEL_RIGHT_PX,
     RAIL_PANEL_WIDTH_PX, RAIL_PREVIEW_CLOSE_MS, RAIL_PREVIEW_GAP_PX, RAIL_PREVIEW_WIDTH_PX,
-    RAIL_RIGHT_PX, RAIL_TICK_PITCH_PX, RAIL_WIDTH_PX, RailOutlineEntry, active_rail_item,
+    RAIL_RIGHT_PX, RAIL_TICK_PITCH_PX, RAIL_WIDTH_PX, RailLandingHold, RailOutlineEntry,
+    active_rail_item,
     assistant_reply_prose, filter_rail_items, rail_key_step, rail_list_highlight,
     rail_panel_height_px, rail_preview_top_px, rail_row_display, rail_tick_capacity, rail_top_px,
     select_rail_ticks,
@@ -79,9 +80,9 @@ pub(super) enum RailListMode {
 #[derive(Clone, Debug)]
 struct RailClicked {
     id: String,
-    /// 落地后的滚动位置（跳转后第二帧记下，之后变了就作废）。
-    landing: Option<(usize, f32)>,
-    frames_left: u8,
+    /// 落地保持：停稳前视口还在挪也不放手，停稳后一动就作废。
+    hold: RailLandingHold,
+    at: std::time::Instant,
 }
 
 pub(super) struct RailState {
@@ -330,26 +331,9 @@ impl AgentSessionView {
         let at_bottom = sc.is_following_tail() || sc.distance_from_bottom() <= 4.0;
         if let Some(clicked) = self.rail.clicked.as_mut() {
             let pos = items.iter().position(|i| i.message_id == clicked.id);
-            if clicked.frames_left > 0 {
-                clicked.frames_left -= 1;
-                if pos.is_some() {
-                    return pos;
-                }
-            } else {
-                match clicked.landing {
-                    None => {
-                        clicked.landing = Some(top_key);
-                        if pos.is_some() {
-                            return pos;
-                        }
-                    }
-                    Some((ix, off)) if ix == top_key.0 && (off - top_key.1).abs() <= 2.0 => {
-                        if pos.is_some() {
-                            return pos;
-                        }
-                    }
-                    _ => {}
-                }
+            let now_ms = u64::try_from(clicked.at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if clicked.hold.observe(top_key, now_ms) && pos.is_some() {
+                return pos;
             }
             self.rail.clicked = None;
         }
@@ -385,8 +369,8 @@ impl AgentSessionView {
             self.rail.pending_jump = None;
             self.rail.clicked = Some(RailClicked {
                 id: message_id.to_string(),
-                landing: None,
-                frames_left: 1,
+                hold: RailLandingHold::default(),
+                at: std::time::Instant::now(),
             });
             self.scroller_state.update(cx, |sc, cx| {
                 sc.scroll_to_item(ix, cx);
