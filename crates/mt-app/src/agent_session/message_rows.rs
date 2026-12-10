@@ -30,7 +30,7 @@ use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, CompactionSizes, MessageAttachment,
     MessageTimeLabel, NoticeAction, NoticeKind, NoticeLevel, ReplyQuote, TurnStatus,
     USER_MESSAGE_COLLAPSED_HEIGHT_PX, classify_message_time, clipboard_line_endings,
-    decode_mt_file_link, format_message_time_full, format_token_count_short, format_turn_elapsed,
+    MessageLinkTarget, classify_message_link, format_message_time_full, format_token_count_short, format_turn_elapsed,
     month_short_en, reply_quote_first_line, should_collapse_user_message,
 };
 use mt_ui::tooltip::TooltipExt as _;
@@ -41,13 +41,13 @@ use crate::ui;
 use super::AgentSessionView;
 use super::code_block::session_code_block_actions;
 use super::icons::{
-    ICON_BRAIN, ICON_CHECK, ICON_CIRCLE_ALERT, ICON_COPY, ICON_DIFF, ICON_FILE,
+    ICON_BRAIN, ICON_CHECK, ICON_CIRCLE_ALERT, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_GIT_FORK,
     ICON_FILE_TEXT, ICON_IMAGE, ICON_INFO, ICON_LOADER, ICON_MINIMIZE, ICON_PENCIL, ICON_PLAY,
     ICON_REPLY, ICON_REWIND, ICON_ROTATE_CCW, ICON_SCROLL_TOP, ICON_TRIANGLE_ALERT, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
 use super::timeline::{
-    AssistantActions, MessageMenuTarget, RowEnv, centered, disclosure_chevron, row_top_gap,
+    AssistantActions, MessageMenuTarget, RowEnv, RowSegment, centered, disclosure_chevron, row_top_gap,
     show_message_context_menu, truncate_display, wrap_search_highlight,
 };
 
@@ -185,12 +185,74 @@ pub(super) fn stream_motion() -> gpui_base::TextViewMotion {
 }
 
 /// 正文里的链接：`mt-file:` 打开工作区文件，http(s) 走系统浏览器，其余不动。
-pub(super) fn open_message_link(href: &SharedString, window: &mut Window, cx: &mut App) {
-    if let Some(local_path) = decode_mt_file_link(href.as_ref()) {
-        let store = crate::store::AppStore::global(cx);
-        crate::workbench_area::open_active_file(store, PathBuf::from(local_path), None, window, cx);
-    } else if href.starts_with("http://") || href.starts_with("https://") {
-        cx.open_url(href.as_ref());
+/// 会话消息里链接点击要用的上下文（相对路径的基准、失败 toast 挂在哪个项目下）。
+/// `TextView::on_link_click` 要求 `Send + Sync`，所以只放纯数据。
+#[derive(Clone, Debug, Default)]
+pub(super) struct MessageLinkCtx {
+    pub cwd: PathBuf,
+    pub project_id: String,
+    pub title: String,
+}
+
+/// 消息里的链接被点（R3#36 / #37）：网址交给浏览器；文件跳到对应行列，Shift+点击用系统
+/// 默认程序打开；目录在文件树里定位（不在项目里就交给文件管理器）；不存在 / 解析不了时 toast。
+pub(super) fn open_message_link(
+    href: &SharedString,
+    ev: &gpui::ClickEvent,
+    ctx: &MessageLinkCtx,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let toast = |msg: String, cx: &mut App| {
+        crate::toast::push_message(
+            crate::notify::ToastKind::Info,
+            ctx.project_id.clone(),
+            ctx.title.clone(),
+            msg,
+            cx,
+        );
+    };
+    match classify_message_link(href.as_ref(), &ctx.cwd) {
+        MessageLinkTarget::Web(url) => cx.open_url(&url),
+        MessageLinkTarget::Ignore => {}
+        MessageLinkTarget::File { path, line, .. } => {
+            if path.as_os_str().is_empty() {
+                toast(tr!("agentSession", "linkUnresolved", path = href.to_string()), cx);
+                return;
+            }
+            if !path.exists() {
+                toast(
+                    tr!("agentSession", "linkFileNotFound", path = path.display().to_string()),
+                    cx,
+                );
+                return;
+            }
+            if ev.modifiers().shift {
+                crate::fs_ops::open_external(crate::fs_ops::ExternalOpen::DefaultApp, path, cx);
+                return;
+            }
+            if path.is_dir() {
+                let store = crate::store::AppStore::global(cx);
+                let in_project = store
+                    .read(cx)
+                    .project(&ctx.project_id)
+                    .is_some_and(|p| path.starts_with(&p.path));
+                if in_project {
+                    crate::file_tree::reveal_in_tree(&ctx.project_id, path, cx);
+                } else {
+                    crate::fs_ops::open_external(crate::fs_ops::ExternalOpen::DefaultApp, path, cx);
+                }
+                return;
+            }
+            let store = crate::store::AppStore::global(cx);
+            crate::workbench_area::open_active_file(
+                store,
+                path,
+                line.map(crate::file_viewer::LineTarget::line),
+                window,
+                cx,
+            );
+        }
     }
 }
 
@@ -338,8 +400,10 @@ pub(super) fn render_assistant_message(
     key: &str,
     message_id: &str,
     content: &SharedString,
+    segments: Option<&[RowSegment]>,
     raw_markdown: &str,
     actions: Option<&AssistantActions>,
+    fork_seq: Option<u64>,
     compact_top: bool,
     ix: usize,
     search_match: Option<bool>,
@@ -357,17 +421,54 @@ pub(super) fn render_assistant_message(
         env.md.body.clone()
     };
     let group = SharedString::from(format!("asst-msg-{message_id}"));
-    let body = gpui_base::TextView::markdown(SharedString::from(key.to_string()), content.clone())
-        .style(style)
-        .selectable(true)
-        .motion(stream_motion())
-        .code_block_actions(session_code_block_actions(
-            env.code_feedback,
-            scope,
-            tokens,
-            Some(group.clone()),
-        ))
-        .on_link_click(|href, _ev, window, cx| open_message_link(href, window, cx));
+    let markdown = |id: SharedString, text: SharedString| {
+        gpui_base::TextView::markdown(id, text)
+            .style(style.clone())
+            .selectable(true)
+            .motion(stream_motion())
+            .code_block_actions(session_code_block_actions(
+                env.code_feedback,
+                scope,
+                tokens,
+                Some(group.clone()),
+            ))
+            .on_link_click({
+                let link_ctx = env.link_ctx.clone();
+                move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+            })
+    };
+    // 有独占一行的图片：文字段与图片组交替（R3#20），否则整段一个 TextView
+    let body = match segments {
+        Some(segments) => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(segments.iter().enumerate().map(|(i, seg)| match seg {
+                RowSegment::Markdown(text) => markdown(
+                    SharedString::from(format!("{key}-seg{i}")),
+                    text.clone(),
+                )
+                .into_any_element(),
+                RowSegment::Images(images) => super::chat_images::render_image_group(
+                    &format!("{key}-seg{i}"),
+                    images,
+                    tokens,
+                    typo,
+                    view.clone(),
+                ),
+                RowSegment::Mermaid { code, fence } => super::chat_images::render_mermaid(
+                    &format!("{key}-seg{i}"),
+                    code,
+                    markdown(SharedString::from(format!("{key}-seg{i}-src")), fence.clone())
+                        .into_any_element(),
+                    tokens,
+                    typo,
+                    view.clone(),
+                ),
+            }))
+            .into_any_element(),
+        None => markdown(SharedString::from(key.to_string()), content.clone()).into_any_element(),
+    };
 
     let menu_target = MessageMenuTarget {
         author: "assistant",
@@ -375,11 +476,22 @@ pub(super) fn render_assistant_message(
         message_id: Some(message_id.to_string()),
         rewind: None,
         chat_busy: env.chat_busy,
+        fork_seq,
     };
     let view_menu = view.clone();
     let cwd_menu = env.cwd.to_path_buf();
     let controls = actions.map(|actions| {
-        render_agent_controls(key, message_id, raw_markdown, actions, &group, ix, env, view)
+        render_agent_controls(
+            key,
+            message_id,
+            raw_markdown,
+            actions,
+            fork_seq,
+            &group,
+            ix,
+            env,
+            view,
+        )
     });
     // 旧回复的操作行悬停才出、在正文下方的空隙里；最新回复的操作行在流里，环本来就圈着它
     let ring = landing_ring(
@@ -423,7 +535,7 @@ pub(super) fn render_assistant_message(
     .into_any_element()
 }
 
-/// 每回合一个的操作行（orca `NativeChatAgentControls`）：复制 · 回复 · 滚到顶部 · 时间戳。
+/// 每回合一个的操作行（orca `NativeChatAgentControls`）：复制 · 回复 · Fork · 滚到顶部 · 时间戳。
 /// 最新回复常显（20px、左移 5px、间距 4px）；旧回复的绝对定位在正文下方 16px、悬停才显。
 #[allow(clippy::too_many_arguments)]
 fn render_agent_controls(
@@ -431,6 +543,7 @@ fn render_agent_controls(
     message_id: &str,
     raw_markdown: &str,
     actions: &AssistantActions,
+    fork_seq: Option<u64>,
     group: &SharedString,
     ix: usize,
     env: &RowEnv<'_>,
@@ -489,6 +602,9 @@ fn render_agent_controls(
                 });
             })
         })
+        .children(fork_seq.map(|seq| {
+            render_fork_action(format!("asst-fork-{message_id}-{ix}"), seq, env, view.clone())
+        }))
         .child({
             let view = view.clone();
             control_btn(
@@ -533,6 +649,126 @@ fn render_agent_controls(
             .child(buttons)
             .into_any_element()
     }
+}
+
+/// 操作行里的 Fork 钮（orca `NativeChatForkAction`）：24px GitFork；这一条正在分叉时换成转圈，
+/// 别的回合正在分叉时置灰（tooltip「Forking this chat…」）。
+fn render_fork_action(
+    id: String,
+    turn_seq: u64,
+    env: &RowEnv<'_>,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let tokens = env.tokens;
+    let pending = env.fork_pending;
+    let tip = if pending.is_some() {
+        t("agentSession", "forkPending")
+    } else {
+        t("agentSession", "forkTooltip")
+    };
+    if pending == Some(turn_seq) {
+        return div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .size(px(CONTROL_BUTTON_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tip(tip)
+            .child(
+                icon(ICON_LOADER, CONTROL_ICON_PX, tokens.text_subtle).with_animation(
+                    "agent-fork-spin",
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |el, delta| el.rotation(delta),
+                ),
+            )
+            .into_any_element();
+    }
+    let btn = control_btn(id, ICON_GIT_FORK, tip, tokens.text_subtle, tokens);
+    if pending.is_some() {
+        return btn.opacity(0.5).cursor_default().into_any_element();
+    }
+    btn.on_click(move |_, window, cx| {
+        view.update(cx, |this, cx| this.fork_from_turn(turn_seq, window, cx));
+    })
+    .into_any_element()
+}
+
+/// 分叉会话继承历史之后的分隔线（orca `NativeChatForkedFromRow`）：两侧细线，中间是胶囊
+/// 「⑂ Forked from **源会话名** ›」，点了打开源会话；源会话已不在时只写「Forked from another chat」。
+pub(super) fn render_forked_from_row(
+    source_id: &str,
+    source_title: &str,
+    source_forked: bool,
+    source_missing: bool,
+    env: &RowEnv<'_>,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let tokens = env.tokens;
+    let typo = env.typo;
+    let rule = || div().flex_1().min_w(px(24.0)).h(px(1.0)).bg(tokens.border_soft);
+    let middle = if source_missing {
+        div()
+            .text_size(typo.xs_size())
+            .text_color(tokens.text_subtle)
+            .child(t("agentSession", "forkedFromUnknown"))
+            .into_any_element()
+    } else {
+        let name = if source_forked {
+            tr!("agentSession", "forkMarkedName", name = source_title)
+        } else {
+            source_title.to_string()
+        };
+        let sid = source_id.to_string();
+        div()
+            .id("agent-forked-from")
+            .min_w_0()
+            .max_w(relative(0.8))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded_full()
+            .border_1()
+            .border_color(tokens.border_soft)
+            .bg(tokens.chip_bg)
+            .hover(move |s| s.bg(tokens.chip_hover_bg))
+            .cursor_pointer()
+            .text_size(typo.xs_size())
+            .text_color(tokens.text_subtle)
+            .child(icon(ICON_GIT_FORK, 14.0, tokens.text_subtle))
+            .child(div().flex_none().child(t("agentSession", "forkedFrom")))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_body)
+                    .child(name),
+            )
+            .child(div().flex_none().child("›"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                gpui_component::GlobalState::suppress_text_selection(cx)
+            })
+            .on_click(move |_, window, cx| {
+                view.update(cx, |this, cx| this.open_fork_source(&sid, window, cx));
+            })
+            .into_any_element()
+    };
+    super::timeline::centered(
+        typo,
+        div()
+            .w_full()
+            .py(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(rule())
+            .child(middle)
+            .child(rule()),
+    )
+    .into_any_element()
 }
 
 // ─────────────────────────────── 用户气泡 ───────────────────────────────
@@ -618,7 +854,10 @@ pub(super) fn render_user_bubble(
                     )
                     .style(env.md.user.clone())
                     .selectable(true)
-                    .on_link_click(|href, _ev, window, cx| open_message_link(href, window, cx)),
+                    .on_link_click({
+                        let link_ctx = env.link_ctx.clone();
+                        move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+                    }),
                 ),
         )
         .when(!is_expanded, |el| {
@@ -763,6 +1002,7 @@ pub(super) fn render_user_bubble(
         message_id: Some(message_id.to_string()),
         rewind: (send_failed.is_none()).then_some((turn_seq, can_rewind)),
         chat_busy: env.chat_busy,
+        fork_seq: None,
     };
     let view_menu = view.clone();
     let cwd_menu = env.cwd.to_path_buf();
@@ -874,6 +1114,17 @@ fn render_sent_attachments(
     let tokens = env.tokens;
     let typo = env.typo;
     let cwd = env.cwd.to_path_buf();
+    // 这条消息里还在的图片：点哪张都进同一个画廊（R3#22 / #23）
+    let gallery: Vec<(PathBuf, String)> = attachments
+        .iter()
+        .filter_map(|att| match att {
+            MessageAttachment::LocalImage { name, path } if Path::new(path).is_file() => Some((
+                PathBuf::from(path),
+                if name.is_empty() { path.clone() } else { name.clone() },
+            )),
+            _ => None,
+        })
+        .collect();
     div()
         .flex()
         .flex_wrap()
@@ -885,21 +1136,27 @@ fn render_sent_attachments(
                 let path_buf = PathBuf::from(path);
                 if path_buf.is_file() {
                     let view = view.clone();
-                    let open_path = path_buf.clone();
-                    let open_name = label.clone();
+                    let gallery = gallery.clone();
+                    let index = gallery
+                        .iter()
+                        .position(|(p, _)| *p == path_buf)
+                        .unwrap_or(0);
+                    // orca `NativeChatImageTile`：80px 方形 cover、6px 圆角、悬停描边提亮
                     div()
                         .id(SharedString::from(format!("user-img-{id}-{aix}-{ix}")))
                         .size(px(80.0))
-                        .rounded(px(8.0))
+                        .rounded(px(6.0))
                         .overflow_hidden()
                         .border_1()
                         .border_color(tokens.code_border)
+                        .hover(move |s| s.border_color(tokens.text_subtle))
                         .cursor_pointer()
                         .tip(label)
                         .child(img(path_buf).size_full().object_fit(ObjectFit::Cover))
-                        .on_click(move |_, _window, cx| {
+                        .on_click(move |_, window, cx| {
+                            let gallery = gallery.clone();
                             view.update(cx, |this, cx| {
-                                this.open_image_preview(open_path.clone(), open_name.clone(), cx);
+                                this.open_image_preview(gallery, index, window, cx);
                             });
                         })
                         .into_any_element()
@@ -1736,6 +1993,7 @@ pub(super) fn render_reasoning_entry(
     tokens: ChatTokens,
     typo: ChatTypography,
     is_open: bool,
+    link_ctx: &std::sync::Arc<MessageLinkCtx>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
     let faint = tokens.text_subtle;
@@ -1808,7 +2066,11 @@ pub(super) fn render_reasoning_entry(
                     )
                     .style(message_markdown_style(tokens, typo, faint, true))
                     .selectable(true)
-                    .motion(stream_motion()),
+                    .motion(stream_motion())
+                    .on_link_click({
+                        let link_ctx = link_ctx.clone();
+                        move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+                    }),
                 ),
         )
     });

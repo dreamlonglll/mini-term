@@ -80,6 +80,28 @@ const CLICK_SLOP: f32 = 4.0;
 pub enum ImageLightboxEvent {
     /// 用户关掉了浮层(Esc / × / 点遮罩)。宿主收到后 drop 实体即可。
     Dismissed,
+    /// 画廊要切到第几张(←/→、工具栏 ‹ ›)。宿主取到那张图后调 [`ImageLightbox::replace_image`]。
+    Navigate(usize),
+    /// 「复制图片」完成(复制成 PNG)。
+    Copied,
+    /// 「下载」存好了。
+    Saved(std::path::PathBuf),
+    /// 复制 / 下载失败(原因)。
+    ActionFailed(String),
+}
+
+/// 画廊位置(聊天图片查看器用;文件预览不开):第几张 / 共几张。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightboxGallery {
+    pub index: usize,
+    pub count: usize,
+}
+
+/// 图片操作(复制成 PNG、下载)。`source` = 本地原文件(下载时原样拷贝;没有就把位图存成 PNG)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightboxActions {
+    pub name: String,
+    pub source: Option<std::path::PathBuf>,
 }
 
 /// 一次按住拖动的锚点。
@@ -125,6 +147,8 @@ pub struct ImageLightbox {
     closing: bool,
     /// 覆盖物栈里的登记还在不在(关闭那一刻就摘,drop 时只摘自己还没摘的那份)。
     registered: bool,
+    gallery: Option<LightboxGallery>,
+    actions: Option<LightboxActions>,
 }
 
 impl EventEmitter<ImageLightboxEvent> for ImageLightbox {}
@@ -178,9 +202,150 @@ impl ImageLightbox {
             origin: point(f32::from(at.x), f32::from(at.y)),
             closing: false,
             registered: true,
+            gallery: None,
+            actions: None,
         };
         this.fit();
         this
+    }
+
+    /// 打开画廊翻页(←/→ 与工具栏 ‹ n / total ›)。只有一张时不显示。
+    pub fn with_gallery(mut self, gallery: LightboxGallery) -> Self {
+        self.gallery = (gallery.count > 1).then_some(gallery);
+        self
+    }
+
+    /// 打开「复制图片」「下载」。
+    pub fn with_actions(mut self, actions: LightboxActions) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    /// 画廊翻到另一张:换图、回到适应窗口。
+    pub fn replace_image(
+        &mut self,
+        image: Arc<gpui::RenderImage>,
+        natural: Size<f32>,
+        pixelate: bool,
+        index: usize,
+        actions: Option<LightboxActions>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tile) = self.pixel_tiles.release_all() {
+            cx.drop_image(tile, None);
+        }
+        self.image = image;
+        self.natural = size(natural.width.max(1.0), natural.height.max(1.0));
+        self.pixelate = pixelate;
+        if let Some(g) = self.gallery.as_mut() {
+            g.index = index.min(g.count.saturating_sub(1));
+        }
+        if actions.is_some() {
+            self.actions = actions;
+        }
+        self.drag = None;
+        self.fit();
+        cx.notify();
+    }
+
+    /// 画廊往前 / 往后一张(到头不绕回,同 orca)。
+    fn navigate(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(g) = self.gallery else {
+            return;
+        };
+        let target = if forward {
+            (g.index + 1 < g.count).then_some(g.index + 1)
+        } else {
+            g.index.checked_sub(1)
+        };
+        if let Some(target) = target {
+            cx.emit(ImageLightboxEvent::Navigate(target));
+        }
+    }
+
+    /// 当前这张编码成 PNG(第一帧;gpui 的位图是 BGRA)。
+    fn encode_png(&self) -> Result<Vec<u8>, String> {
+        let bytes = self.image.as_bytes(0).ok_or_else(|| "no frame".to_string())?;
+        let dims = self.image.size(0);
+        let (w, h) = (dims.width.0.max(0) as u32, dims.height.0.max(0) as u32);
+        let mut rgba = bytes.to_vec();
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for px in pixels {
+            px.swap(0, 2);
+        }
+        let buf = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "bad frame".to_string())?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        buf.write_to(&mut out, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        Ok(out.into_inner())
+    }
+
+    /// 「复制图片」:复制成 PNG(orca「Copied as PNG」)。
+    fn copy_image(&mut self, cx: &mut Context<Self>) {
+        match self.encode_png() {
+            Ok(png) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(
+                    gpui::ImageFormat::Png,
+                    png,
+                )));
+                cx.emit(ImageLightboxEvent::Copied);
+            }
+            Err(err) => cx.emit(ImageLightboxEvent::ActionFailed(err)),
+        }
+    }
+
+    /// 「下载」:选个位置存下来。本地原文件原样拷贝,其余存成 PNG。
+    fn save_image(&mut self, cx: &mut Context<Self>) {
+        let Some(actions) = self.actions.clone() else {
+            return;
+        };
+        let suggested = match &actions.source {
+            Some(src) => src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| actions.name.clone()),
+            None => {
+                let stem = actions.name.rsplit_once('.').map_or(actions.name.as_str(), |(s, _)| s);
+                format!("{}.png", if stem.is_empty() { "image" } else { stem })
+            }
+        };
+        // 默认落在「下载」目录(没有就家目录);mt-app 不为这一处引 dirs
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from);
+        let dir = home
+            .as_ref()
+            .map(|h| h.join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or(home)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let png = if actions.source.is_none() {
+            match self.encode_png() {
+                Ok(png) => Some(png),
+                Err(err) => {
+                    cx.emit(ImageLightboxEvent::ActionFailed(err));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let picked = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = picked.await else {
+                return;
+            };
+            let result = match (&actions.source, png) {
+                (Some(src), _) => std::fs::copy(src, &dest).map(|_| ()),
+                (None, Some(png)) => std::fs::write(&dest, png),
+                (None, None) => Ok(()),
+            };
+            let _ = this.update(cx, |_, cx| match result {
+                Ok(()) => cx.emit(ImageLightboxEvent::Saved(dest)),
+                Err(err) => cx.emit(ImageLightboxEvent::ActionFailed(err.to_string())),
+            });
+        })
+        .detach();
     }
 
     /// 视口里留给图片的那块(扣掉四周留白与上下两条)。
@@ -365,8 +530,14 @@ impl ImageLightbox {
         let Some(action) = lightbox_key_action(&ks.key, &ks.modifiers) else {
             return;
         };
+        // 没开画廊时 ←/→ 照旧不归浮层管
+        if matches!(action, LightboxKey::Prev | LightboxKey::Next) && self.gallery.is_none() {
+            return;
+        }
         cx.stop_propagation();
         match action {
+            LightboxKey::Prev => self.navigate(false, cx),
+            LightboxKey::Next => self.navigate(true, cx),
             LightboxKey::Dismiss => self.dismiss(window, cx),
             LightboxKey::ZoomIn => self.step(true, cx),
             LightboxKey::ZoomOut => self.step(false, cx),
@@ -579,6 +750,33 @@ impl ImageLightbox {
             // 工具栏底板自己也截住鼠标事件:点到尺寸文字或按钮缝隙不误关浮层
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // 画廊:‹ n / total ›(聊天图片查看器;文件预览没有)
+            .when_some(self.gallery, |el, g| {
+                el.child(Self::tool_button(
+                    "lightbox-prev",
+                    "‹",
+                    t("fileViewer", "lightboxPrev"),
+                    g.index > 0,
+                    |this, _window, cx| this.navigate(false, cx),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .text_size(ui::font_px(12.0))
+                        .text_color(ui::text_secondary())
+                        .child(format!("{} / {}", g.index + 1, g.count)),
+                )
+                .child(Self::tool_button(
+                    "lightbox-next",
+                    "›",
+                    t("fileViewer", "lightboxNext"),
+                    g.index + 1 < g.count,
+                    |this, _window, cx| this.navigate(true, cx),
+                    cx,
+                ))
+                .child(Self::toolbar_divider())
+            })
             .child(
                 div()
                     .px(px(6.0))
@@ -635,6 +833,24 @@ impl ImageLightbox {
                 cx,
             ))
             .child(Self::toolbar_divider())
+            // 图片操作:复制成 PNG、下载(聊天图片查看器)
+            .when(self.actions.is_some(), |el| {
+                el.child(Self::mode_button(
+                    "lightbox-copy",
+                    t("fileViewer", "lightboxCopy"),
+                    false,
+                    |this, _window, cx| this.copy_image(cx),
+                    cx,
+                ))
+                .child(Self::mode_button(
+                    "lightbox-save",
+                    t("fileViewer", "lightboxDownload"),
+                    false,
+                    |this, _window, cx| this.save_image(cx),
+                    cx,
+                ))
+                .child(Self::toolbar_divider())
+            })
             .child(Self::tool_button(
                 "lightbox-close",
                 "×",
@@ -847,6 +1063,8 @@ fn double_click_target_zoom(fitted: bool, zoom: f32) -> Option<f32> {
 /// 浮层认的按键。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LightboxKey {
+    Prev,
+    Next,
     Dismiss,
     ZoomIn,
     ZoomOut,
@@ -867,6 +1085,8 @@ fn lightbox_key_action(key: &str, mods: &Modifiers) -> Option<LightboxKey> {
         "-" | "minus" => Some(LightboxKey::ZoomOut),
         "0" => Some(LightboxKey::Fit),
         "1" => Some(LightboxKey::ActualSize),
+        "left" => Some(LightboxKey::Prev),
+        "right" => Some(LightboxKey::Next),
         _ => None,
     }
 }
@@ -1080,6 +1300,9 @@ mod tests {
         );
         assert_eq!(lightbox_key_action("+", &alt), None);
         assert_eq!(lightbox_key_action("1", &alt), None);
+        // 画廊翻页(没开画廊时 `navigate` 什么都不做)
+        assert_eq!(lightbox_key_action("left", &plain), Some(LightboxKey::Prev));
+        assert_eq!(lightbox_key_action("right", &plain), Some(LightboxKey::Next));
     }
 
     #[test]

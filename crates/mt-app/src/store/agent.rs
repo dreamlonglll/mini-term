@@ -39,7 +39,12 @@ impl AgentTabSummary {
             id: st.id.clone(),
             project_id: st.project_id.clone(),
             driver: st.driver,
-            title: st.title.clone(),
+            // 分叉出来的会话名字前带「Fork ·」（orca `forkMarkedNameText`）
+            title: if st.forked_from.is_some() {
+                crate::i18n::tr!("agentSession", "forkMarkedName", name = st.title.as_str())
+            } else {
+                st.title.clone()
+            },
             cli_session_id: st.cli_session_id.clone(),
             cwd: st.cwd.to_string_lossy().into_owned(),
             pane_status: st.status.to_pane_status(),

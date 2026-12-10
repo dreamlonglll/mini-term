@@ -22,7 +22,6 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::diff::DiffState;
-use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_app_core::agent_session::{
     AgentRunStatus, AgentThreadState, CompactionSizes, InlineFileDiff, InteractionRecord,
@@ -32,10 +31,12 @@ use mt_app_core::agent_session::{
     ToolCategory, ToolLineInput, ToolLineLabel, ToolStatus, TurnDiffAggregate, TurnDiffRef,
     TurnStatus, WebSearchResult, aggregate_turn_diffs, clipboard_line_endings,
     collect_subagent_summaries, completed_plan_steps, diff_plan_steps, escape_single_tildes,
-    extract_candidate_file_paths, format_run_duration_secs, format_tool_duration,
-    format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, parse_compaction_sizes,
+    extract_candidate_file_paths, fork_context_floor, format_run_duration_secs, format_tool_duration,
+    format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index,
+    parse_compaction_sizes, NewRowsAnchor, NewRowsRow, MessageSegment, classify_chat_image_src,
+    split_standalone_images,
     retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
-    subagent_group_header, tool_line_label, tool_run_headline,
+    subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
 };
 use mt_app_core::agent_session::chat_layout::TRANSCRIPT_COLUMN_PAD_PX;
 
@@ -49,11 +50,13 @@ use super::code_block::{CODE_HEADER_HEIGHT, SessionCodeFeedback};
 use super::message_rows::{
     CompactionState, MessageStyles, compaction_sizes_text, render_activity_line,
     render_assistant_message, render_compaction_row, render_divider_row, render_info_event_notice,
-    render_notice_row, render_reasoning_entry, render_turn_status_bar, render_user_bubble,
+    render_forked_from_row, render_notice_row, render_reasoning_entry, render_turn_status_bar,
+    render_user_bubble,
 };
 use super::diff_view::{render_edit_diff_row, render_turn_diff_summary_card};
 use super::icons::{
-    ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_LIST_CHECKS,
+    ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_GIT_FORK,
+    ICON_LIST_CHECKS,
     ICON_LOADER, ICON_PLUG, ICON_QUOTE, ICON_REPLY, ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE,
     ICON_TASK_FAILED, ICON_TASK_PENDING, ICON_TASK_SKIPPED, icon, run_category_icon,
     tool_category_icon,
@@ -66,18 +69,56 @@ use super::tool_words::{
 };
 use mt_ui::tooltip::TooltipExt as _;
 
+/// 助手正文按独占一行的图片切开后的一段（见 `mt_app_core::agent_session::split_standalone_images`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum RowSegment {
+    /// 清洗 + 路径链接后的 Markdown。
+    Markdown(SharedString),
+    Images(Vec<super::chat_images::RowImage>),
+    /// ```mermaid 围栏（R3#40）：`fence` 是含围栏的源码（画好之前 / 画不出来时显示它）。
+    Mermaid {
+        code: std::sync::Arc<str>,
+        fence: SharedString,
+    },
+}
+
+/// 顶部历史加载条的固定高度（orca 的哨兵 40px）。
+const HISTORY_LOADER_HEIGHT_PX: f32 = 32.0;
+
+/// 顶部历史加载条的状态（orca `NativeChatHistoryLoader`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum HistoryLoaderPhase {
+    /// 自动加载开着、没在加载：只占位，什么都不画（orca 的哨兵本身不可见）。
+    Idle,
+    /// 自动加载已停（上次失败或上次没拿到新行）：显示「Load earlier messages」按钮。
+    Manual,
+    /// 加载超过 200ms：淡色「Loading earlier messages…」。
+    Loading,
+    /// 加载失败：红字「Couldn't load earlier messages.」+「Retry」；参数是错误详情（悬停提示）。
+    Failed(String),
+}
+
 /// 供 `MessageScroller` 变高虚拟化消费的扁平时间线行。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TimelineRow {
-    /// 顶部历史分页加载条（§5.1：仅在有更早回合时出现，200ms 延迟展示加载中，支持失败重试与手动点击）。
+    /// 顶部历史分页加载条（R5#21：仅在有更早回合时出现；固定高度，换状态不顶动下面的正文）。
     HistoryLoader {
         key: String,
-        loading: bool,
-        error: Option<String>,
+        phase: HistoryLoaderPhase,
     },
     /// 离开期间到达的新消息之前插入的「NEW」细分隔线（§5.1：一输入即消失）。
     NewDivider {
         key: String,
+    },
+    /// 分叉会话继承的历史之后那条「Forked from」分隔线（orca `NativeChatForkedFromRow`，R3#34）。
+    ForkedFrom {
+        key: String,
+        source_id: String,
+        source_title: String,
+        /// 源会话自己也是 fork（名字带「Fork ·」）。
+        source_forked: bool,
+        /// 源会话已不在库里：只写「Forked from another chat」，不可点。
+        source_missing: bool,
     },
     UserBubble {
         key: String,
@@ -168,6 +209,10 @@ pub(super) enum TimelineRow {
         finished: bool,
         /// 回合的操作行挂在这一条下面（每回合只有最后一段正文有，进行中的回合没有）。
         actions: Option<AssistantActions>,
+        /// 这条回复所在回合可以「Fork from this response」（操作行的 Fork 钮 / 右键菜单），值是回合 seq。
+        fork_seq: Option<u64>,
+        /// 定稿正文里有独占一行的图片时按图片切开的几段（R3#20）；没有时 `None`，照旧整段画 `content`。
+        segments: Option<Vec<RowSegment>>,
         compact_top: bool,
     },
     /// 上下文压缩分隔行（orca `NativeChatCompactionRow`）：压缩完成 / 压缩失败。
@@ -222,6 +267,7 @@ impl KeyedRow for TimelineRow {
         match self {
             Self::HistoryLoader { key, .. }
             | Self::NewDivider { key }
+            | Self::ForkedFrom { key, .. }
             | Self::UserBubble { key, .. }
             | Self::TurnStatusBar { key, .. }
             | Self::WorkLog { key, .. }
@@ -294,6 +340,8 @@ pub(super) enum WorkLogEntry {
     Thinking {
         id: String,
         text: String,
+        /// 定稿后把已核实存在的文件路径改写成链接的版本（R3#36：推理正文同样识别）；没有可改的为 `None`。
+        linked: Option<String>,
         estimated_tokens: Option<u64>,
         duration_ms: Option<u64>,
         finished: bool,
@@ -336,12 +384,14 @@ impl WorkLogEntry {
 
 /// 投影附加选项（§5.1 历史分页、NEW 分隔线、§5.2 已验证存在的文件路径表）。
 pub(super) struct ProjectOptions<'a> {
-    /// `Some((loading_visible, error))` 时在时间线顶部挂载历史分页提示行。
-    pub history_loader: Option<(bool, Option<String>)>,
-    /// 若提供且匹配某行 key、且其后存在更新消息，则在其下一行前插入 `TimelineRow::NewDivider`。
-    pub new_divider_after_key: Option<&'a str>,
+    /// `Some(phase)` 时在时间线顶部挂载历史分页提示行。
+    pub history_loader: Option<HistoryLoaderPhase>,
+    /// 读者回来时定下的 NEW 锚点（R5#8）：锚点之后有正文行时插入 `TimelineRow::NewDivider`。
+    pub new_divider: Option<&'a NewRowsAnchor>,
     /// 已在后台批量验证存在的文件路径映射：`候选规范路径 -> 绝对路径`。
     pub verified_file_paths: &'a HashMap<String, String>,
+    /// 分叉会话的源会话此刻的情况：`(当前名字，开着时取实时标题；库里已没有它)`。
+    pub fork_source: Option<(&'a str, bool)>,
 }
 
 /// 兼容无附加选项的投影薄包装（用于单测及初始投影）。
@@ -356,9 +406,10 @@ pub(super) fn project_rows(
         expanded_turns,
         now_ms,
         &ProjectOptions {
-            history_loader: state.has_older_turns.then_some((false, None)),
-            new_divider_after_key: None,
+            history_loader: state.has_older_turns.then_some(HistoryLoaderPhase::Idle),
+            new_divider: None,
             verified_file_paths: &empty_verified,
+            fork_source: None,
         },
     )
 }
@@ -371,14 +422,35 @@ pub(super) fn project_rows_with_options(
     opts: &ProjectOptions<'_>,
 ) -> Vec<TimelineRow> {
     let mut rows = Vec::new();
-    if let Some((loading, error)) = &opts.history_loader {
+    if let Some(phase) = &opts.history_loader {
         rows.push(TimelineRow::HistoryLoader {
             key: "history-loader".into(),
-            loading: *loading,
-            error: error.clone(),
+            phase: phase.clone(),
         });
     }
     let total_turns = state.turns.len();
+    // 「Fork from this response」：最近一次清空上下文之前的回复不给分叉（orca contextFloorSequence）
+    let fork_floor = fork_context_floor(state);
+    // 分叉会话：继承历史之后画「Forked from」分隔线；继承的回合一个都没载入（分页）时画在最前
+    let forked_from_row = state.forked_from.as_ref().map(|origin| {
+        let (title, missing) = opts
+            .fork_source
+            .map(|(title, missing)| (title.to_string(), missing))
+            .unwrap_or_else(|| (origin.source_title.clone(), false));
+        TimelineRow::ForkedFrom {
+            key: "forked-from".into(),
+            source_id: origin.source_id.clone(),
+            source_title: title,
+            source_forked: origin.source_forked,
+            source_missing: missing,
+        }
+    });
+    let fork_through = state.forked_from.as_ref().map(|o| o.through_seq);
+    if let (Some(row), Some(through)) = (forked_from_row.as_ref(), fork_through)
+        && state.turns.first().is_none_or(|t| t.seq > through)
+    {
+        rows.push(row.clone());
+    }
 
     // 每回合一个操作行（orca `NativeChatAgentControls`）：挂在回合最后一段主线正文下，
     // 回合进行中不出；全会话最新的那条常显，其余悬停才显。
@@ -396,6 +468,7 @@ pub(super) fn project_rows_with_options(
             .iter()
             .any(|t| t.status == TurnStatus::Completed);
         let turn_in_progress = turn.status == TurnStatus::InProgress;
+        let fork_seq = turn_offers_fork(turn, fork_floor).then_some(turn.seq);
         let items = &turn.items;
         let (has_collapsible_work, final_answer_idx) = split_turn_work_and_answer(items);
         let work_expanded = turn_in_progress || expanded_turns.contains(&turn.seq);
@@ -518,13 +591,14 @@ pub(super) fn project_rows_with_options(
                     )
                 });
                 let is_active = is_last_turn && turn_in_progress && (at_tail || seg_running);
-                if let Some(row) = build_work_log_row(
+                if let Some(mut row) = build_work_log_row(
                     turn.seq,
                     seg_idx,
                     is_active,
                     seg_items,
                     emitted_agent_in_turn,
                 ) {
+                    link_finished_reasoning(&mut row, opts.verified_file_paths);
                     rows.push(row);
                     emitted_agent_in_turn = true;
                     // 只有停在末尾的进行中摘要才顶替底部活动行；后面已经在出正文时活动行照常
@@ -598,6 +672,11 @@ pub(super) fn project_rows_with_options(
                         timestamp_ms: turn.completed_at_ms,
                         is_latest: latest_holder == Some((turn.seq, id.as_str())),
                     });
+                    // 独占一行的图片只在定稿后拎出来（流式期间换结构会打断淡入）
+                    let segments = finished
+                        .then(|| split_standalone_images(markdown))
+                        .flatten()
+                        .map(|segs| row_segments(segs, &state.cwd, opts.verified_file_paths));
                     rows.push(TimelineRow::AssistantMessage {
                         key: format!("md-{}-{id}", turn.seq),
                         message_id: format!("{}-{id}", turn.seq),
@@ -606,6 +685,8 @@ pub(super) fn project_rows_with_options(
                         raw_markdown: markdown.clone(),
                         finished: *finished,
                         actions,
+                        fork_seq,
+                        segments,
                         compact_top: emitted_agent_in_turn,
                     });
                     emitted_agent_in_turn = true;
@@ -724,27 +805,121 @@ pub(super) fn project_rows_with_options(
                 });
             }
         }
-    }
 
-    // §5.1：离开期间到达的新消息之前插入 NEW 分隔线
-    if let Some(after_key) = opts.new_divider_after_key
-        && let Some(pos) = rows.iter().position(|r| r.row_key() == after_key)
-    {
-        let insert_at = pos + 1;
-        let has_new_content_after = rows[insert_at..]
-            .iter()
-            .any(|r| !matches!(r, TimelineRow::ActivityLine { .. }));
-        if has_new_content_after {
-            rows.insert(
-                insert_at,
-                TimelineRow::NewDivider {
-                    key: "new-divider".into(),
-                },
-            );
+        if fork_through == Some(turn.seq)
+            && let Some(row) = forked_from_row.as_ref()
+        {
+            rows.push(row.clone());
         }
     }
 
+    // R5#8：离开期间新到（或继续长）的第一行之前插入 NEW 分隔线
+    if let Some(anchor) = opts.new_divider
+        && let Some(insert_at) = new_rows_insert_index(anchor, &new_rows_view(&rows))
+    {
+        rows.insert(
+            insert_at,
+            TimelineRow::NewDivider {
+                key: "new-divider".into(),
+            },
+        );
+    }
+
     rows
+}
+
+/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化）再加路径链接，图片按来源分类。
+fn row_segments(
+    segments: Vec<MessageSegment>,
+    cwd: &Path,
+    verified: &HashMap<String, String>,
+) -> Vec<RowSegment> {
+    segments
+        .into_iter()
+        .map(|seg| match seg {
+            MessageSegment::Text(text) => {
+                let sanitized = sanitize_session_markdown(&escape_single_tildes(&text));
+                RowSegment::Markdown(SharedString::from(linkify_verified_file_paths(
+                    &sanitized, verified,
+                )))
+            }
+            MessageSegment::Mermaid { code, fence } => RowSegment::Mermaid {
+                code: std::sync::Arc::from(code),
+                fence: SharedString::from(fence),
+            },
+            MessageSegment::Images(images) => RowSegment::Images(
+                images
+                    .into_iter()
+                    .map(|image| super::chat_images::RowImage {
+                        src: classify_chat_image_src(&image.src, cwd),
+                        alt: image.alt,
+                        href: image.href,
+                    })
+                    .collect(),
+            ),
+        })
+        .collect()
+}
+
+/// 定稿的推理正文里已核实存在的文件路径改写成链接（存进 `linked`，查找仍按原文）。
+fn link_finished_reasoning(row: &mut TimelineRow, verified: &HashMap<String, String>) {
+    if verified.is_empty() {
+        return;
+    }
+    let TimelineRow::WorkLog { entries, .. } = row else {
+        return;
+    };
+    for entry in entries {
+        if let WorkLogEntry::Thinking {
+            text,
+            linked,
+            finished: true,
+            ..
+        } = entry
+        {
+            let out = linkify_verified_file_paths(text, verified);
+            if out != *text {
+                *linked = Some(out);
+            }
+        }
+    }
+}
+
+/// 时间线行在 NEW 判定里的样子（orca 只给有日志位置的正文行标：活动行、加载条、各种分隔线不算）。
+pub(super) fn new_rows_view(rows: &[TimelineRow]) -> Vec<NewRowsRow<'_>> {
+    rows.iter()
+        .map(|r| NewRowsRow {
+            key: r.row_key(),
+            counts: !matches!(
+                r,
+                TimelineRow::ActivityLine { .. }
+                    | TimelineRow::NewDivider { .. }
+                    | TimelineRow::HistoryLoader { .. }
+                    | TimelineRow::ForkedFrom { .. }
+            ),
+            size: match r {
+                TimelineRow::AssistantMessage { raw_markdown, .. } => raw_markdown.len(),
+                TimelineRow::WorkLog { entries, .. } => entries.len(),
+                _ => 0,
+            },
+        })
+        .collect()
+}
+
+/// 回合进行中时助手正在写的那一行（最后一条回复或运行段，orca `nativeChatLeftAt` 的 writer）。
+pub(super) fn writing_row_key<'a>(state: &AgentThreadState, rows: &'a [TimelineRow]) -> Option<&'a str> {
+    if state.turns.last().is_none_or(|t| t.status != TurnStatus::InProgress) {
+        return None;
+    }
+    rows.iter()
+        .rev()
+        .find(|r| {
+            matches!(
+                r,
+                TimelineRow::AssistantMessage { .. } | TimelineRow::WorkLog { .. }
+            )
+        })
+        .map(|r| r.row_key())
 }
 
 /// 会话内查找（Ctrl+F）：大小写不敏感匹配所有可搜索时间线行，返回行索引升序列表。
@@ -998,6 +1173,7 @@ fn build_work_log_row(
             } => entries.push(WorkLogEntry::Thinking {
                 id: id.clone(),
                 text: text.clone(),
+                linked: None,
                 estimated_tokens: *estimated_tokens,
                 duration_ms: *duration_ms,
                 finished: *finished,
@@ -1237,6 +1413,10 @@ pub(super) struct RowEnv<'a> {
     pub landing_key: Option<&'a str>,
     /// 会话正忙（运行中 / 连接中 / 停止中）：「回到此处」不可用。
     pub chat_busy: bool,
+    /// 正在分叉的回合（Fork 钮转圈，其余 Fork 钮暂时不可点）。
+    pub fork_pending: Option<u64>,
+    /// 消息里链接点击的上下文（相对路径基准、toast 归属）。
+    pub link_ctx: &'a std::sync::Arc<super::message_rows::MessageLinkCtx>,
 }
 
 /// 渲染单行扁平时间线条目（适配 `MessageScroller` 回调签名）。
@@ -1260,70 +1440,98 @@ pub(super) fn render_row(
         ..
     } = *env;
     let rendered = match row {
-        TimelineRow::HistoryLoader { loading, error, .. } => {
+        TimelineRow::HistoryLoader { phase, .. } => {
+            // 固定高度：换状态（空白 → 加载中 → 失败）不顶动下面的正文（orca 的哨兵在流外）
             let view_click = view.clone();
-            return centered(
-                typo,
-                div()
-                    .w_full()
-                    .pb(px(12.0))
+            let body = match phase {
+                HistoryLoaderPhase::Idle => div().into_any_element(),
+                HistoryLoaderPhase::Loading => div()
+                    .text_size(typo.xxs_size())
+                    .text_color(ui::with_alpha(tokens.text_muted, 0.7))
+                    .child(t("agentSession", "loadingOlderMessages"))
+                    .into_any_element(),
+                HistoryLoaderPhase::Failed(err) => div()
                     .flex()
-                    .justify_center()
-                    .child(if let Some(err) = error {
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
                         div()
-                            .id("agent-history-loader-retry")
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.card_bg)
-                            .border_1()
-                            .border_color(ui::with_alpha(tokens.error, 0.45))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(tokens.hover_bg))
+                            .id("agent-history-loader-error")
                             .text_size(typo.xxs_size())
                             .text_color(tokens.error)
-                            .child(format!(
-                                "{} ({}) · {}",
-                                t("agentSession", "loadOlderFailed"),
-                                err,
-                                t("agentSession", "retryTurn")
-                            ))
-                            .on_click(move |_, _window, cx| {
-                                view_click.update(cx, |this, cx| this.trigger_load_older_turns(cx));
-                            })
-                            .into_any_element()
-                    } else if *loading {
+                            .tip(truncate_display(err, 600))
+                            .child(t("agentSession", "loadOlderFailed")),
+                    )
+                    .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(4.0))
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(ShimmerText::new(t("agentSession", "loadingOlderMessages")))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("agent-history-loader-btn")
-                            .px(px(12.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.pill_bg)
+                            .id("agent-history-loader-retry")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
                             .border_1()
                             .border_color(tokens.border_soft)
                             .cursor_pointer()
                             .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
                             .text_size(typo.xxs_size())
                             .text_color(tokens.text_muted)
-                            .child(t("agentSession", "loadOlderMessages"))
+                            .child(t("agentSession", "retryTurn"))
                             .on_click(move |_, _window, cx| {
                                 view_click.update(cx, |this, cx| this.trigger_load_older_turns(cx));
-                            })
-                            .into_any_element()
-                    }),
+                            }),
+                    )
+                    .into_any_element(),
+                HistoryLoaderPhase::Manual => div()
+                    .id("agent-history-loader-btn")
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
+                    .text_size(typo.xxs_size())
+                    .text_color(tokens.text_muted)
+                    .child(t("agentSession", "loadOlderMessages"))
+                    .on_click(move |_, _window, cx| {
+                        view_click.update(cx, |this, cx| this.trigger_load_older_turns(cx));
+                    })
+                    .into_any_element(),
+            };
+            return centered(
+                typo,
+                div()
+                    .w_full()
+                    .h(px(HISTORY_LOADER_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(body),
             )
             .into_any_element();
         }
 
+        TimelineRow::ForkedFrom {
+            source_id,
+            source_title,
+            source_forked,
+            source_missing,
+            ..
+        } => {
+            return render_forked_from_row(
+                source_id,
+                source_title,
+                *source_forked,
+                *source_missing,
+                env,
+                view,
+            );
+        }
+
         TimelineRow::NewDivider { .. } => {
+            // orca `NativeChatNewRowsMarker`：左侧「NEW」11px 半粗大写、右侧一条 50% 细线，
+            // chat-unread 色，300ms 淡入；不接点击
             return centered(
                 typo,
                 div()
@@ -1331,20 +1539,21 @@ pub(super) fn render_row(
                     .py(px(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().h(px(1.0)).bg(ui::with_alpha(tokens.accent, 0.45)))
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(tokens.accent_subtle)
-                            .text_size(px(10.0))
+                            .flex_none()
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.accent)
-                            .child(t("agentSession", "newMessagesDivider")),
+                            .text_color(tokens.unread)
+                            .child(t("agentSession", "newMessagesDivider").to_uppercase()),
                     )
-                    .child(div().flex_1().h(px(1.0)).bg(ui::with_alpha(tokens.accent, 0.45))),
+                    .child(div().flex_1().h(px(1.0)).bg(ui::with_alpha(tokens.unread, 0.5)))
+                    .with_animation(
+                        "agent-new-rows-marker",
+                        Animation::new(Duration::from_millis(300)).with_easing(gpui::ease_out_quint()),
+                        |el, delta| el.opacity(delta),
+                    ),
             )
             .into_any_element();
         }
@@ -1440,6 +1649,7 @@ pub(super) fn render_row(
             expanded,
             copied_msg_id,
             diff_cache,
+            env.link_ctx,
             view,
         ),
 
@@ -1513,14 +1723,18 @@ pub(super) fn render_row(
             content,
             raw_markdown,
             actions,
+            fork_seq,
+            segments,
             compact_top,
             ..
         } => render_assistant_message(
             key,
             message_id,
             content,
+            segments.as_deref(),
             raw_markdown,
             actions.as_ref(),
+            *fork_seq,
             *compact_top,
             ix,
             search_match,
@@ -1710,6 +1924,8 @@ pub(super) struct MessageMenuTarget {
     pub rewind: Option<(u64, bool)>,
     /// 会话正忙：「回到此处」置灰并在下面说明原因（orca `Available when chat is idle`）。
     pub chat_busy: bool,
+    /// 助手回复所在回合可以分叉：菜单给「Fork from this response」。
+    pub fork_seq: Option<u64>,
 }
 
 /// §5.2 时间线右键菜单（orca `NativeChatContextMenuTargetItems` + 面板段）：
@@ -1834,7 +2050,22 @@ pub(super) fn show_message_context_menu(
         entries.push(MenuEntry::Item(item));
     }
 
-    // 7. 面板段（查找 / 复制上下文 / 复制会话 ID / 关闭标签页）
+    // 7. Fork from this response（助手回复所在回合可分叉时；正在分叉别的回合时置灰）
+    if let Some(turn_seq) = target.fork_seq {
+        let view_fork = view.clone();
+        let pending = view.read(cx).fork_pending();
+        let mut item = MenuItem::new(t("agentSession", "forkAction"))
+            .icon(|_, _| menu_icon(ICON_GIT_FORK))
+            .on_click(move |window, cx| {
+                view_fork.update(cx, |this, cx| this.fork_from_turn(turn_seq, window, cx));
+            });
+        if pending.is_some() {
+            item = item.disabled(true).detail(t("agentSession", "forkPending"));
+        }
+        entries.push(MenuEntry::Item(item));
+    }
+
+    // 8. 面板段（查找 / 复制上下文 / 复制会话 ID / 关闭标签页）
     if !entries.is_empty() {
         entries.push(MenuEntry::Separator);
     }
@@ -2120,6 +2351,7 @@ fn render_work_log(
     expanded: &HashSet<String>,
     copied_msg_id: Option<&str>,
     diff_cache: &HashMap<String, (Entity<DiffState>, usize)>,
+    link_ctx: &std::sync::Arc<super::message_rows::MessageLinkCtx>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
     let faint = tokens.text_subtle;
@@ -2138,6 +2370,7 @@ fn render_work_log(
                     expanded,
                     copied_msg_id,
                     diff_cache,
+                    link_ctx,
                     view.clone(),
                 )
             })
@@ -2632,6 +2865,7 @@ fn render_work_log_entry(
     expanded: &HashSet<String>,
     copied_msg_id: Option<&str>,
     diff_cache: &HashMap<String, (Entity<DiffState>, usize)>,
+    link_ctx: &std::sync::Arc<super::message_rows::MessageLinkCtx>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
     let entry_id = entry.id().to_string();
@@ -2642,12 +2876,13 @@ fn render_work_log_entry(
         // orca `NativeChatReasoningRow`：不显示 token 估算，`›` 悬停 / 展开时才出，正文是弱色 Markdown
         WorkLogEntry::Thinking {
             text,
+            linked,
             duration_ms,
             finished,
             ..
         } => render_reasoning_entry(
             &entry_id,
-            text,
+            linked.as_deref().unwrap_or(text),
             *duration_ms,
             *finished,
             row_ix,
@@ -2655,6 +2890,7 @@ fn render_work_log_entry(
             tokens,
             typo,
             is_detail_open,
+            link_ctx,
             view,
         ),
 
@@ -3338,6 +3574,127 @@ mod tests {
             cli_anchor: None,
         });
         st
+    }
+
+    /// Fork（R3#33 / R3#34）：已结束回合的回复带 `fork_seq`，进行中的不带；分叉会话在继承的最后一个
+    /// 回合之后画「Forked from」分隔线，继承回合一个都没载入时画在最前。
+    /// R3#20：定稿回复里独占一行的图片拎成图片段（相对路径按 cwd 解析，网址进闸），
+    /// 流式中不切；没有独占一行图片的回复不切。
+    #[test]
+    fn standalone_images_split_finished_replies_into_segments() {
+        use super::super::chat_images::RowImage;
+        use mt_app_core::agent_session::ChatImageSrc;
+        let reply = |id: &str, md: &str, finished: bool| TimelineItem::AssistantText {
+            id: id.into(),
+            markdown: md.into(),
+            finished,
+            parent_tool_use_id: None,
+        };
+        let mut st = b3_state(
+            TurnStatus::Completed,
+            vec![reply(
+                "a1",
+                "看图：\n\n![shot](out/a.png)\n![](https://x.dev/b.png)\n\n完。",
+                true,
+            )],
+        );
+        st.cwd = PathBuf::from("/proj");
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        let segs: Vec<Option<Vec<RowSegment>>> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::AssistantMessage { segments, .. } => Some(segments.clone()),
+                _ => None,
+            })
+            .collect();
+        let first = segs[0].as_ref().expect("第一条有独占一行的图片");
+        assert_eq!(first.len(), 3);
+        assert!(matches!(&first[0], RowSegment::Markdown(t) if t.contains("看图")));
+        assert_eq!(
+            first[1],
+            RowSegment::Images(vec![
+                RowImage {
+                    alt: "shot".into(),
+                    src: ChatImageSrc::Local(PathBuf::from("/proj/out/a.png")),
+                    href: None,
+                },
+                RowImage {
+                    alt: String::new(),
+                    src: ChatImageSrc::RemoteHttps {
+                        url: "https://x.dev/b.png".into(),
+                        host: "x.dev".into(),
+                    },
+                    href: None,
+                },
+            ])
+        );
+        // 行内夹在文字里的图片不切
+        let st = b3_state(TurnStatus::Completed, vec![reply("a2", "行内 ![x](a.png) 不切", true)]);
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        assert!(rows.iter().all(|r| !matches!(
+            r,
+            TimelineRow::AssistantMessage { segments: Some(_), .. }
+        )));
+
+        // 流式中不切
+        let st = b3_state(TurnStatus::InProgress, vec![reply("a1", "![shot](a.png)", false)]);
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        assert!(rows.iter().all(|r| !matches!(
+            r,
+            TimelineRow::AssistantMessage { segments: Some(_), .. }
+        )));
+    }
+
+    #[test]
+    fn fork_offer_and_forked_from_divider_follow_the_inherited_boundary() {
+        use mt_app_core::agent_session::ForkOrigin;
+        let reply = |id: &str| TimelineItem::AssistantText {
+            id: id.into(),
+            markdown: "done".into(),
+            finished: true,
+            parent_tool_use_id: None,
+        };
+        let mut st = b3_state(TurnStatus::Completed, vec![reply("a1")]);
+        st.turns.push(AgentTurn {
+            id: "t2".into(),
+            seq: 2,
+            status: TurnStatus::InProgress,
+            started_at_ms: 9000,
+            items: vec![reply("a2")],
+            ..AgentTurn::default()
+        });
+        st.forked_from = Some(ForkOrigin {
+            source_id: "src".into(),
+            source_title: "源".into(),
+            through_seq: 1,
+            ..ForkOrigin::default()
+        });
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        let forks: Vec<(String, Option<u64>)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::AssistantMessage { key, fork_seq, .. } => Some((key.clone(), *fork_seq)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            forks,
+            vec![("md-1-a1".to_string(), Some(1)), ("md-2-a2".to_string(), None)]
+        );
+        let divider = rows
+            .iter()
+            .position(|r| matches!(r, TimelineRow::ForkedFrom { .. }))
+            .expect("有分隔线");
+        let first_of_turn2 = rows
+            .iter()
+            .position(|r| r.row_key().contains("-2"))
+            .expect("第 2 回合的行");
+        assert!(divider < first_of_turn2, "分隔线在继承的第 1 回合之后");
+
+        // 继承回合都没载入（分页）：分隔线在最前（历史加载条之后）
+        st.forked_from.as_mut().unwrap().through_seq = 0;
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        assert!(matches!(rows.first(), Some(TimelineRow::ForkedFrom { .. })));
     }
 
     /// orca 运行规则：结束后只有一条命令时标题就是命令；提问工具不进运行；TodoWrite 化成任务清单成员；

@@ -13,12 +13,12 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
-    DriverEvent, InteractionRecord, InteractionReply, MessageAttachment, NoticeKind, NoticeLevel,
-    PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
-    QueuedEditOutcome, ReplyQuote, SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef,
-    TurnOutcome, TurnStatus,
-    collect_edit_touched_paths, is_skill_reload_command, reconcile_interrupted_on_load,
-    reduce_events_batch,
+    DriverEvent, ForkMode, ForkOrigin, InteractionRecord, InteractionReply, MessageAttachment,
+    NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome,
+    QuestionRecordAnswer, QueuedEditOutcome, ReplyQuote, SkillOption, StatusChangeNotice,
+    TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus, build_fork_catch_up_prompt,
+    collect_edit_touched_paths, fork_mode, inherit_turns_for_fork, is_skill_reload_command,
+    reconcile_interrupted_on_load, reduce_events_batch, with_history_catch_up,
 };
 use mt_project::git::{CheckpointNamespace, CheckpointPhase};
 use parking_lot::RwLock;
@@ -554,6 +554,158 @@ impl AgentSessionManager {
         state
     }
 
+    /// 「Fork from this response」（R2#19 / R3#33，orca `use-native-chat-fork.ts` +
+    /// `structured-agent-session-fork.ts`）：把源会话截到 `through_seq` 这个回合（含）复制成一个新会话，
+    /// 源会话一点不动。
+    ///
+    /// - Claude / Codex 有驱动锚点时走 agent 自己的副本：新会话首次连接时 `--resume <源> --fork-session
+    ///   --resume-session-at <锚点>` / `thread/fork` + `lastTurnId`（[`PendingRewind::Fork`] 带上源会话的
+    ///   CLI id）；
+    /// - Antigravity（以及拿不到锚点的回合）走 portable：开全新的 agent 会话，第一条消息把继承的历史
+    ///   当上下文交过去（[`ForkOrigin::owes_history`]）。
+    ///
+    /// 继承回合的 checkpoint 引用复制一份挂到新会话名下；内存里没载入的更早历史在库里整段复制。
+    /// 创建后立即在后台连接（native 分叉当场完成）。含同步 git / SQLite 操作，GUI 须放后台线程调。
+    pub fn fork_session(
+        self: &Arc<Self>,
+        source: &AgentSessionId,
+        through_seq: u64,
+    ) -> Result<AgentThreadState> {
+        let slot = self
+            .sessions
+            .read()
+            .get(source)
+            .cloned()
+            .ok_or_else(|| anyhow!("会话不存在"))?;
+        let fork_id = AgentSessionId(Uuid::new_v4().to_string());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (state, first_loaded_seq) = {
+            let st = slot.state.read();
+            let turn = st
+                .turns
+                .iter()
+                .find(|t| t.seq == through_seq)
+                .ok_or_else(|| anyhow!("目标回合不存在"))?;
+            if turn.status == TurnStatus::InProgress {
+                anyhow::bail!("这个回合还没结束，不能从这里分叉");
+            }
+            let mode = fork_mode(st.driver, turn, st.cli_session_id.as_deref());
+            let mut state = AgentThreadState::new(
+                fork_id.clone(),
+                st.project_id.clone(),
+                st.driver,
+                st.cwd.clone(),
+                st.worktree_branch.clone(),
+                now_ms,
+            );
+            // 名字沿用源会话的（「Fork ·」标记由 `forked_from` 决定），不再按首条消息改名
+            state.title = st.title.clone();
+            state.custom_title = true;
+            state.model = st.model.clone();
+            state.reasoning_effort = st.reasoning_effort.clone();
+            state.permission_mode = st.permission_mode;
+            state.pre_plan_mode = st.pre_plan_mode;
+            state.capabilities = st.capabilities.clone();
+            state.available_models = st.available_models.clone();
+            state.available_efforts = st.available_efforts.clone();
+            state.available_commands = st.available_commands.clone();
+            state.available_skills = st.available_skills.clone();
+            state.turns =
+                inherit_turns_for_fork(&st.turns, through_seq, st.id.as_str(), fork_id.as_str());
+            state.has_older_turns = st.has_older_turns;
+            let portable = match mode {
+                ForkMode::Native {
+                    cli_session_id,
+                    anchor,
+                } => {
+                    state.pending_rewind = Some(PendingRewind::Fork {
+                        anchor,
+                        source_cli_session_id: Some(cli_session_id),
+                    });
+                    false
+                }
+                ForkMode::Portable => true,
+            };
+            state.forked_from = Some(ForkOrigin {
+                source_id: st.id.as_str().to_string(),
+                source_title: st.title.clone(),
+                source_forked: st.forked_from.is_some(),
+                through_seq,
+                portable,
+                owes_history: portable,
+            });
+            (state, st.turns.first().map(|t| t.seq))
+        };
+
+        let project_id = state.project_id.clone();
+        let tab_order = self.next_tab_order(&project_id);
+        if !slot.ephemeral {
+            if let Err(err) = mt_project::git::copy_session_checkpoints(
+                &state.cwd,
+                &self.checkpoint_ns,
+                source.as_str(),
+                fork_id.as_str(),
+                through_seq,
+            ) {
+                tracing::debug!(error = %err, "分叉会话复制 checkpoint 引用未成（不在 Git 仓库等）");
+            }
+            self.persist
+                .enqueue(ThreadWritePatch::full_snapshot(&state, true, tab_order), true);
+            if state.has_older_turns
+                && let Some(first) = first_loaded_seq
+            {
+                // 线程行先落盘（外键），再把库里更早的那段历史整段复制过去
+                self.persist.flush();
+                self.db.copy_turns_before(source, &fork_id, first)?;
+            }
+        }
+
+        let new_slot = Arc::new(SessionSlot::new(state.clone(), false, slot.ephemeral, tab_order));
+        self.sessions.write().insert(fork_id.clone(), new_slot);
+        self.emit_structural(&fork_id, &project_id, None);
+
+        let mgr = Arc::clone(self);
+        let sid = fork_id.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = mgr.ensure_connected(&sid).await {
+                mgr.apply_driver_event(
+                    &sid,
+                    DriverEvent::Notice {
+                        level: NoticeLevel::Error,
+                        text: format!("连接失败: {err:#}"),
+                    },
+                );
+            }
+        });
+        Ok(state)
+    }
+
+    /// 库里有没有这个会话（含已关掉的页签）。
+    pub fn session_exists(&self, id: &AgentSessionId) -> bool {
+        self.sessions.read().contains_key(id) || self.db.thread_exists(id).unwrap_or(false)
+    }
+
+    /// 重新打开一个已关掉页签的会话（「Forked from」分隔线点源会话）：已开着直接返回快照，库里没有
+    /// 返回 `None`。只读库里的首屏一页，不连接驱动。
+    pub fn reopen_session(self: &Arc<Self>, id: &AgentSessionId) -> Result<Option<AgentThreadState>> {
+        if let Some(snap) = self.snapshot(id) {
+            return Ok(Some(snap));
+        }
+        let Some(mut state) = self.db.load_thread_paged(id, 300)? else {
+            return Ok(None);
+        };
+        reconcile_interrupted_on_load(&mut state);
+        let project_id = state.project_id.clone();
+        let tab_order = self.next_tab_order(&project_id);
+        self.persist
+            .enqueue(ThreadWritePatch::meta_only(&state, true, tab_order), true);
+        let slot = Arc::new(SessionSlot::new(state.clone(), false, false, tab_order));
+        self.sessions.write().insert(id.clone(), slot);
+        self.emit_structural(id, &project_id, None);
+        self.refresh_skills(id);
+        Ok(Some(state))
+    }
+
     /// 发送用户消息（运行中支持 Steer 或入队 Queue；冷态立刻写入乐观气泡并并发握手与 checkpoint）。
     /// 返回这条消息的去向：视图据此决定要不要滚到最新（排队的不滚，orca 同口径）。
     pub fn send_submission(
@@ -761,6 +913,16 @@ impl AgentSessionManager {
             (st.model.clone(), st.reasoning_effort.clone(), st.permission_mode)
         };
 
+        // portable 分叉欠着的历史：随第一条消息一起交给新的 agent 会话（气泡里仍只显示用户原文）
+        let catch_up = self.owed_fork_history(&slot);
+        let submission = match catch_up.as_deref() {
+            Some(prompt) => ComposerSubmission {
+                text: with_history_catch_up(prompt, &submission.text),
+                ..submission
+            },
+            None => submission,
+        };
+
         let send_res = {
             let guard = slot.driver_handle.lock().await;
             match &*guard {
@@ -817,7 +979,60 @@ impl AgentSessionManager {
             self.fail_optimistic_turn(id, &err);
             return Err(err);
         }
+        if catch_up.is_some() {
+            self.settle_fork_history(id, &slot);
+        }
         Ok(())
+    }
+
+    /// portable 分叉还欠着历史时，拼出要随第一条消息交过去的上下文（orca `owedHistoryCatchUp`）。
+    /// 内存里只载入了尾部时从库里补读继承的全部回合。
+    fn owed_fork_history(&self, slot: &SessionSlot) -> Option<String> {
+        let (id, through, has_older, loaded) = {
+            let st = slot.state.read();
+            let origin = st.forked_from.as_ref().filter(|f| f.owes_history)?;
+            let loaded: Vec<_> = st
+                .turns
+                .iter()
+                .filter(|t| t.seq <= origin.through_seq)
+                .cloned()
+                .collect();
+            (st.id.clone(), origin.through_seq, st.has_older_turns, loaded)
+        };
+        let turns = if has_older && !slot.ephemeral {
+            self.db
+                .load_turns_page(&id, Some(through.saturating_add(1)), usize::MAX)
+                .map(|page| page.turns)
+                .unwrap_or(loaded)
+        } else {
+            loaded
+        };
+        build_fork_catch_up_prompt(&turns)
+    }
+
+    /// 欠的历史已经交出去：清标记、落盘，并在时间线里说一声（orca「{agent} got the earlier
+    /// conversation as context.」）。
+    fn settle_fork_history(self: &Arc<Self>, id: &AgentSessionId, slot: &SessionSlot) {
+        let (label, patch) = {
+            let mut st = slot.state.write();
+            let Some(origin) = st.forked_from.as_mut() else {
+                return;
+            };
+            origin.owes_history = false;
+            let patch =
+                (!slot.ephemeral).then(|| ThreadWritePatch::meta_only(&st, true, slot.tab_order));
+            (st.driver.label(), patch)
+        };
+        if let Some(patch) = patch {
+            self.persist.enqueue(patch, true);
+        }
+        self.apply_driver_event(
+            id,
+            DriverEvent::Notice {
+                level: NoticeLevel::Info,
+                text: format!("{label} 已收到分叉前的对话作为上下文。"),
+            },
+        );
     }
 
     fn fail_optimistic_turn(self: &Arc<Self>, id: &AgentSessionId, err: &anyhow::Error) {
@@ -2037,12 +2252,24 @@ impl AgentSessionManager {
             *pf = false;
             v
         };
+        // 「Fork from this response」分叉出的会话第一次连接：从源会话的 CLI 会话复制
+        let forking_from_source = matches!(
+            &pending_rewind,
+            Some(PendingRewind::Fork {
+                source_cli_session_id: Some(_),
+                ..
+            })
+        );
         // 「回到此处」留下的续接意图优先：fork 到截断点，或开全新上下文。
         // 意图在拿到新的 CLI 会话 id 时才清掉（见 reducer 的 `adopt_cli_session_id`）。
         let (resume_id, fork, fork_at) = match pending_rewind {
             None => (resume_id, pending_fork, None),
             Some(PendingRewind::Fresh) => (None, false, None),
-            Some(PendingRewind::Fork { anchor }) => match resume_id {
+            // 「Fork from this response」分叉出的会话自己还没有 CLI id，从源会话的 CLI 会话 fork
+            Some(PendingRewind::Fork {
+                anchor,
+                source_cli_session_id,
+            }) => match source_cli_session_id.or(resume_id) {
                 Some(rid) => (Some(rid), true, Some(anchor)),
                 None => (None, false, None),
             },
@@ -2105,10 +2332,31 @@ impl AgentSessionManager {
                         drv_tx.clone(),
                     )
                     .await?;
-                let notice = format!(
-                    "无法从「回到此处」的截断点续接 {} 会话（{err:#}），已改为开启新的上下文：agent 不记得此前的对话。",
-                    driver.label()
-                );
+                let notice = if forking_from_source {
+                    // 分叉会话退回 portable：不再重试 native 分叉，第一条消息把继承的历史交过去
+                    let patch = {
+                        let mut st = slot.state.write();
+                        st.pending_rewind = None;
+                        if let Some(origin) = st.forked_from.as_mut() {
+                            origin.portable = true;
+                            origin.owes_history = true;
+                        }
+                        (!slot.ephemeral)
+                            .then(|| ThreadWritePatch::meta_only(&st, true, slot.tab_order))
+                    };
+                    if let Some(patch) = patch {
+                        self.persist.enqueue(patch, true);
+                    }
+                    format!(
+                        "{} 没能复制这段对话（{err:#}），已改为开启新的上下文：发第一条消息时会把分叉前的对话作为上下文一起交过去。",
+                        driver.label()
+                    )
+                } else {
+                    format!(
+                        "无法从「回到此处」的截断点续接 {} 会话（{err:#}），已改为开启新的上下文：agent 不记得此前的对话。",
+                        driver.label()
+                    )
+                };
                 (handle, events, Some(notice))
             }
             Err(err) => return Err(err),
@@ -2194,9 +2442,11 @@ impl AgentSessionManager {
                 )
                 .await
                 .context("启动 Claude Code 失败")?;
-                // fork 出的新会话 id 要等第一条消息的 `system/init` 才回报，这里先沿用续接源的 id
+                // fork 出的新会话 id 要等第一条消息的 `system/init` 才回报：fork 时这里不报 id，
+                // 免得把源会话的 id 当成自己的（「Fork from this response」的新会话会因此清掉续接
+                // 意图，进程没发消息就退出时下次直接续上源会话）；不 fork 时沿用续接源的 id
                 let events = vec![DriverEvent::Initialized {
-                    cli_session_id: resume_id.map(String::from),
+                    cli_session_id: (!fork).then(|| resume_id.map(String::from)).flatten(),
                     model: None,
                     effort: None,
                     permission_mode: res.permission_mode,

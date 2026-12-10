@@ -375,6 +375,8 @@ pub fn encode_mt_file_link(abs_path: &str) -> String {
 /// 解码 `mt-file://` 内部链接回本地文件路径。
 pub fn decode_mt_file_link(href: &str) -> Option<String> {
     let rest = href.strip_prefix("mt-file://")?;
+    // `#行:列` 片段不属于路径（路径里的 `#` 编码成了 `%23`）
+    let rest = rest.split('#').next().unwrap_or(rest);
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -475,7 +477,10 @@ fn linkify_single_line(line: &str, verified_abs: &HashMap<String, String>) -> St
         if let Some(cand) = clean_path_candidate(core)
             && let Some(abs) = verified_abs.get(&cand)
         {
-            let href = encode_mt_file_link(abs);
+            // `a.rs:12:3` 的行列号带进链接，打开时跳到那一行（R3#36）
+            let (_, line, column) =
+                super::message_links::split_line_col_suffix(core.trim_matches('`').trim_end_matches('.'));
+            let href = super::message_links::encode_mt_file_link_at(abs, line, column);
             out.push_str(leading);
             out.push('[');
             out.push_str(core);
@@ -731,7 +736,7 @@ mod tests {
         );
         let linked = linkify_verified_file_paths(md, &verified);
         assert!(linked.contains(
-            "[`crates/mt-app/src/main.rs:42`](mt-file://D:/repo/crates/mt-app/src/main.rs)"
+            "[`crates/mt-app/src/main.rs:42`](mt-file://D:/repo/crates/mt-app/src/main.rs#42)"
         ));
         assert!(!linked.contains("missing/no.rs](mt-file://"));
         assert!(linked.contains("// crates/mt-app/src/main.rs\n```"));

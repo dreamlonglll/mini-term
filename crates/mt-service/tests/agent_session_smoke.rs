@@ -2155,7 +2155,8 @@ fn claude_rewind_forks_at_kept_turn_anchor() {
         assert_eq!(
             mgr.snapshot(&s.id).unwrap().pending_rewind,
             Some(PendingRewind::Fork {
-                anchor: "claude-orig-asst-1".into()
+                anchor: "claude-orig-asst-1".into(),
+                source_cli_session_id: None,
             })
         );
 
@@ -2334,6 +2335,145 @@ fn claude_full_access_flag_only_on_full_access_launch_and_midway_falls_back() {
         );
         assert_eq!(mgr.snapshot(&s.id).unwrap().permission_mode, PermissionMode::FullAccess);
         mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 「Fork from this response」验收用的 Claude mock：同 [`MOCK_CLAUDE_REWIND_JS`]，另把每条用户消息记进
+/// `user.log`；正文含 `noanchor` 的回合不带 uuid（拿不到锚点 → portable 分叉）。
+const MOCK_CLAUDE_FORK_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+fs.appendFileSync(path.join(here, 'argv.log'), JSON.stringify(argv) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const ri = argv.indexOf('--resume');
+const sid = argv.includes('--fork-session') ? 'claude-forked' : (ri >= 0 ? argv[ri + 1] : 'claude-orig');
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    n += 1;
+    const body = JSON.stringify(msg.message);
+    fs.appendFileSync(path.join(here, 'user.log'), JSON.stringify(body) + '\n');
+    send({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-opus-5-5', permissionMode: 'default' });
+    const asst = { type: 'assistant', message: { content: [{ type: 'text', text: `answer ${n}` }] } };
+    if (!body.includes('noanchor')) asst.uuid = `${sid}-asst-${n}`;
+    send(asst);
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// Fork：有锚点的回合走 Claude 自己的副本（新会话首次连接 `--resume <源> --fork-session
+/// --resume-session-at <锚点>`，源会话不动）；拿不到锚点的回合退回 portable（开新上下文，第一条消息
+/// 带上继承的历史，交出去后清标记）。
+#[test]
+fn claude_fork_copies_through_the_turn_native_or_portable() {
+    let dir = make_temp_dir("claude-fork");
+    let bin = write_node_mock_bin(&dir, "mock-claude-fork", MOCK_CLAUDE_FORK_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        send_and_wait_idle(&mgr, &s.id, "q2 noanchor", 2).await;
+
+        // native：从第 1 回合分叉
+        let native = mgr.fork_session(&s.id, 1).unwrap();
+        assert_eq!(native.turns.len(), 1);
+        assert_eq!(native.cli_session_id, None);
+        assert_eq!(
+            native.pending_rewind,
+            Some(PendingRewind::Fork {
+                anchor: "claude-orig-asst-1".into(),
+                source_cli_session_id: Some("claude-orig".into()),
+            })
+        );
+        let origin = native.forked_from.clone().expect("记着分叉来源");
+        assert_eq!(origin.source_id, s.id.as_str());
+        assert_eq!(origin.through_seq, 1);
+        assert!(!origin.portable && !origin.owes_history);
+        assert_eq!(mgr.snapshot(&s.id).unwrap().turns.len(), 2, "源会话不动");
+
+        send_and_wait_idle(&mgr, &native.id, "f1", 2).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        let last: Vec<String> = serde_json::from_value(argv.last().unwrap().clone()).unwrap();
+        let pos = |flag: &str| last.iter().position(|a| a == flag);
+        assert_eq!(last[pos("--resume").expect("--resume") + 1], "claude-orig");
+        assert!(pos("--fork-session").is_some());
+        assert_eq!(
+            last[pos("--resume-session-at").expect("--resume-session-at") + 1],
+            "claude-orig-asst-1"
+        );
+        let snap = mgr.snapshot(&native.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("claude-forked"));
+        assert_eq!(snap.pending_rewind, None);
+        let users = read_jsonl(&dir.join("user.log"));
+        let last_user = users.last().unwrap().as_str().unwrap().to_string();
+        assert!(last_user.contains("f1") && !last_user.contains("saved chat history"));
+
+        // portable：第 2 回合没有锚点
+        let portable = mgr.fork_session(&s.id, 2).unwrap();
+        assert_eq!(portable.turns.len(), 2);
+        assert_eq!(portable.pending_rewind, None);
+        let origin = portable.forked_from.clone().unwrap();
+        assert!(origin.portable && origin.owes_history);
+        send_and_wait_idle(&mgr, &portable.id, "f2", 3).await;
+        let users = read_jsonl(&dir.join("user.log"));
+        let last_user = users.last().unwrap().as_str().unwrap().to_string();
+        assert!(last_user.contains("The saved chat history below provides context"));
+        assert!(last_user.contains("q1") && last_user.contains("f2"));
+        let snap = mgr.snapshot(&portable.id).unwrap();
+        assert!(!snap.forked_from.clone().unwrap().owes_history, "交出去后清标记");
+        // 气泡只显示用户原文
+        let shown = snap.turns[2]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(shown, "f2");
+        mgr.close_tab(&s.id);
+        mgr.close_tab(&native.id);
+        mgr.close_tab(&portable.id);
     });
     let _ = fs::remove_dir_all(&dir);
 }

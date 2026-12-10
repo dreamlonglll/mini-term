@@ -17,6 +17,8 @@ pub enum HostSlashCommand {
     Plan,
     /// `/default`：退出 Plan 模式，回到进入前的那档权限。
     Default,
+    /// `/fork`：从最新一条可分叉的回复分叉出新会话（orca `nativeChatForkCommand`）。
+    Fork,
 }
 
 impl HostSlashCommand {
@@ -25,7 +27,7 @@ impl HostSlashCommand {
         match self {
             Self::Model(_) => "[model]",
             Self::Effort(_) => "[level]",
-            Self::Plan | Self::Default => "",
+            Self::Plan | Self::Default | Self::Fork => "",
         }
     }
 }
@@ -45,6 +47,7 @@ pub fn parse_host_slash_command(text: &str) -> Option<HostSlashCommand> {
         "effort" => Some(HostSlashCommand::Effort(arg)),
         "plan" if arg.is_none() => Some(HostSlashCommand::Plan),
         "default" if arg.is_none() => Some(HostSlashCommand::Default),
+        "fork" if arg.is_none() => Some(HostSlashCommand::Fork),
         _ => None,
     }
 }
@@ -145,6 +148,8 @@ mod tests {
         );
         assert_eq!(parse_host_slash_command("/plan"), Some(HostSlashCommand::Plan));
         assert_eq!(parse_host_slash_command("/default"), Some(HostSlashCommand::Default));
+        assert_eq!(parse_host_slash_command(" /Fork "), Some(HostSlashCommand::Fork));
+        assert_eq!(parse_host_slash_command("/fork 这里"), None);
         // 带正文的 /plan、/default 交给 agent；别的命令、普通文本都不是宿主命令
         assert_eq!(parse_host_slash_command("/plan 先列步骤"), None);
         assert_eq!(parse_host_slash_command("/compact"), None);

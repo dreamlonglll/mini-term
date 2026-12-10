@@ -459,6 +459,7 @@ mod tests {
                     sizes: vec![30.0, 70.0],
                     children: vec![
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: shell.into(),
@@ -468,6 +469,7 @@ mod tests {
                             }],
                         },
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: shell.into(),
@@ -678,7 +680,7 @@ mod tests {
 
         let back = store.load_project_layouts();
         let got = back.get("p1").unwrap();
-        let SavedSplitNode::Leaf { pane, panes } = &got.tabs[0].split_layout else {
+        let SavedSplitNode::Leaf { pane, panes, .. } = &got.tabs[0].split_layout else {
             panic!("应是 leaf");
         };
         assert!(pane.is_none(), "旧字段读完即清");

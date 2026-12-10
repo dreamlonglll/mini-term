@@ -1149,7 +1149,14 @@ pub struct AgentTurn {
 pub enum PendingRewind {
     /// 从保留下来的最后一个回合 fork 出新的 CLI 会话（Codex `thread/fork` + `lastTurnId`，
     /// Claude `--resume --fork-session --resume-session-at`）。原会话不动。
-    Fork { anchor: String },
+    Fork {
+        anchor: String,
+        /// 从哪个 CLI 会话 fork（「Fork from this response」分叉出的新会话自己还没有 CLI id，
+        /// 记的是源会话的）；缺省 = 本会话自己的 `cli_session_id`（「回到此处」）。
+        /// 前向兼容：旧版本读到不认识的字段忽略，退化成开新上下文。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_cli_session_id: Option<String>,
+    },
     /// 开全新的 CLI 会话：截断点之前没有回合，或驱动不支持按回合截断（Antigravity）、
     /// 或拿不到锚点。
     Fresh,
@@ -1161,6 +1168,7 @@ impl PendingRewind {
         match kept_last.and_then(|t| t.fork_anchor(driver)) {
             Some(anchor) => Self::Fork {
                 anchor: anchor.to_string(),
+                source_cli_session_id: None,
             },
             None => Self::Fresh,
         }
@@ -1466,6 +1474,9 @@ pub struct AgentThreadState {
     /// 用户回退完直接关掉应用，重启后也不能接回包含被丢弃回合的旧会话。
     #[serde(default)]
     pub pending_rewind: Option<PendingRewind>,
+    /// 本会话是从哪个会话「Fork from this response」分叉出来的（R3#34；落库 `fork_json`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<super::fork::ForkOrigin>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1515,6 +1526,7 @@ impl AgentThreadState {
             usage: ThreadUsageSummary::default(),
             last_error: None,
             pending_rewind: None,
+            forked_from: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }

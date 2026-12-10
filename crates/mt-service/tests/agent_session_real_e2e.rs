@@ -302,7 +302,10 @@ fn claude_real_rewind_resumes_context_at_kept_turn() {
                     .expect("真实 stream-json 的 assistant 消息应带 uuid 作锚点");
                 assert!(before.turns[1].cli_anchor.is_some());
                 assert_ne!(before.turns[0].cli_anchor, before.turns[1].cli_anchor);
-                Some(PendingRewind::Fork { anchor })
+                Some(PendingRewind::Fork {
+                    anchor,
+                    source_cli_session_id: None,
+                })
             })
             .await;
         assert!(!context_reset);
@@ -346,6 +349,7 @@ fn codex_real_rewind_fork_and_plan_sandbox_per_turn() {
             rewind_recall_script(&mgr, &id, |before| {
                 Some(PendingRewind::Fork {
                     anchor: before.turns[0].id.clone(),
+                    source_cli_session_id: None,
                 })
             })
             .await;

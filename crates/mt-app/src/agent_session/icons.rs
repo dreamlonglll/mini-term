@@ -1043,3 +1043,40 @@ pub(super) fn tool_category_icon(category: ToolCategory) -> &'static [Shape] {
         ToolCategory::Other => ICON_WRENCH,
     }
 }
+
+/// Lucide `git-fork`（「Fork from this response」/「Forked from」分隔线）。
+pub(super) const ICON_GIT_FORK: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Circle {
+            c: (u(8.0), u(12.0)),
+            r: u(2.0),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Circle {
+            c: (u(4.0), u(4.0)),
+            r: u(2.0),
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE,
+        Geom::Circle {
+            c: (u(12.0), u(4.0)),
+            r: u(2.0),
+        },
+    ),
+    tool_lucide_path("M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"),
+    tool_lucide_path("M12 12v3"),
+];
+
+/// Lucide `external-link`（远程图片「在浏览器中打开」）。
+pub(super) const ICON_EXTERNAL_LINK: &[Shape] = &[
+    tool_lucide_path("M15 3h6v6"),
+    tool_lucide_path("M10 14 21 3"),
+    tool_lucide_path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"),
+];

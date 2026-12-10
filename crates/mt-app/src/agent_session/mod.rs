@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
     EntityInputHandler as _, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled,
-    StyledImage as _, Subscription, Task, Window, actions, canvas, div, img,
+    Subscription, Task, Window, actions, canvas, div,
     prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::Sizable as _;
@@ -51,10 +51,11 @@ use mt_app_core::agent_session::{
     replace_text_range, reply_excerpt, resolve_composer_enter_action, resolve_skill_source_kind,
     search_skill_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
-    ComposerNoticeKind, ComposerNotices, HostSlashCommand, ModelArgMatch, parse_host_slash_command,
+    ComposerNoticeKind, ComposerNotices, ForkCommandTarget, HostSlashCommand, ModelArgMatch,
+    fork_command_target, parse_host_slash_command,
     rank_slash_menu_items, resolve_effort_argument, resolve_model_argument, strip_hidden_characters,
     HiddenCharKind, IntakeCandidate, MAX_ATTACHMENTS_PER_INTAKE, plan_attachment_intake,
-    quote_block_for_composer,
+    quote_block_for_composer, NewRowsAnchor, NewRowsLeftAt, new_rows_anchor, new_rows_left_at,
 };
 use mt_app_core::agent_session::chat_layout::{
     DockFitApplies, DockFitMeasure, DockFitState, DockSpan, JUMP_BUTTON_BOTTOM_UNITS,
@@ -77,6 +78,7 @@ use crate::toast;
 use crate::ui;
 
 mod chained_scroll;
+mod chat_images;
 mod code_block;
 mod composer;
 mod context_ring;
@@ -124,7 +126,7 @@ use scroller::ChatScrollerState;
 use interaction::InteractionCardState;
 use theme::{ChatTokens, ChatTypography};
 use timeline::{
-    ProjectOptions, TimelineRow, WorkLogEntry, find_matching_rows, project_rows_with_options,
+    HistoryLoaderPhase, ProjectOptions, TimelineRow, WorkLogEntry, find_matching_rows, project_rows_with_options,
     render_row, render_task_row, session_markdown_style,
 };
 
@@ -300,8 +302,6 @@ pub struct AgentSessionView {
     dock_probe: Rc<Cell<DockProbe>>,
     /// 上一帧有没有显示交互卡（卡片离开时把焦点还给输入框，orca `use-native-chat-composer-reveal-focus`）。
     card_was_shown: bool,
-    /// 离开页签时是否正贴底阅读（回来时只在那种情况下滚到「新消息」分隔线）。
-    left_while_following: bool,
     /// 正在编辑的排队消息：稳定 id + 开始编辑时它的内容（保存时比较后写入）。编辑期间
     /// 管理器给这条挂着编辑租约，它不会被自动发出。
     pub(super) editing_queued: Option<(u64, ComposerSubmission)>,
@@ -349,17 +349,34 @@ pub struct AgentSessionView {
     drag_over_active: bool,
     pub(super) applied_turn_mode: Option<PermissionMode>,
     pasted_preview: Option<(String, usize, String)>,
-    image_preview: Option<(PathBuf, String)>,
+    /// 图片查看器（R2#24 / R3#23：画廊 + 复制 PNG + 下载）与它的画廊、还在等图的打开 / 翻页请求。
+    media_lightbox: Option<Entity<crate::image_lightbox::ImageLightbox>>,
+    _media_sub: Option<Subscription>,
+    media_items: Vec<chat_images::MediaItem>,
+    pending_media: Option<(Vec<chat_images::MediaItem>, usize)>,
+    pending_media_nav: Option<usize>,
     // M5：历史分页、NEW 分隔线、文件路径校验缓存、回到此处弹窗、会话内查找
     older_loading: bool,
     older_spinner_visible: bool,
     older_spinner_task: Option<Task<()>>,
     older_load_error: Option<String>,
-    last_seen_tail_key_when_left: Option<String>,
-    new_divider_after_key: Option<String>,
+    /// 自动加载停了（上次失败，或上次一行也没拿到）：顶部改出「Load earlier messages」按钮（orca `autoloadEnabled`）。
+    older_autoload_paused: bool,
+    /// 读者离开（页签隐藏 / 窗口失去激活）时读到的位置；回来时据此定 NEW（R5#8）。
+    left_at: Option<NewRowsLeftAt>,
+    /// 回来时定下的 NEW 锚点，输入或发送后清掉。
+    new_divider: Option<NewRowsAnchor>,
+    /// 刚回来、还没把 NEW 滚进视口：读者这期间按了鼠标或键盘就作废（orca `arriving`）。
+    new_divider_arriving: bool,
     verified_file_paths: HashMap<String, String>,
     checked_file_paths: HashSet<String>,
+    /// 上次清「路径不存在」记录时最后一个已结束回合的 seq（回合结束后重查一遍，R3#36）。
+    path_recheck_seq: u64,
     rewind_dialog: Option<RewindHereDialog>,
+    /// 正在「Fork from this response」的回合（后台复制会话期间 Fork 钮转圈，别的 Fork 钮不可点）。
+    fork_pending: Option<u64>,
+    /// 分叉会话的源会话还在不在库里（`None` = 还没查）：不在时分隔线只写「Forked from another chat」。
+    fork_source_missing: Option<bool>,
     find_bar_open: bool,
     find_input: Entity<InputState>,
     find_matches: Vec<usize>,
@@ -444,9 +461,10 @@ impl AgentSessionView {
                     &expanded_turns,
                     now_ms,
                     &ProjectOptions {
-                        history_loader: st.has_older_turns.then_some((false, None)),
-                        new_divider_after_key: None,
+                        history_loader: st.has_older_turns.then_some(HistoryLoaderPhase::Idle),
+                        new_divider: None,
                         verified_file_paths: &empty_verified,
+                        fork_source: None,
                     },
                 )
             })
@@ -477,6 +495,10 @@ impl AgentSessionView {
         }));
         // 跟随态 / 「回到最新」显隐变了才会通知（见 `ChatScrollerState::on_scrolled`）
         subs.push(cx.observe(&scroller_state, |_, _, cx| cx.notify()));
+        // R5#8：窗口失去激活也算读者离开
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            this.on_window_activation_changed(window, cx);
+        }));
         subs.push(cx.observe(&code_feedback, |this, _, cx| {
             this.scroller_state.update(cx, |scroller, cx| {
                 if scroller.item_count() > 0 {
@@ -598,7 +620,6 @@ impl AgentSessionView {
             dock_fit: DockFitState::default(),
             dock_probe: Rc::new(Cell::new(DockProbe::default())),
             card_was_shown: false,
-            left_while_following: true,
             editing_queued: None,
             queue_edit_input,
             queue_edit_error: None,
@@ -631,16 +652,25 @@ impl AgentSessionView {
             drag_over_active: false,
             applied_turn_mode: initial_applied_mode,
             pasted_preview: None,
-            image_preview: None,
+            media_lightbox: None,
+            _media_sub: None,
+            media_items: Vec::new(),
+            pending_media: None,
+            pending_media_nav: None,
             older_loading: false,
             older_spinner_visible: false,
             older_spinner_task: None,
             older_load_error: None,
-            last_seen_tail_key_when_left: None,
-            new_divider_after_key: None,
+            older_autoload_paused: false,
+            left_at: None,
+            new_divider: None,
+            new_divider_arriving: false,
             verified_file_paths: HashMap::new(),
             checked_file_paths: HashSet::new(),
+            path_recheck_seq: 0,
             rewind_dialog: None,
+            fork_pending: None,
+            fork_source_missing: None,
             find_bar_open: false,
             find_input,
             find_matches: Vec::new(),
@@ -660,19 +690,153 @@ impl AgentSessionView {
     }
 
     fn project_rows_for_state(&self, state: &AgentThreadState, now_ms: i64) -> Vec<TimelineRow> {
-        let history_loader = state
-            .has_older_turns
-            .then(|| (self.older_spinner_visible, self.older_load_error.clone()));
+        let history_loader = state.has_older_turns.then(|| {
+            if let Some(err) = &self.older_load_error {
+                HistoryLoaderPhase::Failed(err.clone())
+            } else if self.older_spinner_visible {
+                HistoryLoaderPhase::Loading
+            } else if self.older_autoload_paused && !self.older_loading {
+                HistoryLoaderPhase::Manual
+            } else {
+                HistoryLoaderPhase::Idle
+            }
+        });
+        // 源会话开着就用它此刻的名字（改过名也跟上）
+        let live_source_title = state.forked_from.as_ref().and_then(|origin| {
+            self.manager
+                .snapshot(&AgentSessionId(origin.source_id.clone()))
+                .map(|s| s.title)
+        });
+        let fork_source = state.forked_from.as_ref().map(|origin| {
+            (
+                live_source_title.as_deref().unwrap_or(&origin.source_title),
+                self.fork_source_missing == Some(true),
+            )
+        });
         project_rows_with_options(
             state,
             &self.expanded_turns,
             now_ms,
             &ProjectOptions {
                 history_loader,
-                new_divider_after_key: self.new_divider_after_key.as_deref(),
+                new_divider: self.new_divider.as_ref(),
                 verified_file_paths: &self.verified_file_paths,
+                fork_source,
             },
         )
+    }
+
+    /// 正在分叉的回合（右键菜单据此置灰「Fork from this response」）。
+    pub(super) fn fork_pending(&self) -> Option<u64> {
+        self.fork_pending
+    }
+
+    /// 「Fork from this response」（orca `useNativeChatFork.request` + `launchNativeChatFork`）：后台把
+    /// 本会话复制到 `turn_seq`（含）成新会话，开在本页签右侧并激活；失败只提示，本会话不变。
+    pub(super) fn fork_from_turn(&mut self, turn_seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fork_pending.is_some() {
+            return;
+        }
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        self.fork_pending = Some(turn_seq);
+        cx.notify();
+        let agent = state.driver.label();
+        let mgr = Arc::clone(&self.manager);
+        let sid = self.id.clone();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { mgr.fork_session(&sid, turn_seq) });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.fork_pending = None;
+                match outcome {
+                    Ok(forked) => {
+                        let anchor = Some(this.id.tracker_id());
+                        this.store.update(cx, |store, cx| {
+                            store.open_agent_pane(
+                                &forked.project_id,
+                                forked.id.clone(),
+                                anchor,
+                                window,
+                                cx,
+                            );
+                        });
+                        crate::workbench_area::activate_terminal_page(window, cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %format!("{err:#}"), "分叉会话失败");
+                        this.toast(
+                            ToastKind::Error,
+                            tr!("agentSession", "forkFailed", agent = agent),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `/fork`（orca `nativeChatForkCommand`）：从最新一个可分叉的已结束回合分叉；分叉中、正在回复且
+    /// 之前没有可分叉的回合、或还没有回复时，在提示条里说明。
+    fn run_fork_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.fork_pending.is_some() {
+            return Err(t("agentSession", "forkPending").to_string());
+        }
+        let Some(state) = self.snapshot(cx) else {
+            return Ok(());
+        };
+        let working = matches!(
+            state.status,
+            AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+        );
+        match fork_command_target(&state, working) {
+            ForkCommandTarget::Through(seq) => {
+                self.fork_from_turn(seq, window, cx);
+                Ok(())
+            }
+            ForkCommandTarget::Busy => Err(tr!(
+                "agentSession",
+                "forkCommandWorking",
+                agent = state.driver.label()
+            )),
+            ForkCommandTarget::Nothing => Err(t("agentSession", "forkCommandNothing").to_string()),
+        }
+    }
+
+    /// 点「Forked from」分隔线：源会话开着就跳过去，关掉了就从库里重新打开；库里也没有了就把分隔线
+    /// 改成「Forked from another chat」并提示。
+    pub(super) fn open_fork_source(
+        &mut self,
+        source_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = AgentSessionId(source_id.to_string());
+        match self.manager.reopen_session(&sid) {
+            Ok(Some(src)) => {
+                self.store.update(cx, |store, cx| {
+                    store.open_agent_pane(&src.project_id, src.id.clone(), None, window, cx);
+                });
+                crate::workbench_area::activate_terminal_page(window, cx);
+            }
+            Ok(None) => {
+                self.fork_source_missing = Some(true);
+                self.refresh_rows_now(cx);
+                self.toast(
+                    ToastKind::Info,
+                    t("agentSession", "forkSourceGone").to_string(),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.toast(ToastKind::Error, format!("{err:#}"), cx);
+            }
+        }
     }
 
     /// 收到无载荷 `StoreEvent` 时的零拷贝版本比对 + 隐藏视图标脏短路（P0-1），
@@ -684,18 +848,8 @@ impl AgentSessionView {
         }
         if !self.store.read(cx).is_agent_pane_visible(&self.id) {
             if !self.dirty_while_hidden {
-                self.last_seen_tail_key_when_left = self
-                    .cached_rows
-                    .iter()
-                    .rev()
-                    .find(|r| {
-                        !matches!(
-                            r,
-                            TimelineRow::ActivityLine { .. } | TimelineRow::NewDivider { .. }
-                        )
-                    })
-                    .map(|r| r.row_key().to_string());
-                self.left_while_following = self.scroller_state.read(cx).is_following_tail();
+                // 隐藏的视图不刷新行，`cached_rows` 仍是离开那一刻的样子
+                self.note_reader_left(cx);
             }
             self.dirty_while_hidden = true;
             self.throttle_task = None;
@@ -711,31 +865,99 @@ impl AgentSessionView {
         }
     }
 
-    /// 切到本页签时刷新行；离开期间有新消息且开着「返回聊天时标记新消息」时画 NEW 分隔线，
-    /// 离开时正贴底阅读才滚到它（orca `markNewMessages` 口径，§5.1），并把焦点交到 Composer。
+    /// 切到本页签时刷新行、按离开时的位置画 NEW（见 [`Self::note_reader_returned`]），
+    /// 并把焦点交到 Composer。
     pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rev = self.manager.session_revision(&self.id);
-        if self.dirty_while_hidden || rev != self.last_seen_revision {
-            let mark_new = self.store.read(cx).chat_mark_new_messages();
-            if let Some(prev_key) = self.last_seen_tail_key_when_left.take()
-                && mark_new
-            {
-                self.new_divider_after_key = Some(prev_key);
-            }
-            self.refresh_rows_now(cx);
-            let divider_ix = self
-                .cached_rows
-                .iter()
-                .position(|r| matches!(r, TimelineRow::NewDivider { .. }));
-            if let Some(divider_ix) = divider_ix
-                && self.left_while_following
-            {
-                self.scroller_state.update(cx, |sc, cx| {
-                    sc.scroll_to_item(divider_ix, cx);
-                });
-            }
+        if self.dirty_while_hidden || rev != self.last_seen_revision || self.left_at.is_some() {
+            self.note_reader_returned(window, cx);
         }
         self.focus_composer(window, cx);
+    }
+
+    /// 读者离开（页签隐藏 / 窗口失去激活）：记下读到哪一行、助手还在写的那条有多长
+    /// （orca `leaving`）。还挂着没答复的 NEW、且它那行还在时留着它，不重新记。
+    fn note_reader_left(&mut self, cx: &mut Context<Self>) {
+        self.new_divider_arriving = false;
+        if self.left_at.is_some() {
+            return;
+        }
+        let marked = self.new_divider.is_some()
+            && self
+                .cached_rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::NewDivider { .. }));
+        if marked {
+            return;
+        }
+        let writing = self
+            .snapshot(cx)
+            .and_then(|st| timeline::writing_row_key(&st, &self.cached_rows).map(str::to_string));
+        let rows = timeline::new_rows_view(&self.cached_rows);
+        self.left_at = Some(new_rows_left_at(&rows, writing.as_deref()));
+    }
+
+    /// 读者回来：离开后有新到（或继续长）的行、且开着「返回聊天时标记新消息」时画 NEW
+    /// （R5#8）。下一帧再决定滚不滚：只有离开前贴底跟随、回来后还没按过鼠标键盘的才把它
+    /// 滚到视口顶（orca 等一帧，让唤回窗口的那一下点击先算作「读者动过了」）。
+    fn note_reader_returned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_rows_now(cx);
+        let Some(left) = self.left_at.take() else {
+            return;
+        };
+        if !self.store.read(cx).chat_mark_new_messages() {
+            return;
+        }
+        let Some(anchor) = new_rows_anchor(&left, &timeline::new_rows_view(&self.cached_rows))
+        else {
+            return;
+        };
+        self.new_divider = Some(anchor);
+        if let Some(st) = self.snapshot(cx) {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let next = self.project_rows_for_state(&st, now_ms);
+            self.apply_projected_rows(next, cx);
+        }
+        self.new_divider_arriving = true;
+        cx.on_next_frame(window, |this, _window, cx| this.reveal_new_divider(cx));
+        cx.notify();
+    }
+
+    /// 读者按了鼠标或键盘：刚回来那次「滚到 NEW」作废（orca `readerActed`）。
+    fn note_reader_acted(&mut self) {
+        self.new_divider_arriving = false;
+    }
+
+    fn reveal_new_divider(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.new_divider_arriving) {
+            return;
+        }
+        let Some(ix) = self
+            .cached_rows
+            .iter()
+            .position(|r| matches!(r, TimelineRow::NewDivider { .. }))
+        else {
+            return;
+        };
+        self.scroller_state.update(cx, |sc, cx| {
+            if sc.is_following_tail() {
+                sc.scroll_to_item(ix, cx);
+            }
+        });
+    }
+
+    /// 窗口失去 / 重新获得激活（R5#8：失去激活也算离开）。页签没在显示时由隐藏那条路管。
+    fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.store.read(cx).is_agent_pane_visible(&self.id) {
+            return;
+        }
+        if window.is_window_active() {
+            if self.left_at.is_some() {
+                self.note_reader_returned(window, cx);
+            }
+        } else {
+            self.note_reader_left(cx);
+        }
     }
 
     #[cfg(test)]
@@ -805,6 +1027,15 @@ impl AgentSessionView {
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Some(st) = state.as_ref() {
             self.schedule_file_path_verification(st, cx);
+            if self.fork_source_missing.is_none()
+                && let Some(origin) = st.forked_from.as_ref()
+            {
+                self.fork_source_missing = Some(
+                    !self
+                        .manager
+                        .session_exists(&AgentSessionId(origin.source_id.clone())),
+                );
+            }
         }
         let next = state
             .as_ref()
@@ -836,7 +1067,10 @@ impl AgentSessionView {
         rows_changed || prev_rev != rev
     }
 
-    /// §5.1：向上加载更早一页历史（约 200 行），200ms 延迟才显 spinner，完成后用 `MessageScrollerState::prepend` 保锚定。
+    /// R5#21：向上加载更早一页历史（约 200 行）。加载超过 200ms 才在顶部淡显
+    /// 「Loading earlier messages…」；失败显示红字 + Retry 并停掉自动加载；一行也没拿到
+    /// 同样停掉自动加载、改出手动按钮（orca `useNativeChatHistoryPaging` 的 `autoloadEnabled`）。
+    /// 加载条行固定高度、始终占在最前，新行插在它后面，`prepend` 保住视口不跳。
     pub(super) fn trigger_load_older_turns(&mut self, cx: &mut Context<Self>) {
         if self.older_loading {
             return;
@@ -844,6 +1078,7 @@ impl AgentSessionView {
         self.older_loading = true;
         self.older_load_error = None;
         self.older_spinner_visible = false;
+        self.refresh_history_loader_row(cx);
         self.older_spinner_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(OLDER_LOADER_SPINNER_DELAY)
@@ -852,11 +1087,7 @@ impl AgentSessionView {
                 this.older_spinner_task = None;
                 if this.older_loading {
                     this.older_spinner_visible = true;
-                    if let Some(st) = this.snapshot(cx) {
-                        let now_ms = chrono::Utc::now().timestamp_millis();
-                        let next = this.project_rows_for_state(&st, now_ms);
-                        this.apply_projected_rows(next, cx);
-                    }
+                    this.refresh_history_loader_row(cx);
                     cx.notify();
                 }
             });
@@ -874,56 +1105,18 @@ impl AgentSessionView {
                 this.older_spinner_visible = false;
                 this.older_spinner_task = None;
                 match res {
-                    Ok(_page) => {
+                    Ok(page) => {
                         this.older_load_error = None;
+                        // 一行也没拿到却还说有更早的：别在顶部来回自动重试，改成手动按钮
+                        this.older_autoload_paused = page.turns.is_empty();
                         if let Some(st) = this.snapshot(cx) {
-                            let old_first_content_key = this
-                                .cached_rows
-                                .iter()
-                                .find(|r| !matches!(r, TimelineRow::HistoryLoader { .. }))
-                                .map(|r| r.row_key().to_string());
-                            let old_had_loader = matches!(
-                                this.cached_rows.first(),
-                                Some(TimelineRow::HistoryLoader { .. })
-                            );
-                            let now_ms = chrono::Utc::now().timestamp_millis();
-                            let next = this.project_rows_for_state(&st, now_ms);
-                            let new_has_loader =
-                                matches!(next.first(), Some(TimelineRow::HistoryLoader { .. }));
-                            let rev = this.manager.session_revision(&this.id);
-                            this.last_seen_revision = rev;
-
-                            // 计算在原首条正文行之前净增的行数，走 MessageScrollerState::prepend 保持视口不跳动
-                            let old_anchor = usize::from(old_had_loader);
-                            let new_anchor = old_first_content_key
-                                .as_deref()
-                                .and_then(|k| next.iter().position(|r| r.row_key() == k));
-                            if let Some(new_ix) = new_anchor
-                                && new_ix > old_anchor
-                                && old_had_loader == new_has_loader
-                            {
-                                let added = new_ix - old_anchor;
-                                this.cached_rows = Rc::new(next);
-                                this.scroller_state.update(cx, |sc, cx| {
-                                    if !sc.prepend(added, cx) {
-                                        sc.reset(this.cached_rows.len(), cx);
-                                    }
-                                });
-                            } else {
-                                this.apply_projected_rows(next, cx);
-                            }
-                            if this.find_bar_open {
-                                this.recompute_find_matches(false, cx);
-                            }
+                            this.apply_older_page(&st, cx);
                         }
                     }
                     Err(err) => {
                         this.older_load_error = Some(err.to_string());
-                        if let Some(st) = this.snapshot(cx) {
-                            let now_ms = chrono::Utc::now().timestamp_millis();
-                            let next = this.project_rows_for_state(&st, now_ms);
-                            this.apply_projected_rows(next, cx);
-                        }
+                        this.older_autoload_paused = true;
+                        this.refresh_history_loader_row(cx);
                     }
                 }
                 cx.notify();
@@ -932,36 +1125,115 @@ impl AgentSessionView {
         .detach();
     }
 
-    /// 距顶接近（约 600px / 首屏前 4 行）时自动预取更早一页历史（§5.1）。
+    /// 只重投影一遍让加载条换状态（行数不变，`apply_projected_rows` 只重测那一行）。
+    fn refresh_history_loader_row(&mut self, cx: &mut Context<Self>) {
+        if let Some(st) = self.snapshot(cx) {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let next = self.project_rows_for_state(&st, now_ms);
+            self.apply_projected_rows(next, cx);
+        }
+    }
+
+    /// 更早一页到了：数出原首条正文行之前净增了几行，走 `prepend` 让视口停在原处。
+    fn apply_older_page(&mut self, st: &AgentThreadState, cx: &mut Context<Self>) {
+        let is_loader = |r: &TimelineRow| matches!(r, TimelineRow::HistoryLoader { .. });
+        let old_first_content_key = self
+            .cached_rows
+            .iter()
+            .find(|r| !is_loader(r))
+            .map(|r| r.row_key().to_string());
+        let old_anchor = usize::from(self.cached_rows.first().is_some_and(is_loader));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let next = self.project_rows_for_state(st, now_ms);
+        let new_has_loader = next.first().is_some_and(is_loader);
+        self.last_seen_revision = self.manager.session_revision(&self.id);
+        let new_anchor = old_first_content_key
+            .as_deref()
+            .and_then(|k| next.iter().position(|r| r.row_key() == k));
+        match new_anchor {
+            Some(new_ix) if new_ix > old_anchor => {
+                let added = new_ix - old_anchor;
+                // 加载条随最后一页消失：把它连同新行一起换进来
+                let loader_gone = old_anchor == 1 && !new_has_loader;
+                self.cached_rows = Rc::new(next);
+                let total = self.cached_rows.len();
+                self.scroller_state.update(cx, |sc, cx| {
+                    // 读者停在加载条上（已滚到最顶）：插入后把原首条正文行顶回视口顶，
+                    // 不然列表锚在加载条上，新插的一页会把正文整个往下推
+                    let at_loader = old_anchor == 1 && sc.logical_scroll_top().item_ix == 0;
+                    let ok = if loader_gone {
+                        sc.splice(0..1, added + 1, cx)
+                    } else {
+                        sc.splice(old_anchor..old_anchor, added, cx)
+                    };
+                    if !ok {
+                        sc.reset(total, cx);
+                    } else if at_loader {
+                        sc.scroll_to_item(new_ix, cx);
+                    }
+                });
+            }
+            _ => {
+                self.apply_projected_rows(next, cx);
+            }
+        }
+        if self.find_bar_open {
+            self.recompute_find_matches(false, cx);
+        }
+    }
+
+    /// 读者离开底部、滚到接近顶部（前 4 行进了视口）时自动预取更早一页（R5#21）。
+    /// 不按像素算：重启后视口上方的行大多还没测过，像素距离会被低估成「到顶了」，
+    /// 一路把整段历史都拉进来。
     fn maybe_prefetch_older_turns(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
         if !state.has_older_turns
             || self.older_loading
-            || self.older_load_error.is_some()
+            || self.older_autoload_paused
             || self.cached_rows.len() <= 2
         {
             return;
         }
         let sc = self.scroller_state.read(cx);
-        if sc.is_scrolled_up() && sc.logical_scroll_top().item_ix <= 4 {
+        // 内容不满一屏时没法往上滚，加载条本身就在视口里：直接接着加载
+        let near_top = sc.is_scrolled_up() && sc.logical_scroll_top().item_ix <= 4;
+        if near_top || sc.content_fits_viewport() {
             self.trigger_load_older_turns(cx);
         }
     }
 
-    /// §5.2：从时间线助手正文中提取尚未检查过的候选文件路径，在后台线程批量 stat 并缓存存在项。
+    /// §5.2 / R3#36：从助手正文与推理正文里提取没检查过的候选路径，在后台批量 stat，存在的
+    /// 文件与目录记下来。每个回合结束时清掉「不存在」的记录重查一遍：本回合新建的文件也会变成链接。
     fn schedule_file_path_verification(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
+        let settled_seq = state
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.status != TurnStatus::InProgress)
+            .map_or(0, |t| t.seq);
+        if settled_seq > self.path_recheck_seq {
+            self.path_recheck_seq = settled_seq;
+            let verified = &self.verified_file_paths;
+            self.checked_file_paths.retain(|c| verified.contains_key(c));
+        }
         let mut to_check: Vec<String> = Vec::new();
         for turn in &state.turns {
             for item in &turn.items {
-                if let TimelineItem::AssistantText {
-                    markdown,
-                    finished: true,
-                    ..
-                } = item
-                {
-                    for cand in extract_candidate_file_paths(markdown) {
-                        if self.checked_file_paths.insert(cand.clone()) {
-                            to_check.push(cand);
-                        }
+                let text = match item {
+                    TimelineItem::AssistantText {
+                        markdown,
+                        finished: true,
+                        ..
+                    } => markdown,
+                    TimelineItem::Thinking {
+                        text,
+                        finished: true,
+                        ..
+                    } => text,
+                    _ => continue,
+                };
+                for cand in extract_candidate_file_paths(text) {
+                    if self.checked_file_paths.insert(cand.clone()) {
+                        to_check.push(cand);
                     }
                 }
             }
@@ -979,7 +1251,12 @@ impl AgentSessionView {
                 } else {
                     cwd.join(p)
                 };
-                if abs.is_file() {
+                // 工作目录之外的网络共享路径不去 stat（Windows 上会发起 SMB 连接、交出 NTLM 凭据）
+                let unc = cand.starts_with("//") || cand.starts_with("\\\\");
+                if unc && !abs.starts_with(&cwd) {
+                    continue;
+                }
+                if abs.is_file() || abs.is_dir() {
                     verified.push((cand, abs.to_string_lossy().replace('\\', "/")));
                 }
             }
@@ -1266,7 +1543,8 @@ impl AgentSessionView {
     }
 
     fn dismiss_new_divider(&mut self, cx: &mut Context<Self>) {
-        if self.new_divider_after_key.take().is_some() {
+        self.new_divider_arriving = false;
+        if self.new_divider.take().is_some() {
             if let Some(st) = self.snapshot(cx) {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let next = self.project_rows_for_state(&st, now_ms);
@@ -1400,7 +1678,7 @@ impl AgentSessionView {
                         this.queue_edit_error = None;
                         this.attachments = res.restored_attachments;
                         this.reply_quote = res.restored_reply_to;
-                        this.new_divider_after_key = None;
+                        this.new_divider = None;
                         this.suppress_history_exit = true;
                         this.composer_input.update(cx, |inp, cx| {
                             let end = res.restored_text.len();
@@ -1565,7 +1843,6 @@ impl AgentSessionView {
             || self.more_controls_open
             || self.context_popover_open
             || self.pasted_preview.is_some()
-            || self.image_preview.is_some()
             || self.rewind_dialog.is_some();
         self.model_popover_open = false;
         self.mode_popover_open = false;
@@ -1573,7 +1850,6 @@ impl AgentSessionView {
         self.context_popover_open = false;
         self.context_hover_task = None;
         self.pasted_preview = None;
-        self.image_preview = None;
         self.rewind_dialog = None;
         any
     }
@@ -2028,7 +2304,7 @@ impl AgentSessionView {
             return;
         }
         let reply_to = self.reply_quote.take();
-        self.new_divider_after_key = None;
+        self.new_divider = None;
 
         self.attachments.clear();
         self.completion = None;
@@ -2366,10 +2642,35 @@ impl AgentSessionView {
         }
     }
 
-    pub(super) fn open_image_preview(&mut self, path: PathBuf, name: String, cx: &mut Context<Self>) {
-        self.close_all_popovers();
-        self.image_preview = Some((path, name));
-        cx.notify();
+    /// 点开一张本地图片（输入框附件 / 消息缩略图 / 图片胶囊）：同一组里的其它图片进画廊。
+    pub(super) fn open_image_preview(
+        &mut self,
+        gallery: Vec<(PathBuf, String)>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = gallery
+            .into_iter()
+            .map(|(path, name)| chat_images::MediaItem::local(path, name))
+            .collect();
+        self.open_media_viewer(items, index, window, cx);
+    }
+
+    /// 输入框里的图片附件（存在的那些），以及 `path` 在其中的位置（画廊）。
+    pub(super) fn composer_image_gallery(&self, path: &Path) -> (Vec<(PathBuf, String)>, usize) {
+        let gallery: Vec<(PathBuf, String)> = self
+            .attachments
+            .iter()
+            .filter_map(|a| match a {
+                MessageAttachment::LocalImage { name, path } if Path::new(path).is_file() => {
+                    Some((PathBuf::from(path), name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let index = gallery.iter().position(|(p, _)| p == path).unwrap_or(0);
+        (gallery, index)
     }
 
     /// 缺失图片附件点击「重试」时，弹出文件选择器替换该索引位置的图片。
@@ -2448,7 +2749,7 @@ impl AgentSessionView {
                 cx.notify();
             }
             InlinePillKind::Image { path, name } => {
-                self.open_image_preview(PathBuf::from(path), name, cx);
+                self.open_image_preview(vec![(PathBuf::from(path), name)], 0, window, cx);
             }
             InlinePillKind::Skill { .. } => {}
         }
@@ -2931,6 +3232,7 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.note_reader_acted();
         let ks = &event.keystroke;
         let is_find = ks.key.eq_ignore_ascii_case("f")
             && ((cfg!(target_os = "macos") && ks.modifiers.platform)
@@ -3318,6 +3620,7 @@ impl AgentSessionView {
                 BuiltinSlashCommand::Effort => state.capabilities.can_switch_effort,
                 BuiltinSlashCommand::Plan => state.capabilities.can_switch_mode && !in_plan,
                 BuiltinSlashCommand::Default => in_plan,
+                BuiltinSlashCommand::Fork => !state.turns.is_empty(),
             })
             .collect()
     }
@@ -3436,6 +3739,7 @@ impl AgentSessionView {
                         BuiltinSlashCommand::Effort => HostSlashCommand::Effort(None),
                         BuiltinSlashCommand::Plan => HostSlashCommand::Plan,
                         BuiltinSlashCommand::Default => HostSlashCommand::Default,
+                        BuiltinSlashCommand::Fork => HostSlashCommand::Fork,
                     };
                     self.run_host_command(cmd, window, cx);
                     self.schedule_draft_save(cx);
@@ -3568,6 +3872,13 @@ impl AgentSessionView {
                 self.focus_composer(window, cx);
                 true
             }
+            HostSlashCommand::Fork => match self.run_fork_command(window, cx) {
+                Ok(()) => true,
+                Err(msg) => {
+                    self.push_composer_notice(ComposerNoticeKind::CommandError, msg, cx);
+                    false
+                }
+            },
         }
     }
 
@@ -4136,101 +4447,6 @@ impl AgentSessionView {
                                 .line_height(relative(1.6))
                                 .text_color(tokens.text_body)
                                 .child(preview_text),
-                        ),
-                ),
-        )
-    }
-
-    fn render_image_preview_overlay(
-        &self,
-        tokens: ChatTokens,
-        typo: ChatTypography,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        let (path, name) = self.image_preview.as_ref()?;
-        Some(
-            div()
-                .id("agent-image-preview-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(ui::with_alpha(gpui::black(), 0.65))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(28.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _window, cx| {
-                        this.image_preview = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("agent-image-preview-card")
-                        .max_w(px(720.0))
-                        .max_h(px(540.0))
-                        .rounded(px(12.0))
-                        .bg(tokens.card_bg)
-                        .border_1()
-                        .border_color(tokens.border_card)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .border_b_1()
-                                .border_color(tokens.border_soft)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(typo.xs_size())
-                                        .text_color(tokens.text_strong)
-                                        .child(format!(
-                                            "{} · {name}",
-                                            t("agentSession", "imagePreviewTitle")
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id("close-image-preview")
-                                        .p(px(3.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(tokens.hover_bg))
-                                        .child(icon(ICON_CLOSE, 12.0, tokens.text_muted))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.image_preview = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p(px(12.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    img(path.clone())
-                                        .max_w(px(680.0))
-                                        .max_h(px(460.0))
-                                        .rounded(px(8.0))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
                         ),
                 ),
         )
@@ -5232,6 +5448,7 @@ impl AgentSessionView {
 
 impl Render for AgentSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retry_pending_media(window, cx);
         if self.dirty_while_hidden
             || self.manager.session_revision(&self.id) != self.last_seen_revision
         {
@@ -5318,7 +5535,7 @@ impl Render for AgentSessionView {
             });
         }
 
-        // §5.1：距顶 600px 内自动预取更早一页历史
+        // R5#21：离开底部后滚到接近顶部时自动预取更早一页历史
         self.maybe_prefetch_older_turns(&state, cx);
 
         // ── 交互卡顶替输入框（orca：提问 / 审批卡出现时输入框整个让位，草稿留在输入框实体里）──
@@ -5376,6 +5593,12 @@ impl Render for AgentSessionView {
         let text_style = session_markdown_style(tokens, typo, false, cx);
         let message_styles = message_rows::MessageStyles::new(tokens, typo);
         let landing_key = self.landing_row_key.clone();
+        let fork_pending = self.fork_pending;
+        let link_ctx = Arc::new(message_rows::MessageLinkCtx {
+            cwd: state.cwd.clone(),
+            project_id: state.project_id.clone(),
+            title: state.title.clone(),
+        });
         let chat_busy = matches!(
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
@@ -5429,10 +5652,14 @@ impl Render for AgentSessionView {
             }
         } else {
             let view_entity = cx.entity();
-            let (list_state, jump_shown) = self.scroller_state.update(cx, |sc, _| {
-                sc.sync_on_render();
-                (sc.list_state().clone(), sc.shows_jump_button())
+            let (list_state, jump_shown, scroll_pending) = self.scroller_state.update(cx, |sc, _| {
+                let pending = sc.sync_on_render();
+                (sc.list_state().clone(), sc.shows_jump_button(), pending)
             });
+            if scroll_pending {
+                // 键盘翻页分帧走（见 `scroller::MAX_SCROLL_STEP_PX`）
+                window.request_animation_frame();
+            }
             let item_count = list_state.item_count();
             let top_pad = typo.sp(TRANSCRIPT_TOP_UNITS);
             let bottom_pad = typo.sp(TRANSCRIPT_BOTTOM_UNITS);
@@ -5460,6 +5687,8 @@ impl Render for AgentSessionView {
                     md: &message_styles,
                     landing_key: landing_key.as_deref(),
                     chat_busy,
+                    fork_pending,
+                    link_ctx: &link_ctx,
                 };
                 div()
                     .w_full()
@@ -5617,7 +5846,6 @@ impl Render for AgentSessionView {
             cx,
         );
         let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
-        let image_preview_overlay = self.render_image_preview_overlay(tokens, typo, cx);
         let drop_overlay = self.render_drop_overlay(tokens, typo);
         let find_bar = self.render_find_bar(tokens, typo, cx);
         let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, chat_busy, cx);
@@ -5719,6 +5947,7 @@ impl Render for AgentSessionView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.note_reader_acted();
                     if this.close_all_popovers() {
                         cx.notify();
                     }
@@ -5771,7 +6000,8 @@ impl Render for AgentSessionView {
             .child(header)
             .children(find_bar)
             .children(pasted_preview_overlay)
-            .children(image_preview_overlay)
+            // 图片查看器整窗浮层（deferred，不受祖先裁剪）
+            .children(self.media_lightbox.clone())
             .children(rewind_here_overlay)
             .children(drop_overlay)
             .child(fit_observer)
@@ -5899,6 +6129,7 @@ fn host_command_description(command: BuiltinSlashCommand) -> &'static str {
         BuiltinSlashCommand::Effort => t("agentSession", "slashEffortDesc"),
         BuiltinSlashCommand::Plan => t("agentSession", "slashPlanDesc"),
         BuiltinSlashCommand::Default => t("agentSession", "slashDefaultDesc"),
+        BuiltinSlashCommand::Fork => t("agentSession", "slashForkDesc"),
     }
 }
 

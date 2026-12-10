@@ -405,6 +405,45 @@ pub fn cleanup_session_checkpoints(
     Ok(delete_refs(&repo, names))
 }
 
+/// 分叉会话时把源会话 `turn <= max_turn_seq` 的 checkpoint 引用复制一份挂到分叉会话名下
+/// （指向同一批对象）：源会话关掉时清的是它自己的引用，分叉会话继承的回合仍能看 diff / 回滚。
+/// 返回复制的引用数。
+pub fn copy_session_checkpoints(
+    cwd: &Path,
+    namespace: &CheckpointNamespace,
+    source_session_id: &str,
+    fork_session_id: &str,
+    max_turn_seq: u64,
+) -> Result<usize> {
+    if fork_session_id.is_empty() || fork_session_id.contains('/') {
+        anyhow::bail!("非法的 checkpoint 会话 id: {fork_session_id:?}");
+    }
+    let repo = Repository::discover(cwd)?;
+    let src_prefix = namespace.session_prefix(source_session_id);
+    let dst_prefix = namespace.session_prefix(fork_session_id);
+    let mut targets: Vec<(String, Oid)> = Vec::new();
+    for r in repo.references_glob(&format!("{src_prefix}*"))?.flatten() {
+        let (Some(name), Some(oid)) = (r.name(), r.target()) else {
+            continue;
+        };
+        if parse_turn_seq_from_ref(name, &src_prefix).is_some_and(|seq| seq <= max_turn_seq)
+            && let Some(tail) = name.strip_prefix(src_prefix.as_str())
+        {
+            targets.push((format!("{dst_prefix}{tail}"), oid));
+        }
+    }
+    let mut copied = 0usize;
+    for (name, oid) in targets {
+        if repo
+            .reference(&name, oid, true, "mini-term fork checkpoint")
+            .is_ok()
+        {
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 /// 清理本实例命名空间下所有不属于 `live_session_ids` 的孤儿 checkpoint 引用（启动恢复后调用）。
 /// 别的实例的命名空间、无命名空间的旧 ref 一概不碰。
 pub fn cleanup_orphan_checkpoints(
@@ -531,6 +570,29 @@ mod tests {
 
     fn snap(dir: &Path, sid: &str, seq: u64, phase: CheckpointPhase) -> CheckpointSnapshot {
         create_checkpoint_snapshot(dir, &ns(), sid, seq, phase).unwrap()
+    }
+
+    #[test]
+    fn fork_copies_checkpoint_refs_through_the_target_turn() {
+        let (dir, repo) = init_test_repo("fork-copy");
+        let s1 = snap(&dir, "src", 1, CheckpointPhase::Before);
+        snap(&dir, "src", 1, CheckpointPhase::After);
+        snap(&dir, "src", 2, CheckpointPhase::Before);
+        let copied = copy_session_checkpoints(&dir, &ns(), "src", "fork", 1).unwrap();
+        assert_eq!(copied, 2);
+        let forked = repo
+            .find_reference(&ns().turn_ref("fork", 1, CheckpointPhase::Before))
+            .unwrap();
+        assert_eq!(forked.target().unwrap().to_string(), s1.commit_oid);
+        assert!(repo
+            .find_reference(&ns().turn_ref("fork", 2, CheckpointPhase::Before))
+            .is_err());
+        // 源会话关掉清自己的引用，分叉会话的那份还在
+        cleanup_session_checkpoints(&dir, &ns(), "src").unwrap();
+        assert!(repo
+            .find_reference(&ns().turn_ref("fork", 1, CheckpointPhase::After))
+            .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
