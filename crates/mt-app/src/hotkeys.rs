@@ -87,8 +87,8 @@ use crate::git::{
 use crate::pane::{TerminalZoomIn, TerminalZoomOut, TerminalZoomReset};
 use crate::{
     ClosePane, CloseTerminalTab, FocusDown, FocusLeft, FocusRight, FocusUp, GlobalSearch,
-    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewTerminal, NextPane,
-    OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
+    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewAgentSession, NewTerminal,
+    NextPane, OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
     ResizeSplitDown, ResizeSplitLeft, ResizeSplitRight, ResizeSplitUp, SelectPane, SplitDown,
     SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleGit, ToggleMaximizePane,
     ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, command_library,
@@ -200,6 +200,14 @@ pub const HOTKEYS: &[HotkeyDef] = &[
         Cmd,
         G_TERMINAL,
         "shortcuts.newTerminal",
+    ),
+    def(
+        "newAgentSession",
+        "ctrl-shift-n",
+        Scope::Global,
+        Cmd,
+        G_TERMINAL,
+        "shortcuts.newAgentSession",
     ),
     def(
         "closePane",
@@ -971,6 +979,26 @@ pub fn hotkey_label(id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 一次按键是否命中 `id` **此刻**生效的键位(只认单键;解绑 / 认不出的 id 返回 `false`)。
+///
+/// 给不经 keymap 派发、在视图自己的 `on_key_down` 里认键的地方用 —— 聊天面板的
+/// Ctrl+= / Ctrl+- / Ctrl+0 只在焦点落在面板里时改聊天字号(orca `use-native-chat-font-size`
+/// 按 `zoom.in/out/reset` 的键位认),与终端那三条 action 共用同一份改键结果。
+pub fn keystroke_matches(id: &str, typed: &Keystroke) -> bool {
+    let Some(def) = find(id) else {
+        return false;
+    };
+    let Some(binding) = APPLIED
+        .with(|applied| effective_keystroke_for(def, &applied.borrow(), Platform::current()))
+    else {
+        return false;
+    };
+    let Some(target) = parse_single(&binding) else {
+        return false;
+    };
+    typed.modifiers == target.modifiers && typed.key.eq_ignore_ascii_case(&target.key)
+}
+
 /// tooltip 里那个 `{shortcut}` 的取值:有键位就是显示串,解绑了是「未设置」——
 /// 「在终端中查找(未设置)」比留一对空括号好认。
 pub fn hotkey_tip(id: &str) -> String {
@@ -1681,6 +1709,30 @@ fn internal_bindings() -> Vec<KeyBinding> {
         git_changes::GitCommitMessage,
         commit_box,
     ));
+
+    // GUI Agent Session 输入框的发送 / 备选发送 / 队首插话快捷键（Shift+Enter 留给 Textarea 换行）。
+    // 与 Git 提交框同一套谓词写法：挂在 `AgentSessionComposer > Input` 上才能压过组件库 Input 自带的 enter。
+    let agent_composer_box = format!("{} > Input", crate::agent_session::COMPOSER_CONTEXT);
+    let agent_composer_box = Some(agent_composer_box.as_str());
+    bindings.push(KeyBinding::new(
+        "enter",
+        crate::agent_session::AgentComposerSend,
+        agent_composer_box,
+    ));
+    for keystroke in ["ctrl-enter", "cmd-enter"] {
+        bindings.push(KeyBinding::new(
+            keystroke,
+            crate::agent_session::AgentComposerAltSend,
+            agent_composer_box,
+        ));
+    }
+    for keystroke in ["ctrl-shift-enter", "cmd-shift-enter"] {
+        bindings.push(KeyBinding::new(
+            keystroke,
+            crate::agent_session::AgentComposerSteerQueuedHead,
+            agent_composer_box,
+        ));
+    }
     // 提交并推送(Ctrl/Cmd+Alt+Enter),同一个谓词:提交成功后打开推送对话框(预选当前
     // 分支),确认了才推 —— 与 IDEA 的 Commit and Push 一致。
     bindings.push(KeyBinding::new(
@@ -1938,6 +1990,38 @@ fn internal_bindings() -> Vec<KeyBinding> {
     bindings.push(KeyBinding::new("tab", NoAction, Some(TERMINAL)));
     bindings.push(KeyBinding::new("shift-tab", NoAction, Some(TERMINAL)));
 
+    // GUI 会话审批卡同理：Tab / Shift+Tab 归卡片自己在选项间移动（orca 审批卡的 onKeyDown），
+    // 不让 `Root` 的焦点遍历把焦点挪进理由框。卡内理由框另挂一条 `> Input`：同深度才压得过
+    // 组件库 Input 自带的 tab → `IndentInline`（否则 Tab 在理由框里插缩进而不是交还选项）。
+    let approval_card = crate::agent_session::APPROVAL_CARD_CONTEXT;
+    let approval_card_input = format!("{approval_card} > Input");
+    for keystroke in ["tab", "shift-tab"] {
+        bindings.push(KeyBinding::new(keystroke, NoAction, Some(approval_card)));
+        bindings.push(KeyBinding::new(
+            keystroke,
+            NoAction,
+            Some(approval_card_input.as_str()),
+        ));
+    }
+    // 理由框里的 Enter 是发送（orca `NativeChatApprovalReplyFooter`：Enter 发送、Shift+Enter 换行）：
+    // 同深度压掉组件库 Input 自带的 enter → 插换行，按键退回 `handle_approval_key` 发「拒绝并发送指示」
+    // （计划审批卡是「发送并继续规划」）。Shift+Enter 不压，照旧换行。
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(approval_card_input.as_str()),
+    ));
+    // 提问卡单行题的手填框（orca `NativeChatQuestionAnswerField` 单行档）：Enter / Shift+Enter 都是
+    // 确认、不换行。多行题不挂这个 context，Enter 照旧换行。
+    let question_line_input = format!("{} > Input", crate::agent_session::QUESTION_LINE_CONTEXT);
+    for keystroke in ["enter", "shift-enter"] {
+        bindings.push(KeyBinding::new(
+            keystroke,
+            NoAction,
+            Some(question_line_input.as_str()),
+        ));
+    }
+
     bindings
 }
 
@@ -1954,6 +2038,7 @@ fn binding_for(id: &str, keystroke: &str) -> Option<KeyBinding> {
 fn binding_for_with(id: &str, keystroke: &str, cx: Option<&App>) -> Option<KeyBinding> {
     match id {
         "newTerminal" => make_binding(keystroke, NewTerminal, Some(WORKSPACE), cx),
+        "newAgentSession" => make_binding(keystroke, NewAgentSession, Some(WORKSPACE), cx),
         "closePane" => make_binding(keystroke, ClosePane, Some(WORKSPACE), cx),
         "closeTab" => make_binding(keystroke, CloseTerminalTab, Some(WORKSPACE), cx),
         "renamePane" => make_binding(keystroke, RenamePane, Some(WORKSPACE), cx),
@@ -2139,6 +2224,7 @@ mod tests {
     fn windows_linux_默认绑定与改造前逐条一致() {
         let mut expected = vec![
             KeyBinding::new("ctrl-shift-t", NewTerminal, Some(WORKSPACE)),
+            KeyBinding::new("ctrl-shift-n", NewAgentSession, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-w", ClosePane, Some(WORKSPACE)),
             KeyBinding::new("ctrl-shift-x", CloseTerminalTab, Some(WORKSPACE)),
             KeyBinding::new("f2", RenamePane, Some(WORKSPACE)),
@@ -2210,6 +2296,7 @@ mod tests {
     fn mac_默认键位按表换算() {
         let expected = [
             ("newTerminal", "cmd-shift-t"),
+            ("newAgentSession", "cmd-shift-n"),
             ("closePane", "cmd-shift-w"),
             ("closeTab", "cmd-shift-x"),
             ("renamePane", "f2"),
@@ -2520,6 +2607,80 @@ mod tests {
         }
         // 反面:终端之外(文件树 / 面板)照旧是组件库的焦点导航,别把 Tab 一并废掉
         assert_eq!(hits(&keymap, "tab", &contexts(&["Root"])).len(), 1);
+    }
+
+    // 组件库 Input 自带 tab → IndentInline / shift-tab → OutdentInline 的替身
+    gpui::actions!(input_stub, [InputIndentStub, InputOutdentStub]);
+
+    /// GUI 会话审批卡:卡片容器与卡内理由框里的 Tab / Shift+Tab 都匹配不出 action,
+    /// 按键才到得了卡片的 `handle_approval_key`(选项间移动 / 让位后第一次 Tab 落默认项)。
+    /// 理由框要压过的是同深度的 Input 缩进,所以注册顺序照真实的来:组件库在前。
+    #[test]
+    fn 审批卡里的_tab_压得过焦点导航与理由框缩进() {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new("tab", RootTab, Some("Root")),
+            KeyBinding::new("shift-tab", RootTabPrev, Some("Root")),
+            KeyBinding::new("tab", InputIndentStub, Some("Input")),
+            KeyBinding::new("shift-tab", InputOutdentStub, Some("Input")),
+        ]);
+        keymap.add_bindings(table_bindings(Platform::Other));
+        keymap.add_bindings(internal_bindings());
+        let card = crate::agent_session::APPROVAL_CARD_CONTEXT;
+        let on_card = contexts(&["Root", WORKSPACE, card]);
+        let in_reason = contexts(&["Root", WORKSPACE, card, "Input"]);
+        for stack in [&on_card, &in_reason] {
+            for keystroke in ["tab", "shift-tab"] {
+                assert!(
+                    hits(&keymap, keystroke, stack).is_empty(),
+                    "{keystroke} 在审批卡里不该匹配到 action"
+                );
+            }
+        }
+        // 反面:卡片之外的输入框照旧缩进、面板照旧焦点导航
+        assert_eq!(
+            hits(&keymap, "tab", &contexts(&["Root", WORKSPACE, "Input"])).first(),
+            Some(&InputIndentStub.name())
+        );
+        assert_eq!(
+            hits(&keymap, "tab", &contexts(&["Root", WORKSPACE])).len(),
+            1
+        );
+    }
+
+    // 组件库 Input 自带 enter / shift-enter → `Enter { shift }`（多行框插换行）的替身
+    gpui::actions!(input_stub, [InputEnterStub, InputShiftEnterStub]);
+
+    /// 审批卡理由框里 Enter 匹配不出 action（按键落到卡片的 `handle_approval_key` 发送），Shift+Enter
+    /// 照旧是 Input 的换行；提问卡单行题的手填框 Enter / Shift+Enter 都落到卡片（确认），多行题照旧换行。
+    #[test]
+    fn 审批卡理由框与单行手填框的_enter_压得过换行() {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new("enter", InputEnterStub, Some("Input")),
+            KeyBinding::new("shift-enter", InputShiftEnterStub, Some("Input")),
+        ]);
+        keymap.add_bindings(table_bindings(Platform::Other));
+        keymap.add_bindings(internal_bindings());
+        let card = crate::agent_session::APPROVAL_CARD_CONTEXT;
+        let in_reason = contexts(&["Root", WORKSPACE, card, "Input"]);
+        assert!(hits(&keymap, "enter", &in_reason).is_empty());
+        assert_eq!(
+            hits(&keymap, "shift-enter", &in_reason).first(),
+            Some(&InputShiftEnterStub.name())
+        );
+        let line = crate::agent_session::QUESTION_LINE_CONTEXT;
+        let in_line = contexts(&["Root", WORKSPACE, line, "Input"]);
+        for keystroke in ["enter", "shift-enter"] {
+            assert!(
+                hits(&keymap, keystroke, &in_line).is_empty(),
+                "{keystroke} 在单行手填框里不该匹配到 action"
+            );
+        }
+        // 反面:多行题(不挂单行 context)与卡片之外的输入框照旧换行
+        let plain = contexts(&["Root", WORKSPACE, "Input"]);
+        assert_eq!(
+            hits(&keymap, "enter", &plain).first(),
+            Some(&InputEnterStub.name())
+        );
     }
 
     /// Git diff 吸附栏(`git_diff::dock`):单文件 diff 形态里 Esc 先清行勾选、没有勾选才落到

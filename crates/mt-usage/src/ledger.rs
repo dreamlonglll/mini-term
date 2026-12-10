@@ -2513,7 +2513,9 @@ mod tests {
         write_with_mtime(&parent_path, &parent_lines, 1_796_900_000_000);
         write_with_mtime(&fork_path, &fork_lines, 1_796_900_360_000);
 
-        let p_job = SessionJob::Pi { path: parent_path.clone() };
+        let p_job = SessionJob::Pi {
+            path: parent_path.clone(),
+        };
         let f_job = SessionJob::Pi { path: fork_path };
         assert!(ledger.sync_job(&p_job, &names).unwrap());
         assert!(!ledger.sync_job(&p_job, &names).unwrap(), "指纹未变应跳过");
@@ -2523,10 +2525,20 @@ mod tests {
         let pi_sessions = ledger.query_sessions(AgentFilter::Pi, 0, None).unwrap();
         assert_eq!(pi_sessions.len(), 2);
         assert!(pi_sessions.iter().all(|s| s.agent == "pi"));
-        assert!(ledger.query_sessions(AgentFilter::Claude, 0, None).unwrap().is_empty());
         assert!(
             ledger
-                .query_sessions_in(AgentFilter::All, ScanScope::without([AgentKind::Pi]), 0, None)
+                .query_sessions(AgentFilter::Claude, 0, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ledger
+                .query_sessions_in(
+                    AgentFilter::All,
+                    ScanScope::without([AgentKind::Pi]),
+                    0,
+                    None
+                )
                 .unwrap()
                 .is_empty(),
             "停用 pi 扫描后查询层整会话跳过"
@@ -2549,7 +2561,11 @@ mod tests {
         assert_eq!(snap.request_logs[0].reasoning_tokens, 20);
         assert_eq!(snap.request_logs[1].duration_ms, Some(1500));
         assert_eq!(snap.request_logs[1].reasoning_tokens, 80);
-        assert_eq!(snap.by_tool.len(), 2, "bash 与 read 各 1 次，fork 复制的 bash 不双计");
+        assert_eq!(
+            snap.by_tool.len(),
+            2,
+            "bash 与 read 各 1 次，fork 复制的 bash 不双计"
+        );
         assert_eq!(snap.by_shell.len(), 1);
         assert_eq!(snap.by_shell[0].name, "git");
         assert_eq!(snap.by_shell[0].count, 1);

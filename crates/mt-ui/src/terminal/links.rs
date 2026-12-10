@@ -567,7 +567,11 @@ mod tests {
             spans: Vec::new(),
         };
         assert_eq!(file.revealed_target(), None);
-        assert_eq!(file.kind(), FileLinkKind::Reveal, "提示文案跟着宿主的打开方式走");
+        assert_eq!(
+            file.kind(),
+            FileLinkKind::Reveal,
+            "提示文案跟着宿主的打开方式走"
+        );
         assert_eq!(url(true).kind(), FileLinkKind::Open, "网址算打开");
     }
 

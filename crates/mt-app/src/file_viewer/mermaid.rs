@@ -16,7 +16,7 @@ use crate::ui;
 /// [`MermaidAsset`] 的键。配色进 key 是因为亮 / 暗主题切换后同一份图表要
 /// 重画(底色、线色、字色全跟着主题走),而 gpui 的资源缓存只认 key。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct MermaidKey {
+pub(crate) struct MermaidKey {
     pub(super) code: Arc<str>,
     dark: bool,
     /// 画布底色 `0xRRGGBB`:取文档页的底色,让图表与正文融为一体(mermaid 自带
@@ -34,6 +34,15 @@ impl MermaidKey {
             background: rgb_u32(ui::bg_base()),
         }
     }
+
+    /// 画布底色由宿主给（AI 会话里贴聊天画布色，不是文档页的底色）。
+    pub(crate) fn with_background(code: &Arc<str>, background: gpui::Hsla, cx: &App) -> Self {
+        Self {
+            code: code.clone(),
+            dark: cx.theme().mode.is_dark(),
+            background: rgb_u32(background),
+        }
+    }
 }
 
 /// `Hsla` → `0xRRGGBB`(alpha 丢掉:画布底色必须不透明,否则去预乘那步会把
@@ -46,7 +55,7 @@ fn rgb_u32(color: gpui::Hsla) -> u32 {
 
 /// 渲染失败的原因,画在退回的代码块下面(见 [`super::FileViewer::render_md_mermaid`])。
 #[derive(Clone, Debug)]
-pub(super) struct MermaidError(Arc<str>);
+pub(crate) struct MermaidError(Arc<str>);
 
 impl std::fmt::Display for MermaidError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -66,7 +75,7 @@ impl std::fmt::Display for MermaidError {
 /// 关键字回退 + **emoji 回退**(标签里的 emoji 不再丢字)。
 /// **不能**走 `Image::from_bytes(ImageFormat::Svg)`:那条路 1× 栅格化且漏了
 /// 通道交换(见 [`super::FileViewer::render_image`] 的注释)。
-pub(super) enum MermaidAsset {}
+pub(crate) enum MermaidAsset {}
 
 impl gpui::Asset for MermaidAsset {
     type Source = MermaidKey;

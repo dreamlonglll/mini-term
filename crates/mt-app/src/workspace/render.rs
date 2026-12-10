@@ -1110,6 +1110,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(Self::on_new_terminal))
+            .on_action(cx.listener(Self::on_new_agent_session))
             .on_action(cx.listener(Self::on_close_pane))
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_split_down))

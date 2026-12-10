@@ -399,4 +399,24 @@ impl TerminalArea {
         });
         cx.notify();
     }
+
+    /// 把拖入的文件/图片路径挂到 GUI Agent 会话的 Composer 附件列表里并交回焦点。
+    pub(super) fn attach_paths_to_agent_pane(
+        &mut self,
+        session_id: &mt_app_core::agent_session::AgentSessionId,
+        paths: &[std::path::PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_drop_pane = None;
+        if !paths.is_empty()
+            && let Some(view) = self.store.read(cx).agent_view(session_id).cloned()
+        {
+            view.update(cx, |view, cx| {
+                view.attach_external_paths(paths, window, cx);
+                view.focus_composer(window, cx);
+            });
+        }
+        cx.notify();
+    }
 }

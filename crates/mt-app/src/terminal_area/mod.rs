@@ -372,12 +372,18 @@ impl TerminalArea {
             let project_id = store.active_project_id.clone();
             let pane = project_id.as_deref().and_then(|project_id| {
                 let pane_id = store.active_pane_id(project_id)?;
-                let has_terminal = store
+                let has_view = store
                     .project_state(project_id)
                     .and_then(|s| s.pane(&pane_id))
-                    .and_then(|p| p.pty_id)
-                    .is_some_and(|pty_id| store.terminal(pty_id).is_some());
-                Some((pane_id, has_terminal))
+                    .is_some_and(|p| {
+                        if let Some(sid) = p.agent_session_id.as_ref() {
+                            store.agent_view(sid).is_some()
+                        } else {
+                            p.pty_id
+                                .is_some_and(|pty_id| store.terminal(pty_id).is_some())
+                        }
+                    });
+                Some((pane_id, has_view))
             });
             (project_id, pane)
         };
@@ -619,7 +625,9 @@ impl Render for TerminalArea {
         let layout = self.layout_snapshot.clone();
 
         let Some(layout) = layout else {
+            let is_remote = store.is_remote_project(&project_id);
             let pid = project_id.clone();
+            let pid_agent = project_id.clone();
             return div()
                 .size_full()
                 .bg(ui::bg_terminal())
@@ -636,65 +644,151 @@ impl Render for TerminalArea {
                 )
                 .child(
                     div()
-                        .id("empty-new-terminal")
-                        .px(px(18.0))
-                        .py(px(8.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(ui::border_default())
-                        .text_color(ui::text_muted())
-                        .text_size(ui::font_px(13.0))
-                        .cursor_pointer()
-                        .hover(|el| el.border_color(ui::accent()).text_color(ui::accent()))
-                        // 空态那颗按钮**也弹 shell 选择菜单**(`TerminalArea.tsx:32-46`
-                        // 的 `handleNewTabClick`,与 tab 栏那颗「+」逐字同形、同一份
-                        // `config.availableShells` 数据源、同一道 `<= 1` 闸)。
-                        // 唯一差别是 anchor:空态没有「当前 pane」可挨着放,传 None
-                        // (原版那边也是 `newTerminal(projectId)` 不带 targetPaneId)。
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            let (shells, launchers) =
-                                pane_actions::new_terminal_menu_data(this.store.read(cx), &pid);
-                            if !pane_actions::should_show_new_terminal_menu(
-                                shells.len(),
-                                launchers.len(),
-                            ) {
-                                this.store.update(cx, |store, cx| {
-                                    store.new_terminal(&pid, None, None, window, cx);
-                                });
-                                return;
-                            }
-                            let mut entries = pane_actions::new_terminal_menu_entries(
-                                shells,
-                                launchers,
-                                {
-                                    let store = this.store.clone();
-                                    let pid = pid.clone();
-                                    move |shell, window, cx| {
-                                        let pid = pid.clone();
-                                        store.update(cx, |store, cx| {
-                                            store.new_terminal(&pid, Some(shell), None, window, cx);
-                                        });
-                                    }
-                                },
-                                {
-                                    let store = this.store.clone();
-                                    let pid = pid.clone();
-                                    move |launcher, window, cx| {
-                                        let pid = pid.clone();
-                                        store.update(cx, |store, cx| {
-                                            store.new_terminal_from_launcher(
-                                                &pid, &launcher, None, window, cx,
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("empty-new-terminal")
+                                .px(px(18.0))
+                                .py(px(8.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(ui::border_default())
+                                .text_color(ui::text_muted())
+                                .text_size(ui::font_px(13.0))
+                                .cursor_pointer()
+                                .hover(|el| el.border_color(ui::accent()).text_color(ui::accent()))
+                                // 空态那颗按钮**也弹 shell 选择菜单**(`TerminalArea.tsx:32-46`
+                                // 的 `handleNewTabClick`,与 tab 栏那颗「+」逐字同形、同一份
+                                // `config.availableShells` 数据源、同一道 `<= 1` 闸)。
+                                // 唯一差别是 anchor:空态没有「当前 pane」可挨着放,传 None
+                                // (原版那边也是 `newTerminal(projectId)` 不带 targetPaneId)。
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        let (shells, launchers) =
+                                            pane_actions::new_terminal_menu_data(
+                                                this.store.read(cx),
+                                                &pid,
                                             );
-                                        });
-                                    }
-                                },
-                            );
-                            // 关光了终端才会停在这一页 —— 「误关了最后一个」正好在这里找回
-                            entries.push(menu::separator());
-                            entries.push(reopen_closed_menu_item(&this.store, &pid, cx));
-                            menu::show(click_position(event, window), entries, window, cx);
-                        }))
-                        .child(format!("+ {}", t("terminalArea", "newTerminal"))),
+                                        if !pane_actions::should_show_new_terminal_menu(
+                                            shells.len(),
+                                            launchers.len(),
+                                        ) {
+                                            this.store.update(cx, |store, cx| {
+                                                store.new_terminal(&pid, None, None, window, cx);
+                                            });
+                                            return;
+                                        }
+                                        let mut entries = pane_actions::new_terminal_menu_entries(
+                                            shells,
+                                            launchers,
+                                            {
+                                                let store = this.store.clone();
+                                                let pid = pid.clone();
+                                                move |shell, window, cx| {
+                                                    let pid = pid.clone();
+                                                    store.update(cx, |store, cx| {
+                                                        store.new_terminal(
+                                                            &pid,
+                                                            Some(shell),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                            {
+                                                let store = this.store.clone();
+                                                let pid = pid.clone();
+                                                move |launcher, window, cx| {
+                                                    let pid = pid.clone();
+                                                    store.update(cx, |store, cx| {
+                                                        store.new_terminal_from_launcher(
+                                                            &pid, &launcher, None, window, cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        );
+                                        if !this.store.read(cx).is_remote_project(&pid) {
+                                            let pid_gui = pid.clone();
+                                            entries.push(menu::separator());
+                                            entries.push(
+                                            MenuItem::new(t(
+                                                "projectList",
+                                                "menu.newAgentSession",
+                                            ))
+                                            .shortcut(crate::hotkeys::hotkey_label(
+                                                "newAgentSession",
+                                            ))
+                                            .on_click(move |window, cx| {
+                                                crate::agent_session::open_new_session_dialog_at(
+                                                    Some(pid_gui.clone()),
+                                                    None,
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .into(),
+                                        );
+                                        }
+                                        // 关光了终端才会停在这一页 —— 「误关了最后一个」正好在这里找回
+                                        entries.push(menu::separator());
+                                        entries.push(reopen_closed_menu_item(
+                                            &this.store,
+                                            &pid,
+                                            cx,
+                                        ));
+                                        menu::show(
+                                            click_position(event, window),
+                                            entries,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(format!("+ {}", t("terminalArea", "newTerminal"))),
+                        )
+                        .when(!is_remote, |el| {
+                            el.child(
+                                div()
+                                    .id("empty-new-agent")
+                                    .px(px(16.0))
+                                    .py(px(8.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(ui::border_default())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_color(ui::text_muted())
+                                    .text_size(ui::font_px(13.0))
+                                    .cursor_pointer()
+                                    .hover(|el| {
+                                        el.border_color(ui::accent()).text_color(ui::accent())
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        crate::agent_session::open_new_session_dialog_at(
+                                            Some(pid_agent.clone()),
+                                            None,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .child(
+                                        VectorIcon::new(
+                                            crate::agent_session::ICON_SPARKLE,
+                                            px(13.0),
+                                        )
+                                        .ink(ui::accent()),
+                                    )
+                                    .child(t("agentSession", "newSessionTitle")),
+                            )
+                        }),
                 )
                 // 键位提示是**独立一行**(原版 `TerminalArea.tsx:85-88`):
                 // 「也可以按」+ 一颗键帽,不是塞进按钮文字里的括号。串从键位表取此刻生效的

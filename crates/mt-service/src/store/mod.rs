@@ -137,7 +137,7 @@ impl ProjectState {
         self.layouts().flat_map(|l| l.pty_ids()).collect()
     }
 
-    /// 跨全部面板的聚合显示档位（含第五档 attention）。
+    /// 跨全部面板的聚合显示档位（含第五档 attention；GUI 会话 pane 已在布局树中）。
     pub fn highest_light(&self) -> StatusLight {
         self.layouts()
             .map(SplitNode::highest_light)
@@ -429,11 +429,13 @@ mod tests {
             tabs: vec![SavedTab {
                 custom_title: None,
                 split_layout: SavedSplitNode::Leaf {
+                    active_pane_index: None,
                     pane: None,
                     panes: vec![SavedPane {
                         shell_name: "cmd".into(),
                         cwd: None,
                         ai_session: None,
+                        agent_session_id: None,
                     }],
                 },
             }],

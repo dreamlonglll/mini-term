@@ -48,6 +48,7 @@
 //! 状态形状与操作语义对照 `src/store.ts`,见 [`store`] 与 [`tree`] 两个模块的注释。
 
 mod activity_bar;
+mod agent_session;
 mod branch_family;
 mod clipboard;
 mod command_library;
@@ -152,6 +153,8 @@ actions!(
     [
         /// 新建终端标签(Ctrl+Shift+T)
         NewTerminal,
+        /// 新建 AI GUI 会话页签(Ctrl+Shift+N)
+        NewAgentSession,
         /// 关闭当前**整组**(Ctrl+Shift+W)。
         ///
         /// 原版 `closePane` 调的是 `closeLeaf` —— 关的是当前分屏格里的全部 tab,

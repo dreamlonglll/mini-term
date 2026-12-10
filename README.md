@@ -58,6 +58,7 @@ https://github.com/user-attachments/assets/8a9c1dca-7289-4ab6-af1f-5158df7368a4
 | 功能                 | 描述                                                         |
 |:--|---|
 | **AI事件通知** | 直接接入 **Claude Code / Codex / Grok Build / oh-my-pi / pi / Antigravity CLI / OpenCode 官方 Hook API**（oh-my-pi、pi 与 OpenCode 走各自的进程内扩展 / 插件机制，OpenCode 只支持 2.x），使用轮询作为兜底。<br />注意：windows端的 GrokBuild 需要将本程序安装到`非空格`目录，才能保证hook功能正常<br />Windows 下卸载 Mini-Term 时会自动摘掉它写进各家 AI 工具配置里的 hook 条目（升级安装不动） |
+| **GUI AI 会话** | 除了在终端里跑 TUI，还能开原生聊天页签（`Ctrl+Shift+N`）：Claude Code / Codex / Antigravity CLI 经结构化协议驱动，消息、工具过程、内联 diff、审批与提问卡、子代理面板一目了然；输入框带 `@` 文件 / `/` 命令补全、排队与插话、粘贴截图，支持从任意回复分叉、「回到此处」连同文件一起回滚、Goal、提示建议（默认开，每条是一次额外的模型请求）、Mermaid 与数学公式。详见[功能清单](docs/features.zh-CN.md#gui-ai-会话) |
 | **任务栏角标** | Windows 下任务栏图标右下角叠一枚全局 AI 状态角标，与托盘状态灯同一份聚合：黄色感叹号 = 有会话等你处理，旋转黄环 = 有会话在跑，绿色对勾 = 有做完还没看的回答（窗口一聚焦即清），全都安静时不显示；角标是黄色感叹号或绿色对勾时，从后台点任务栏图标唤起窗口会直接跳到角标代表的那个会话（处理中、无角标或窗口本就在最前面时只把窗口带到前台），受托盘同一个「点击图标定位到会话」开关控制 |
 | **外置主题包** | 兼容 Dream Skin 格式的皮肤：文件夹或 zip 导入、manifest 的 sha256 校验、改文件即热重载；皮肤可自带背景图，终端随之透明化压在氛围层上。外链一律走同一道闸（禁 `@import`，指向包外的引用全拒）。点「更多皮肤」直达仓库 [`theme/`](theme/) 皮肤库（现有 Blue Hour 蓝调时分、雨光、暮紫鎏金等五款深色，Morning Mist 晨雾、晨曦云庭、澄空清吟等五款浅色，共十款），挑一份下载后导入即用；想自己做一份，字段说明在 [`docs/theme-pack-example/`](docs/theme-pack-example/) |
 | **手机端支持** | 手机上实时看桌面 AI 会话的对话镜像：GFM 表格与代码块一键复制，连续的工具调用折叠成「工具调用 N 次」（读写了哪些文件、跑了什么命令），底部显示「AI 工作中 / 等你处理」，系统注入噪声自动滤掉；可直接给 AI 发指令、作答它的提问（多题、多选与自定义回答在卡片里选好后一次提交），输入框支持 `@` 引用项目文件与 `/` 插入技能命令，还能用回形针从相册、相机或文件上传图片与任意文件随指令发出；可切到只读的实时终端视图看桌面画面，底部应急按键条（Esc / Tab / 方向键 / Ctrl+C 等）直接发到桌面终端，AI 等你授权时还会浮出「快速确认」条一键点选；首页「历史」标签按项目浏览本机历史会话，点「继续对话」由桌面端在后台新开终端续接（已在运行的会话直接进入实时镜像）。同一中转支持接入**多台桌面端**（各台电脑可自定义设备名，独立绑定一部手机、互不干扰），手机端顶部可随时在多台已配对电脑间切换，也支持按 `/?desktop=<id>` 分别收藏书签或多标签并行打开。Android 返回手势逐级退出（终端视图 → 对话 → 列表），断线重连时停在原页面、已加载的更早消息不丢。除中转托管的浏览器 PWA 外，仓库另提供基于 Flutter + `flutter_rust_bridge` 的原生移动客户端（[`mobile-app/`](mobile-app/README.md)，支持扫码配对、`miniterm://` 深链、断网/切网即时重连与多中转多桌面管理；Android 版在 AI 完成一轮或停下来等你处理时弹系统通知，点通知直达该会话，可选「后台保持连接」）。<br />**前提**：中转要跑在**你自己的**服务器上（1C1G 足够，Docker 一条命令起，另需一个解析到它的域名做 TLS）。见[部署文档](docs/deploy-relay.zh-CN.md)。 |
@@ -121,7 +122,7 @@ https://github.com/user-attachments/assets/8a9c1dca-7289-4ab6-af1f-5158df7368a4
 | Git / 文件 | git2（libgit2）· notify + ignore |
 | 用量统计 | rusqlite 本地账本 · 自绘趋势图 |
 | 移动端中转 | axum + tokio WebSocket（`relay-server/`）· React + Vite PWA（`mobile/`）· Flutter + `flutter_rust_bridge` 原生 App（`mobile-app/`） |
-| 测试 | **4483 个 Rust 测试**（57 个测试目标） |
+| 测试 | **4968 个 Rust 测试**（59 个测试目标） |
 
 ---
 

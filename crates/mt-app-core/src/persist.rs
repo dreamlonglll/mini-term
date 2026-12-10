@@ -15,6 +15,7 @@ use mt_config::{
     AppConfig, SavedAiSession, SavedPane, SavedProjectLayout, SavedSplitNode, SavedTab,
 };
 
+use crate::agent_session::AgentSessionId;
 use crate::tree::{AiSessionRef, PaneState, ProjectPanel, SplitDirection, SplitNode};
 
 /// 运行时布局 → 磁盘格式:每个面板一个 `SavedTab`(自定义名随之落盘)。
@@ -33,8 +34,16 @@ pub fn serialize_layout(panels: &[ProjectPanel], active_index: usize) -> SavedPr
 
 fn serialize_node(node: &SplitNode) -> SavedSplitNode {
     match node {
-        SplitNode::Leaf { panes, .. } => SavedSplitNode::Leaf {
+        SplitNode::Leaf {
+            panes,
+            active_pane_id,
+            ..
+        } => SavedSplitNode::Leaf {
             pane: None,
+            active_pane_index: panes
+                .iter()
+                .position(|p| &p.id == active_pane_id)
+                .filter(|ix| *ix > 0),
             panes: panes
                 .iter()
                 .map(|p| SavedPane {
@@ -45,6 +54,7 @@ fn serialize_node(node: &SplitNode) -> SavedSplitNode {
                         cwd: s.cwd.clone(),
                         session_id: s.session_id.clone(),
                     }),
+                    agent_session_id: p.agent_session_id.as_ref().map(|id| id.0.clone()),
                 })
                 .collect(),
         },
@@ -91,7 +101,11 @@ pub fn restore_layout(
 
 fn restore_node(saved: &SavedSplitNode, config: &AppConfig) -> Option<SplitNode> {
     match saved {
-        SavedSplitNode::Leaf { pane, panes } => {
+        SavedSplitNode::Leaf {
+            pane,
+            panes,
+            active_pane_index,
+        } => {
             // 旧格式(单 pane)兼容:`panes` 为空时看 `pane`
             let saved_panes: Vec<&SavedPane> = if panes.is_empty() {
                 pane.iter().collect()
@@ -99,7 +113,30 @@ fn restore_node(saved: &SavedSplitNode, config: &AppConfig) -> Option<SplitNode>
                 panes.iter().collect()
             };
             let mut restored: Vec<PaneState> = Vec::new();
-            for sp in saved_panes {
+            // 激活的那个 pane 还原后的 id（前面有 pane 没能还原时下标会错位，按原 pane 对位）
+            let mut active: Option<String> = None;
+            for (saved_ix, sp) in saved_panes.into_iter().enumerate() {
+                let was_active = *active_pane_index == Some(saved_ix);
+                if let Some(raw_agent_id) = sp.agent_session_id.as_deref()
+                    && !raw_agent_id.trim().is_empty()
+                {
+                    let mut p = PaneState::new_agent(
+                        AgentSessionId(raw_agent_id.to_string()),
+                        sp.ai_session.as_ref().and_then(|s| s.agent.as_deref()),
+                        sp.shell_name.clone(),
+                        sp.cwd.clone(),
+                    );
+                    p.ai_session = sp.ai_session.as_ref().map(|s| AiSessionRef {
+                        agent: s.agent.clone(),
+                        session_id: s.session_id.clone(),
+                        cwd: s.cwd.clone(),
+                    });
+                    if was_active {
+                        active = Some(p.id.clone());
+                    }
+                    restored.push(p);
+                    continue;
+                }
                 let Some(shell_name) = resolve_shell_name(&sp.shell_name, config) else {
                     continue;
                 };
@@ -117,12 +154,15 @@ fn restore_node(saved: &SavedSplitNode, config: &AppConfig) -> Option<SplitNode>
                 // 置位不看 `aiAutoResume`:标记是「这个 pane 还没续过」,开关在写命令
                 // 那一刻才判(`src/utils/layoutRestore.ts` 同一口径)。
                 p.resume_pending = p.ai_session.is_some();
+                if was_active {
+                    active = Some(p.id.clone());
+                }
                 restored.push(p);
             }
             if restored.is_empty() {
                 return None;
             }
-            let active = restored[0].id.clone();
+            let active = active.unwrap_or_else(|| restored[0].id.clone());
             Some(SplitNode::Leaf {
                 id: crate::tree::gen_id("leaf"),
                 panes: restored,
@@ -280,11 +320,13 @@ mod tests {
             tabs: vec![SavedTab {
                 custom_title: None,
                 split_layout: SavedSplitNode::Leaf {
+                    active_pane_index: None,
                     pane: None,
                     panes: vec![SavedPane {
                         shell_name: "nushell(已删)".into(),
                         cwd: None,
                         ai_session: None,
+                        agent_session_id: None,
                     }],
                 },
             }],
@@ -301,11 +343,13 @@ mod tests {
         let mk = |name: &str| SavedTab {
             custom_title: None,
             split_layout: SavedSplitNode::Leaf {
+                active_pane_index: None,
                 pane: None,
                 panes: vec![SavedPane {
                     shell_name: name.into(),
                     cwd: None,
                     ai_session: None,
+                    agent_session_id: None,
                 }],
             },
         };
@@ -326,10 +370,12 @@ mod tests {
             tabs: vec![SavedTab {
                 custom_title: None,
                 split_layout: SavedSplitNode::Leaf {
+                    active_pane_index: None,
                     pane: Some(SavedPane {
                         shell_name: "cmd".into(),
                         cwd: Some("D:/x".into()),
                         ai_session: None,
+                        agent_session_id: None,
                     }),
                     panes: vec![],
                 },
@@ -388,6 +434,109 @@ mod tests {
         // 开着开关时同样置位(置位与开关无关)
         let back = restore_first(&saved, &config());
         assert!(back.panes()[0].resume_pending);
+    }
+
+    /// 叶子里退出前激活的页签随布局往返（E2E：重启后激活的是第一个 GUI 会话页签，不是最后用的）。
+    /// 第一个是激活的就不写这个键（旧数据形状不变）；前面有 pane 没能还原时按原 pane 对位。
+    #[test]
+    fn 叶子激活页签往返() {
+        let agent = |n: &str| {
+            PaneState::new_agent(
+                crate::agent_session::AgentSessionId(n.into()),
+                Some("claude"),
+                n,
+                None,
+            )
+        };
+        let mut tree = leaf("cmd");
+        tree.append_pane(None, agent("gui-a"));
+        tree.append_pane(None, agent("gui-b"));
+        let middle = tree.panes()[1].id.clone();
+        assert!(tree.activate_pane(&middle));
+
+        let saved = serialize_layout(&one_panel(tree.clone()), 0);
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains("\"activePaneIndex\":1"), "{json}");
+        let back = restore_first(&saved, &config());
+        let SplitNode::Leaf { active_pane_id, .. } = &back else {
+            panic!("应还原成叶子");
+        };
+        assert_eq!(active_pane_id, &back.panes()[1].id);
+        assert_eq!(
+            back.panes()[1]
+                .agent_session_id
+                .as_ref()
+                .map(|s| s.0.as_str()),
+            Some("gui-a")
+        );
+
+        // 第一个激活：不写键
+        let first = tree.panes()[0].id.clone();
+        tree.activate_pane(&first);
+        let json = serde_json::to_string(&serialize_layout(&one_panel(tree), 0)).unwrap();
+        assert!(!json.contains("activePaneIndex"), "{json}");
+
+        // 旧数据（没有这个键）照旧激活第一个；排在前面的终端 shell 已被删时按原 pane 对位
+        let mut saved = saved;
+        if let SavedSplitNode::Leaf { panes, .. } = &mut saved.tabs[0].split_layout {
+            panes[0].shell_name = "已删的 shell".into();
+        }
+        let mut cfg = config();
+        cfg.default_shell = "不存在".into();
+        cfg.available_shells.clear();
+        let back = restore_first(&saved, &cfg);
+        let SplitNode::Leaf { active_pane_id, .. } = &back else {
+            panic!("应还原成叶子");
+        };
+        assert_eq!(back.panes().len(), 2, "终端那格没能还原");
+        assert_eq!(
+            back.panes()
+                .iter()
+                .find(|p| &p.id == active_pane_id)
+                .and_then(|p| p.agent_session_id.as_ref())
+                .map(|s| s.0.as_str()),
+            Some("gui-a")
+        );
+    }
+
+    /// GUI Agent Session pane 与普通终端同叶/分屏混排持久化往返：
+    /// 保留 `agent_session_id` 与稳定 `pane.id == tracker_id()`，绝不套用默认 shell 回落，
+    /// 且不置位终端 PTY 的 `resume_pending`。
+    #[test]
+    fn gui_agent_pane_与终端混合布局往返且不触发续接() {
+        let sid = crate::agent_session::AgentSessionId("sess-gui-42".into());
+        let mut agent = PaneState::new_agent(
+            sid.clone(),
+            Some("claude"),
+            "修复分屏布局",
+            Some("D:/proj".into()),
+        );
+        agent.ai_session = Some(AiSessionRef {
+            agent: Some("claude".into()),
+            session_id: "cli-99".into(),
+            cwd: Some("D:/proj".into()),
+        });
+        let mut tree = leaf("cmd");
+        tree.append_pane(None, agent);
+
+        let saved = serialize_layout(&one_panel(tree), 0);
+        let back = restore_first(&saved, &config());
+        let panes = back.panes();
+        assert_eq!(panes.len(), 2);
+        assert!(!panes[0].is_agent());
+        assert_eq!(panes[0].shell_name, "cmd");
+
+        let restored = panes[1];
+        assert!(restored.is_agent());
+        assert_eq!(restored.agent_session_id.as_ref(), Some(&sid));
+        assert_eq!(restored.id, sid.tracker_id());
+        assert_eq!(
+            restored.shell_name, "修复分屏布局",
+            "不应被回落为默认 PowerShell"
+        );
+        assert_eq!(restored.cwd.as_deref(), Some("D:/proj"));
+        assert!(!restored.resume_pending, "GUI 会话不走终端 PTY 自动续接");
+        assert!(restored.pty_id.is_none());
     }
 
     /// 待续接标记是运行时派生的,**磁盘格式一个字都不多** —— 序列化只写

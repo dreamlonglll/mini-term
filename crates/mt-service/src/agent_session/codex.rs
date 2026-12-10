@@ -1,0 +1,2164 @@
+//! Codex `app-server --stdio` 共享长驻进程池与双向 JSON-RPC 2.0-lite 驱动。
+//!
+//! 实测口径（`codex-cli 0.145.0` Spike）：
+//! - 线缆为 JSONL over stdio，**省略 `"jsonrpc": "2.0"` 字段**，按 `{id, method}` 区分
+//!   客户端请求、服务端推送通知与服务端发起的双向审批/提问请求；
+//! - 单条 `codex app-server` 原生按 `threadId` 多路复用，冷启动 `initialize` 约 3.5s，
+//!   因此进程级按需懒启并长驻复用，避免每个页签重复冷启；
+//! - 历史线程续接必须走 `thread/resume(threadId)`，不应对分页线程调用 `thread/read(includeTurns=true)`；
+//! - 收到 `error.codexErrorInfo == "unauthorized"` 时映射为 [`DriverEvent::AuthExpired`]，
+//!   并提供 [`CodexServerPool::start_login`] 触发 `account/login/start`。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use mt_ai::AgentKind;
+use mt_app_core::agent_session::{
+    AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ComposerSubmission,
+    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
+    InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeKind,
+    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
+    SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus, TurnDiffRef, TurnOutcome,
+    TurnStatus, classify_error_notice, classify_tool_category, format_effort_label,
+    normalize_codex_skill_mentions, normalize_patch_for_diff_viewer, parse_codex_async_questions,
+    parse_codex_thread_goal, parse_retry_attempt_ratio, retry_is_server_busy,
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::process::ChildStdin;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
+
+mod goal;
+mod prompt_suggestion;
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 单个正在运行的共享 `codex app-server` 实例。
+struct CodexProcess {
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    next_id: AtomicI64,
+    pending_rpc: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
+    /// `thread_id` -> 会话事件发送端。
+    subscribers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DriverEvent>>>>,
+    /// `request_id`（字符串化） -> 原始 JSON-RPC `id` 值（数字或字符串），回发审批应答用。
+    pending_server_requests: Arc<Mutex<HashMap<String, Value>>>,
+    cached_models: Mutex<Vec<ModelOption>>,
+    cached_skills: Mutex<Vec<SkillOption>>,
+    tool_started_at: Mutex<HashMap<String, i64>>,
+    graceful: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    /// 这个进程不认识 `thread/sample`（Codex 0.164 之前）：不再问它要提示建议。
+    sample_unsupported: AtomicBool,
+}
+
+impl CodexProcess {
+    async fn spawn_and_initialize(
+        binary_override: Option<&Path>,
+        initial_cwd: &Path,
+    ) -> Result<Arc<Self>> {
+        let args = vec!["app-server".to_string(), "--stdio".to_string()];
+        let transport = spawn_stdio_process("codex", &args, initial_cwd, binary_override, &[])?;
+
+        let stdin = Arc::new(AsyncMutex::new(Some(transport.stdin)));
+        let pending_rpc: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let subscribers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DriverEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_server_requests: Arc<Mutex<HashMap<String, Value>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let graceful = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let proc_arc = Arc::new(Self {
+            stdin,
+            next_id: AtomicI64::new(1),
+            pending_rpc: Arc::clone(&pending_rpc),
+            subscribers: Arc::clone(&subscribers),
+            pending_server_requests: Arc::clone(&pending_server_requests),
+            cached_models: Mutex::new(Vec::new()),
+            cached_skills: Mutex::new(Vec::new()),
+            tool_started_at: Mutex::new(HashMap::new()),
+            graceful: Arc::clone(&graceful),
+            alive: Arc::clone(&alive),
+            sample_unsupported: AtomicBool::new(false),
+        });
+
+        // 后台 stdout 读取与分发任务
+        let mut reader = transport.stdout;
+        let mut child = transport.child;
+        let reader_proc = Arc::clone(&proc_arc);
+        tokio::spawn(async move {
+            let mut line_buf = Vec::with_capacity(8192);
+            loop {
+                match read_jsonl_line(&mut reader, &mut line_buf).await {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<Value>(&line) {
+                            Ok(val) => reader_proc.dispatch_inbound(val),
+                            Err(err) => {
+                                tracing::debug!(
+                                    target: "mt_service::codex",
+                                    error = %err,
+                                    raw = %line.chars().take(160).collect::<String>(),
+                                    "忽略非 JSON stdout 行"
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!(target: "mt_service::codex", error = %err, "读取 codex stdout 失败");
+                        break;
+                    }
+                }
+            }
+
+            reader_proc.alive.store(false, Ordering::SeqCst);
+            let exit_code = child.wait_or_kill(Duration::from_secs(2)).await;
+            let stderr_tail = child.stderr_tail(8);
+            let is_graceful = reader_proc.graceful.load(Ordering::SeqCst);
+
+            // 失败所有在途 RPC 请求
+            let drained: Vec<_> = reader_proc.pending_rpc.lock().drain().collect();
+            for (_, tx) in drained {
+                let _ = tx.send(Err(anyhow!("codex app-server 连接已关闭")));
+            }
+            reader_proc.pending_server_requests.lock().clear();
+
+            // 广播退出事件给所有已订阅线程
+            let subs: Vec<_> = reader_proc.subscribers.lock().drain().collect();
+            for (_, tx) in subs {
+                let _ = tx.send(DriverEvent::ProcessExited {
+                    graceful: is_graceful,
+                    exit_code,
+                    stderr_tail: stderr_tail.clone(),
+                });
+            }
+        });
+
+        // 执行 initialize → initialized 握手
+        let _init = proc_arc
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "mini-term",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "capabilities": {
+                        "experimentalApi": true,
+                    }
+                }),
+            )
+            .await
+            .context("codex app-server initialize 失败")?;
+
+        proc_arc.notify("initialized", None).await?;
+
+        // 尽力拉取模型列表与技能列表（失败不阻断会话使用）
+        if let Ok(models_val) = proc_arc.request("model/list", json!({ "limit": 50 })).await {
+            let models = parse_model_list(&models_val);
+            *proc_arc.cached_models.lock() = models;
+        }
+        if let Ok(skills_val) = proc_arc
+            .request(
+                "skills/list",
+                json!({ "cwds": [initial_cwd.to_string_lossy()] }),
+            )
+            .await
+        {
+            let skills = parse_skills_list(&skills_val);
+            *proc_arc.cached_skills.lock() = skills;
+        }
+
+        Ok(proc_arc)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    async fn send_raw(&self, payload: &Value) -> Result<()> {
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("codex app-server stdin 已关闭"))?;
+        write_jsonl_line(stdin, payload).await
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_with_timeout(method, params, RPC_TIMEOUT).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpc.lock().insert(id, tx);
+
+        let frame = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.send_raw(&frame).await {
+            self.pending_rpc.lock().remove(&id);
+            return Err(err);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("codex RPC {method} 通道已关闭")),
+            Err(_) => {
+                self.pending_rpc.lock().remove(&id);
+                Err(anyhow!("codex RPC {method} 超时 ({}s)", timeout.as_secs()))
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
+        let frame = match params {
+            Some(p) => json!({ "method": method, "params": p }),
+            None => json!({ "method": method }),
+        };
+        self.send_raw(&frame).await
+    }
+
+    async fn respond_server_request(&self, request_id: &str, result: Value) -> Result<()> {
+        let raw_id = self
+            .pending_server_requests
+            .lock()
+            .remove(request_id)
+            .unwrap_or_else(|| {
+                request_id
+                    .parse::<i64>()
+                    .map(Value::from)
+                    .unwrap_or_else(|_| Value::String(request_id.to_string()))
+            });
+        self.send_raw(&json!({ "id": raw_id, "result": result }))
+            .await
+    }
+
+    fn subscribe(&self, thread_id: &str, tx: mpsc::UnboundedSender<DriverEvent>) {
+        self.subscribers.lock().insert(thread_id.to_string(), tx);
+    }
+
+    fn unsubscribe(&self, thread_id: &str) {
+        self.subscribers.lock().remove(thread_id);
+    }
+
+    async fn shutdown(&self) {
+        self.graceful.store(true, Ordering::SeqCst);
+        let mut guard = self.stdin.lock().await;
+        // 丢弃 ChildStdin 即关闭管道 EOF，codex app-server 会在 ~800ms 内干净退出
+        let _ = guard.take();
+    }
+
+    fn dispatch_inbound(&self, msg: Value) {
+        let has_id = msg.get("id").is_some();
+        let method = msg.get("method").and_then(Value::as_str);
+
+        // 1. 响应客户端 RPC
+        if has_id && method.is_none() {
+            if let Some(id_num) = msg.get("id").and_then(Value::as_i64) {
+                if let Some(tx) = self.pending_rpc.lock().remove(&id_num) {
+                    if let Some(err) = msg.get("error") {
+                        let emsg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown rpc error");
+                        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                        let _ = tx.send(Err(anyhow!("codex rpc error ({code}): {emsg}")));
+                    } else {
+                        let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                    }
+                }
+            }
+            return;
+        }
+
+        let Some(method) = method else {
+            return;
+        };
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        // 2. 服务端发起的双向请求（审批 / 提问）
+        if has_id {
+            let raw_id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let req_id_str = raw_id_to_string(&raw_id);
+            self.pending_server_requests
+                .lock()
+                .insert(req_id_str.clone(), raw_id);
+
+            if let Some((thread_id, interaction)) =
+                parse_server_request(method, &req_id_str, &params)
+            {
+                self.emit_to(&thread_id, DriverEvent::InteractionRequested(interaction));
+            } else {
+                tracing::debug!(
+                    target: "mt_service::codex",
+                    method,
+                    "未处理的 codex ServerRequest，返回不支持"
+                );
+                let stdin = Arc::clone(&self.stdin);
+                let raw = self.pending_server_requests.lock().remove(&req_id_str);
+                if let Some(id_val) = raw {
+                    tokio::spawn(async move {
+                        let mut guard = stdin.lock().await;
+                        if let Some(s) = guard.as_mut() {
+                            let _ = write_jsonl_line(
+                                s,
+                                &json!({
+                                    "id": id_val,
+                                    "error": { "code": -32601, "message": "Method not supported by client" }
+                                }),
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
+            return;
+        }
+
+        // 3. 服务端单向通知
+        if let Some((thread_id, events)) =
+            parse_notification(method, &params, &self.tool_started_at)
+        {
+            for ev in events {
+                self.emit_to(&thread_id, ev);
+            }
+        }
+    }
+
+    fn emit_to(&self, thread_id: &str, event: DriverEvent) {
+        let tx = self.subscribers.lock().get(thread_id).cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(event);
+        }
+    }
+}
+
+/// 进程级共享 Codex `app-server` 池（懒启、单飞初始化、断线自动重建）。
+pub struct CodexServerPool {
+    binary_override: Mutex<Option<PathBuf>>,
+    proc: AsyncMutex<Option<Arc<CodexProcess>>>,
+    /// 各线程建立时服务端回报的 sandbox 策略（已合入用户 `config.toml` 的可写目录 / 网络等设置），
+    /// 离开 Plan 恢复写权限时原样下发，不用默认值覆盖用户配置。
+    thread_sandbox: Mutex<HashMap<String, Value>>,
+}
+
+impl CodexServerPool {
+    pub fn new(binary_override: Option<PathBuf>) -> Self {
+        Self {
+            binary_override: Mutex::new(binary_override),
+            proc: AsyncMutex::new(None),
+            thread_sandbox: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn set_binary_override(&self, path: Option<PathBuf>) {
+        *self.binary_override.lock() = path;
+    }
+
+    async fn ensure_process(&self, cwd: &Path) -> Result<Arc<CodexProcess>> {
+        let mut guard = self.proc.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let override_path = self.binary_override.lock().clone();
+        let fresh = CodexProcess::spawn_and_initialize(override_path.as_deref(), cwd).await?;
+        *guard = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// 新建或恢复/Fork 一条 Codex 线程，并返回 `(thread_id, Initialized 事件, 可选历史回合)`。
+    ///
+    /// `fork_last_turn_id`：fork 时只带到这个回合为止（含），之后的回合不进新线程
+    /// （「回到此处」用；`thread/rollback` 已被官方标为弃用）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_thread(
+        &self,
+        cwd: &Path,
+        resume_thread_id: Option<&str>,
+        fork: bool,
+        fork_last_turn_id: Option<&str>,
+        model: Option<&str>,
+        mode: PermissionMode,
+        ephemeral: bool,
+        tx: mpsc::UnboundedSender<DriverEvent>,
+    ) -> Result<CodexAttachResult> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        let approval = mode.as_codex_approval_policy();
+        let sandbox = mode.as_codex_sandbox();
+
+        let (
+            thread_id,
+            resolved_model,
+            resolved_effort,
+            resolved_mode,
+            history_turns,
+            thread_sandbox,
+        ) = if let Some(existing_id) = resume_thread_id {
+            let res = if fork {
+                let mut params = json!({
+                    "threadId": existing_id,
+                    "cwd": cwd.to_string_lossy(),
+                    "approvalPolicy": approval,
+                    "sandbox": sandbox,
+                });
+                if let Some(last) = fork_last_turn_id.filter(|s| !s.is_empty()) {
+                    params["lastTurnId"] = Value::String(last.to_string());
+                }
+                proc_arc.request("thread/fork", params).await?
+            } else {
+                proc_arc
+                    .request(
+                        "thread/resume",
+                        json!({
+                            "threadId": existing_id,
+                            "cwd": cwd.to_string_lossy(),
+                            "approvalPolicy": approval,
+                            "sandbox": sandbox,
+                        }),
+                    )
+                    .await?
+            };
+            let tid = extract_thread_id(&res).unwrap_or_else(|| existing_id.to_string());
+            let m = res.get("model").and_then(Value::as_str).map(String::from);
+            let ef = res
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let pm = res.get("approvalPolicy").and_then(Value::as_str).map(|ap| {
+                let sb = res
+                    .get("sandbox")
+                    .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
+                PermissionMode::from_codex_wire(ap, sb)
+            });
+            let turns = res
+                .get("thread")
+                .and_then(|t| t.get("turns"))
+                .and_then(Value::as_array)
+                .map(|arr| parse_codex_history_turns(arr))
+                .unwrap_or_default();
+            (tid, m, ef, pm, turns, res.get("sandbox").cloned())
+        } else {
+            let mut params = json!({
+                "cwd": cwd.to_string_lossy(),
+                "approvalPolicy": approval,
+                "sandbox": sandbox,
+                "ephemeral": ephemeral,
+            });
+            if let Some(m) = model.filter(|s| !s.is_empty()) {
+                params["model"] = Value::String(m.to_string());
+            }
+            let res = proc_arc.request("thread/start", params).await?;
+            let tid = extract_thread_id(&res)
+                .ok_or_else(|| anyhow!("codex thread/start 未返回 threadId"))?;
+            let m = res.get("model").and_then(Value::as_str).map(String::from);
+            let ef = res
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let pm = res.get("approvalPolicy").and_then(Value::as_str).map(|ap| {
+                let sb = res
+                    .get("sandbox")
+                    .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
+                PermissionMode::from_codex_wire(ap, sb)
+            });
+            (tid, m, ef, pm, Vec::new(), res.get("sandbox").cloned())
+        };
+
+        if let Some(policy) = thread_sandbox.filter(Value::is_object) {
+            self.thread_sandbox.lock().insert(thread_id.clone(), policy);
+        }
+        proc_arc.subscribe(&thread_id, tx);
+
+        // 顺带拉取当前工作目录的 skills（优先走 Codex 原生 `skills/list`，空或失败时回落本地磁盘扫描）
+        let mut skills = match proc_arc
+            .request("skills/list", json!({ "cwds": [cwd.to_string_lossy()] }))
+            .await
+        {
+            Ok(v) => {
+                let parsed = parse_skills_list(&v);
+                if parsed.is_empty() {
+                    proc_arc.cached_skills.lock().clone()
+                } else {
+                    parsed
+                }
+            }
+            Err(_) => proc_arc.cached_skills.lock().clone(),
+        };
+        if skills.is_empty() {
+            let scan_cwd = cwd.to_path_buf();
+            skills = tokio::task::spawn_blocking(move || {
+                mt_ai::skills::discover_skills(&scan_cwd, Some(AgentKind::Codex))
+                    .iter()
+                    .map(SkillOption::from_discovered)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+        }
+        let commands = default_codex_slash_commands();
+        let models = proc_arc.cached_models.lock().clone();
+
+        Ok(CodexAttachResult {
+            thread_id,
+            model: resolved_model,
+            effort: resolved_effort,
+            permission_mode: resolved_mode,
+            models,
+            commands,
+            skills,
+            history_turns,
+        })
+    }
+
+    pub async fn start_turn(
+        &self,
+        cwd: &Path,
+        thread_id: &str,
+        submission: &ComposerSubmission,
+        model: Option<&str>,
+        effort: Option<&str>,
+        mode: PermissionMode,
+    ) -> Result<String> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        let input = encode_codex_user_inputs(submission);
+        let sandbox_policy =
+            codex_turn_sandbox_policy(mode, self.thread_sandbox.lock().get(thread_id));
+        // sandbox 与审批策略都逐回合下发：sandbox 只在建线程时定一次的话，会话中途切到 Plan
+        // 仍是 workspace-write（Plan 与 AcceptEdits 的审批策略同为 on-request），AI 照样能写文件。
+        let mut params = json!({
+            "threadId": thread_id,
+            "cwd": cwd.to_string_lossy(),
+            "input": input,
+            "approvalPolicy": mode.as_codex_approval_policy(),
+            "sandboxPolicy": sandbox_policy,
+        });
+        if let Some(m) = model.filter(|s| !s.is_empty()) {
+            params["model"] = Value::String(m.to_string());
+        }
+        if let Some(ef) = effort.filter(|s| !s.is_empty()) {
+            params["effort"] = Value::String(ef.to_string());
+        }
+        let res = proc_arc.request("turn/start", params).await?;
+        let turn_id = res
+            .get("turn")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .or_else(|| res.get("turnId").and_then(Value::as_str))
+            .unwrap_or("turn")
+            .to_string();
+        Ok(turn_id)
+    }
+
+    pub async fn steer_turn(
+        &self,
+        cwd: &Path,
+        thread_id: &str,
+        expected_turn_id: &str,
+        submission: &ComposerSubmission,
+    ) -> Result<()> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        let input = encode_codex_user_inputs(submission);
+        let _ = proc_arc
+            .request(
+                "turn/steer",
+                json!({
+                    "threadId": thread_id,
+                    "expectedTurnId": expected_turn_id,
+                    "input": input,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn interrupt_turn(&self, cwd: &Path, thread_id: &str, turn_id: &str) -> Result<()> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        let _ = proc_arc
+            .request(
+                "turn/interrupt",
+                json!({ "threadId": thread_id, "turnId": turn_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reply_interaction(&self, cwd: &Path, reply: &InteractionReply) -> Result<()> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        match reply {
+            InteractionReply::Approval {
+                request_id,
+                decision,
+            } => {
+                let decision_val = match decision {
+                    ApprovalDecision::AllowOnce => Value::String("accept".into()),
+                    ApprovalDecision::AllowForSession => Value::String("acceptForSession".into()),
+                    ApprovalDecision::AllowWithSuggestion { payload_json } => {
+                        serde_json::from_str::<Value>(payload_json)
+                            .unwrap_or_else(|_| Value::String("accept".into()))
+                    }
+                    ApprovalDecision::Deny { .. } => Value::String("decline".into()),
+                    ApprovalDecision::CancelTurn => Value::String("cancel".into()),
+                };
+                proc_arc
+                    .respond_server_request(request_id, json!({ "decision": decision_val }))
+                    .await
+            }
+            InteractionReply::QuestionAnswers {
+                request_id,
+                answers,
+            } => {
+                let mut map = serde_json::Map::new();
+                for (k, v) in answers {
+                    map.insert(k.clone(), json!({ "answers": [v] }));
+                }
+                proc_arc
+                    .respond_server_request(request_id, json!({ "answers": map }))
+                    .await
+            }
+        }
+    }
+
+    pub async fn detach_thread(&self, thread_id: &str) {
+        self.thread_sandbox.lock().remove(thread_id);
+        let proc_opt = self.proc.lock().await.clone();
+        if let Some(proc_arc) = proc_opt {
+            proc_arc.unsubscribe(thread_id);
+            if proc_arc.is_alive() {
+                let _ = proc_arc
+                    .request("thread/unsubscribe", json!({ "threadId": thread_id }))
+                    .await;
+            }
+        }
+    }
+
+    /// 触发 Codex 官方登录流程（如遇到 refresh token 过期时由 UI 按钮调用）。
+    pub async fn start_login(&self, cwd: &Path) -> Result<Value> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        proc_arc
+            .request("account/login/start", json!({ "type": "chatgpt" }))
+            .await
+    }
+
+    pub async fn shutdown(&self) {
+        let proc_opt = self.proc.lock().await.take();
+        if let Some(proc_arc) = proc_opt {
+            proc_arc.shutdown().await;
+        }
+    }
+}
+
+/// `turn/start.sandboxPolicy`：Plan 一律只读；其余模式用该线程建立时服务端回报的写入策略
+/// （带着用户配置的可写目录 / 网络开关），线程是以只读建的、或没拿到策略时才用默认的 workspaceWrite。
+fn codex_turn_sandbox_policy(mode: PermissionMode, thread_sandbox: Option<&Value>) -> Value {
+    if mode == PermissionMode::Plan {
+        return json!({ "type": "readOnly" });
+    }
+    // Full access：不受沙箱限制（orca `danger-full-access`：可改任意文件、可联网）
+    if mode == PermissionMode::FullAccess {
+        return json!({ "type": "dangerFullAccess" });
+    }
+    match thread_sandbox {
+        Some(policy)
+            if policy
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != "readOnly") =>
+        {
+            policy.clone()
+        }
+        _ => json!({ "type": "workspaceWrite" }),
+    }
+}
+
+pub struct CodexAttachResult {
+    pub thread_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+    pub models: Vec<ModelOption>,
+    pub commands: Vec<SlashCommandOption>,
+    pub skills: Vec<SkillOption>,
+    pub history_turns: Vec<AgentTurn>,
+}
+
+fn default_codex_slash_commands() -> Vec<SlashCommandOption> {
+    vec![SlashCommandOption {
+        name: "compact".into(),
+        description: "Compact conversation context".into(),
+        builtin: true,
+        ..Default::default()
+    }]
+}
+
+fn encode_codex_user_inputs(sub: &ComposerSubmission) -> Vec<Value> {
+    let mut out = Vec::new();
+    let prompt_text = sub.prompt_text_for_driver();
+    if !prompt_text.is_empty() {
+        let normalized = normalize_codex_skill_mentions(&prompt_text);
+        out.push(json!({ "type": "text", "text": normalized }));
+    }
+    for att in &sub.attachments {
+        match att {
+            MessageAttachment::LocalImage { path, .. } => {
+                out.push(json!({ "type": "localImage", "path": path }));
+            }
+            MessageAttachment::FileMention { path, display } => {
+                let name = if display.is_empty() {
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path)
+                        .to_string()
+                } else {
+                    display.clone()
+                };
+                out.push(json!({ "type": "mention", "name": name, "path": path }));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(json!({ "type": "text", "text": "" }));
+    }
+    out
+}
+
+fn raw_id_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_thread_id(v: &Value) -> Option<String> {
+    v.get("thread")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| v.get("threadId").and_then(Value::as_str))
+        .map(String::from)
+}
+
+fn parse_model_list(v: &Value) -> Vec<ModelOption> {
+    let Some(arr) = v.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let label = item
+                .get("displayName")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let supported_efforts = item
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|effs| {
+                    effs.iter()
+                        .filter_map(|e| {
+                            let eid = e
+                                .get("reasoningEffort")
+                                .or_else(|| e.get("id"))
+                                .and_then(Value::as_str)
+                                .or_else(|| e.as_str())?
+                                .to_string();
+                            let edesc = e
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(String::from);
+                            Some(EffortOption {
+                                label: format_effort_label(&eid),
+                                id: eid,
+                                description: edesc,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = item
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .map(String::from);
+            Some(ModelOption {
+                id,
+                label,
+                description,
+                resolved_id: None,
+                supported_efforts,
+                default_effort,
+                is_default: item
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn parse_skills_list(v: &Value) -> Vec<SkillOption> {
+    let mut out = Vec::new();
+    let Some(data) = v.get("data").and_then(Value::as_array) else {
+        return out;
+    };
+    for entry in data {
+        let skills = entry
+            .get("skills")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| vec![entry.clone()]);
+        for sk in skills {
+            if let Some(name) = sk.get("name").and_then(Value::as_str) {
+                let desc = sk
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let short_description = sk
+                    .get("shortDescription")
+                    .or_else(|| sk.get("short_description"))
+                    .or_else(|| {
+                        sk.get("interface")
+                            .and_then(|iface| iface.get("shortDescription"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let display_name = sk
+                    .get("displayName")
+                    .or_else(|| {
+                        sk.get("interface")
+                            .and_then(|iface| iface.get("displayName"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let path = sk.get("path").and_then(Value::as_str).map(String::from);
+                let scope = sk
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user")
+                    .to_string();
+                let enabled = sk.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let user_invocable = sk
+                    .get("userInvocable")
+                    .or_else(|| sk.get("user-invocable"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !out
+                    .iter()
+                    .any(|c: &SkillOption| c.name.eq_ignore_ascii_case(name))
+                {
+                    out.push(SkillOption {
+                        name: name.to_string(),
+                        display_name,
+                        description: desc,
+                        short_description,
+                        path,
+                        scope,
+                        enabled,
+                        user_invocable,
+                        user_invocation_only: false,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_server_request(
+    method: &str,
+    req_id: &str,
+    params: &Value,
+) -> Option<(String, PendingInteraction)> {
+    let thread_id = params.get("threadId").and_then(Value::as_str)?.to_string();
+    let item_id = params
+        .get("itemId")
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let command = params
+                .get("command")
+                .and_then(|c| {
+                    c.as_str().map(String::from).or_else(|| {
+                        c.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                    })
+                })
+                .unwrap_or_else(|| "(command)".into());
+            let cwd = params.get("cwd").and_then(Value::as_str).map(String::from);
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(String::from);
+            // `proposedExecpolicyAmendment`（记住此类命令规则）不单独成按钮：orca 只给
+            // Allow / Allow for this session / Deny / Stop 四项（`codex-structured-prompt-items.ts`）
+            let suggestions = Vec::new();
+            let blocked_path = params
+                .get("blockedPath")
+                .or_else(|| params.get("grantRoot"))
+                .and_then(Value::as_str)
+                .map(String::from);
+            Some((
+                thread_id,
+                PendingInteraction::ToolApproval {
+                    request_id: req_id.to_string(),
+                    tool_use_id: item_id,
+                    tool_name: "commandExecution".into(),
+                    title: "请求执行命令".into(),
+                    detail: ApprovalDetail::Command {
+                        command,
+                        cwd,
+                        reason: reason.clone(),
+                    },
+                    suggestions,
+                    decision_reason: reason,
+                    blocked_path,
+                    available_decisions: codex_available_decisions(params),
+                },
+            ))
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let path = params
+                .get("grantRoot")
+                .or_else(|| params.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("工作区文件")
+                .to_string();
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let preview = params
+                .get("patch")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let blocked_path = params
+                .get("grantRoot")
+                .or_else(|| params.get("blockedPath"))
+                .and_then(Value::as_str)
+                .map(String::from);
+            Some((
+                thread_id,
+                PendingInteraction::ToolApproval {
+                    request_id: req_id.to_string(),
+                    tool_use_id: item_id,
+                    tool_name: "fileChange".into(),
+                    title: "请求修改文件".into(),
+                    detail: ApprovalDetail::FileChange {
+                        path,
+                        preview,
+                        reason: reason.clone(),
+                    },
+                    suggestions: Vec::new(),
+                    decision_reason: reason,
+                    blocked_path,
+                    available_decisions: codex_available_decisions(params),
+                },
+            ))
+        }
+        "item/permissions/requestApproval" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("请求扩展权限")
+                .to_string();
+            let blocked_path = params
+                .get("path")
+                .or_else(|| params.get("blockedPath"))
+                .and_then(Value::as_str)
+                .map(String::from);
+            Some((
+                thread_id,
+                PendingInteraction::ToolApproval {
+                    request_id: req_id.to_string(),
+                    tool_use_id: item_id,
+                    tool_name: "permissions".into(),
+                    title: "请求额外权限".into(),
+                    detail: ApprovalDetail::Generic {
+                        description: reason.clone(),
+                        input_json: serde_json::to_string_pretty(params).unwrap_or_default(),
+                    },
+                    suggestions: Vec::new(),
+                    decision_reason: Some(reason),
+                    blocked_path,
+                    available_decisions: codex_available_decisions(params),
+                },
+            ))
+        }
+        "item/tool/requestUserInput" => {
+            let questions = params
+                .get("questions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .map(|(idx, q)| {
+                            let key = q
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| format!("q_{idx}"));
+                            let header = q
+                                .get("header")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let question = q
+                                .get("question")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let options = q
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .map(|opts| {
+                                    opts.iter()
+                                        .filter_map(|o| {
+                                            let label =
+                                                o.get("label").and_then(Value::as_str)?.to_string();
+                                            let description = o
+                                                .get("description")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_string();
+                                            Some(InteractiveQuestionOption {
+                                                label,
+                                                description,
+                                                preview: None,
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let flag =
+                                |name: &str| q.get(name).and_then(Value::as_bool).unwrap_or(false);
+                            InteractiveQuestion {
+                                key,
+                                header,
+                                question,
+                                multi_select: flag("multiSelect"),
+                                options,
+                                // Codex `isOther`：缺省 false，此时有选项的题不给手填框
+                                allow_other: flag("isOther"),
+                                is_secret: flag("isSecret"),
+                                required: flag("required"),
+                                multiline: flag("multiline"),
+                                placeholder: q
+                                    .get("placeholder")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|p| !p.is_empty())
+                                    .map(str::to_string),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((
+                thread_id,
+                PendingInteraction::UserQuestion {
+                    request_id: req_id.to_string(),
+                    tool_use_id: item_id,
+                    questions,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_notification(
+    method: &str,
+    params: &Value,
+    tool_started_at: &Mutex<HashMap<String, i64>>,
+) -> Option<(String, Vec<DriverEvent>)> {
+    let thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            params
+                .get("thread")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+        })?
+        .to_string();
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let events = match method {
+        "turn/started" => {
+            let turn_id = params
+                .get("turn")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("turn")
+                .to_string();
+            vec![DriverEvent::TurnStarted {
+                turn_id,
+                user_submission: None,
+                now_ms,
+            }]
+        }
+        "item/agentMessage/delta" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("agent-msg")
+                .to_string();
+            let delta = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if delta.is_empty() {
+                return None;
+            }
+            vec![DriverEvent::TextDelta { item_id, delta }]
+        }
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("reasoning")
+                .to_string();
+            let delta = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if delta.is_empty() {
+                return None;
+            }
+            vec![DriverEvent::ThinkingDelta { item_id, delta }]
+        }
+        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let delta = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if delta.is_empty() {
+                return None;
+            }
+            vec![DriverEvent::ToolOutputDelta { item_id, delta }]
+        }
+        "item/started" => {
+            let item = params.get("item")?;
+            parse_codex_item_event(item, false, now_ms, tool_started_at)
+        }
+        "item/completed" => {
+            let item = params.get("item")?;
+            parse_codex_item_event(item, true, now_ms, tool_started_at)
+        }
+        "turn/plan/updated" => {
+            let steps = params
+                .get("plan")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| {
+                            let label = s.get("step").and_then(Value::as_str)?.to_string();
+                            let status = match s.get("status").and_then(Value::as_str) {
+                                Some("completed") => PlanStepStatus::Completed,
+                                Some("inProgress" | "in_progress") => PlanStepStatus::InProgress,
+                                Some("cancelled" | "canceled") => PlanStepStatus::Cancelled,
+                                Some("failed") => PlanStepStatus::Failed,
+                                _ => PlanStepStatus::Pending,
+                            };
+                            Some(PlanStep { label, status })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            vec![DriverEvent::PlanUpdated {
+                item_id: "codex-plan".into(),
+                steps,
+            }]
+        }
+        "turn/diff/updated" => {
+            let patch = params
+                .get("diff")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if patch.is_empty() {
+                return None;
+            }
+            vec![DriverEvent::TurnDiffUpdated {
+                diff: TurnDiffRef::UnifiedPatch { patch },
+            }]
+        }
+        "thread/tokenUsage/updated" => {
+            let usage = params.get("tokenUsage").unwrap_or(params);
+            let total = usage.get("total").unwrap_or(usage);
+            let last = usage.get("last");
+            let input_tokens = total
+                .get("inputTokens")
+                .or_else(|| total.get("input_tokens"))
+                .and_then(Value::as_u64);
+            let output_tokens = total
+                .get("outputTokens")
+                .or_else(|| total.get("output_tokens"))
+                .and_then(Value::as_u64);
+            let cache_read_tokens = total
+                .get("cachedInputTokens")
+                .or_else(|| total.get("cached_input_tokens"))
+                .and_then(Value::as_u64);
+            let context_window_tokens = usage
+                .get("modelContextWindow")
+                .or_else(|| usage.get("contextWindow"))
+                .or_else(|| usage.get("maxContextTokens"))
+                .or_else(|| params.get("modelContextWindow"))
+                .and_then(Value::as_u64);
+            let context_used_tokens = last
+                .and_then(|l| {
+                    l.get("totalTokens")
+                        .or_else(|| l.get("total_tokens"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            let inp = l.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+                            let cached = l
+                                .get("cachedInputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let sum = inp + cached;
+                            (sum > 0).then_some(sum)
+                        })
+                })
+                .or_else(|| {
+                    let sum = input_tokens.unwrap_or(0) + cache_read_tokens.unwrap_or(0);
+                    (sum > 0).then_some(sum)
+                });
+            vec![DriverEvent::UsageUpdated {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                turn_cost_usd: None,
+                total_cost_usd: None,
+                context_used_tokens,
+                context_window_tokens,
+            }]
+        }
+        "serverRequest/resolved" => {
+            let request_id = params
+                .get("requestId")
+                .map(raw_id_to_string)
+                .unwrap_or_default();
+            if request_id.is_empty() {
+                return None;
+            }
+            vec![DriverEvent::InteractionResolved {
+                request_id,
+                denied: false,
+                summary_text: None,
+                record: None,
+            }]
+        }
+        "account/rateLimits/updated" => {
+            let rl = params.get("rateLimits").unwrap_or(params);
+            let used_pct = rl
+                .get("primary")
+                .and_then(|p| p.get("usedPercent").or_else(|| p.get("used_percent")))
+                .and_then(Value::as_f64);
+            let is_limited = rl
+                .get("isLimited")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || used_pct.is_some_and(|p| p >= 100.0);
+            if !is_limited {
+                return None;
+            }
+            vec![DriverEvent::RateLimited {
+                message: "Codex rate limit reached".into(),
+                retry_attempt: None,
+                max_attempts: None,
+                details: serde_json::to_string_pretty(params).ok(),
+                retry_at_ms: None,
+                server_busy: false,
+            }]
+        }
+        "thread/compacted" => vec![
+            DriverEvent::Compacting { active: false },
+            codex_compaction_notice(),
+        ],
+        // 会话目标（R5#7）：读不懂的状态（更新的 Codex）整条忽略，不当成清掉
+        "thread/goal/updated" => vec![DriverEvent::ThreadGoalUpdated {
+            goal: Some(parse_codex_thread_goal(params.get("goal")?)?),
+        }],
+        "thread/goal/cleared" => vec![DriverEvent::ThreadGoalUpdated { goal: None }],
+        "error" => {
+            let err_obj = params.get("error").unwrap_or(params);
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex 错误")
+                .to_string();
+            let code = err_obj
+                .get("codexErrorInfo")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            let will_retry = params
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if code == "unauthorized" {
+                vec![DriverEvent::AuthExpired { message: msg }]
+            } else if will_retry
+                || msg.to_ascii_lowercase().contains("rate limit")
+                || msg.contains("429")
+            {
+                vec![codex_retry_event(params, msg)]
+            } else {
+                let info = AgentErrorInfo {
+                    code: code.to_string(),
+                    message: msg.clone(),
+                    auth_required: false,
+                };
+                let (kind, action) = classify_error_notice(&info);
+                vec![DriverEvent::StructuredNotice {
+                    // 限流与额度用尽（`usageLimitExceeded`）都是提醒，不是错误，更不是未登录
+                    level: if matches!(kind, NoticeKind::RateLimited | NoticeKind::QuotaExceeded) {
+                        NoticeLevel::Warning
+                    } else {
+                        NoticeLevel::Error
+                    },
+                    kind,
+                    text: msg,
+                    details: serde_json::to_string_pretty(params).ok(),
+                    action,
+                }]
+            }
+        }
+        "turn/completed" => {
+            let turn = params.get("turn").unwrap_or(params);
+            let status_str = turn
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let outcome = match status_str {
+                "interrupted" | "cancelled" => TurnOutcome::Interrupted,
+                "failed" => TurnOutcome::Failed,
+                _ => TurnOutcome::Completed,
+            };
+            let error = turn.get("error").filter(|e| !e.is_null()).map(|e| {
+                let code = e
+                    .get("codexErrorInfo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("error")
+                    .to_string();
+                let message = e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("回合失败")
+                    .to_string();
+                AgentErrorInfo {
+                    auth_required: code == "unauthorized",
+                    code,
+                    message,
+                }
+            });
+            vec![DriverEvent::TurnCompleted {
+                outcome,
+                error,
+                cost_usd: None,
+                now_ms,
+            }]
+        }
+        _ => return None,
+    };
+
+    if events.is_empty() {
+        None
+    } else {
+        Some((thread_id, events))
+    }
+}
+
+/// Codex 压缩完成的分隔行（`thread/compacted` 或 `contextCompaction` 条目收尾；两者都来时
+/// reducer 只留一条）。Codex 不报压缩前后的 token 数，分隔行只有文字。
+fn codex_compaction_notice() -> DriverEvent {
+    DriverEvent::StructuredNotice {
+        level: NoticeLevel::Info,
+        kind: NoticeKind::ContextCompacted,
+        text: "Context compacted".to_string(),
+        details: None,
+        action: None,
+    }
+}
+
+/// Codex `error` 通知 → 限流重试事件。`codexErrorInfo` 可能是字符串分类，也可能是带
+/// `httpStatusCode` 的对象（如 `{"responseStreamDisconnected": {"httpStatusCode": 503}}`）；
+/// 重连状态 `Reconnecting... 2/5` 里带次数（orca `parseRetryAttemptRatio`）。Codex 不报重试延迟。
+fn codex_retry_event(params: &Value, message: String) -> DriverEvent {
+    let err_obj = params.get("error").unwrap_or(params);
+    let info = err_obj.get("codexErrorInfo");
+    let error_code = info.and_then(Value::as_str);
+    let status = info
+        .and_then(Value::as_object)
+        .and_then(|obj| {
+            obj.values()
+                .find_map(|v| v.get("httpStatusCode").and_then(Value::as_u64))
+        })
+        .and_then(|s| u16::try_from(s).ok());
+    let ratio = parse_retry_attempt_ratio(&message).or_else(|| {
+        err_obj
+            .get("additionalDetails")
+            .and_then(Value::as_str)
+            .and_then(parse_retry_attempt_ratio)
+    });
+    let attempt = params
+        .get("attempt")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or(ratio.map(|r| r.0));
+    let max = params
+        .get("maxAttempts")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or(ratio.map(|r| r.1));
+    DriverEvent::RateLimited {
+        server_busy: retry_is_server_busy(status, error_code, &message),
+        message,
+        retry_attempt: attempt,
+        max_attempts: max,
+        details: serde_json::to_string_pretty(params).ok(),
+        retry_at_ms: None,
+    }
+}
+
+fn parse_codex_item_event(
+    item: &Value,
+    completed: bool,
+    now_ms: i64,
+    tool_started_at: &Mutex<HashMap<String, i64>>,
+) -> Vec<DriverEvent> {
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let item_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("item")
+        .to_string();
+
+    match item_type {
+        // 上下文压缩：开始时活动行显示「Compacting context…」，结束留一条分隔行
+        "contextCompaction" => {
+            if completed {
+                vec![
+                    DriverEvent::Compacting { active: false },
+                    codex_compaction_notice(),
+                ]
+            } else {
+                vec![DriverEvent::Compacting { active: true }]
+            }
+        }
+        "agentMessage" => {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if completed {
+                // 异步提问（R4#22）：正文照常显示问题，另报一组待答提问给卡片
+                let asked = parse_codex_async_questions(item).map(|questions| {
+                    DriverEvent::AsyncQuestionsAsked {
+                        item_id: item_id.clone(),
+                        questions,
+                    }
+                });
+                std::iter::once(DriverEvent::TextReplaced {
+                    item_id,
+                    markdown: text,
+                    finished: true,
+                })
+                .chain(asked)
+                .collect()
+            } else if !text.is_empty() {
+                vec![DriverEvent::TextDelta {
+                    item_id,
+                    delta: text,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        // 推理时长 = `item/started` 到 `item/completed`（orca `codex-structured-journal-items.ts`：
+        // 没记到开头的完成事件不报时长）。app-server 的 reasoning 条目不带 `durationMs`
+        "reasoning" => {
+            if completed {
+                let started = tool_started_at.lock().remove(&item_id);
+                let duration_ms = item.get("durationMs").and_then(Value::as_u64).or_else(|| {
+                    started.and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                });
+                vec![DriverEvent::ThinkingFinished {
+                    item_id,
+                    duration_ms,
+                }]
+            } else {
+                tool_started_at.lock().entry(item_id).or_insert(now_ms);
+                Vec::new()
+            }
+        }
+        "commandExecution" => {
+            let cmd = item
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !completed {
+                tool_started_at.lock().insert(item_id.clone(), now_ms);
+                vec![DriverEvent::ToolStarted {
+                    item_id,
+                    name: "commandExecution".into(),
+                    summary: cmd.clone(),
+                    input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
+                    file_diff: None,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
+                }]
+            } else {
+                let output = item
+                    .get("aggregatedOutput")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let exit_code = item
+                    .get("exitCode")
+                    .or_else(|| item.get("exit_code"))
+                    .and_then(Value::as_i64)
+                    .map(|c| c as i32);
+                let duration_ms = item
+                    .get("durationMs")
+                    .or_else(|| item.get("duration_ms"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        tool_started_at
+                            .lock()
+                            .remove(&item_id)
+                            .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                    });
+                let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
+                vec![DriverEvent::ToolCompleted {
+                    item_id,
+                    output_text: output,
+                    file_diff: None,
+                    status,
+                    exit_code,
+                    duration_ms,
+                }]
+            }
+        }
+        "fileChange" => {
+            let (summary, file_diff) = extract_codex_file_change(item);
+            if !completed {
+                tool_started_at.lock().insert(item_id.clone(), now_ms);
+                vec![DriverEvent::ToolStarted {
+                    item_id,
+                    name: "fileChange".into(),
+                    summary,
+                    input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
+                    file_diff,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
+                }]
+            } else {
+                let duration_ms = item.get("durationMs").and_then(Value::as_u64).or_else(|| {
+                    tool_started_at
+                        .lock()
+                        .remove(&item_id)
+                        .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                });
+                let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
+                vec![DriverEvent::ToolCompleted {
+                    item_id,
+                    output_text: None,
+                    file_diff,
+                    status,
+                    exit_code: None,
+                    duration_ms,
+                }]
+            }
+        }
+        "mcpToolCall" | "dynamicToolCall" | "webSearch" => {
+            let raw_tool = item
+                .get("tool")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(item_type);
+            let name = if item_type == "mcpToolCall" {
+                if let Some(server) = item.get("server").and_then(Value::as_str)
+                    && !server.is_empty()
+                {
+                    format!("mcp__{server}__{raw_tool}")
+                } else {
+                    raw_tool.to_string()
+                }
+            } else {
+                raw_tool.to_string()
+            };
+            let summary = item
+                .get("query")
+                .or_else(|| item.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or(&name)
+                .to_string();
+            if !completed {
+                tool_started_at.lock().insert(item_id.clone(), now_ms);
+                vec![DriverEvent::ToolStarted {
+                    item_id,
+                    name,
+                    summary,
+                    input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
+                    file_diff: None,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
+                }]
+            } else {
+                let duration_ms = item.get("durationMs").and_then(Value::as_u64).or_else(|| {
+                    tool_started_at
+                        .lock()
+                        .remove(&item_id)
+                        .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                });
+                let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
+                let output = item.get("result").map(|r| {
+                    r.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| serde_json::to_string_pretty(r).unwrap_or_default())
+                });
+                vec![DriverEvent::ToolCompleted {
+                    item_id,
+                    output_text: output,
+                    file_diff: None,
+                    status,
+                    exit_code: None,
+                    duration_ms,
+                }]
+            }
+        }
+        // agent 查看本机图片（`view_image` 工具）：归 Read 类，图片路径补报进 meta，折叠的
+        // 运行头下直接显示缩略图（orca `nativeChatToolRunViewedImages`）
+        "imageView" => {
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string);
+            let summary = path
+                .clone()
+                .unwrap_or_else(|| CODEX_IMAGE_VIEW_TOOL.to_string());
+            let mut out = Vec::new();
+            let was_started = tool_started_at.lock().contains_key(&item_id);
+            if !completed || !was_started {
+                if !completed {
+                    tool_started_at.lock().insert(item_id.clone(), now_ms);
+                }
+                out.push(DriverEvent::ToolStarted {
+                    item_id: item_id.clone(),
+                    name: CODEX_IMAGE_VIEW_TOOL.into(),
+                    summary,
+                    input_json: serde_json::to_string_pretty(item).unwrap_or_default(),
+                    file_diff: None,
+                    started_at_ms: Some(now_ms),
+                    parent_tool_use_id: None,
+                });
+            }
+            if completed {
+                let duration_ms = tool_started_at
+                    .lock()
+                    .remove(&item_id)
+                    .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64));
+                out.push(DriverEvent::ToolCompleted {
+                    item_id: item_id.clone(),
+                    output_text: None,
+                    file_diff: None,
+                    status: map_codex_tool_status(item.get("status").and_then(Value::as_str)),
+                    exit_code: None,
+                    duration_ms,
+                });
+            }
+            if let Some(meta) = codex_image_view_meta(item) {
+                out.push(DriverEvent::ToolMetaUpdated { item_id, meta });
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Codex `imageView` 条目在时间线上的工具名（reducer 把它归 Read 类）。
+const CODEX_IMAGE_VIEW_TOOL: &str = "view_image";
+
+/// `imageView` 条目看过的图片路径。
+fn codex_image_view_meta(item: &Value) -> Option<ToolCallMeta> {
+    let path = item
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
+    Some(ToolCallMeta {
+        output_images: vec![path.to_string()],
+        ..Default::default()
+    })
+}
+
+fn map_codex_tool_status(raw: Option<&str>) -> ToolStatus {
+    match raw {
+        Some("failed") => ToolStatus::Failed,
+        Some("declined" | "denied") => ToolStatus::Denied,
+        // 回合被打断时还在跑的命令：不是失败，也不是被拒
+        Some("interrupted" | "cancelled" | "canceled") => ToolStatus::Interrupted,
+        _ => ToolStatus::Completed,
+    }
+}
+
+fn extract_codex_file_change(item: &Value) -> (String, Option<InlineFileDiff>) {
+    let changes = item.get("changes").and_then(Value::as_array);
+    let Some(first) = changes.and_then(|c| c.first()) else {
+        return ("fileChange".into(), None);
+    };
+    let path = first
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("file")
+        .to_string();
+    let old_path = first
+        .get("oldPath")
+        .or_else(|| first.get("old_path"))
+        .or_else(|| first.get("movePath"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != path)
+        .map(String::from);
+    let kind_raw = first
+        .get("kind")
+        .and_then(|k| k.as_str().or_else(|| k.get("type").and_then(Value::as_str)))
+        .unwrap_or("");
+    let change_kind = if old_path.is_some()
+        || matches!(
+            kind_raw.to_ascii_lowercase().as_str(),
+            "rename" | "renamed" | "move"
+        ) {
+        DiffChangeKind::Renamed
+    } else if matches!(
+        kind_raw.to_ascii_lowercase().as_str(),
+        "add" | "added" | "create"
+    ) {
+        DiffChangeKind::Added
+    } else if matches!(
+        kind_raw.to_ascii_lowercase().as_str(),
+        "delete" | "deleted" | "remove"
+    ) {
+        DiffChangeKind::Deleted
+    } else {
+        DiffChangeKind::Modified
+    };
+    let raw_patch = first.get("diff").and_then(Value::as_str).unwrap_or("");
+    let patch = normalize_patch_for_diff_viewer(&path, old_path.as_deref(), change_kind, raw_patch);
+    let (added, removed) = count_patch_lines(&patch);
+    let summary = if changes.map(|c| c.len()).unwrap_or(1) > 1 {
+        format!("{path} (+{} 文件)", changes.unwrap().len() - 1)
+    } else {
+        path.clone()
+    };
+    (
+        summary,
+        Some(InlineFileDiff {
+            file_path: path,
+            old_path,
+            change_kind,
+            added_lines: added,
+            removed_lines: removed,
+            preview_patch: patch,
+            truncated: false,
+        }),
+    )
+}
+
+pub(crate) fn count_patch_lines(patch: &str) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    for line in patch.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
+    let mut out = Vec::new();
+    for (idx, turn_val) in arr.iter().enumerate() {
+        let turn_id = turn_val
+            .get("id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("hist-turn-{}", idx + 1));
+        let status = match turn_val.get("status").and_then(Value::as_str) {
+            Some("interrupted") => TurnStatus::Interrupted,
+            Some("failed") => TurnStatus::Failed,
+            Some("inProgress") => TurnStatus::InProgress,
+            _ => TurnStatus::Completed,
+        };
+        let mut items = Vec::new();
+        if let Some(raw_items) = turn_val.get("items").and_then(Value::as_array) {
+            for raw in raw_items {
+                let itype = raw.get("type").and_then(Value::as_str).unwrap_or("");
+                let iid = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item")
+                    .to_string();
+                match itype {
+                    "userMessage" => {
+                        let text = raw
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            items.push(TimelineItem::UserMessage {
+                                id: iid,
+                                text,
+                                attachments: Vec::new(),
+                                reply_to: None,
+                            });
+                        }
+                    }
+                    "agentMessage" => {
+                        if let Some(text) = raw.get("text").and_then(Value::as_str) {
+                            items.push(TimelineItem::AssistantText {
+                                id: iid,
+                                markdown: text.to_string(),
+                                finished: true,
+                                parent_tool_use_id: None,
+                            });
+                        }
+                    }
+                    "contextCompaction" => {
+                        items.push(TimelineItem::SystemNotice {
+                            id: iid,
+                            level: NoticeLevel::Info,
+                            text: "Context compacted".to_string(),
+                            notice_kind: NoticeKind::ContextCompacted,
+                            details: None,
+                            action: None,
+                            record: None,
+                        });
+                    }
+                    "commandExecution" => {
+                        let cmd = raw
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let output = raw
+                            .get("aggregatedOutput")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        items.push(TimelineItem::ToolCall {
+                            id: iid,
+                            category: classify_tool_category("commandExecution"),
+                            name: "commandExecution".into(),
+                            summary: cmd,
+                            input_json: String::new(),
+                            output_text: output,
+                            file_diff: None,
+                            status: map_codex_tool_status(
+                                raw.get("status").and_then(Value::as_str),
+                            ),
+                            exit_code: raw
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .map(|c| c as i32),
+                            duration_ms: raw.get("durationMs").and_then(Value::as_u64),
+                            started_at_ms: None,
+                            parent_tool_use_id: None,
+                            meta: Default::default(),
+                        });
+                    }
+                    "fileChange" => {
+                        let (summary, file_diff) = extract_codex_file_change(raw);
+                        items.push(TimelineItem::ToolCall {
+                            id: iid,
+                            category: classify_tool_category("fileChange"),
+                            name: "fileChange".into(),
+                            summary,
+                            input_json: String::new(),
+                            output_text: String::new(),
+                            file_diff,
+                            status: map_codex_tool_status(
+                                raw.get("status").and_then(Value::as_str),
+                            ),
+                            exit_code: None,
+                            duration_ms: raw.get("durationMs").and_then(Value::as_u64),
+                            started_at_ms: None,
+                            parent_tool_use_id: None,
+                            meta: Default::default(),
+                        });
+                    }
+                    "imageView" => {
+                        let path = raw
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        items.push(TimelineItem::ToolCall {
+                            id: iid,
+                            category: classify_tool_category(CODEX_IMAGE_VIEW_TOOL),
+                            name: CODEX_IMAGE_VIEW_TOOL.into(),
+                            summary: if path.is_empty() {
+                                CODEX_IMAGE_VIEW_TOOL.into()
+                            } else {
+                                path
+                            },
+                            input_json: String::new(),
+                            output_text: String::new(),
+                            file_diff: None,
+                            status: map_codex_tool_status(
+                                raw.get("status").and_then(Value::as_str),
+                            ),
+                            exit_code: None,
+                            duration_ms: None,
+                            started_at_ms: None,
+                            parent_tool_use_id: None,
+                            meta: codex_image_view_meta(raw).unwrap_or_default(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(AgentTurn {
+            id: turn_id,
+            seq: (idx + 1) as u64,
+            status,
+            started_at_ms: turn_val
+                .get("startedAt")
+                .and_then(Value::as_i64)
+                .map(|s| s * 1000)
+                .unwrap_or(0),
+            completed_at_ms: turn_val
+                .get("completedAt")
+                .and_then(Value::as_i64)
+                .map(|s| s * 1000),
+            items,
+            turn_diff: None,
+            cost_usd: None,
+            cli_anchor: None,
+        });
+    }
+    out
+}
+
+/// 审批请求声明的可选决定（orca `codexApprovalOptions`）：只留认得的四种（accept /
+/// acceptForSession / decline / cancel），保持声明顺序；没声明或一个都不认得时为空（卡片给四项）。
+fn codex_available_decisions(params: &Value) -> Vec<String> {
+    const KNOWN: [&str; 4] = ["accept", "acceptForSession", "decline", "cancel"];
+    params
+        .get("availableDecisions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|d| KNOWN.contains(d))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod sandbox_policy_tests {
+    use super::*;
+
+    /// R4#22：`delivery: async` 的 agent 消息除了正文，另报一组待答提问；普通消息不报。
+    #[test]
+    fn async_delivered_agent_message_asks_questions() {
+        let started = Mutex::new(HashMap::new());
+        let item = serde_json::json!({
+            "type": "agentMessage", "id": "m1", "text": "选一个", "delivery": "async",
+            "questions": [{ "title": "用哪个？", "options": ["A", "B"] }]
+        });
+        let events = parse_codex_item_event(&item, true, 0, &started);
+        assert!(
+            matches!(&events[0], DriverEvent::TextReplaced { markdown, .. } if markdown == "选一个")
+        );
+        let DriverEvent::AsyncQuestionsAsked { item_id, questions } = &events[1] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(item_id, "m1");
+        assert_eq!(questions[0].options, ["A", "B"]);
+        let plain = serde_json::json!({ "type": "agentMessage", "id": "m2", "text": "hi" });
+        assert_eq!(parse_codex_item_event(&plain, true, 0, &started).len(), 1);
+        // 流式中途（未完成）不报提问
+        assert!(
+            parse_codex_item_event(&item, false, 0, &started)
+                .iter()
+                .all(|e| !matches!(e, DriverEvent::AsyncQuestionsAsked { .. }))
+        );
+    }
+
+    /// 命令审批请求声明的 `availableDecisions` 原样（只留认得的、按顺序）进 `ToolApproval`。
+    #[test]
+    fn command_approval_keeps_declared_decisions() {
+        let params = serde_json::json!({
+            "threadId": "thr-1",
+            "itemId": "item-1",
+            "command": ["cargo", "build"],
+            "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {}}, "decline"]
+        });
+        let (_, pending) =
+            parse_server_request("item/commandExecution/requestApproval", "7", &params).unwrap();
+        let PendingInteraction::ToolApproval {
+            available_decisions,
+            ..
+        } = pending
+        else {
+            panic!("expected a tool approval");
+        };
+        assert_eq!(available_decisions, vec!["accept", "decline"]);
+        let bare = serde_json::json!({ "threadId": "thr-1", "command": "ls" });
+        let (_, pending) =
+            parse_server_request("item/commandExecution/requestApproval", "8", &bare).unwrap();
+        assert!(matches!(
+            pending,
+            PendingInteraction::ToolApproval { available_decisions, .. } if available_decisions.is_empty()
+        ));
+    }
+
+    /// 中途切到 Plan：不论线程建立时是什么写入策略，这一回合都必须只读。
+    #[test]
+    fn plan_is_always_read_only() {
+        let write = json!({ "type": "workspaceWrite", "networkAccess": true });
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::Plan, Some(&write)),
+            json!({ "type": "readOnly" })
+        );
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::Plan, None),
+            json!({ "type": "readOnly" })
+        );
+    }
+
+    /// 离开 Plan：沿用线程建立时服务端回报的写入策略（保住用户配置的网络 / 可写目录）。
+    #[test]
+    fn write_modes_keep_the_threads_own_write_policy() {
+        let write = json!({
+            "type": "workspaceWrite",
+            "networkAccess": true,
+            "writableRoots": ["D:/extra"],
+        });
+        for mode in [
+            PermissionMode::Manual,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+        ] {
+            assert_eq!(codex_turn_sandbox_policy(mode, Some(&write)), write);
+        }
+    }
+
+    /// 线程是以只读（Plan）建立的、或没拿到策略：恢复写权限时用默认 workspaceWrite。
+    #[test]
+    fn read_only_or_unknown_thread_falls_back_to_default_write() {
+        let ro = json!({ "type": "readOnly" });
+        let default_write = json!({ "type": "workspaceWrite" });
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::AcceptEdits, Some(&ro)),
+            default_write
+        );
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::Manual, None),
+            default_write
+        );
+    }
+
+    /// 推理条目从 `item/started` 计时到 `item/completed`；只看到完成（历史回放）的不报时长。
+    #[test]
+    fn reasoning_duration_spans_started_to_completed() {
+        let started_at = Mutex::new(HashMap::new());
+        let item = json!({ "type": "reasoning", "id": "rs_1", "summary": [] });
+        assert!(parse_codex_item_event(&item, false, 1_000, &started_at).is_empty());
+        let done = parse_codex_item_event(&item, true, 7_250, &started_at);
+        assert!(matches!(
+            done.as_slice(),
+            [DriverEvent::ThinkingFinished {
+                duration_ms: Some(6_250),
+                ..
+            }]
+        ));
+        let replayed = parse_codex_item_event(&item, true, 9_000, &started_at);
+        assert!(matches!(
+            replayed.as_slice(),
+            [DriverEvent::ThinkingFinished {
+                duration_ms: None,
+                ..
+            }]
+        ));
+    }
+
+    /// R1#9：`model/list` 的 `isDefault` 进 `ModelOption::is_default`（模型弹层里默认那一行从不折叠）。
+    #[test]
+    fn model_list_keeps_is_default() {
+        let v = serde_json::json!({
+            "data": [
+                { "id": "gpt-6.1", "displayName": "GPT-6.1", "isDefault": true },
+                { "id": "gpt-5.4", "displayName": "GPT-5.4" }
+            ]
+        });
+        let models = parse_model_list(&v);
+        assert!(models[0].is_default);
+        assert!(!models[1].is_default);
+    }
+}

@@ -397,6 +397,7 @@ impl RelayBridge {
                         state
                             .all_panes()
                             .into_iter()
+                            .filter(|pane| !pane.is_agent())
                             .map(|pane| PaneFacet {
                                 id: pane.id.clone(),
                                 // 身份段:远程项目的 pane 叫连接名(与桌面页签一致)

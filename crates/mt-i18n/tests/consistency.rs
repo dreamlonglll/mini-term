@@ -352,14 +352,87 @@ use mt_i18n::{
 /// 2116 → 2121：AI 状态下终端右键新增「选择 SSH 连接」粘贴当前项目已关联连接名 —— 入口、空态、
 /// 直达「关联 SSH」与底栏操作提示（`terminal.{sshSelect,sshSelectEmpty,sshSelectEmptyHint,
 /// sshAssociate,sshSelectFooterHint}` 共 5 条）。
-/// 2121 → 2124：终端里项目外的绝对路径 / 文件夹可 Ctrl+单击「打开所在位置」—— 右键菜单与悬停提示
+/// 2121 → 2185（39 → 40 个命名空间）：非终端 GUI Agent 会话页签 —— 新增 `agentSession`
+/// 命名空间 60 条，项目右键「新建 AI 会话 (GUI)」1 条，历史面板「在 GUI 页签中续接 / Fork」2 条，
+/// 快捷键表「新建 AI 会话（GUI 页签）」1 条。
+/// 2185 → 2194：`agentSession` 对标 T3 Code 重构 Work Log 与复制/待办微件，新增 9 条文案。
+/// 2194 → 2198：`agentSession` 接入 Antigravity (`agy acp`) 与推理强度选择器，新增 4 条文案（`defaultEffort` / `effortTip` / `modelTip` / `modeTip`）。
+/// 2198 → 2210：`agentSession` 参考 T3 Code 完善 `/` 与 `$` 技能补全菜单、来源徽章与空态提示，新增 12 条文案。
+/// 2210 → 2211：`agentSession` M0 迁入 `MessageScroller` 补 `jumpToLatest` 1 条文案。
+/// 2211 → 2243：M1 视觉与消息外观设置（聊天面板 ⚙ 菜单与全局设置页双入口）、用户气泡折叠、消息操作行、回合状态条与代码块换行共补 32 条文案。
+/// 2243 → 2288：M2/M3 工具运行组与内联 diff、交互卡与通知卡、计划批准与回滚文案。
+/// 2288 → 2336：M4 完整 Composer（占位符、补全分组、排队卡管理、粘贴/拖放/图片预览、上下文窗口环、模型·effort 合并弹窗、权限模式说明、运行中 Enter 语义）共补 48 条文案。
+/// 2336 → 2357：M5 第二档能力（历史分页加载、NEW 分隔线、引用与右键菜单、「回到此处」弹窗、会话内查找条与右侧消息导航 rail）共补 21 条文案。
+/// 2357 → 2358：M6 收尾补齐新建会话 Worktree 创建失败报错的国际化文案（`agentSession.worktreeCreateFailed`）。
+///
+/// 2358 → 2359：「回到此处」后驱动无法从截断点续接上下文时的提示（`agentSession.rewindHereDoneContextReset`）。
+///
+/// 2359 → 2364：B0 功能缺陷修复，照 orca 文案补排队编辑冲突回填（`agentSession.queuedEdit{Changed,Gone}`）
+/// 与草稿缺图提示（`agentSession.{imageNotBroughtBack,pastedImageNotBroughtBack,removeImageToSend,
+/// removeImagesToSend}`），旧的 `agentSession.missingImageAttachment` 由 `imageNotBroughtBack` 取代（+6 −1）。
+///
+/// 2364 → 2395：B1 面板骨架与视觉 token 对齐 orca —— `agentSession` 补 ⚙ 下拉菜单（聊天设置 / 文字大小 /
+/// 增减字号）、空态 / 加载中 / 加载失败态、pane 右键菜单（复制上下文 / 复制会话 ID / 关闭标签页）共 17 条，⚙ 自绘卡片
+/// 下线删去 `appearanceSettings` / `fontSizeLabel` / `runningEnter{,Queue,Steer}Label` / `sessionClosed` 6 条；
+/// 设置页聊天外观补字体、代码字号、行高、对比度、整体重置与两项行为开关共 20 条（+37 −6）。
+///
+/// 2395 → 2520：与 B1 并行开发的 B3（工具行 / 子代理行 / 交互卡对齐 orca）合入，两边增删的键互不重叠，按键三方
+/// 合并后原样叠加。B3 自身：`agentSession` 工具运行句式、行动词、任务清单变化、子代理组与中断后继续 +102、
+/// 旧 Work Log / PlanCard / 子代理卡文案 −13；交互卡 `prompt*` +42、旧审批 / 提问卡文案 −13；回合 diff 行与汇总卡
+/// +6 −1，设置页「显示回合改动汇总」`settings.appearance.chatShowTurnDiffs{,Desc}` +2（净 +125）。
+///
+/// 2520 → 2523：B3 隐藏桌面 E2E 修复，审批记录里 Codex / agy 的内部工具名换成说人话的名字
+/// （`agentSession.promptRecordTool{Command,FileChanges,Action}`，+3）。
+///
+/// 2523 → 2550：B2 消息与正文渲染对齐 orca —— `agentSession` 补代码块换行提示、压缩 / 清空分隔行与压缩前后
+/// token 数、限流重试活动行 6 种句式、消息时间分档、发送失败、粘贴文本附件名、推理块进行中、操作行「滚到开头」、
+/// 「回退对话和文件」与「会话空闲时可用」、发送中活动行（+27）；`rewindHereDesc` / `rewindHereOk` /
+/// `rewindRestoreFilesLabel` / `statusWorking` 改文案不改键。两边增删的键互不重叠，原样叠加。
+///
+/// 2550 → 2558：B4 输入框对齐 orca —— 主圆钮改形与快捷键提示（`alternate{Steer,Queue,Interrupt}Hint`、
+/// `previewSteerQueued`、`interruptAndSend`、`stopAgent`）、`+` 附件「Attach file」、占位文案
+/// （`composerPlaceholder{QueueAfterStop,Edit}`）、权限四档按 agent 区分的名称与说明（`modeFullAccess` /
+/// `mode*Desc*` 共 6 条新键）、Plan 芯片「Exit plan mode」、effort「Default」+17；运行中 / 连接中 / 停止中
+/// 三种旧占位与插话占位 −4，下线的「切换权限模式 / 模型与推理强度」提示、「下一条消息生效」两条、
+/// 旧 effort 标题 −5（`sentNotConfirmed` 本批加了又撤回，不计）；`modeManual` / `modeAcceptEdits` /
+/// `modeAuto` / `modePlan` / `moreControlsTip` / `noMatchingModels` / `effortUnavailableHint` 等改文案不改键（+8）。
+///
+/// 2558 → 2570：B4 排队卡对齐 orca —— 卡头状态词（`queueStatus{Queued,Paused}`、`queuePausedCount`）、
+/// Send all 与四种发不了的原因、「立即发送」三态 tooltip、删除、原地编辑「Editing message」与命令不能保存、
+/// 「+N more / Show less」、拖动重排提示（+17）；主输入框编辑横幅、上移 / 下移、文字版「立即发送」、
+/// 暂停横幅提示（−5）；`queuedCount` 改文案不改键（+12）。
+///
+/// 2570 → 2571：B4 新建会话对话框的首条消息输入框（`agentSession.newSessionFirstMessage`，+1）。
+/// 2571 → 2583：B4 补全菜单、宿主斜杠命令、提示条与回复条对齐 orca —— 新增空结果
+/// `noMatchingCommandOrSkill`、技能来源 `skillSource{Plugin,BuiltIn}`、宿主命令说明
+/// `slash{Effort,Plan,Default}Desc` 与报错 `host{ModelUnsupported,ModelAmbiguous,ModelNotFound,
+/// EffortUnsupported,EffortNotFound}`、提示条 `dismissNotice` / `pasteImageFailed` /
+/// `hiddenCharsRemoved` / `hiddenKind{ZeroWidth,Bidi,Tag}`、回复条 `replyingTo` / `replyTargetYou` /
+/// `replyJumpTip` / `replyMessageUnavailable` / `cancelReply`（+22）；删掉补全菜单标题行与 `@` 分组
+/// （`mentionFiles` / `commandsAndSkills` / `skillMenuTitle` / `completionGroup{Recent,Files}`）、
+/// 归并后不用的来源 `skillSource{App,Repo,System,Other}` 与旧 toast `attachImage`（−10）。
+/// 2583 → 2591：B4 草稿与附件对齐 orca —— 长粘贴 pill `pastedTextPill` / `pasteNotSaved` /
+/// `pasteNotSavedTip`、附件筛选 `attach{TooMany,Unreadable,TooLarge}`、拖放遮罩副标题
+/// `dropFilesOverlayHint`、粘贴图片名 `pastedImageName`（+8；`dropFilesOverlay` 改文案）。
+const EXPECTED_NAMESPACES: usize = 40;
+/// 合入 B4 E2E 修复（`modeFullAccessNotLaunched`，+1）与 B5（+23）：2591 → 2615；B6（+39）→ 2654；
+/// B5 E2E 修复（`modeFullAccessWithdrawn`、`hostEffortNoLevels`，+2）→ 2656；
+/// B7（Goal、异步提问、侧聊、提示建议、数学公式，+33）→ 2689；
+/// B6b（只读历史窗口、链接动作菜单、缺图 / 流式图片、旧模型折叠、草稿未保存，+19）→ 2708；
+/// B8 文案收口（+16）→ 2724：回合 Diff 标题 `turnDiffTitle`、重启收尾提示 `noticeInterruptedOnRestart`、
+/// 服务层原先写死中文的时间线提示 `notice{ConnectFailed,ForkContextDelivered,SendFailed,ReplyFailed,
+/// StopTaskFailed,SetPermissionFailed,SetModelFailed,SetEffortFailed,ForkFallbackPortable,
+/// RewindFallbackFresh,CodexLoginUrl,CodexLoginStarted,CodexLoginFailed}` 与 `rewindBlockedByRunning`。
+/// 合入 main：2121 → 2124：终端里项目外的绝对路径 / 文件夹可 Ctrl+单击「打开所在位置」—— 右键菜单与悬停提示
 /// （`terminal.{revealFileLink,copyPath,linkHoverHintReveal}` 共 3 条）。
-const EXPECTED_NAMESPACES: usize = 39;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2124;
+/// （以上 main 侧 +3）→ 2727。
+/// 预览版发版前 E2E 修复：缺图查看器里的「正在加载图片…」占位 `agentSession.imageLoading`（+1）→ 2728。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2728;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[
+    "agentSession",
     "app",
     "commandLibrary",
     "commitDiff",

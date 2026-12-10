@@ -295,11 +295,13 @@ mod tests {
             tabs: vec![SavedTab {
                 custom_title: Some(panel_title.to_string()),
                 split_layout: SavedSplitNode::Leaf {
+                    active_pane_index: None,
                     pane: None,
                     panes: vec![SavedPane {
                         shell_name: "pwsh".to_string(),
                         cwd: None,
                         ai_session: None,
+                        agent_session_id: None,
                     }],
                 },
             }],

@@ -134,6 +134,65 @@ fn 二进制与超限探测走真文件() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// B5 E2E：会话里点 `src/main.rs:42:5` 跳到 42 行，光标却停在第 1 列 —— 列号一路带到编辑器。
+#[gpui::test]
+fn 打开文件定位带列号时光标落在那一列(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    let dir = std::env::temp_dir().join(format!(
+        "mini-term-reveal-column-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.rs");
+    std::fs::write(
+        &path,
+        "fn a() {}\nfn b() {}\n    let x = 中文变量 + 1;\nfn c() {}\n",
+    )
+    .unwrap();
+    let source = DocumentSource::Local {
+        project_id: "p1".into(),
+        project_root: dir.clone(),
+        path: path.clone(),
+    };
+    let target = LineTarget::line(3).with_column(Some(9));
+    let mut slot = None;
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let viewer = cx.new(|cx| FileViewer::new_document(source, Some(target), window, cx));
+        slot = Some(viewer.clone());
+        gpui_component::Root::new(viewer, window, cx)
+    });
+    let viewer = slot.unwrap();
+    for _ in 0..20 {
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        if viewer.read_with(vcx, |v, _| !v.doc.loading() && v.editor.is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    for _ in 0..3 {
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+    }
+    let pos = viewer.read_with(vcx, |v, cx| {
+        v.editor.as_ref().map(|e| e.read(cx).cursor_position())
+    });
+    let pos = pos.expect("编辑器建好了");
+    assert_eq!(
+        (pos.line, pos.character),
+        (2, 8),
+        "第 3 行第 9 列（0 起算 2 / 8）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归测试：文件查看器工具栏与左栏「项目」栏头并排在标题栏下缘，高度必须严格等于
 /// `ui::PANEL_HEADER_H`（底边线齐平，不被内部按钮或字号撑高）。
 #[gpui::test]

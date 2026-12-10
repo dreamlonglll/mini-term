@@ -415,7 +415,7 @@ impl AppStore {
         cx.changed(StoreEvent::LayoutChanged);
     }
 
-    /// 全部项目里活着的 pane id。
+    /// 全部项目里活着的 pane id（GUI Agent 会话 pane 已在布局树中）。
     // 拆分前是私有方法;调用点在 `store::projects::remove_project`,升到 `pub(super)`。
     pub(super) fn live_pane_ids(&self) -> HashSet<String> {
         self.project_states

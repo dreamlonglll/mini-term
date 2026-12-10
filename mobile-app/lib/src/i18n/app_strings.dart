@@ -573,15 +573,26 @@ class AppStrings {
   String timeDaysAgo(int n) => isZh ? '$n 天前' : '${n}d ago';
   String timeMonthDay(int m, int d) => isZh ? '$m月$d日' : '$m/$d';
 
-  // ── 输入辅助 `@` / `/`（阶段 2） ──
+  // ── 输入辅助 `@` / `/` / `$`（阶段 2 + T3 Code 风格技能补全） ──
   String get assistFilesTitle => isZh ? '引用项目文件' : 'Reference Project File';
+  String get assistCommandsTitle => isZh ? '命令与技能' : 'Commands & Skills';
   String get assistSkillsTitle => isZh ? '调用技能' : 'Invoke Skill';
   String get assistTruncated => isZh ? '仅显示前部分结果' : 'Truncated';
   String get assistLoading => isZh ? '正在检索…' : 'Loading…';
   String get assistNoFiles => isZh ? '没有匹配的项目文件' : 'No matching files';
+  String get assistNoCommands =>
+      isZh ? '没有匹配的命令或技能' : 'No matching commands or skills';
   String get assistNoSkills => isZh ? '当前会话暂无可用技能' : 'No available skills';
   String get assistSourceProject => isZh ? '项目' : 'Project';
   String get assistSourceUser => isZh ? '用户' : 'User';
+  String get assistSourceSystem => isZh ? '系统' : 'System';
+  String get assistSourceCommand => isZh ? '命令' : 'Cmd';
+  String get assistCmdCompact =>
+      isZh ? '压缩当前会话上下文' : 'Compact conversation context';
+  String get assistCmdClear =>
+      isZh ? '清空当前会话并开启新对话' : 'Clear current session';
+  String get assistCmdModel =>
+      isZh ? '切换或查看当前模型' : 'Switch or view model';
 
   String assistErrorText(String code) {
     switch (code) {

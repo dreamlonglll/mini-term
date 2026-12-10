@@ -333,6 +333,8 @@ enum TextField {
     UiFontFamily,
     TerminalFontFamily,
     TerminalCjkFontFamily,
+    /// 聊天字体(外观页「AI 聊天界面」段;空串 = 跟随界面字体)。
+    ChatFontFamily,
     /// 扩展下载地址模板(扩展页)。不合规的不落盘,页上就地标红。
     ExtensionsDownloadUrl,
 }
@@ -481,6 +483,7 @@ pub struct SettingsView {
     txt_ui_font: Entity<InputState>,
     txt_terminal_font: Entity<InputState>,
     txt_terminal_cjk_font: Entity<InputState>,
+    pub(super) txt_chat_font: Entity<InputState>,
 
     // ── appearance 页:外置皮肤 ──
     theme_cards: Vec<ThemeCard>,
@@ -789,6 +792,11 @@ impl SettingsView {
                 .placeholder(TERMINAL_CJK_FONT_PLACEHOLDER)
                 .default_value(config.terminal_cjk_font_family.clone().unwrap_or_default())
         });
+        let txt_chat_font = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("settings", "appearance.chatFontFamilyDefault"))
+                .default_value(config.chat_font_family.clone().unwrap_or_default())
+        });
         let txt_extensions_url = cx.new(|cx| {
             InputState::new(window, cx)
                 // placeholder 就是默认地址本身(留空 = 用它)
@@ -836,6 +844,7 @@ impl SettingsView {
             txt_ui_font,
             txt_terminal_font,
             txt_terminal_cjk_font,
+            txt_chat_font,
             theme_cards: Vec::new(),
             theme_thumbs: HashSet::new(),
             theme_error: None,
@@ -926,6 +935,27 @@ impl SettingsView {
         this
     }
 
+    /// 面板开着切了界面语言:带文案的占位串换成新语言 —— 建框时只取过一次,不换要等重开面板
+    /// 才对(预览版 E2E:「字体」框的「跟随界面字体」停在旧语言)。表单框(添加终端 / 编辑器)
+    /// 每次打开表单时重设,这里一并换掉开着的那份。
+    pub(super) fn relocalize_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholders = [
+            (&self.txt_chat_font, "appearance.chatFontFamilyDefault"),
+            (&self.shell_name, "terminal.newNamePlaceholder"),
+            (&self.shell_command, "terminal.newCommandPlaceholder"),
+            (&self.shell_args, "terminal.newArgsPlaceholder"),
+            (&self.editor_name, "editor.newEditorNamePlaceholder"),
+            (&self.editor_command, "editor.newEditorCommandPlaceholder"),
+        ];
+        for (input, key) in placeholders {
+            input.update(cx, |s, cx| {
+                s.set_placeholder(t("settings", key), window, cx)
+            });
+        }
+        self.remote.relocalize(window, cx);
+        cx.notify();
+    }
+
     // ── 提交 ──
 
     /// 关面板的收尾(只做一次):草稿兜底提交(点 ✕ / Esc 关面板不保证输入框先失焦)、记住停在
@@ -958,7 +988,7 @@ impl SettingsView {
     }
 
     /// 文本草稿行,同 [`Self::number_inputs`]。
-    fn text_inputs(&self) -> [(Entity<InputState>, TextField); 5] {
+    fn text_inputs(&self) -> [(Entity<InputState>, TextField); 6] {
         [
             (self.txt_remote_paste_dir.clone(), TextField::RemotePasteDir),
             (self.txt_ui_font.clone(), TextField::UiFontFamily),
@@ -970,6 +1000,7 @@ impl SettingsView {
                 self.txt_terminal_cjk_font.clone(),
                 TextField::TerminalCjkFontFamily,
             ),
+            (self.txt_chat_font.clone(), TextField::ChatFontFamily),
             (
                 self.txt_extensions_url.clone(),
                 TextField::ExtensionsDownloadUrl,
@@ -1092,6 +1123,11 @@ impl SettingsView {
                 let next = Some(draft.clone()).filter(|s| !s.trim().is_empty());
                 self.store
                     .update(cx, |store, cx| store.set_terminal_cjk_font_family(next, cx));
+            }
+            TextField::ChatFontFamily => {
+                let next = Some(draft.clone()).filter(|s| !s.trim().is_empty());
+                self.store
+                    .update(cx, |store, cx| store.set_chat_font_family(next, cx));
             }
             // 空串 = 默认地址;不合规的不落盘,输入框留着原文、页上标红(见扩展页)
             TextField::ExtensionsDownloadUrl => {
@@ -1666,5 +1702,55 @@ mod tests {
     fn 托盘子项在总开关关闭时不渲染() {
         assert!(tray_children_visible(true));
         assert!(!tray_children_visible(false));
+    }
+
+    /// 预览版 E2E:面板开着切界面语言,「字体」框的占位串(跟随界面字体)停在旧语言,重开面板才对。
+    /// 点语言钮后带文案的占位串就地换成当前语言。全局语言是进程级原子量、并行测试共用,这里不真切
+    /// 到英文:先把占位串改成另一种语言的串,再经真实点击「选一次当前语言」(配置里还没记语言时
+    /// 照常走完切换流程)。
+    #[gpui::test]
+    fn 面板开着切语言_输入框占位串跟着换(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(crate::toast::init);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            SettingsView::new(store.clone(), Some(SettingsPage::Appearance), window, cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(900.0), gpui::px(760.0)));
+        let placeholders = |vcx: &mut gpui::VisualTestContext| {
+            view.read_with(&*vcx, |v, cx| {
+                [&v.txt_chat_font, &v.shell_name, &v.editor_name]
+                    .map(|input| input.read(cx).presentation().placeholder().to_string())
+            })
+        };
+        let fresh = placeholders(vcx);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                for input in [&v.txt_chat_font, &v.shell_name, &v.editor_name] {
+                    input.update(cx, |s, cx| s.set_placeholder("stale", window, cx));
+                }
+            });
+        });
+        for _ in 0..2 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        assert_eq!(placeholders(vcx), ["stale", "stale", "stale"]);
+
+        let selector: &'static str =
+            Box::leak(format!("settings-lang-{}", mt_i18n::locale().code()).into_boxed_str());
+        let button = vcx.debug_bounds(selector).expect("语言钮画出来了");
+        vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(placeholders(vcx), fresh, "占位串就地换成当前语言");
+        assert_eq!(
+            fresh[0],
+            t("settings", "appearance.chatFontFamilyDefault").to_string(),
+            "字体框的占位串"
+        );
     }
 }

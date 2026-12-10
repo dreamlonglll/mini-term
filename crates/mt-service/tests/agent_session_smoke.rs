@@ -1,0 +1,3921 @@
+//! 无 GPUI 的端到端结构化协议冒烟测试（使用本地 Node mock CLI，不联网、不花 token）。
+//!
+//! 覆盖：
+//! 1. Codex `app-server` 共享进程多路复用、双向命令审批、流式 delta、原生 turn diff、推理强度下发与 `MINITERM_PTY_ID` 隔离；
+//! 2. Claude `stream-json` `--permission-prompt-tool stdio` 参数守门、`initialize` 元数据、
+//!    `AskUserQuestion` + `Write` 双向 `can_use_tool`、`thinking_tokens`、运行中动态切模型/推理强度/模式与中断退码 1 容错；
+//! 3. Antigravity (`agy acp`) 共享进程池、动态 `configOptions`（含 `gemini-4-hydrogen` 模型与 `thought_level` 随模型显隐）、
+//!    `available_commands_update`、`session/request_permission` 双向审批、流式思考/工具/文本与回合用量。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mt_app_core::agent_session::{
+    AgentDriverKind, AgentRunStatus, ApprovalDecision, ComposerSubmission, InteractionReply,
+    PendingInteraction, PendingRewind, PermissionMode, TimelineItem, TurnDiffRef,
+};
+use mt_app_core::agent_session::{QueuedEditOutcome, ToolStatus};
+use mt_service::agent_session::{
+    AgentSessionManager, CreateSessionRequest, DriverBinaryConfig, QueuedEditStart,
+};
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mt-{prefix}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 等 mock Claude 记下的提示建议暂停请求（按到达顺序）变成 `expected`。
+async fn wait_suggest_pause_log(dir: &Path, expected: &[&str]) {
+    let log = dir.join("suggest-pause.log");
+    let read = || -> Vec<String> {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let ok = tokio::time::timeout(Duration::from_secs(5), async {
+        while read() != expected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "暂停请求应为 {expected:?}，实际 {:?}", read());
+}
+
+/// 生成可在当前平台直接执行的 Node mock 脚本包装文件。
+fn write_node_mock_bin(dir: &Path, name: &str, js_source: &str) -> PathBuf {
+    let js_path = dir.join(format!("{name}.mjs"));
+    fs::write(&js_path, js_source).unwrap();
+
+    #[cfg(windows)]
+    {
+        let cmd_path = dir.join(format!("{name}.cmd"));
+        fs::write(
+            &cmd_path,
+            format!("@echo off\r\nnode \"{}\" %*\r\n", js_path.display()),
+        )
+        .unwrap();
+        cmd_path
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sh_path = dir.join(name);
+        fs::write(
+            &sh_path,
+            format!(
+                "#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n",
+                js_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&sh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&sh_path, perms).unwrap();
+        sh_path
+    }
+}
+
+const MOCK_CODEX_JS: &str = r#"
+import readline from 'node:readline';
+
+if (process.env.MINITERM_PTY_ID) {
+  process.stderr.write('LEAKED MINITERM_PTY_ID\n');
+  process.exit(99);
+}
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let threadSeq = 1;
+let activeThread = null;
+let activeTurn = null;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { userAgent: 'mock-codex/0.145.0', pid: process.pid } });
+  } else if (msg.method === 'initialized') {
+    // ok
+  } else if (msg.method === 'model/list') {
+    send({
+      id: msg.id,
+      result: {
+        data: [{
+          id: 'gpt-5.6-codex',
+          displayName: 'GPT-5.6 Codex',
+          defaultReasoningEffort: 'medium',
+          supportedReasoningEfforts: [
+            { reasoningEffort: 'low', description: 'Fast' },
+            { reasoningEffort: 'medium', description: 'Balanced' },
+            { reasoningEffort: 'high', description: 'Deep' }
+          ]
+        }]
+      }
+    });
+  } else if (msg.method === 'skills/list') {
+    send({ id: msg.id, result: { data: [{ skills: [{ name: 'tdd', description: 'Test driven' }] }] } });
+  } else if (msg.method === 'thread/start') {
+    const tid = `thr-${process.pid}-${threadSeq++}`;
+    send({ id: msg.id, result: { thread: { id: tid }, model: 'gpt-5.6-codex', reasoningEffort: 'medium', approvalPolicy: 'untrusted', sandbox: { type: 'workspaceWrite' } } });
+  } else if (msg.method === 'turn/start') {
+    activeThread = msg.params.threadId;
+    activeTurn = 'turn-101';
+    if (msg.params.effort && msg.params.effort !== 'high' && msg.params.effort !== 'medium') {
+      process.stderr.write('UNEXPECTED EFFORT: ' + msg.params.effort + '\n');
+      process.exit(96);
+    }
+    send({ id: msg.id, result: { turn: { id: activeTurn, status: 'inProgress' } } });
+    send({ method: 'turn/started', params: { threadId: activeThread, turn: { id: activeTurn } } });
+    send({ method: 'item/started', params: { threadId: activeThread, item: { id: 'cmd-1', type: 'commandExecution', command: 'cargo test' } } });
+    // 服务端发起双向审批请求
+    send({
+      id: 'srv-req-1',
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId: activeThread, turnId: activeTurn, itemId: 'cmd-1', command: 'cargo test', startedAtMs: Date.now() }
+    });
+  } else if (msg.id === 'srv-req-1' && msg.result) {
+    const ok = msg.result.decision === 'accept';
+    send({ method: 'serverRequest/resolved', params: { threadId: activeThread, requestId: 'srv-req-1' } });
+    send({ method: 'item/commandExecution/outputDelta', params: { threadId: activeThread, itemId: 'cmd-1', delta: ok ? 'all passed\n' : 'denied\n' } });
+    send({ method: 'item/completed', params: { threadId: activeThread, item: { id: 'cmd-1', type: 'commandExecution', status: ok ? 'completed' : 'declined', exitCode: ok ? 0 : 1, durationMs: 320, aggregatedOutput: ok ? 'all passed\n' : 'denied\n' } } });
+    send({ method: 'item/agentMessage/delta', params: { threadId: activeThread, itemId: 'msg-1', delta: 'Codex ' } });
+    send({ method: 'item/agentMessage/delta', params: { threadId: activeThread, itemId: 'msg-1', delta: 'DONE!' } });
+    send({ method: 'turn/diff/updated', params: { threadId: activeThread, diff: '--- a/x.rs\n+++ b/x.rs\n+let ok = true;\n' } });
+    send({ method: 'thread/tokenUsage/updated', params: { threadId: activeThread, tokenUsage: { modelContextWindow: 272000, last: { totalTokens: 48000, inputTokens: 42000, cachedInputTokens: 6000 }, total: { inputTokens: 42000, outputTokens: 1200, cachedInputTokens: 6000 } } } });
+    send({ method: 'turn/completed', params: { threadId: activeThread, turn: { id: activeTurn, status: 'completed' } } });
+  } else if (msg.method === 'thread/sample') {
+    // 提示建议（R1#42）：只认刚结束的那个回合
+    if (msg.params.expectedTurnId !== activeTurn || !msg.params.prompt.includes('NO_PREDICTION')) {
+      process.stderr.write('UNEXPECTED SAMPLE: ' + JSON.stringify(msg.params) + '\n');
+      process.exit(95);
+    }
+    send({ id: msg.id, result: { responseId: 'resp-1', text: ' Run the full test suite ' } });
+  } else if (msg.method === 'thread/unsubscribe') {
+    send({ id: msg.id, result: {} });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+const MOCK_CLAUDE_JS: &str = r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+if (process.env.MINITERM_PTY_ID) {
+  process.stderr.write('LEAKED MINITERM_PTY_ID\n');
+  process.exit(99);
+}
+const argv = process.argv.slice(2);
+const idx = argv.indexOf('--permission-prompt-tool');
+if (idx === -1 || argv[idx + 1] !== 'stdio') {
+  process.stderr.write('MISSING --permission-prompt-tool stdio\n');
+  process.exit(98);
+}
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let interruptedExit = false;
+let suggests = false;
+// 提示建议的暂停态（宿主只给有人在看的会话生成），每次请求按到达顺序记进 cwd 下的日志
+let suggestionsPaused = false;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request?.subtype;
+    if (sub === 'initialize') {
+      suggests = msg.request.promptSuggestions === true;
+      send({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: msg.request_id,
+          response: {
+            models: [
+              {
+                value: 'opus',
+                resolvedModel: 'claude-opus-5-5',
+                displayName: 'Opus',
+                supportsEffort: true,
+                supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max']
+              },
+              {
+                value: 'sonnet',
+                resolvedModel: 'claude-sonnet-5-5',
+                displayName: 'Sonnet',
+                supportsEffort: true,
+                supportedEffortLevels: ['low', 'medium', 'high']
+              }
+            ],
+            commands: [{ name: 'commit', description: 'Create git commit' }],
+            current_permission_mode: 'default',
+          }
+        }
+      });
+    } else if (sub === 'set_model') {
+      const resolved = msg.request.model === 'sonnet' ? 'claude-sonnet-5-5' : 'claude-opus-5-5';
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { model: resolved } } });
+    } else if (sub === 'apply_flag_settings') {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
+    } else if (sub === 'set_prompt_suggestions_paused') {
+      // 只有 initialize 开了建议的进程才该收到暂停 / 恢复
+      if (!suggests || typeof msg.request.paused !== 'boolean') process.exit(94);
+      suggestionsPaused = msg.request.paused;
+      fs.appendFileSync('suggest-pause.log', String(msg.request.paused) + '\n');
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
+    } else if (sub === 'set_permission_mode') {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode: msg.request.mode } } });
+      send({ type: 'system', subtype: 'status', permissionMode: msg.request.mode });
+    } else if (sub === 'interrupt') {
+      interruptedExit = true;
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { still_queued: [] } } });
+      send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } });
+      send({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: 0.02 });
+    }
+  } else if (msg.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'claude-sess-77', model: 'claude-opus-5-5', permissionMode: 'default' });
+    // 真 CLI 每回合都发一条额度快照；allowed = 额度正常，不该出任何提示
+    send({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1796871000, rateLimitType: 'five_hour', overageStatus: 'rejected', unifiedWindows: { five_hour: { utilization: 0.07 } } } });
+    send({ type: 'system', subtype: 'thinking_tokens', estimated_tokens: 42 });
+    send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+    send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '正在提问…' } } });
+    // 先发起 AskUserQuestion
+    send({
+      type: 'control_request',
+      request_id: 'ask-1',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'toolu_ask_1',
+        requires_user_interaction: true,
+        input: {
+          questions: [{
+            question: 'Create file?',
+            header: 'Confirm',
+            multiSelect: false,
+            options: [{ label: 'Yes', description: 'Go' }, { label: 'No', description: 'Stop' }]
+          }]
+        }
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'ask-1') {
+    const ans = msg.response?.response?.updatedInput?.answers?.['Create file?'];
+    if (ans !== 'Yes') {
+      process.exit(97);
+    }
+    send({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_todo_1',
+            name: 'TodoWrite',
+            input: { todos: [{ content: 'Create demo.txt', status: 'in_progress' }] }
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu_sub_1',
+            name: 'Task',
+            input: { description: 'Inspect workspace' }
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu_write_1',
+            name: 'Write',
+            input: { file_path: 'demo.txt', content: 'hi\n' }
+          }
+        ],
+        // 真 CLI 的 assistant 带单次调用的 usage：这一刻的主线上下文 = 18000
+        usage: { input_tokens: 2000, output_tokens: 300, cache_read_input_tokens: 15000, cache_creation_input_tokens: 1000 }
+      }
+    });
+    send({
+      type: 'assistant',
+      parent_tool_use_id: 'toolu_sub_1',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'toolu_sub_read_1',
+          name: 'Read',
+          input: { file_path: 'README.md' }
+        }],
+        // 子代理自己的上下文，不能算到主线头上
+        usage: { input_tokens: 500, output_tokens: 80, cache_read_input_tokens: 90000, cache_creation_input_tokens: 0 }
+      }
+    });
+    send({
+      type: 'control_request',
+      request_id: 'write-1',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Write',
+        tool_use_id: 'toolu_write_1',
+        description: 'demo.txt',
+        input: { file_path: 'demo.txt', content: 'hi\n' },
+        permission_suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }]
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'write-1') {
+    send({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_write_1', content: 'Created demo.txt', is_error: false }]
+      }
+    });
+    // 主线最后一次调用：上下文 = 100 + 21900 + 1000 = 23000
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Claude DONE!' }], usage: { input_tokens: 100, output_tokens: 350, cache_read_input_tokens: 21900, cache_creation_input_tokens: 1000 } } });
+    send({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      total_cost_usd: 0.015,
+      // 整回合所有调用（含子代理）的累计，按旧算法会得出 131500 的「上下文」
+      usage: { input_tokens: 2600, output_tokens: 730, cache_read_input_tokens: 126900, cache_creation_input_tokens: 2000 },
+      modelUsage: { 'claude-opus-5-5': { contextWindow: 200000 } }
+    });
+    // 提示建议（R1#42）：initialize 开了、没被暂停才发，在 result 之后
+    if (suggests && !suggestionsPaused) {
+      send({ type: 'prompt_suggestion', suggestion: 'Commit demo.txt', uuid: 'sugg-1', session_id: 'claude-sess-77' });
+    }
+  }
+});
+rl.on('close', () => process.exit(interruptedExit ? 1 : 0));
+"#;
+
+const MOCK_AGY_ACP_JS: &str = r#"
+import readline from 'node:readline';
+
+if (process.env.MINITERM_PTY_ID) {
+  process.stderr.write('LEAKED MINITERM_PTY_ID\n');
+  process.exit(99);
+}
+if (process.argv[2] !== 'acp') {
+  process.stderr.write('EXPECTED acp SUBCOMMAND\n');
+  process.exit(98);
+}
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let sessSeq = 1;
+const sessions = new Map();
+
+function buildConfigOptions(st) {
+  const opts = [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: st.model,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }
+      ]
+    }
+  ];
+  if (st.model !== 'gemini-pro-orchestrator-neon') {
+    opts.push({
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: st.effort,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra' }
+      ]
+    });
+  }
+  opts.push({
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    currentValue: st.mode,
+    options: [
+      { value: 'default', name: 'Default' },
+      { value: 'accept-edits', name: 'Accept edits' },
+      { value: 'auto', name: 'Auto' },
+      { value: 'plan', name: 'Plan' }
+    ]
+  });
+  return opts;
+}
+
+const pendingPrompts = new Map();
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, promptCapabilities: { image: true } },
+        agentInfo: { name: 'Mock Antigravity ACP', version: '1.5.27' }
+      }
+    });
+  } else if (msg.method === 'session/new') {
+    const sid = `agy-${process.pid}-${sessSeq++}`;
+    const st = { model: 'gemini-4-neon', effort: 'high', mode: 'default' };
+    sessions.set(sid, st);
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: sid, configOptions: buildConfigOptions(st) }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'plan', description: 'Plan carefully' }]
+        }
+      }
+    });
+  } else if (msg.method === 'session/set_config_option') {
+    const { sessionId, configId, value } = msg.params;
+    const st = sessions.get(sessionId);
+    if (st) {
+      if (configId === 'model') st.model = value;
+      if (configId === 'thought_level') st.effort = value;
+      if (configId === 'mode') st.mode = value;
+    }
+    const cfg = buildConfigOptions(st);
+    send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: cfg } });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: cfg } }
+    });
+  } else if (msg.method === 'session/prompt') {
+    const { sessionId } = msg.params;
+    const st = sessions.get(sessionId);
+    if (st.model !== 'gemini-4-hydrogen' || st.effort !== 'xhigh') {
+      process.stderr.write(`EXPECTED gemini-4-hydrogen/xhigh got ${st.model}/${st.effort}\n`);
+      process.exit(95);
+    }
+    pendingPrompts.set('perm-1', { promptRpcId: msg.id, sessionId });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Checking command…' } }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_agy_1',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'echo ok',
+          status: 'in_progress',
+          rawInput: { CommandLine: 'echo ok' }
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      id: 'perm-1',
+      method: 'session/request_permission',
+      params: {
+        sessionId,
+        toolCall: {
+          toolCallId: 'call_agy_1',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'echo ok',
+          rawInput: { CommandLine: 'echo ok' }
+        },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' }
+        ]
+      }
+    });
+  } else if (msg.id === 'perm-1' && msg.result) {
+    const ctx = pendingPrompts.get('perm-1');
+    pendingPrompts.delete('perm-1');
+    const allowed = msg.result?.outcome?.outcome === 'selected' && msg.result?.outcome?.optionId === 'allow';
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: ctx.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_agy_1',
+          name: 'run_command',
+          status: allowed ? 'completed' : 'failed',
+          rawOutput: allowed ? 'ok\n' : 'denied\n'
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: ctx.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Agy DONE!' } }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      id: ctx.promptRpcId,
+      result: {
+        stopReason: 'end_turn',
+        usage: { inputTokens: 1200, outputTokens: 34, cachedReadTokens: 200, contextWindow: 1000000 }
+      }
+    });
+  } else if (msg.method === 'session/close') {
+    sessions.delete(msg.params.sessionId);
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+#[test]
+fn codex_mock_pool_approval_and_turn_diff_smoke() {
+    let dir = make_temp_dir("codex-smoke");
+    let codex_bin = write_node_mock_bin(&dir, "mock-codex", MOCK_CODEX_JS);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(codex_bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        let s1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: Some("high".into()),
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        mgr.send_submission_async(
+            &s1.id,
+            ComposerSubmission {
+                text: "run tests".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 等待服务端审批请求落进状态
+        let req_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s1.id) {
+                    if let Some(PendingInteraction::ToolApproval { request_id, .. }) =
+                        snap.pending_interactions.first()
+                    {
+                        return request_id.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Codex commandExecution approval");
+
+        mgr.reply_interaction_async(
+            &s1.id,
+            InteractionReply::Approval {
+                request_id: req_id,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 等待回合完成
+        let final_snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s1.id).unwrap();
+                if snap.status == AgentRunStatus::Idle
+                    && snap.turns.last().is_some_and(|t| t.turn_diff.is_some())
+                {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Codex turn completion");
+
+        assert_eq!(final_snap.available_models.len(), 1);
+        assert_eq!(final_snap.usage.context_used_tokens, Some(48000));
+        assert_eq!(final_snap.usage.context_window_tokens, Some(272000));
+        assert_eq!(final_snap.available_efforts.len(), 3);
+        assert!(final_snap.available_skills.iter().any(|s| s.name == "tdd"));
+        assert!(
+            final_snap
+                .available_commands
+                .iter()
+                .any(|c| c.name == "compact")
+        );
+        let turn = final_snap.turns.last().unwrap();
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::AssistantText { markdown, .. } if markdown.contains("Codex DONE!")
+        )));
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall {
+                id,
+                exit_code: Some(0),
+                duration_ms: Some(320),
+                ..
+            } if id == "cmd-1"
+        )));
+        assert!(matches!(
+            turn.turn_diff,
+            Some(TurnDiffRef::UnifiedPatch { ref patch }) if patch.contains("+let ok = true;")
+        ));
+
+        // 提示建议（R1#42）：没人在看的会话回合结束不问 `thread/sample`（不白花额度）……
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            mgr.snapshot(&s1.id).unwrap().prompt_suggestion.is_none(),
+            "没人在看：不采样"
+        );
+        // ……有人来看了才补问这个回合，回包成了会话的建议
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
+        let suggested = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(s) = mgr.snapshot(&s1.id).unwrap().prompt_suggestion {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Codex prompt suggestion");
+        assert_eq!(suggested.text, "Run the full test suite");
+        assert_eq!(suggested.id, "resp-1");
+
+        // 第二个会话复用同一进程（threadId 前缀同 PID）
+        let s2 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.ensure_connected(&s2.id).await.unwrap();
+        let tid1 = mgr.snapshot(&s1.id).unwrap().cli_session_id.unwrap();
+        let tid2 = mgr.snapshot(&s2.id).unwrap().cli_session_id.unwrap();
+        let pid1 = tid1.split('-').nth(1).unwrap();
+        let pid2 = tid2.split('-').nth(1).unwrap();
+        assert_eq!(pid1, pid2, "两个 Codex 会话应共享同一个 app-server 进程");
+
+        mgr.close_tab(&s1.id);
+        mgr.close_tab(&s2.id);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
+    let dir = make_temp_dir("claude-smoke");
+    let claude_bin = write_node_mock_bin(&dir, "mock-claude", MOCK_CLAUDE_JS);
+    // 项目级 local 设置压过本机 ~/.claude/settings.json：上下文环分母取它的自动压缩窗口
+    // （150k，低于 mock 上报的 200k 模型窗口，不被封顶），也让断言不随跑测试的机器变
+    fs::create_dir_all(dir.join(".claude")).unwrap();
+    fs::write(
+        dir.join(".claude").join("settings.local.json"),
+        r#"{ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 150000 } } }"#,
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(claude_bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        let s1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        // 有人在看（宿主推进来的读者）：进程起来后不暂停建议
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
+
+        mgr.send_submission_async(
+            &s1.id,
+            ComposerSubmission {
+                text: "ask then write".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. 收到 AskUserQuestion 交互卡
+        let ask_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s1.id) {
+                    if let Some(PendingInteraction::UserQuestion { request_id, .. }) =
+                        snap.pending_interactions.first()
+                    {
+                        return request_id.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Claude AskUserQuestion");
+
+        let mut answers = HashMap::new();
+        answers.insert("Create file?".to_string(), "Yes".to_string());
+        mgr.reply_interaction_async(
+            &s1.id,
+            InteractionReply::QuestionAnswers {
+                request_id: ask_id,
+                answers,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. 收到 Write 工具权限审批（请求带 permission_suggestions）。建议不单独成按钮
+        // （orca 只给 Allow / Allow for this session / Deny），由驱动留着，「本会话允许」时按 session 范围回传
+        let write_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s1.id) {
+                    if let Some(PendingInteraction::ToolApproval {
+                        request_id,
+                        suggestions,
+                        ..
+                    }) = snap.pending_interactions.first()
+                    {
+                        assert!(suggestions.is_empty(), "建议不该挂到卡片上成为单独按钮");
+                        return request_id.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Claude Write approval");
+
+        mgr.reply_interaction_async(
+            &s1.id,
+            InteractionReply::Approval {
+                request_id: write_id,
+                decision: ApprovalDecision::AllowForSession,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. 等待回合完成并检查字段
+        let snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s1.id).unwrap();
+                if st.status == AgentRunStatus::Idle && st.usage.total_cost_usd > 0.0 {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Claude turn completion");
+
+        assert_eq!(snap.cli_session_id.as_deref(), Some("claude-sess-77"));
+        // 上下文 = 主线最后一次调用的 usage，不是 result 的整回合累计，也不是子代理的
+        assert_eq!(snap.usage.context_used_tokens, Some(23000));
+        assert_eq!(snap.usage.context_window_tokens, Some(150000));
+        // result 的累计照样进本回合 token 统计
+        assert_eq!(snap.usage.cache_read_tokens, 126900);
+        // 额度正常的 rate_limit_event 不出提示卡、不挂限流横幅
+        assert!(snap.rate_limit_banner.is_none());
+        // （回合里本来就有「已回答 / 已允许」这类审批提示，只排查限流相关的）
+        let rate_notices: Vec<_> = snap
+            .turns
+            .iter()
+            .flat_map(|t| t.items.iter())
+            .filter_map(|it| match it {
+                TimelineItem::SystemNotice {
+                    text, notice_kind, ..
+                } => Some(format!("{notice_kind:?}: {text}")),
+                _ => None,
+            })
+            .filter(|n| {
+                n.starts_with("RateLimited") || n.contains("allowed") || n.contains("limit")
+            })
+            .collect();
+        assert!(
+            rate_notices.is_empty(),
+            "status=allowed 的 rate_limit_event 不应产生提示: {rate_notices:?}"
+        );
+        assert_eq!(snap.display_model_label().as_deref(), Some("Opus"));
+        assert_eq!(snap.available_efforts.len(), 5);
+        assert_eq!(snap.available_commands[0].name, "commit");
+        assert!(
+            snap.turns[0]
+                .items
+                .iter()
+                .any(|it| matches!(it, TimelineItem::Plan { steps, .. } if steps.len() == 1)),
+            "D3: Claude TodoWrite 应转为 PlanUpdated"
+        );
+        assert!(
+            snap.turns[0].items.iter().any(|it| matches!(
+                it,
+                TimelineItem::ToolCall {
+                    id,
+                    parent_tool_use_id: Some(parent),
+                    ..
+                } if id == "toolu_sub_read_1" && parent == "toolu_sub_1"
+            )),
+            "D4: 子代理内工具应保留 parent_tool_use_id"
+        );
+        assert!(snap.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Thinking {
+                estimated_tokens: Some(42),
+                ..
+            }
+        )));
+        assert!(snap.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::AssistantText { markdown, .. } if markdown.contains("Claude DONE!")
+        )));
+        // 提示建议（R1#42）：initialize 开了建议，CLI 在 result 之后发的 `prompt_suggestion` 记到会话上；
+        // 关掉设置即作废，并让进程暂停生成
+        let suggested = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(s) = mgr.snapshot(&s1.id).unwrap().prompt_suggestion {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Claude prompt suggestion");
+        assert_eq!(suggested.text, "Commit demo.txt");
+        assert!(
+            !dir.join("suggest-pause.log").exists(),
+            "一直有人在看：没发过暂停 / 恢复"
+        );
+        // 只给有人在看的会话生成（orca `suggestionReaders`）：切走 → 暂停，切回 → 恢复；
+        // 关设置也暂停；每次只在和上次告诉进程的不一样时才发
+        mgr.set_prompt_suggestion_readers([]);
+        wait_suggest_pause_log(&dir, &["true"]).await;
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
+        wait_suggest_pause_log(&dir, &["true", "false"]).await;
+        mgr.set_prompt_suggestions(false);
+        assert!(mgr.snapshot(&s1.id).unwrap().prompt_suggestion.is_none());
+        wait_suggest_pause_log(&dir, &["true", "false", "true"]).await;
+        mgr.set_prompt_suggestion_readers([]);
+        mgr.set_prompt_suggestion_readers([s1.id.clone()]);
+        mgr.set_prompt_suggestions(true);
+        wait_suggest_pause_log(&dir, &["true", "false", "true", "false"]).await;
+
+        // 没人看的会话：进程一起来（initialize 答复后、第一条消息之前）就暂停
+        let hidden = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.ensure_connected(&hidden.id).await.unwrap();
+        wait_suggest_pause_log(&dir, &["true", "false", "true", "false", "true"]).await;
+        mgr.close_tab(&hidden.id);
+
+        // 4. 动态切换模型 / 推理强度 / 模式 + 中断后优雅关闭（退码 1 不可误报 Error）
+        mgr.set_model(&s1.id, "sonnet".into());
+        mgr.set_effort(&s1.id, "high".into());
+        mgr.set_permission_mode(&s1.id, PermissionMode::Plan);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let updated = mgr.snapshot(&s1.id).unwrap();
+        assert_eq!(updated.display_model_label().as_deref(), Some("Sonnet"));
+        assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(updated.available_efforts.len(), 3);
+        assert_eq!(updated.permission_mode, PermissionMode::Plan);
+
+        mgr.interrupt_async(&s1.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        mgr.close_tab(&s1.id);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agy_mock_acp_config_switch_approval_and_pool_smoke() {
+    let dir = make_temp_dir("agy-smoke");
+    fs::create_dir_all(dir.join(".agents/skills/demo-release")).unwrap();
+    fs::write(
+        dir.join(".agents/skills/demo-release/SKILL.md"),
+        "---\nname: demo-release\ndescription: Demo release checklist\n---\n",
+    )
+    .unwrap();
+    let agy_bin = write_node_mock_bin(&dir, "mock-agy", MOCK_AGY_ACP_JS);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: None,
+                agy_path: Some(agy_bin),
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        let s1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        mgr.ensure_connected(&s1.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let init_snap = mgr.snapshot(&s1.id).unwrap();
+        assert_eq!(init_snap.display_model_label().as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(init_snap.display_effort_label().as_deref(), Some("High"));
+        assert_eq!(init_snap.available_models.len(), 3);
+        assert_eq!(init_snap.available_efforts.len(), 4);
+        assert_eq!(init_snap.available_commands[0].name, "plan");
+        assert!(
+            init_snap
+                .available_skills
+                .iter()
+                .any(|s| s.name == "demo-release" && s.scope == "project")
+        );
+
+        // 切到不支持 thought_level 的 Orchestrator 模型时，available_efforts 应自动清空
+        mgr.set_model(&s1.id, "gemini-pro-orchestrator-neon".into());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = mgr.snapshot(&s1.id).unwrap();
+                if st.model.as_deref() == Some("gemini-pro-orchestrator-neon")
+                    && st.available_efforts.is_empty()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("orchestrator model should clear available_efforts");
+
+        // 切到 gemini-4-hydrogen + xhigh 后再发消息
+        mgr.set_model(&s1.id, "gemini-4-hydrogen".into());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = mgr.snapshot(&s1.id).unwrap();
+                if st.model.as_deref() == Some("gemini-4-hydrogen")
+                    && !st.available_efforts.is_empty()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("gemini-4-hydrogen should restore available_efforts");
+
+        mgr.set_effort(&s1.id, "xhigh".into());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            mgr.snapshot(&s1.id).unwrap().display_effort_label().as_deref(),
+            Some("Extra")
+        );
+
+        mgr.send_submission_async(
+            &s1.id,
+            ComposerSubmission {
+                text: "run echo".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 收到 ACP session/request_permission 审批
+        let perm_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s1.id)
+                    && let Some(PendingInteraction::ToolApproval { request_id, .. }) =
+                        snap.pending_interactions.first()
+                {
+                    return request_id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Agy ACP permission request");
+
+        mgr.reply_interaction_async(
+            &s1.id,
+            InteractionReply::Approval {
+                request_id: perm_id,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 等待回合完成
+        let final_snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s1.id).unwrap();
+                if snap.status == AgentRunStatus::Idle && snap.usage.input_tokens > 0 {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Agy ACP turn completion");
+
+        assert_eq!(final_snap.usage.input_tokens, 1200);
+        assert_eq!(final_snap.usage.output_tokens, 34);
+        assert_eq!(final_snap.usage.cache_read_tokens, 200);
+        assert_eq!(final_snap.usage.context_used_tokens, Some(1400));
+        assert_eq!(final_snap.usage.context_window_tokens, Some(1_000_000));
+        let turn = final_snap.turns.last().unwrap();
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Thinking { text, finished: true, .. } if text.contains("Checking command")
+        )));
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { name, output_text, .. } if name == "run_command" && output_text.contains("ok")
+        )));
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::AssistantText { markdown, .. } if markdown.contains("Agy DONE!")
+        )));
+
+        // 第二个 Agy 会话复用同一个 agy acp 进程（sessionId 前缀同 PID）
+        let s2 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.ensure_connected(&s2.id).await.unwrap();
+        let sid1 = mgr.snapshot(&s1.id).unwrap().cli_session_id.unwrap();
+        let sid2 = mgr.snapshot(&s2.id).unwrap().cli_session_id.unwrap();
+        let pid1 = sid1.split('-').nth(1).unwrap();
+        let pid2 = sid2.split('-').nth(1).unwrap();
+        assert_eq!(pid1, pid2, "两个 Agy 会话应共享同一个 agy acp 进程");
+
+        mgr.close_tab(&s1.id);
+        mgr.close_tab(&s2.id);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// P0-3 验收：慢握手（600ms）下发送首条消息，用户气泡在 100ms 内即可见，
+/// 状态为 Connecting，握手完成后转为 Working；若握手失败则回合标 Failed 且保留原文。
+#[test]
+fn optimistic_bubble_appears_before_slow_handshake_and_fails_cleanly() {
+    let dir = make_temp_dir("agent-p03-opt");
+    let slow_mock_js = r#"
+import readline from 'node:readline';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    setTimeout(() => {
+      send({ id: msg.id, result: { userAgent: 'slow-codex', pid: process.pid } });
+    }, 500);
+  } else if (msg.method === 'model/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'skills/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: 'thr-slow-1' } } });
+  } else if (msg.method === 'turn/start') {
+    send({ id: msg.id, result: { turn: { id: 'turn-slow-1', status: 'inProgress' } } });
+    send({ method: 'turn/started', params: { threadId: 'thr-slow-1', turn: { id: 'turn-slow-1' } } });
+    send({ method: 'item/agentMessage/delta', params: { threadId: 'thr-slow-1', itemId: 'm1', delta: 'slow-ok' } });
+    send({ method: 'turn/completed', params: { threadId: 'thr-slow-1', turn: { id: 'turn-slow-1', status: 'completed' } } });
+  }
+});
+"#;
+    let mock_bin = write_node_mock_bin(&dir, "slow-codex", slow_mock_js);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let managers = rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(mock_bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        let started = std::time::Instant::now();
+        mgr.send_submission(
+            &created.id,
+            ComposerSubmission {
+                text: "立即显示我的消息".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        );
+        let snap_immediate = mgr.snapshot(&created.id).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "同步推进乐观气泡应远小于 100ms"
+        );
+        assert_eq!(snap_immediate.status, AgentRunStatus::Connecting);
+        assert_eq!(snap_immediate.turns.len(), 1);
+        assert!(matches!(
+            &snap_immediate.turns[0].items[0],
+            TimelineItem::UserMessage { text, .. } if text == "立即显示我的消息"
+        ));
+
+        // 等待慢握手与回合完成
+        let mut completed = false;
+        for _ in 0..80 {
+            if let Some(st) = mgr.snapshot(&created.id)
+                && st.status == AgentRunStatus::Idle
+                && st.turns.last().is_some_and(|t| {
+                    t.items.iter().any(|it| {
+                        matches!(it, TimelineItem::AssistantText { markdown, .. } if markdown.contains("slow-ok"))
+                    })
+                })
+            {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(completed, "慢握手后应顺利完成同一乐观回合");
+
+        // 握手失败时：气泡原文保留，回合标记为 Failed，不会卡在 Connecting
+        let broken_mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(dir.join("definitely-missing-binary-xyz")),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let broken = broken_mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let err = broken_mgr
+            .send_submission_async(
+                &broken.id,
+                ComposerSubmission {
+                    text: "保留我以便重发".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                },
+            )
+            .await;
+        assert!(err.is_err());
+        let failed_snap = broken_mgr.snapshot(&broken.id).unwrap();
+        assert_eq!(failed_snap.turns.len(), 1);
+        assert_eq!(
+            failed_snap.turns[0].status,
+            mt_app_core::agent_session::TurnStatus::Failed
+        );
+        assert!(matches!(
+            &failed_snap.turns[0].items[0],
+            TimelineItem::UserMessage { text, .. } if text == "保留我以便重发"
+        ));
+        assert_ne!(failed_snap.status, AgentRunStatus::Connecting);
+        assert_ne!(failed_snap.status, AgentRunStatus::Working);
+        // B2：没发出去的回合记投递失败通知（画在气泡下），不是通用错误卡
+        assert!(failed_snap.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice {
+                notice_kind: mt_app_core::agent_session::NoticeKind::SendFailed,
+                ..
+            }
+        )));
+        // 「重试 / 编辑」先把这一回合拿掉、拿回原消息；序号不对或不是投递失败的回合不动
+        assert!(broken_mgr.discard_unsent_turn(&broken.id, 2).is_none());
+        let restored = broken_mgr.discard_unsent_turn(&broken.id, 1).expect("应拿回原消息");
+        assert_eq!(restored.text, "保留我以便重发");
+        assert!(broken_mgr.snapshot(&broken.id).unwrap().turns.is_empty());
+        assert!(broken_mgr.discard_unsent_turn(&broken.id, 1).is_none());
+
+        (mgr, broken_mgr)
+    });
+    // `shutdown_all` 从同步主线程调用（与生产 `on_app_quit` 口径一致）
+    let (mgr, broken_mgr) = managers;
+    mgr.shutdown_all();
+    broken_mgr.shutdown_all();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// P0-4 + §5.5 验收：
+/// 1. 重启恢复带有 InProgress 回合与 Running 工具的持久化库时，自动转为 Interrupted / Failed 并追加带 Continue 的通知；
+/// 2. 调用 `interrupt()` 立即进入 `Stopping` 态，停止期间新消息自动排队而不抢跑新回合。
+#[test]
+fn p0_4_restart_reconciles_interrupted_turn_and_stopping_queues_messages() {
+    use mt_app_core::agent_session::{
+        AgentTurn, DriverEvent, NoticeAction, NoticeKind, ToolCategory, ToolStatus, TurnStatus,
+    };
+    use mt_service::agent_session::AgentSessionDb;
+
+    let dir = make_temp_dir("agent-p04-restart");
+    let db_path = dir.join("agent_sessions.db");
+
+    // 1. 模拟上次崩溃/强退遗留的进行中回合与运行中工具
+    {
+        let db = AgentSessionDb::open_path(&db_path).unwrap();
+        let mut st = mt_app_core::agent_session::AgentThreadState::new(
+            mt_app_core::agent_session::AgentSessionId("sess-crash-1".into()),
+            "p1".into(),
+            AgentDriverKind::ClaudeStream,
+            dir.clone(),
+            None,
+            1000,
+        );
+        st.status = AgentRunStatus::Working;
+        st.turns.push(AgentTurn {
+            id: "t-unfinished".into(),
+            seq: 1,
+            status: TurnStatus::InProgress,
+            started_at_ms: 1000,
+            completed_at_ms: None,
+            items: vec![
+                TimelineItem::UserMessage {
+                    id: "u1".into(),
+                    text: "compile workspace".into(),
+                    attachments: vec![],
+                    reply_to: None,
+                },
+                TimelineItem::ToolCall {
+                    id: "tc1".into(),
+                    category: ToolCategory::Shell,
+                    name: "Bash".into(),
+                    summary: "cargo build".into(),
+                    input_json: "{}".into(),
+                    output_text: String::new(),
+                    file_diff: None,
+                    status: ToolStatus::Running,
+                    exit_code: None,
+                    duration_ms: None,
+                    started_at_ms: Some(1100),
+                    parent_tool_use_id: None,
+                    meta: Default::default(),
+                },
+            ],
+            turn_diff: None,
+            cost_usd: None,
+            cli_anchor: None,
+        });
+        db.save_thread(&st, true, 0).unwrap();
+    }
+
+    let mgr = AgentSessionManager::open(&dir, DriverBinaryConfig::default());
+    let sid = mt_app_core::agent_session::AgentSessionId("sess-crash-1".into());
+    let restored = mgr.snapshot(&sid).expect("restored session");
+    assert_eq!(restored.status, AgentRunStatus::Detached);
+    assert_eq!(restored.turns[0].status, TurnStatus::Interrupted);
+    assert!(matches!(
+        &restored.turns[0].items[1],
+        TimelineItem::ToolCall {
+            status: ToolStatus::Interrupted,
+            ..
+        }
+    ));
+    assert!(restored.turns[0].items.iter().any(|it| matches!(
+        it,
+        TimelineItem::SystemNotice {
+            notice_kind: NoticeKind::InterruptedOnRestart,
+            action: Some(NoticeAction::Continue),
+            ..
+        }
+    )));
+
+    // 2. 运行中触发 interrupt → 立刻进入 Stopping，期间发消息进队列
+    mgr.apply_driver_events_batch(
+        &sid,
+        vec![DriverEvent::TurnStarted {
+            turn_id: "t-2".into(),
+            user_submission: None,
+            now_ms: 2000,
+        }],
+    );
+    mgr.interrupt(&sid);
+    assert_eq!(mgr.snapshot(&sid).unwrap().status, AgentRunStatus::Stopping);
+    mgr.send_submission(
+        &sid,
+        ComposerSubmission {
+            text: "follow-up while stopping".into(),
+            attachments: vec![],
+            steer: false,
+            reply_to: None,
+        },
+    );
+    assert_eq!(mgr.snapshot(&sid).unwrap().queued_prompts.len(), 1);
+    mgr.shutdown_all();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// M4 验收：排队编辑 / 重排 / 清空 / 失败暂停与 Resume、以及草稿按会话落盘重启恢复。
+#[test]
+fn m4_queue_management_and_draft_persistence_roundtrip() {
+    use mt_app_core::agent_session::{
+        AgentErrorInfo, ComposerDraft, DraftInlineToken, DriverEvent, TurnOutcome,
+    };
+
+    let dir = make_temp_dir("agent-m4-queue-draft");
+    let mgr = AgentSessionManager::open(&dir, DriverBinaryConfig::default());
+
+    let s = mgr.create_session(CreateSessionRequest {
+        project_id: "p1".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: dir.clone(),
+        worktree_branch: None,
+        model: Some("claude-sonnet-4-5".into()),
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: true,
+    });
+    mgr.flush_persistence();
+
+    // 1. 模拟运行中连续入队 3 条消息，验证编辑与重排
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![DriverEvent::TurnStarted {
+            turn_id: "t-run".into(),
+            user_submission: Some(ComposerSubmission {
+                text: "turn 1".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            }),
+            now_ms: 1000,
+        }],
+    );
+    for msg in ["first", "second", "third"] {
+        mgr.send_submission(
+            &s.id,
+            ComposerSubmission {
+                text: msg.into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        );
+    }
+    let snap = mgr.snapshot(&s.id).unwrap();
+    assert_eq!(snap.queued_prompts.len(), 3);
+
+    // 按 id 编辑（编辑租约 + 比较后写入），按 id 重排
+    let ids: Vec<u64> = snap.queued_prompts.iter().map(|q| q.id).collect();
+    let QueuedEditStart::Held(before) = mgr.begin_edit_queued_prompt(&s.id, ids[1]) else {
+        panic!("second 还在队列里");
+    };
+    assert_eq!(before.text, "second");
+    let outcome = mgr.save_edit_queued_prompt(
+        &s.id,
+        ids[1],
+        &before,
+        ComposerSubmission {
+            text: "second-edited".into(),
+            attachments: vec![],
+            steer: false,
+            reply_to: None,
+        },
+    );
+    assert_eq!(outcome, QueuedEditOutcome::Saved);
+    mgr.reorder_queued_prompt(&s.id, ids[2], 0);
+    let snap = mgr.snapshot(&s.id).unwrap();
+    let texts: Vec<&str> = snap
+        .queued_prompts
+        .iter()
+        .map(|q| q.text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["third", "first", "second-edited"]);
+    // 拿着旧内容去保存（期间被别处改过）→ 拒写，交给视图退回输入框
+    let stale = mgr.save_edit_queued_prompt(
+        &s.id,
+        ids[1],
+        &before,
+        ComposerSubmission {
+            text: "lost race".into(),
+            ..ComposerSubmission::default()
+        },
+    );
+    assert_eq!(stale, QueuedEditOutcome::Changed);
+
+    // 编辑中的队首是屏障：回合正常收尾也不发它，也不越过它发后面的
+    let QueuedEditStart::Held(_) = mgr.begin_edit_queued_prompt(&s.id, ids[2]) else {
+        panic!("third 还在队列里");
+    };
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![DriverEvent::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+            error: None,
+            cost_usd: None,
+            now_ms: 1500,
+        }],
+    );
+    let snap = mgr.snapshot(&s.id).unwrap();
+    assert_eq!(snap.queued_prompts.len(), 3, "编辑中的那条不得被自动发出");
+    assert!(snap.queue_drain_blocked);
+    // 按 id 删除：id 不在（已发走 / 已删）时什么都不动，不会误删别的
+    mgr.remove_queued_prompt(&s.id, 9_999);
+    assert_eq!(mgr.snapshot(&s.id).unwrap().queued_prompts.len(), 3);
+    // 新一回合开跑后取消编辑：放开租约，但会话不空闲，不补发（等下次收尾）
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![DriverEvent::TurnStarted {
+            turn_id: "t-run-2".into(),
+            user_submission: None,
+            now_ms: 1600,
+        }],
+    );
+    mgr.cancel_edit_queued_prompt(&s.id, ids[2]);
+    assert!(mgr.snapshot(&s.id).unwrap().queue_edit_hold.is_none());
+
+    // 2. 回合失败 → 队列自动暂停，不会自动弹出发送
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![DriverEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed,
+            error: Some(AgentErrorInfo {
+                code: "err".into(),
+                message: "boom".into(),
+                auth_required: false,
+            }),
+            cost_usd: None,
+            now_ms: 2000,
+        }],
+    );
+    let snap = mgr.snapshot(&s.id).unwrap();
+    assert!(
+        snap.queue_paused,
+        "回合失败后存在排队消息应自动进入 queue_paused"
+    );
+    assert_eq!(snap.queued_prompts.len(), 3);
+
+    mgr.clear_queued_prompts(&s.id);
+    let snap = mgr.snapshot(&s.id).unwrap();
+    assert!(snap.queued_prompts.is_empty());
+    assert!(!snap.queue_paused);
+
+    // 3. 草稿保存 → 重启恢复（含 InlineToken）
+    let draft = ComposerDraft {
+        text: "请检查 @src/main.rs".into(),
+        tokens: vec![DraftInlineToken {
+            start: 10,
+            end: 22,
+            id: "file:src/main.rs".into(),
+            text: "@src/main.rs".into(),
+            label: "@src/main.rs".into(),
+        }],
+        attachments: vec![],
+        reply_quote: Some("上一条要点".into()),
+        // 回复对象与原消息定位键一并落盘（orca R2#25）
+        reply_author: Some("assistant".into()),
+        reply_message_id: Some("1-a1".into()),
+        updated_at_ms: 3000,
+    };
+    mgr.save_draft(&s.id, draft.clone());
+    mgr.flush_persistence();
+    assert_eq!(mgr.load_draft(&s.id), Some(draft.clone()));
+
+    let sid = s.id.clone();
+    mgr.shutdown_all();
+
+    // 重新打开同一数据目录，验证草稿持久化落盘并恢复
+    let mgr2 = AgentSessionManager::open(&dir, DriverBinaryConfig::default());
+    assert_eq!(mgr2.load_draft(&sid), Some(draft));
+    mgr2.clear_draft(&sid);
+    mgr2.flush_persistence();
+    assert_eq!(mgr2.load_draft(&sid), None);
+    mgr2.shutdown_all();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// M5 + P0-6 验收：
+/// 1. 「回到此处（rewind_to_turn）」截断目标回合及之后历史并回填原文；
+/// 2. 勾选同时回滚工作区文件时，若同目录存在其他活跃会话则拒绝回滚；
+/// 3. 无并发活跃会话时安全回滚（不破暂存区、不删用户新建文件、只恢复编辑类工具触及文件）；
+/// 4. 重启后长会话按首屏预算分页加载，`load_older_turns` 补齐更早回合。
+#[test]
+fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
+    use mt_app_core::agent_session::{
+        DriverEvent, InlineFileDiff, ToolStatus, TurnDiffRef, TurnOutcome,
+    };
+
+    let data_dir = make_temp_dir("agent-m5-data");
+    let repo_dir = make_temp_dir("agent-m5-repo");
+
+    // 初始化真实 Git 仓库（通过系统 git，无需给 mt-service 增加 git2 依赖）
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "test"]);
+    run_git(&["config", "user.email", "t@t.local"]);
+    fs::write(repo_dir.join("app.rs"), "fn v1() {}\n").unwrap();
+    fs::write(repo_dir.join("README.md"), "readme\n").unwrap();
+    run_git(&["add", "app.rs", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let mgr = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let s1 = mgr.create_session(CreateSessionRequest {
+        project_id: "p1".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: repo_dir.clone(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: false,
+    });
+    let s2 = mgr.create_session(CreateSessionRequest {
+        project_id: "p1".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: repo_dir.clone(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: true,
+    });
+
+    // 回合 1（保持），回合 2（AI 改了 app.rs，用户同期建了 keep_me.txt）
+    mgr.apply_driver_events_batch(
+        &s1.id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "第一轮问题".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 1000,
+            },
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        ],
+    );
+
+    let ns = mgr.checkpoint_namespace().clone();
+    let before_cp = mt_project::git::create_checkpoint_snapshot(
+        &repo_dir,
+        &ns,
+        s1.id.as_str(),
+        2,
+        mt_project::git::CheckpointPhase::Before,
+    )
+    .unwrap();
+    fs::write(repo_dir.join("app.rs"), "fn v2_by_ai() {}\n").unwrap();
+    fs::write(repo_dir.join("keep_me.txt"), "user scratch\n").unwrap();
+    let after_cp = mt_project::git::create_checkpoint_snapshot(
+        &repo_dir,
+        &ns,
+        s1.id.as_str(),
+        2,
+        mt_project::git::CheckpointPhase::After,
+    )
+    .unwrap();
+    // 回合结束之后用户又手改了一个回合里没动过的已跟踪文件：回滚不能把它还原
+    fs::write(repo_dir.join("README.md"), "later edit by user\n").unwrap();
+
+    mgr.apply_driver_events_batch(
+        &s1.id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: "t2".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "把 app.rs 改成 v2".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 3000,
+            },
+            DriverEvent::ToolStarted {
+                item_id: "edit-1".into(),
+                name: "Edit".into(),
+                summary: "app.rs".into(),
+                input_json: "{}".into(),
+                file_diff: Some(InlineFileDiff {
+                    file_path: "app.rs".into(),
+                    ..Default::default()
+                }),
+                started_at_ms: Some(3100),
+                parent_tool_use_id: None,
+            },
+            DriverEvent::ToolCompleted {
+                item_id: "edit-1".into(),
+                output_text: None,
+                file_diff: Some(InlineFileDiff {
+                    file_path: "app.rs".into(),
+                    ..Default::default()
+                }),
+                status: ToolStatus::Completed,
+                exit_code: Some(0),
+                duration_ms: Some(50),
+            },
+            DriverEvent::TurnDiffUpdated {
+                diff: TurnDiffRef::GitCheckpoint {
+                    before_ref: before_cp.ref_name.clone(),
+                    after_ref: Some(after_cp.ref_name.clone()),
+                    before_tree: before_cp.tree_oid,
+                    after_tree: Some(after_cp.tree_oid),
+                    skipped_large_files: before_cp.skipped_large_files,
+                },
+            },
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 4000,
+            },
+        ],
+    );
+
+    // 1. 同目录存在活跃中的 s2 → 带文件回滚的 rewind_to_turn 必须拒绝
+    mgr.apply_driver_events_batch(
+        &s2.id,
+        vec![DriverEvent::TurnStarted {
+            turn_id: "s2-busy".into(),
+            user_submission: None,
+            now_ms: 4500,
+        }],
+    );
+    let err = mgr.rewind_to_turn(&s1.id, 2, true);
+    assert!(err.is_err(), "同目录有其他活跃会话时应拒绝回滚工作区文件");
+
+    // 2. s2 结束后再次 rewind_to_turn(seq=2, restore_files=true) → 成功截断 + 回填原文 + 安全恢复 app.rs，keep_me.txt 保留
+    mgr.apply_driver_events_batch(
+        &s2.id,
+        vec![DriverEvent::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+            error: None,
+            cost_usd: None,
+            now_ms: 4600,
+        }],
+    );
+    let res = mgr.rewind_to_turn(&s1.id, 2, true).unwrap();
+    assert_eq!(res.restored_text, "把 app.rs 改成 v2");
+    let after_rewind = mgr.snapshot(&s1.id).unwrap();
+    assert_eq!(after_rewind.turns.len(), 1);
+    // 保留下来的回合 1 没有 Claude 截断锚点（本测没跑真驱动）：只能开新上下文，且须告知 UI
+    assert!(res.context_reset);
+    assert_eq!(after_rewind.pending_rewind, Some(PendingRewind::Fresh));
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("README.md")).unwrap(),
+        "later edit by user\n",
+        "回滚范围外（回合结束后才手改）的文件不能被还原"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("app.rs")).unwrap().trim(),
+        "fn v1() {}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("keep_me.txt"))
+            .unwrap()
+            .trim(),
+        "user scratch"
+    );
+
+    // 3. 写入 90 个历史回合落盘，重启管理器验证首屏分页加载 + load_older_turns 翻页补齐
+    for i in 2..=90u64 {
+        mgr.apply_driver_events_batch(
+            &s1.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: format!("tp-{i}"),
+                    user_submission: Some(ComposerSubmission {
+                        text: format!("q {i}"),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: (i as i64) * 1000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: format!("ap-{i}"),
+                    delta: format!("answer {i}"),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: (i as i64) * 1000 + 200,
+                },
+            ],
+        );
+    }
+    let sid = s1.id.clone();
+    mgr.flush_persistence();
+    mgr.shutdown_all();
+
+    let mgr2 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let initial = mgr2.snapshot(&sid).unwrap();
+    // 「回到此处」的续接意图随会话落盘：重启后仍在，下次连接不会接回旧会话
+    assert_eq!(initial.pending_rewind, Some(PendingRewind::Fresh));
+    assert!(
+        initial.has_older_turns,
+        "90 回合首屏 300 行预算应只载入尾部并标 has_older_turns"
+    );
+    assert!(initial.turns.len() < 90);
+    assert_eq!(initial.turns.last().unwrap().seq, 90);
+
+    while mgr2.snapshot(&sid).unwrap().has_older_turns {
+        mgr2.load_older_turns(&sid, 200).unwrap();
+    }
+    let full = mgr2.snapshot(&sid).unwrap();
+    assert_eq!(full.turns.len(), 90);
+    assert_eq!(full.turns.first().unwrap().seq, 1);
+    assert_eq!(full.turns.last().unwrap().seq, 90);
+    mgr2.shutdown_all();
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&repo_dir);
+}
+
+/// 长会话（库里有没载入内存的更早历史）的两条整段改写路径都不能删掉更早的历史：
+/// 1. 运行中关应用 → 重启收尾中断回合（`reconcile_interrupted_on_load` 后整段写回已载入的尾部）；
+/// 2. 「回到此处」截断到已载入的第一个回合（内存里一个回合都不剩，需从库里补载截断点前的一页，
+///    下一回合也不能从 seq 1 重新编号）。
+#[test]
+fn paged_history_survives_restart_repair_and_rewind_into_unloaded_range() {
+    use mt_app_core::agent_session::{DriverEvent, TurnOutcome, TurnStatus};
+
+    let data_dir = make_temp_dir("agent-paged-data");
+    let cwd = make_temp_dir("agent-paged-cwd");
+    let total = 90u64;
+
+    let push_turn = |mgr: &std::sync::Arc<AgentSessionManager>,
+                     sid: &mt_app_core::agent_session::AgentSessionId,
+                     i: u64,
+                     complete: bool| {
+        let mut events = vec![
+            DriverEvent::TurnStarted {
+                turn_id: format!("t-{i}"),
+                user_submission: Some(ComposerSubmission {
+                    text: format!("q {i}"),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: (i as i64) * 1000,
+            },
+            DriverEvent::TextDelta {
+                item_id: format!("a-{i}"),
+                delta: format!("answer {i}"),
+            },
+        ];
+        if complete {
+            events.push(DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: (i as i64) * 1000 + 200,
+            });
+        }
+        mgr.apply_driver_events_batch(sid, events);
+    };
+    let load_all = |mgr: &std::sync::Arc<AgentSessionManager>,
+                    sid: &mt_app_core::agent_session::AgentSessionId| {
+        while mgr.snapshot(sid).unwrap().has_older_turns {
+            mgr.load_older_turns(sid, 200).unwrap();
+        }
+        mgr.snapshot(sid).unwrap()
+    };
+
+    let mgr = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let s = mgr.create_session(CreateSessionRequest {
+        project_id: "p-paged".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: cwd.clone(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: false,
+    });
+    let sid = s.id.clone();
+    for i in 1..total {
+        push_turn(&mgr, &sid, i, true);
+    }
+    // 最后一轮还在跑时「关应用」
+    push_turn(&mgr, &sid, total, false);
+    mgr.flush_persistence();
+    mgr.shutdown_all();
+
+    // 1. 重启：只载入尾部一页，收尾中断回合并整段写回已载入的部分
+    let mgr2 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let paged = mgr2.snapshot(&sid).unwrap();
+    assert!(paged.has_older_turns);
+    assert_eq!(paged.turns.last().unwrap().status, TurnStatus::Interrupted);
+    mgr2.flush_persistence();
+    mgr2.shutdown_all();
+
+    let mgr3 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let full = load_all(&mgr3, &sid);
+    assert_eq!(
+        full.turns.len() as u64,
+        total,
+        "重启收尾不能删掉没载入的更早历史"
+    );
+    assert_eq!(full.turns.first().unwrap().seq, 1);
+    assert_eq!(full.turns.last().unwrap().status, TurnStatus::Interrupted);
+    mgr3.shutdown_all();
+
+    // 2. 重启后在分页状态下「回到此处」到已载入的第一个回合
+    let mgr4 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let paged = mgr4.snapshot(&sid).unwrap();
+    assert!(paged.has_older_turns);
+    let cut = paged.turns.first().unwrap().seq;
+    assert!(cut > 1);
+    let res = mgr4.rewind_to_turn(&sid, cut, false).unwrap();
+    assert_eq!(res.restored_text, format!("q {cut}"));
+    let after = mgr4.snapshot(&sid).unwrap();
+    assert!(!after.turns.is_empty(), "截断后应从库里补载截断点前的一页");
+    assert_eq!(after.turns.last().unwrap().seq, cut - 1);
+    // 下一回合接着编号，而不是从 1 开始覆盖库里的旧回合
+    push_turn(&mgr4, &sid, cut, true);
+    assert_eq!(mgr4.snapshot(&sid).unwrap().turns.last().unwrap().seq, cut);
+    mgr4.flush_persistence();
+    mgr4.shutdown_all();
+
+    let mgr5 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let full = load_all(&mgr5, &sid);
+    assert_eq!(full.turns.len() as u64, cut, "截断只删截断点及之后的回合");
+    assert_eq!(full.turns.first().unwrap().seq, 1);
+    assert_eq!(full.turns.first().unwrap().id, "t-1");
+    assert_eq!(full.turns.last().unwrap().id, format!("t-{cut}"));
+    mgr5.shutdown_all();
+
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
+/// 回合里只有 Bash 之类的非编辑工具（没有编辑类触及路径）：回滚范围退而取该回合前后快照的差异，
+/// 用户在回合结束之后才手改 / 手建的文件不受影响（此前会按整个工作区差异强制 checkout）。
+#[test]
+fn rewind_with_bash_only_turn_spares_files_changed_after_the_turn() {
+    use mt_app_core::agent_session::{DriverEvent, ToolStatus, TurnOutcome};
+    use mt_project::git::CheckpointPhase;
+
+    let data_dir = make_temp_dir("agent-bash-data");
+    let repo_dir = make_temp_dir("agent-bash-repo");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "test"]);
+    run_git(&["config", "user.email", "t@t.local"]);
+    fs::write(repo_dir.join("build.cfg"), "opt=1\n").unwrap();
+    fs::write(repo_dir.join("notes.md"), "notes\n").unwrap();
+    run_git(&["add", "build.cfg", "notes.md"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let mgr = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
+    let s = mgr.create_session(CreateSessionRequest {
+        project_id: "p-bash".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: repo_dir.clone(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: false,
+    });
+    let ns = mgr.checkpoint_namespace().clone();
+    let before = mt_project::git::create_checkpoint_snapshot(
+        &repo_dir,
+        &ns,
+        s.id.as_str(),
+        1,
+        CheckpointPhase::Before,
+    )
+    .unwrap();
+    // 回合里：AI 跑脚本改了 build.cfg、生成了 out.log
+    fs::write(repo_dir.join("build.cfg"), "opt=2\n").unwrap();
+    fs::write(repo_dir.join("out.log"), "log\n").unwrap();
+    let after = mt_project::git::create_checkpoint_snapshot(
+        &repo_dir,
+        &ns,
+        s.id.as_str(),
+        1,
+        CheckpointPhase::After,
+    )
+    .unwrap();
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "跑一下构建脚本".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 1000,
+            },
+            DriverEvent::ToolStarted {
+                item_id: "bash-1".into(),
+                name: "Bash".into(),
+                summary: "./build.sh".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(1100),
+                parent_tool_use_id: None,
+            },
+            DriverEvent::ToolCompleted {
+                item_id: "bash-1".into(),
+                output_text: Some("ok".into()),
+                file_diff: None,
+                status: ToolStatus::Completed,
+                exit_code: Some(0),
+                duration_ms: Some(10),
+            },
+            DriverEvent::TurnDiffUpdated {
+                diff: TurnDiffRef::GitCheckpoint {
+                    before_ref: before.ref_name.clone(),
+                    after_ref: Some(after.ref_name.clone()),
+                    before_tree: before.tree_oid.clone(),
+                    after_tree: Some(after.tree_oid.clone()),
+                    skipped_large_files: vec![],
+                },
+            },
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        ],
+    );
+    // 回合结束后：用户手改 notes.md、手建 mine.txt
+    fs::write(repo_dir.join("notes.md"), "user edited later\n").unwrap();
+    fs::write(repo_dir.join("mine.txt"), "mine\n").unwrap();
+
+    let restored = mgr.rewind_turn(&s.id, 1).unwrap();
+    assert_eq!(restored, 2);
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("build.cfg"))
+            .unwrap()
+            .trim(),
+        "opt=1"
+    );
+    assert!(!repo_dir.join("out.log").exists());
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("notes.md")).unwrap(),
+        "user edited later\n"
+    );
+    assert!(repo_dir.join("mine.txt").exists());
+
+    mgr.shutdown_all();
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&repo_dir);
+}
+
+/// 「回到此处」协议验收用的 Claude mock：每条用户消息回一条主线 assistant（带 transcript uuid）、
+/// 一条子代理 assistant（不应被当成锚点）和 result；启动参数逐行记进 `argv.log`。
+const MOCK_CLAUDE_REWIND_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+fs.appendFileSync(path.join(here, 'argv.log'), JSON.stringify(argv) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const ri = argv.indexOf('--resume');
+const sid = argv.includes('--fork-session') ? 'claude-forked' : (ri >= 0 ? argv[ri + 1] : 'claude-orig');
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    n += 1;
+    send({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-opus-5-5', permissionMode: 'default' });
+    send({ type: 'assistant', uuid: `${sid}-asst-${n}`, message: { content: [{ type: 'text', text: `answer ${n}` }] } });
+    send({ type: 'assistant', uuid: `${sid}-sub-${n}`, parent_tool_use_id: 'toolu_sub', message: { content: [{ type: 'text', text: 'sub' }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// 「回到此处」与 Plan 沙箱验收用的 Codex mock：`turn/start` / `thread/fork` 的参数逐行记进 `calls.log`。
+const MOCK_CODEX_REWIND_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const log = (o) => fs.appendFileSync(path.join(here, 'calls.log'), JSON.stringify(o) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const threadSandbox = { type: 'workspaceWrite', networkAccess: true, writableRoots: [] };
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const ok = (result) => send({ id: msg.id, result });
+  switch (msg.method) {
+    case 'initialize': ok({ userAgent: 'mock-codex', pid: process.pid }); break;
+    case 'model/list': ok({ data: [] }); break;
+    case 'skills/list': ok({ data: [] }); break;
+    case 'thread/start':
+      ok({ thread: { id: 'thr-orig' }, model: 'm', approvalPolicy: 'untrusted', sandbox: threadSandbox });
+      break;
+    case 'thread/fork':
+      log({ method: 'thread/fork', params: msg.params });
+      ok({
+        thread: { id: 'thr-forked', turns: [{ id: msg.params.lastTurnId, status: 'completed', items: [] }] },
+        model: 'm', approvalPolicy: 'untrusted', sandbox: threadSandbox,
+      });
+      break;
+    case 'turn/start': {
+      log({ method: 'turn/start', params: msg.params });
+      n += 1;
+      const tid = msg.params.threadId;
+      const turn = `${tid}-turn-${n}`;
+      ok({ turn: { id: turn, status: 'inProgress' } });
+      send({ method: 'turn/started', params: { threadId: tid, turn: { id: turn } } });
+      // 文本里带 hold 的回合挂着不结束，等 turn/interrupt
+      if (JSON.stringify(msg.params.input).includes('hold')) break;
+      send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: `answer ${n}` } });
+      send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
+      break;
+    }
+    case 'thread/unsubscribe': log({ method: 'thread/unsubscribe', params: msg.params }); ok({}); break;
+    case 'turn/interrupt': {
+      log({ method: 'turn/interrupt', params: msg.params });
+      ok({});
+      const p = msg.params;
+      send({ method: 'turn/completed', params: { threadId: p.threadId, turn: { id: p.turnId, status: 'interrupted' } } });
+      break;
+    }
+    default: if (msg.id !== undefined && msg.method) ok({});
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+fn read_jsonl(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+async fn send_and_wait_idle(
+    mgr: &std::sync::Arc<AgentSessionManager>,
+    id: &mt_app_core::agent_session::AgentSessionId,
+    text: &str,
+    turns: usize,
+) {
+    mgr.send_submission_async(
+        id,
+        ComposerSubmission {
+            text: text.into(),
+            attachments: vec![],
+            steer: false,
+            reply_to: None,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = mgr.snapshot(id).unwrap();
+            if snap.status == AgentRunStatus::Idle
+                && snap.turns.len() == turns
+                && snap
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.completed_at_ms.is_some())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "等待回合「{text}」完成超时: {:?}",
+            mgr.snapshot(id).map(|s| (s.status, s.turns.len()))
+        )
+    });
+}
+
+/// Claude：每回合记下主线 assistant 的 transcript uuid 作为锚点（子代理的不算）；「回到此处」后
+/// 下次连接以 `--resume <原会话> --fork-session --resume-session-at <保留回合的锚点>` 启动，
+/// 拿到 fork 出的新会话 id 后续接意图清空。
+#[test]
+fn claude_rewind_forks_at_kept_turn_anchor() {
+    let dir = make_temp_dir("claude-rewind");
+    let bin = write_node_mock_bin(&dir, "mock-claude-rewind", MOCK_CLAUDE_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        send_and_wait_idle(&mgr, &s.id, "q2", 2).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("claude-orig"));
+        assert_eq!(
+            snap.turns[0].cli_anchor.as_deref(),
+            Some("claude-orig-asst-1")
+        );
+        assert_eq!(
+            snap.turns[1].cli_anchor.as_deref(),
+            Some("claude-orig-asst-2")
+        );
+
+        let res = mgr.rewind_to_turn(&s.id, 2, false).unwrap();
+        assert_eq!(res.restored_text, "q2");
+        assert!(!res.context_reset);
+        assert_eq!(
+            mgr.snapshot(&s.id).unwrap().pending_rewind,
+            Some(PendingRewind::Fork {
+                anchor: "claude-orig-asst-1".into(),
+                source_cli_session_id: None,
+            })
+        );
+
+        send_and_wait_idle(&mgr, &s.id, "q2 again", 2).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        let last: Vec<String> = serde_json::from_value(argv.last().unwrap().clone()).unwrap();
+        let pos = |flag: &str| last.iter().position(|a| a == flag);
+        let resume = pos("--resume").expect("应以 --resume 启动");
+        assert_eq!(last[resume + 1], "claude-orig");
+        assert!(pos("--fork-session").is_some());
+        let at = pos("--resume-session-at").expect("应带 --resume-session-at");
+        assert_eq!(last[at + 1], "claude-orig-asst-1");
+
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("claude-forked"));
+        assert_eq!(
+            snap.pending_rewind, None,
+            "拿到 fork 出的新会话 id 后续接意图应清空"
+        );
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 权限启动参数验收用的 Claude mock（照真 CLI 的口径）：没带 `--dangerously-skip-permissions`
+/// 启动的进程拒绝 `set_permission_mode bypassPermissions`；用户消息 `EXIT` 让进程直接退出
+/// （模拟进程重启）。启动参数逐行记进 `argv.log`，收到的权限切换记进 `modes.log`。
+const MOCK_CLAUDE_PERMS_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+fs.appendFileSync(path.join(here, 'argv.log'), JSON.stringify(argv) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const flagged = argv.includes('--dangerously-skip-permissions');
+const pi = argv.indexOf('--permission-mode');
+let mode = flagged ? 'bypassPermissions' : (pi >= 0 ? argv[pi + 1] : 'default');
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request?.subtype;
+    if (sub === 'set_permission_mode') {
+      const want = msg.request.mode;
+      fs.appendFileSync(path.join(here, 'modes.log'), JSON.stringify(want) + '\n');
+      if (want === 'bypassPermissions' && !flagged) {
+        send({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id,
+          error: 'Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions' } });
+        return;
+      }
+      mode = want;
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode } } });
+      return;
+    }
+    const response = sub === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: mode }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    const text = JSON.stringify(msg.message?.content ?? '');
+    if (text.includes('EXIT')) process.exit(0);
+    n += 1;
+    send({ type: 'system', subtype: 'init', session_id: 'claude-perms', model: 'claude-opus-5-5', permissionMode: mode });
+    send({ type: 'assistant', uuid: `perms-asst-${n}`, message: { content: [{ type: 'text', text: `answer ${n}` }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// 安全口径（B4 E2E 第 11 项，照 orca）：非完全访问档启动不带任何跳过权限的参数；中途切完全访问时
+/// 进程拒绝 bypass → 按「请求审批 → 代我审批」退、出一条警告，下次拉起进程时以
+/// `--dangerously-skip-permissions` 启动（不带 `--permission-mode`）。
+#[test]
+fn claude_full_access_flag_only_on_full_access_launch_and_midway_falls_back() {
+    let dir = make_temp_dir("claude-perms");
+    let bin = write_node_mock_bin(&dir, "mock-claude-perms", MOCK_CLAUDE_PERMS_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        let first: Vec<String> = serde_json::from_value(argv[0].clone()).unwrap();
+        assert!(
+            first.iter().all(|a| !a.contains("dangerously")),
+            "请求审批档启动不开跳过权限的口子：{first:?}"
+        );
+        let pm = first.iter().position(|a| a == "--permission-mode").expect("带 --permission-mode");
+        assert_eq!(first[pm + 1], "manual");
+
+        // 中途切完全访问：bypass 被拒 → 依次写 manual、auto，停在 auto，并出警告
+        mgr.set_permission_mode(&s.id, PermissionMode::FullAccess);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mgr.snapshot(&s.id).unwrap().permission_mode == PermissionMode::Auto {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("退到代我审批");
+        let modes: Vec<String> = read_jsonl(&dir.join("modes.log"))
+            .into_iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(modes, ["manual", "auto"], "进程不是完全访问启动的，不去碰 bypass");
+        use mt_app_core::agent_session::NoticeLevel;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert!(
+            snap.turns.iter().flat_map(|t| t.items.iter()).any(|it| matches!(
+                it,
+                TimelineItem::SystemNotice { level: NoticeLevel::Warning, text, .. } if text.contains("Claude")
+            )),
+            "说明没切进完全访问、眼下按哪档跑"
+        );
+
+        // 进程退出后再发消息：以完全访问拉起
+        let _ = mgr
+            .send_submission_async(
+                &s.id,
+                ComposerSubmission {
+                    text: "EXIT".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                },
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status != AgentRunStatus::Working && snap.status != AgentRunStatus::Connecting {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("进程退出后回合收尾");
+        let turns = mgr.snapshot(&s.id).unwrap().turns.len();
+        send_and_wait_idle(&mgr, &s.id, "q3", turns + 1).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        assert_eq!(argv.len(), 2, "进程重新拉起过一次");
+        let second: Vec<String> = serde_json::from_value(argv[1].clone()).unwrap();
+        assert!(second.iter().any(|a| a == "--dangerously-skip-permissions"), "{second:?}");
+        assert!(
+            !second.iter().any(|a| a == "--permission-mode" || a == "--allow-dangerously-skip-permissions"),
+            "完全访问启动只带 --dangerously-skip-permissions：{second:?}"
+        );
+        assert_eq!(mgr.snapshot(&s.id).unwrap().permission_mode, PermissionMode::FullAccess);
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 「Fork from this response」验收用的 Claude mock：同 [`MOCK_CLAUDE_REWIND_JS`]，另把每条用户消息记进
+/// `user.log`；正文含 `noanchor` 的回合不带 uuid（拿不到锚点 → portable 分叉）。
+const MOCK_CLAUDE_FORK_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const argv = process.argv.slice(2);
+fs.appendFileSync(path.join(here, 'argv.log'), JSON.stringify(argv) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const ri = argv.indexOf('--resume');
+const sid = argv.includes('--fork-session') ? 'claude-forked' : (ri >= 0 ? argv[ri + 1] : 'claude-orig');
+let n = 0;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    n += 1;
+    const body = JSON.stringify(msg.message);
+    fs.appendFileSync(path.join(here, 'user.log'), JSON.stringify(body) + '\n');
+    send({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-opus-5-5', permissionMode: 'default' });
+    const asst = { type: 'assistant', message: { content: [{ type: 'text', text: `answer ${n}` }] } };
+    if (!body.includes('noanchor')) asst.uuid = `${sid}-asst-${n}`;
+    send(asst);
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// Fork：有锚点的回合走 Claude 自己的副本（新会话首次连接 `--resume <源> --fork-session
+/// --resume-session-at <锚点>`，源会话不动）；拿不到锚点的回合退回 portable（开新上下文，第一条消息
+/// 带上继承的历史，交出去后清标记）。
+#[test]
+fn claude_fork_copies_through_the_turn_native_or_portable() {
+    let dir = make_temp_dir("claude-fork");
+    let bin = write_node_mock_bin(&dir, "mock-claude-fork", MOCK_CLAUDE_FORK_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        send_and_wait_idle(&mgr, &s.id, "q2 noanchor", 2).await;
+
+        // native：从第 1 回合分叉
+        let native = mgr.fork_session(&s.id, 1).unwrap();
+        assert_eq!(native.turns.len(), 1);
+        assert_eq!(native.cli_session_id, None);
+        assert_eq!(
+            native.pending_rewind,
+            Some(PendingRewind::Fork {
+                anchor: "claude-orig-asst-1".into(),
+                source_cli_session_id: Some("claude-orig".into()),
+            })
+        );
+        let origin = native.forked_from.clone().expect("记着分叉来源");
+        assert_eq!(origin.source_id, s.id.as_str());
+        assert_eq!(origin.through_seq, 1);
+        assert!(!origin.portable && !origin.owes_history);
+        assert_eq!(mgr.snapshot(&s.id).unwrap().turns.len(), 2, "源会话不动");
+
+        send_and_wait_idle(&mgr, &native.id, "f1", 2).await;
+        let argv = read_jsonl(&dir.join("argv.log"));
+        let last: Vec<String> = serde_json::from_value(argv.last().unwrap().clone()).unwrap();
+        let pos = |flag: &str| last.iter().position(|a| a == flag);
+        assert_eq!(last[pos("--resume").expect("--resume") + 1], "claude-orig");
+        assert!(pos("--fork-session").is_some());
+        assert_eq!(
+            last[pos("--resume-session-at").expect("--resume-session-at") + 1],
+            "claude-orig-asst-1"
+        );
+        let snap = mgr.snapshot(&native.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("claude-forked"));
+        assert_eq!(snap.pending_rewind, None);
+        let users = read_jsonl(&dir.join("user.log"));
+        let last_user = users.last().unwrap().as_str().unwrap().to_string();
+        assert!(last_user.contains("f1") && !last_user.contains("saved chat history"));
+
+        // portable：第 2 回合没有锚点
+        let portable = mgr.fork_session(&s.id, 2).unwrap();
+        assert_eq!(portable.turns.len(), 2);
+        assert_eq!(portable.pending_rewind, None);
+        let origin = portable.forked_from.clone().unwrap();
+        assert!(origin.portable && origin.owes_history);
+        send_and_wait_idle(&mgr, &portable.id, "f2", 3).await;
+        let users = read_jsonl(&dir.join("user.log"));
+        let last_user = users.last().unwrap().as_str().unwrap().to_string();
+        assert!(last_user.contains("The saved chat history below provides context"));
+        assert!(last_user.contains("q1") && last_user.contains("f2"));
+        let snap = mgr.snapshot(&portable.id).unwrap();
+        assert!(
+            !snap.forked_from.clone().unwrap().owes_history,
+            "交出去后清标记"
+        );
+        // 气泡只显示用户原文
+        let shown = snap.turns[2]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(shown, "f2");
+        mgr.close_tab(&s.id);
+        mgr.close_tab(&native.id);
+        mgr.close_tab(&portable.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Codex：sandbox 逐回合下发（中途切 Plan 即只读，其余模式沿用线程自己的写入策略）；
+/// 「回到此处」后下次连接走 `thread/fork` + `lastTurnId = 保留回合的 id`。
+#[test]
+fn codex_plan_sandbox_per_turn_and_rewind_forks_at_last_kept_turn() {
+    let dir = make_temp_dir("codex-rewind");
+    let bin = write_node_mock_bin(&dir, "mock-codex-rewind", MOCK_CODEX_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        mgr.set_permission_mode(&s.id, PermissionMode::Plan);
+        send_and_wait_idle(&mgr, &s.id, "q2", 2).await;
+
+        let calls = read_jsonl(&dir.join("calls.log"));
+        let starts: Vec<_> = calls.iter().filter(|c| c["method"] == "turn/start").collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(
+            starts[0]["params"]["sandboxPolicy"],
+            serde_json::json!({ "type": "workspaceWrite", "networkAccess": true, "writableRoots": [] }),
+            "写入模式沿用线程自己的 sandbox 策略（保住用户配置的网络权限）"
+        );
+        assert_eq!(
+            starts[1]["params"]["sandboxPolicy"],
+            serde_json::json!({ "type": "readOnly" }),
+            "会话中途切到 Plan，下一回合必须只读"
+        );
+
+        let first_turn_id = mgr.snapshot(&s.id).unwrap().turns[0].id.clone();
+        assert_eq!(first_turn_id, "thr-orig-turn-1");
+        let res = mgr.rewind_to_turn(&s.id, 2, false).unwrap();
+        assert!(!res.context_reset);
+
+        send_and_wait_idle(&mgr, &s.id, "q2 again", 2).await;
+        let calls = read_jsonl(&dir.join("calls.log"));
+        let fork = calls
+            .iter()
+            .find(|c| c["method"] == "thread/fork")
+            .expect("回到此处后应 fork 出新线程");
+        assert_eq!(fork["params"]["threadId"], "thr-orig");
+        assert_eq!(fork["params"]["lastTurnId"], first_turn_id);
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.cli_session_id.as_deref(), Some("thr-forked"));
+        assert_eq!(snap.pending_rewind, None);
+        // fork 回推的（有损）历史与本地保留的回合等长：保留本地富信息，不整段顶替
+        assert_eq!(snap.turns[0].id, first_turn_id);
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 关闭仍在运行的页签：先 `turn/interrupt` 中断回合，再退订线程。共享进程里只退订不中断的话，
+/// 回合会在后台继续跑、继续改文件。
+#[test]
+fn closing_a_running_codex_tab_interrupts_the_turn_first() {
+    let dir = make_temp_dir("codex-close");
+    let bin = write_node_mock_bin(&dir, "mock-codex-close", MOCK_CODEX_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "hold on, long task".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.status, AgentRunStatus::Working);
+        let turn_id = snap.turns.last().unwrap().id.clone();
+
+        mgr.close_tab(&s.id);
+        let calls = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let calls = read_jsonl(&dir.join("calls.log"));
+                if calls.iter().any(|c| c["method"] == "thread/unsubscribe") {
+                    return calls;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("关闭页签后应退订线程");
+        let idx = |m: &str| calls.iter().position(|c| c["method"] == m);
+        let interrupt = idx("turn/interrupt").expect("关闭运行中的页签必须先中断回合");
+        assert!(interrupt < idx("thread/unsubscribe").unwrap());
+        assert_eq!(calls[interrupt]["params"]["turnId"], turn_id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 带理由拒绝验收用的 Codex mock：文本里带 `approve-me` 的回合先发命令审批，收到决定后
+/// 按决定收尾；审批回包与每次 `turn/start` 的参数逐行记进 `calls.log`。
+const MOCK_CODEX_DECLINE_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const log = (o) => fs.appendFileSync(path.join(here, 'calls.log'), JSON.stringify(o) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let n = 0;
+let pending = null;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const ok = (result) => send({ id: msg.id, result });
+  if (msg.id === 'srv-decline-1' && msg.result) {
+    log({ method: 'approval/response', result: msg.result });
+    const { tid, turn } = pending;
+    const declined = msg.result.decision === 'decline';
+    send({ method: 'serverRequest/resolved', params: { threadId: tid, requestId: 'srv-decline-1' } });
+    send({ method: 'item/completed', params: { threadId: tid, item: { id: 'cmd-rm', type: 'commandExecution', status: declined ? 'declined' : 'completed', aggregatedOutput: '' } } });
+    send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: 'skipped' } });
+    send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
+    return;
+  }
+  switch (msg.method) {
+    case 'initialize': ok({ userAgent: 'mock-codex', pid: process.pid }); break;
+    case 'model/list': ok({ data: [] }); break;
+    case 'skills/list': ok({ data: [] }); break;
+    case 'thread/start':
+      ok({ thread: { id: 'thr-decline' }, model: 'm', approvalPolicy: 'untrusted', sandbox: { type: 'workspaceWrite' } });
+      break;
+    case 'turn/start': {
+      log({ method: 'turn/start', params: msg.params });
+      n += 1;
+      const tid = msg.params.threadId;
+      const turn = `${tid}-turn-${n}`;
+      ok({ turn: { id: turn, status: 'inProgress' } });
+      send({ method: 'turn/started', params: { threadId: tid, turn: { id: turn } } });
+      if (JSON.stringify(msg.params.input).includes('approve-me')) {
+        pending = { tid, turn };
+        send({ method: 'item/started', params: { threadId: tid, item: { id: 'cmd-rm', type: 'commandExecution', command: 'rm -rf build' } } });
+        send({ id: 'srv-decline-1', method: 'item/commandExecution/requestApproval', params: { threadId: tid, turnId: turn, itemId: 'cmd-rm', command: 'rm -rf build' } });
+        break;
+      }
+      send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: `answer ${n}` } });
+      send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
+      break;
+    }
+    default: if (msg.id !== undefined && msg.method) ok({});
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// R4#5：Codex 的 `decline` 带不了话。带理由拒绝 = 先回 `decline`，再把理由作为下一条用户消息发出
+/// （回合还在跑就排队，收尾后发）；没写理由的拒绝不额外发消息。
+#[test]
+fn codex_decline_with_reason_sends_the_reason_as_the_next_message() {
+    let dir = make_temp_dir("codex-decline");
+    let bin = write_node_mock_bin(&dir, "mock-codex-decline", MOCK_CODEX_DECLINE_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "approve-me: clean the build".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let req_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(PendingInteraction::ToolApproval { request_id, .. }) = mgr
+                    .snapshot(&s.id)
+                    .and_then(|st| st.pending_interactions.first().cloned())
+                {
+                    return request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("应收到命令审批");
+
+        let reason = "不要删 build，用 cargo clean";
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: req_id,
+                decision: ApprovalDecision::Deny {
+                    reason: Some(format!("  {reason}  ")),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status == AgentRunStatus::Idle
+                    && snap.turns.len() == 2
+                    && snap.turns[1].completed_at_ms.is_some()
+                    && snap.queued_prompts.is_empty()
+                {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "理由应作为第二回合发出: {:?}",
+                mgr.snapshot(&s.id)
+                    .map(|s| (s.status, s.turns.len(), s.queued_prompts.len()))
+            )
+        });
+
+        // 协议层：先回 decline（不带理由），理由走第二次 turn/start
+        let calls = read_jsonl(&dir.join("calls.log"));
+        let methods: Vec<&str> = calls.iter().filter_map(|c| c["method"].as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["turn/start", "approval/response", "turn/start"]
+        );
+        assert_eq!(calls[1]["result"]["decision"], "decline");
+        assert!(
+            calls[2]["params"]["input"].to_string().contains(reason),
+            "第二回合的输入应是拒绝理由: {}",
+            calls[2]["params"]["input"]
+        );
+        // 时间线：第一回合里命令记「被拒」，第二回合是一条以理由为正文的用户消息
+        assert!(snap.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { id, status: ToolStatus::Denied, .. } if id == "cmd-rm"
+        )));
+        assert!(matches!(
+            snap.turns[1].items.first(),
+            Some(TimelineItem::UserMessage { text, .. }) if text == reason
+        ));
+
+        // 没写理由的拒绝：只回 decline，不额外发消息
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "approve-me again".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let req_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(PendingInteraction::ToolApproval { request_id, .. }) = mgr
+                    .snapshot(&s.id)
+                    .and_then(|st| st.pending_interactions.first().cloned())
+                {
+                    return request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("应收到第二次命令审批");
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: req_id,
+                decision: ApprovalDecision::Deny { reason: None },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status == AgentRunStatus::Idle && snap.turns.len() == 3 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("第三回合应收尾");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.turns.len(), 3, "没写理由不应多发一回合");
+        assert!(snap.queued_prompts.is_empty());
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 子代理流式输出与主线交错验收用的 Claude mock：主线派出 Task，子代理的流式正文 / 整块思考
+/// 与主线下一条消息的流式正文交错到达，两边的块序号都从 0 数。
+const MOCK_CLAUDE_SUBAGENT_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const main = (event) => send({ type: 'stream_event', parent_tool_use_id: null, event });
+const sub = (event) => send({ type: 'stream_event', parent_tool_use_id: 'toolu_task', event });
+const startText = (index) => ({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+const delta = (index, text) => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } });
+const stop = (index) => ({ type: 'content_block_stop', index });
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'claude-sub-sess', model: 'claude-opus-5-5', permissionMode: 'default' });
+    // 主线第 1 条消息：派出 Task
+    main({ type: 'message_start' });
+    main({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_task', name: 'Task' } });
+    main(stop(0));
+    send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_task', name: 'Task', input: { description: 'Inspect workspace' } }] } });
+    // 子代理与主线第 2 条消息交错
+    sub({ type: 'message_start' });
+    sub(startText(0));
+    sub(delta(0, 'SUB-TEXT streaming'));
+    main({ type: 'message_start' });
+    main(startText(0));
+    main(delta(0, 'Main '));
+    sub(delta(0, ' more SUB'));
+    main(delta(0, 'reply.'));
+    sub(stop(0));
+    send({ type: 'assistant', parent_tool_use_id: 'toolu_task', message: { content: [
+      { type: 'thinking', thinking: 'SUB-THINKING' },
+      { type: 'text', text: 'SUB-TEXT streaming more SUB' }
+    ] } });
+    send({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_task', content: 'sub done', is_error: false }] } });
+    main(stop(0));
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Main reply.' }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// Claude 子代理的正文 / 思考与主线交错到达：主回复只有主线正文，子代理的挂在它的 Task 调用下。
+#[test]
+fn claude_subagent_prose_stays_out_of_the_main_reply() {
+    let dir = make_temp_dir("claude-subagent");
+    let bin = write_node_mock_bin(&dir, "mock-claude-subagent", MOCK_CLAUDE_SUBAGENT_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "inspect with a subagent", 1).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        let items = &snap.turns[0].items;
+
+        let main_text: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                TimelineItem::AssistantText {
+                    markdown,
+                    parent_tool_use_id: None,
+                    ..
+                } => Some(markdown.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(main_text, vec!["Main reply."], "主回复只含主线正文");
+
+        let sub_text: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                TimelineItem::AssistantText {
+                    markdown,
+                    parent_tool_use_id: Some(p),
+                    ..
+                } if p == "toolu_task" => Some(markdown.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sub_text, vec!["SUB-TEXT streaming more SUB"]);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Thinking { text, parent_tool_use_id: Some(p), .. }
+                if p == "toolu_task" && text == "SUB-THINKING"
+        )));
+        assert!(!items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Thinking { text, parent_tool_use_id: None, .. } if text.contains("SUB")
+        )));
+        let (_, final_idx) = mt_app_core::agent_session::split_turn_work_and_answer(items);
+        assert!(matches!(
+            &items[final_idx.expect("有最终答案")],
+            TimelineItem::AssistantText { markdown, .. } if markdown == "Main reply."
+        ));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 停止运行中工具的 Claude mock：照 CLI 2.1.340 实录，被停掉的工具回一条普通 `is_error`
+/// 结果，随后是 `[Request interrupted by user for tool use]` 与 `error_during_execution`。
+const MOCK_CLAUDE_STOP_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let holding = false;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request?.subtype;
+    const response = sub === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+    if (sub === 'interrupt' && holding) {
+      holding = false;
+      send({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_ping', content: 'Error: this call was stopped while running', is_error: true }] } });
+      send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } });
+      send({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: 0.001 });
+    }
+  } else if (msg.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'claude-stop-sess', model: 'claude-opus-5-5', permissionMode: 'default' });
+    send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_ping', name: 'Bash', input: { command: 'ping -n 60 127.0.0.1' } }] } });
+    holding = true;
+  }
+});
+rl.on('close', () => process.exit(1));
+"#;
+
+/// 停止运行中的工具：工具记「中断」、回合记「已中断」，不报失败、不出错误卡（12-10 E2E T8）。
+#[test]
+fn claude_stop_marks_the_running_tool_interrupted() {
+    let dir = make_temp_dir("claude-stop");
+    let bin = write_node_mock_bin(&dir, "mock-claude-stop", MOCK_CLAUDE_STOP_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "ping for a while".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.turns.last().is_some_and(|t| {
+                    t.items.iter().any(|it| {
+                        matches!(it, TimelineItem::ToolCall { id, status: ToolStatus::Running, .. } if id == "toolu_ping")
+                    })
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("工具应先进入运行中");
+
+        mgr.interrupt_async(&s.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status == AgentRunStatus::Idle
+                    && snap.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("停止后回合应收尾");
+
+        use mt_app_core::agent_session::{NoticeLevel, TurnStatus};
+        let snap = mgr.snapshot(&s.id).unwrap();
+        let turn = snap.turns.last().unwrap();
+        assert_eq!(turn.status, TurnStatus::Interrupted, "停止不算失败");
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { id, status: ToolStatus::Interrupted, .. } if id == "toolu_ping"
+        )));
+        assert!(
+            !turn.items.iter().any(|it| matches!(
+                it,
+                TimelineItem::SystemNotice { level: NoticeLevel::Error, .. }
+            )),
+            "停止不出错误卡"
+        );
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "需要本机已安装并登录的 agy.exe（不发送对话，零 token 消耗）"]
+fn agy_real_binary_handshake_and_switch_smoke() {
+    let cwd = std::env::current_dir().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "real-p".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd,
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        mgr.ensure_connected(&s.id).await.unwrap();
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert!(
+            !snap.available_models.is_empty(),
+            "应从真实 agy acp 拉到模型表"
+        );
+        assert!(
+            snap.available_models
+                .iter()
+                .any(|m| m.id == "gemini-4-hydrogen"),
+            "模型表应包含 gemini-4-hydrogen，实际为: {:?}",
+            snap.available_models
+                .iter()
+                .map(|m| &m.id)
+                .collect::<Vec<_>>()
+        );
+
+        mgr.set_model(&s.id, "gemini-4-hydrogen".into());
+        mgr.set_effort(&s.id, "high".into());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let after = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(after.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(
+            after.display_model_label().as_deref(),
+            Some("Gemini 4 Hydrogen")
+        );
+        assert_eq!(after.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(after.display_effort_label().as_deref(), Some("High"));
+
+        mgr.close_tab(&s.id);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    });
+}
+
+/// B3：Claude 提问预览、子代理元数据、Read 图片、WebSearch 链接与审批记录的 mock。
+const MOCK_CLAUDE_B3_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const result = (id, content, extra = {}) => send({
+  type: 'user',
+  message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: false }] },
+  ...extra
+});
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'claude-b3-sess', model: 'claude-opus-5-5', permissionMode: 'default' });
+    send({
+      type: 'control_request',
+      request_id: 'ask-b3',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'toolu_ask_b3',
+        input: {
+          questions: [
+            {
+              question: 'Which layout?',
+              header: 'Layout',
+              multiSelect: false,
+              options: [
+                { label: 'Grid', description: 'Two columns', preview: '+---+---+\n| a | b |\n+---+---+' },
+                { label: 'List', description: 'One column', preview: '   ' }
+              ]
+            },
+            {
+              question: 'Which extras?',
+              header: 'Extras',
+              multiSelect: true,
+              options: [{ label: 'Dark', description: '', preview: 'never shown' }, { label: 'Compact', description: '' }]
+            }
+          ]
+        }
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'ask-b3') {
+    send({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', id: 'toolu_task', name: 'Task', input: { description: 'Survey', prompt: 'look around', subagent_type: 'Explore', model: 'haiku' } },
+          { type: 'tool_use', id: 'toolu_img', name: 'Read', input: { file_path: 'shots/screen.png' } },
+          { type: 'tool_use', id: 'toolu_txt', name: 'Read', input: { file_path: 'README.md' } },
+          { type: 'tool_use', id: 'toolu_web', name: 'WebSearch', input: { query: 'gpui animation' } },
+          { type: 'tool_use', id: 'toolu_bash', name: 'Bash', input: { command: 'rm -rf build' } }
+        ]
+      }
+    });
+    // 子代理任务帧带实时用量；后台 shell 的帧（task_type=local_bash）不算子代理
+    send({ type: 'system', subtype: 'task_started', task_id: 't1', tool_use_id: 'toolu_task', task_type: 'local_agent', description: 'Survey' });
+    send({ type: 'system', subtype: 'task_progress', task_id: 't1', tool_use_id: 'toolu_task', usage: { total_tokens: 1200, tool_uses: 3, duration_ms: 4000 } });
+    send({ type: 'system', subtype: 'task_started', task_id: 't2', tool_use_id: 'toolu_bash', task_type: 'local_bash', usage: { total_tokens: 9 } });
+    send({
+      type: 'control_request',
+      request_id: 'bash-b3',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Bash',
+        tool_use_id: 'toolu_bash',
+        input: { command: 'rm -rf build' },
+        decision_reason: 'Deletes files'
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'bash-b3') {
+    send({
+      type: 'control_request',
+      request_id: 'write-b3',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Write',
+        tool_use_id: 'toolu_write_b3',
+        input: { file_path: 'notes.md', content: 'x\n' }
+      }
+    });
+  } else if (msg.type === 'control_response' && msg.response?.request_id === 'write-b3') {
+    result('toolu_img', [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }]);
+    result('toolu_txt', [{ type: 'text', text: '# readme' }]);
+    result('toolu_web', 'Web search results for query: "gpui animation"\n\nLinks: [{"title":"GPUI docs","url":"https://gpui.rs/docs"},{"title":"dup","url":"https://gpui.rs/docs"},{"url":"https://example.com/a"}]\n\nSummary text.');
+    result('toolu_task', 'survey done', {
+      tool_use_result: { status: 'completed', totalTokens: 34000, totalDurationMs: 12000, totalToolUseCount: 7 }
+    });
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'B3 DONE' }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// B3：Claude 驱动补报提问预览（仅单选）、子代理角色 / 模型 / 用量、Read 看过的图片、
+/// WebSearch 结果链接，manager 给审批（拒绝带理由 / 允许）与提问留下结构化记录。
+#[test]
+fn claude_b3_question_preview_tool_meta_and_interaction_records() {
+    use mt_app_core::agent_session::{
+        ApprovalRecordTone, InteractionRecord, QuestionRecordAnswer, ToolCallMeta, WebSearchResult,
+    };
+
+    let dir = make_temp_dir("claude-b3");
+    let bin = write_node_mock_bin(&dir, "mock-claude-b3", MOCK_CLAUDE_B3_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "b3".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let wait_pending = |want: &'static str| {
+            let mgr = mgr.clone();
+            let id = s.id.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(p) = mgr.snapshot(&id).and_then(|snap| {
+                            snap.pending_interactions
+                                .iter()
+                                .find(|p| p.request_id() == want)
+                                .cloned()
+                        }) {
+                            return p;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("等待交互 {want} 超时"))
+            }
+        };
+
+        // 1. 提问：单选题的非空预览原样保留、空白预览丢掉；多选题不带预览
+        let PendingInteraction::UserQuestion { questions, .. } = wait_pending("ask-b3").await else {
+            panic!("应是提问");
+        };
+        assert_eq!(
+            questions[0].options[0].preview.as_deref(),
+            Some("+---+---+\n| a | b |\n+---+---+")
+        );
+        assert_eq!(questions[0].options[1].preview, None);
+        assert!(questions[0].shows_previews());
+        assert!(questions[1].options.iter().all(|o| o.preview.is_none()));
+        assert!(questions.iter().all(|q| q.allow_other && q.shows_answer_field()));
+        let mut answers = HashMap::new();
+        answers.insert("Which layout?".to_string(), "Grid".to_string());
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::QuestionAnswers {
+                request_id: "ask-b3".into(),
+                answers,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. Bash 审批：带理由拒绝
+        wait_pending("bash-b3").await;
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: "bash-b3".into(),
+                decision: ApprovalDecision::Deny {
+                    reason: Some("  use cargo clean  ".into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        // 3. Write 审批：允许本次
+        wait_pending("write-b3").await;
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: "write-b3".into(),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s.id).unwrap();
+                if st.status == AgentRunStatus::Idle
+                    && st.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("回合应完成");
+        let items = &snap.turns[0].items;
+        let meta_of = |want: &str| -> ToolCallMeta {
+            items
+                .iter()
+                .find_map(|it| match it {
+                    TimelineItem::ToolCall { id, meta, .. } if id == want => Some(meta.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("缺工具 {want}"))
+        };
+
+        // 子代理：角色 / 模型来自调用参数，用量以 tool_use_result 的整趟数字为准
+        let task = meta_of("toolu_task");
+        assert_eq!(task.subagent.role.as_deref(), Some("Explore"));
+        assert_eq!(task.subagent.model.as_deref(), Some("haiku"));
+        assert_eq!(task.subagent.total_tokens, Some(34000));
+        assert_eq!(task.subagent.total_duration_ms, Some(12000));
+        assert_eq!(task.subagent.tool_use_count, Some(7));
+        // 后台 shell 的任务帧不往 Bash 调用上挂子代理数据
+        assert!(meta_of("toolu_bash").is_empty());
+        // Read 读到图片才记路径；读文本不记
+        assert_eq!(meta_of("toolu_img").output_images, vec!["shots/screen.png".to_string()]);
+        assert!(meta_of("toolu_txt").is_empty());
+        // WebSearch：按 url 去重，缺标题用 url 顶上
+        assert_eq!(
+            meta_of("toolu_web").web_results,
+            vec![
+                WebSearchResult {
+                    title: "GPUI docs".into(),
+                    url: "https://gpui.rs/docs".into()
+                },
+                WebSearchResult {
+                    title: "https://example.com/a".into(),
+                    url: "https://example.com/a".into()
+                },
+            ]
+        );
+
+        let records: Vec<&InteractionRecord> = items
+            .iter()
+            .filter_map(|it| match it {
+                TimelineItem::SystemNotice {
+                    record: Some(r), ..
+                } => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(records.len(), 3, "提问 / 拒绝 / 允许各一条记录: {records:?}");
+        assert!(matches!(
+            records[0],
+            InteractionRecord::Questions { answers, cancelled: false, at_ms: Some(_) }
+                if answers == &vec![
+                    QuestionRecordAnswer { question: "Which layout?".into(), answer: "Grid".into(), secret: false },
+                    QuestionRecordAnswer { question: "Which extras?".into(), answer: String::new(), secret: false },
+                ]
+        ));
+        assert!(matches!(
+            records[1],
+            InteractionRecord::Approval {
+                tone: ApprovalRecordTone::Denied,
+                tool,
+                detail: Some(detail),
+                reason: Some(reason),
+                said: Some(said),
+                at_ms: Some(_),
+            } if tool == "Bash" && detail == "rm -rf build" && reason == "Deletes files" && said == "use cargo clean"
+        ));
+        assert!(matches!(
+            records[2],
+            InteractionRecord::Approval { tone: ApprovalRecordTone::Allowed, tool, said: None, .. }
+                if tool == "Write"
+        ));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// B3：Codex 提问的 isOther / isSecret / required / multiline / placeholder 与 imageView 条目。
+const MOCK_CODEX_B3_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let activeThread = null;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { userAgent: 'mock-codex/0.145.0', pid: process.pid } });
+  } else if (msg.method === 'model/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'skills/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: 'thr-b3' }, model: 'gpt-5.6-codex', approvalPolicy: 'untrusted', sandbox: { type: 'workspaceWrite' } } });
+  } else if (msg.method === 'turn/start') {
+    activeThread = msg.params.threadId;
+    send({ id: msg.id, result: { turn: { id: 'turn-b3', status: 'inProgress' } } });
+    send({ method: 'turn/started', params: { threadId: activeThread, turn: { id: 'turn-b3' } } });
+    // 只有 completed、没有 started 的 imageView 也要落成一条工具
+    send({ method: 'item/completed', params: { threadId: activeThread, item: { id: 'img-1', type: 'imageView', path: 'C:/tmp/look.png' } } });
+    send({ method: 'item/started', params: { threadId: activeThread, item: { id: 'img-2', type: 'imageView', path: 'C:/tmp/again.png' } } });
+    send({ method: 'item/completed', params: { threadId: activeThread, item: { id: 'img-2', type: 'imageView', path: 'C:/tmp/again.png' } } });
+    send({
+      id: 'srv-ask-b3',
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: activeThread, turnId: 'turn-b3', itemId: 'ask-item',
+        questions: [
+          { id: 'q_env', header: 'Env', question: 'Which env?', isOther: false, options: [{ label: 'prod', description: '' }, { label: 'dev', description: '' }] },
+          { id: 'q_token', header: 'Token', question: 'API token?', isOther: true, isSecret: true, required: true, placeholder: '  sk-...  ', options: null },
+          { id: 'q_notes', header: 'Notes', question: 'Notes?', multiline: true, placeholder: '   ' }
+        ]
+      }
+    });
+  } else if (msg.id === 'srv-ask-b3' && msg.result) {
+    send({ method: 'serverRequest/resolved', params: { threadId: activeThread, requestId: 'srv-ask-b3' } });
+    send({ method: 'item/agentMessage/delta', params: { threadId: activeThread, itemId: 'msg-b3', delta: 'ok' } });
+    send({ method: 'turn/completed', params: { threadId: activeThread, turn: { id: 'turn-b3', status: 'completed' } } });
+  } else if (msg.method === 'thread/unsubscribe') {
+    send({ id: msg.id, result: {} });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+#[test]
+fn codex_b3_question_flags_and_image_view_meta() {
+    use mt_app_core::agent_session::{InteractionRecord, QuestionRecordAnswer, ToolCategory};
+
+    let dir = make_temp_dir("codex-b3");
+    let bin = write_node_mock_bin(&dir, "mock-codex-b3", MOCK_CODEX_B3_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "b3".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let questions = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(PendingInteraction::UserQuestion { questions, .. }) = mgr
+                    .snapshot(&s.id)
+                    .and_then(|snap| snap.pending_interactions.first().cloned())
+                {
+                    return questions;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("应收到 Codex 提问");
+        let [env, token, notes] = &questions[..] else {
+            panic!("应有 3 题: {questions:?}");
+        };
+        // isOther=false 且有选项：不给手填框
+        assert!(!env.allow_other && !env.shows_answer_field());
+        assert!(!env.is_secret && !env.required && !env.multiline);
+        // 秘密 + 必答 + 占位去空白
+        assert!(token.allow_other && token.is_secret && token.required);
+        assert_eq!(token.placeholder.as_deref(), Some("sk-..."));
+        // 没写 isOther 的无选项题：仍显示手填框；空白占位当没给
+        assert!(!notes.allow_other && notes.options.is_empty() && notes.shows_answer_field());
+        assert!(notes.multiline && notes.placeholder.is_none());
+
+        let mut answers = HashMap::new();
+        answers.insert("q_env".to_string(), "prod".to_string());
+        answers.insert("q_token".to_string(), "sk-secret".to_string());
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::QuestionAnswers {
+                request_id: questions_request_id(&mgr, &s.id),
+                answers,
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s.id).unwrap();
+                if st.status == AgentRunStatus::Idle
+                    && st.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("回合应完成");
+        let items = &snap.turns[0].items;
+        for (want_id, want_path) in [("img-1", "C:/tmp/look.png"), ("img-2", "C:/tmp/again.png")] {
+            assert!(
+                items.iter().any(|it| matches!(
+                    it,
+                    TimelineItem::ToolCall { id, name, category: ToolCategory::Read, status: ToolStatus::Completed, meta, .. }
+                        if id == want_id && name == "view_image" && meta.output_images == vec![want_path.to_string()]
+                )),
+                "imageView {want_id} 应落成带图片的 Read 工具: {items:?}"
+            );
+        }
+        // 秘密答案进回执时打上 secret 标记，界面据此不回显原文
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice { record: Some(InteractionRecord::Questions { answers, .. }), .. }
+                if answers == &vec![
+                    QuestionRecordAnswer { question: "Which env?".into(), answer: "prod".into(), secret: false },
+                    QuestionRecordAnswer { question: "API token?".into(), answer: "sk-secret".into(), secret: true },
+                    QuestionRecordAnswer { question: "Notes?".into(), answer: String::new(), secret: false },
+                ]
+        )));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 当前挂着的提问的 request_id（Codex 的服务端请求 id 由驱动转写）。
+fn questions_request_id(
+    mgr: &std::sync::Arc<AgentSessionManager>,
+    id: &mt_app_core::agent_session::AgentSessionId,
+) -> String {
+    mgr.snapshot(id)
+        .and_then(|snap| {
+            snap.pending_interactions
+                .first()
+                .map(|p| p.request_id().to_string())
+        })
+        .expect("应有挂着的提问")
+}
+
+/// B5 E2E：新会话（分叉出来的会话同理）后台握手期间状态是「连接中」，这时发的第一条消息进了队；
+/// 连上（`Initialized`）之后要立刻发出去，不能一直停在「排队中」等一个不会来的回合结束。
+#[test]
+fn prompt_queued_while_connecting_is_sent_once_connected() {
+    use mt_app_core::agent_session::DriverEvent;
+    use mt_service::agent_session::SubmissionRoute;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // 指向一个不存在的可执行文件：不去 PATH 上找真的 agy
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: None,
+                agy_path: Some(std::env::temp_dir().join("mt-no-such-agy-for-test.exe")),
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.apply_driver_events_batch(&s.id, vec![DriverEvent::Connecting]);
+        let route = mgr.send_submission(
+            &s.id,
+            ComposerSubmission {
+                text: "first".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        );
+        assert_eq!(route, SubmissionRoute::Queued, "连接中发的进队");
+        assert_eq!(mgr.snapshot(&s.id).unwrap().queued_prompts.len(), 1);
+
+        mgr.apply_driver_events_batch(
+            &s.id,
+            vec![DriverEvent::Initialized {
+                cli_session_id: Some("agy-1".into()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                models: Vec::new(),
+                efforts: Vec::new(),
+                commands: Vec::new(),
+                skills: Vec::new(),
+            }],
+        );
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert!(snap.queued_prompts.is_empty(), "连上就从队里取出来发");
+        let sent = snap.turns.last().and_then(|t| {
+            t.items.iter().find_map(|it| match it {
+                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        });
+        assert_eq!(sent.as_deref(), Some("first"), "发出去的那条起了回合");
+        mgr.close_tab(&s.id);
+    });
+}

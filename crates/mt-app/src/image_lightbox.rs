@@ -37,7 +37,7 @@ use std::time::Instant;
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Size,
+    ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size,
     StatefulInteractiveElement, Styled, StyledImage as _, Window, anchored, canvas, deferred, div,
     img, point, prelude::FluentBuilder, px, size,
 };
@@ -80,6 +80,28 @@ const CLICK_SLOP: f32 = 4.0;
 pub enum ImageLightboxEvent {
     /// 用户关掉了浮层(Esc / × / 点遮罩)。宿主收到后 drop 实体即可。
     Dismissed,
+    /// 画廊要切到第几张(←/→、工具栏 ‹ ›)。宿主取到那张图后调 [`ImageLightbox::replace_image`]。
+    Navigate(usize),
+    /// 「复制图片」完成(复制成 PNG)。
+    Copied,
+    /// 「下载」存好了。
+    Saved(std::path::PathBuf),
+    /// 复制 / 下载失败(原因)。
+    ActionFailed(String),
+}
+
+/// 画廊位置(聊天图片查看器用;文件预览不开):第几张 / 共几张。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightboxGallery {
+    pub index: usize,
+    pub count: usize,
+}
+
+/// 图片操作(复制成 PNG、下载)。`source` = 本地原文件(下载时原样拷贝;没有就把位图存成 PNG)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightboxActions {
+    pub name: String,
+    pub source: Option<std::path::PathBuf>,
 }
 
 /// 一次按住拖动的锚点。
@@ -96,7 +118,12 @@ struct Drag {
 }
 
 pub struct ImageLightbox {
-    image: Arc<gpui::RenderImage>,
+    /// 正在看的图；`None` = 这一张还在读 / 读不出来，中间画 [`Self::status`] 那行字
+    /// （orca 画廊的 `Loading image…` / `Couldn't load {name}`、单图查看器的 `Preview unavailable`），
+    /// 画廊照样能 ←/→ 翻走。
+    image: Option<Arc<gpui::RenderImage>>,
+    /// 没有图时画在中间的那行字。
+    status: Option<SharedString>,
     /// 图片原始逻辑尺寸(svg 那条路已把 `SMOOTH_SVG_SCALE_FACTOR` 除回去,
     /// 与预览里 `image_display_width` 同一口径)。
     natural: Size<f32>,
@@ -125,6 +152,8 @@ pub struct ImageLightbox {
     closing: bool,
     /// 覆盖物栈里的登记还在不在(关闭那一刻就摘,drop 时只摘自己还没摘的那份)。
     registered: bool,
+    gallery: Option<LightboxGallery>,
+    actions: Option<LightboxActions>,
 }
 
 impl EventEmitter<ImageLightboxEvent> for ImageLightbox {}
@@ -141,6 +170,24 @@ impl ImageLightbox {
         image: Arc<gpui::RenderImage>,
         natural: Size<f32>,
         pixelate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(Some(image), natural, pixelate, None, window, cx)
+    }
+
+    /// 还没有图可看（在读 / 读不出来）时先把浮层开起来，中间画 `status` 那行字；图到了由宿主
+    /// [`Self::replace_image`] 换上。点了就有反应，不等读盘（orca 点缺图也是先开灯箱再画
+    /// `Preview unavailable`）。
+    pub fn placeholder(status: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(None, size(1.0, 1.0), false, Some(status), window, cx)
+    }
+
+    fn build(
+        image: Option<Arc<gpui::RenderImage>>,
+        natural: Size<f32>,
+        pixelate: bool,
+        status: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -164,6 +211,7 @@ impl ImageLightbox {
         .detach();
         let mut this = Self {
             image,
+            status,
             natural,
             pixelate,
             pixel_tiles: PixelTiles::default(),
@@ -178,9 +226,194 @@ impl ImageLightbox {
             origin: point(f32::from(at.x), f32::from(at.y)),
             closing: false,
             registered: true,
+            gallery: None,
+            actions: None,
         };
         this.fit();
         this
+    }
+
+    /// 打开画廊翻页(←/→ 与工具栏 ‹ n / total ›)。只有一张时不显示。
+    pub fn with_gallery(mut self, gallery: LightboxGallery) -> Self {
+        self.gallery = (gallery.count > 1).then_some(gallery);
+        self
+    }
+
+    /// 打开「复制图片」「下载」。
+    pub fn with_actions(mut self, actions: LightboxActions) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    /// 画廊翻到另一张:换图、回到适应窗口。
+    pub fn replace_image(
+        &mut self,
+        image: Arc<gpui::RenderImage>,
+        natural: Size<f32>,
+        pixelate: bool,
+        index: usize,
+        actions: Option<LightboxActions>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tile) = self.pixel_tiles.release_all() {
+            cx.drop_image(tile, None);
+        }
+        self.image = Some(image);
+        self.status = None;
+        self.natural = size(natural.width.max(1.0), natural.height.max(1.0));
+        self.pixelate = pixelate;
+        if let Some(g) = self.gallery.as_mut() {
+            g.index = index.min(g.count.saturating_sub(1));
+        }
+        if actions.is_some() {
+            self.actions = actions;
+        }
+        self.drag = None;
+        self.fit();
+        cx.notify();
+    }
+
+    /// 画廊翻到一张还没有图的（在读 / 读不出来）：撤掉上一张，中间画 `status`，翻页照常（orca
+    /// 画廊翻到坏图显示「Couldn't load …」，← → 不卡在这里）。
+    pub fn show_status(
+        &mut self,
+        status: SharedString,
+        index: usize,
+        actions: Option<LightboxActions>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tile) = self.pixel_tiles.release_all() {
+            cx.drop_image(tile, None);
+        }
+        self.image = None;
+        self.status = Some(status);
+        self.natural = size(1.0, 1.0);
+        self.pixelate = false;
+        if let Some(g) = self.gallery.as_mut() {
+            g.index = index.min(g.count.saturating_sub(1));
+        }
+        if actions.is_some() {
+            self.actions = actions;
+        }
+        self.drag = None;
+        self.fit();
+        cx.notify();
+    }
+
+    /// 中间那行字（没有图时）。
+    #[cfg(test)]
+    pub(crate) fn status_text(&self) -> Option<SharedString> {
+        self.status.clone()
+    }
+
+    /// 有没有图在画。
+    #[cfg(test)]
+    pub(crate) fn has_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// 画廊往前 / 往后一张(到头不绕回,同 orca)。
+    fn navigate(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(g) = self.gallery else {
+            return;
+        };
+        let target = if forward {
+            (g.index + 1 < g.count).then_some(g.index + 1)
+        } else {
+            g.index.checked_sub(1)
+        };
+        if let Some(target) = target {
+            cx.emit(ImageLightboxEvent::Navigate(target));
+        }
+    }
+
+    /// 当前这张编码成 PNG(第一帧;gpui 的位图是 BGRA)。
+    fn encode_png(&self) -> Result<Vec<u8>, String> {
+        let image = self.image.as_ref().ok_or_else(|| "no image".to_string())?;
+        let bytes = image.as_bytes(0).ok_or_else(|| "no frame".to_string())?;
+        let dims = image.size(0);
+        let (w, h) = (dims.width.0.max(0) as u32, dims.height.0.max(0) as u32);
+        let mut rgba = bytes.to_vec();
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for px in pixels {
+            px.swap(0, 2);
+        }
+        let buf = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "bad frame".to_string())?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        buf.write_to(&mut out, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        Ok(out.into_inner())
+    }
+
+    /// 「复制图片」:复制成 PNG(orca「Copied as PNG」)。
+    fn copy_image(&mut self, cx: &mut Context<Self>) {
+        match self.encode_png() {
+            Ok(png) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(
+                    gpui::ImageFormat::Png,
+                    png,
+                )));
+                cx.emit(ImageLightboxEvent::Copied);
+            }
+            Err(err) => cx.emit(ImageLightboxEvent::ActionFailed(err)),
+        }
+    }
+
+    /// 「下载」:选个位置存下来。本地原文件原样拷贝,其余存成 PNG。
+    fn save_image(&mut self, cx: &mut Context<Self>) {
+        let Some(actions) = self.actions.clone() else {
+            return;
+        };
+        let suggested = match &actions.source {
+            Some(src) => src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| actions.name.clone()),
+            None => {
+                let stem = actions
+                    .name
+                    .rsplit_once('.')
+                    .map_or(actions.name.as_str(), |(s, _)| s);
+                format!("{}.png", if stem.is_empty() { "image" } else { stem })
+            }
+        };
+        // 默认落在「下载」目录(没有就家目录);mt-app 不为这一处引 dirs
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from);
+        let dir = home
+            .as_ref()
+            .map(|h| h.join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or(home)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let png = if actions.source.is_none() {
+            match self.encode_png() {
+                Ok(png) => Some(png),
+                Err(err) => {
+                    cx.emit(ImageLightboxEvent::ActionFailed(err));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let picked = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = picked.await else {
+                return;
+            };
+            let result = match (&actions.source, png) {
+                (Some(src), _) => std::fs::copy(src, &dest).map(|_| ()),
+                (None, Some(png)) => std::fs::write(&dest, png),
+                (None, None) => Ok(()),
+            };
+            let _ = this.update(cx, |_, cx| match result {
+                Ok(()) => cx.emit(ImageLightboxEvent::Saved(dest)),
+                Err(err) => cx.emit(ImageLightboxEvent::ActionFailed(err.to_string())),
+            });
+        })
+        .detach();
     }
 
     /// 视口里留给图片的那块(扣掉四周留白与上下两条)。
@@ -230,6 +463,11 @@ impl ImageLightbox {
         self.fitted
     }
 
+    #[cfg(test)]
+    pub(crate) fn gallery_index(&self) -> Option<usize> {
+        self.gallery.map(|g| g.index)
+    }
+
     fn can_zoom(&self, zoom_in: bool) -> bool {
         let (lo, hi) = self.zoom_bounds();
         if zoom_in {
@@ -248,7 +486,8 @@ impl ImageLightbox {
 
     /// 以 `cursor`(窗口坐标)为中心换到 `zoom` 倍。
     fn zoom_to(&mut self, zoom: f32, cursor: Point<f32>, cx: &mut Context<Self>) {
-        if !zoom.is_finite() {
+        // 没有图（在读 / 读不出来）：没得缩放
+        if !zoom.is_finite() || self.image.is_none() {
             return;
         }
         let (lo, hi) = self.zoom_bounds();
@@ -318,6 +557,9 @@ impl ImageLightbox {
 
     /// 图有没有哪一轴比视口大(= 拖得动)。决定光标样式。
     fn pannable(&self) -> bool {
+        if self.image.is_none() {
+            return false;
+        }
         let d = self.display_size();
         let v = self.view_size();
         d.width > v.width || d.height > v.height
@@ -365,8 +607,14 @@ impl ImageLightbox {
         let Some(action) = lightbox_key_action(&ks.key, &ks.modifiers) else {
             return;
         };
+        // 没开画廊时 ←/→ 照旧不归浮层管
+        if matches!(action, LightboxKey::Prev | LightboxKey::Next) && self.gallery.is_none() {
+            return;
+        }
         cx.stop_propagation();
         match action {
+            LightboxKey::Prev => self.navigate(false, cx),
+            LightboxKey::Next => self.navigate(true, cx),
             LightboxKey::Dismiss => self.dismiss(window, cx),
             LightboxKey::ZoomIn => self.step(true, cx),
             LightboxKey::ZoomOut => self.step(false, cx),
@@ -404,7 +652,7 @@ impl ImageLightbox {
         cx: &mut Context<Self>,
     ) {
         let at = point(f32::from(event.position.x), f32::from(event.position.y));
-        let on_image = self.image_bounds().contains(&at);
+        let on_image = self.image.is_some() && self.image_bounds().contains(&at);
         if event.click_count == 2 && on_image {
             // 双击在「适应窗口」与「原始大小(100%)」间切换;这一下不算拖动的开始
             self.drag = None;
@@ -564,6 +812,8 @@ impl ImageLightbox {
         let percent = format_zoom(self.zoom);
         let dimensions = format_dimensions(self.natural);
         let (can_out, can_in) = (self.can_zoom(false), self.can_zoom(true));
+        // 没有图（在读 / 读不出来）：只留画廊翻页与关闭
+        let has_image = self.image.is_some();
         div()
             .absolute()
             .top(px(8.0 - slide))
@@ -579,62 +829,109 @@ impl ImageLightbox {
             // 工具栏底板自己也截住鼠标事件:点到尺寸文字或按钮缝隙不误关浮层
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .px(px(6.0))
-                    .text_size(ui::font_px(12.0))
-                    .text_color(ui::text_muted())
-                    .child(dimensions),
-            )
-            .child(Self::toolbar_divider())
-            .child(Self::tool_button(
-                "lightbox-zoom-out",
-                "−",
-                t("fileViewer", "lightboxZoomOut"),
-                can_out,
-                |this, _window, cx| this.step(false, cx),
-                cx,
-            ))
-            .child(
-                div()
-                    .id("lightbox-zoom-percent")
-                    .min_w(px(48.0))
-                    .px(px(4.0))
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(ui::font_px(12.0))
-                    .text_color(ui::text_secondary())
-                    .child(percent),
-            )
-            .child(Self::tool_button(
-                "lightbox-zoom-in",
-                "+",
-                t("fileViewer", "lightboxZoomIn"),
-                can_in,
-                |this, _window, cx| this.step(true, cx),
-                cx,
-            ))
-            .child(Self::toolbar_divider())
-            .child(Self::mode_button(
-                "lightbox-fit",
-                t("fileViewer", "lightboxFit"),
-                self.fitted,
-                |this, _window, cx| {
-                    this.fit();
-                    cx.notify();
-                },
-                cx,
-            ))
-            .child(Self::mode_button(
-                "lightbox-actual",
-                t("fileViewer", "imageActualSize"),
-                self.is_actual(),
-                |this, _window, cx| this.actual_size(this.view_center(), cx),
-                cx,
-            ))
-            .child(Self::toolbar_divider())
+            // 画廊:‹ n / total ›(聊天图片查看器;文件预览没有)
+            .when_some(self.gallery, |el, g| {
+                el.child(Self::tool_button(
+                    "lightbox-prev",
+                    "‹",
+                    t("fileViewer", "lightboxPrev"),
+                    g.index > 0,
+                    |this, _window, cx| this.navigate(false, cx),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .text_size(ui::font_px(12.0))
+                        .text_color(ui::text_secondary())
+                        .child(format!("{} / {}", g.index + 1, g.count)),
+                )
+                .child(Self::tool_button(
+                    "lightbox-next",
+                    "›",
+                    t("fileViewer", "lightboxNext"),
+                    g.index + 1 < g.count,
+                    |this, _window, cx| this.navigate(true, cx),
+                    cx,
+                ))
+                .child(Self::toolbar_divider())
+            })
+            .when(has_image, |el| {
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .text_size(ui::font_px(12.0))
+                        .text_color(ui::text_muted())
+                        .child(dimensions),
+                )
+                .child(Self::toolbar_divider())
+                .child(Self::tool_button(
+                    "lightbox-zoom-out",
+                    "−",
+                    t("fileViewer", "lightboxZoomOut"),
+                    can_out,
+                    |this, _window, cx| this.step(false, cx),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id("lightbox-zoom-percent")
+                        .min_w(px(48.0))
+                        .px(px(4.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(ui::font_px(12.0))
+                        .text_color(ui::text_secondary())
+                        .child(percent),
+                )
+                .child(Self::tool_button(
+                    "lightbox-zoom-in",
+                    "+",
+                    t("fileViewer", "lightboxZoomIn"),
+                    can_in,
+                    |this, _window, cx| this.step(true, cx),
+                    cx,
+                ))
+                .child(Self::toolbar_divider())
+                .child(Self::mode_button(
+                    "lightbox-fit",
+                    t("fileViewer", "lightboxFit"),
+                    self.fitted,
+                    |this, _window, cx| {
+                        this.fit();
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(Self::mode_button(
+                    "lightbox-actual",
+                    t("fileViewer", "imageActualSize"),
+                    self.is_actual(),
+                    |this, _window, cx| this.actual_size(this.view_center(), cx),
+                    cx,
+                ))
+                .child(Self::toolbar_divider())
+                // 图片操作:复制成 PNG、下载(聊天图片查看器)
+                .when(self.actions.is_some(), |el| {
+                    el.child(Self::mode_button(
+                        "lightbox-copy",
+                        t("fileViewer", "lightboxCopy"),
+                        false,
+                        |this, _window, cx| this.copy_image(cx),
+                        cx,
+                    ))
+                    .child(Self::mode_button(
+                        "lightbox-save",
+                        t("fileViewer", "lightboxDownload"),
+                        false,
+                        |this, _window, cx| this.save_image(cx),
+                        cx,
+                    ))
+                    .child(Self::toolbar_divider())
+                })
+            })
             .child(Self::tool_button(
                 "lightbox-close",
                 "×",
@@ -698,63 +995,9 @@ impl Render for ImageLightbox {
         let toolbar = self.render_toolbar(hidden * (8.0 + TOOLBAR_H), cx);
         let hint = self.render_hint(hidden * (10.0 + HINT_H));
 
-        // 阴影随开合进度同步淡入淡出，避免图片缩到 0×0 一点时仍拖着满强度阴影
-        let mut img_shadows = overlay_motion::chrome_style(|el| el.shadow_lg()).box_shadow;
-        let shadow_alpha = progress.clamp(0.0, 1.0);
-        for shadow in img_shadows.iter_mut() {
-            shadow.color.a *= shadow_alpha;
-        }
-
-        let src = self.image.size(0);
-        let image_px = (src.width.0.max(0) as u32, src.height.0.max(0) as u32);
-        // 动画进行中沿用双线性 img;静止且倍率 ≥ 300% 时给单帧位图上最近邻像素格贴图
-        let geom = (interactive && self.pixelate && progress >= 1.0)
-            .then(|| {
-                lightbox_pixel_geom(
-                    image_px,
-                    frame.size,
-                    frame.origin,
-                    self.view_size(),
-                    window.scale_factor(),
-                )
-            })
-            .flatten();
-        let tile = self
-            .pixel_tiles
-            .sync_for_frame(&self.image, geom, window, cx, |this| &mut this.pixel_tiles);
-        let picture = match tile {
-            None => img(self.image.clone())
-                // 挂上稳定 id 才会有 ImgState,多帧 GIF / WebP 动图在浮层里才会推进帧
-                .id(("image-lightbox-img", self.image.id.0))
-                .absolute()
-                .left(px(frame.origin.x))
-                .top(px(frame.origin.y))
-                .w(px(frame.size.width))
-                .h(px(frame.size.height))
-                .rounded(px(6.0))
-                .shadow(img_shadows)
-                .object_fit(gpui::ObjectFit::Fill)
-                .into_any_element(),
-            Some(draw) => {
-                let image = self.image.clone();
-                div()
-                    .absolute()
-                    .left(px(frame.origin.x))
-                    .top(px(frame.origin.y))
-                    .w(px(frame.size.width))
-                    .h(px(frame.size.height))
-                    .shadow(img_shadows)
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, (), window, _| {
-                                paint_with_tile(bounds, &image, image_px, &draw, window);
-                            },
-                        )
-                        .size_full(),
-                    )
-                    .into_any_element()
-            }
+        let picture = match self.image.clone() {
+            Some(image) => self.render_picture(image, frame, progress, interactive, window, cx),
+            None => self.render_status(progress),
         };
 
         div().child(
@@ -783,11 +1026,111 @@ impl Render for ImageLightbox {
                         .when(dragging, |el| el.cursor_grabbing())
                         .child(picture)
                         .child(toolbar)
-                        .child(hint),
+                        .when(self.image.is_some(), |el| el.child(hint)),
                 ),
             )
             .with_priority(1),
         )
+    }
+}
+
+impl ImageLightbox {
+    /// 没有图时画在中间的一枚胶囊（orca 画廊的 `Loading image…` / `Couldn't load {name}`），随开合淡入。
+    fn render_status(&self, progress: f32) -> AnyElement {
+        let text = self.status.clone().unwrap_or_default();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(progress.clamp(0.0, 1.0))
+            .child(
+                div()
+                    .debug_selector(|| "image-lightbox-status".into())
+                    .max_w(px(480.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(ui::border_default())
+                    .bg(ui::bg_overlay())
+                    .text_size(ui::font_px(13.0))
+                    .text_color(ui::text_primary())
+                    // 点在胶囊上不算点遮罩空白（不关浮层）
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(text),
+            )
+            .into_any_element()
+    }
+
+    fn render_picture(
+        &mut self,
+        image: Arc<gpui::RenderImage>,
+        frame: gpui::Bounds<f32>,
+        progress: f32,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // 阴影随开合进度同步淡入淡出，避免图片缩到 0×0 一点时仍拖着满强度阴影
+        let mut img_shadows = overlay_motion::chrome_style(|el| el.shadow_lg()).box_shadow;
+        let shadow_alpha = progress.clamp(0.0, 1.0);
+        for shadow in img_shadows.iter_mut() {
+            shadow.color.a *= shadow_alpha;
+        }
+
+        let src = image.size(0);
+        let image_px = (src.width.0.max(0) as u32, src.height.0.max(0) as u32);
+        // 动画进行中沿用双线性 img;静止且倍率 ≥ 300% 时给单帧位图上最近邻像素格贴图
+        let geom = (interactive && self.pixelate && progress >= 1.0)
+            .then(|| {
+                lightbox_pixel_geom(
+                    image_px,
+                    frame.size,
+                    frame.origin,
+                    self.view_size(),
+                    window.scale_factor(),
+                )
+            })
+            .flatten();
+        let tile = self
+            .pixel_tiles
+            .sync_for_frame(&image, geom, window, cx, |this| &mut this.pixel_tiles);
+        match tile {
+            None => img(image.clone())
+                // 挂上稳定 id 才会有 ImgState,多帧 GIF / WebP 动图在浮层里才会推进帧
+                .id(("image-lightbox-img", image.id.0))
+                .absolute()
+                .left(px(frame.origin.x))
+                .top(px(frame.origin.y))
+                .w(px(frame.size.width))
+                .h(px(frame.size.height))
+                .rounded(px(6.0))
+                .shadow(img_shadows)
+                .object_fit(gpui::ObjectFit::Fill)
+                .into_any_element(),
+            Some(draw) => div()
+                .absolute()
+                .left(px(frame.origin.x))
+                .top(px(frame.origin.y))
+                .w(px(frame.size.width))
+                .h(px(frame.size.height))
+                .shadow(img_shadows)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            paint_with_tile(bounds, &image, image_px, &draw, window);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
+        }
     }
 }
 
@@ -847,6 +1190,8 @@ fn double_click_target_zoom(fitted: bool, zoom: f32) -> Option<f32> {
 /// 浮层认的按键。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LightboxKey {
+    Prev,
+    Next,
     Dismiss,
     ZoomIn,
     ZoomOut,
@@ -867,6 +1212,8 @@ fn lightbox_key_action(key: &str, mods: &Modifiers) -> Option<LightboxKey> {
         "-" | "minus" => Some(LightboxKey::ZoomOut),
         "0" => Some(LightboxKey::Fit),
         "1" => Some(LightboxKey::ActualSize),
+        "left" => Some(LightboxKey::Prev),
+        "right" => Some(LightboxKey::Next),
         _ => None,
     }
 }
@@ -1080,6 +1427,12 @@ mod tests {
         );
         assert_eq!(lightbox_key_action("+", &alt), None);
         assert_eq!(lightbox_key_action("1", &alt), None);
+        // 画廊翻页(没开画廊时 `navigate` 什么都不做)
+        assert_eq!(lightbox_key_action("left", &plain), Some(LightboxKey::Prev));
+        assert_eq!(
+            lightbox_key_action("right", &plain),
+            Some(LightboxKey::Next)
+        );
     }
 
     #[test]

@@ -34,6 +34,10 @@ impl AppStore {
                 };
                 let index = panes.iter().position(|p| &p.id == id)?;
                 let pane = &panes[index];
+                // GUI Agent 会话不进终端重开栈（可从历史会话面板随时续接）
+                if pane.is_agent() {
+                    return None;
+                }
                 Some(ClosedPane {
                     label: self.pane_title_parts(project_id, pane).0,
                     shell_name: pane.shell_name.clone(),

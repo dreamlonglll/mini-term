@@ -46,14 +46,17 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use gpui::{App, Context, Entity, Global, Subscription, Task};
+use mt_app_core::agent_session::AgentSessionId;
 use mt_config::{AppConfig, ConfigStore, LoadedConfig, ProjectConfig};
 use mt_project::project_kind::ProjectKind;
 use mt_relay::MobileRelayStatusPayload;
+use mt_service::agent_session::{AgentSessionManager, DriverBinaryConfig};
 use mt_service::store::{apply_layout_db, open_layout_store};
 use mt_service::terminal_session::TerminalSession;
 use mt_ui::TerminalTheme;
 use mt_ui::theme_bridge::BackgroundArt;
 
+use crate::agent_session::AgentSessionView;
 use crate::ai::AiBridge;
 use crate::markers::AiMarker;
 use crate::notify::DoneTracker;
@@ -61,6 +64,7 @@ use crate::pane::TerminalPane;
 use crate::persist;
 use crate::tree::SplitNode;
 
+mod agent;
 mod ai;
 mod commands;
 mod events;
@@ -77,6 +81,7 @@ pub(crate) use mt_app_core::{config_writer, layout_writer};
 use config_writer::ConfigWriter;
 use layout_writer::LayoutWriter;
 
+pub use agent::AgentTabSummary;
 pub use events::{ConfigSection, StoreEvent};
 pub use layout::{GIT_DETAIL_MAX_WIDTH, GIT_DETAIL_MIN_WIDTH, RIGHT_DRAWER_MIN_WIDTH};
 pub use mt_service::store::{
@@ -196,6 +201,19 @@ pub struct AppStore {
     done: DoneTracker,
     /// 主窗口是否聚焦。聚焦时完成的任务用户正看着,不计入「未读完成」。
     window_focused: bool,
+
+    /// 无 GPUI 的结构化 GUI Agent Session 服务运行时（Codex 池化 + Claude stream-json）。
+    agent_manager: Arc<AgentSessionManager>,
+    /// 已打开 GUI 会话的轻量摘要表（零分配服务于标题、状态同步与去重）。
+    agent_summaries: HashMap<AgentSessionId, AgentTabSummary>,
+    /// 已打开 GUI 会话的视图实体表（与 `terminals` 同级：拖放/分屏/最大化时不重建视图）。
+    agent_views: HashMap<AgentSessionId, Entity<AgentSessionView>>,
+    /// GUI 会话视图的焦点事件订阅，与 `agent_views` 同生命周期。
+    agent_subs: HashMap<AgentSessionId, Subscription>,
+    /// App 级事件泵：持续把 `AgentSessionManager` 事件送回 `AppStore` 与提醒中心。
+    _agent_event_pump: Task<()>,
+    /// 哪些 GUI 会话正显示着变了就重推提示建议的读者（[`Self::sync_prompt_suggestion_readers`]）。
+    _agent_readers_sub: Subscription,
 
     /// 防抖保存的代号:只有最后一次排上的任务才真写盘。
     save_generation: u64,
@@ -320,7 +338,39 @@ impl AppStore {
         })
         .detach();
 
-        Self {
+        // 初始化无 GPUI 的 GUI Agent Session 管理器：测试/只读模式（token==0）走内存库，不碰磁盘。
+        let agent_manager = if token == 0 {
+            AgentSessionManager::open_in_memory_shared(DriverBinaryConfig::default())
+        } else {
+            let data_dir = crate::app_data_dir();
+            AgentSessionManager::open(&data_dir, DriverBinaryConfig::default())
+        };
+        agent_manager.set_prompt_suggestions(config.resolved_chat_prompt_suggestions());
+
+        let mut agent_event_rx = agent_manager.take_event_receiver();
+        let agent_event_pump = cx.spawn(async move |this, cx| {
+            let Some(rx) = agent_event_rx.as_mut() else {
+                return;
+            };
+            while let Some(ev) = rx.recv().await {
+                let alert = this
+                    .update(cx, |store, cx| store.apply_agent_manager_event(ev, cx))
+                    .ok()
+                    .flatten();
+                if let Some(alert) = alert {
+                    cx.update(|cx| crate::notify::deliver_app_alert(alert, cx));
+                }
+            }
+        });
+
+        // 提示建议只给正显示着的会话生成：布局 / 活动项目 / 会话页签一变就重推读者
+        let agent_readers_sub = cx.subscribe_self(|store: &mut Self, event: &StoreEvent, _cx| {
+            if event.touches_agent_readers() {
+                store.sync_prompt_suggestion_readers();
+            }
+        });
+
+        let mut store = Self {
             config,
             token,
             read_only: ReadOnlyState {
@@ -364,9 +414,19 @@ impl AppStore {
             exited_ptys: HashSet::new(),
             done: DoneTracker::default(),
             window_focused: true,
+            agent_manager,
+            agent_summaries: HashMap::new(),
+            agent_views: HashMap::new(),
+            agent_subs: HashMap::new(),
+            _agent_event_pump: agent_event_pump,
+            _agent_readers_sub: agent_readers_sub,
             save_generation: 0,
             _save_task: None,
-        }
+        };
+        store.sync_agent_summaries();
+        store.reconcile_agent_panes_on_startup();
+        store.sync_prompt_suggestion_readers();
+        store
     }
 
     /// Real UI model with inert AI and no user filesystem, network, or PTY startup.
@@ -475,12 +535,13 @@ impl AppStore {
         self.terminals.get(&pty_id)
     }
 
-    /// 进程退出时终止全部后端终端会话与事件泵，避免残留子进程或 SSH 连接。
+    /// 进程退出时终止全部后端终端会话与 GUI Agent 会话，避免残留子进程或 SSH 连接。
     pub fn shutdown_all_sessions(&mut self) {
         self.session_pumps.clear();
         for (_, session) in self.sessions.drain() {
             session.shutdown();
         }
+        self.agent_manager.shutdown_all();
     }
 
     /// 这个 PTY 已经退出了吗(`exitedPtyIds.has`)。

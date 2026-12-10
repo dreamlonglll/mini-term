@@ -66,6 +66,201 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::View));
     }
 
+    // === 原生 GUI 聊天界面外观与交互偏好 ===
+
+    pub fn chat_font_size(&self) -> u32 {
+        self.config.resolved_chat_font_size()
+    }
+
+    pub fn set_chat_font_size(&mut self, size: Option<u32>, cx: &mut Context<Self>) {
+        let next = size.map(|v| v.clamp(12, 28));
+        if self.config.chat_font_size == next {
+            return;
+        }
+        self.config.chat_font_size = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    pub fn chat_content_width(&self) -> &'static str {
+        self.config.resolved_chat_content_width()
+    }
+
+    pub fn set_chat_content_width(&mut self, width: &str, cx: &mut Context<Self>) {
+        let norm = match width {
+            "wide" => "wide",
+            "full" => "full",
+            _ => "comfortable",
+        };
+        if self.chat_content_width() == norm && self.config.chat_content_width.is_some() {
+            return;
+        }
+        self.config.chat_content_width = Some(norm.to_string());
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    pub fn chat_enter_to_queue(&self) -> bool {
+        self.config.resolved_chat_enter_to_queue()
+    }
+
+    pub fn set_chat_enter_to_queue(&mut self, enter_to_queue: bool, cx: &mut Context<Self>) {
+        if self.chat_enter_to_queue() == enter_to_queue && self.config.chat_enter_to_queue.is_some()
+        {
+            return;
+        }
+        self.config.chat_enter_to_queue = Some(enter_to_queue);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
+    pub fn chat_code_font_size(&self) -> u32 {
+        self.config.resolved_chat_code_font_size()
+    }
+
+    pub fn chat_line_height(&self) -> f64 {
+        self.config.resolved_chat_line_height()
+    }
+
+    pub fn chat_contrast(&self) -> u32 {
+        self.config.resolved_chat_contrast()
+    }
+
+    /// 聊天字体（`None` = 跟随界面字体）。
+    pub fn chat_font_family(&self) -> Option<&str> {
+        self.config.chat_font_family.as_deref()
+    }
+
+    /// 聊天代码字号（`None` = 缺省 12）。
+    pub fn set_chat_code_font_size(&mut self, size: Option<u32>, cx: &mut Context<Self>) {
+        let next = size.map(|v| v.clamp(10, 24)).filter(|v| *v != 12);
+        if self.config.chat_code_font_size == next {
+            return;
+        }
+        self.config.chat_code_font_size = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 聊天正文行高系数（`None` = 缺省 1.5；两位小数后钳到 1.2–2.2）。
+    pub fn set_chat_line_height(&mut self, value: Option<f64>, cx: &mut Context<Self>) {
+        let next = value
+            .filter(|v| v.is_finite())
+            .map(|v| ((v * 100.0).round() / 100.0).clamp(1.2, 2.2))
+            .filter(|v| (*v - 1.5).abs() > f64::EPSILON);
+        if self.config.chat_line_height == next {
+            return;
+        }
+        self.config.chat_line_height = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 聊天文字对比度（`None` = 缺省 100）。
+    pub fn set_chat_contrast(&mut self, value: Option<u32>, cx: &mut Context<Self>) {
+        let next = value.map(|v| v.clamp(50, 150)).filter(|v| *v != 100);
+        if self.config.chat_contrast == next {
+            return;
+        }
+        self.config.chat_contrast = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 聊天字体（空串 = 跟随界面字体，写 `None`）。
+    pub fn set_chat_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
+        let next = family
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty());
+        if self.config.chat_font_family == next {
+            return;
+        }
+        self.config.chat_font_family = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 「重置聊天外观」：字体、字号、代码字号、行高、对比度、宽度全回缺省
+    /// （orca `resetNativeChatAppearanceSettings`；行为开关不在外观里，不动）。
+    pub fn reset_chat_appearance(&mut self, cx: &mut Context<Self>) {
+        let c = &mut self.config;
+        if c.chat_font_family.is_none()
+            && c.chat_font_size.is_none()
+            && c.chat_code_font_size.is_none()
+            && c.chat_line_height.is_none()
+            && c.chat_contrast.is_none()
+            && c.chat_content_width.is_none()
+        {
+            return;
+        }
+        c.chat_font_family = None;
+        c.chat_font_size = None;
+        c.chat_code_font_size = None;
+        c.chat_line_height = None;
+        c.chat_contrast = None;
+        c.chat_content_width = None;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    pub fn chat_scroll_to_latest_on_send(&self) -> bool {
+        self.config.resolved_chat_scroll_to_latest_on_send()
+    }
+
+    pub fn set_chat_scroll_to_latest_on_send(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.config.chat_scroll_to_latest_on_send == Some(on) {
+            return;
+        }
+        self.config.chat_scroll_to_latest_on_send = Some(on);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
+    pub fn chat_mark_new_messages(&self) -> bool {
+        self.config.resolved_chat_mark_new_messages()
+    }
+
+    pub fn set_chat_mark_new_messages(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.config.chat_mark_new_messages == Some(on) {
+            return;
+        }
+        self.config.chat_mark_new_messages = Some(on);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
+    /// 回合尾的改动文件汇总卡是否显示（orca `nativeChatTurnDiffSummary`）。
+    pub fn chat_show_turn_diffs(&self) -> bool {
+        self.config.resolved_chat_show_turn_diffs()
+    }
+
+    /// 汇总卡头「隐藏」与设置页开关共用：改配置 → 去抖落盘 → 发 `Config`（会话视图据此重测行高）。
+    pub fn set_chat_show_turn_diffs(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.chat_show_turn_diffs() == show && self.config.chat_show_turn_diffs.is_some() {
+            return;
+        }
+        self.config.chat_show_turn_diffs = Some(show);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 回合结束后显示 agent 猜的下一句（R1#42，orca `nativeChatPromptSuggestions`，缺省开）。
+    pub fn chat_prompt_suggestions(&self) -> bool {
+        self.config.resolved_chat_prompt_suggestions()
+    }
+
+    /// 改「提示建议」：落盘，并即时推给会话管理器（已启动的 Claude 进程暂停 / 恢复生成，关掉时
+    /// 作废各会话手上的建议）。
+    pub fn set_chat_prompt_suggestions(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.chat_prompt_suggestions() == on && self.config.chat_prompt_suggestions.is_some() {
+            return;
+        }
+        self.config.chat_prompt_suggestions = Some(on);
+        self.agent_manager.set_prompt_suggestions(on);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
     // === 会话记录扫描范围 ===
 
     /// 当前配置下的扫描范围(停用名单见 `AppConfig::session_scan_disabled`)。
@@ -637,6 +832,11 @@ impl AppStore {
         self.config.locale = Some(code);
         // 进程内切换 + 全窗口重绘(观察者顺带把 gpui-component 的 rust-i18n 也改了)
         crate::i18n::switch(locale, cx);
+        // GUI 会话的页签名是摘要里拼好的串(分叉会话带「分叉 · / Fork ·」前缀):按新语言重拼一次,
+        // 否则要等这个会话下次有动静才跟上
+        if self.sync_agent_summaries() {
+            cx.emit(StoreEvent::PaneStatusChanged);
+        }
         self.save_config_soon(cx);
         cx.changed(StoreEvent::Config(ConfigSection::Locale));
     }
@@ -655,6 +855,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let title = title.trim();
+        let mut agent_sid = None;
         if let Some(state) = self.project_states.get_mut(project_id)
             && let Some(pane) = state.pane_mut(pane_id)
         {
@@ -663,7 +864,14 @@ impl AppStore {
             } else {
                 Some(title.to_string())
             };
+            agent_sid = pane.agent_session_id.clone();
             cx.changed(StoreEvent::PaneRenamed);
+        }
+        if let Some(sid) = agent_sid
+            && !title.is_empty()
+        {
+            self.agent_manager.rename_session(&sid, title.to_string());
+            self.sync_agent_summaries();
         }
     }
 

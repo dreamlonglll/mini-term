@@ -46,18 +46,41 @@ pub(super) fn cached_terminal(entity: Entity<crate::pane::TerminalPane>) -> AnyE
         .into_any_element()
 }
 
+/// 叶子主体内容：普通终端视图或同级挂载的 GUI Agent Session 视图。
+#[derive(Clone)]
+pub(super) enum LeafBody {
+    Terminal(Entity<crate::pane::TerminalPane>),
+    Agent(Entity<crate::agent_session::AgentSessionView>),
+}
+
+impl LeafBody {
+    fn into_steady_element(self) -> AnyElement {
+        match self {
+            Self::Terminal(entity) => cached_terminal(entity),
+            Self::Agent(entity) => entity.into_any_element(),
+        }
+    }
+
+    fn into_swap_element(self) -> AnyElement {
+        match self {
+            Self::Terminal(entity) => entity.into_any_element(),
+            Self::Agent(entity) => entity.into_any_element(),
+        }
+    }
+}
+
 /// 叶内切 tab 的方向性 push 两层(见文件头注释):新 pane 按方向推入、旧 pane
 /// 同向推出;两层都是全尺寸 absolute,只动 `left`,PTY 不收 resize。没有在场
-/// 记录时零包装 —— 只包终端主体,tab 栏不参与(它没换内容,动了反而怪)。
+/// 记录时零包装 —— 只包主体,tab 栏不参与(它没换内容,动了反而怪)。
 ///
-/// 关掉激活 tab / 把它拖去别的组时旧 pane 已不在本组,`exit_terminal` 为 `None`:
+/// 关掉激活 tab / 把它拖去别的组时旧 pane 已不在本组,`exit_body` 为 `None`:
 /// 只播进场层,新激活的 pane 照方向推入(与关面板同一口径)。
-pub(super) fn leaf_terminal_layer(
-    terminal: Option<Entity<crate::pane::TerminalPane>>,
-    exit_terminal: Option<Entity<crate::pane::TerminalPane>>,
+pub(super) fn leaf_body_layer(
+    body: Option<LeafBody>,
+    exit_body: Option<LeafBody>,
     tab_swap: Option<&(u64, f32, Option<String>)>,
 ) -> AnyElement {
-    match terminal {
+    match body {
         Some(entity) => match tab_swap {
             Some((seq, dir, _old)) => {
                 let (seq, dir) = (*seq, *dir);
@@ -65,14 +88,14 @@ pub(super) fn leaf_terminal_layer(
                     .size_full()
                     .relative()
                     .overflow_hidden()
-                    .children(exit_terminal.clone().map(|old_entity| {
+                    .children(exit_body.map(|old_entity| {
                         div()
                             .absolute()
                             .top_0()
                             .w_full()
                             .h_full()
-                            .child(old_entity)
-                            // 正在推出的旧终端不接点击与悬停
+                            .child(old_entity.into_swap_element())
+                            // 正在推出的旧内容不接点击与悬停
                             .child(div().absolute().inset_0().occlude())
                             .with_animation(
                                 gpui::SharedString::from(format!("tab-exit-{seq}")),
@@ -86,7 +109,7 @@ pub(super) fn leaf_terminal_layer(
                             .top_0()
                             .w_full()
                             .h_full()
-                            .child(entity)
+                            .child(entity.into_swap_element())
                             .with_animation(
                                 gpui::SharedString::from(format!("tab-enter-{seq}")),
                                 mt_ui::motion::TERMINAL_SWAP.animation(),
@@ -95,7 +118,7 @@ pub(super) fn leaf_terminal_layer(
                     )
                     .into_any_element()
             }
-            None => cached_terminal(entity),
+            None => entity.into_steady_element(),
         },
         None => div()
             .size_full()
@@ -376,6 +399,7 @@ impl TerminalArea {
             shell_name: String,
             light: StatusLight,
             ssh_connected: Option<String>,
+            is_agent: bool,
             vendor: Option<AiVendor>,
             unseen: bool,
         }
@@ -399,6 +423,7 @@ impl TerminalArea {
                     shell_name: pane.shell_name.clone(),
                     light: pane.light(),
                     ssh_connected: pane.ssh_connected.clone(),
+                    is_agent: pane.is_agent(),
                     vendor,
                     unseen: store.is_pane_unseen_done(&pane.id),
                 }
@@ -444,6 +469,7 @@ impl TerminalArea {
             shell_name,
             light,
             ssh_connected,
+            is_agent,
             vendor,
             unseen,
         } in tabs
@@ -549,6 +575,7 @@ impl TerminalArea {
                         status,
                         ssh_connected.as_deref(),
                         &shell_name,
+                        is_agent,
                         is_active,
                         ui::bg_elevated(),
                     ))
@@ -669,7 +696,7 @@ impl TerminalArea {
         &mut self,
         node: &SplitNode,
         project_id: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let SplitNode::Leaf {
@@ -696,18 +723,43 @@ impl TerminalArea {
             self.note_leaf_tab_swap(leaf_id, panes, &active.id, cx)
         };
 
+        // 冷恢复的 GUI Agent 会话 tab 首次渲染时懒建视图实体并缓存进 AppStore::agent_views
+        if let Some(sid) = active.agent_session_id.as_ref()
+            && self.store.read(cx).agent_view(sid).is_none()
+        {
+            let sid = sid.clone();
+            self.store.update(cx, |store, cx| {
+                store.ensure_agent_view(&sid, window, cx);
+            });
+        }
+
         let store = self.store.read(cx);
-        let terminal = active.pty_id.and_then(|id| store.terminal(id)).cloned();
-        // 出场层的旧终端实体(旧 pane 还没起 PTY 时出场层只好省略;旧 pane 已不在本组 ——
-        // 关掉了 / 拖去别的组 —— 时过渡记录里压根没有它,只播进场)
-        let exit_terminal = tab_swap.as_ref().and_then(|(_, _, old)| {
-            store
-                .project_state(project_id)
-                .and_then(|s| s.pane(old.as_deref()?))
-                .and_then(|p| p.pty_id)
+        let body = if let Some(sid) = active.agent_session_id.as_ref() {
+            store.agent_view(sid).cloned().map(LeafBody::Agent)
+        } else {
+            active
+                .pty_id
                 .and_then(|id| store.terminal(id))
                 .cloned()
+                .map(LeafBody::Terminal)
+        };
+        // 出场层的旧实体(旧 pane 还没起 PTY/视图时出场层只好省略;旧 pane 已不在本组 ——
+        // 关掉了 / 拖去别的组 —— 时过渡记录里压根没有它,只播进场)
+        let exit_body = tab_swap.as_ref().and_then(|(_, _, old)| {
+            let old_pane = store
+                .project_state(project_id)
+                .and_then(|s| s.pane(old.as_deref()?))?;
+            if let Some(sid) = old_pane.agent_session_id.as_ref() {
+                store.agent_view(sid).cloned().map(LeafBody::Agent)
+            } else {
+                old_pane
+                    .pty_id
+                    .and_then(|id| store.terminal(id))
+                    .cloned()
+                    .map(LeafBody::Terminal)
+            }
         });
+        let active_agent_sid = active.agent_session_id.clone();
         // 远程 pane 的断线覆盖层(`PaneGroup.tsx:329-333` 的 `showReconnect`):
         // 判据是「项目是 SSH 远程项目 **且** 这条 PTY 已登记退出」。
         // ⚠️ **本地 pane 不进这条路**(原版 `remote &&` 那一半就是这个闸)—— 本地退出
@@ -752,8 +804,11 @@ impl TerminalArea {
         let drop_pane_id = active_id.clone();
         // 拖拽中断(松手在窗外)后 gpui 会清 active_drag 并重画,与它与门就不必
         // 到处补清理 —— 与 `project_list.rs` 里那份高亮同一套判据。
-        let file_drop_over =
-            cx.has_active_drag() && self.file_drop_pane.as_deref() == Some(active_id.as_str());
+        // GUI 会话 pane 不画这一套(虚线框 +「释放以插入路径」):会话视图自己有 orca 那份
+        // 80% 遮罩 + 虚线卡片(`agent_session` 的拖放层),两套叠着画时小标签正好盖住卡片标题
+        let file_drop_over = active_agent_sid.is_none()
+            && cx.has_active_drag()
+            && self.file_drop_pane.as_deref() == Some(active_id.as_str());
         // 方向导航要知道每个 pane 画在哪 —— canvas 只量不画,量完存进本视图。
         // 这里**故意不 notify**:量尺寸再触发重画就是每帧一个死循环。
         let this = cx.entity();
@@ -826,17 +881,19 @@ impl TerminalArea {
                             this.drop_on_pane_body(&pid, &leaf_id, &anchor, item, window, cx);
                         }
                     }))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.store.update(cx, |store, cx| {
-                            store.focus_pane(&pid_focus, &active_for_focus, window, cx)
-                        });
-                    }))
-                    // ── 拖文件进终端(改造清单 #8 链路③)────────────────
+                    .when(active_agent_sid.is_none(), |el| {
+                        el.on_click(cx.listener(move |this, _event, window, cx| {
+                            this.store.update(cx, |store, cx| {
+                                store.focus_pane(&pid_focus, &active_for_focus, window, cx)
+                            });
+                        }))
+                    })
+                    // ── 拖文件进终端或 GUI 会话(改造清单 #8 链路③)────────────────
                     //
                     // 两个来源共用这一处落点:文件树的 `DragFilePath` 与资源管理器的
                     // `ExternalPaths`(gpui 把系统 FileDrop 翻译成内部 drag,见 `dnd` 模块)。
-                    // 写入走 `AppStore::write_to_pane` —— 它刻意经 `TerminalPane::write`,
-                    // 好让 AI 输入检测那条链路看得见这段文本,**不许改成裸 PTY 写**。
+                    // 终端 pane 走 `AppStore::write_to_pane` 保留 AI 输入检测链路；
+                    // GUI Agent 会话直接挂入 Composer 附件列表。
                     .on_drag_move(cx.listener({
                         let pane_id = drop_pane_id.clone();
                         move |this: &mut TerminalArea,
@@ -866,20 +923,38 @@ impl TerminalArea {
                         }
                     }))
                     .on_drop(cx.listener({
-                        let (pid, pane_id) = (pid_drop.clone(), drop_pane_id.clone());
+                        let (pid, pane_id, agent_sid) = (
+                            pid_drop.clone(),
+                            drop_pane_id.clone(),
+                            active_agent_sid.clone(),
+                        );
                         move |this: &mut TerminalArea,
                               item: &crate::dnd::DragFilePath,
                               window,
                               cx| {
-                            let text = crate::dnd::quote_path(&item.path);
-                            this.insert_path_into_pane(&pid, &pane_id, &text, window, cx);
+                            if let Some(sid) = agent_sid.as_ref() {
+                                this.attach_paths_to_agent_pane(
+                                    sid,
+                                    std::slice::from_ref(&item.path),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                let text = crate::dnd::quote_path(&item.path);
+                                this.insert_path_into_pane(&pid, &pane_id, &text, window, cx);
+                            }
                         }
                     }))
                     .on_drop(cx.listener({
-                        let (pid, pane_id) = (pid_drop.clone(), drop_pane_id.clone());
+                        let (pid, pane_id, agent_sid) =
+                            (pid_drop.clone(), drop_pane_id.clone(), active_agent_sid);
                         move |this: &mut TerminalArea, item: &gpui::ExternalPaths, window, cx| {
-                            let text = crate::dnd::quote_paths(item.paths());
-                            this.insert_path_into_pane(&pid, &pane_id, &text, window, cx);
+                            if let Some(sid) = agent_sid.as_ref() {
+                                this.attach_paths_to_agent_pane(sid, item.paths(), window, cx);
+                            } else {
+                                let text = crate::dnd::quote_paths(item.paths());
+                                this.insert_path_into_pane(&pid, &pane_id, &text, window, cx);
+                            }
                         }
                     }))
                     .when(!self.rendering_exit, |el| {
@@ -906,11 +981,7 @@ impl TerminalArea {
                             .size_full(),
                         )
                     })
-                    .child(leaf_terminal_layer(
-                        terminal,
-                        exit_terminal,
-                        tab_swap.as_ref(),
-                    ))
+                    .child(leaf_body_layer(body, exit_body, tab_swap.as_ref()))
                     // 「释放以插入路径」的虚线框。与 `cx.has_active_drag()` 与门:
                     // 拖拽被中断时 gpui 会清 active_drag 并重画,残留状态自动失效。
                     .when(file_drop_over, |el| el.child(drop_hint()))

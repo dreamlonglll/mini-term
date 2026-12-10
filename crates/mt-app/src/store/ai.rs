@@ -517,7 +517,7 @@ impl AppStore {
         }
     }
 
-    fn notify_prefs(&self) -> NotifyPrefs {
+    pub(super) fn notify_prefs(&self) -> NotifyPrefs {
         NotifyPrefs {
             sound: self.config.ai_completion_sound,
             flash: self.config.ai_completion_taskbar_flash,
@@ -899,7 +899,7 @@ fn clear_deleted_session_identity(state: &mut ProjectState, session_id: &str) ->
 fn saved_layout_mentions_session(layout: &SavedProjectLayout, session_id: &str) -> bool {
     fn node_mentions(node: &SavedSplitNode, session_id: &str) -> bool {
         match node {
-            SavedSplitNode::Leaf { pane, panes } => pane.iter().chain(panes).any(|pane| {
+            SavedSplitNode::Leaf { pane, panes, .. } => pane.iter().chain(panes).any(|pane| {
                 pane.ai_session
                     .as_ref()
                     .is_some_and(|s| s.session_id == session_id)
@@ -1177,6 +1177,7 @@ mod tests {
                 cwd: None,
                 session_id: id.into(),
             }),
+            agent_session_id: None,
         };
         let tab = |split_layout| SavedTab {
             custom_title: None,
@@ -1185,6 +1186,7 @@ mod tests {
         let layout = SavedProjectLayout {
             tabs: vec![
                 tab(SavedSplitNode::Leaf {
+                    active_pane_index: None,
                     pane: None,
                     panes: vec![saved_pane(None)],
                 }),
@@ -1192,10 +1194,12 @@ mod tests {
                     direction: "horizontal".into(),
                     children: vec![
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![saved_pane(None), saved_pane(Some("nested"))],
                         },
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: Some(saved_pane(Some("legacy"))),
                             panes: Vec::new(),
                         },

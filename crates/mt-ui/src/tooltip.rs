@@ -63,8 +63,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rems,
+    AnyElement, AnyView, App, AppContext, Context, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rems,
 };
 use gpui_component::{ActiveTheme, h_flex, text::Text};
 
@@ -242,6 +242,8 @@ impl Render for Tooltip {
         div()
             .child(
                 h_flex()
+                    // 视图测试按它认「气泡弹出来了」（只在 debug 构建里记录）
+                    .debug_selector(|| "mt-tooltip".into())
                     .font_family(cx.theme().font_family.clone())
                     .m_3()
                     .bg(cx.theme().popover)

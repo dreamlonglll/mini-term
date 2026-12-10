@@ -272,7 +272,8 @@ impl TerminalsPanel {
                     });
                     return;
                 }
-                let entries = pane_actions::new_terminal_menu_entries(
+                let is_remote = this.store.read(cx).is_remote_project(&pid);
+                let mut entries = pane_actions::new_terminal_menu_entries(
                     shells,
                     launchers,
                     {
@@ -296,6 +297,22 @@ impl TerminalsPanel {
                         }
                     },
                 );
+                if !is_remote {
+                    let pid_gui = pid.clone();
+                    entries.push(menu::separator());
+                    entries.push(menu::item(
+                        t("projectList", "menu.newAgentSession"),
+                        move |window, cx| {
+                            crate::agent_session::open_new_session_dialog_at(
+                                Some(pid_gui.clone()),
+                                None,
+                                true,
+                                window,
+                                cx,
+                            );
+                        },
+                    ));
+                }
                 menu::show(click_position(event, window), entries, window, cx);
             }))
     }

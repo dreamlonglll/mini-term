@@ -361,6 +361,42 @@ pub struct AppConfig {
     pub dismissed_worktrees: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hotkey_overrides: BTreeMap<String, String>,
+    /// 原生 GUI 聊天界面正文基准字号（px，合法区间 12–28；`None` = 默认 13px）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_font_size: Option<u32>,
+    /// 原生 GUI 聊天界面内容列宽度档位：`"comfortable"`（736px，默认）| `"wide"`（960px）| `"full"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_content_width: Option<String>,
+    /// 运行中按 Enter 的默认发送语义：`None` / `Some(true)` = Enter 排队、Ctrl+Enter 插话；
+    /// `Some(false)` = Enter 插话、Ctrl+Enter 排队。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_enter_to_queue: Option<bool>,
+    /// 聊天界面代码字号（px，10–24；`None` = 默认 12px）。代码块、行内代码、命令与工具输出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_code_font_size: Option<u32>,
+    /// 聊天正文散文的行高系数（1.2–2.2；`None` = 默认 1.5）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_line_height: Option<f64>,
+    /// 聊天文字对比度（50–150；`None` = 默认 100，正文 = 前景 88%）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_contrast: Option<u32>,
+    /// 聊天界面字体（CSS font-family 串，取首项；`None` = 跟随界面字体）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_font_family: Option<String>,
+    /// 往上翻着时发送消息是否跳到最新并跟随回复（`None` = 开）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_scroll_to_latest_on_send: Option<bool>,
+    /// 回到聊天时是否在离开期间新到的内容上方画「新消息」分隔线（`None` = 开）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_mark_new_messages: Option<bool>,
+    /// 原生 GUI 聊天回合尾是否显示「本回合改动的文件」汇总卡（orca `nativeChatTurnDiffSummary`）：
+    /// `None` / `Some(true)` = 显示；`Some(false)` = 卡头「隐藏」点过，设置页可恢复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_show_turn_diffs: Option<bool>,
+    /// 原生 GUI 聊天回合结束后是否请 agent 猜下一句、显示成空输入框的占位（orca
+    /// `nativeChatPromptSuggestions`，Tab 接受）：`None` / `Some(true)` = 开。每条建议是一次模型请求。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_prompt_suggestions: Option<bool>,
 }
 
 /// 远程通知配置(`remoteNotify`)。
@@ -575,6 +611,10 @@ pub struct SavedPane {
     /// 重启恢复布局后据此写入 `claude --resume` / `codex resume` 续接会话。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_session: Option<SavedAiSession>,
+    /// 非终端 GUI Agent Session 的稳定 ID（关联 `agent_sessions.db`）。
+    /// 旧版不认识该字段会静默忽略；存在时恢复为冷态 GUI 会话 tab，不启动 PTY。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
 }
 
 /// SavedPane 里持久化的 AI 会话身份。
@@ -603,6 +643,14 @@ pub enum SavedSplitNode {
         /// 新格式（pane 数组），当前始终使用此字段
         #[serde(default)]
         panes: Vec<SavedPane>,
+        /// 叶子里退出前激活的那个 pane 的下标（重启后还原最后用的页签）。缺省 / 越界 = 第一个；
+        /// 旧版不认识这个键，读时忽略。
+        #[serde(
+            default,
+            rename = "activePaneIndex",
+            skip_serializing_if = "Option::is_none"
+        )]
+        active_pane_index: Option<usize>,
     },
     Split {
         direction: String,
@@ -934,6 +982,62 @@ impl AppConfig {
         u64::from(self.preview_file_max_mb()) * 1024 * 1024
     }
 
+    /// 原生 GUI 聊天界面正文生效字号（12..=28，缺省 13）。
+    pub fn resolved_chat_font_size(&self) -> u32 {
+        self.chat_font_size.unwrap_or(13).clamp(12, 28)
+    }
+
+    /// 原生 GUI 聊天界面内容列宽档位生效值（`"comfortable"` | `"wide"` | `"full"`）。
+    pub fn resolved_chat_content_width(&self) -> &'static str {
+        match self.chat_content_width.as_deref() {
+            Some("wide") => "wide",
+            Some("full") => "full",
+            _ => "comfortable",
+        }
+    }
+
+    /// 运行中按 Enter 默认排队（true）或插话（false）。
+    pub fn resolved_chat_enter_to_queue(&self) -> bool {
+        self.chat_enter_to_queue.unwrap_or(true)
+    }
+
+    /// 聊天代码字号生效值（10..=24，缺省 12）。
+    pub fn resolved_chat_code_font_size(&self) -> u32 {
+        self.chat_code_font_size.unwrap_or(12).clamp(10, 24)
+    }
+
+    /// 聊天正文行高系数生效值（1.2..=2.2，两位小数，缺省 1.5；非有限值按缺省）。
+    pub fn resolved_chat_line_height(&self) -> f64 {
+        match self.chat_line_height {
+            Some(v) if v.is_finite() => ((v * 100.0).round() / 100.0).clamp(1.2, 2.2),
+            _ => 1.5,
+        }
+    }
+
+    /// 聊天文字对比度生效值（50..=150，缺省 100）。
+    pub fn resolved_chat_contrast(&self) -> u32 {
+        self.chat_contrast.unwrap_or(100).clamp(50, 150)
+    }
+
+    /// 发送时是否滚到最新（缺省开）。
+    pub fn resolved_chat_scroll_to_latest_on_send(&self) -> bool {
+        self.chat_scroll_to_latest_on_send.unwrap_or(true)
+    }
+
+    /// 回到聊天时是否标记新消息（缺省开）。
+    pub fn resolved_chat_mark_new_messages(&self) -> bool {
+        self.chat_mark_new_messages.unwrap_or(true)
+    }
+
+    /// 回合尾的改动文件汇总卡是否显示（缺省显示）。
+    pub fn resolved_chat_prompt_suggestions(&self) -> bool {
+        self.chat_prompt_suggestions.unwrap_or(true)
+    }
+
+    pub fn resolved_chat_show_turn_diffs(&self) -> bool {
+        self.chat_show_turn_diffs.unwrap_or(true)
+    }
+
     /// 解析系统默认下载目录，不读取用户覆盖值。
     pub fn system_download_dir() -> Result<PathBuf> {
         resolve_download_dir_with(None, dirs::download_dir(), dirs::home_dir())
@@ -1064,6 +1168,17 @@ impl Default for AppConfig {
             remote_notify: RemoteNotifyConfig::default(),
             dismissed_worktrees: vec![],
             hotkey_overrides: BTreeMap::new(),
+            chat_font_size: None,
+            chat_content_width: None,
+            chat_enter_to_queue: None,
+            chat_code_font_size: None,
+            chat_line_height: None,
+            chat_contrast: None,
+            chat_font_family: None,
+            chat_scroll_to_latest_on_send: None,
+            chat_mark_new_messages: None,
+            chat_show_turn_diffs: None,
+            chat_prompt_suggestions: None,
         }
     }
 }
@@ -1168,7 +1283,7 @@ pub fn normalize_saved_layout(layout: &mut SavedProjectLayout) {
 /// 将旧格式 `pane`（单个）迁移到新格式 `panes`（数组）
 fn normalize_split_node(node: &mut SavedSplitNode) {
     match node {
-        SavedSplitNode::Leaf { pane, panes } => {
+        SavedSplitNode::Leaf { pane, panes, .. } => {
             // take() 无论如何都要执行:旧字段读完即清,序列化时才不会又写回去
             if let Some(p) = pane.take()
                 && panes.is_empty()
@@ -2379,6 +2494,63 @@ mod tests {
         assert_eq!(config.preview_file_max_mb(), 100);
     }
 
+    /// 聊天外观 / 行为（B1）：六个纯增量字段，没设过不写进 JSON、键名 camelCase，
+    /// 缺省值与 orca 一致，越界值钳回区间。
+    #[test]
+    fn 聊天外观字段是纯增量字段且钳在区间内() {
+        let mut config = AppConfig::default();
+        let json = serde_json::to_string(&config).unwrap();
+        for key in [
+            "chatCodeFontSize",
+            "chatLineHeight",
+            "chatContrast",
+            "chatFontFamily",
+            "chatScrollToLatestOnSend",
+            "chatMarkNewMessages",
+        ] {
+            assert!(!json.contains(key), "{key} 缺省不该落盘");
+        }
+        assert_eq!(config.resolved_chat_code_font_size(), 12);
+        assert_eq!(config.resolved_chat_line_height(), 1.5);
+        assert_eq!(config.resolved_chat_contrast(), 100);
+        assert!(config.resolved_chat_scroll_to_latest_on_send());
+        assert!(config.resolved_chat_mark_new_messages());
+
+        config.chat_code_font_size = Some(14);
+        config.chat_line_height = Some(1.8);
+        config.chat_contrast = Some(120);
+        config.chat_font_family = Some("'Inter', sans-serif".into());
+        config.chat_scroll_to_latest_on_send = Some(false);
+        config.chat_mark_new_messages = Some(false);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""chatCodeFontSize":14"#), "{json}");
+        assert!(json.contains(r#""chatLineHeight":1.8"#), "{json}");
+        assert!(json.contains(r#""chatContrast":120"#), "{json}");
+        assert!(
+            json.contains(r#""chatScrollToLatestOnSend":false"#),
+            "{json}"
+        );
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.resolved_chat_code_font_size(), 14);
+        assert_eq!(parsed.resolved_chat_line_height(), 1.8);
+        assert_eq!(parsed.resolved_chat_contrast(), 120);
+        assert_eq!(
+            parsed.chat_font_family.as_deref(),
+            Some("'Inter', sans-serif")
+        );
+        assert!(!parsed.resolved_chat_scroll_to_latest_on_send());
+        assert!(!parsed.resolved_chat_mark_new_messages());
+
+        config.chat_code_font_size = Some(99);
+        config.chat_line_height = Some(9.0);
+        config.chat_contrast = Some(1);
+        assert_eq!(config.resolved_chat_code_font_size(), 24);
+        assert_eq!(config.resolved_chat_line_height(), 2.2);
+        assert_eq!(config.resolved_chat_contrast(), 50);
+        config.chat_line_height = Some(f64::NAN);
+        assert_eq!(config.resolved_chat_line_height(), 1.5);
+    }
+
     /// SSH 快速连接面板的折叠分组:纯增量字段,空表不写进 JSON,设过能往返
     /// (未分组桶记空串,空串也得原样往返),键名 camelCase。
     #[test]
@@ -2766,11 +2938,13 @@ mod tests {
                     tabs: vec![SavedTab {
                         custom_title: None,
                         split_layout: SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: "cmd".into(),
                                 cwd: None,
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                     }],
@@ -2830,19 +3004,23 @@ mod tests {
                     direction: "horizontal".into(),
                     children: vec![
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: "cmd".into(),
                                 cwd: None,
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: "powershell".into(),
                                 cwd: None,
                                 ai_session: None,
+                                agent_session_id: None,
                             }],
                         },
                     ],
@@ -4224,5 +4402,54 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "残留临时文件: {leftovers:?}");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 回合diff汇总开关_缺省显示且键名为驼峰() {
+        let cfg = AppConfig::default();
+        assert!(
+            cfg.resolved_chat_show_turn_diffs(),
+            "缺省显示回合 diff 汇总卡"
+        );
+        // 没写过这个键：序列化里不出现，旧版本读回也不受影响
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert!(json.get("chatShowTurnDiffs").is_none());
+
+        let hidden = AppConfig {
+            chat_show_turn_diffs: Some(false),
+            ..AppConfig::default()
+        };
+        assert!(!hidden.resolved_chat_show_turn_diffs());
+        let json = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(
+            json.get("chatShowTurnDiffs"),
+            Some(&serde_json::json!(false))
+        );
+        let back: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.chat_show_turn_diffs, Some(false));
+    }
+
+    #[test]
+    fn 提示建议开关_缺省开且键名为驼峰() {
+        let cfg = AppConfig::default();
+        assert!(cfg.resolved_chat_prompt_suggestions());
+        assert!(
+            serde_json::to_value(&cfg)
+                .unwrap()
+                .get("chatPromptSuggestions")
+                .is_none()
+        );
+        let off = AppConfig {
+            chat_prompt_suggestions: Some(false),
+            ..AppConfig::default()
+        };
+        assert!(!off.resolved_chat_prompt_suggestions());
+        let json = serde_json::to_value(&off).unwrap();
+        assert_eq!(
+            json.get("chatPromptSuggestions"),
+            Some(&serde_json::json!(false))
+        );
+        let back: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.chat_prompt_suggestions, Some(false));
     }
 }

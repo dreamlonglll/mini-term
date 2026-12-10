@@ -4,17 +4,16 @@
 //!
 //! - **只读且有界**：`@` 文件扫描不跟随符号链接、绝不读取文件内容、遍历上限 [`MAX_WALK_ENTRIES`]、
 //!   返回相对项目根的 POSIX 路径至多 [`MAX_FILE_RESULTS`] 条；
-//! - **只摘名称与简述**：`/` 技能扫描只读每个 `SKILL.md` / 命令 `.md` 的前 [`MAX_SKILL_HEADER_BYTES`]
-//!   字节提取 `name` 与一行 `description`（截断至 [`MAX_DESC_CHARS`] 字符），绝不下发技能正文；
+//! - **只摘名称与简述**：`/` 技能扫描复用 [`mt_ai::skills`]，只读每个 `SKILL.md` / 命令 `.md`
+//!   头部解析 `name`、`description` 与可见性标记（过滤 `user-invocable: false` 与被禁用的技能），
+//!   绝不下发技能正文；
 //! - **按键白名单**：移动端无法发任意未审控制序列，所有应急按键收敛在 [`TerminalKey`] 闭集内。
 
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ignore::WalkBuilder;
 use mt_ai::AgentKind;
+use mt_ai::skills::{DiscoveredSkill, discover_skills_with_home, skill_prefix_for_agent};
 use mt_relay_protocol::{AssistFailReason, MobileProjectFile, MobileSkillItem, TerminalKey};
 
 /// 单次 `@` 扫描最多检查的文件数（防巨型仓库或未忽略的构建产物目录拖慢响应）。
@@ -22,15 +21,6 @@ const MAX_WALK_ENTRIES: usize = 4000;
 
 /// 单次 `@` 补全最多返回的候选条数。
 const MAX_FILE_RESULTS: usize = 30;
-
-/// 单个技能文件最多读取的头部字节数（够覆盖 YAML frontmatter 与首段描述）。
-const MAX_SKILL_HEADER_BYTES: usize = 4096;
-
-/// 每个技能目录最多扫描的条目数。
-const MAX_SKILLS_PER_DIR: usize = 200;
-
-/// 技能描述字符数上限。
-const MAX_DESC_CHARS: usize = 120;
 
 /// 移动端应急特殊按键 → 写入 PTY 的精确字节串。
 ///
@@ -222,30 +212,19 @@ fn score_file_match(path: &str, query_lower: &str) -> Option<i32> {
     None
 }
 
-/// 扫描目标项目与当前 AI agent 可用的本地 Skills / Commands。
+/// 扫描目标项目与当前 AI agent 可用的本地 Skills / Commands（复用 [`mt_ai::skills`]）。
 ///
 /// 返回 `(草稿插入前缀, 去重排序后的技能列表)`；Codex 返回 `"$"`，其余返回 `"/"`。
+/// 自动过滤 `user-invocable: false` 与被禁用的技能，与 PC 端保持完全一致。
 pub fn scan_project_skills(
     project_root: &Path,
     agent: Option<&str>,
 ) -> (String, Vec<MobileSkillItem>) {
     let kind = agent.and_then(AgentKind::parse);
-    let prefix = if kind == Some(AgentKind::Codex) {
-        "$"
-    } else {
-        "/"
-    };
+    let prefix = skill_prefix_for_agent(kind);
     let home = dirs::home_dir();
     let skills = scan_skills_with_home(project_root, home.as_deref(), kind);
     (prefix.to_string(), skills)
-}
-
-#[derive(Clone, Copy)]
-enum SkillDirLayout {
-    /// `<dir>/<skill-name>/SKILL.md`
-    SkillDirs,
-    /// `<dir>/<command-name>.md`（Claude Code 自定义命令）
-    MarkdownCommands,
 }
 
 fn scan_skills_with_home(
@@ -253,331 +232,15 @@ fn scan_skills_with_home(
     home: Option<&Path>,
     kind: Option<AgentKind>,
 ) -> Vec<MobileSkillItem> {
-    let mut sources: Vec<(PathBuf, SkillDirLayout, &'static str)> = Vec::new();
-
-    match kind {
-        Some(AgentKind::Codex) => {
-            sources.push((
-                project_root.join(".agents").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            sources.push((
-                project_root.join(".codex").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            if let Ok(codex_home) = std::env::var("CODEX_HOME")
-                && !codex_home.trim().is_empty()
-            {
-                sources.push((
-                    PathBuf::from(codex_home).join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-            }
-            if let Some(h) = home {
-                sources.push((
-                    h.join(".codex").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-                sources.push((
-                    h.join(".agents").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-            }
-        }
-        Some(AgentKind::Agy) => {
-            sources.push((
-                project_root.join(".agents").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            sources.push((
-                project_root.join(".claude").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            if let Some(h) = home {
-                let agy_root = h.join(".gemini").join("antigravity-cli");
-                sources.push((agy_root.join("skills"), SkillDirLayout::SkillDirs, "user"));
-                sources.push((
-                    agy_root.join("builtin").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-                sources.push((
-                    h.join(".agents").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-            }
-        }
-        Some(AgentKind::Pi) | Some(AgentKind::Omp) => {
-            sources.push((
-                project_root.join(".pi").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            sources.push((
-                project_root.join(".omp").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            sources.push((
-                project_root.join(".agents").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            if let Some(h) = home {
-                sources.push((
-                    h.join(".pi").join("agent").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-                sources.push((
-                    h.join(".omp").join("agent").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-                sources.push((
-                    h.join(".agents").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-            }
-        }
-        _ => {
-            // Claude Code 及未明确识别的 agent：覆盖项目与用户级 skills / commands
-            sources.push((
-                project_root.join(".claude").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            sources.push((
-                project_root.join(".claude").join("commands"),
-                SkillDirLayout::MarkdownCommands,
-                "project",
-            ));
-            sources.push((
-                project_root.join(".agents").join("skills"),
-                SkillDirLayout::SkillDirs,
-                "project",
-            ));
-            if let Some(h) = home {
-                sources.push((
-                    h.join(".claude").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-                sources.push((
-                    h.join(".claude").join("commands"),
-                    SkillDirLayout::MarkdownCommands,
-                    "user",
-                ));
-                sources.push((
-                    h.join(".agents").join("skills"),
-                    SkillDirLayout::SkillDirs,
-                    "user",
-                ));
-            }
-        }
-    }
-
-    // 项目级先扫描，同名去重时项目级优先覆盖用户级；目录也先去重防同一根重复扫
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut by_name: HashMap<String, MobileSkillItem> = HashMap::new();
-
-    for (dir, layout, source_tag) in sources {
-        if !dir.is_dir() {
-            continue;
-        }
-        let key = mt_core::path::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if !seen_dirs.insert(key) {
-            continue;
-        }
-        collect_skills_from_dir(&dir, layout, source_tag, &mut by_name);
-    }
-
-    let mut list: Vec<MobileSkillItem> = by_name.into_values().collect();
-    list.sort_by(|a, b| {
-        let rank = |s: &str| if s == "project" { 0u8 } else { 1u8 };
-        rank(&a.source).cmp(&rank(&b.source)).then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
+    discover_skills_with_home(project_root, home, kind)
+        .into_iter()
+        .filter(DiscoveredSkill::is_menu_visible)
+        .map(|s| MobileSkillItem {
+            name: s.name,
+            description: s.description,
+            source: s.scope.as_str().to_string(),
         })
-    });
-    list
-}
-
-fn collect_skills_from_dir(
-    dir: &Path,
-    layout: SkillDirLayout,
-    source_tag: &'static str,
-    out: &mut HashMap<String, MobileSkillItem>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut scanned = 0usize;
-    for entry in entries.flatten() {
-        scanned += 1;
-        if scanned > MAX_SKILLS_PER_DIR {
-            break;
-        }
-        let path = entry.path();
-        match layout {
-            SkillDirLayout::SkillDirs => {
-                if !path.is_dir() {
-                    continue;
-                }
-                let skill_md = path.join("SKILL.md");
-                if !skill_md.is_file() {
-                    continue;
-                }
-                let fallback_name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(item) = parse_skill_file(&skill_md, &fallback_name, source_tag) {
-                    out.entry(item.name.to_ascii_lowercase()).or_insert(item);
-                }
-            }
-            SkillDirLayout::MarkdownCommands => {
-                if !path.is_file() {
-                    continue;
-                }
-                let ext_ok = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"));
-                if !ext_ok {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Some(item) = parse_skill_file(&path, stem, source_tag) {
-                    out.entry(item.name.to_ascii_lowercase()).or_insert(item);
-                }
-            }
-        }
-    }
-}
-
-fn parse_skill_file(
-    path: &Path,
-    fallback_name: &str,
-    source_tag: &'static str,
-) -> Option<MobileSkillItem> {
-    let header = read_prefix_utf8(path, MAX_SKILL_HEADER_BYTES)?;
-    let (fm_name, fm_desc, body) = parse_frontmatter(&header);
-    let raw_name = fm_name.unwrap_or_else(|| fallback_name.to_string());
-    let name = sanitize_skill_name(&raw_name)?;
-    let desc_raw = fm_desc
-        .or_else(|| first_non_empty_line(body))
-        .unwrap_or_default();
-    let description = truncate_single_line(&desc_raw, MAX_DESC_CHARS);
-    Some(MobileSkillItem {
-        name,
-        description,
-        source: source_tag.to_string(),
-    })
-}
-
-fn read_prefix_utf8(path: &Path, limit: usize) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(limit.min(1024));
-    file.take(limit as u64).read_to_end(&mut buf).ok()?;
-    // 截断可能落在多字节 UTF-8 中间，容错转字符串
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>, &str) {
-    let trimmed = text.trim_start_matches('\u{feff}');
-    let Some(rest) = trimmed
-        .strip_prefix("---\r\n")
-        .or_else(|| trimmed.strip_prefix("---\n"))
-    else {
-        return (None, None, trimmed);
-    };
-
-    let mut name: Option<String> = None;
-    let mut desc: Option<String> = None;
-    let mut body = "";
-    let mut offset = 0usize;
-
-    for line in rest.split_inclusive('\n') {
-        offset += line.len();
-        let clean = line.trim();
-        if clean == "---" || clean == "..." {
-            body = &rest[offset..];
-            break;
-        }
-        if let Some((k, v)) = clean.split_once(':') {
-            let key = k.trim();
-            let val = unquote_yaml_scalar(v.trim());
-            if val.is_empty() {
-                continue;
-            }
-            if key.eq_ignore_ascii_case("name") && name.is_none() {
-                name = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("description") && desc.is_none() {
-                desc = Some(val.to_string());
-            }
-        }
-    }
-    (name, desc, body)
-}
-
-fn unquote_yaml_scalar(raw: &str) -> &str {
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        &raw[1..raw.len() - 1]
-    } else if matches!(raw, "|" | ">" | "|-" | ">-") {
-        ""
-    } else {
-        raw
-    }
-}
-
-fn first_non_empty_line(body: &str) -> Option<String> {
-    body.lines()
-        .map(|l| l.trim().trim_start_matches('#').trim())
-        .find(|l| !l.is_empty())
-        .map(str::to_string)
-}
-
-fn sanitize_skill_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .trim()
-        .trim_start_matches(['/', '$'])
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .take(64)
-        .collect();
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let compact: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut out = String::new();
-    for (i, ch) in compact.chars().enumerate() {
-        if i >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
+        .collect()
 }
 
 #[cfg(test)]
@@ -645,12 +308,18 @@ mod tests {
         let proj = base.join("proj");
         let home = base.join("home");
         std::fs::create_dir_all(proj.join(".claude/skills/deploy")).unwrap();
+        std::fs::create_dir_all(proj.join(".claude/skills/hidden")).unwrap();
         std::fs::create_dir_all(home.join(".claude/skills/deploy")).unwrap();
         std::fs::create_dir_all(home.join(".claude/commands")).unwrap();
 
         std::fs::write(
             proj.join(".claude/skills/deploy/SKILL.md"),
             "---\nname: deploy\ndescription: \"Project deploy flow\"\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".claude/skills/hidden/SKILL.md"),
+            "---\nname: hidden\ndescription: Agent only\nuser-invocable: false\n---\n",
         )
         .unwrap();
         std::fs::write(

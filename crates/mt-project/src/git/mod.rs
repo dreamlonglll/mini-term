@@ -186,6 +186,7 @@ pub use worktree::{
 mod blame;
 mod branch;
 mod bulk_index;
+mod checkpoint;
 mod combined;
 mod commit;
 mod commit_extras;
@@ -203,6 +204,7 @@ mod sync;
 mod tags;
 pub use blame::*;
 pub use branch::*;
+pub use checkpoint::*;
 pub use combined::*;
 pub use commit::*;
 pub use commit_extras::*;

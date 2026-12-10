@@ -42,6 +42,10 @@ pub enum StoreEvent {
     ExpandedDirsChanged,
     /// 中转连接状态变了。
     MobileRelayStatusChanged,
+    /// GUI Agent 会话页签增删、状态/黄灯/标题变化。
+    AgentSessionsChanged,
+    /// 某 GUI Agent 会话内容增量更新 —— **热路径**、**静默事件**（仅唤醒对应会话视图）。
+    AgentSessionContentChanged,
     /// 配置的某一段变了。
     Config(ConfigSection),
 }
@@ -74,7 +78,10 @@ pub enum ConfigSection {
 impl StoreEvent {
     /// **静默事件**：壳层只 emit、不全局 notify，避免热路径叫醒无关视图。
     pub fn is_silent(self) -> bool {
-        matches!(self, Self::PaneTitleChanged)
+        matches!(
+            self,
+            Self::PaneTitleChanged | Self::AgentSessionContentChanged
+        )
     }
 
     /// 活动项目（id，或它的路径 / 远程与否）可能变了。
@@ -87,6 +94,7 @@ impl StoreEvent {
         matches!(
             self,
             Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::LayoutChanged
                 | Self::ProjectsChanged
                 | Self::DoneChanged
@@ -106,6 +114,18 @@ impl StoreEvent {
                 | Self::PaneSessionChanged
                 | Self::PaneRenamed
                 | Self::Config(ConfigSection::MobileRelay)
+        )
+    }
+
+    /// 哪些 GUI 会话正显示着（活动项目 / 活动面板 / 各格活动页签 / 最大化 / 会话页签增删）可能变了：
+    /// 宿主据此重推提示建议的读者（R1#42，只给有人在看的会话生成）。
+    pub fn touches_agent_readers(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveProjectChanged
+                | Self::ProjectsChanged
+                | Self::LayoutChanged
+                | Self::AgentSessionsChanged
         )
     }
 
@@ -138,6 +158,7 @@ impl StoreEvent {
                 | Self::ProjectsChanged
                 | Self::LayoutChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::DoneChanged
                 | Self::WindowFocusChanged
                 | Self::Config(
@@ -173,6 +194,7 @@ impl StoreEvent {
                 | Self::LayoutChanged
                 | Self::FocusedPaneChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSshStatusChanged
                 | Self::PaneSessionChanged
                 | Self::PaneTitleChanged
@@ -200,6 +222,7 @@ impl StoreEvent {
                 | Self::ProjectsChanged
                 | Self::LayoutChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSessionChanged
                 | Self::Config(
                     ConfigSection::Appearance | ConfigSection::Locale | ConfigSection::Settings
@@ -215,6 +238,7 @@ impl StoreEvent {
                 | Self::ProjectsChanged
                 | Self::LayoutChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSshStatusChanged
                 | Self::DoneChanged
                 | Self::WindowFocusChanged
@@ -231,6 +255,7 @@ impl StoreEvent {
                 | Self::ProjectTreeChanged
                 | Self::LayoutChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSshStatusChanged
                 | Self::PaneSessionChanged
                 | Self::PaneRenamed
@@ -277,6 +302,7 @@ impl StoreEvent {
                 | Self::LayoutChanged
                 | Self::PaneStatusChanged
                 | Self::PaneSessionChanged
+                | Self::AgentSessionsChanged
                 | Self::Config(
                     ConfigSection::Appearance
                         | ConfigSection::Locale
@@ -312,6 +338,7 @@ impl StoreEvent {
                 | Self::LayoutChanged
                 | Self::FocusedPaneChanged
                 | Self::PaneStatusChanged
+                | Self::AgentSessionsChanged
                 | Self::PaneSessionChanged
                 | Self::PaneTitleChanged
                 | Self::PaneRenamed
@@ -373,6 +400,8 @@ mod tests {
             StoreEvent::DirKindsChanged,
             StoreEvent::ExpandedDirsChanged,
             StoreEvent::MobileRelayStatusChanged,
+            StoreEvent::AgentSessionsChanged,
+            StoreEvent::AgentSessionContentChanged,
         ];
         for e in &out {
             match e {
@@ -392,6 +421,8 @@ mod tests {
                 | StoreEvent::DirKindsChanged
                 | StoreEvent::ExpandedDirsChanged
                 | StoreEvent::MobileRelayStatusChanged
+                | StoreEvent::AgentSessionsChanged
+                | StoreEvent::AgentSessionContentChanged
                 | StoreEvent::Config(_) => {}
             }
         }
@@ -438,6 +469,7 @@ mod tests {
                 StoreEvent::PaneStatusChanged,
                 StoreEvent::DoneChanged,
                 StoreEvent::WindowFocusChanged,
+                StoreEvent::AgentSessionsChanged,
                 StoreEvent::Config(ConfigSection::Locale),
                 StoreEvent::Config(ConfigSection::Settings),
             ]
@@ -459,6 +491,24 @@ mod tests {
             ]
         );
         assert!(!StoreEvent::PaneTitleChanged.touches_relay_sync());
+    }
+
+    #[test]
+    fn 提示建议读者认活动项目布局与会话页签() {
+        assert_eq!(
+            accepted(StoreEvent::touches_agent_readers),
+            vec![
+                StoreEvent::ActiveProjectChanged,
+                StoreEvent::ProjectsChanged,
+                StoreEvent::LayoutChanged,
+                StoreEvent::AgentSessionsChanged,
+            ]
+        );
+        assert!(
+            !StoreEvent::AgentSessionContentChanged.touches_agent_readers(),
+            "热路径不重算"
+        );
+        assert!(!StoreEvent::PaneTitleChanged.touches_agent_readers());
     }
 
     #[test]
@@ -600,6 +650,15 @@ mod tests {
         assert!(StoreEvent::PaneSessionChanged.touches_session_panel());
         assert!(StoreEvent::MarkersChanged.touches_terminal_area());
         assert!(StoreEvent::FocusedPaneChanged.touches_terminal_area());
+        assert!(StoreEvent::AgentSessionsChanged.touches_terminal_area());
+        assert!(StoreEvent::AgentSessionsChanged.touches_terminals_panel());
+        assert!(StoreEvent::AgentSessionsChanged.touches_title_bar());
+        assert!(StoreEvent::AgentSessionsChanged.touches_project_list());
+        assert!(StoreEvent::AgentSessionsChanged.touches_session_panel());
+        assert!(StoreEvent::AgentSessionsChanged.touches_project_switcher());
+        assert!(!StoreEvent::AgentSessionsChanged.touches_workbench_area());
+        assert!(!StoreEvent::AgentSessionsChanged.touches_file_tree());
+        assert!(!StoreEvent::AgentSessionsChanged.touches_git_panel());
         assert!(StoreEvent::DoneChanged.touches_title_bar());
         assert!(StoreEvent::DoneChanged.touches_workspace());
     }
@@ -608,7 +667,10 @@ mod tests {
     fn 静默事件的渲染读者都自己notify() {
         assert_eq!(
             accepted(StoreEvent::is_silent),
-            vec![StoreEvent::PaneTitleChanged]
+            vec![
+                StoreEvent::PaneTitleChanged,
+                StoreEvent::AgentSessionContentChanged,
+            ]
         );
         for e in accepted(StoreEvent::is_silent) {
             assert!(!e.touches_workspace(), "{e:?} 会叫醒根视图,静默白做");
