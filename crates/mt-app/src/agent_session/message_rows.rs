@@ -131,7 +131,9 @@ pub(super) fn message_markdown_style(
         .text_color(tokens.text_strong);
     let table_cell = StyleRefinement::default().min_w(px(72.0));
 
-    // 行内代码：orca `rounded-[5px] border px-[0.3em] py-[0.1em] text-[0.857em]`
+    // 行内代码：orca `rounded-[5px] border px-[0.3em] py-[0.1em]`，字号
+    // `var(--chat-inline-code-ratio)` = 代码字号 / 正文字号 em，即在正文里就是「代码文字大小」
+    // 那一档（设置页说明写的就是它管行内代码；12-10 E2E：此前跟着正文字号走）
     let mut inline_code = StyleRefinement::default()
         .bg(tokens.inline_code_bg)
         .border_1()
@@ -139,7 +141,7 @@ pub(super) fn message_markdown_style(
         .px(px(4.0))
         .py(px(1.0));
     inline_code.corner_radii = all_corners(5.0);
-    inline_code.text.font_size = Some(px((typo.body_px * 0.857).max(9.0)).into());
+    inline_code.text.font_size = Some(typo.code_size().into());
 
     let body = typo.body_size();
     gpui_base::TextViewStyle::default()
@@ -290,28 +292,42 @@ fn copy_to_clipboard(text: &str, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
-/// 跳转落点：被引用的消息跳过去后描 1.5s 的 accent 环（orca `landing ring`）。环是绝对定位的
-/// 覆盖层，不改行高（虚拟列表量过的高度不用重测）。
-fn landing_ring(child: impl IntoElement, landing: bool, tokens: ChatTokens) -> AnyElement {
-    if !landing {
-        return child.into_any_element();
-    }
-    div()
-        .relative()
-        .w_full()
-        .child(child)
-        .child(
-            div()
-                .absolute()
-                .top(px(-4.0))
-                .bottom(px(-4.0))
-                .left(px(-6.0))
-                .right(px(-6.0))
-                .rounded(px(10.0))
-                .border_2()
-                .border_color(ui::with_alpha(tokens.accent, 0.55)),
-        )
-        .into_any_element()
+/// 跳转落点：被引用的消息跳过去后描 1.5s 的环（orca `NATIVE_CHAT_ROW_LANDING_RING`：
+/// `-inset-1 rounded-md ring-2 ring-ring`）。环是挂在行（`group` 那一层）里的绝对定位覆盖层，
+/// 不改行高（虚拟列表量过的高度不用重测）。
+///
+/// `controls_below`：这一行的操作行悬停才出、落在下方 16px 的空隙里（旧回复、用户消息）。
+/// 操作行露出来时（悬停所在行，或复制后常显 `controls_shown`）环的下边跟着下移、把它圈进来，
+/// 不从按钮中间横穿（orca `hover:after:-bottom-4`；12-10 E2E：环的下边压在操作行上）。这里的
+/// 操作槽是 16px、24px 的按钮居中溢出上下各 4px，图标在槽内 1–15px，下移到 18px 才不压图标。
+fn landing_ring(
+    landing: bool,
+    group: &SharedString,
+    controls_below: bool,
+    controls_shown: bool,
+    tokens: ChatTokens,
+) -> Option<AnyElement> {
+    const INSET: f32 = -4.0;
+    const AROUND_CONTROLS: f32 = -18.0;
+    landing.then(|| {
+        div()
+            .absolute()
+            .top(px(INSET))
+            .left(px(INSET))
+            .right(px(INSET))
+            .bottom(px(if controls_below && controls_shown {
+                AROUND_CONTROLS
+            } else {
+                INSET
+            }))
+            .when(controls_below, |el| {
+                el.group_hover(group.clone(), |s| s.bottom(px(AROUND_CONTROLS)))
+            })
+            .rounded(px(6.0))
+            .border_2()
+            .border_color(tokens.ring)
+            .into_any_element()
+    })
 }
 
 // ─────────────────────────────── 助手正文 ───────────────────────────────
@@ -365,6 +381,14 @@ pub(super) fn render_assistant_message(
     let controls = actions.map(|actions| {
         render_agent_controls(key, message_id, raw_markdown, actions, &group, ix, env, view)
     });
+    // 旧回复的操作行悬停才出、在正文下方的空隙里；最新回复的操作行在流里，环本来就圈着它
+    let ring = landing_ring(
+        env.landing_key == Some(key),
+        &group,
+        actions.is_some_and(|a| !a.is_latest),
+        env.copied_msg_id == Some(format!("asst:{message_id}").as_str()),
+        tokens,
+    );
     let message = div()
         .id(SharedString::from(format!("asst-msg-{message_id}-{ix}")))
         .group(group)
@@ -385,12 +409,13 @@ pub(super) fn render_assistant_message(
             );
         })
         .child(body)
-        .children(controls);
+        .children(controls)
+        .children(ring);
 
     centered(
         typo,
         div().w_full().pt(row_top_gap(ix, compact_top)).child(wrap_search_highlight(
-            landing_ring(message, env.landing_key == Some(key), tokens),
+            message,
             search_match,
             tokens,
         )),
@@ -741,6 +766,13 @@ pub(super) fn render_user_bubble(
     };
     let view_menu = view.clone();
     let cwd_menu = env.cwd.to_path_buf();
+    let ring = landing_ring(
+        env.landing_key == Some(key),
+        &group,
+        send_failed.is_none(),
+        is_copied,
+        tokens,
+    );
     let row = div()
         .id(SharedString::from(format!("user-row-{id}-{ix}")))
         .group(group)
@@ -755,12 +787,13 @@ pub(super) fn render_user_bubble(
         })
         .child(bubble)
         .children(failed_line)
-        .when(send_failed.is_none(), |el| el.child(meta));
+        .when(send_failed.is_none(), |el| el.child(meta))
+        .children(ring);
 
     centered(
         typo,
         div().w_full().pt(row_top_gap(ix, compact_top)).child(wrap_search_highlight(
-            landing_ring(row, env.landing_key == Some(key), tokens),
+            row,
             search_match,
             tokens,
         )),
@@ -1451,23 +1484,26 @@ pub(super) fn render_notice_row(
     });
 
     let details_box = (details_open && has_details).then(|| {
-        div()
-            .id(SharedString::from(format!("notice-det-box-{id}-{ix}")))
-            .mt(px(4.0))
-            .max_h(px(256.0))
-            .overflow_y_scroll()
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(tokens.code_border)
-            .bg(tokens.code_bg)
-            .child(
-                ui::mono(div())
-                    .text_size(typo.xs_size())
-                    .line_height(relative(1.45))
-                    .text_color(tokens.code_fg)
-                    .child(truncate_display(details.unwrap_or_default(), 8000)),
-            )
+        super::chained_scroll::chained_scroll(
+            SharedString::from(format!("notice-det-chain-{id}-{ix}")),
+            div()
+                .id(SharedString::from(format!("notice-det-box-{id}-{ix}")))
+                .mt(px(4.0))
+                .max_h(px(256.0))
+                .overflow_y_scroll()
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(tokens.code_border)
+                .bg(tokens.code_bg)
+                .child(
+                    ui::mono(div())
+                        .text_size(typo.xs_size())
+                        .line_height(relative(1.45))
+                        .text_color(tokens.code_fg)
+                        .child(truncate_display(details.unwrap_or_default(), 8000)),
+                ),
+        )
     });
 
     let head = div()
@@ -1712,8 +1748,14 @@ pub(super) fn render_reasoning_entry(
             .text_color(faint)
             .into_any_element()
     } else {
-        let label = match duration_ms.filter(|&d| d > 0) {
-            Some(ms) => tr!("agentSession", "thinkingFor", duration = format_turn_elapsed(ms)),
+        // orca `nativeChatReasoningHeadline`：量到了时长就「Thought for Xs」（不足 1s 记 1s），
+        // 没量到（历史回放 / 子代理整块到达）才是「Thought」
+        let label = match duration_ms {
+            Some(ms) => tr!(
+                "agentSession",
+                "thinkingFor",
+                duration = format_turn_elapsed(ms.max(1000))
+            ),
             None => t("agentSession", "thinkingDone").to_string(),
         };
         div().truncate().child(label).into_any_element()
@@ -1746,25 +1788,29 @@ pub(super) fn render_reasoning_entry(
                     view.update(cx, |this, cx| this.toggle_expanded(&toggle_id, cx));
                 })
         });
+    // 框内滚轮先滚框、到边界再交给时间线（`chained_scroll`）
     let body = (is_open && has_text).then(|| {
-        div()
-            .id(SharedString::from(format!("wl-think-body-{entry_id}-{row_ix}")))
-            .mt(px(4.0))
-            .max_h(px(320.0))
-            .overflow_y_scroll()
-            .pl(px(22.0))
-            .text_size(typo.body_size())
-            .line_height(typo.body_line_height())
-            .text_color(faint)
-            .child(
-                gpui_base::TextView::markdown(
-                    SharedString::from(format!("think-md-{entry_id}")),
-                    SharedString::from(truncate_display(text, 20_000)),
-                )
-                .style(message_markdown_style(tokens, typo, faint, true))
-                .selectable(true)
-                .motion(stream_motion()),
-            )
+        super::chained_scroll::chained_scroll(
+            SharedString::from(format!("wl-think-chain-{entry_id}-{row_ix}")),
+            div()
+                .id(SharedString::from(format!("wl-think-body-{entry_id}-{row_ix}")))
+                .mt(px(4.0))
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .pl(px(22.0))
+                .text_size(typo.body_size())
+                .line_height(typo.body_line_height())
+                .text_color(faint)
+                .child(
+                    gpui_base::TextView::markdown(
+                        SharedString::from(format!("think-md-{entry_id}")),
+                        SharedString::from(truncate_display(text, 20_000)),
+                    )
+                    .style(message_markdown_style(tokens, typo, faint, true))
+                    .selectable(true)
+                    .motion(stream_motion()),
+                ),
+        )
     });
     div()
         .w_full()

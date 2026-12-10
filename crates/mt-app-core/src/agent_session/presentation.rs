@@ -227,13 +227,74 @@ pub fn extract_candidate_file_paths(markdown: &str) -> Vec<String> {
         if in_fence {
             continue;
         }
-        for raw_tok in line.split_whitespace() {
-            if let Some(cand) = clean_path_candidate(raw_tok) {
+        for span in path_token_spans(line) {
+            if let Some(cand) = clean_path_candidate(&line[span]) {
                 found.insert(cand);
             }
         }
     }
     found.into_iter().collect()
+}
+
+/// 路径候选在这里断开：空白、CJK 文字（汉字 / 假名 / 谚文）与全角标点。AI 的中文回复里路径常常
+/// 直接贴着汉字或全角标点（「例如，lib.rs」「改了crates/x.rs里的」「（见 a.rs）」），只按空白
+/// 分词会把整串当成一个候选、永远对不上真实文件。
+fn breaks_path_token(c: char) -> bool {
+    if c.is_whitespace() {
+        return true;
+    }
+    matches!(
+        c as u32,
+        0x2E80..=0x2FDF // CJK 部首 / 康熙部首
+            | 0x3000..=0x303F // CJK 符号与标点（、。「」【】〈〉……）
+            | 0x3040..=0x30FF // 平假名 / 片假名
+            | 0x3100..=0x31FF // 注音 / 谚文兼容字母 / 片假名扩展
+            | 0x3200..=0x33FF // 带圈 / 兼容 CJK
+            | 0x3400..=0x4DBF // 扩展 A
+            | 0x4E00..=0x9FFF // 基本汉字
+            | 0xAC00..=0xD7AF // 谚文音节
+            | 0xF900..=0xFAFF // 兼容汉字
+            | 0xFE30..=0xFE4F // CJK 兼容形式（竖排标点）
+            | 0xFF00..=0xFFEF // 全角 / 半角形式（，：；（）！？）
+            | 0x20000..=0x3FFFF // 扩展 B 及以后
+    ) || matches!(c, '“' | '”' | '‘' | '’' | '…' | '—' | '·')
+}
+
+/// 一行里的路径候选片段（字节区间）。提取与替换共用这一个口径，保证提取出的候选替换时
+/// 一定能在原文里找回来。
+///
+/// 行内代码 `` `…` ``（中间没有空白）整段算一个片段、里面的汉字不断开：代码记号里的路径本来
+/// 就是完整的（`docs/计划.md`），按 CJK 断开反而切碎了它。
+fn path_token_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '`'
+            && let Some(close) = line[i + 1..].find('`')
+            && close > 0
+            && !line[i + 1..i + 1 + close].chars().any(char::is_whitespace)
+        {
+            // 跳过整个代码记号（含收尾的反引号），片段在它之后照常延续
+            start.get_or_insert(i);
+            let end = i + 1 + close + 1;
+            while chars.peek().is_some_and(|(j, _)| *j < end) {
+                chars.next();
+            }
+            continue;
+        }
+        if breaks_path_token(c) {
+            if let Some(s) = start.take() {
+                spans.push(s..i);
+            }
+        } else {
+            start.get_or_insert(i);
+        }
+    }
+    if let Some(s) = start {
+        spans.push(s..line.len());
+    }
+    spans
 }
 
 fn clean_path_candidate(raw: &str) -> Option<String> {
@@ -361,28 +422,31 @@ pub fn linkify_verified_file_paths(
 
 fn linkify_single_line(line: &str, verified_abs: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(line.len() + 32);
-    let mut i = 0usize;
-    let bytes = line.as_bytes();
+    let mut cursor = 0usize;
     let mut in_link_bracket = false;
     let mut in_link_paren = false;
+    // 片段之前出现过的反引号个数：奇数 = 片段落在一段带空白的行内代码里（`cargo test a.rs`），
+    // 那里面改成链接语法只会原样显示成 `[a.rs](mt-file://…)`
+    let mut ticks_before = 0usize;
 
-    while i < bytes.len() {
-        let ch = line[i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            out.push(ch);
-            i += ch.len_utf8();
+    for span in path_token_spans(line) {
+        let gap = &line[cursor..span.start];
+        ticks_before += gap.matches('`').count();
+        out.push_str(gap);
+        cursor = span.end;
+        let token = &line[span];
+        let inside_code = ticks_before % 2 == 1;
+        let token_ticks = token.matches('`').count();
+        ticks_before += token_ticks;
+        if inside_code || token_ticks % 2 == 1 {
+            out.push_str(token);
             continue;
         }
-        let start = i;
-        while i < bytes.len() {
-            let c = line[i..].chars().next().unwrap();
-            if c.is_whitespace() {
-                break;
-            }
-            i += c.len_utf8();
-        }
-        let token = &line[start..i];
         if token.contains("](") || token.starts_with("http://") || token.starts_with("https://") {
+            // `[foo bar](x)` 的后半截：链接文字到此结束
+            if token.contains("](") {
+                in_link_bracket = false;
+            }
             out.push_str(token);
             continue;
         }
@@ -423,6 +487,7 @@ fn linkify_single_line(line: &str, verified_abs: &HashMap<String, String>) -> St
             out.push_str(token);
         }
     }
+    out.push_str(&line[cursor..]);
     out
 }
 
@@ -673,6 +738,55 @@ mod tests {
 
         let decoded = decode_mt_file_link("mt-file://D:/repo/my%20file.rs");
         assert_eq!(decoded.as_deref(), Some("D:/repo/my file.rs"));
+    }
+
+    /// 12-10 E2E：紧贴汉字 / 全角标点的路径不变成链接。提取与替换按同一口径在 CJK 与全角标点处断开。
+    #[test]
+    fn 紧贴中文与全角标点的路径也能提取并变成链接() {
+        let verified: HashMap<String, String> = [
+            ("lib.rs", "D:/r/lib.rs"),
+            ("a.rs", "D:/r/a.rs"),
+            ("crates/x.rs", "D:/r/crates/x.rs"),
+            ("docs/计划.md", "D:/r/docs/计划.md"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let link = |p: &str| encode_mt_file_link(&verified[p]);
+        let cases: &[(&str, &str, String)] = &[
+            ("例如，lib.rs", "lib.rs", format!("例如，[lib.rs]({})", link("lib.rs"))),
+            ("a.rs，并把", "a.rs", format!("[a.rs]({})，并把", link("a.rs"))),
+            (
+                "改了crates/x.rs里的",
+                "crates/x.rs",
+                format!("改了[crates/x.rs]({})里的", link("crates/x.rs")),
+            ),
+            ("（见 a.rs）", "a.rs", format!("（见 [a.rs]({})）", link("a.rs"))),
+            ("`a.rs`。", "a.rs", format!("[`a.rs`]({})。", link("a.rs"))),
+            // 代码记号里的路径整段算一个候选，里面的汉字不断开
+            (
+                "看`docs/计划.md`里的",
+                "docs/计划.md",
+                format!("看[`docs/计划.md`]({})里的", link("docs/计划.md")),
+            ),
+        ];
+        for (md, cand, linked) in cases {
+            let cands = extract_candidate_file_paths(md);
+            assert!(cands.contains(&cand.to_string()), "{md}：候选 {cands:?} 里应有 {cand}");
+            assert_eq!(&linkify_verified_file_paths(md, &verified), linked, "{md}");
+        }
+        // 带空白的行内代码里不改链接语法（否则原样显示成 `[a.rs](mt-file://…)`）
+        let md = "运行 `cargo test a.rs` 之后";
+        assert_eq!(linkify_verified_file_paths(md, &verified), md);
+        // 已有链接的文字与 URL 不动；`[foo bar](x)` 之后的路径照常识别
+        let md = "[说明 文档](docs/a.md) 与 a.rs";
+        assert_eq!(
+            linkify_verified_file_paths(md, &verified),
+            format!("[说明 文档](docs/a.md) 与 [a.rs]({})", link("a.rs"))
+        );
+        // 纯中文 / 版本号 / 网址不产生候选
+        assert!(extract_candidate_file_paths("你好，世界。版本 1.2.3").is_empty());
+        assert!(extract_candidate_file_paths("见 https://example.com/a.rs。").is_empty());
     }
 
     #[test]

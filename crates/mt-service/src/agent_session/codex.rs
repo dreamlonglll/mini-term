@@ -1485,13 +1485,20 @@ fn parse_codex_item_event(
                 Vec::new()
             }
         }
+        // 推理时长 = `item/started` 到 `item/completed`（orca `codex-structured-journal-items.ts`：
+        // 没记到开头的完成事件不报时长）。app-server 的 reasoning 条目不带 `durationMs`
         "reasoning" => {
             if completed {
+                let started = tool_started_at.lock().remove(&item_id);
+                let duration_ms = item.get("durationMs").and_then(Value::as_u64).or_else(|| {
+                    started.and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                });
                 vec![DriverEvent::ThinkingFinished {
                     item_id,
-                    duration_ms: item.get("durationMs").and_then(Value::as_u64),
+                    duration_ms,
                 }]
             } else {
+                tool_started_at.lock().entry(item_id).or_insert(now_ms);
                 Vec::new()
             }
         }
@@ -1990,5 +1997,23 @@ mod sandbox_policy_tests {
             default_write
         );
         assert_eq!(codex_turn_sandbox_policy(PermissionMode::Manual, None), default_write);
+    }
+
+    /// 推理条目从 `item/started` 计时到 `item/completed`；只看到完成（历史回放）的不报时长。
+    #[test]
+    fn reasoning_duration_spans_started_to_completed() {
+        let started_at = Mutex::new(HashMap::new());
+        let item = json!({ "type": "reasoning", "id": "rs_1", "summary": [] });
+        assert!(parse_codex_item_event(&item, false, 1_000, &started_at).is_empty());
+        let done = parse_codex_item_event(&item, true, 7_250, &started_at);
+        assert!(matches!(
+            done.as_slice(),
+            [DriverEvent::ThinkingFinished { duration_ms: Some(6_250), .. }]
+        ));
+        let replayed = parse_codex_item_event(&item, true, 9_000, &started_at);
+        assert!(matches!(
+            replayed.as_slice(),
+            [DriverEvent::ThinkingFinished { duration_ms: None, .. }]
+        ));
     }
 }
