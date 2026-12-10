@@ -37,7 +37,7 @@ use gpui_component::input::{
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
     AgentThreadState, FollowUpBehavior, ModelOption, STEER_CHORD_HOLD_MS, SteerPreview,
-    ComposerPlaceholder, ToolbarFit, composer_placeholder, model_search_matches,
+    ComposerPlaceholder, ToolbarFit, composer_placeholder, model_option_search_matches,
     running_send_behavior,
     BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
     ComposerTriggerKind, DraftInlineToken, InlinePillKind, KeyedRow,
@@ -82,6 +82,8 @@ mod code_block;
 mod composer;
 mod context_ring;
 mod diff_view;
+#[cfg(test)]
+mod e2e_fix_tests;
 mod find;
 mod icons;
 mod interaction;
@@ -191,6 +193,14 @@ pub(super) enum CompletionKind {
     File,
     Command,
     Skill,
+}
+
+/// 输入框要截下来的导航键（见 `handle_composer_nav_key`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComposerNavKey {
+    Up,
+    Down,
+    Tab,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +330,9 @@ pub struct AgentSessionView {
     /// 单独按住 Ctrl/Cmd 已满 150ms（主圆钮改形，orca `useNativeChatSteerChordPreview`）。
     pub(super) steer_chord_held: bool,
     steer_chord_task: Option<Task<()>>,
+    /// 鼠标停在哪一条排队行上（按稳定 id 记）：编辑 / 删除钮只在这一行渲染。不用
+    /// `group_hover` 切 display —— 显隐在 paint 阶段才翻转，新显示的元素没 prepaint，gpui abort。
+    pub(super) hovered_queued_row: Option<u64>,
     /// 上一帧控件行的分档（「…」弹层开着时沿用，成员不变）。
     pub(super) last_toolbar_fit: RefCell<ToolbarFit>,
     context_ring_hovered: bool,
@@ -632,6 +645,7 @@ impl AgentSessionView {
             mode_highlight: 0,
             steer_chord_held: false,
             steer_chord_task: None,
+            hovered_queued_row: None,
             last_toolbar_fit: RefCell::new(ToolbarFit::default()),
             context_ring_hovered: false,
             context_popover_hovered: false,
@@ -1859,7 +1873,7 @@ impl AgentSessionView {
         state
             .available_models
             .iter()
-            .filter(|m| model_search_matches(&query, &m.label, &m.id))
+            .filter(|m| model_option_search_matches(&query, m))
             .cloned()
             .collect()
     }
@@ -1956,14 +1970,18 @@ impl AgentSessionView {
                 return;
             }
             key if key.chars().count() == 1 && !ks.modifiers.modified() => {
-                // 首字母跳转：从当前项之后找第一个以该字母开头的
-                let needle = key.to_lowercase();
-                let hit = (1..=len).map(|step| (cur + step) % len).find(|&i| {
-                    composer::permission_mode_label(modes[i])
-                        .to_lowercase()
-                        .starts_with(&needle)
-                });
-                match hit {
+                // 首字母跳转：界面语言的档名 + 英文档名都认（中文界面下按 A / F 也能跳，
+                // 见 `menu_typeahead_target`）
+                let names: Vec<Vec<&str>> = modes
+                    .iter()
+                    .map(|&m| {
+                        vec![
+                            composer::permission_mode_label(m),
+                            composer::permission_mode_label_in(mt_i18n::Locale::En, m),
+                        ]
+                    })
+                    .collect();
+                match mt_app_core::agent_session::menu_typeahead_target(&names, cur, key) {
                     Some(i) => self.mode_highlight = i,
                     None => return,
                 }
@@ -2256,6 +2274,8 @@ impl AgentSessionView {
         self.dismissed_trigger_key = None;
         self.draft_save_task = None;
         self.composer_notices.on_draft_cleared();
+        // 发出去了：旧的发送 / 命令错误一并清掉（orca 同上 `run_host_command`）
+        self.composer_notices.clear_kind(ComposerNoticeKind::CommandError);
         self.history_cursor.exit_on_edit();
         self.suppress_history_exit = true;
         self.composer_input.update(cx, |input, cx| {
@@ -3053,73 +3073,99 @@ impl AgentSessionView {
             return;
         }
 
-        // 补全浮层打开时，支持 ↑ / ↓ / Tab 快速选择
-        if let Some(popup) = self.completion.as_mut() {
-            if !popup.items.is_empty() {
-                let len = popup.items.len();
-                match ks.key.as_str() {
-                    "up" => {
-                        popup.selected = if popup.selected == 0 {
-                            len - 1
-                        } else {
-                            popup.selected - 1
-                        };
-                        self.scroll_completion_to_selected();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "down" => {
-                        popup.selected = (popup.selected + 1) % len;
-                        self.scroll_completion_to_selected();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "tab" => {
-                        // Tab 只补全（命令不派发，orca `use-native-chat-composer-keydown`）
-                        let idx = popup.selected;
-                        cx.stop_propagation();
-                        self.apply_completion_with(idx, false, window, cx);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            return;
-        }
-
-        // 补全关闭且无修饰键时：↑ / ↓ 历史消息取回（§5.6）
+        let nav = match ks.key.as_str() {
+            "up" => Some(ComposerNavKey::Up),
+            "down" => Some(ComposerNavKey::Down),
+            "tab" => Some(ComposerNavKey::Tab),
+            _ => None,
+        };
         let no_mods = !ks.modifiers.control
             && !ks.modifiers.alt
             && !ks.modifiers.platform
             && !ks.modifiers.shift;
-        // 有附件时不进历史浏览（取回会把附件晾在一边，orca 同样禁用）
-        if no_mods && ks.key.as_str() == "up" && self.attachments.is_empty() {
-            let (cur_text, on_first_line) = {
-                let inp = self.composer_input.read(cx);
-                (inp.value().to_string(), inp.cursor_position().line == 0)
-            };
-            if let Some(st) = self.snapshot(cx)
-                && let Some(hist) = self
-                    .history_cursor
-                    .navigate_up(&st.turns, &cur_text, on_first_line)
-            {
-                self.show_recalled_history(hist, window, cx);
-                cx.stop_propagation();
+        if let Some(nav) = nav
+            && self.handle_composer_nav_key(nav, no_mods, window, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    /// 输入框里的 ↑ / ↓ / Tab：补全菜单打开时移动选中项 / 补全（不论修饰键）；菜单关着时无修饰键的
+    /// ↑ / ↓ 浏览历史（§5.6）。返回是否用掉了这个键（用掉了就别再交给输入框移光标 / 缩进）。
+    ///
+    /// 真机上这三个键先被 Textarea 自己的 `MoveUp` / `MoveDown` / `IndentInline` 绑定接走、
+    /// 冒泡阶段的 `on_key_down` 收不到，所以输入卡在捕获阶段拦这三个动作再调到这里
+    /// （`composer.rs` 的 `input_region`）；`handle_composer_key_down` 也走这里，单测口径不变。
+    pub(super) fn handle_composer_nav_key(
+        &mut self,
+        key: ComposerNavKey,
+        no_mods: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 补全浮层打开时，支持 ↑ / ↓ / Tab 快速选择；菜单开着时不进历史浏览
+        if let Some(popup) = self.completion.as_mut() {
+            if popup.items.is_empty() {
+                return false;
             }
-        } else if no_mods && ks.key.as_str() == "down" && self.history_cursor.is_active() {
-            let on_last_line = {
-                let inp = self.composer_input.read(cx);
-                let last_line = inp.value().matches('\n').count();
-                inp.cursor_position().line as usize >= last_line
-            };
-            if let Some(st) = self.snapshot(cx)
-                && let Some(hist) = self.history_cursor.navigate_down(&st.turns, on_last_line)
-            {
-                self.show_recalled_history(hist, window, cx);
-                cx.stop_propagation();
+            let len = popup.items.len();
+            match key {
+                ComposerNavKey::Up => {
+                    popup.selected = if popup.selected == 0 {
+                        len - 1
+                    } else {
+                        popup.selected - 1
+                    };
+                }
+                ComposerNavKey::Down => popup.selected = (popup.selected + 1) % len,
+                ComposerNavKey::Tab => {
+                    // Tab 只补全（命令不派发，orca `use-native-chat-composer-keydown`）
+                    let idx = popup.selected;
+                    self.apply_completion_with(idx, false, window, cx);
+                    return true;
+                }
             }
+            self.scroll_completion_to_selected();
+            cx.notify();
+            return true;
+        }
+
+        // 补全关闭且无修饰键时：↑ / ↓ 历史消息取回（§5.6）
+        if !no_mods {
+            return false;
+        }
+        match key {
+            // 有附件时不进历史浏览（取回会把附件晾在一边，orca 同样禁用）
+            ComposerNavKey::Up if self.attachments.is_empty() => {
+                let (cur_text, on_first_line) = {
+                    let inp = self.composer_input.read(cx);
+                    (inp.value().to_string(), inp.cursor_position().line == 0)
+                };
+                if let Some(st) = self.snapshot(cx)
+                    && let Some(hist) = self
+                        .history_cursor
+                        .navigate_up(&st.turns, &cur_text, on_first_line)
+                {
+                    self.show_recalled_history(hist, window, cx);
+                    return true;
+                }
+                false
+            }
+            ComposerNavKey::Down if self.history_cursor.is_active() => {
+                let on_last_line = {
+                    let inp = self.composer_input.read(cx);
+                    let last_line = inp.value().matches('\n').count();
+                    inp.cursor_position().line as usize >= last_line
+                };
+                if let Some(st) = self.snapshot(cx)
+                    && let Some(hist) = self.history_cursor.navigate_down(&st.turns, on_last_line)
+                {
+                    self.show_recalled_history(hist, window, cx);
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -3657,9 +3703,23 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 执行宿主斜杠命令（orca `structured-agent-session-composer.ts`）。成功返回 `true`；参数
-    /// 解析不了时在输入卡上方提示条里报错、草稿留着（返回 `false`）。
+    /// 执行宿主斜杠命令（orca `structured-agent-session-composer.ts`）。成功返回 `true`，并清掉
+    /// 提示条里旧的命令错误（orca 每次命令有了结果都 `onError(error)`，成功时为 null）；参数
+    /// 解析不了时在输入卡上方提示条里报错（同类替换）、草稿留着（返回 `false`）。
     pub(super) fn run_host_command(
+        &mut self,
+        command: HostSlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ok = self.execute_host_command(command, window, cx);
+        if ok && self.composer_notices.clear_kind(ComposerNoticeKind::CommandError) {
+            cx.notify();
+        }
+        ok
+    }
+
+    fn execute_host_command(
         &mut self,
         command: HostSlashCommand,
         window: &mut Window,
@@ -4907,7 +4967,13 @@ impl AgentSessionView {
             }
         };
         let gap = typo.sp(if compact { 2.0 } else { 3.0 });
-        let pad_y = typo.sp(if compact { 2.0 } else { 6.0 });
+        // 贴顶档不留上下内边距：面板矮到时间线只剩顶栏那 24px（dock 收掉时间线下限）时，
+        // 带着 8px 内边距的标题下半截会被时间线区裁掉（B4 E2E：170px 高时标题被截一半）
+        let pad_y = if cramped {
+            px(0.0)
+        } else {
+            typo.sp(if compact { 2.0 } else { 6.0 })
+        };
         div()
             .size_full()
             .min_h(px(0.0))
@@ -5487,6 +5553,7 @@ impl Render for AgentSessionView {
         };
         let timeline_area = div()
             .id((root_eid.clone(), "timeline"))
+            .debug_selector(|| "agent-timeline-area".into())
             .relative()
             .flex_1()
             .min_h(timeline_floor)
@@ -8020,6 +8087,14 @@ mod tests {
                 v.handle_composer_enter_action(false, false, window, cx);
                 assert!(v.model_popover_open);
                 assert_eq!(v.composer_input.read(cx).value(), "");
+                // 宿主命令成功：旧的命令错误随之清掉（orca 每次命令有结果都 onError(error|null)）
+                assert!(
+                    !v.composer_notices
+                        .ordered()
+                        .iter()
+                        .any(|n| n.kind == ComposerNoticeKind::CommandError),
+                    "成功的宿主命令清掉旧错误"
+                );
             });
         });
         assert_eq!(
@@ -8052,7 +8127,8 @@ mod tests {
         let kinds: Vec<ComposerNoticeKind> = view.read_with(&*vcx, |v, _| {
             v.composer_notices.ordered().iter().map(|n| n.kind).collect()
         });
-        assert_eq!(kinds, [ComposerNoticeKind::CommandError]);
+        // 隐藏字符提示随草稿清空消失；第 5 步的命令错误已被之后成功的 `/model` 清掉
+        assert!(kinds.is_empty(), "{kinds:?}");
     }
 
     /// B4：非图片文件作为行内文件 pill 插到光标处、读不到的报在提示条里（R2#15 / R2#27）；

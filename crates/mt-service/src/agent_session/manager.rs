@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use mt_ai::AgentKind;
@@ -158,6 +158,11 @@ struct SessionSlot {
     active_checkpoint: RwLock<Option<PendingCheckpoint>>,
     /// 取消旧事件泵任务的句柄（重连时替换）。
     pump_abort: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
+    /// Claude：用户中途选了完全访问，但当时的进程不是以完全访问启动的、只退到了别的档 ——
+    /// 下次拉起进程时以完全访问启动（orca `launchIntent.permissionMode`）。进程上报的实时档
+    /// （`system/status`）会把会话的 `permission_mode` 改成退到的那档，所以意图单独记在这里；
+    /// 之后再选别的档就作废，拉起进程时消费。只在内存里（重启应用后按落库的实时档启动）。
+    full_access_on_launch: AtomicBool,
 }
 
 impl SessionSlot {
@@ -171,6 +176,7 @@ impl SessionSlot {
             tab_order,
             active_checkpoint: RwLock::new(None),
             pump_abort: parking_lot::Mutex::new(None),
+            full_access_on_launch: AtomicBool::new(false),
         }
     }
 
@@ -1382,14 +1388,53 @@ impl AgentSessionManager {
             };
             let cwd = slot.state.read().cwd.clone();
             let guard = slot.driver_handle.lock().await;
+            // 「下次以完全访问启动」的意图：选了别的档就作废（在句柄锁里改，与各次切换同序）
+            if mode != PermissionMode::FullAccess {
+                slot.full_access_on_launch.store(false, Ordering::Release);
+            }
             match &*guard {
                 ActiveDriverHandle::Claude(proc_arc) => {
-                    if let Err(err) = proc_arc.set_permission_mode(mode).await {
+                    // 依次写、最后一个被接受的生效（`claude_permission_ladder`）；持着 driver
+                    // 句柄锁，后来的切换排在这一串后面，不会被它的晚到结果盖掉
+                    let mut applied = None;
+                    let mut last_err = None;
+                    for step in super::claude::claude_permission_ladder(
+                        mode,
+                        proc_arc.launched_full_access(),
+                    ) {
+                        match proc_arc.set_permission_mode(step).await {
+                            Ok(()) => applied = Some(step),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    let falls_back = mode == PermissionMode::FullAccess
+                        && !proc_arc.launched_full_access();
+                    if falls_back {
+                        // 不论退到哪档，下次拉起进程都以完全访问启动
+                        slot.full_access_on_launch.store(true, Ordering::Release);
+                        // 界面照实显示进程眼下跑的档（不指望 CLI 一定回 `system/status`）；
+                        // 一档都没切成时进程还在原来那档，回退到切换前的显示交给下一条状态上报
+                        if let Some(step) = applied {
+                            mgr.apply_driver_event(&sid, DriverEvent::ModeChanged(step));
+                        }
+                    }
+                    let text = match applied {
+                        Some(step) if step == mode => None,
+                        // 完全访问没切进去、退到了别的档：说清楚眼下按哪档跑、何时生效
+                        // （orca `claude-full-access-refusal-notice.ts`「not started with Full access」）
+                        Some(step) if falls_back => Some(mt_i18n::tr!(
+                            "agentSession",
+                            "modeFullAccessNotLaunched",
+                            mode = claude_permission_mode_label(step)
+                        )),
+                        _ => last_err.map(|err| format!("切换权限模式失败: {err:#}")),
+                    };
+                    if let Some(text) = text {
                         mgr.apply_driver_event(
                             &sid,
                             DriverEvent::Notice {
                                 level: NoticeLevel::Warning,
-                                text: format!("切换权限模式失败: {err:#}"),
+                                text,
                             },
                         );
                     }
@@ -2237,6 +2282,15 @@ impl AgentSessionManager {
                 st.pending_rewind.clone(),
             )
         };
+        // 中途选了完全访问却没切进去（见 `SessionSlot::full_access_on_launch`）：这次以完全访问启动
+        let mode = if slot.full_access_on_launch.swap(false, Ordering::AcqRel)
+            && driver == AgentDriverKind::ClaudeStream
+            && mode != PermissionMode::Plan
+        {
+            PermissionMode::FullAccess
+        } else {
+            mode
+        };
         let pending_fork = {
             let mut pf = slot.pending_fork.write();
             let v = *pf;
@@ -2647,6 +2701,18 @@ impl AgentSessionManager {
     fn emit_event(&self, ev: AgentManagerEvent) {
         let _ = self.events_tx.send(ev);
     }
+}
+
+/// 提示文案里的权限档名（与输入卡权限下拉同一组 i18n 键）。
+fn claude_permission_mode_label(mode: PermissionMode) -> &'static str {
+    let key = match mode {
+        PermissionMode::Manual => "modeManual",
+        PermissionMode::AcceptEdits => "modeAcceptEdits",
+        PermissionMode::Plan => "modePlan",
+        PermissionMode::Auto => "modeAuto",
+        PermissionMode::FullAccess => "modeFullAccess",
+    };
+    mt_i18n::t("agentSession", key)
 }
 
 /// 内存库 / 无头测试用的随机 checkpoint 命名空间（不与任何真实数据目录的命名空间相撞）。

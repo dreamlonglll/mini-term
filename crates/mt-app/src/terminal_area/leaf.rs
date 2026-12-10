@@ -804,8 +804,11 @@ impl TerminalArea {
         let drop_pane_id = active_id.clone();
         // 拖拽中断(松手在窗外)后 gpui 会清 active_drag 并重画,与它与门就不必
         // 到处补清理 —— 与 `project_list.rs` 里那份高亮同一套判据。
-        let file_drop_over =
-            cx.has_active_drag() && self.file_drop_pane.as_deref() == Some(active_id.as_str());
+        // GUI 会话 pane 不画这一套(虚线框 +「释放以插入路径」):会话视图自己有 orca 那份
+        // 80% 遮罩 + 虚线卡片(`agent_session` 的拖放层),两套叠着画时小标签正好盖住卡片标题
+        let file_drop_over = active_agent_sid.is_none()
+            && cx.has_active_drag()
+            && self.file_drop_pane.as_deref() == Some(active_id.as_str());
         // 方向导航要知道每个 pane 画在哪 —— canvas 只量不画,量完存进本视图。
         // 这里**故意不 notify**:量尺寸再触发重画就是每帧一个死循环。
         let this = cx.entity();

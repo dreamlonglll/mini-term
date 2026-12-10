@@ -544,19 +544,30 @@ fn score_query_match(spec: QueryScoreSpec<'_>) -> Option<i64> {
     None
 }
 
-/// 单条 Skill 的查询打分（越低越好；对齐 t3code `scoreProviderSkill`）。
-pub fn score_skill(skill: &SkillOption, query_lower: &str) -> Option<i64> {
+/// 只靠描述命中的分数：排在一切名字 / 别名命中（含子序列模糊）之后。
+///
+/// 口径对齐 orca `shared/native-chat/input/composer/native-chat-picker-items.ts` 的 `getMatchRank`：
+/// 名字分 0–3 档（精确 / 前缀 / 包含 / 子序列），名字没命中时描述只做子串包含、排第 4 档；
+/// `$` 菜单不比对描述（`buildNativeChatPickerItems` 的 `trigger === '/'`），scope 一律不比对。
+/// B4 曾给描述前缀 / 词界分 20–36，比名字的模糊命中（100+）还靠前（E2E：`/comp` 把描述里带
+/// 「compaction」的技能顶到前面）。
+const DESCRIPTION_MATCH_SCORE: i64 = 1_000_000;
+
+/// 名字没命中时按描述子串兜底（见 [`DESCRIPTION_MATCH_SCORE`]）。
+fn description_match(descriptions: &[&str], query_lower: &str) -> Option<i64> {
+    descriptions
+        .iter()
+        .any(|d| !d.is_empty() && d.to_lowercase().contains(query_lower))
+        .then_some(DESCRIPTION_MATCH_SCORE)
+}
+
+/// 单条 Skill 的查询打分（越低越好；名字档对齐 t3code `scoreProviderSkill`）。
+/// `match_descriptions`：`/` 菜单为 true（名字没命中时按描述子串兜底），`$` 菜单为 false。
+pub fn score_skill(skill: &SkillOption, query_lower: &str, match_descriptions: bool) -> Option<i64> {
     let name = skill.name.to_lowercase();
     let label = skill.display_label().to_lowercase();
-    let short_desc = skill
-        .short_description
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
-    let desc = skill.description.to_lowercase();
-    let scope = skill.scope.to_lowercase();
 
-    let candidates = [
+    let by_name = [
         score_query_match(QueryScoreSpec {
             value: &name,
             query: query_lower,
@@ -577,39 +588,20 @@ pub fn score_skill(skill: &SkillOption, query_lower: &str) -> Option<i64> {
             fuzzy_base: Some(110),
             boundary_markers: DEFAULT_BOUNDARIES,
         }),
-        score_query_match(QueryScoreSpec {
-            value: &short_desc,
-            query: query_lower,
-            exact_base: 20,
-            prefix_base: Some(22),
-            boundary_base: Some(24),
-            includes_base: Some(26),
-            fuzzy_base: None,
-            boundary_markers: DEFAULT_BOUNDARIES,
-        }),
-        score_query_match(QueryScoreSpec {
-            value: &desc,
-            query: query_lower,
-            exact_base: 30,
-            prefix_base: Some(32),
-            boundary_base: Some(34),
-            includes_base: Some(36),
-            fuzzy_base: None,
-            boundary_markers: DEFAULT_BOUNDARIES,
-        }),
-        score_query_match(QueryScoreSpec {
-            value: &scope,
-            query: query_lower,
-            exact_base: 40,
-            prefix_base: Some(42),
-            boundary_base: None,
-            includes_base: Some(44),
-            fuzzy_base: None,
-            boundary_markers: DEFAULT_BOUNDARIES,
-        }),
-    ];
-
-    candidates.into_iter().flatten().min()
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    if by_name.is_some() || !match_descriptions {
+        return by_name;
+    }
+    description_match(
+        &[
+            skill.short_description.as_deref().unwrap_or(""),
+            &skill.description,
+        ],
+        query_lower,
+    )
 }
 
 fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64> {
@@ -622,7 +614,7 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
             if skill_query.is_empty() {
                 return Some(0);
             }
-            if let Some(score) = score_skill(skill, skill_query) {
+            if let Some(score) = score_skill(skill, skill_query, true) {
                 return Some(score);
             }
             // 输入 `/sk` 等 `"skill"` 前缀时把 skills 兜底带出排在命令之后
@@ -635,37 +627,20 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
             command,
             description,
         } => {
-            let primary = command.name();
-            let desc = description.to_lowercase();
-            [
-                score_query_match(QueryScoreSpec {
-                    value: primary,
-                    query: query_lower,
-                    exact_base: 0,
-                    prefix_base: Some(2),
-                    boundary_base: Some(4),
-                    includes_base: Some(6),
-                    fuzzy_base: Some(100),
-                    boundary_markers: IDENT_BOUNDARIES,
-                }),
-                score_query_match(QueryScoreSpec {
-                    value: &desc,
-                    query: query_lower,
-                    exact_base: 20,
-                    prefix_base: Some(22),
-                    boundary_base: Some(24),
-                    includes_base: Some(26),
-                    fuzzy_base: None,
-                    boundary_markers: DEFAULT_BOUNDARIES,
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
+            score_query_match(QueryScoreSpec {
+                value: command.name(),
+                query: query_lower,
+                exact_base: 0,
+                prefix_base: Some(2),
+                boundary_base: Some(4),
+                includes_base: Some(6),
+                fuzzy_base: Some(100),
+                boundary_markers: IDENT_BOUNDARIES,
+            })
+            .or_else(|| description_match(&[description], query_lower))
         }
         SlashMenuItem::ProviderCommand(cmd) => {
             let primary = cmd.name.to_lowercase();
-            let desc = cmd.description.to_lowercase();
             // 别名与主名同档，只差 1 分：`/new` 精确命中别名时 `/clear` 排第一，
             // 但比不过另一条主名正好叫 `new` 的命令
             let alias_score = cmd
@@ -696,20 +671,11 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
                     boundary_markers: IDENT_BOUNDARIES,
                 }),
                 alias_score,
-                score_query_match(QueryScoreSpec {
-                    value: &desc,
-                    query: query_lower,
-                    exact_base: 20,
-                    prefix_base: Some(22),
-                    boundary_base: Some(24),
-                    includes_base: Some(26),
-                    fuzzy_base: None,
-                    boundary_markers: DEFAULT_BOUNDARIES,
-                }),
             ]
             .into_iter()
             .flatten()
             .min()
+            .or_else(|| description_match(&[&cmd.description], query_lower))
         }
     }
 }
@@ -784,7 +750,8 @@ pub fn search_skill_items(skills: &[SkillOption], query: &str) -> Vec<SkillOptio
     let mut ranked: Vec<(i64, String, SkillOption)> = visible
         .into_iter()
         .filter_map(|skill| {
-            let score = score_skill(&skill, &normalized)?;
+            // `$` 只比对名字：`$CODEX_HOME` 这类 shell 变量不该按描述命中技能（orca 同）
+            let score = score_skill(&skill, &normalized, false)?;
             let tb = format!("{}\0{}", skill.display_label().to_lowercase(), skill.name);
             Some((score, tb, skill))
         })
@@ -1093,6 +1060,62 @@ mod tests {
             SlashMenuItem::Skill(s) => assert_eq!(s.name, "mini-term-release"),
             other => panic!("expected skill, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn 描述只做子串兜底且排在名字命中之后_美元菜单不比对描述() {
+        let handoff = skill("handoff", "Prepare a handoff before compaction", "user");
+        let coupon = skill("co-map", "Unrelated", "project");
+        let items = vec![
+            SlashMenuItem::Skill(handoff.clone()),
+            SlashMenuItem::Skill(coupon.clone()),
+        ];
+        // `/comp`：co-map 只是名字子序列模糊命中，也要排在只靠描述命中的 handoff 前面（orca 第 3 档 < 第 4 档）
+        let ranking = rank_slash_menu_items(items, "comp");
+        let names: Vec<&str> = ranking
+            .items
+            .iter()
+            .map(|it| match it {
+                SlashMenuItem::Skill(s) => s.name.as_str(),
+                other => panic!("expected skill, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["co-map", "handoff"]);
+        assert_eq!(ranking.best, 0);
+
+        // 命令同样：名字没命中才看描述
+        let ranked = search_slash_menu_items(
+            vec![
+                SlashMenuItem::ProviderCommand(SlashCommandOption {
+                    name: "summarize".into(),
+                    description: "Compact the conversation".into(),
+                    ..Default::default()
+                }),
+                SlashMenuItem::ProviderCommand(SlashCommandOption {
+                    name: "compact".into(),
+                    description: "Shrink context".into(),
+                    ..Default::default()
+                }),
+            ],
+            "compact",
+        );
+        let names: Vec<String> = ranked
+            .iter()
+            .map(|it| match it {
+                SlashMenuItem::ProviderCommand(c) => c.name.clone(),
+                other => panic!("expected command, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["compact", "summarize"]);
+
+        // `$` 只比对名字；scope 两个菜单都不比对
+        let skills = vec![handoff, coupon];
+        assert!(search_skill_items(&skills, "compaction").is_empty());
+        assert_eq!(search_skill_items(&skills, "hand").len(), 1);
+        assert!(
+            search_slash_menu_items(vec![SlashMenuItem::Skill(skill("x", "", "project"))], "project")
+                .is_empty()
+        );
     }
 
     fn cmd(name: &str, builtin: bool, aliases: &[&str]) -> SlashCommandOption {

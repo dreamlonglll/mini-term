@@ -155,15 +155,18 @@ pub(super) const ICON_ARROW_UP: &[Shape] = &[
     ),
 ];
 
-/// 实心停止方块。
+/// 实心停止方块：照 orca 主圆钮 Stop 的 lucide `Square`（`size-3.5 fill-current`，
+/// `NC/composer/controls/NativeChatComposerActions.tsx:203`）—— 24 格里 18×18 的 rect（rx 2）
+/// 加 2 宽描边，外沿 20/24。换到 16 格：边长 13.333、四周各留 1.333、圆角 2（rx 2 + 半描边 1
+/// 再缩到 16 格）。按 14px 画外沿约 11.7px（B4 曾是 7.6/16 格 ≈ 6.7px，比 orca 小一圈）。
 pub(super) const ICON_STOP: &[Shape] = &[Shape::fill(
     Ink::Current,
     Geom::Rect {
-        x: u(4.2),
-        y: u(4.2),
-        w: u(7.6),
-        h: u(7.6),
-        round: u(1.4),
+        x: u(4.0 / 3.0),
+        y: u(4.0 / 3.0),
+        w: u(40.0 / 3.0),
+        h: u(40.0 / 3.0),
+        round: u(2.0),
     },
 )];
 

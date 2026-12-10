@@ -231,15 +231,63 @@ fn normalize_model_search(text: &str) -> String {
     out
 }
 
-/// 模型搜索匹配（orca 模型列表的 cmdk 过滤）：查询按空白拆成多个词，每个词（同样归一化）
-/// 都要出现在「显示名 + id」里；分隔符不计。空查询全匹配。
-pub fn model_search_matches(query: &str, label: &str, id: &str) -> bool {
-    let hay = format!("{} {}", normalize_model_search(label), normalize_model_search(id));
+/// 模型搜索匹配（orca `shared/native-chat/input/session-options/native-chat-model-search.ts`）：
+/// 查询按空白拆成多个词，每个词（同样归一化）都要整个出现在某一个字段里；分隔符不计，字段之间
+/// 不连读（归一化后的词不含空白，字段用空格隔开即可）。空查询全匹配。
+pub fn model_search_matches_fields(query: &str, fields: &[&str]) -> bool {
+    let hay = fields
+        .iter()
+        .map(|f| normalize_model_search(f))
+        .collect::<Vec<_>>()
+        .join(" ");
     query
         .split_whitespace()
         .map(normalize_model_search)
         .filter(|w| !w.is_empty())
         .all(|w| hay.contains(&w))
+}
+
+/// 只比对「显示名 + id」（没有完整模型选项时用）。
+pub fn model_search_matches(query: &str, label: &str, id: &str) -> bool {
+    model_search_matches_fields(query, &[label, id])
+}
+
+/// 一个模型选项是否命中搜索：orca 比对 id、显示名、描述三项（`nativeChatModelSearchIndex`）；
+/// 这里另加别名解析到的实际模型 id —— Claude 目录里的 id 是别名（`opus`），完整型号
+/// `claude-opus-5-5` 只在 `resolved_id` 里，不加的话搜「opus 5」一条都不出（B4 E2E）。
+pub fn model_option_search_matches(query: &str, model: &super::model::ModelOption) -> bool {
+    model_search_matches_fields(
+        query,
+        &[
+            &model.id,
+            &model.label,
+            model.description.as_deref().unwrap_or(""),
+            model.resolved_id.as_deref().unwrap_or(""),
+        ],
+    )
+}
+
+// ─── 菜单首字母跳转 ─────────────────────────────────────────────
+
+/// 下拉菜单的首字母跳转：从当前项的下一项起（绕回）找第一项「某个名字以所按字符开头」的，
+/// 同一字母连按就在同字母的几项间轮转。找不到返回 `None`（高亮不动）。
+///
+/// 口径来自 orca 权限下拉（`NC/session/options/controls/NativeChatPermissionModePicker.tsx`，
+/// Radix `DropdownMenuRadioItem` 自带 typeahead，按渲染出来的文字匹配）。Radix 只认界面上的
+/// 文字，中文界面下按 A / F 一项也匹配不上（B4 E2E）；这里每项可给多个名字 —— 界面语言的
+/// 标签 + 英文标签，中文界面照样能按 A（Ask / Accept / Approve 轮转）、F（Full access）跳。
+pub fn menu_typeahead_target(names: &[Vec<&str>], current: usize, key: &str) -> Option<usize> {
+    let len = names.len();
+    let needle = key.to_lowercase();
+    if len == 0 || needle.chars().count() != 1 || needle.trim().is_empty() {
+        return None;
+    }
+    let cur = current.min(len - 1);
+    (1..=len).map(|step| (cur + step) % len).find(|&i| {
+        names[i]
+            .iter()
+            .any(|n| n.trim_start().to_lowercase().starts_with(&needle))
+    })
 }
 
 // ─── 控件行分级收缩 ─────────────────────────────────────────────
@@ -459,6 +507,50 @@ mod tests {
         assert!(!model_search_matches("opus", "Sonnet", "claude-sonnet-4-5"));
         // 数字之间的分隔保留：4.5 不等于 45
         assert!(!model_search_matches("45", "Sonnet 4.5", "claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn 首字母跳转认英文名且同字母轮转() {
+        // 中文界面：标签是中文，第二个名字是英文标签
+        let names = vec![
+            vec!["请求审批", "Ask for approval"],
+            vec!["接受编辑", "Accept edits"],
+            vec!["代我审批", "Approve for me"],
+            vec!["完全访问", "Full access"],
+        ];
+        assert_eq!(menu_typeahead_target(&names, 0, "f"), Some(3));
+        assert_eq!(menu_typeahead_target(&names, 3, "F"), Some(3), "只有一项时停在原处");
+        // A 从当前项之后找起，依次轮转
+        assert_eq!(menu_typeahead_target(&names, 0, "a"), Some(1));
+        assert_eq!(menu_typeahead_target(&names, 1, "a"), Some(2));
+        assert_eq!(menu_typeahead_target(&names, 2, "a"), Some(0));
+        // 中文标签本身照样能匹配（直接上屏的汉字）
+        assert_eq!(menu_typeahead_target(&names, 0, "完"), Some(3));
+        assert_eq!(menu_typeahead_target(&names, 0, "z"), None);
+        assert_eq!(menu_typeahead_target(&names, 0, "ab"), None, "只认单个字符");
+        assert_eq!(menu_typeahead_target(&names, 0, " "), None);
+        assert_eq!(menu_typeahead_target(&[], 0, "a"), None);
+    }
+
+    #[test]
+    fn 模型选项搜索比对id显示名描述与解析后的实际id() {
+        let opus = super::super::model::ModelOption {
+            id: "opus".into(),
+            label: "Opus".into(),
+            description: Some("Most capable for complex work".into()),
+            resolved_id: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        };
+        // 完整型号只在 resolved_id 里（B4 E2E：搜「opus 5」无结果）
+        assert!(!model_search_matches("opus 5", &opus.label, &opus.id));
+        assert!(model_option_search_matches("opus 5", &opus));
+        assert!(model_option_search_matches("claude-opus-5-5", &opus));
+        // 描述也算（orca 三项之一）
+        assert!(model_option_search_matches("complex", &opus));
+        // 词不跨字段连读：「opusmost」不是任何一个字段的子串
+        assert!(!model_option_search_matches("opusmost", &opus));
+        assert!(!model_option_search_matches("sonnet", &opus));
+        assert!(model_option_search_matches("", &opus));
     }
 
     #[test]
