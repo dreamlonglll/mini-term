@@ -2914,7 +2914,7 @@ impl AgentSessionView {
         active: bool,
         tokens: ChatTokens,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let header_group = SharedString::from(format!("agent-pane-header-{}", self.id));
         let rest = ui::with_alpha(tokens.text_strong, 0.5);
         let full = tokens.text_strong;
@@ -2969,7 +2969,10 @@ impl AgentSessionView {
         .left_0()
         .size_full();
 
+        // 显出判定挂在整条顶栏上：指针在顶栏任何位置都显出（orca 口径），不只按钮簇
         div()
+            .id("agent-pane-header")
+            .group(header_group.clone())
             .absolute()
             .top_0()
             .left_0()
@@ -2982,7 +2985,9 @@ impl AgentSessionView {
             .child(
                 div()
                     .id("agent-pane-header-actions")
-                    .group(header_group.clone())
+                    // 时间线的覆盖式滚动条从面板顶部画起，压在 ⚙ 下面：按钮簇不挡的话，
+                    // 点 ⚙ 会同时点到滚动条轨道、时间线翻一页（12-10 B1 E2E）
+                    .occlude()
                     .flex()
                     .items_center()
                     .opacity(if active { 1.0 } else { 0.0 })
@@ -3028,13 +3033,26 @@ impl AgentSessionView {
 
     /// 面板级右键菜单项（orca `useNativeChatContextMenu` 的会话段 + `NativeChatStructuredPaneMenuItems`，
     /// 范围内的几项）：在聊天中查找、复制上下文、复制会话 ID、关闭标签页。
+    /// 只能在视图**没在** update 中时调用（它要 `view.read`）；视图自己的监听器里用
+    /// [`Self::pane_menu_entries_for`]。
     pub(super) fn pane_menu_entries(view: &Entity<Self>, cx: &App) -> Vec<crate::menu::MenuEntry> {
-        use crate::menu::{MenuEntry, MenuItem};
-        let this = view.read(cx);
-        let cli_session_id = this
-            .snapshot(cx)
+        let cli_session_id = view.read(cx).cli_session_id_for_menu(cx);
+        Self::pane_menu_entries_for(view, cli_session_id)
+    }
+
+    fn cli_session_id_for_menu(&self, cx: &App) -> Option<String> {
+        self.snapshot(cx)
             .and_then(|state| state.cli_session_id.clone())
-            .filter(|id| !id.trim().is_empty());
+            .filter(|id| !id.trim().is_empty())
+    }
+
+    /// 构造面板菜单项，不读视图实体：时间线右键监听器跑在视图的 update 里，再 `view.read`
+    /// 会双重借用 panic（12-10 B1 E2E 复现）。
+    fn pane_menu_entries_for(
+        view: &Entity<Self>,
+        cli_session_id: Option<String>,
+    ) -> Vec<crate::menu::MenuEntry> {
+        use crate::menu::{MenuEntry, MenuItem};
         let mut entries = Vec::new();
         let view_find = view.clone();
         entries.push(
@@ -3089,7 +3107,8 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = Self::pane_menu_entries(&cx.entity(), cx);
+        let cli_session_id = self.cli_session_id_for_menu(cx);
+        let entries = Self::pane_menu_entries_for(&cx.entity(), cli_session_id);
         crate::menu::show_with(position, entries, pane_menu_options(), window, cx);
     }
 
@@ -8039,15 +8058,11 @@ mod tests {
             let _ = window.draw(cx);
         });
 
+        // 走时间线右键监听器的真实路径：视图正在 update 中打开菜单（曾双重借用 panic）
         let labels: Vec<String> = vcx.update(|window, cx| {
-            let entries = AgentSessionView::pane_menu_entries(&view, cx);
-            crate::menu::show_with(
-                gpui::point(px(10.0), px(10.0)),
-                entries,
-                pane_menu_options(),
-                window,
-                cx,
-            );
+            view.update(cx, |v, cx| {
+                v.show_pane_context_menu(gpui::point(px(10.0), px(10.0)), window, cx)
+            });
             crate::menu::open_entries_snapshot(cx).unwrap()
         });
         assert_eq!(
