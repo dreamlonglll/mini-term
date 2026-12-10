@@ -29,11 +29,10 @@ use gpui::{
     Subscription, Task, Window, actions, canvas, div,
     prelude::FluentBuilder as _, px, relative,
 };
-use gpui_component::Sizable as _;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::diff::DiffState;
 use gpui_component::input::{
-    InlineToken, InlineTokenClickEvent, Input, InputContent, InputEvent, InputState, TextareaState,
+    InlineToken, InlineTokenClickEvent, InputContent, InputEvent, InputState, TextareaState,
 };
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
@@ -83,6 +82,7 @@ mod code_block;
 mod composer;
 mod context_ring;
 mod diff_view;
+mod find;
 mod icons;
 mod interaction;
 mod message_rows;
@@ -117,7 +117,7 @@ impl EventEmitter<AgentViewEvent> for AgentSessionView {}
 use code_block::SessionCodeFeedback;
 use diff_view::DiffStateCache;
 use icons::{
-    ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
+    ICON_ALERT, ICON_ARROW_DOWN, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
     ICON_CLOSE, ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PLUS,
     ICON_PAPERCLIP, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
 };
@@ -125,7 +125,7 @@ use scroller::ChatScrollerState;
 use interaction::InteractionCardState;
 use theme::{ChatTokens, ChatTypography};
 use timeline::{
-    HistoryLoaderPhase, ProjectOptions, TimelineRow, WorkLogEntry, find_matching_rows, project_rows_with_options,
+    HistoryLoaderPhase, ProjectOptions, TimelineRow, WorkLogEntry, project_rows_with_options,
     render_row, render_task_row, session_markdown_style,
 };
 
@@ -369,8 +369,8 @@ pub struct AgentSessionView {
     rail: rail::RailState,
     find_bar_open: bool,
     find_input: Entity<InputState>,
-    find_matches: Vec<usize>,
-    find_current: usize,
+    /// 会话内查找的命中与自管正文 state（R5#4，见 `find.rs`）。
+    find: find::FindState,
     connecting_spinner_visible: bool,
     connecting_delay_task: Option<Task<()>>,
     elapsed_timer_task: Option<Task<()>>,
@@ -664,8 +664,7 @@ impl AgentSessionView {
             rail: rail_state,
             find_bar_open: false,
             find_input,
-            find_matches: Vec::new(),
-            find_current: 0,
+            find: find::FindState::default(),
             connecting_spinner_visible: false,
             connecting_delay_task: None,
             elapsed_timer_task: None,
@@ -1715,58 +1714,6 @@ impl AgentSessionView {
                 AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
             )
         })
-    }
-
-    /// 打开面板内会话查找条（Ctrl+F / Cmd+F 或右键菜单「在聊天中查找」）。
-    pub(super) fn open_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find_bar_open = true;
-        self.recompute_find_matches(false, cx);
-        self.find_input.update(cx, |inp, cx| {
-            inp.focus_handle(cx).focus(window, cx);
-            inp.select_all(window, cx);
-        });
-        cx.notify();
-    }
-
-    pub(super) fn close_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_bar_open {
-            self.find_bar_open = false;
-            self.find_matches.clear();
-            self.find_current = 0;
-            self.focus_composer(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn recompute_find_matches(&mut self, scroll_to_first: bool, cx: &mut Context<Self>) {
-        let query = self.find_input.read(cx).value().to_string();
-        self.find_matches = find_matching_rows(&self.cached_rows, &query);
-        if self.find_matches.is_empty() {
-            self.find_current = 0;
-            return;
-        }
-        if scroll_to_first || self.find_current >= self.find_matches.len() {
-            self.find_current = 0;
-        }
-        if scroll_to_first {
-            let target = self.find_matches[self.find_current];
-            self.scroller_state.update(cx, |sc, cx| {
-                sc.scroll_to_item(target, cx);
-            });
-        }
-    }
-
-    pub(super) fn step_find_match(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.find_matches.is_empty() {
-            return;
-        }
-        let len = self.find_matches.len() as isize;
-        self.find_current = ((self.find_current as isize + delta).rem_euclid(len)) as usize;
-        let target = self.find_matches[self.find_current];
-        self.scroller_state.update(cx, |sc, cx| {
-            sc.scroll_to_item(target, cx);
-        });
-        cx.notify();
     }
 
     pub(super) fn toggle_expanded(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -3206,25 +3153,6 @@ impl AgentSessionView {
             cx.stop_propagation();
             return;
         }
-        if self.find_bar_open
-            && self
-                .find_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-        {
-            if ks.key.as_str() == "enter" {
-                let delta = if ks.modifiers.shift { -1 } else { 1 };
-                self.step_find_match(delta, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if ks.key.as_str() == "escape" {
-                self.close_chat_find_bar(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-        }
         if ks.key.as_str() == "escape" {
             if self.find_bar_open {
                 self.close_chat_find_bar(window, cx);
@@ -4460,142 +4388,6 @@ impl AgentSessionView {
         )
     }
 
-    /// 面板内会话查找条（Ctrl+F / Cmd+F，§4.1 橙/黄高亮 + 上下跳转 + 计数）。
-    fn render_find_bar(
-        &self,
-        tokens: ChatTokens,
-        typo: ChatTypography,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        if !self.find_bar_open {
-            return None;
-        }
-        let query_non_empty = !self.find_input.read(cx).value().trim().is_empty();
-        let total = self.find_matches.len();
-        let counter = if !query_non_empty {
-            String::new()
-        } else if total == 0 {
-            t("agentSession", "findNoMatches").to_string()
-        } else {
-            format!("{}/{}", self.find_current + 1, total)
-        };
-        let has_matches = total > 0;
-
-        Some(
-            div()
-                .id("agent-chat-find-bar")
-                .absolute()
-                // 叠加顶栏之下再空 2 单位（orca `top-[calc(find-top-inset + spacing*2)] right-4`）
-                .top(px(PANE_HEADER_HEIGHT_PX) + typo.sp(2.0))
-                .right(typo.sp(4.0))
-                .w(px(310.0))
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(10.0))
-                .bg(tokens.card_bg)
-                .border_1()
-                .border_color(tokens.border_card)
-                .shadow_md()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(icon(ICON_SEARCH, 12.5, tokens.text_muted))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.find_input).small()),
-                )
-                .when(!counter.is_empty(), |el| {
-                    el.child(
-                        ui::mono(div())
-                            .flex_none()
-                            .px(px(4.0))
-                            .text_size(typo.xxs_size())
-                            .text_color(if has_matches {
-                                tokens.text_muted
-                            } else {
-                                tokens.error
-                            })
-                            .child(counter),
-                    )
-                })
-                .child(
-                    div()
-                        .id("agent-find-prev")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tip(t("agentSession", "findPrevTip"))
-                        .child(icon(
-                            ICON_ARROW_UP,
-                            11.5,
-                            if has_matches {
-                                tokens.text_body
-                            } else {
-                                tokens.text_subtle
-                            },
-                        ))
-                        .when(has_matches, |btn| {
-                            btn.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.step_find_match(-1, cx);
-                                }))
-                        }),
-                )
-                .child(
-                    div()
-                        .id("agent-find-next")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tip(t("agentSession", "findNextTip"))
-                        .child(icon(
-                            ICON_ARROW_DOWN,
-                            11.5,
-                            if has_matches {
-                                tokens.text_body
-                            } else {
-                                tokens.text_subtle
-                            },
-                        ))
-                        .when(has_matches, |btn| {
-                            btn.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.step_find_match(1, cx);
-                                }))
-                        }),
-                )
-                .child(
-                    div()
-                        .id("agent-find-close")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .child(icon(ICON_CLOSE, 11.5, tokens.text_muted))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_chat_find_bar(window, cx);
-                        })),
-                ),
-        )
-    }
-
     /// §5.2「回到此处（Rewind to here?）」模态确认框（含可选「同时回滚工作区文件」勾选框）。
     ///
     /// orca `NativeChatRewindDialog`：标题 + 说明；有快照时多一个默认勾上的「同时回滚工作区文件」；
@@ -5462,16 +5254,17 @@ impl Render for AgentSessionView {
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
         );
-        let find_match_set: HashSet<usize> = if self.find_bar_open {
-            self.find_matches.iter().copied().collect()
+        // 查找：非 Markdown 行整行标出（行下标 → 是不是当前项）；Markdown 正文改用自管 state 挂区间高亮
+        let find_row_marks = if self.find_bar_open {
+            self.find.row_marks()
         } else {
-            HashSet::new()
+            HashMap::new()
         };
-        let current_find_row = if self.find_bar_open {
-            self.find_matches.get(self.find_current).copied()
+        let find_states = Rc::new(if self.find_bar_open {
+            self.find.text_states()
         } else {
-            None
-        };
+            HashMap::new()
+        });
         let nav_rail =
             self.render_message_rail(rail_visible && !is_empty, &root_eid, tokens, typo, window, cx);
 
@@ -5524,14 +5317,9 @@ impl Render for AgentSessionView {
                 let Some(row) = rows.get(ix) else {
                     return div().into_any_element();
                 };
-                let search_match = if current_find_row == Some(ix) {
-                    Some(true)
-                } else if find_match_set.contains(&ix) {
-                    Some(false)
-                } else {
-                    None
-                };
+                let search_match = find_row_marks.get(&ix).copied();
                 let env = timeline::RowEnv {
+                    find_states: &find_states,
                     cwd: &cwd,
                     tokens,
                     typo,
@@ -5702,7 +5490,7 @@ impl Render for AgentSessionView {
         );
         let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
         let drop_overlay = self.render_drop_overlay(tokens, typo);
-        let find_bar = self.render_find_bar(tokens, typo, cx);
+        let find_bar = self.render_find_bar(tokens, typo, self.panel_width_px, cx);
         let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, chat_busy, cx);
         let header = self.render_header(self.contains_focus(window, cx), tokens, cx);
 
@@ -5837,6 +5625,11 @@ impl Render for AgentSessionView {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_root_key_down(event, window, cx);
+            }))
+            // 会话内查找跟着全局「终端内查找」键位走（Ctrl/Cmd+F 及用户改过的键）：聊天里先接住，
+            // 不落到工作区的终端查找（那里对聊天面板什么也不做，按键就被白白吞掉）
+            .on_action(cx.listener(|this, _: &crate::TerminalSearch, window, cx| {
+                this.open_chat_find_bar(window, cx);
             }))
             .on_action(cx.listener(|this, _: &AgentComposerSend, window, cx| {
                 this.handle_composer_enter_action(false, false, window, cx);
@@ -9157,14 +8950,14 @@ mod tests {
             });
             let _ = window.draw(cx);
         });
-        let match_cnt = view.read_with(&*vcx, |v, _| v.find_matches.len());
-        assert_eq!(match_cnt, 3, "两轮共 3 行含 alpha 关键词");
+        let match_cnt = view.read_with(&*vcx, |v, _| v.find.hits.len());
+        assert_eq!(match_cnt, 3, "两轮共 3 处 alpha（按出现次数计）");
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.step_find_match(1, cx);
-                assert_eq!(v.find_current, 1);
+                assert_eq!(v.find.current, 1);
                 v.step_find_match(-1, cx);
-                assert_eq!(v.find_current, 0);
+                assert_eq!(v.find.current, 0);
                 v.close_chat_find_bar(window, cx);
                 assert!(!v.find_bar_open);
             });
@@ -9367,6 +9160,72 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         assert_eq!(view.read_with(&*vcx, |v, _| v.rail.list_mode()), None);
         assert!(vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)));
+    }
+
+    /// R5#4：会话内查找走真实按键分发 —— Ctrl+F（全局「终端内查找」键位）在聊天里打开查找条、
+    /// 焦点进输入框；按出现次数计数，Markdown 正文按渲染文字的区间高亮；Enter / Shift+Enter
+    /// 上下跳（首尾相接）；Esc 关闭并把焦点还给打开前的输入框。
+    #[gpui::test]
+    fn b6_会话内查找按键打开按次计数区间高亮跳转与关闭(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        vcx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-f", crate::TerminalSearch, None)]);
+        });
+        b1_finished_turn(&mgr, &id, "alpha 与 Alpha", "**ALPHA** 结果");
+        b1_finished_turn(&mgr, &id, "没有命中", "第二段 alpha");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let composer = view.read(cx).composer_input.clone();
+            composer.read(cx).focus_handle(cx).focus(window, cx);
+            let _ = window.draw(cx);
+        });
+
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(view.read_with(&*vcx, |v, _| v.find_bar_open), "Ctrl+F 在聊天里打开查找条");
+        assert!(vcx.update(|window, cx| {
+            view.read(cx).find_input.read(cx).focus_handle(cx).is_focused(window)
+        }));
+        vcx.simulate_input("alpha");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (hits, user_seg) = view.read_with(&*vcx, |v, _| {
+            let key = v
+                .cached_rows
+                .iter()
+                .find_map(|r| match r {
+                    TimelineRow::UserBubble { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            (v.find.hits.len(), format!("user-md-{key}"))
+        });
+        assert_eq!(hits, 4, "按出现次数：第一问 2 处、两段回答各 1 处（加粗不影响）");
+        let ranges = view.read_with(&*vcx, |v, _| v.find.prose_ranges(&user_seg)).unwrap();
+        assert_eq!(ranges, vec![0..5, 10..15], "区间落在渲染文字上（「与」占 3 字节）");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 0);
+
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 1, "Enter 下一处");
+        vcx.simulate_keystrokes("shift-enter");
+        vcx.simulate_keystrokes("shift-enter");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 3, "Shift+Enter 上一处，首尾相接");
+
+        vcx.simulate_keystrokes("escape");
+        assert!(!view.read_with(&*vcx, |v, _| v.find_bar_open), "Esc 关闭");
+        assert!(
+            vcx.update(|window, cx| view.read(cx).composer_input.read(cx).focus_handle(cx).is_focused(window)),
+            "焦点还给打开前的输入框"
+        );
+        assert!(view.read_with(&*vcx, |v, _| v.find.hits.is_empty()));
+        // 查询词保留：再打开时还在
+        vcx.simulate_keystrokes("ctrl-f");
+        assert_eq!(
+            view.read_with(&*vcx, |v, cx| v.find_input.read(cx).value().to_string()),
+            "alpha"
+        );
     }
 
     /// R5#12：⚙ 菜单 = 「文字大小 … N px」标签行 + 增大 / 减小 / 重置（执行后不关菜单、数值与禁用态

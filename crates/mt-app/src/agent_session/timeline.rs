@@ -922,66 +922,6 @@ pub(super) fn writing_row_key<'a>(state: &AgentThreadState, rows: &'a [TimelineR
         .map(|r| r.row_key())
 }
 
-/// 会话内查找（Ctrl+F）：大小写不敏感匹配所有可搜索时间线行，返回行索引升序列表。
-pub(super) fn find_matching_rows(rows: &[TimelineRow], query: &str) -> Vec<usize> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    rows.iter()
-        .enumerate()
-        .filter_map(|(ix, row)| {
-            let matched = match row {
-                TimelineRow::UserBubble { text, reply_to, .. } => {
-                    text.to_ascii_lowercase().contains(&q)
-                        || reply_to
-                            .as_ref()
-                            .is_some_and(|r| r.excerpt.to_ascii_lowercase().contains(&q))
-                }
-                TimelineRow::AssistantMessage { raw_markdown, .. } => {
-                    raw_markdown.to_ascii_lowercase().contains(&q)
-                }
-                TimelineRow::WorkLog {
-                    summary_sentence,
-                    entries,
-                    ..
-                } => {
-                    summary_sentence.to_ascii_lowercase().contains(&q)
-                        || entries.iter().any(|e| match e {
-                            WorkLogEntry::Thinking { text, .. } => {
-                                text.to_ascii_lowercase().contains(&q)
-                            }
-                            WorkLogEntry::Tool {
-                                label,
-                                output_text,
-                                raw_name,
-                                ..
-                            } => {
-                                raw_name.to_ascii_lowercase().contains(&q)
-                                    || label.title.to_ascii_lowercase().contains(&q)
-                                    || output_text.to_ascii_lowercase().contains(&q)
-                            }
-                            WorkLogEntry::EditDiff { diff, .. } => {
-                                diff.file_path.to_ascii_lowercase().contains(&q)
-                            }
-                            WorkLogEntry::TaskList { steps, .. } => steps
-                                .iter()
-                                .any(|s| s.label.to_ascii_lowercase().contains(&q)),
-                        })
-                }
-                TimelineRow::SystemNotice { text, details, .. } => {
-                    text.to_ascii_lowercase().contains(&q)
-                        || details
-                            .as_deref()
-                            .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
-                }
-                _ => false,
-            };
-            matched.then_some(ix)
-        })
-        .collect()
-}
-
 /// 运行中回合活动行的内容（orca `NativeChatTurnActivityLine` 的优先级：停止中 → 限流重试 →
 /// 压缩中 → 等审批 / 等回答 → 连接中 → 思考 → 工作中）。
 struct TurnActivity {
@@ -1398,6 +1338,8 @@ pub(super) fn row_top_gap(ix: usize, compact_top: bool) -> gpui::Pixels {
 
 /// 渲染一行要用到的视图级上下文（一帧一份）。
 pub(super) struct RowEnv<'a> {
+    /// 查找打开期间各段正文改用的自管 `TextViewState`（按 `TextView` id），挂区间高亮用（R5#4）。
+    pub find_states: &'a HashMap<SharedString, Entity<gpui_base::TextViewState>>,
     pub cwd: &'a Path,
     pub tokens: ChatTokens,
     pub typo: ChatTypography,
@@ -1862,10 +1804,17 @@ pub(super) fn render_row(
             compacting,
         } => render_activity_line(key, label, tooltip.as_deref(), *compacting, ix, env),
     };
-    rendered
+    // 非 Markdown 行（工具行、通知）命中查找：整行淡底（Markdown 正文按文字区间高亮）
+    match (search_match, row) {
+        (Some(_), TimelineRow::WorkLog { .. } | TimelineRow::SystemNotice { .. }) => {
+            wrap_search_highlight(rendered, search_match, tokens).into_any_element()
+        }
+        _ => rendered,
+    }
 }
 
-/// 为命中会话内查找的行包一层柔和的高亮底色与左指示边（§4.1：当前项橙 60%，其他黄 50%）。
+/// 非 Markdown 行（工具行、通知）命中会话内查找时整行铺一层淡底（当前项橙、其他黄）。只改底色，
+/// 不加边框 / 内边距，行高不变、虚拟列表不用重测。Markdown 正文按文字区间高亮，不走这里。
 pub(super) fn wrap_search_highlight(
     child: impl IntoElement,
     search_match: Option<bool>,
@@ -1882,9 +1831,6 @@ pub(super) fn wrap_search_highlight(
                 .w_full()
                 .rounded(px(8.0))
                 .bg(ui::with_alpha(color, if is_current { 0.24 } else { 0.16 }))
-                .border_l_2()
-                .border_color(color)
-                .pl(px(6.0))
                 .child(child)
         }
         None => div().w_full().child(child),

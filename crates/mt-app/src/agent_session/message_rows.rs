@@ -422,7 +422,11 @@ pub(super) fn render_assistant_message(
     };
     let group = SharedString::from(format!("asst-msg-{message_id}"));
     let markdown = |id: SharedString, text: SharedString| {
-        gpui_base::TextView::markdown(id, text)
+        // 查找打开期间改用自管 state（挂区间高亮，R5#4）
+        match env.find_states.get(&id) {
+            Some(state) => gpui_base::TextView::new(state),
+            None => gpui_base::TextView::markdown(id, text),
+        }
             .style(style.clone())
             .selectable(true)
             .motion(stream_motion())
@@ -847,18 +851,20 @@ pub(super) fn render_user_bubble(
                 .text_size(typo.body_size())
                 .line_height(typo.body_line_height())
                 .text_color(tokens.text_strong)
-                .child(
-                    gpui_base::TextView::markdown(
-                        SharedString::from(format!("user-md-{key}")),
-                        content.clone(),
-                    )
+                .child({
+                    let md_id = SharedString::from(format!("user-md-{key}"));
+                    // 查找打开期间改用自管 state（挂区间高亮，R5#4）
+                    match env.find_states.get(&md_id) {
+                        Some(state) => gpui_base::TextView::new(state),
+                        None => gpui_base::TextView::markdown(md_id, content.clone()),
+                    }
                     .style(env.md.user.clone())
                     .selectable(true)
                     .on_link_click({
                         let link_ctx = env.link_ctx.clone();
                         move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
-                    }),
-                ),
+                    })
+                }),
         )
         .when(!is_expanded, |el| {
             el.child(

@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2618;
+pub const ZH_ENTRY_COUNT: usize = 2619;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2618;
+pub const EN_ENTRY_COUNT: usize = 2619;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -99,10 +99,11 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("exitPlanMode", "退出规划模式"),
     ("expandMessage", "显示全文"),
     ("filesLoadFailed", "扫描项目文件失败：{err}"),
+    ("findCloseTip", "关闭"),
     ("findInChat", "在聊天中查找"),
     ("findNextTip", "下一个匹配"),
-    ("findNoMatches", "无匹配"),
-    ("findPlaceholder", "在当前会话中查找…"),
+    ("findNoMatches", "无结果"),
+    ("findPlaceholder", "在聊天中查找"),
     ("findPrevTip", "上一个匹配"),
     ("fontSizePx", "{size} px"),
     ("fontSizeReset", "重置"),
@@ -557,10 +558,11 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("exitPlanMode", "Exit plan mode"),
     ("expandMessage", "Show more"),
     ("filesLoadFailed", "Failed to scan project files: {err}"),
+    ("findCloseTip", "Close"),
     ("findInChat", "Find in chat"),
     ("findNextTip", "Next match"),
-    ("findNoMatches", "No matches"),
-    ("findPlaceholder", "Find in chat…"),
+    ("findNoMatches", "No results"),
+    ("findPlaceholder", "Find in chat"),
     ("findPrevTip", "Previous match"),
     ("fontSizePx", "{size} px"),
     ("fontSizeReset", "Reset"),
