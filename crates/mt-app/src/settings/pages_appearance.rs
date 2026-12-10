@@ -618,6 +618,7 @@ impl SettingsView {
             seg = seg.child(
                 div()
                     .id(SharedString::from(format!("lang-{}", option.code())))
+                    .debug_selector(move || format!("settings-lang-{}", option.code()))
                     .relative()
                     .px(px(12.0))
                     .py(px(3.0))
@@ -630,8 +631,10 @@ impl SettingsView {
                             .hover(|el| el.text_color(ui::text_primary()))
                     })
                     .child(self.lang_slider.probe(ix))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.store.update(cx, |store, cx| store.set_locale(option, cx));
+                        // 输入框的占位串是建框时取的一次:面板开着切语言,就地换成新语言
+                        this.relocalize_placeholders(window, cx);
                     }))
                     // 永远显示母语名,不随当前语言变
                     .child(option.native_name()),

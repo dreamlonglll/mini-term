@@ -832,6 +832,11 @@ impl AppStore {
         self.config.locale = Some(code);
         // 进程内切换 + 全窗口重绘(观察者顺带把 gpui-component 的 rust-i18n 也改了)
         crate::i18n::switch(locale, cx);
+        // GUI 会话的页签名是摘要里拼好的串(分叉会话带「分叉 · / Fork ·」前缀):按新语言重拼一次,
+        // 否则要等这个会话下次有动静才跟上
+        if self.sync_agent_summaries() {
+            cx.emit(StoreEvent::PaneStatusChanged);
+        }
         self.save_config_soon(cx);
         cx.changed(StoreEvent::Config(ConfigSection::Locale));
     }

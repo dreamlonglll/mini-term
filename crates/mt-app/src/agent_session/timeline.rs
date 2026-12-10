@@ -278,6 +278,26 @@ impl KeyedRow for TimelineRow {
 }
 
 impl TimelineRow {
+    /// 这一行的「紧贴上一行」标记（8px 而不是 16px 的行间距）；没有这个标记的行返回 `None`。
+    fn compact_top_mut(&mut self) -> Option<&mut bool> {
+        match self {
+            Self::UserBubble { compact_top, .. }
+            | Self::TurnStatusBar { compact_top, .. }
+            | Self::WorkLog { compact_top, .. }
+            | Self::SubagentSummary { compact_top, .. }
+            | Self::AwaitingInput { compact_top, .. }
+            | Self::TurnDiffSummary { compact_top, .. }
+            | Self::AssistantMessage { compact_top, .. }
+            | Self::CompactionDivider { compact_top, .. }
+            | Self::ContextCleared { compact_top, .. }
+            | Self::SystemNotice { compact_top, .. } => Some(compact_top),
+            Self::HistoryLoader { .. }
+            | Self::NewDivider { .. }
+            | Self::ForkedFrom { .. }
+            | Self::ActivityLine { .. } => None,
+        }
+    }
+
     /// 回复跳转用：这一行承载的消息定位键（用户气泡 / 助手正文）。
     pub(super) fn message_id(&self) -> Option<&str> {
         match self {
@@ -838,7 +858,29 @@ pub(super) fn project_rows_with_options(
         );
     }
 
+    make_room_for_hover_controls(&mut rows);
     rows
+}
+
+/// 旧回复的操作行悬停才出、绝对定位在正文下方 16px 高的空隙里（[`row_top_gap`] 的整档）；
+/// 紧跟着的那一行要是贴着上一行（8px），操作行一出来就盖住它的上半截（预览版 E2E：盖住紧跟着的
+/// 系统提示行）。这种时候那一行退回整档间距，把操作行的位置让出来。
+fn make_room_for_hover_controls(rows: &mut [TimelineRow]) {
+    for ix in 1..rows.len() {
+        let hover_controls_above = matches!(
+            &rows[ix - 1],
+            TimelineRow::AssistantMessage {
+                actions: Some(AssistantActions {
+                    is_latest: false,
+                    ..
+                }),
+                ..
+            }
+        );
+        if hover_controls_above && let Some(compact) = rows[ix].compact_top_mut() {
+            *compact = false;
+        }
+    }
 }
 
 /// 子代理 sheet 里那条时间线的回合序号偏移：行 key（`worklog-{seq}-…`）与主时间线错开，

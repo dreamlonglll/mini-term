@@ -609,6 +609,7 @@ fn render_agent_controls(
     } else {
         div()
             .id(SharedString::from(format!("asst-ctl-{message_id}-{ix}")))
+            .debug_selector(|| "asst-hover-controls".into())
             .absolute()
             .left(px(-5.0))
             .right_0()
@@ -1928,6 +1929,7 @@ pub(super) fn render_event_row(
 
     let header = div()
         .id(SharedString::from(format!("event-row-{key}-{ix}")))
+        .debug_selector(|| "agent-event-row".into())
         .group(group)
         .w_full()
         .min_h(px(24.0))

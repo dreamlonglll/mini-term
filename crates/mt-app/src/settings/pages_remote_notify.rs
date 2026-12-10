@@ -164,6 +164,17 @@ impl RemoteNotifyForm {
         }
     }
 
+    /// 切了界面语言：带文案的占位串换成新语言（建框时只取过一次）。
+    pub(super) fn relocalize(&self, window: &mut Window, cx: &mut App) {
+        for (input, key) in [
+            (&self.bark_key, "remoteNotify.bark.keyPlaceholder"),
+            (&self.tg_chat, "remoteNotify.telegram.chatPlaceholder"),
+            (&self.hook_body, "remoteNotify.webhook.bodyPlaceholder"),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(t("settings", key), window, cx));
+        }
+    }
+
     fn input(&self, field: RemoteField) -> &Entity<InputState> {
         match field {
             RemoteField::BarkServer => &self.bark_server,

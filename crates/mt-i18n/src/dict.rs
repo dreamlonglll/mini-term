@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2727;
+pub const ZH_ENTRY_COUNT: usize = 2728;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2727;
+pub const EN_ENTRY_COUNT: usize = 2728;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -158,6 +158,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("imageActionFailed", "图片操作失败：{error}"),
     ("imageCopiedPng", "已复制为 PNG"),
     ("imageFallbackName", "图片"),
+    ("imageLoading", "正在加载图片…"),
     ("imageNotBroughtBack", "{name} 没能随草稿一起恢复。请重新附加，或把它移除。"),
     ("imagePreviewUnavailable", "预览不可用：{name}"),
     ("imageSaved", "已保存到 {path}"),
@@ -720,6 +721,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("imageActionFailed", "Couldn't finish that: {error}"),
     ("imageCopiedPng", "Copied as PNG"),
     ("imageFallbackName", "Image"),
+    ("imageLoading", "Loading image…"),
     ("imageNotBroughtBack", "{name} couldn't be brought back with this draft. Attach it again or remove it."),
     ("imagePreviewUnavailable", "Preview unavailable: {name}"),
     ("imageSaved", "Saved to {path}"),

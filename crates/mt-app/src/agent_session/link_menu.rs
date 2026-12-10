@@ -255,9 +255,26 @@ pub(super) fn link_action_label(action: LinkAction) -> String {
     t("agentSession", key).to_string()
 }
 
+/// 菜单头里显示的目标：每个路径分隔符后面补一个零宽空格，让折行落在分隔符处。
+///
+/// gpui 按 UAX #14 折行：`\` 前后挨着字母、数字都不许断，Windows 路径
+/// `C:\Users\…\file.rs` 唯一的断点在 `C:` 后面 —— 第一行只剩「C:」、剩下的整串挤到第二行再被
+/// 截掉（预览版 E2E）。orca 那边是 CSS `break-all`。复制 / 悬停提示仍用原串。
+fn wrap_friendly_destination(destination: &str) -> String {
+    let mut out = String::with_capacity(destination.len() + destination.len() / 4);
+    for ch in destination.chars() {
+        out.push(ch);
+        if matches!(ch, '\\' | '/') {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
 /// 菜单头：等宽弱色的目标（最多两行，悬停看全）+ 复制钮（orca 的头行）。
 fn link_menu_header(link: &ResolvedLink, ctx: MessageLinkCtx) -> MenuEntry {
     let destination = SharedString::from(link.destination());
+    let shown = SharedString::from(wrap_friendly_destination(&destination));
     let is_file = !matches!(link, ResolvedLink::Web(_));
     let copied = Rc::new(Cell::new(false));
     MenuEntry::Custom(Rc::new(move |_window, _cx| {
@@ -286,11 +303,12 @@ fn link_menu_header(link: &ResolvedLink, ctx: MessageLinkCtx) -> MenuEntry {
             .child(ui::mono(
                 div()
                     .id("chat-link-destination")
+                    .debug_selector(|| "chat-link-destination".into())
                     .min_w_0()
                     .flex_1()
                     .line_clamp(2)
                     .tip(destination.clone())
-                    .child(destination.clone()),
+                    .child(shown.clone()),
             ))
             .child(
                 div()
@@ -646,5 +664,83 @@ mod tests {
             );
         });
         assert!(!vcx.update(|_, cx| menu::is_open(cx)));
+    }
+
+    /// 预览版 E2E：菜单头的路径在「C:」后面就折行。gpui 按 UAX #14 折行，`\` 两边挨着字母、数字
+    /// 都不许断，整串唯一的断点在 `C:` 后面；显示串在每个分隔符后补零宽空格，折行落到分隔符处
+    /// （复制 / 悬停提示仍是原串，复制见上一个测试）。
+    #[gpui::test]
+    fn 菜单头的路径在分隔符处折行_不在盘符后断开(cx: &mut TestAppContext) {
+        let raw = r"C:\Users\someone\AppData\Local\Temp\miniterm\very\deep\folder\file.rs";
+        let shown = wrap_friendly_destination(raw);
+        assert_eq!(shown.replace('\u{200B}', ""), raw, "只多了零宽空格");
+        assert!(shown.starts_with("C:\\\u{200B}Users\\\u{200B}someone"));
+        assert_eq!(
+            wrap_friendly_destination("https://a.b/c"),
+            "https:/\u{200B}/\u{200B}a.b/\u{200B}c"
+        );
+
+        let vcx = host(cx);
+        // 折到整串宽度的三分之一：看「Users」落在第几行
+        let users_line_top = |vcx: &mut VisualTestContext, text: &str| {
+            let text = SharedString::from(text.to_string());
+            vcx.update(|window, _cx| {
+                let run = gpui::TextRun {
+                    len: text.len(),
+                    font: gpui::font("Cascadia Mono"),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let font_size = px(12.0);
+                let system = window.text_system();
+                let full = system
+                    .shape_text(
+                        text.clone(),
+                        font_size,
+                        std::slice::from_ref(&run),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let wrap = full[0].width() / 3.0;
+                let lines = system
+                    .shape_text(text.clone(), font_size, &[run], Some(wrap), None)
+                    .unwrap();
+                let users = text.find("Users").unwrap();
+                lines[0].position_for_index(users, px(16.0)).unwrap().y
+            })
+        };
+        assert!(
+            users_line_top(vcx, raw) > px(0.0),
+            "原串：第一行只剩「C:」（根因）"
+        );
+        assert_eq!(
+            users_line_top(vcx, &shown),
+            px(0.0),
+            "补了零宽空格：第一行排到分隔符处"
+        );
+
+        // 真实菜单照常画出头部（显示串补过零宽空格）
+        let dir = scratch_dir("wrap");
+        let deep = dir.join("very").join("deep").join("folder");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("file.rs"), "fn main() {}").unwrap();
+        let href = SharedString::from("very/deep/folder/file.rs");
+        vcx.update(|window, cx| {
+            handle_message_link_click(
+                &href,
+                &click(MouseButton::Left, Modifiers::none()),
+                &ctx(&dir),
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("chat-link-destination").is_some(),
+            "菜单头的路径画出来了"
+        );
     }
 }

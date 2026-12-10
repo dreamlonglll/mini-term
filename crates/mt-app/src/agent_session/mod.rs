@@ -100,6 +100,8 @@ mod markdown_keys;
 mod math;
 mod message_rows;
 mod new_dialog;
+#[cfg(test)]
+mod prerelease_fix_tests;
 mod prompt_suggestion;
 mod rail;
 mod roster;
@@ -379,11 +381,11 @@ pub struct AgentSessionView {
     drag_over_active: bool,
     pub(super) applied_turn_mode: Option<PermissionMode>,
     pasted_preview: Option<(String, usize, String)>,
-    /// 图片查看器（R2#24 / R3#23：画廊 + 复制 PNG + 下载）与它的画廊、还在等图的打开 / 翻页请求。
+    /// 图片查看器（R2#24 / R3#23：画廊 + 复制 PNG + 下载）与它的画廊；查看器里正显示着、图还在读的
+    /// 那一张（到了换上，见 `chat_images::poll_pending_media`）。
     media_lightbox: Option<Entity<crate::image_lightbox::ImageLightbox>>,
     _media_sub: Option<Subscription>,
     media_items: Vec<chat_images::MediaItem>,
-    pending_media: Option<(Vec<chat_images::MediaItem>, usize)>,
     pending_media_nav: Option<usize>,
     // M5：历史分页、NEW 分隔线、文件路径校验缓存、回到此处弹窗、会话内查找
     older_loading: bool,
@@ -706,7 +708,6 @@ impl AgentSessionView {
             media_lightbox: None,
             _media_sub: None,
             media_items: Vec::new(),
-            pending_media: None,
             pending_media_nav: None,
             older_loading: false,
             older_spinner_visible: false,

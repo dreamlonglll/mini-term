@@ -7,6 +7,8 @@
 //!
 //! - 行内公式是正文行里的原生行内元素，按排版结果的基线对齐周围文字；价格、shell 变量这类
 //!   `$` 文字由 `accept_inline_math` 退回原文（orca `markdown-math-rules`）；
+//! - 写在一行里的 `$$…$$`（解析器给的是行内公式节点）独占一段时按展示式居中画，与文字同段时
+//!   仍是行内公式（orca `displayMath`）；
 //! - 排不出来（语法错、不支持的命令）或还在渲染：行内退回原文，展示式退回等宽原文块
 //!   （orca：无效公式显示可读的原文，不出错误 UI）；
 //! - 复制按原文（含定界符）。
@@ -247,7 +249,37 @@ impl MarkdownPlugin for MathInlinePlugin {
     }
 }
 
-/// 展示式公式插件（`$$` 独占的块）。
+/// 展示式块的数据：一条或几条公式。
+struct MathBlockSource {
+    formulas: Vec<Arc<str>>,
+}
+
+/// 一段里只有写成一行的 `$$…$$`（中间只夹空白 / 换行）时，这几条按展示式居中画（orca
+/// `chat-markdown-math-nodes.ts` 的 `displayMath`：段落的子节点全是完整的 `$$` 公式、空白文字
+/// 或换行，才把它们改成 `math-display`）。和文字写在同一段里的 `$$…$$` 照旧是行内公式。
+fn display_paragraph_formulas(
+    paragraph: &markdown_ast::Paragraph,
+    cx: &MarkdownParseContext<'_>,
+) -> Option<Vec<Arc<str>>> {
+    let mut formulas = Vec::new();
+    for child in &paragraph.children {
+        match child {
+            markdown_ast::Node::Text(text) if text.value.trim().is_empty() => {}
+            markdown_ast::Node::Break(_) => {}
+            markdown_ast::Node::InlineMath(_) => {
+                let source = cx.node_source(child)?;
+                match accept_inline_math(source, None)? {
+                    (latex, true) => formulas.push(Arc::from(latex)),
+                    (_, false) => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!formulas.is_empty()).then_some(formulas)
+}
+
+/// 展示式公式插件（`$$` 独占的块，以及整段只有 `$$…$$` 的段落）。
 struct MathBlockPlugin;
 
 impl MarkdownPlugin for MathBlockPlugin {
@@ -264,53 +296,84 @@ impl MarkdownPlugin for MathBlockPlugin {
         node: &markdown_ast::Node,
         cx: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Math(math) = node else {
-            return None;
+        let (formulas, source) = match node {
+            markdown_ast::Node::Math(math) => {
+                if math.value.trim().is_empty() {
+                    return None;
+                }
+                let source = cx.node_source(node).unwrap_or(&math.value);
+                (vec![Arc::from(math.value.as_str())], source)
+            }
+            markdown_ast::Node::Paragraph(paragraph) => (
+                display_paragraph_formulas(paragraph, cx)?,
+                cx.node_source(node)?,
+            ),
+            _ => return None,
         };
-        if math.value.trim().is_empty() {
-            return None;
-        }
-        let source = cx.node_source(node).unwrap_or(&math.value);
-        Some(math_node(self.name(), math.value.clone(), true, source))
+        Some(
+            MarkdownNode::new(self.name().to_string(), MathBlockSource { formulas })
+                .text(source.to_string())
+                .markdown(source.to_string()),
+        )
     }
 
     fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Some(data) = node.data::<MathSource>() else {
+        let Some(data) = node.data::<MathBlockSource>() else {
             return div().into_any_element();
         };
         let style = window.text_style();
         let font_px = f32::from(style.font_size.to_pixels(window.rem_size())) * DISPLAY_SCALE;
-        let key = MathKey::new(&data.latex, true, font_px, style.color);
-        match window.use_asset::<MathAsset>(&key, cx) {
-            Some(Ok(math)) => div()
-                .id(gpui::SharedString::from(format!(
-                    "agent-math-block-{:x}",
-                    hash_key(&key)
-                )))
-                .debug_selector(|| "agent-math-block".into())
-                .w_full()
-                .py(px(4.0))
-                .overflow_x_scroll()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(math.width))
-                        .h(px(math.height))
-                        .child(img(ImageSource::Render(math.image.clone())).size_full()),
-                )
-                .into_any_element(),
-            other => {
-                if let Some(Err(err)) = other {
-                    tracing::debug!(error = %err.0, latex = %data.latex, "展示式公式排不出来，退回原文");
+        // 几条都先要一遍（同时开始渲染），全到了才画
+        let results: Vec<_> = data
+            .formulas
+            .iter()
+            .map(|latex| {
+                let key = MathKey::new(latex, true, font_px, style.color);
+                let result = window.use_asset::<MathAsset>(&key, cx);
+                (key, result)
+            })
+            .collect();
+        let mut rendered = Vec::with_capacity(results.len());
+        for (key, result) in results {
+            match result {
+                Some(Ok(math)) => rendered.push((key, math)),
+                other => {
+                    if let Some(Err(err)) = other {
+                        tracing::debug!(error = %err.0, latex = %key.latex, "展示式公式排不出来，退回原文");
+                    }
+                    // 还在渲染 / 排不出来：等宽原文（与没装插件时的代码块同样可读）
+                    return crate::ui::mono(div().w_full().py(px(4.0)))
+                        .child(node.as_markdown().to_string())
+                        .into_any_element();
                 }
-                // 还在渲染 / 排不出来：等宽原文（与没装插件时的代码块同样可读）
-                crate::ui::mono(div().w_full().py(px(4.0)))
-                    .child(node.as_markdown().to_string())
-                    .into_any_element()
             }
         }
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(rendered.into_iter().map(|(key, math)| {
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "agent-math-block-{:x}",
+                        hash_key(&key)
+                    )))
+                    .debug_selector(|| "agent-math-block".into())
+                    .w_full()
+                    .py(px(4.0))
+                    .overflow_x_scroll()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .debug_selector(|| "agent-math-block-formula".into())
+                            .flex_none()
+                            .w(px(math.width))
+                            .h(px(math.height))
+                            .child(img(ImageSource::Render(math.image.clone())).size_full()),
+                    )
+            }))
+            .into_any_element()
     }
 }
 

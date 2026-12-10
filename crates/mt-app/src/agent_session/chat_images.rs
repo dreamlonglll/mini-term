@@ -88,6 +88,26 @@ impl MediaItem {
     }
 }
 
+/// 丢掉资源缓存里这张图的结果（多半是读不出来的那次），下次取图时重新读盘 / 拉取。
+fn reread_image(resource: &Resource, cx: &mut App) {
+    cx.remove_asset::<gpui::ImgResourceLoader>(resource);
+    match resource {
+        Resource::Path(path) => tracing::info!("[chat-image] 重读图片 {}", path.display()),
+        _ => tracing::info!("[chat-image] 重新拉取图片"),
+    }
+}
+
+/// 查看器里「正在加载图片…」。
+fn loading_status() -> SharedString {
+    t("agentSession", "imageLoading").into()
+}
+
+/// 查看器里「预览不可用：名字」。
+fn unavailable_status(item: &MediaItem) -> SharedString {
+    let name = item.name.clone();
+    tr!("agentSession", "imagePreviewUnavailable", name = name).into()
+}
+
 /// 位图的原始逻辑尺寸（svg 那条路按 `SMOOTH_SVG_SCALE_FACTOR` 栅格化，除回去；口径同文件预览）。
 fn natural_size(data: &gpui::RenderImage, is_svg: bool) -> gpui::Size<f32> {
     let scale = if is_svg {
@@ -198,9 +218,11 @@ impl ChatMarkdownImage {
             .into_any_element()
     }
 
-    /// 读不出来的图（R3#22，orca `ExpandableMarkdownImage` 在图没到手时）：一行弱色的名字
-    /// （alt / 文件名 /「图片」），悬停给原因；点了重读一次再开查看器 —— 读到了就看图（文件
-    /// 后来生成了也认），还读不到 toast「预览不可用」（orca 的灯箱里画 `Preview unavailable`）。
+    /// 读不出来的图（R3#22，orca `ExpandableMarkdownImage` 在图没到手时）：弱色的图片图标 + 名字
+    /// （alt / 文件名 /「图片」），悬停给原因；点了当场开查看器并重读一次 —— 读到了就看图（文件
+    /// 后来生成了也认），还读不到查看器里画「预览不可用」（orca 灯箱里的 `Preview unavailable`）。
+    ///
+    /// 带图标、留一圈内边距：只有一两个字的 alt（`b`）光画字只有 9px 宽，很难点中、也很难悬停到。
     fn missing(&self, resource: Resource, detail: String) -> gpui::AnyElement {
         let label = self.image.label();
         let label = if label.trim().is_empty() {
@@ -208,6 +230,7 @@ impl ChatMarkdownImage {
         } else {
             label
         };
+        let tokens = self.tokens;
         let view = self.view.clone();
         let gallery: Vec<MediaItem> = self.group.iter().filter_map(RowImage::media_item).collect();
         let me = self.image.media_item();
@@ -215,15 +238,23 @@ impl ChatMarkdownImage {
             .id(self.id.clone())
             .debug_selector(|| "chat-image-missing".into())
             .max_w_full()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(4.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
             .cursor_pointer()
             .text_size(self.typo.ui_size())
-            .text_color(self.tokens.text_muted)
+            .text_color(tokens.text_muted)
+            .hover(move |s| s.bg(tokens.hover_bg))
             .tip(detail)
-            .child(label)
+            .child(icon(ICON_IMAGE, 14.0, tokens.text_subtle))
+            .child(div().min_w_0().truncate().child(label))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 // orca 打开灯箱时 `retryKey + 1`：丢掉缓存里的失败结果，重读一次
-                cx.remove_asset::<gpui::ImgResourceLoader>(&resource);
+                reread_image(&resource, cx);
                 let Some(me) = me.clone() else {
                     return;
                 };
@@ -546,7 +577,7 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         self.close_all_popovers();
-        self.pending_media = None;
+        self.pending_media_nav = None;
         self.media_lightbox = None;
         self._media_sub = None;
         let lightbox = cx.new(|cx| {
@@ -572,12 +603,11 @@ impl AgentSessionView {
                 // 只丢实体，不动正在跑的这条订阅（同文件预览）
                 ImageLightboxEvent::Dismissed => {
                     this.media_lightbox = None;
-                    this.pending_media = None;
                     this.pending_media_nav = None;
                     cx.notify();
                 }
                 ImageLightboxEvent::Navigate(target) => {
-                    this.navigate_media_viewer(*target, cx);
+                    this.navigate_media_viewer(*target, true, cx);
                 }
                 ImageLightboxEvent::Copied => {
                     this.toast(
@@ -606,10 +636,11 @@ impl AgentSessionView {
         ));
     }
 
-    /// 打开图片查看器（画廊 = `items`，从第 `index` 张开始）。在点击 / 事件回调里调：
-    /// 位图从资源缓存里取（`cx.fetch_asset`，与 `img()` 同一份），已经解好就当场开；还没解好先记下，
-    /// 由 render 订阅资源（[`Self::poll_pending_media`]），到了再开；读不出来 toast「预览不可用」。
-    /// 缺图那行点了先 `remove_asset` 丢掉缓存里的失败结果再调这里，于是走的是同一条「重读 → 订阅 → 再开」。
+    /// 打开图片查看器（画廊 = `items`，从第 `index` 张开始）。在点击 / 事件回调里调，**当场就开**：
+    /// 位图从资源缓存里取（`cx.fetch_asset`，与 `img()` 同一份），已经解好就直接看；还在读先画
+    /// 「正在加载图片…」，由 render 订阅资源（[`Self::poll_pending_media`]），到了换上；读不出来画
+    /// 「预览不可用：名字」（orca 灯箱里的 `Preview unavailable`），画廊照样能翻走。
+    /// 缺图那行点了先丢掉缓存里的失败结果再调这里，走的是同一条「重读 → 订阅 → 换上」。
     ///
     /// ⚠️ 不能在这里调 `window.use_asset`：它只能在 request_layout / prepaint / paint 里调，
     /// 点击回调里调会 debug 断言失败、release 下拿错视图（B5 E2E 点图即崩）。
@@ -624,120 +655,115 @@ impl AgentSessionView {
             return;
         };
         self.close_all_popovers();
-        match cx.fetch_asset::<gpui::ImgResourceLoader>(&item.resource) {
-            Some(Ok(data)) => {
-                self.pending_media = None;
-                // 先清后建（理由见 `ImageLightbox::new`）
-                self.media_lightbox = None;
-                self._media_sub = None;
-                let natural = natural_size(&data, item.is_svg());
-                let count = items.len();
-                let actions = LightboxActions {
-                    name: item.name.clone(),
-                    source: item.local.clone(),
-                };
-                let lightbox = cx.new(|cx| {
-                    ImageLightbox::new(data, natural, !item.is_svg(), window, cx)
-                        .with_gallery(LightboxGallery { index, count })
-                        .with_actions(actions)
-                });
-                self.subscribe_media_lightbox(&lightbox, window, cx);
-                self.media_items = items;
-                self.media_lightbox = Some(lightbox);
-            }
-            // 还在读：render 里订阅资源，到了再开
-            None => self.pending_media = Some((items, index)),
-            // 读不出来（orca 灯箱里画 `Preview unavailable`）
-            Some(Err(_)) => {
-                self.pending_media = None;
-                let name = item.name.clone();
-                self.toast(
-                    ToastKind::Info,
-                    tr!("agentSession", "imagePreviewUnavailable", name = name),
+        self.pending_media_nav = None;
+        // 先清后建（理由见 `ImageLightbox::new`）
+        self.media_lightbox = None;
+        self._media_sub = None;
+        let fetched = cx.fetch_asset::<gpui::ImgResourceLoader>(&item.resource);
+        let gallery = LightboxGallery {
+            index,
+            count: items.len(),
+        };
+        let actions = LightboxActions {
+            name: item.name.clone(),
+            source: item.local.clone(),
+        };
+        let lightbox = cx.new(|cx| {
+            let lightbox = match &fetched {
+                Some(Ok(data)) => ImageLightbox::new(
+                    data.clone(),
+                    natural_size(data, item.is_svg()),
+                    !item.is_svg(),
+                    window,
                     cx,
-                );
-            }
+                ),
+                Some(Err(_)) => ImageLightbox::placeholder(unavailable_status(&item), window, cx),
+                None => ImageLightbox::placeholder(loading_status(), window, cx),
+            };
+            lightbox.with_gallery(gallery).with_actions(actions)
+        });
+        if fetched.is_none() {
+            // 还在读：render 里订阅资源，到了换上图 / 改成「预览不可用」
+            self.pending_media_nav = Some(index);
         }
+        self.subscribe_media_lightbox(&lightbox, window, cx);
+        self.media_items = items;
+        self.media_lightbox = Some(lightbox);
         cx.notify();
     }
 
-    /// 画廊翻到第 `target` 张（查看器的 ←/→ 事件里调）：图解好了就换上，没解好先记下等
-    /// render 订阅到资源再翻（理由同 [`Self::open_media_viewer`]）。
-    fn navigate_media_viewer(&mut self, target: usize, cx: &mut Context<Self>) {
+    /// 画廊翻到第 `target` 张（查看器的 ←/→ 事件里调）：图解好了就换上；还在读先画「正在加载
+    /// 图片…」，等 render 订阅到资源再换（理由同 [`Self::open_media_viewer`]）；读不出来画「预览
+    /// 不可用」—— 都翻过去了，← → 不会卡在坏图上（orca 画廊翻到坏图显示 `Couldn't load …`）。
+    ///
+    /// `reread`：用户翻过来的（不是资源到了的补翻）时，之前读不出来的那张丢掉失败结果重读一次，
+    /// 文件后来补上了翻到它也能看到；补翻不再重读，免得读不出来的图来回重读。
+    fn navigate_media_viewer(&mut self, target: usize, reread: bool, cx: &mut Context<Self>) {
         let Some(item) = self.media_items.get(target).cloned() else {
             return;
         };
         let Some(lightbox) = self.media_lightbox.clone() else {
             return;
         };
-        match cx.fetch_asset::<gpui::ImgResourceLoader>(&item.resource) {
+        let mut fetched = cx.fetch_asset::<gpui::ImgResourceLoader>(&item.resource);
+        if reread && matches!(fetched, Some(Err(_))) {
+            reread_image(&item.resource, cx);
+            fetched = cx.fetch_asset::<gpui::ImgResourceLoader>(&item.resource);
+        }
+        let actions = LightboxActions {
+            name: item.name.clone(),
+            source: item.local.clone(),
+        };
+        match fetched {
             Some(Ok(data)) => {
                 self.pending_media_nav = None;
                 let natural = natural_size(&data, item.is_svg());
-                let actions = LightboxActions {
-                    name: item.name.clone(),
-                    source: item.local.clone(),
-                };
                 lightbox.update(cx, |lb, cx| {
                     lb.replace_image(data, natural, !item.is_svg(), target, Some(actions), cx)
                 });
             }
             None => {
                 self.pending_media_nav = Some(target);
+                lightbox.update(cx, |lb, cx| {
+                    lb.show_status(loading_status(), target, Some(actions), cx)
+                });
                 cx.notify();
             }
-            // 画廊翻到读不出来的那张：原图留着，说一声（不然按 ← → 像没反应）
             Some(Err(_)) => {
                 self.pending_media_nav = None;
-                let name = item.name.clone();
-                self.toast(
-                    ToastKind::Info,
-                    tr!("agentSession", "imagePreviewUnavailable", name = name),
-                    cx,
-                );
+                lightbox.update(cx, |lb, cx| {
+                    lb.show_status(unavailable_status(&item), target, Some(actions), cx)
+                });
             }
         }
     }
 
-    /// render 里调：替还在等图的查看器订阅资源（`use_asset` 让资源到了时重画本视图），
-    /// 到了就推迟到这一帧画完之后（[`Self::retry_pending_media`]，事件上下文）再开 / 再翻 ——
-    /// 建查看器要抢焦点、建实体，不放在排版阶段做。
+    /// render 里调：替查看器里还在等的那张图订阅资源（`use_asset` 让资源到了时重画本视图），
+    /// 到了就推迟到这一帧画完之后（[`Self::retry_pending_media`]，事件上下文）再换上 ——
+    /// 改查看器要通知别的实体，不放在排版阶段做。
     pub(super) fn poll_pending_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut due = false;
-        if let Some((items, index)) = &self.pending_media {
-            match items.get(*index) {
-                Some(item) => {
-                    due |= window
-                        .use_asset::<gpui::ImgResourceLoader>(&item.resource, cx)
-                        .is_some();
-                }
-                None => self.pending_media = None,
+        let Some(target) = self.pending_media_nav else {
+            return;
+        };
+        let item = match (self.media_lightbox.as_ref(), self.media_items.get(target)) {
+            (Some(_), Some(item)) => item,
+            _ => {
+                self.pending_media_nav = None;
+                return;
             }
-        }
-        if let Some(target) = self.pending_media_nav {
-            match self.media_items.get(target) {
-                Some(item) => {
-                    due |= window
-                        .use_asset::<gpui::ImgResourceLoader>(&item.resource, cx)
-                        .is_some();
-                }
-                None => self.pending_media_nav = None,
-            }
-        }
-        if due {
-            cx.defer_in(window, |this, window, cx| {
-                this.retry_pending_media(window, cx)
-            });
+        };
+        if window
+            .use_asset::<gpui::ImgResourceLoader>(&item.resource, cx)
+            .is_some()
+        {
+            cx.defer_in(window, |this, _window, cx| this.retry_pending_media(cx));
         }
     }
 
-    /// 补开 / 补翻还在等图的查看器（事件上下文；图到了才会走到这里）。
-    fn retry_pending_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((items, index)) = self.pending_media.take() {
-            self.open_media_viewer(items, index, window, cx);
-        }
+    /// 补换还在等图的那一张（事件上下文；图到了才会走到这里）。
+    fn retry_pending_media(&mut self, cx: &mut Context<Self>) {
         if let Some(target) = self.pending_media_nav.take() {
-            self.navigate_media_viewer(target, cx);
+            self.navigate_media_viewer(target, false, cx);
         }
     }
 }
@@ -867,43 +893,167 @@ mod tests {
         }
     }
 
-    /// R3#22：读不出来的图画成一行弱色名字（不是带边框的小标签）；点了重读一次 —— 还读不到不开
-    /// 查看器，文件补上后再点就开。
+    /// 只让事件链路自己推进（不强刷行、不强制每帧重画）：脏了的窗口由测试平台在事件之后补画，
+    /// 与真实应用「notify 了才重画」同一口径。
+    fn pump(vcx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            vcx.run_until_parked();
+        }
+    }
+
+    /// 回复里三张图 `out/a.png` `out/b.png` `out/c.png`（相对会话 cwd），其中 `b` 不在盘上。
+    fn three_image_reply<'a>(
+        cx: &'a mut TestAppContext,
+        tag: &str,
+    ) -> (PathBuf, Entity<AgentSessionView>, &'a mut VisualTestContext) {
+        let root = scratch_dir(tag);
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        write_png(&root.join("out").join("a.png"));
+        write_png(&root.join("out").join("c.png"));
+        let (view, vcx, mgr, id) = setup(cx, &root);
+        vcx.simulate_resize(gpui::size(px(900.0), px(760.0)));
+        start_turn(
+            &mgr,
+            &id,
+            "三张：\n\n![a](out/a.png)\n![b](out/b.png)\n![c](out/c.png)\n\n完。",
+        );
+        finish_turn(&mgr, &id);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_rows_now(cx);
+                cx.notify();
+            })
+        });
+        pump(vcx);
+        (root, view, vcx)
+    }
+
+    fn viewer(
+        vcx: &mut VisualTestContext,
+        view: &Entity<AgentSessionView>,
+    ) -> Option<(Option<usize>, bool, Option<SharedString>)> {
+        view.read_with(&*vcx, |v, cx| {
+            v.media_lightbox.as_ref().map(|lb| {
+                let lb = lb.read(cx);
+                (lb.gallery_index(), lb.has_image(), lb.status_text())
+            })
+        })
+    }
+
+    fn unavailable(name: &str) -> SharedString {
+        let name = name.to_string();
+        tr!("agentSession", "imagePreviewUnavailable", name = name).into()
+    }
+
+    /// R3#22（预览版 E2E 阻塞项）：缺图画成「图标 + 名字」，点得中、悬停有原因；点了当场开查看器、
+    /// 重读一次 —— 文件不在就在查看器里画「预览不可用」；把文件补上再点，重读到了就看图，正文里
+    /// 也换成了图。全程只走真实的鼠标 / 键盘事件，不强刷。
     #[gpui::test]
-    fn r3_22_缺图显示名字_点了重读_文件补上后能开查看器(
+    fn r3_22_缺图点名字开查看器_不在提示预览不可用_补上再点能看(
         cx: &mut TestAppContext,
     ) {
-        let root = scratch_dir("missing");
-        let (view, vcx, mgr, id) = setup(cx, &root);
-        start_turn(&mgr, &id, "看图：\n\n![shot](shot.png)\n\n完。");
-        finish_turn(&mgr, &id);
-        settle(vcx, &view);
-
+        let (root, view, vcx) = three_image_reply(cx, "missing");
         let label = vcx
             .debug_bounds("chat-image-missing")
             .expect("缺图画成名字");
-        assert!(vcx.debug_bounds("chat-image-frame").is_none());
-        vcx.simulate_click(label.center(), Modifiers::none());
-        settle(vcx, &view);
         assert!(
-            view.read_with(&*vcx, |v, _| v.media_lightbox.is_none()
-                && v.pending_media.is_none()),
-            "还读不到：不开查看器（toast 预览不可用）"
+            f32::from(label.size.width) >= 24.0 && f32::from(label.size.height) >= 18.0,
+            "单字母 alt 也有够大的点击区：{label:?}"
+        );
+        assert_eq!(
+            vcx.debug_bounds("chat-image-frame").map(|_| ()),
+            Some(()),
+            "另外两张照常画成图"
         );
 
-        write_png(&root.join("shot.png"));
-        let label = vcx
-            .debug_bounds("chat-image-missing")
-            .expect("文件补上之前仍是名字");
-        vcx.simulate_click(label.center(), Modifiers::none());
-        settle(vcx, &view);
+        // 悬停：等满提示延迟后弹出原因
+        vcx.simulate_mouse_move(label.center(), None, Modifiers::none());
+        vcx.background_executor
+            .advance_clock(mt_ui::tooltip::SHOW_DELAY + std::time::Duration::from_millis(100));
+        pump(vcx);
         assert!(
-            view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()),
-            "重读到了：开查看器"
+            vcx.debug_bounds("mt-tooltip").is_some(),
+            "悬停给出读不出来的原因"
+        );
+
+        // 文件还不在：点了当场开查看器，重读完画「预览不可用」
+        vcx.simulate_click(label.center(), Modifiers::none());
+        pump(vcx);
+        assert_eq!(
+            viewer(vcx, &view),
+            Some((Some(1), false, Some(unavailable("b")))),
+            "查看器开在 b 上，提示预览不可用"
         );
         assert!(
-            vcx.debug_bounds("chat-image-frame").is_some(),
-            "正文里换成了图"
+            vcx.debug_bounds("image-lightbox-status").is_some(),
+            "提示画在查看器中间"
+        );
+        vcx.simulate_keystrokes("escape");
+        pump(vcx);
+        assert!(viewer(vcx, &view).is_none(), "Esc 关掉");
+
+        // 补上文件再点：重读到了，查看器里是图，正文里那一行也换成了图
+        write_png(&root.join("out").join("b.png"));
+        let label = vcx
+            .debug_bounds("chat-image-missing")
+            .expect("补上之前仍是名字");
+        vcx.simulate_click(label.center(), Modifiers::none());
+        pump(vcx);
+        assert_eq!(
+            viewer(vcx, &view),
+            Some((Some(1), true, None)),
+            "重读到了：查看器里是 b 这张图"
+        );
+        assert!(
+            vcx.debug_bounds("chat-image-missing").is_none(),
+            "正文里也换成了图"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R3#22（预览版 E2E 阻塞项）：画廊 ←/→ 翻到读不出来的那张不卡住 —— 画「预览不可用」、接着
+    /// 能翻到后面的图；文件补上后再翻回来，重读一次就看得到。
+    #[gpui::test]
+    fn r3_22_画廊翻到坏图显示预览不可用_能接着翻_补上后翻回来能看(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, view, vcx) = three_image_reply(cx, "gallery");
+        let key = view.read_with(&*vcx, |v, _| {
+            v.cached_rows
+                .iter()
+                .rev()
+                .find(|r| matches!(r, super::super::timeline::TimelineRow::AssistantMessage { .. }))
+                .map(|r| mt_app_core::agent_session::KeyedRow::row_key(r).to_string())
+                .unwrap()
+        });
+        let first: &'static str = Box::leak(format!("{key}-seg1-img-0").into_boxed_str());
+        let a = vcx.debug_bounds(first).expect("第一张画成图");
+        vcx.simulate_click(a.center(), Modifiers::none());
+        pump(vcx);
+        assert_eq!(viewer(vcx, &view), Some((Some(0), true, None)));
+
+        vcx.simulate_keystrokes("right");
+        pump(vcx);
+        assert_eq!(
+            viewer(vcx, &view),
+            Some((Some(1), false, Some(unavailable("b")))),
+            "翻到坏图：画预览不可用，不停在上一张"
+        );
+        vcx.simulate_keystrokes("right");
+        pump(vcx);
+        assert_eq!(
+            viewer(vcx, &view),
+            Some((Some(2), true, None)),
+            "接着翻到坏图后面那张"
+        );
+
+        write_png(&root.join("out").join("b.png"));
+        vcx.simulate_keystrokes("left");
+        pump(vcx);
+        assert_eq!(
+            viewer(vcx, &view),
+            Some((Some(1), true, None)),
+            "补上后翻回来：重读一次就能看"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -564,6 +564,14 @@ impl AppStore {
         pane_updated
     }
 
+    /// 测试用：把某个会话摘要里的页签名换成一个旧串（模拟按上一种语言拼好的「Fork · …」）。
+    #[cfg(test)]
+    pub(crate) fn set_agent_summary_title_for_test(&mut self, id: &AgentSessionId, title: &str) {
+        if let Some(summary) = self.agent_summaries.get_mut(id) {
+            summary.title = title.to_string();
+        }
+    }
+
     /// 消费一条来自 `AgentSessionManager` 的事件：更新摘要与 pane 状态、推进 `DoneTracker` 并返回提醒。
     pub(super) fn apply_agent_manager_event(
         &mut self,

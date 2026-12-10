@@ -426,7 +426,8 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 合入 main：2121 → 2124：终端里项目外的绝对路径 / 文件夹可 Ctrl+单击「打开所在位置」—— 右键菜单与悬停提示
 /// （`terminal.{revealFileLink,copyPath,linkHoverHintReveal}` 共 3 条）。
 /// （以上 main 侧 +3）→ 2727。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2727;
+/// 预览版发版前 E2E 修复：缺图查看器里的「正在加载图片…」占位 `agentSession.imageLoading`（+1）→ 2728。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2728;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

@@ -179,6 +179,11 @@ impl ChatScrollerState {
             return false;
         }
         self.pending_scroll = 0.0;
+        // 跳过去之后的第一次判定不重新跟随：那一次多半在排版之前（`sync_on_render`），刚
+        // `reset` 过的列表各行都没测、离底距离算出来是 0，会当场把跟随接回来、下一帧又贴回底部
+        // （预览版 E2E：查找从只读历史窗口 Shift+Enter 跳回实时视图，命中没滚进视野）。
+        // 从排过版之后的那次判定起照常按「朝末尾靠近、离底 ≤4px」认。
+        self.last_distance = f32::NEG_INFINITY;
         self.list_state.scroll_to(offset);
         cx.notify();
         true
