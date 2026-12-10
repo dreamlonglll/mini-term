@@ -310,7 +310,7 @@ impl SettingsView {
             ("full", "appearance.chatWidthFull"),
         ] {
             width_group = width_group.child(
-                ui::choice_button(
+                segment_choice_button(
                     SharedString::from(format!("chat-width-{value}")),
                     t("settings", label_key),
                     width == value,
@@ -328,7 +328,7 @@ impl SettingsView {
             (false, "chat-send-steer", "appearance.chatEnterSteer"),
         ] {
             send_mode_group = send_mode_group.child(
-                ui::choice_button(id, t("settings", label_key), enter_to_queue == enter_queues)
+                segment_choice_button(id, t("settings", label_key), enter_to_queue == enter_queues)
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.store.update(cx, |store, cx| {
                             store.set_chat_enter_to_queue(enter_queues, cx)
@@ -1175,6 +1175,22 @@ impl SettingsView {
 
 /// 对比度步进器一格（orca 是 1 步长的滑块；这里用步进器，5 一格）。
 const CHAT_CONTRAST_STEP: u32 = 5;
+
+/// 放在 `setting_row` 右侧控件位里的分段按钮（聊天「宽度」「运行中按 Enter」）。
+/// `ui::choice_button` 是给整行铺满的分组用的（`flex_1`、没有左右内边距），塞进右侧
+/// `flex_none` 的控件位后每个按钮只剩文字宽，边框贴着字、几个按钮挤成一团（暗色下边框更淡、
+/// 更像连在一起，B3 E2E）。这里按 orca 分段控件给左右 12px 内边距与 64px 最小宽、不换行。
+fn segment_choice_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    ui::choice_button(id, label, selected)
+        .flex_none()
+        .min_w(px(64.0))
+        .px(px(12.0))
+        .whitespace_nowrap()
+}
 
 /// 「− 值 +」步进器：到边界的那一侧按钮置灰且不挂点击。
 #[allow(clippy::too_many_arguments)]
