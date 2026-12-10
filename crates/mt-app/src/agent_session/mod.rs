@@ -4641,7 +4641,12 @@ impl AgentSessionView {
                                         .rounded(px(7.0))
                                         .bg(confirm_bg)
                                         .text_size(typo.xs_size())
-                                        .text_color(gpui::white())
+                                        // accent 在暗色下近白：普通「回退」用 primary_fg，红底仍用白字
+                                        .text_color(if destructive {
+                                            gpui::white()
+                                        } else {
+                                            tokens.primary_fg
+                                        })
                                         .child(confirm_label)
                                         .when(chat_busy, |el| {
                                             el.opacity(0.5)
