@@ -13,6 +13,6 @@ pub mod transport;
 
 pub use manager::{
     AgentManagerEvent, AgentSessionManager, CreateSessionRequest, DriverBinaryConfig,
-    ResumeSessionRequest, RewindResult,
+    QueuedEditStart, ResumeSessionRequest, RewindResult, SubmissionRoute,
 };
 pub use store::{AgentSessionDb, TurnsPage, WriteStats};

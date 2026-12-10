@@ -21,7 +21,7 @@ use gpui_component::attachment::{Attachment, AttachmentMedia, AttachmentStatus};
 use gpui_component::input::{InlineTokenContext, Input, Paste, Textarea};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentThreadState, InlinePillKind, MessageAttachment,
-    PermissionMode, decode_pill_token_id,
+    PermissionMode, decode_pill_token_id, effort_slider_key_target, is_pasted_image_path,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -38,6 +38,8 @@ use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup};
 
 pub const COMPOSER_CONTEXT: &str = "AgentSessionComposer";
+/// Effort 分档滑块获得焦点时的键位上下文。
+pub const EFFORT_SLIDER_CONTEXT: &str = "AgentEffortSlider";
 
 /// 渲染底部居中浮空 Composer（排队卡 + 补全浮层 + 浮出弹窗 + 输入卡）。
 pub(super) fn render_composer(
@@ -63,7 +65,7 @@ pub(super) fn render_composer(
     let can_steer = state.capabilities.can_steer && !is_stopping;
     let has_text = !view.composer_input.read(cx).value().trim().is_empty()
         || !view.attachments.is_empty();
-    let is_editing_queued = view.editing_queued_index.is_some();
+    let is_editing_queued = view.editing_queued.is_some();
 
     let model_label = state
         .display_model_label()
@@ -101,7 +103,9 @@ pub(super) fn render_composer(
         .completion
         .as_ref()
         .map(|popup| render_completion_popup(popup, tokens, typo, cx));
-    let editing_banner = view.editing_queued_index.map(|idx| {
+    // 编辑中的那条按 id 找当前位置（队首发走后下标会前移）；已不在队列里时不显示序号
+    let editing_banner = view.editing_queued.as_ref().map(|(qid, _)| {
+        let idx = state.queued_index(*qid);
         render_editing_queued_banner(idx, tokens, typo, cx)
     });
 
@@ -738,6 +742,8 @@ fn render_attachments_bar(
                         };
                         let path_buf = PathBuf::from(path);
                         let exists = path_buf.is_file();
+                        // 丢了的粘贴图没法「重新附加」，只给移除（orca `NativeChatUnavailableImageChip`）
+                        let pasted = is_pasted_image_path(path);
                         let weak_rm = cx.entity().downgrade();
                         let weak_click = cx.entity().downgrade();
                         let weak_retry = cx.entity().downgrade();
@@ -758,10 +764,13 @@ fn render_attachments_bar(
                             .media(media)
                             .tooltip(if exists {
                                 SharedString::from(label.clone())
+                            } else if pasted {
+                                SharedString::from(t("agentSession", "pastedImageNotBroughtBack"))
                             } else {
-                                SharedString::from(format!(
-                                    "{}: {label}",
-                                    t("agentSession", "missingImageAttachment")
+                                SharedString::from(tr!(
+                                    "agentSession",
+                                    "imageNotBroughtBack",
+                                    name = label.as_str()
                                 ))
                             })
                             .on_remove(move |_, _window, cx| {
@@ -782,7 +791,7 @@ fn render_attachments_bar(
                                     );
                                 });
                             });
-                        } else {
+                        } else if !pasted {
                             card = card.on_retry(move |_, window, cx| {
                                 let _ = weak_retry.update(cx, |this, cx| {
                                     this.replace_missing_image(aidx, window, cx);
@@ -860,7 +869,7 @@ fn render_queued_card(
     let count = state.queued_prompts.len();
     let paused = state.queue_paused;
     let collapsed = view.queued_collapsed;
-    let editing_idx = view.editing_queued_index;
+    let editing_id = view.editing_queued.as_ref().map(|(qid, _)| *qid);
 
     let mut card = div()
         .w_full()
@@ -967,8 +976,8 @@ fn render_queued_card(
                                                     .text_color(tokens.text_strong)
                                             })
                                             .child(t("agentSession", "queueClearAll"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.clear_queued_all(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_queued_all(window, cx);
                                             })),
                                     ),
                             ),
@@ -986,6 +995,8 @@ fn render_queued_card(
                                 .gap(px(3.0))
                                 .children(state.queued_prompts.iter().enumerate().map(
                                     |(qidx, sub)| {
+                                        // 操作一律按稳定 id 定位：渲染到点击之间队首可能已发走、下标前移
+                                        let qid = sub.id;
                                         let preview: String = sub
                                             .text
                                             .lines()
@@ -995,7 +1006,7 @@ fn render_queued_card(
                                             .chars()
                                             .take(90)
                                             .collect();
-                                        let is_editing = editing_idx == Some(qidx);
+                                        let is_editing = editing_id == Some(qid);
                                         let can_up = qidx > 0;
                                         let can_down = qidx + 1 < count;
                                         div()
@@ -1037,53 +1048,45 @@ fn render_queued_card(
                                                     .gap(px(2.0))
                                                     .when(can_up, |row| {
                                                         row.child(queue_icon_btn(
-                                                            format!("q-up-{qidx}"),
+                                                            format!("q-up-{qid}"),
                                                             ICON_ARROW_UP,
                                                             t("agentSession", "queueMoveUp"),
                                                             tokens,
                                                             cx.listener(
                                                                 move |this, _, _window, cx| {
-                                                                    this.reorder_queued(
-                                                                        qidx,
-                                                                        qidx - 1,
-                                                                        cx,
-                                                                    );
+                                                                    this.move_queued(qid, -1, cx);
                                                                 },
                                                             ),
                                                         ))
                                                     })
                                                     .when(can_down, |row| {
                                                         row.child(queue_icon_btn(
-                                                            format!("q-down-{qidx}"),
+                                                            format!("q-down-{qid}"),
                                                             ICON_ARROW_DOWN,
                                                             t("agentSession", "queueMoveDown"),
                                                             tokens,
                                                             cx.listener(
                                                                 move |this, _, _window, cx| {
-                                                                    this.reorder_queued(
-                                                                        qidx,
-                                                                        qidx + 1,
-                                                                        cx,
-                                                                    );
+                                                                    this.move_queued(qid, 1, cx);
                                                                 },
                                                             ),
                                                         ))
                                                     })
                                                     .child(queue_icon_btn(
-                                                        format!("q-edit-{qidx}"),
+                                                        format!("q-edit-{qid}"),
                                                         ICON_EDIT,
                                                         t("agentSession", "queueEdit"),
                                                         tokens,
                                                         cx.listener(move |this, _, window, cx| {
                                                             this.begin_edit_queued(
-                                                                qidx, window, cx,
+                                                                qid, window, cx,
                                                             );
                                                         }),
                                                     ))
                                                     .child(
                                                         div()
                                                             .id(SharedString::from(format!(
-                                                                "q-send-{qidx}"
+                                                                "q-send-{qid}"
                                                             )))
                                                             .px(px(6.0))
                                                             .py(px(2.0))
@@ -1097,18 +1100,20 @@ fn render_queued_card(
                                                                 "queueSendNow",
                                                             ))
                                                             .on_click(cx.listener(
-                                                                move |this, _, _window, cx| {
-                                                                    this.send_queued_now(qidx, cx);
+                                                                move |this, _, window, cx| {
+                                                                    this.send_queued_now(
+                                                                        qid, window, cx,
+                                                                    );
                                                                 },
                                                             )),
                                                     )
                                                     .child(queue_icon_btn(
-                                                        format!("rm-queue-{qidx}"),
+                                                        format!("rm-queue-{qid}"),
                                                         ICON_CLOSE,
                                                         t("agentSession", "cancelEdit"),
                                                         tokens,
-                                                        cx.listener(move |this, _, _window, cx| {
-                                                            this.remove_queued(qidx, cx);
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.remove_queued(qid, window, cx);
                                                         }),
                                                     )),
                                             )
@@ -1144,7 +1149,7 @@ fn queue_icon_btn(
 
 /// 渲染「正在编辑排队消息 #N · 保存修改 / 取消」横幅。
 fn render_editing_queued_banner(
-    idx: usize,
+    idx: Option<usize>,
     tokens: ChatTokens,
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
@@ -1180,11 +1185,14 @@ fn render_editing_queued_banner(
                         .text_size(typo.xs_size())
                         .text_color(tokens.accent)
                         .child(icon(ICON_EDIT, 11.5, tokens.accent))
-                        .child(format!(
-                            "{} #{}",
-                            t("agentSession", "editingQueuedBanner"),
-                            idx + 1
-                        )),
+                        .child(match idx {
+                            Some(i) => format!(
+                                "{} #{}",
+                                t("agentSession", "editingQueuedBanner"),
+                                i + 1
+                            ),
+                            None => t("agentSession", "editingQueuedBanner").to_string(),
+                        }),
                 )
                 .child(
                     div()
@@ -1490,15 +1498,15 @@ fn render_model_effort_popover(
     let can_effort =
         state.capabilities.can_switch_effort && !state.available_efforts.is_empty();
     let efforts = state.available_efforts.clone();
-    let current_effort_idx = efforts
-        .iter()
-        .position(|ef| {
-            state
-                .reasoning_effort
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&ef.id))
-        })
-        .unwrap_or(0);
+    // 当前值落在哪一档；不是任何一档（未设置 / 别处改成了列表外的值）时为 `None`，
+    // 键盘步进从「第 -1 档」算起（orca `restIndex = -1`），画面上仍高亮首档。
+    let current_effort_pos = efforts.iter().position(|ef| {
+        state
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&ef.id))
+    });
+    let current_effort_idx = current_effort_pos.unwrap_or(0);
     let current_effort_label = efforts
         .get(current_effort_idx)
         .map(|e| e.label.clone())
@@ -1512,8 +1520,12 @@ fn render_model_effort_popover(
     let efforts_for_key = efforts.clone();
     let effort_section = if can_effort {
         let total = efforts.len();
+        let slider_focus = view.effort_slider_focus.clone();
         div()
             .id("agent-effort-slider-section")
+            // 可聚焦：点一下即聚焦（见下方各档的 mouse_down），聚焦后键盘可用
+            .track_focus(&view.effort_slider_focus)
+            .key_context(EFFORT_SLIDER_CONTEXT)
             .pt(px(8.0))
             .border_t_1()
             .border_color(tokens.border_soft)
@@ -1521,21 +1533,27 @@ fn render_model_effort_popover(
             .flex_col()
             .gap(px(6.0))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| {
-                if efforts_for_key.is_empty() {
+                let ks = &ev.keystroke;
+                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
                     return;
                 }
-                let max_i = efforts_for_key.len() - 1;
-                let next_i = match ev.keystroke.key.as_str() {
-                    "left" => Some(current_effort_idx.saturating_sub(1)),
-                    "right" => Some((current_effort_idx + 1).min(max_i)),
-                    "home" => Some(0),
-                    "end" => Some(max_i),
-                    _ => None,
+                // 对齐 orca `NativeChatEffortSlider`：→↑PageUp 进一档、←↓PageDown 退一档、Home/End
+                let Some(ni) = effort_slider_key_target(
+                    ks.key.as_str(),
+                    current_effort_pos,
+                    efforts_for_key.len(),
+                ) else {
+                    // 认得的键但已在端点：照样吞掉，别让方向键滚动外层
+                    if matches!(
+                        ks.key.as_str(),
+                        "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown"
+                    ) {
+                        cx.stop_propagation();
+                    }
+                    return;
                 };
-                if let Some(ni) = next_i {
-                    this.select_effort(efforts_for_key[ni].id.clone(), cx);
-                    cx.stop_propagation();
-                }
+                this.select_effort(efforts_for_key[ni].id.clone(), cx);
+                cx.stop_propagation();
             }))
             .child(
                 div()
@@ -1555,7 +1573,7 @@ fn render_model_effort_popover(
                             .child(current_effort_label),
                     ),
             )
-            // 自绘分档滑块（支持点击、按住左键左右滑动、键盘 ←/→/Home/End）
+            // 自绘分档滑块（支持点击、按住左键左右滑动；聚焦后键盘 ←→↑↓/PageUp/PageDown/Home/End）
             .child(
                 div()
                     .relative()
@@ -1579,6 +1597,7 @@ fn render_model_effort_popover(
                         let eid_click = ef.id.clone();
                         let eid_drag = ef.id.clone();
                         let lbl = ef.label.clone();
+                        let focus_on_press = slider_focus.clone();
                         div()
                             .id(SharedString::from(format!("effort-step-{eidx}")))
                             .flex_1()
@@ -1589,8 +1608,10 @@ fn render_model_effort_popover(
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _window, cx| {
+                                cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
+                                    // orca 在 pointerdown 时 focus 滑块
+                                    window.focus(&focus_on_press, cx);
                                     this.select_effort(eid_click.clone(), cx);
                                 }),
                             )

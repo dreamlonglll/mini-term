@@ -7,6 +7,7 @@ pub mod composer_logic;
 pub mod composer_menu;
 pub mod model;
 pub mod presentation;
+pub mod queue;
 pub mod reducer;
 pub mod row_diff;
 pub mod stream_md;
@@ -16,9 +17,11 @@ pub use composer_logic::*;
 pub use composer_menu::*;
 pub use model::*;
 pub use presentation::*;
+pub use queue::QueuedEditOutcome;
 pub use reducer::{
     PersistDelta, ReduceEffects, StatusChangeNotice, classify_error_notice, classify_tool_category,
-    coalesce_driver_events, reconcile_interrupted_on_load, reduce_event, reduce_events_batch,
+    coalesce_driver_events, effective_notice_action, reconcile_interrupted_on_load, reduce_event,
+    reduce_events_batch,
 };
 pub use row_diff::{KeyedRow, RowDiff, diff_keyed_rows};
 pub use stream_md::{StreamingMarkdownSplit, split_streaming_markdown};

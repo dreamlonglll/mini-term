@@ -260,7 +260,12 @@ fn snapshot_agent_preview(store: &AppStore, id: &AgentSessionId) -> Option<Agent
                 TimelineItem::UserMessage { text, .. } if last_user.is_none() => {
                     last_user = preview_snippet(text, 96);
                 }
-                TimelineItem::AssistantText { markdown, .. } if last_assistant.is_none() => {
+                // 子代理的正文不是主回复，预览只取主线
+                TimelineItem::AssistantText {
+                    markdown,
+                    parent_tool_use_id: None,
+                    ..
+                } if last_assistant.is_none() => {
                     last_assistant = preview_snippet(markdown, 180);
                 }
                 TimelineItem::ToolCall { name, summary, .. } if last_assistant.is_none() => {

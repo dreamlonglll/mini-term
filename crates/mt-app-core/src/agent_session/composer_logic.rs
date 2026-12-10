@@ -525,10 +525,194 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
+/// 把一段草稿（文本 + 行内 token）接到另一段后面：两段都非空时用一个空行隔开，后一段的 token
+/// 字节区间整体平移。排队消息的编辑没能写回时，用它把编辑内容并回输入框而不丢用户原草稿。
+pub fn append_draft_text(
+    base_text: &str,
+    base_tokens: &[DraftInlineToken],
+    extra_text: &str,
+    extra_tokens: &[DraftInlineToken],
+) -> (String, Vec<DraftInlineToken>) {
+    if extra_text.trim().is_empty() {
+        return (base_text.to_string(), base_tokens.to_vec());
+    }
+    if base_text.trim().is_empty() {
+        return (extra_text.to_string(), extra_tokens.to_vec());
+    }
+    let mut text = base_text.trim_end().to_string();
+    text.push_str("\n\n");
+    let offset = text.len();
+    text.push_str(extra_text);
+    let mut tokens: Vec<DraftInlineToken> = base_tokens
+        .iter()
+        .filter(|t| t.end <= offset - 2)
+        .cloned()
+        .collect();
+    tokens.extend(extra_tokens.iter().map(|t| DraftInlineToken {
+        start: t.start + offset,
+        end: t.end + offset,
+        ..t.clone()
+    }));
+    (text, tokens)
+}
+
+/// Effort 滑块的键盘步进，对齐 orca `NativeChatEffortSlider.tsx` 的 `KEY_STEPS` 与 Home / End：
+/// →↑PageUp 进一档、←↓PageDown 退一档（两端夹住），Home / End 到首 / 末档。
+///
+/// `key` 是 gpui 的按键名（`right` / `pageup` …）；`current` 为 `None` 表示当前值不是任何一档
+/// （未知或在别处改过），此时步进从「第 -1 档」算起、夹到首档（同 orca 的 `restIndex = -1`）。
+/// 返回要切到的档位；不认识的键、没有档位，或目标就是当前档时返回 `None`。
+pub fn effort_slider_key_target(key: &str, current: Option<usize>, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let max = (count - 1) as i64;
+    let rest = current.map_or(-1, |c| c.min(count - 1) as i64);
+    let step = match key {
+        "right" | "up" | "pageup" => Some(1),
+        "left" | "down" | "pagedown" => Some(-1),
+        _ => None,
+    };
+    let next: i64 = match (step, key) {
+        (Some(s), _) => (rest + s).clamp(0, max),
+        (None, "home") => 0,
+        (None, "end") => max,
+        _ => return None,
+    };
+    let next = next as usize;
+    (current != Some(next)).then_some(next)
+}
+
+/// 粘贴落盘文件（剪贴板截图、转码后的图片、长粘贴文本）的保留目录名，放在数据目录下。
+/// 对齐 orca 的 `NATIVE_CHAT_PASTE_FOLDER`（`userData/native-chat-pastes`）：不过期、不自动清理
+/// —— 已发出的消息与存下的草稿都可能还引用着它们（orca `native-chat-paste-files.ts` 文件头）。
+pub const AGENT_PASTE_FOLDER: &str = "agent-session-pastes";
+
+/// 粘贴落盘文件的文件名前缀（orca 是 `orca-paste-`）。
+pub const AGENT_PASTE_FILE_PREFIX: &str = "mt-paste-";
+
+/// 这个图片附件是不是「粘贴来的」，而不是用户磁盘上的某个原文件。丢了的粘贴图没法「重新附加」，
+/// 只给移除（orca `isNativeChatPastedImagePath` + `NativeChatUnavailableImageChip`）。
+///
+/// 认两种：保留目录里的 `mt-paste-*`，以及旧版落在系统临时目录 `mini-term-clipboard/clip-*`
+/// 的截图（被 24h 清理掉的正是这一批，旧目录不迁移）。
+pub fn is_pasted_image_path(path: &str) -> bool {
+    let p = Path::new(path);
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    if name.starts_with(AGENT_PASTE_FILE_PREFIX) {
+        return true;
+    }
+    let parent = p
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    parent.eq_ignore_ascii_case("mini-term-clipboard") && name.starts_with("clip-")
+}
+
+/// 草稿里文件已经不在的图片附件有几张。非零时挡住发送（orca `nativeChatImagesHoldSend` /
+/// `nativeChatAttachImagesAgainReason`：1 张与多张各一句提示）。`exists` 由调用方注入，单测不碰磁盘。
+pub fn count_missing_images(
+    attachments: &[MessageAttachment],
+    exists: impl Fn(&str) -> bool,
+) -> usize {
+    attachments
+        .iter()
+        .filter(|a| matches!(a, MessageAttachment::LocalImage { path, .. } if !exists(path)))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_session::model::TurnStatus;
+
+    #[test]
+    fn append_draft_text_keeps_both_drafts_and_shifts_tokens() {
+        let tok = |start: usize, end: usize, id: &str| DraftInlineToken {
+            start,
+            end,
+            id: id.into(),
+            text: String::new(),
+            label: String::new(),
+        };
+        // 原草稿「看 @a.rs  」（尾部空白被收掉），编辑内容「改 @b.rs」
+        let base = "看 @a.rs  ";
+        let extra = "改 @b.rs";
+        let (text, tokens) =
+            append_draft_text(base, &[tok(4, 9, "a")], extra, &[tok(4, 9, "b")]);
+        assert_eq!(text, "看 @a.rs\n\n改 @b.rs");
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(&text[tokens[0].start..tokens[0].end], "@a.rs");
+        assert_eq!(&text[tokens[1].start..tokens[1].end], "@b.rs");
+        assert_eq!(tokens[1].id, "b");
+
+        // 任一边为空时原样返回另一边
+        assert_eq!(append_draft_text("", &[], extra, &[]).0, extra);
+        assert_eq!(append_draft_text(base, &[], "  ", &[]).0, base);
+    }
+
+    #[test]
+    fn effort_slider_keys_follow_orca_steps() {
+        // 进退一档，两端夹住
+        assert_eq!(effort_slider_key_target("right", Some(1), 4), Some(2));
+        assert_eq!(effort_slider_key_target("up", Some(1), 4), Some(2));
+        assert_eq!(effort_slider_key_target("pageup", Some(1), 4), Some(2));
+        assert_eq!(effort_slider_key_target("left", Some(1), 4), Some(0));
+        assert_eq!(effort_slider_key_target("down", Some(1), 4), Some(0));
+        assert_eq!(effort_slider_key_target("pagedown", Some(1), 4), Some(0));
+        assert_eq!(effort_slider_key_target("right", Some(3), 4), None);
+        assert_eq!(effort_slider_key_target("left", Some(0), 4), None);
+        // Home / End
+        assert_eq!(effort_slider_key_target("home", Some(2), 4), Some(0));
+        assert_eq!(effort_slider_key_target("end", Some(0), 4), Some(3));
+        assert_eq!(effort_slider_key_target("end", Some(3), 4), None);
+        // 当前值不是任何一档：步进都落到首档
+        assert_eq!(effort_slider_key_target("right", None, 4), Some(0));
+        assert_eq!(effort_slider_key_target("left", None, 4), Some(0));
+        assert_eq!(effort_slider_key_target("end", None, 4), Some(3));
+        // 不认识的键、没有档位
+        assert_eq!(effort_slider_key_target("tab", Some(1), 4), None);
+        assert_eq!(effort_slider_key_target("right", None, 0), None);
+    }
+
+    #[test]
+    fn pasted_image_paths_are_told_apart_from_user_files() {
+        assert!(is_pasted_image_path(
+            "/data/agent-session-pastes/mt-paste-1700000000000-42-1.png"
+        ));
+        assert!(is_pasted_image_path("/x/MT-PASTE-1.PNG"));
+        // 旧版落在系统临时目录的剪贴板截图
+        assert!(is_pasted_image_path("/tmp/mini-term-clipboard/clip-1700000000000.png"));
+        // 用户磁盘上的原文件：能重新附加
+        assert!(!is_pasted_image_path("/home/u/Pictures/clip-art.png"));
+        assert!(!is_pasted_image_path("/home/u/shot.png"));
+        assert!(!is_pasted_image_path(""));
+    }
+
+    #[test]
+    fn missing_images_are_counted_for_the_send_block() {
+        let img = |p: &str| MessageAttachment::LocalImage {
+            path: p.into(),
+            name: String::new(),
+        };
+        let atts = vec![
+            img("/ok.png"),
+            img("/gone-1.png"),
+            MessageAttachment::FileMention {
+                display: "a.rs".into(),
+                path: "/gone-file.rs".into(),
+            },
+            img("/gone-2.png"),
+        ];
+        let exists = |p: &str| p == "/ok.png";
+        assert_eq!(count_missing_images(&atts, exists), 2);
+        assert_eq!(count_missing_images(&atts[..1], exists), 0);
+        assert_eq!(count_missing_images(&[], exists), 0);
+    }
 
     #[test]
     fn 发送语义覆盖空闲与运行态和配置互换() {

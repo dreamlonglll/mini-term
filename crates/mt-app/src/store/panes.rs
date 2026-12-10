@@ -676,7 +676,12 @@ impl AppStore {
             .unwrap_or((None, None));
         if let Some(sid) = agent_sid {
             if let Some(view) = self.ensure_agent_view(&sid, window, cx) {
-                view.update(cx, |view, cx| view.on_activated(window, cx));
+                // 推迟到本轮更新之后：这里还在 AppStore 的 update 里，`on_activated` 刷新行时要
+                // `store.read`，同步调用会双重借用 panic（审批卡连同带焦点的理由框一起被移除 →
+                // 焦点兜底回到这个 pane → 正撞上会话刚变，12-10 E2E 复现）
+                window.defer(cx, move |window, cx| {
+                    view.update(cx, |view, cx| view.on_activated(window, cx));
+                });
             }
         } else if let Some(entity) = pty_id.and_then(|id| self.terminals.get(&id)) {
             entity.update(cx, |pane, cx| pane.focus(window, cx));

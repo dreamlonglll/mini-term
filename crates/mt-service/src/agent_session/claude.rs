@@ -45,6 +45,9 @@ pub struct ClaudeSessionProcess {
     pending_tool_inputs: Arc<Mutex<HashMap<String, (String, Value)>>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    /// 本回合发过 `interrupt`：之后报错的工具结果与 `error_during_execution` 收尾都算「中断」
+    /// 而不是「失败」。CLI 给被停掉的工具回的是普通 `is_error` 结果，单看结果分不出来。
+    interrupt_requested: AtomicBool,
 }
 
 pub struct ClaudeInitResult {
@@ -112,6 +115,7 @@ impl ClaudeSessionProcess {
             pending_tool_inputs: Arc::clone(&pending_tool_inputs),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
+            interrupt_requested: AtomicBool::new(false),
         });
 
         // 后台 stdout 读取循环
@@ -246,6 +250,8 @@ impl ClaudeSessionProcess {
         skills: &[SkillOption],
     ) -> Result<()> {
         let content = build_claude_user_content(submission, skills);
+        // 停止中发的消息进排队、不会走到这里，所以新消息一定属于新回合（或正常插话）
+        self.interrupt_requested.store(false, Ordering::SeqCst);
         self.send_raw(&json!({
             "type": "user",
             "message": {
@@ -289,6 +295,7 @@ impl ClaudeSessionProcess {
     }
 
     pub async fn interrupt(&self) -> Result<()> {
+        self.interrupt_requested.store(true, Ordering::SeqCst);
         let _ = self
             .send_control(json!({ "subtype": "interrupt" }))
             .await?;
@@ -301,7 +308,7 @@ impl ClaudeSessionProcess {
                 request_id,
                 decision,
             } => {
-                let (_, orig_input) = self
+                let (tool_name, orig_input) = self
                     .pending_tool_inputs
                     .lock()
                     .remove(request_id)
@@ -328,7 +335,7 @@ impl ClaudeSessionProcess {
                         denied = true;
                         json!({
                             "behavior": "deny",
-                            "message": reason.as_deref().unwrap_or("User denied tool execution"),
+                            "message": claude_deny_message(&tool_name, reason.as_deref()),
                         })
                     }
                     ApprovalDecision::CancelTurn => {
@@ -656,25 +663,23 @@ impl ClaudeSessionProcess {
                                     let text = extract_tool_result_text(b.get("content"));
                                     let exit_code = extract_claude_exit_code(b, &text, is_err);
                                     let duration_ms = stream_state.finish_tool_duration(tid, now_ms);
+                                    let interrupted =
+                                        self.interrupt_requested.load(Ordering::SeqCst);
                                     let _ = tx.send(DriverEvent::ToolCompleted {
                                         item_id: tid.to_string(),
                                         output_text: Some(text),
                                         file_diff: None,
-                                        status: if is_err {
-                                            ToolStatus::Failed
-                                        } else {
-                                            ToolStatus::Completed
-                                        },
+                                        status: claude_tool_result_status(is_err, interrupted),
                                         exit_code,
                                         duration_ms,
                                     });
                                 }
-                            } else if b.get("type").and_then(Value::as_str) == Some("text") {
-                                if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                    if t.contains("[Request interrupted by user]") {
-                                        stream_state.saw_user_interrupt = true;
-                                    }
-                                }
+                            } else if b.get("type").and_then(Value::as_str) == Some("text")
+                                && let Some(t) = b.get("text").and_then(Value::as_str)
+                                // 2.1.340 写的是 `[Request interrupted by user for tool use]`
+                                && t.contains("[Request interrupted by user")
+                            {
+                                stream_state.saw_user_interrupt = true;
                             }
                         }
                     }
@@ -690,7 +695,10 @@ impl ClaudeSessionProcess {
                     .to_string();
                 let cost_usd = msg.get("total_cost_usd").and_then(Value::as_f64);
 
-                let (outcome, error) = if stream_state.saw_user_interrupt {
+                // 回合到此收尾：停止请求一并消费掉，别带到下一回合
+                let stop_requested = self.interrupt_requested.swap(false, Ordering::SeqCst);
+                let interrupted = stream_state.saw_user_interrupt || stop_requested;
+                let (outcome, error) = if interrupted {
                     (TurnOutcome::Interrupted, None)
                 } else if is_err {
                     let auth_required = result_text.contains("Not logged in")
@@ -786,6 +794,33 @@ impl ClaudeSessionProcess {
     }
 }
 
+/// 拒绝审批时回给 Claude 的 `deny.message`。Claude 的 `can_use_tool` 回包本身就能带话，
+/// 理由随拒绝一起送达（不必像 Codex / agy 那样另发一条消息）；措辞对齐 orca
+/// `claude-structured-prompt-replies.ts`：计划审批（ExitPlanMode）被拒 = 「接着规划」。
+fn claude_deny_message(tool_name: &str, reason: Option<&str>) -> String {
+    let plan = tool_name == "ExitPlanMode";
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(feedback) if plan => {
+            format!("The user asked you to keep planning and said:\n{feedback}")
+        }
+        Some(feedback) => format!("The user denied this action and said:\n{feedback}"),
+        None if plan => {
+            "The user asked you to keep planning. Revise the plan and call ExitPlanMode again."
+                .to_string()
+        }
+        None => "User denied this action.".to_string(),
+    }
+}
+
+/// 工具结果 → 工具状态。用户按了停止之后报错的结果是被停掉的，不是工具自己失败。
+fn claude_tool_result_status(is_error: bool, interrupt_requested: bool) -> ToolStatus {
+    match (is_error, interrupt_requested) {
+        (false, _) => ToolStatus::Completed,
+        (true, true) => ToolStatus::Interrupted,
+        (true, false) => ToolStatus::Failed,
+    }
+}
+
 /// 续接相关的启动参数。`resume_at` 只在有 `--resume` 时生效，且总是带上 `--fork-session`：
 /// 截断式续接不能改写原会话的 transcript。
 fn claude_resume_args(
@@ -808,14 +843,95 @@ fn claude_resume_args(
     args
 }
 
+/// 一条内容流（主线，或某个子代理）里的内容块序号与文本 / 思考条目 id 对账。
+///
+/// 主线与子代理的输出交错到达（`--forward-subagent-text`），块序号各自从 0 数起：共用一份
+/// 对账表会把子代理的正文续进主回复（或反过来），所以每条流各记各的。
+#[derive(Default)]
+struct StreamLane {
+    /// 子代理流归属的 Task 调用 id；主线为 `None`。
+    parent: Option<String>,
+    /// 本回合内第几条 API 消息（`message_start` 递增）：下一条消息的块序号会从 0 重来，
+    /// 不带它的话会撞上一条消息的文本 id，把两段正文续成一段。
+    message_seq: u64,
+    active_blocks: HashMap<usize, (String, String)>, // index -> (block_type, item_id)
+    last_text_id: Option<String>,
+    last_thinking_id: Option<String>,
+    /// 本回合已收尾的思考块数：下一块换新 id，不续进上一块。
+    finished_thinking: u64,
+    /// 当前思考块流式收到过增量：整块到达时不再补全文。
+    thinking_streamed: bool,
+    /// 非流式整段正文的兜底 id 计数。
+    final_text_seq: u64,
+}
+
+impl StreamLane {
+    fn for_parent(parent: &str) -> Self {
+        Self {
+            parent: Some(parent.to_string()),
+            ..Self::default()
+        }
+    }
+
+    fn id_prefix(&self) -> String {
+        match &self.parent {
+            None => "claude-".to_string(),
+            Some(p) => format!("claude-sub-{p}-"),
+        }
+    }
+
+    fn text_id(&self, turn_seq: u64, idx: usize) -> String {
+        let prefix = self.id_prefix();
+        if self.message_seq == 0 {
+            format!("{prefix}text-{turn_seq}-{idx}")
+        } else {
+            format!("{prefix}text-{turn_seq}-m{}-{idx}", self.message_seq)
+        }
+    }
+
+    fn current_thinking_id(&mut self, turn_seq: u64) -> String {
+        if let Some(id) = &self.last_thinking_id {
+            return id.clone();
+        }
+        let prefix = self.id_prefix();
+        let id = if self.finished_thinking == 0 {
+            format!("{prefix}think-{turn_seq}")
+        } else {
+            format!("{prefix}think-{turn_seq}-{}", self.finished_thinking)
+        };
+        self.last_thinking_id = Some(id.clone());
+        self.thinking_streamed = false;
+        id
+    }
+
+    fn finish_thinking(&mut self) {
+        if self.last_thinking_id.take().is_some() {
+            self.finished_thinking += 1;
+        }
+        self.thinking_streamed = false;
+    }
+
+    /// 子代理流的正文 / 思考事件包一层归属；主线原样返回。
+    fn attribute(&self, ev: DriverEvent) -> DriverEvent {
+        match &self.parent {
+            None => ev,
+            Some(parent) => DriverEvent::SubagentContent {
+                parent_tool_use_id: parent.clone(),
+                event: Box::new(ev),
+            },
+        }
+    }
+}
+
 /// 跟踪单个 Claude 回合内的 `stream_event` 内容块序号与文本/思考 ID 对账。
 #[derive(Default)]
 struct ClaudeStreamParser {
     turn_seq: u64,
-    active_blocks: HashMap<usize, (String, String)>, // index -> (block_type, item_id)
+    /// 主线的对账表。
+    main: StreamLane,
+    /// 子代理各自的对账表（键是 Task 调用 id）。
+    subagents: HashMap<String, StreamLane>,
     tool_started_at: HashMap<String, i64>,
-    last_text_id: Option<String>,
-    last_thinking_id: Option<String>,
     saw_user_interrupt: bool,
     /// 本回合最后一条主线（非子代理）assistant transcript 条目的 `uuid`。
     last_main_assistant_uuid: Option<String>,
@@ -855,13 +971,19 @@ impl AutoCompactState {
 }
 
 impl ClaudeStreamParser {
+    /// 主线当前思考条目 id（`system/thinking_tokens` 只针对主线）。
     fn current_thinking_id(&mut self) -> String {
-        if let Some(id) = &self.last_thinking_id {
-            return id.clone();
+        self.main.current_thinking_id(self.turn_seq)
+    }
+
+    fn lane_mut(&mut self, parent_tool_use_id: Option<&str>) -> &mut StreamLane {
+        match parent_tool_use_id {
+            None => &mut self.main,
+            Some(p) => self
+                .subagents
+                .entry(p.to_string())
+                .or_insert_with(|| StreamLane::for_parent(p)),
         }
-        let id = format!("claude-think-{}", self.turn_seq);
-        self.last_thinking_id = Some(id.clone());
-        id
     }
 
     fn record_tool_start(&mut self, id: &str, now_ms: i64) -> i64 {
@@ -875,10 +997,9 @@ impl ClaudeStreamParser {
 
     fn reset_for_next_turn(&mut self) {
         self.turn_seq += 1;
-        self.active_blocks.clear();
+        self.main = StreamLane::default();
+        self.subagents.clear();
         self.tool_started_at.clear();
-        self.last_text_id = None;
-        self.last_thinking_id = None;
         self.saw_user_interrupt = false;
         self.last_main_assistant_uuid = None;
     }
@@ -888,21 +1009,30 @@ impl ClaudeStreamParser {
         ev: &Value,
         parent_tool_use_id: Option<&str>,
     ) -> Vec<DriverEvent> {
+        let turn_seq = self.turn_seq;
         let etype = ev.get("type").and_then(Value::as_str).unwrap_or("");
         match etype {
+            "message_start" => {
+                let lane = self.lane_mut(parent_tool_use_id);
+                lane.message_seq += 1;
+                lane.active_blocks.clear();
+                Vec::new()
+            }
             "content_block_start" => {
                 let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let cb = ev.get("content_block").unwrap_or(&Value::Null);
                 let btype = cb.get("type").and_then(Value::as_str).unwrap_or("");
                 match btype {
                     "text" => {
-                        let id = format!("claude-text-{}-{idx}", self.turn_seq);
-                        self.last_text_id = Some(id.clone());
-                        self.active_blocks.insert(idx, ("text".into(), id));
+                        let lane = self.lane_mut(parent_tool_use_id);
+                        let id = lane.text_id(turn_seq, idx);
+                        lane.last_text_id = Some(id.clone());
+                        lane.active_blocks.insert(idx, ("text".into(), id));
                     }
                     "thinking" => {
-                        let id = self.current_thinking_id();
-                        self.active_blocks.insert(idx, ("thinking".into(), id));
+                        let lane = self.lane_mut(parent_tool_use_id);
+                        let id = lane.current_thinking_id(turn_seq);
+                        lane.active_blocks.insert(idx, ("thinking".into(), id));
                     }
                     "tool_use" => {
                         let id = cb
@@ -917,7 +1047,9 @@ impl ClaudeStreamParser {
                             .to_string();
                         let now_ms = chrono::Utc::now().timestamp_millis();
                         let started = self.record_tool_start(&id, now_ms);
-                        self.active_blocks.insert(idx, ("tool_use".into(), id.clone()));
+                        self.lane_mut(parent_tool_use_id)
+                            .active_blocks
+                            .insert(idx, ("tool_use".into(), id.clone()));
                         return vec![DriverEvent::ToolStarted {
                             item_id: id,
                             summary: name.clone(),
@@ -942,44 +1074,48 @@ impl ClaudeStreamParser {
                         if text.is_empty() {
                             return Vec::new();
                         }
-                        let id = self
+                        let lane = self.lane_mut(parent_tool_use_id);
+                        let id = lane
                             .active_blocks
                             .get(&idx)
                             .map(|(_, id)| id.clone())
-                            .or_else(|| self.last_text_id.clone())
+                            .or_else(|| lane.last_text_id.clone())
                             .unwrap_or_else(|| {
-                                let id = format!("claude-text-{}-{idx}", self.turn_seq);
-                                self.last_text_id = Some(id.clone());
+                                let id = lane.text_id(turn_seq, idx);
+                                lane.last_text_id = Some(id.clone());
                                 id
                             });
-                        vec![DriverEvent::TextDelta {
+                        vec![lane.attribute(DriverEvent::TextDelta {
                             item_id: id,
                             delta: text.to_string(),
-                        }]
+                        })]
                     }
                     "thinking_delta" => {
                         let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
                         if text.is_empty() {
                             return Vec::new();
                         }
-                        let id = self.current_thinking_id();
-                        vec![DriverEvent::ThinkingDelta {
+                        let lane = self.lane_mut(parent_tool_use_id);
+                        let id = lane.current_thinking_id(turn_seq);
+                        lane.thinking_streamed = true;
+                        vec![lane.attribute(DriverEvent::ThinkingDelta {
                             item_id: id,
                             delta: text.to_string(),
-                        }]
+                        })]
                     }
                     _ => Vec::new(),
                 }
             }
             "content_block_stop" => {
                 let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if let Some((btype, id)) = self.active_blocks.remove(&idx) {
-                    if btype == "thinking" {
-                        return vec![DriverEvent::ThinkingFinished {
-                            item_id: id,
-                            duration_ms: None,
-                        }];
-                    }
+                let lane = self.lane_mut(parent_tool_use_id);
+                if let Some((btype, id)) = lane.active_blocks.remove(&idx)
+                    && btype == "thinking"
+                {
+                    return vec![DriverEvent::ThinkingFinished {
+                        item_id: id,
+                        duration_ms: None,
+                    }];
                 }
                 Vec::new()
             }
@@ -994,37 +1130,50 @@ impl ClaudeStreamParser {
     ) -> Vec<DriverEvent> {
         let mut out = Vec::new();
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let turn_seq = self.turn_seq;
         for (idx, b) in blocks.iter().enumerate() {
             let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
             match btype {
                 "text" => {
                     if let Some(text) = b.get("text").and_then(Value::as_str) {
-                        let id = self
-                            .last_text_id
-                            .take()
-                            .unwrap_or_else(|| format!("claude-text-{}-final-{idx}", self.turn_seq));
-                        out.push(DriverEvent::TextReplaced {
+                        let lane = self.lane_mut(parent_tool_use_id);
+                        let id = lane.last_text_id.take().unwrap_or_else(|| {
+                            lane.final_text_seq += 1;
+                            format!(
+                                "{}text-{turn_seq}-final-{}",
+                                lane.id_prefix(),
+                                lane.final_text_seq
+                            )
+                        });
+                        out.push(lane.attribute(DriverEvent::TextReplaced {
                             item_id: id,
                             markdown: text.to_string(),
                             finished: true,
-                        });
+                        }));
                     }
                 }
                 "thinking" => {
-                    let id = self.current_thinking_id();
-                    if let Some(t) = b.get("thinking").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            out.push(DriverEvent::ThinkingDelta {
-                                item_id: id.clone(),
-                                delta: String::new(),
-                            });
-                        }
+                    let lane = self.lane_mut(parent_tool_use_id);
+                    let id = lane.current_thinking_id(turn_seq);
+                    if let Some(t) = b.get("thinking").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        // 流式收到过增量的已经是全文；没流过的（子代理通常如此）补上整块
+                        let delta = if lane.thinking_streamed {
+                            String::new()
+                        } else {
+                            t.to_string()
+                        };
+                        out.push(lane.attribute(DriverEvent::ThinkingDelta {
+                            item_id: id.clone(),
+                            delta,
+                        }));
                     }
                     out.push(DriverEvent::ThinkingFinished {
                         item_id: id,
                         duration_ms: None,
                     });
-                    self.last_thinking_id = None;
+                    lane.finish_thinking();
                 }
                 "tool_use" => {
                     let id = b
@@ -1039,8 +1188,9 @@ impl ClaudeStreamParser {
                         .to_string();
                     let input = b.get("input").unwrap_or(&Value::Null);
                     let started = self.record_tool_start(&id, now_ms);
-                    // D3：TodoWrite 映射为结构化 PlanUpdated（仍保留工具记录便于追踪耗时与状态）
-                    if name.eq_ignore_ascii_case("TodoWrite") {
+                    // D3：TodoWrite 映射为结构化 PlanUpdated（仍保留工具记录便于追踪耗时与状态）。
+                    // 子代理自己的待办不能顶掉主线的计划
+                    if parent_tool_use_id.is_none() && name.eq_ignore_ascii_case("TodoWrite") {
                         let steps = parse_claude_todo_steps(input);
                         if !steps.is_empty() {
                             out.push(DriverEvent::PlanUpdated {
@@ -1259,16 +1409,17 @@ fn rate_limit_notice(msg: &Value) -> Option<DriverEvent> {
     {
         text.push_str(&format!(" · resets {at}"));
     }
+    // 撞线 = 订阅额度用尽（orca `usageLimitReached`），不是可立即重试的限流：额度重置后「继续」
     Some(DriverEvent::StructuredNotice {
         level: NoticeLevel::Warning,
         kind: if warning {
             NoticeKind::Generic
         } else {
-            NoticeKind::RateLimited
+            NoticeKind::QuotaExceeded
         },
         text,
         details: serde_json::to_string_pretty(msg).ok(),
-        action: (!warning).then_some(NoticeAction::Retry),
+        action: (!warning).then_some(NoticeAction::Continue),
     })
 }
 
@@ -1678,12 +1829,36 @@ mod tests {
         }
         match rate_limit_notice(&event("rejected", 1.0)) {
             Some(DriverEvent::StructuredNotice { kind, text, action, .. }) => {
-                assert_eq!(kind, NoticeKind::RateLimited);
+                // 额度用尽：不是登录问题，也不是立刻重试，额度重置后继续
+                assert_eq!(kind, NoticeKind::QuotaExceeded);
                 assert!(text.starts_with("5-hour limit reached · resets "), "{text}");
-                assert_eq!(action, Some(NoticeAction::Retry));
+                assert_eq!(action, Some(NoticeAction::Continue));
             }
-            other => panic!("expected rate-limited notice, got {other:?}"),
+            other => panic!("expected usage-limit notice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn deny_message_carries_the_reason_like_orca() {
+        assert_eq!(
+            claude_deny_message("Bash", Some("  用 cargo check 就行 ")),
+            "The user denied this action and said:\n用 cargo check 就行"
+        );
+        assert_eq!(claude_deny_message("Bash", Some("   ")), "User denied this action.");
+        assert_eq!(claude_deny_message("Write", None), "User denied this action.");
+        assert_eq!(
+            claude_deny_message("ExitPlanMode", Some("先补测试")),
+            "The user asked you to keep planning and said:\n先补测试"
+        );
+        assert!(claude_deny_message("ExitPlanMode", None).contains("call ExitPlanMode again"));
+    }
+
+    #[test]
+    fn stopped_tool_results_count_as_interrupted_not_failed() {
+        assert_eq!(claude_tool_result_status(false, false), ToolStatus::Completed);
+        assert_eq!(claude_tool_result_status(false, true), ToolStatus::Completed);
+        assert_eq!(claude_tool_result_status(true, false), ToolStatus::Failed);
+        assert_eq!(claude_tool_result_status(true, true), ToolStatus::Interrupted);
     }
 
     #[test]
@@ -1774,6 +1949,85 @@ mod tests {
                 .contains("/deploy [The user invoked this skill. Follow the instructions at: /repo/.claude/skills/deploy/SKILL.md]")
         );
         assert_eq!(arr[1]["text"].as_str(), Some("/code-review 复核"));
+    }
+
+    /// 主线与子代理的流式块交错到达、块序号相同：各记各的 id，子代理的正文 / 思考带归属，
+    /// 子代理的 TodoWrite 不顶主线计划；下一条 API 消息的块序号重来也不续进上一段正文。
+    #[test]
+    fn claude_keeps_subagent_stream_apart_from_the_main_reply() {
+        let mut p = ClaudeStreamParser::default();
+        let start_text = |idx: u64| json!({ "type": "content_block_start", "index": idx, "content_block": { "type": "text", "text": "" } });
+        let text = |idx: u64, t: &str| json!({ "type": "content_block_delta", "index": idx, "delta": { "type": "text_delta", "text": t } });
+        let sub = Some("toolu_task");
+
+        let mut evs = Vec::new();
+        evs.extend(p.on_stream_event(&json!({ "type": "message_start" }), None));
+        evs.extend(p.on_stream_event(&start_text(0), None));
+        evs.extend(p.on_stream_event(&text(0, "Main "), None));
+        evs.extend(p.on_stream_event(&json!({ "type": "message_start" }), sub));
+        evs.extend(p.on_stream_event(&start_text(0), sub));
+        evs.extend(p.on_stream_event(&text(0, "sub says"), sub));
+        evs.extend(p.on_stream_event(&text(0, "reply"), None));
+        let main_ids: Vec<String> = evs
+            .iter()
+            .filter_map(|e| match e {
+                DriverEvent::TextDelta { item_id, .. } => Some(item_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(main_ids.len(), 2);
+        assert_eq!(main_ids[0], main_ids[1], "主线两段增量续在同一条正文上");
+        let sub_ev = evs
+            .iter()
+            .find_map(|e| match e {
+                DriverEvent::SubagentContent { parent_tool_use_id, event } => {
+                    Some((parent_tool_use_id.clone(), event.as_ref().clone()))
+                }
+                _ => None,
+            })
+            .expect("子代理正文带归属");
+        assert_eq!(sub_ev.0, "toolu_task");
+        assert!(matches!(
+            &sub_ev.1,
+            DriverEvent::TextDelta { item_id, delta } if item_id != &main_ids[0] && delta == "sub says"
+        ));
+
+        // 子代理没流式的整块思考与正文：补全文、带归属；TodoWrite 不出计划
+        let blocks = p.on_assistant_blocks(
+            &[
+                json!({ "type": "thinking", "thinking": "sub thinking" }),
+                json!({ "type": "text", "text": "sub final" }),
+                json!({ "type": "tool_use", "id": "sub-todo", "name": "TodoWrite", "input": { "todos": [{ "content": "x", "status": "pending" }] } }),
+            ],
+            sub,
+        );
+        assert!(blocks.iter().any(|e| matches!(
+            e,
+            DriverEvent::SubagentContent { event, .. }
+                if matches!(event.as_ref(), DriverEvent::ThinkingDelta { delta, .. } if delta == "sub thinking")
+        )));
+        assert!(blocks.iter().any(|e| matches!(
+            e,
+            DriverEvent::SubagentContent { event, .. }
+                if matches!(event.as_ref(), DriverEvent::TextReplaced { markdown, .. } if markdown == "sub final")
+        )));
+        assert!(!blocks.iter().any(|e| matches!(e, DriverEvent::PlanUpdated { .. })));
+
+        // 主线定稿落在流式那条上
+        let main_final = p.on_assistant_blocks(&[json!({ "type": "text", "text": "Main reply" })], None);
+        assert!(matches!(
+            main_final.as_slice(),
+            [DriverEvent::TextReplaced { item_id, .. }] if item_id == &main_ids[0]
+        ));
+
+        // 下一条主线 API 消息：块序号又从 0 起，换新 id
+        p.on_stream_event(&json!({ "type": "message_start" }), None);
+        p.on_stream_event(&start_text(0), None);
+        let next = p.on_stream_event(&text(0, "second"), None);
+        assert!(matches!(
+            next.as_slice(),
+            [DriverEvent::TextDelta { item_id, .. }] if item_id != &main_ids[0]
+        ));
     }
 
     #[test]

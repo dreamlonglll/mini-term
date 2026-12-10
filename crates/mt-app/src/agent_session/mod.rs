@@ -34,20 +34,22 @@ use gpui_component::input::{
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::shimmer::ShimmerText;
 use mt_app_core::agent_session::{
-    AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, ApprovalDecision,
+    AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
+    AgentThreadState, ApprovalDecision,
     BuiltinSlashCommand, CHAT_FONT_SIZE_DEFAULT, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN,
     ChatContentWidth, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
     ComposerTriggerKind, DraftInlineToken, InlinePillKind, InteractionReply, KeyedRow,
     LARGE_PASTE_THRESHOLD_BYTES, MessageAttachment, NoticeAction, PendingInteraction,
-    PermissionMode, PlanStep, PlanStepStatus, ReplyQuote, RowDiff, SkillSourceKind, SlashMenuItem,
-    TimelineItem, TurnStatus, decode_pill_token_id, detect_composer_trigger, diff_keyed_rows,
+    PermissionMode, PlanStep, PlanStepStatus, QueuedEditOutcome, ReplyQuote, RowDiff,
+    SkillSourceKind, SlashMenuItem, TimelineItem, TurnStatus, append_draft_text,
+    count_missing_images, decode_pill_token_id, detect_composer_trigger, diff_keyed_rows,
     encode_pill_token_id, extend_replacement_range_for_trailing_space,
     extract_candidate_file_paths, normalize_patch_for_diff_viewer, rank_file_completions,
     replace_text_range, resolve_composer_enter_action, resolve_skill_source_kind,
     search_skill_items, search_slash_menu_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
 };
-use mt_service::agent_session::AgentSessionManager;
+use mt_service::agent_session::{AgentSessionManager, QueuedEditStart, SubmissionRoute};
 use mt_ui::icons::{AiVendor, BrandIcon, StatusDot, StatusKind};
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -218,10 +220,15 @@ pub struct AgentSessionView {
     reply_quote: Option<ReplyQuote>,
     appearance_menu_open: bool,
     pub(super) queued_collapsed: bool,
-    pub(super) editing_queued_index: Option<usize>,
+    /// 正在编辑的排队消息：稳定 id + 开始编辑时它的内容（保存时比较后写入）。编辑期间
+    /// 管理器给这条挂着编辑租约，它不会被自动发出。
+    pub(super) editing_queued: Option<(u64, ComposerSubmission)>,
     saved_draft_before_queue_edit: Option<(InputContent, Vec<MessageAttachment>, Option<ReplyQuote>)>,
     pub(super) model_popover_open: bool,
     pub(super) model_search_input: Entity<InputState>,
+    /// Effort 分档滑块自己的焦点：点一下滑块即聚焦，之后方向键 / Home / End / PageUp / PageDown
+    /// 换档（orca `NativeChatEffortSlider` 的 `tabIndex=0` + `onKeyDown`）。
+    pub(super) effort_slider_focus: FocusHandle,
     pub(super) mode_popover_open: bool,
     pub(super) more_controls_open: bool,
     context_ring_hovered: bool,
@@ -461,10 +468,11 @@ impl AgentSessionView {
             reply_quote: initial_reply_quote,
             appearance_menu_open: false,
             queued_collapsed: false,
-            editing_queued_index: None,
+            editing_queued: None,
             saved_draft_before_queue_edit: None,
             model_popover_open: false,
             model_search_input,
+            effort_slider_focus: cx.focus_handle().tab_stop(true),
             mode_popover_open: false,
             more_controls_open: false,
             context_ring_hovered: false,
@@ -661,15 +669,8 @@ impl AgentSessionView {
                 self.applied_turn_mode = None;
             }
         }
-        // 若正在编辑的排队索引已越界（如已被发出或清空），自动结束编辑态
-        if let Some(eidx) = self.editing_queued_index
-            && state
-                .as_ref()
-                .is_none_or(|st| eidx >= st.queued_prompts.len())
-        {
-            self.editing_queued_index = None;
-            self.saved_draft_before_queue_edit = None;
-        }
+        // 编辑中的那条若已不在队列里（被发走 / 删除 / 清空），不在这里悄悄结束编辑：输入框里还是
+        // 用户的编辑内容，保存时按 id 比较会报「已发出或已删除」并把编辑退回输入框（orca 口径）
         let prev_rev = self.last_seen_revision;
         self.last_seen_revision = rev;
         self.refresh_count = self.refresh_count.saturating_add(1);
@@ -1103,6 +1104,9 @@ impl AgentSessionView {
             let _ = this.update_in(cx, |this, window, cx| {
                 match outcome {
                     Ok(res) => {
+                        // 回到此处清空了排队区（含编辑租约）：输入框换成回填内容，编辑态一并结束
+                        this.editing_queued = None;
+                        this.saved_draft_before_queue_edit = None;
                         this.attachments = res.restored_attachments;
                         this.reply_quote = res.restored_reply_to;
                         this.new_divider_after_key = None;
@@ -1817,23 +1821,9 @@ impl AgentSessionView {
 
     fn collect_current_draft(&self, cx: &App) -> ComposerDraft {
         let content = self.composer_input.read(cx).content();
-        let inline_tokens: Vec<DraftInlineToken> = content
-            .tokens()
-            .iter()
-            .map(|span| {
-                let r = span.range();
-                DraftInlineToken {
-                    start: r.start,
-                    end: r.end,
-                    id: span.token().id().to_string(),
-                    text: span.token().text().to_string(),
-                    label: span.token().label().to_string(),
-                }
-            })
-            .collect();
         ComposerDraft {
             text: content.text().to_string(),
-            tokens: inline_tokens,
+            tokens: draft_tokens_of(&content),
             attachments: self.attachments.clone(),
             reply_quote: self.reply_quote.as_ref().map(|q| q.excerpt.clone()),
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -1842,14 +1832,14 @@ impl AgentSessionView {
 
     /// 250ms 防抖落盘草稿（§5.6）：编辑排队消息时不覆盖用户原始草稿。
     fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
-        if self.editing_queued_index.is_some() {
+        if self.editing_queued.is_some() {
             return;
         }
         self.draft_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| {
                 this.draft_save_task = None;
-                if this.editing_queued_index.is_some() {
+                if this.editing_queued.is_some() {
                     return;
                 }
                 let draft = this.collect_current_draft(cx);
@@ -1987,7 +1977,7 @@ impl AgentSessionView {
             }
         }
         // 正在编辑排队消息时按 Enter 直接保存修改
-        if self.editing_queued_index.is_some() && !shift {
+        if self.editing_queued.is_some() && !shift {
             self.save_edit_queued(window, cx);
             return;
         }
@@ -2020,7 +2010,9 @@ impl AgentSessionView {
                 self.submit_composer(true, window, cx);
             }
             Some(ComposerSendAction::SteerQueuedHead) => {
-                self.send_queued_now(0, cx);
+                if let Some(head) = state.queued_prompts.first() {
+                    self.send_queued_now(head.id, window, cx);
+                }
             }
             Some(ComposerSendAction::InsertNewline) | None => {}
         }
@@ -2028,7 +2020,7 @@ impl AgentSessionView {
 
     /// 主 32px 发送圆钮点击入口。
     pub(super) fn submit_composer_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_queued_index.is_some() {
+        if self.editing_queued.is_some() {
             self.save_edit_queued(window, cx);
             return;
         }
@@ -2051,6 +2043,9 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_send_for_missing_images(cx) {
+            return;
+        }
         let draft = self.collect_current_draft(cx);
         let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
         let (body_text, attachments) = serialize_composer_submission(
@@ -2078,7 +2073,7 @@ impl AgentSessionView {
 
         let mgr = self.store.read(cx).agent_manager();
         mgr.clear_draft(&self.id);
-        mgr.send_submission(
+        let route = mgr.send_submission(
             &self.id,
             ComposerSubmission {
                 text: body_text,
@@ -2088,6 +2083,40 @@ impl AgentSessionView {
             },
         );
         self.refresh_rows_now(cx);
+        self.follow_own_send(route, cx);
+    }
+
+    /// 以本会话（项目 + 标题）的名义弹一条 toast。
+    fn toast(&self, kind: ToastKind, msg: String, cx: &mut Context<Self>) {
+        if let Some(st) = self.snapshot(cx) {
+            toast::push_message(kind, st.project_id, st.title, msg, cx);
+        }
+    }
+
+    /// 草稿里有图片的文件已经不在（草稿恢复时没能带回来）：挡住发送并提示先移除，对齐 orca
+    /// `native-chat-image-reattach.ts` 的 `nativeChatImageSendBlock`（1 张 / 多张各一句）。
+    /// 返回 `true` 表示这次发送被挡下。
+    fn block_send_for_missing_images(&self, cx: &mut Context<Self>) -> bool {
+        let missing = count_missing_images(&self.attachments, |p| Path::new(p).is_file());
+        if missing == 0 {
+            return false;
+        }
+        let key = if missing == 1 {
+            "removeImageToSend"
+        } else {
+            "removeImagesToSend"
+        };
+        self.toast(ToastKind::Error, t("agentSession", key).to_string(), cx);
+        true
+    }
+
+    /// 自己发出去、马上出现在时间线末尾的消息：滚到最新并恢复跟随（orca 默认行为，
+    /// 用户此前往上翻过也一样）。进了排队的不滚——它还没进时间线。
+    pub(super) fn follow_own_send(&mut self, route: SubmissionRoute, cx: &mut Context<Self>) {
+        if route.lands_in_timeline() {
+            self.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
+            cx.notify();
+        }
     }
 
     pub(super) fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -2128,40 +2157,61 @@ impl AgentSessionView {
         cx.notify();
     }
 
+    /// 开始编辑一条排队消息（按稳定 id）。管理器给它挂编辑租约：编辑期间回合收尾也不会自动
+    /// 发出它（orca 排队编辑口径）。编辑不清回复引用：输入框带上这条自己的引用，用户原草稿的
+    /// 引用随草稿一起暂存、编辑结束后还原。
     pub(super) fn begin_edit_queued(
         &mut self,
-        index: usize,
+        queue_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(sub) = self
-            .snapshot(cx)
-            .and_then(|st| st.queued_prompts.get(index).cloned())
-        else {
+        let mgr = self.store.read(cx).agent_manager();
+        if let Some(prev) = self.editing_queued.as_ref().map(|(id, _)| *id) {
+            if prev == queue_id {
+                self.focus_composer(window, cx);
+                return;
+            }
+            // 一次只编辑一条：换一条编辑时放开上一条的租约（上一条的改动不保存，同取消）
+            self.editing_queued = None;
+            mgr.cancel_edit_queued_prompt(&self.id, prev);
+        }
+        let QueuedEditStart::Held(sub) = mgr.begin_edit_queued_prompt(&self.id, queue_id) else {
+            // 这条已经发走 / 删掉了；若刚放下了另一条的编辑，把用户原草稿还原
+            if self.saved_draft_before_queue_edit.is_some() {
+                self.restore_draft_after_queue_edit(window, cx);
+            }
+            self.refresh_rows_now(cx);
             return;
         };
-        if self.editing_queued_index.is_none() {
+        if self.saved_draft_before_queue_edit.is_none() {
             let saved_content = self.composer_input.read(cx).content();
             let saved_atts = self.attachments.clone();
             let saved_quote = self.reply_quote.clone();
             self.saved_draft_before_queue_edit = Some((saved_content, saved_atts, saved_quote));
         }
-        self.editing_queued_index = Some(index);
-        self.attachments = sub.attachments;
-        self.reply_quote = None;
+        self.attachments = sub.attachments.clone();
+        self.reply_quote = sub.reply_to.clone();
         self.suppress_history_exit = true;
         self.composer_input.update(cx, |inp, cx| {
             let len = sub.text.len();
-            inp.set_value(sub.text, window, cx);
+            inp.set_value(sub.text.clone(), window, cx);
             inp.set_selected_range(len..len, cx);
         });
         self.suppress_history_exit = false;
+        self.editing_queued = Some((queue_id, sub));
         self.focus_composer(window, cx);
+        self.refresh_rows_now(cx);
         cx.notify();
     }
 
+    /// 保存排队消息的编辑：比较后写入。编辑期间这条被发走 / 删掉 / 改过时不写，
+    /// 把编辑内容并回输入框并提示（orca `editGone` / `editChanged`）。
     pub(super) fn save_edit_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.editing_queued_index.take() else {
+        if self.editing_queued.is_none() || self.block_send_for_missing_images(cx) {
+            return;
+        }
+        let Some((queue_id, expected)) = self.editing_queued.take() else {
             return;
         };
         let draft = self.collect_current_draft(cx);
@@ -2173,27 +2223,40 @@ impl AgentSessionView {
             &cwd,
         );
         let mgr = self.store.read(cx).agent_manager();
-        if text.is_empty() && attachments.is_empty() {
-            mgr.remove_queued_prompt(&self.id, index);
-        } else {
-            mgr.edit_queued_prompt(
-                &self.id,
-                index,
-                ComposerSubmission {
-                    text,
-                    attachments,
-                    steer: false,
-                    reply_to: None,
-                },
-            );
+        let outcome = mgr.save_edit_queued_prompt(
+            &self.id,
+            queue_id,
+            &expected,
+            ComposerSubmission {
+                text,
+                attachments,
+                steer: false,
+                reply_to: self.reply_quote.clone(),
+            },
+        );
+        match outcome {
+            QueuedEditOutcome::Saved | QueuedEditOutcome::Removed => {
+                self.restore_draft_after_queue_edit(window, cx);
+            }
+            QueuedEditOutcome::Changed | QueuedEditOutcome::Gone => {
+                self.return_queue_edit_to_composer(window, cx);
+                let key = if outcome == QueuedEditOutcome::Gone {
+                    "queuedEditGone"
+                } else {
+                    "queuedEditChanged"
+                };
+                self.toast(ToastKind::Info, t("agentSession", key).to_string(), cx);
+            }
         }
-        self.restore_draft_after_queue_edit(window, cx);
         self.refresh_rows_now(cx);
     }
 
     pub(super) fn cancel_edit_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_queued_index.take().is_some() {
+        if let Some((queue_id, _)) = self.editing_queued.take() {
+            let mgr = self.store.read(cx).agent_manager();
+            mgr.cancel_edit_queued_prompt(&self.id, queue_id);
             self.restore_draft_after_queue_edit(window, cx);
+            self.refresh_rows_now(cx);
             cx.notify();
         }
     }
@@ -2212,21 +2275,76 @@ impl AgentSessionView {
         self.suppress_history_exit = false;
     }
 
-    pub(super) fn reorder_queued(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    /// 编辑没能写回（那条已发走 / 删除 / 被改过）：用户原草稿还原，编辑内容接在后面，
+    /// 附件与引用一并保留——什么都不丢。
+    fn return_queue_edit_to_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let edit = self.collect_current_draft(cx);
+        let edit_atts = std::mem::take(&mut self.attachments);
+        let edit_quote = self.reply_quote.take();
+        let (saved, saved_atts, saved_quote) = self
+            .saved_draft_before_queue_edit
+            .take()
+            .unwrap_or_else(|| (InputContent::new(""), Vec::new(), None));
+        let saved_tokens = draft_tokens_of(&saved);
+        let (text, tokens) =
+            append_draft_text(saved.text(), &saved_tokens, &edit.text, &edit.tokens);
+        let mut attachments = saved_atts;
+        for att in edit_atts {
+            if !attachments.contains(&att) {
+                attachments.push(att);
+            }
+        }
+        self.attachments = attachments;
+        self.reply_quote = saved_quote.or(edit_quote);
+        let content = build_input_content_from_draft(&text, &tokens);
+        self.suppress_history_exit = true;
+        self.composer_input.update(cx, |inp, cx| {
+            let len = text.len();
+            inp.set_value(content, window, cx);
+            inp.set_selected_range(len..len, cx);
+        });
+        self.suppress_history_exit = false;
+        self.schedule_draft_save(cx);
+    }
+
+    /// 手柄 ↑ / ↓：按 id 把这条上移 / 下移一位。
+    pub(super) fn move_queued(&mut self, queue_id: u64, delta: isize, cx: &mut Context<Self>) {
+        let Some(from) = self
+            .manager
+            .snapshot(&self.id)
+            .and_then(|st| st.queued_index(queue_id))
+        else {
+            return;
+        };
+        let Some(to) = from.checked_add_signed(delta) else {
+            return;
+        };
         let mgr = self.store.read(cx).agent_manager();
-        mgr.reorder_queued_prompt(&self.id, from, to);
+        mgr.reorder_queued_prompt(&self.id, queue_id, to);
         self.refresh_rows_now(cx);
     }
 
-    pub(super) fn send_queued_now(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn send_queued_now(
+        &mut self,
+        queue_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 立即发送正在编辑的那条：先放下编辑（输入框还原成原草稿），发的是队列里那份
+        if self.editing_queued.as_ref().is_some_and(|(id, _)| *id == queue_id) {
+            self.editing_queued = None;
+            self.restore_draft_after_queue_edit(window, cx);
+        }
         let mgr = self.store.read(cx).agent_manager();
-        mgr.send_queued_now(&self.id, index);
+        let route = mgr.send_queued_now(&self.id, queue_id);
         self.refresh_rows_now(cx);
+        self.follow_own_send(route, cx);
     }
 
-    pub(super) fn clear_queued_all(&mut self, cx: &mut Context<Self>) {
-        self.editing_queued_index = None;
-        self.saved_draft_before_queue_edit = None;
+    pub(super) fn clear_queued_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_queued.take().is_some() {
+            self.restore_draft_after_queue_edit(window, cx);
+        }
         let mgr = self.store.read(cx).agent_manager();
         mgr.clear_queued_prompts(&self.id);
         self.refresh_rows_now(cx);
@@ -2234,13 +2352,19 @@ impl AgentSessionView {
 
     pub(super) fn resume_queue(&mut self, cx: &mut Context<Self>) {
         let mgr = self.store.read(cx).agent_manager();
-        mgr.resume_queue(&self.id);
+        let route = mgr.resume_queue(&self.id);
         self.refresh_rows_now(cx);
+        self.follow_own_send(route, cx);
     }
 
-    pub(super) fn remove_queued(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn remove_queued(&mut self, queue_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_queued.as_ref().is_some_and(|(id, _)| *id == queue_id) {
+            self.editing_queued = None;
+            self.restore_draft_after_queue_edit(window, cx);
+        }
         let mgr = self.store.read(cx).agent_manager();
-        mgr.remove_queued_prompt(&self.id, index);
+        mgr.remove_queued_prompt(&self.id, queue_id);
+        self.refresh_rows_now(cx);
     }
 
     pub(super) fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2343,7 +2467,11 @@ impl AgentSessionView {
     /// 1. 剪贴板里的复制文件（资源管理器 `Ctrl+C` 图片/文件 → `ExternalPaths`）；
     /// 2. 剪贴板位图/截图（Win+Shift+S / 微信 / QQ 的 `CF_DIB`/`CF_BITMAP` 及浏览器「复制图片」）；
     /// 3. 单行本地现有图片路径（如资源管理器「复制文件地址」或终端截图路径）；
-    /// 4. 超过 32 KiB 的纯文本自动落临时文件并插入不可编辑「Pasted text」行内 pill（§5.6）。
+    /// 4. 超过 32 KiB 的纯文本自动落保留目录并插入不可编辑「Pasted text」行内 pill（§5.6）。
+    ///
+    /// 截图与长文本都落在数据目录下的保留目录（[`agent_paste_dir`]，不自动清理）。文字与位图同在
+    /// 剪贴板时两样都要：照 orca 先插文字、再附图片（文字这时由这里自己插，返回 `true`）。
+    /// 富文本链接转 Markdown 与隐藏字符过滤留给 B4（gpui 剪贴板读不到 `CF_HTML`）。
     ///
     /// 返回 `true` 表示已消费，调用方应 `stop_propagation()` 阻止 `Textarea` 再插入原始文本。
     pub(super) fn try_paste_clipboard_attachment(
@@ -2352,6 +2480,11 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) -> bool {
         let item = cx.read_from_clipboard();
+        // 跟位图一起来的文字；只是那张图自己的文件路径时不算（否则同一张图会再贴一遍路径）
+        let mixed_text = item
+            .as_ref()
+            .and_then(|it| it.text())
+            .filter(|t| !t.trim().is_empty() && parse_clipboard_image_file_path(t).is_none());
 
         // 1. 资源管理器 / Finder 复制的文件（含图片与普通文件）
         if let Some(paths) = item.as_ref().and_then(|it| {
@@ -2369,18 +2502,32 @@ impl AgentSessionView {
         // 2. 系统截图 / 浏览器复制图片（Win32 CF_DIB/CF_BITMAP 优先，再退 gpui Image entry）
         match read_composer_clipboard_image(item.as_ref()) {
             ClipboardImage::Saved(path) => {
+                // 先插文字（orca 顺序），再附图片
+                if let Some(text) = mixed_text.as_deref()
+                    && !self.insert_large_paste_pill(text, window, cx)
+                {
+                    self.composer_input.update(cx, |inp, cx| {
+                        inp.replace(text.to_string(), window, cx);
+                    });
+                }
                 let normalized = normalize_image_for_agent(&path);
-                let name = normalized
+                if normalized != path {
+                    // 转码出了 PNG 副本：临时目录里那份原始位图没用了
+                    let _ = std::fs::remove_file(&path);
+                }
+                let kept = keep_pasted_file(&normalized);
+                let name = kept
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("image.png")
                     .to_string();
-                self.push_image_attachment(normalized, name);
+                self.push_image_attachment(kept, name);
                 self.schedule_draft_save(cx);
                 cx.notify();
                 return true;
             }
-            ClipboardImage::Unreadable => {
+            // 位图读不出来、但还有文字：照常贴文字（往下走），不报图片错误
+            ClipboardImage::Unreadable if mixed_text.is_none() => {
                 if let Some(st) = self.snapshot(cx) {
                     toast::push_message(
                         ToastKind::Error,
@@ -2392,7 +2539,7 @@ impl AgentSessionView {
                 }
                 return true;
             }
-            ClipboardImage::None => {}
+            ClipboardImage::Unreadable | ClipboardImage::None => {}
         }
 
         // 3. 单行本地已有图片文件路径（例如「复制文件地址」带引号的路径）
@@ -2402,29 +2549,44 @@ impl AgentSessionView {
                 return true;
             }
 
-            // 4. >= 32 KiB 长纯文本：写临时文件并插入行内原子 PastedText pill
-            if text.len() >= LARGE_PASTE_THRESHOLD_BYTES
-                && let Ok(saved_path) = save_large_paste_text(&text)
-            {
-                let line_count = text.lines().count().max(1);
-                let token_id = encode_pill_token_id(&InlinePillKind::PastedText {
-                    path: saved_path.to_string_lossy().into_owned(),
-                    byte_len: text.len(),
-                    line_count,
-                });
-                let label = tr!("agentSession", "pastedTextLabel", lines = line_count);
-                let raw_tok_text = format!("[{label}]");
-                let token = InlineToken::new(token_id, raw_tok_text).with_label(label);
-                self.composer_input.update(cx, |inp, cx| {
-                    let _ = inp.replace_with_token(token, window, cx);
-                });
-                self.schedule_draft_save(cx);
-                cx.notify();
+            // 4. >= 32 KiB 长纯文本：写保留目录并插入行内原子 PastedText pill
+            if self.insert_large_paste_pill(&text, window, cx) {
                 return true;
             }
         }
 
         false
+    }
+
+    /// ≥32 KiB 的长文本：写进粘贴保留目录，在光标处插入不可编辑的「Pasted text」行内 pill。
+    /// 文本不够长或落盘失败返回 `false`，由调用方按普通文字处理。
+    fn insert_large_paste_pill(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if text.len() < LARGE_PASTE_THRESHOLD_BYTES {
+            return false;
+        }
+        let Ok(saved_path) = save_large_paste_text(text) else {
+            return false;
+        };
+        let line_count = text.lines().count().max(1);
+        let token_id = encode_pill_token_id(&InlinePillKind::PastedText {
+            path: saved_path.to_string_lossy().into_owned(),
+            byte_len: text.len(),
+            line_count,
+        });
+        let label = tr!("agentSession", "pastedTextLabel", lines = line_count);
+        let raw_tok_text = format!("[{label}]");
+        let token = InlineToken::new(token_id, raw_tok_text).with_label(label);
+        self.composer_input.update(cx, |inp, cx| {
+            let _ = inp.replace_with_token(token, window, cx);
+        });
+        self.schedule_draft_save(cx);
+        cx.notify();
+        true
     }
 
     /// 打开系统原生文件选择器以附加本地图片（支持多选），选完后将焦点还给 Composer。
@@ -2540,7 +2702,7 @@ impl AgentSessionView {
                 cx.notify();
                 return;
             }
-            if self.editing_queued_index.is_some() {
+            if self.editing_queued.is_some() {
                 self.cancel_edit_queued(window, cx);
                 cx.stop_propagation();
                 return;
@@ -3108,20 +3270,23 @@ impl AgentSessionView {
             NoticeAction::SignIn => self.trigger_relogin(window, cx),
             NoticeAction::Retry => {
                 let mgr = self.store.read(cx).agent_manager();
-                mgr.retry_last_turn(&self.id);
+                let route = mgr.retry_last_turn(&self.id);
                 self.refresh_rows_now(cx);
+                self.follow_own_send(route, cx);
             }
             NoticeAction::Continue => {
                 let mgr = self.store.read(cx).agent_manager();
-                mgr.continue_interrupted_turn(&self.id);
+                let route = mgr.continue_interrupted_turn(&self.id);
                 self.refresh_rows_now(cx);
+                self.follow_own_send(route, cx);
             }
             NoticeAction::UpdateCli => {
                 if let Some(st) = self.snapshot(cx) {
                     let cmd = match st.driver {
                         AgentDriverKind::ClaudeStream => "claude update",
                         AgentDriverKind::CodexAppServer => "npm i -g @openai/codex",
-                        AgentDriverKind::AgyAcp => "agy --version",
+                        // orca `agent-cli-update-agents.ts`：agy 自带 `agy update`，装 Google 清单指定的版本
+                        AgentDriverKind::AgyAcp => "agy update",
                     };
                     self.open_terminal_with_cmd(&st, cmd, window, cx);
                 }
@@ -4975,6 +5140,24 @@ fn skill_source_badge(kind: SkillSourceKind) -> &'static str {
     }
 }
 
+/// `InputContent` 里的行内 token（pill）转成可持久化 / 可拼接的 `DraftInlineToken` 列表。
+fn draft_tokens_of(content: &InputContent) -> Vec<DraftInlineToken> {
+    content
+        .tokens()
+        .iter()
+        .map(|span| {
+            let r = span.range();
+            DraftInlineToken {
+                start: r.start,
+                end: r.end,
+                id: span.token().id().to_string(),
+                text: span.token().text().to_string(),
+                label: span.token().label().to_string(),
+            }
+        })
+        .collect()
+}
+
 /// 把持久化的 `ComposerDraft` 文本与行内 token 列表还原为 `InputContent`。
 fn build_input_content_from_draft(text: &str, tokens: &[DraftInlineToken]) -> InputContent {
     let mut content = InputContent::new(text.to_string());
@@ -4990,19 +5173,64 @@ fn build_input_content_from_draft(text: &str, tokens: &[DraftInlineToken]) -> In
     content
 }
 
-/// 将 ≥32 KiB 的长粘贴文本落盘到临时目录，供行内 `PastedText` pill 预览与发送时展开。
-fn save_large_paste_text(text: &str) -> std::io::Result<PathBuf> {
+/// Agent 会话粘贴文件的保留目录 `{数据目录}/agent-session-pastes`（dev 实例随 `MT_APP_DATA_DIR`
+/// 隔离）。对齐 orca `nativeChatPasteFolder()`（`userData/native-chat-pastes`）：不过期、不自动
+/// 清理 —— 已发出的消息与存下的草稿可能还引用着里面的文件。旧版落在系统临时目录的不迁移。
+/// 单测落到系统临时目录下的独立子目录，不碰真数据目录。
+fn agent_paste_dir() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        crate::app_data_dir().join(AGENT_PASTE_FOLDER)
+    }
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("mini-term-test-{AGENT_PASTE_FOLDER}"))
+    }
+}
+
+/// 在保留目录里分配一个不会撞名的新文件路径 `<前缀><毫秒>-<pid>-<序号>.<ext>`（目录不在就建）。
+fn new_agent_paste_path(prefix: &str, ext: &str) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
 
-    let dir = std::env::temp_dir().join("mini-term-agent-pastes");
+    let dir = agent_paste_dir();
     std::fs::create_dir_all(&dir)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("paste-{ts}-{}-{seq}.txt", std::process::id()));
+    Ok(dir.join(format!("{prefix}{ts}-{}-{seq}.{ext}", std::process::id())))
+}
+
+/// 本机图片文件转码出来的副本（如 `.bmp` → PNG）的文件名前缀。与粘贴图（`mt-paste-`）分开：
+/// 原文件还在用户磁盘上，副本丢了能「重新附加」，粘贴图丢了只能移除。
+const AGENT_CONVERTED_IMAGE_PREFIX: &str = "mt-image-";
+
+/// 把剪贴板模块落在系统临时目录（24h 清理）的截图挪进保留目录，改名成粘贴文件
+/// （`mt-paste-*`）。跨盘 `rename` 不了就复制后删掉临时那份；都不成就原地用，总比丢了好。
+fn keep_pasted_file(path: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let Ok(dest) = new_agent_paste_path(AGENT_PASTE_FILE_PREFIX, &ext) else {
+        return path.to_path_buf();
+    };
+    if std::fs::rename(path, &dest).is_ok() {
+        return dest;
+    }
+    if std::fs::copy(path, &dest).is_ok() {
+        let _ = std::fs::remove_file(path);
+        return dest;
+    }
+    path.to_path_buf()
+}
+
+/// 将 ≥32 KiB 的长粘贴文本落盘到保留目录，供行内 `PastedText` pill 预览与发送时展开。
+fn save_large_paste_text(text: &str) -> std::io::Result<PathBuf> {
+    let path = new_agent_paste_path(AGENT_PASTE_FILE_PREFIX, "txt")?;
     std::fs::write(&path, text)?;
     Ok(path)
 }
@@ -5059,8 +5287,9 @@ fn is_image_extension(path: &Path) -> bool {
     )
 }
 
-/// 把非 PNG/JPEG/GIF/WebP 格式（如 `.bmp`/`.tiff`/`.ico`）转码为临时 PNG，
-/// 确保 Claude API（仅接受四种 MIME）与 Codex 均能可靠读取。
+/// 把非 PNG/JPEG/GIF/WebP 格式（如 `.bmp`/`.tiff`/`.ico`）转码为 PNG，
+/// 确保 Claude API（仅接受四种 MIME）与 Codex 均能可靠读取。转码副本落在粘贴保留目录
+/// （不再落系统临时目录被 24h 清掉，草稿 / 排队消息里的引用才不会失效）。
 fn normalize_image_for_agent(path: &Path) -> PathBuf {
     let ext = path
         .extension()
@@ -5082,7 +5311,9 @@ fn normalize_image_for_agent(path: &Path) -> PathBuf {
     {
         return path.to_path_buf();
     }
-    clipboard::save_clipboard_image(&png_bytes, "png").unwrap_or_else(|_| path.to_path_buf())
+    new_agent_paste_path(AGENT_CONVERTED_IMAGE_PREFIX, "png")
+        .and_then(|dest| std::fs::write(&dest, &png_bytes).map(|()| dest))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// 识别剪贴板里的单行本地图片文件路径（兼容 Windows 资源管理器「复制文件地址」带双引号的形态）。
@@ -6979,24 +7210,95 @@ mod tests {
             },
         );
 
+        let ids: Vec<u64> = mgr
+            .snapshot(&created.id)
+            .unwrap()
+            .queued_prompts
+            .iter()
+            .map(|q| q.id)
+            .collect();
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.refresh_rows_now(cx);
-                v.reorder_queued(1, 0, cx);
-                v.begin_edit_queued(0, window, cx);
-                assert_eq!(v.editing_queued_index, Some(0));
+                v.move_queued(ids[1], -1, cx);
+                // 用户自己的草稿与引用：编辑排队消息期间暂存，结束后原样还原
+                v.reply_quote = Some(ReplyQuote {
+                    author: "assistant".into(),
+                    excerpt: "我的引用".into(),
+                });
+                v.composer_input.update(cx, |inp, cx| inp.set_value("我的草稿", window, cx));
+                v.begin_edit_queued(ids[1], window, cx);
+                assert_eq!(v.editing_queued.as_ref().map(|(id, _)| *id), Some(ids[1]));
                 assert_eq!(v.composer_input.read(cx).value().as_ref(), "排队 B");
                 v.composer_input.update(cx, |inp, cx| {
                     inp.set_value("排队 B（已改）", window, cx);
                 });
                 v.save_edit_queued(window, cx);
-                assert!(v.editing_queued_index.is_none());
+                assert!(v.editing_queued.is_none());
+                assert_eq!(v.composer_input.read(cx).value().as_ref(), "我的草稿");
+                assert_eq!(
+                    v.reply_quote.as_ref().map(|q| q.excerpt.as_str()),
+                    Some("我的引用"),
+                    "编辑排队消息不得清掉用户自己的回复引用"
+                );
             });
             let _ = window.draw(cx);
         });
         let snap = mgr.snapshot(&created.id).unwrap();
         assert_eq!(snap.queued_prompts[0].text, "排队 B（已改）");
+        assert_eq!(snap.queued_prompts[0].id, ids[1], "编辑按 id 写回原条目");
         assert_eq!(snap.queued_prompts[1].text, "排队 A");
+
+        // 1.5 编辑中的队首不被回合收尾自动发出；编辑期间被删掉 → 保存时编辑内容退回输入框
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit_queued(ids[1], window, cx);
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.set_value("排队 B（再改）", window, cx);
+                });
+            });
+            let _ = window.draw(cx);
+        });
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 4000,
+            }],
+        );
+        let snap = mgr.snapshot(&created.id).unwrap();
+        assert_eq!(snap.queued_prompts.len(), 2, "编辑中的那条不得被自动发出");
+        assert_eq!(snap.turns.len(), 2);
+        // 下一回合开跑（测试里没有真驱动：保持忙碌，删掉挡路的那条后不会触发真实发送）
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![DriverEvent::TurnStarted {
+                turn_id: "t3".into(),
+                user_submission: None,
+                now_ms: 4100,
+            }],
+        );
+        mgr.remove_queued_prompt(&created.id, ids[1]);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.save_edit_queued(window, cx);
+                assert!(v.editing_queued.is_none());
+                assert_eq!(
+                    v.composer_input.read(cx).value().as_ref(),
+                    "我的草稿\n\n排队 B（再改）",
+                    "编辑没能写回时原草稿与编辑内容都要留在输入框"
+                );
+                v.composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                v.reply_quote = None;
+            });
+            let _ = window.draw(cx);
+        });
+        let snap = mgr.snapshot(&created.id).unwrap();
+        let texts: Vec<&str> = snap.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+        assert_eq!(texts, vec!["排队 A"]);
+        assert!(snap.queue_edit_hold.is_none());
 
         // 2. 上下文环 150ms 悬停展开浮卡 + 合并模型/effort 弹窗 + 权限模式弹窗 + 极窄屏溢出菜单绘制零 panic
         vcx.update(|window, cx| {
@@ -7078,6 +7380,228 @@ mod tests {
             });
             let _ = window.draw(cx);
         });
+    }
+
+    /// B0 功能缺陷修复验收（视图侧）：
+    /// 1. 文字 + 位图同在剪贴板：两样都要（先插文字、再附图），截图落进数据目录下的保留目录；
+    ///    走 Ctrl+V 键路径时同一次粘贴只附一张图（根节点按键与 `Paste` 动作不重复处理）；
+    /// 2. 草稿里的图片文件已不在：挡住发送、草稿原样保留；
+    /// 3. 自己发出的消息进了时间线才回到最新并恢复跟随，进排队不动滚动位置；
+    /// 4. Effort 滑块聚焦后键盘可用（Home / End / ←→ / PageDown，对齐 orca）。
+    #[gpui::test]
+    fn b0_混合粘贴_缺图挡发送_发送后回到最新与effort键盘(cx: &mut gpui::TestAppContext) {
+        use gpui::{ClipboardEntry, ClipboardItem, ClipboardString};
+        use mt_app_core::agent_session::{
+            AgentDriverKind, DriverEvent, EffortOption, ModelOption, TurnOutcome,
+            is_pasted_image_path,
+        };
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: Some("gpt-5".into()),
+            effort: Some("high".into()),
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+
+        // 一轮已完成的历史 + 一个运行中回合（保持忙碌：测试里没有真驱动，提交只会进排队）
+        let effort = |id: &str, label: &str| EffortOption {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+        };
+        let user = |text: &str| ComposerSubmission {
+            text: text.into(),
+            attachments: vec![],
+            steer: false,
+            reply_to: None,
+        };
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::Initialized {
+                    cli_session_id: Some("cli-b0".into()),
+                    model: Some("gpt-5".into()),
+                    effort: Some("high".into()),
+                    permission_mode: Some(PermissionMode::Manual),
+                    models: vec![ModelOption {
+                        id: "gpt-5".into(),
+                        resolved_id: None,
+                        label: "GPT-5".into(),
+                        description: None,
+                        supported_efforts: vec![],
+                        default_effort: None,
+                    }],
+                    efforts: vec![
+                        effort("low", "Low"),
+                        effort("medium", "Medium"),
+                        effort("high", "High"),
+                    ],
+                    commands: vec![],
+                    skills: vec![],
+                },
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(user("第一问")),
+                    now_ms: 1000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a1".into(),
+                    delta: "第一答".into(),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: 2000,
+                },
+                DriverEvent::TurnStarted {
+                    turn_id: "t2".into(),
+                    user_submission: Some(user("第二问")),
+                    now_ms: 3000,
+                },
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+
+        // 1. 文字 + 位图：先插文字、再附图片，截图落在保留目录
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 200, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mixed = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("看这张图".into())),
+                ClipboardEntry::Image(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)),
+            ],
+        };
+        vcx.update(|window, cx| {
+            cx.write_to_clipboard(mixed.clone());
+            view.update(cx, |v, cx| v.focus_composer(window, cx));
+            window.dispatch_action(Box::new(gpui_component::input::Paste), cx);
+        });
+        vcx.run_until_parked();
+        let (atts, text) = view.read_with(&*vcx, |v, cx| {
+            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+        });
+        assert_eq!(text, "看这张图", "混合剪贴板里的文字也要贴进输入框");
+        assert_eq!(atts.len(), 1, "混合剪贴板里的位图也要附上");
+        let MessageAttachment::LocalImage { path: kept, .. } = &atts[0] else {
+            panic!("应附为本地图片");
+        };
+        let kept_path = PathBuf::from(kept);
+        assert!(kept_path.is_file());
+        assert_eq!(
+            kept_path.parent(),
+            Some(agent_paste_dir().as_path()),
+            "截图应落在数据目录下的保留目录，而不是 24h 清理的系统临时目录"
+        );
+        assert!(is_pasted_image_path(kept));
+
+        // 键路径（Ctrl/Cmd+V）：根节点按键处理消费了这次粘贴，`Paste` 动作不再重复附图
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                v.attachments.clear();
+            });
+        });
+        vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
+        let (atts, text) = view.read_with(&*vcx, |v, cx| {
+            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+        });
+        assert_eq!(atts.len(), 1, "一次粘贴只附一张图");
+        assert_eq!(text, "看这张图", "一次粘贴只插一遍文字");
+
+        // 2. 图片文件已不在：挡住发送，草稿原样留着
+        let gone = agent_paste_dir().join("mt-paste-gone-for-test.png");
+        let _ = std::fs::remove_file(&gone);
+        let queued_before = mgr.snapshot(&created.id).unwrap().queued_prompts.len();
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.attachments = vec![MessageAttachment::LocalImage {
+                    path: gone.to_string_lossy().into_owned(),
+                    name: "gone.png".into(),
+                }];
+                v.submit_composer(false, window, cx);
+                assert_eq!(v.attachments.len(), 1, "被挡下时附件不清");
+                assert_eq!(v.composer_input.read(cx).value().as_ref(), "看这张图");
+            });
+            // 缺图卡（粘贴图：只给移除）照常绘制
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            mgr.snapshot(&created.id).unwrap().queued_prompts.len(),
+            queued_before,
+            "缺图时不得发出 / 排队"
+        );
+        let _ = std::fs::remove_file(&kept_path);
+
+        // 3. 进排队不动滚动位置；进时间线回到最新并恢复跟随
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.attachments.clear();
+                v.scroller_state.update(cx, |sc, cx| {
+                    sc.scroll_to_item(0, cx);
+                });
+                assert!(!v.scroller_state.read(cx).is_following_tail());
+                // 运行中、不插话：进排队
+                v.submit_composer(false, window, cx);
+                assert!(
+                    !v.scroller_state.read(cx).is_following_tail(),
+                    "进排队的消息还不在时间线里，不该把用户拉回底部"
+                );
+                v.follow_own_send(SubmissionRoute::Sent, cx);
+                assert!(
+                    v.scroller_state.read(cx).is_following_tail(),
+                    "自己发出的消息进了时间线：回到最新并恢复跟随"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        let snap = mgr.snapshot(&created.id).unwrap();
+        assert_eq!(snap.queued_prompts.len(), queued_before + 1);
+        assert_eq!(snap.queued_prompts.last().unwrap().text, "看这张图");
+
+        // 4. Effort 滑块：打开弹窗、聚焦滑块后键盘换档
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.toggle_model_popover(window, cx));
+            let _ = window.draw(cx);
+            let focus = view.read(cx).effort_slider_focus.clone();
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let effort_now =
+            || mgr.snapshot(&created.id).unwrap().reasoning_effort.clone().unwrap_or_default();
+        assert_eq!(effort_now(), "high");
+        vcx.simulate_keystrokes("home");
+        assert_eq!(effort_now(), "low", "Home 到首档");
+        vcx.simulate_keystrokes("right");
+        assert_eq!(effort_now(), "medium", "→ 进一档");
+        vcx.simulate_keystrokes("end");
+        assert_eq!(effort_now(), "high", "End 到末档");
+        vcx.simulate_keystrokes("pagedown");
+        assert_eq!(effort_now(), "medium", "PageDown 退一档");
+        vcx.simulate_keystrokes("up");
+        assert_eq!(effort_now(), "high", "↑ 进一档");
     }
 
     /// M5 验收：

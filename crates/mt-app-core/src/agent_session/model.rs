@@ -503,6 +503,36 @@ impl ComposerSubmission {
             format!("{quoted}\n\n{}", self.text)
         }
     }
+
+    /// 内容是否相同（正文、附件、引用回复）；`steer` 只是发送方式，不算内容。
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.attachments == other.attachments
+            && self.reply_to == other.reply_to
+    }
+
+    /// 没有任何可发送的内容（空正文、无附件、无引用）。
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty() && self.attachments.is_empty() && self.reply_to.is_none()
+    }
+}
+
+/// 排队中的一条消息。`id` 在会话内唯一且稳定：编辑 / 删除 / 立即发送都按它定位，不按下标——
+/// 回合结束时队首被自动发走，下标会整体前移，按下标写会写到别的条目上。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedPrompt {
+    pub id: u64,
+    #[serde(flatten)]
+    pub submission: ComposerSubmission,
+}
+
+impl std::ops::Deref for QueuedPrompt {
+    type Target = ComposerSubmission;
+
+    fn deref(&self) -> &ComposerSubmission {
+        &self.submission
+    }
 }
 
 /// 草稿中序列化的行内原子 Token（与 `gpui_component::input::InlineTokenSpan` 对应，零 GPUI 依赖）。
@@ -574,7 +604,7 @@ pub enum DiffChangeKind {
     Renamed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolStatus {
     #[default]
@@ -582,7 +612,46 @@ pub enum ToolStatus {
     WaitingApproval,
     Completed,
     Failed,
+    /// 用户拒绝了这次调用（审批被拒 / 驱动回报 declined）。摘要计数里算「失败」（orca 口径：
+    /// 被拒的调用就是 `failed` 状态）。
     Denied,
+    /// 回合被中断（Stop / 应用重启收尾）时还没跑完的调用：既不是失败也不是成功，摘要里算
+    /// 「interrupted」。落盘时由 `agent_sessions.db` 的写入层写成 `failed` + `endedAs`，旧版本读成失败。
+    Interrupted,
+}
+
+impl ToolStatus {
+    /// 落盘 / 线上传输用的取值（与 `Serialize` 一致）。
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::WaitingApproval => "waitingApproval",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Denied => "denied",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// 读不懂的取值（更新的版本写下的新状态）一律按「失败」收：条目照样显示，不至于整条丢掉，
+    /// 也不会被误读成成功或还在跑。
+    pub fn from_wire(raw: &str) -> Self {
+        match raw {
+            "running" => Self::Running,
+            "waitingApproval" => Self::WaitingApproval,
+            "completed" => Self::Completed,
+            "denied" => Self::Denied,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Failed,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_wire(&raw))
+    }
 }
 
 /// 编辑类工具抽取出的精简内联差异摘要（供卡片预览与跳 `DiffTab` / `FileViewer`）。
@@ -682,6 +751,10 @@ pub enum TimelineItem {
         duration_ms: Option<u64>,
         #[serde(default)]
         finished: bool,
+        /// 子代理自己的思考：归属的 Task 工具调用 id（同 `ToolCall::parent_tool_use_id`）。
+        /// 主线思考为 `None`；带归属的条目不进主时间线，留给子代理视图。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_use_id: Option<String>,
     },
     AssistantText {
         id: String,
@@ -689,6 +762,10 @@ pub enum TimelineItem {
         markdown: String,
         #[serde(default)]
         finished: bool,
+        /// 子代理自己的正文：归属的 Task 工具调用 id。主线回复为 `None`；带归属的条目
+        /// 不拼进主回复、不算「最终答案」。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_use_id: Option<String>,
     },
     ToolCall {
         id: String,
@@ -746,6 +823,37 @@ impl TimelineItem {
             | Self::Plan { id, .. }
             | Self::SystemNotice { id, .. } => id,
         }
+    }
+
+    /// 子代理（Claude `Task` 派出的子 agent）自己产出的条目归属的 Task 工具调用 id；
+    /// 主线条目为 `None`。
+    pub fn subagent_parent(&self) -> Option<&str> {
+        match self {
+            Self::Thinking {
+                parent_tool_use_id, ..
+            }
+            | Self::AssistantText {
+                parent_tool_use_id, ..
+            }
+            | Self::ToolCall {
+                parent_tool_use_id, ..
+            } => parent_tool_use_id.as_deref(),
+            Self::UserMessage { .. } | Self::Plan { .. } | Self::SystemNotice { .. } => None,
+        }
+    }
+
+    /// 子代理自己的正文 / 思考：不进主回复，也不算主线的「最终答案」。
+    pub fn is_subagent_prose(&self) -> bool {
+        matches!(
+            self,
+            Self::Thinking {
+                parent_tool_use_id: Some(_),
+                ..
+            } | Self::AssistantText {
+                parent_tool_use_id: Some(_),
+                ..
+            }
+        )
     }
 }
 
@@ -1004,10 +1112,20 @@ pub struct AgentThreadState {
     #[serde(default)]
     pub pending_interactions: Vec<PendingInteraction>,
     #[serde(default)]
-    pub queued_prompts: Vec<ComposerSubmission>,
+    pub queued_prompts: Vec<QueuedPrompt>,
     /// §5.6：回合失败时自动暂停排队发送，待用户点击 Resume 或编辑/重发后恢复。
     #[serde(default)]
     pub queue_paused: bool,
+    /// 正在编辑的那条排队消息（编辑租约，见 `agent_session::queue`）：自动冲刷排到它时停住，
+    /// 既不发它、也不越过它发后面的；编辑结束（保存 / 取消）才放行。
+    #[serde(default)]
+    pub queue_edit_hold: Option<u64>,
+    /// 有一次回合收尾的自动冲刷被编辑租约挡下了：租约放开时补发队首。
+    #[serde(default)]
+    pub queue_drain_blocked: bool,
+    /// 下一条排队消息的 id（会话内自增；排队不落盘，重启后从 0 重新数即可）。
+    #[serde(default)]
+    pub next_queue_id: u64,
     #[serde(default)]
     pub usage: ThreadUsageSummary,
     #[serde(default)]
@@ -1056,6 +1174,9 @@ impl AgentThreadState {
             pending_interactions: Vec::new(),
             queued_prompts: Vec::new(),
             queue_paused: false,
+            queue_edit_hold: None,
+            queue_drain_blocked: false,
+            next_queue_id: 0,
             usage: ThreadUsageSummary::default(),
             last_error: None,
             pending_rewind: None,
@@ -1203,6 +1324,13 @@ pub enum DriverEvent {
         item_id: String,
         markdown: String,
         finished: bool,
+    },
+    /// 子代理（Claude `Task` / `Agent` 派出的子 agent）自己的正文 / 思考。`event` 是普通的
+    /// `TextDelta` / `TextReplaced` / `ThinkingDelta` / `ThinkingFinished`；新建的条目记下
+    /// `parent_tool_use_id`（挂到那个 Task 调用名下），不拼进主回复。其它事件原样归约。
+    SubagentContent {
+        parent_tool_use_id: String,
+        event: Box<DriverEvent>,
     },
     ToolStarted {
         item_id: String,

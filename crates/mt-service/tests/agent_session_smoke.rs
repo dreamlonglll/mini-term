@@ -16,8 +16,9 @@ use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, ApprovalDecision, ComposerSubmission, InteractionReply,
     PendingInteraction, PendingRewind, PermissionMode, TimelineItem, TurnDiffRef,
 };
+use mt_app_core::agent_session::{QueuedEditOutcome, ToolStatus};
 use mt_service::agent_session::{
-    AgentSessionManager, CreateSessionRequest, DriverBinaryConfig,
+    AgentSessionManager, CreateSessionRequest, DriverBinaryConfig, QueuedEditStart,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -1274,7 +1275,7 @@ fn p0_4_restart_reconciles_interrupted_turn_and_stopping_queues_messages() {
     assert_eq!(restored.turns[0].status, TurnStatus::Interrupted);
     assert!(matches!(
         &restored.turns[0].items[1],
-        TimelineItem::ToolCall { status: ToolStatus::Failed, .. }
+        TimelineItem::ToolCall { status: ToolStatus::Interrupted, .. }
     ));
     assert!(restored.turns[0].items.iter().any(|it| matches!(
         it,
@@ -1361,9 +1362,16 @@ fn m4_queue_management_and_draft_persistence_roundtrip() {
     let snap = mgr.snapshot(&s.id).unwrap();
     assert_eq!(snap.queued_prompts.len(), 3);
 
-    mgr.edit_queued_prompt(
+    // 按 id 编辑（编辑租约 + 比较后写入），按 id 重排
+    let ids: Vec<u64> = snap.queued_prompts.iter().map(|q| q.id).collect();
+    let QueuedEditStart::Held(before) = mgr.begin_edit_queued_prompt(&s.id, ids[1]) else {
+        panic!("second 还在队列里");
+    };
+    assert_eq!(before.text, "second");
+    let outcome = mgr.save_edit_queued_prompt(
         &s.id,
-        1,
+        ids[1],
+        &before,
         ComposerSubmission {
             text: "second-edited".into(),
             attachments: vec![],
@@ -1371,10 +1379,53 @@ fn m4_queue_management_and_draft_persistence_roundtrip() {
             reply_to: None,
         },
     );
-    mgr.reorder_queued_prompt(&s.id, 2, 0);
+    assert_eq!(outcome, QueuedEditOutcome::Saved);
+    mgr.reorder_queued_prompt(&s.id, ids[2], 0);
     let snap = mgr.snapshot(&s.id).unwrap();
     let texts: Vec<&str> = snap.queued_prompts.iter().map(|q| q.text.as_str()).collect();
     assert_eq!(texts, vec!["third", "first", "second-edited"]);
+    // 拿着旧内容去保存（期间被别处改过）→ 拒写，交给视图退回输入框
+    let stale = mgr.save_edit_queued_prompt(
+        &s.id,
+        ids[1],
+        &before,
+        ComposerSubmission {
+            text: "lost race".into(),
+            ..ComposerSubmission::default()
+        },
+    );
+    assert_eq!(stale, QueuedEditOutcome::Changed);
+
+    // 编辑中的队首是屏障：回合正常收尾也不发它，也不越过它发后面的
+    let QueuedEditStart::Held(_) = mgr.begin_edit_queued_prompt(&s.id, ids[2]) else {
+        panic!("third 还在队列里");
+    };
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![DriverEvent::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+            error: None,
+            cost_usd: None,
+            now_ms: 1500,
+        }],
+    );
+    let snap = mgr.snapshot(&s.id).unwrap();
+    assert_eq!(snap.queued_prompts.len(), 3, "编辑中的那条不得被自动发出");
+    assert!(snap.queue_drain_blocked);
+    // 按 id 删除：id 不在（已发走 / 已删）时什么都不动，不会误删别的
+    mgr.remove_queued_prompt(&s.id, 9_999);
+    assert_eq!(mgr.snapshot(&s.id).unwrap().queued_prompts.len(), 3);
+    // 新一回合开跑后取消编辑：放开租约，但会话不空闲，不补发（等下次收尾）
+    mgr.apply_driver_events_batch(
+        &s.id,
+        vec![DriverEvent::TurnStarted {
+            turn_id: "t-run-2".into(),
+            user_submission: None,
+            now_ms: 1600,
+        }],
+    );
+    mgr.cancel_edit_queued_prompt(&s.id, ids[2]);
+    assert!(mgr.snapshot(&s.id).unwrap().queue_edit_hold.is_none());
 
     // 2. 回合失败 → 队列自动暂停，不会自动弹出发送
     mgr.apply_driver_events_batch(
@@ -2243,6 +2294,475 @@ fn closing_a_running_codex_tab_interrupts_the_turn_first() {
         let interrupt = idx("turn/interrupt").expect("关闭运行中的页签必须先中断回合");
         assert!(interrupt < idx("thread/unsubscribe").unwrap());
         assert_eq!(calls[interrupt]["params"]["turnId"], turn_id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 带理由拒绝验收用的 Codex mock：文本里带 `approve-me` 的回合先发命令审批，收到决定后
+/// 按决定收尾；审批回包与每次 `turn/start` 的参数逐行记进 `calls.log`。
+const MOCK_CODEX_DECLINE_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const log = (o) => fs.appendFileSync(path.join(here, 'calls.log'), JSON.stringify(o) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let n = 0;
+let pending = null;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const ok = (result) => send({ id: msg.id, result });
+  if (msg.id === 'srv-decline-1' && msg.result) {
+    log({ method: 'approval/response', result: msg.result });
+    const { tid, turn } = pending;
+    const declined = msg.result.decision === 'decline';
+    send({ method: 'serverRequest/resolved', params: { threadId: tid, requestId: 'srv-decline-1' } });
+    send({ method: 'item/completed', params: { threadId: tid, item: { id: 'cmd-rm', type: 'commandExecution', status: declined ? 'declined' : 'completed', aggregatedOutput: '' } } });
+    send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: 'skipped' } });
+    send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
+    return;
+  }
+  switch (msg.method) {
+    case 'initialize': ok({ userAgent: 'mock-codex', pid: process.pid }); break;
+    case 'model/list': ok({ data: [] }); break;
+    case 'skills/list': ok({ data: [] }); break;
+    case 'thread/start':
+      ok({ thread: { id: 'thr-decline' }, model: 'm', approvalPolicy: 'untrusted', sandbox: { type: 'workspaceWrite' } });
+      break;
+    case 'turn/start': {
+      log({ method: 'turn/start', params: msg.params });
+      n += 1;
+      const tid = msg.params.threadId;
+      const turn = `${tid}-turn-${n}`;
+      ok({ turn: { id: turn, status: 'inProgress' } });
+      send({ method: 'turn/started', params: { threadId: tid, turn: { id: turn } } });
+      if (JSON.stringify(msg.params.input).includes('approve-me')) {
+        pending = { tid, turn };
+        send({ method: 'item/started', params: { threadId: tid, item: { id: 'cmd-rm', type: 'commandExecution', command: 'rm -rf build' } } });
+        send({ id: 'srv-decline-1', method: 'item/commandExecution/requestApproval', params: { threadId: tid, turnId: turn, itemId: 'cmd-rm', command: 'rm -rf build' } });
+        break;
+      }
+      send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: `answer ${n}` } });
+      send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
+      break;
+    }
+    default: if (msg.id !== undefined && msg.method) ok({});
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// R4#5：Codex 的 `decline` 带不了话。带理由拒绝 = 先回 `decline`，再把理由作为下一条用户消息发出
+/// （回合还在跑就排队，收尾后发）；没写理由的拒绝不额外发消息。
+#[test]
+fn codex_decline_with_reason_sends_the_reason_as_the_next_message() {
+    let dir = make_temp_dir("codex-decline");
+    let bin = write_node_mock_bin(&dir, "mock-codex-decline", MOCK_CODEX_DECLINE_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "approve-me: clean the build".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let req_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(PendingInteraction::ToolApproval { request_id, .. }) =
+                    mgr.snapshot(&s.id).and_then(|st| st.pending_interactions.first().cloned())
+                {
+                    return request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("应收到命令审批");
+
+        let reason = "不要删 build，用 cargo clean";
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: req_id,
+                decision: ApprovalDecision::Deny {
+                    reason: Some(format!("  {reason}  ")),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status == AgentRunStatus::Idle
+                    && snap.turns.len() == 2
+                    && snap.turns[1].completed_at_ms.is_some()
+                    && snap.queued_prompts.is_empty()
+                {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("理由应作为第二回合发出: {:?}", mgr.snapshot(&s.id).map(|s| (s.status, s.turns.len(), s.queued_prompts.len()))));
+
+        // 协议层：先回 decline（不带理由），理由走第二次 turn/start
+        let calls = read_jsonl(&dir.join("calls.log"));
+        let methods: Vec<&str> = calls.iter().filter_map(|c| c["method"].as_str()).collect();
+        assert_eq!(methods, vec!["turn/start", "approval/response", "turn/start"]);
+        assert_eq!(calls[1]["result"]["decision"], "decline");
+        assert!(
+            calls[2]["params"]["input"].to_string().contains(reason),
+            "第二回合的输入应是拒绝理由: {}",
+            calls[2]["params"]["input"]
+        );
+        // 时间线：第一回合里命令记「被拒」，第二回合是一条以理由为正文的用户消息
+        assert!(snap.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { id, status: ToolStatus::Denied, .. } if id == "cmd-rm"
+        )));
+        assert!(matches!(
+            snap.turns[1].items.first(),
+            Some(TimelineItem::UserMessage { text, .. }) if text == reason
+        ));
+
+        // 没写理由的拒绝：只回 decline，不额外发消息
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "approve-me again".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let req_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(PendingInteraction::ToolApproval { request_id, .. }) =
+                    mgr.snapshot(&s.id).and_then(|st| st.pending_interactions.first().cloned())
+                {
+                    return request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("应收到第二次命令审批");
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: req_id,
+                decision: ApprovalDecision::Deny { reason: None },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status == AgentRunStatus::Idle && snap.turns.len() == 3 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("第三回合应收尾");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.turns.len(), 3, "没写理由不应多发一回合");
+        assert!(snap.queued_prompts.is_empty());
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 子代理流式输出与主线交错验收用的 Claude mock：主线派出 Task，子代理的流式正文 / 整块思考
+/// 与主线下一条消息的流式正文交错到达，两边的块序号都从 0 数。
+const MOCK_CLAUDE_SUBAGENT_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const main = (event) => send({ type: 'stream_event', parent_tool_use_id: null, event });
+const sub = (event) => send({ type: 'stream_event', parent_tool_use_id: 'toolu_task', event });
+const startText = (index) => ({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+const delta = (index, text) => ({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } });
+const stop = (index) => ({ type: 'content_block_stop', index });
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const response = msg.request?.subtype === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  } else if (msg.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'claude-sub-sess', model: 'claude-opus-5-5', permissionMode: 'default' });
+    // 主线第 1 条消息：派出 Task
+    main({ type: 'message_start' });
+    main({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_task', name: 'Task' } });
+    main(stop(0));
+    send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_task', name: 'Task', input: { description: 'Inspect workspace' } }] } });
+    // 子代理与主线第 2 条消息交错
+    sub({ type: 'message_start' });
+    sub(startText(0));
+    sub(delta(0, 'SUB-TEXT streaming'));
+    main({ type: 'message_start' });
+    main(startText(0));
+    main(delta(0, 'Main '));
+    sub(delta(0, ' more SUB'));
+    main(delta(0, 'reply.'));
+    sub(stop(0));
+    send({ type: 'assistant', parent_tool_use_id: 'toolu_task', message: { content: [
+      { type: 'thinking', thinking: 'SUB-THINKING' },
+      { type: 'text', text: 'SUB-TEXT streaming more SUB' }
+    ] } });
+    send({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_task', content: 'sub done', is_error: false }] } });
+    main(stop(0));
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Main reply.' }] } });
+    send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// Claude 子代理的正文 / 思考与主线交错到达：主回复只有主线正文，子代理的挂在它的 Task 调用下。
+#[test]
+fn claude_subagent_prose_stays_out_of_the_main_reply() {
+    let dir = make_temp_dir("claude-subagent");
+    let bin = write_node_mock_bin(&dir, "mock-claude-subagent", MOCK_CLAUDE_SUBAGENT_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "inspect with a subagent", 1).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        let items = &snap.turns[0].items;
+
+        let main_text: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                TimelineItem::AssistantText {
+                    markdown,
+                    parent_tool_use_id: None,
+                    ..
+                } => Some(markdown.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(main_text, vec!["Main reply."], "主回复只含主线正文");
+
+        let sub_text: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                TimelineItem::AssistantText {
+                    markdown,
+                    parent_tool_use_id: Some(p),
+                    ..
+                } if p == "toolu_task" => Some(markdown.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sub_text, vec!["SUB-TEXT streaming more SUB"]);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Thinking { text, parent_tool_use_id: Some(p), .. }
+                if p == "toolu_task" && text == "SUB-THINKING"
+        )));
+        assert!(!items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Thinking { text, parent_tool_use_id: None, .. } if text.contains("SUB")
+        )));
+        let (_, final_idx) = mt_app_core::agent_session::split_turn_work_and_answer(items);
+        assert!(matches!(
+            &items[final_idx.expect("有最终答案")],
+            TimelineItem::AssistantText { markdown, .. } if markdown == "Main reply."
+        ));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 停止运行中工具的 Claude mock：照 CLI 2.1.340 实录，被停掉的工具回一条普通 `is_error`
+/// 结果，随后是 `[Request interrupted by user for tool use]` 与 `error_during_execution`。
+const MOCK_CLAUDE_STOP_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let holding = false;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request?.subtype;
+    const response = sub === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+    if (sub === 'interrupt' && holding) {
+      holding = false;
+      send({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_ping', content: 'Error: this call was stopped while running', is_error: true }] } });
+      send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] } });
+      send({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: 0.001 });
+    }
+  } else if (msg.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'claude-stop-sess', model: 'claude-opus-5-5', permissionMode: 'default' });
+    send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_ping', name: 'Bash', input: { command: 'ping -n 60 127.0.0.1' } }] } });
+    holding = true;
+  }
+});
+rl.on('close', () => process.exit(1));
+"#;
+
+/// 停止运行中的工具：工具记「中断」、回合记「已中断」，不报失败、不出错误卡（12-10 E2E T8）。
+#[test]
+fn claude_stop_marks_the_running_tool_interrupted() {
+    let dir = make_temp_dir("claude-stop");
+    let bin = write_node_mock_bin(&dir, "mock-claude-stop", MOCK_CLAUDE_STOP_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "ping for a while".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.turns.last().is_some_and(|t| {
+                    t.items.iter().any(|it| {
+                        matches!(it, TimelineItem::ToolCall { id, status: ToolStatus::Running, .. } if id == "toolu_ping")
+                    })
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("工具应先进入运行中");
+
+        mgr.interrupt_async(&s.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.status == AgentRunStatus::Idle
+                    && snap.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("停止后回合应收尾");
+
+        use mt_app_core::agent_session::{NoticeLevel, TurnStatus};
+        let snap = mgr.snapshot(&s.id).unwrap();
+        let turn = snap.turns.last().unwrap();
+        assert_eq!(turn.status, TurnStatus::Interrupted, "停止不算失败");
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { id, status: ToolStatus::Interrupted, .. } if id == "toolu_ping"
+        )));
+        assert!(
+            !turn.items.iter().any(|it| matches!(
+                it,
+                TimelineItem::SystemNotice { level: NoticeLevel::Error, .. }
+            )),
+            "停止不出错误卡"
+        );
+        mgr.close_tab(&s.id);
     });
     let _ = fs::remove_dir_all(&dir);
 }

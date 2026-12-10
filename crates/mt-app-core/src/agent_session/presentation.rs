@@ -98,9 +98,15 @@ pub fn format_turn_elapsed(ms: u64) -> String {
 /// - `final_answer_idx`: 若存在至少一条非空 `AssistantText`，指向最后一条的下标；
 /// - `has_collapsible_work`: 在非用户消息条目中，除 `final_answer_idx` 和 `SystemNotice` 外，
 ///   是否还存在思考/工具/中间文本/计划等工作过程。
+///
+/// 子代理的正文（带 `parent_tool_use_id`）挂在它的 Task 工具行下，永远不当最终答案。
 pub fn split_turn_work_and_answer(items: &[TimelineItem]) -> (bool, Option<usize>) {
     let final_answer_idx = items.iter().rposition(|it| {
-        matches!(it, TimelineItem::AssistantText { markdown, .. } if !markdown.trim().is_empty())
+        matches!(
+            it,
+            TimelineItem::AssistantText { markdown, parent_tool_use_id: None, .. }
+                if !markdown.trim().is_empty()
+        )
     });
 
     let has_collapsible_work = items.iter().enumerate().any(|(idx, it)| {
@@ -499,6 +505,11 @@ pub fn estimate_turn_visual_rows(turn: &AgentTurn) -> usize {
     for item in &turn.items {
         match item {
             TimelineItem::UserMessage { .. } => count += 1,
+            // 子代理正文挂在 Task 行下，不单独占行
+            TimelineItem::AssistantText {
+                parent_tool_use_id: Some(_),
+                ..
+            } => {}
             TimelineItem::AssistantText { markdown, .. } => {
                 count += (markdown.len() / 400).clamp(1, 12) + 1;
             }
@@ -581,11 +592,13 @@ mod tests {
                 id: "a1".into(),
                 markdown: "先看一下".into(),
                 finished: true,
+                parent_tool_use_id: None,
             },
             TimelineItem::AssistantText {
                 id: "a2".into(),
                 markdown: "已修复完成。".into(),
                 finished: true,
+                parent_tool_use_id: None,
             },
         ];
         assert_eq!(split_turn_work_and_answer(&items), (true, Some(3)));
@@ -601,9 +614,33 @@ mod tests {
                 id: "a1".into(),
                 markdown: "hello!".into(),
                 finished: true,
+                parent_tool_use_id: None,
             },
         ];
         assert_eq!(split_turn_work_and_answer(&simple_qa), (false, Some(1)));
+    }
+
+    /// 子代理的正文排在主回复之后也不能抢「最终答案」的位置，它算工作过程。
+    #[test]
+    fn subagent_prose_is_never_the_final_answer() {
+        let items = vec![
+            TimelineItem::AssistantText {
+                id: "main".into(),
+                markdown: "主代理的结论".into(),
+                finished: true,
+                parent_tool_use_id: None,
+            },
+            TimelineItem::AssistantText {
+                id: "sub".into(),
+                markdown: "子代理的中间输出".into(),
+                finished: true,
+                parent_tool_use_id: Some("task-1".into()),
+            },
+        ];
+        assert_eq!(split_turn_work_and_answer(&items), (true, Some(0)));
+        assert!(items[1].is_subagent_prose());
+        assert_eq!(items[1].subagent_parent(), Some("task-1"));
+        assert!(!items[0].is_subagent_prose());
     }
 
     #[test]

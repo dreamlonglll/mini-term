@@ -1329,7 +1329,8 @@ fn parse_notification(
                 };
                 let (kind, action) = classify_error_notice(&info);
                 vec![DriverEvent::StructuredNotice {
-                    level: if kind == NoticeKind::RateLimited {
+                    // 限流与额度用尽（`usageLimitExceeded`）都是提醒，不是错误，更不是未登录
+                    level: if matches!(kind, NoticeKind::RateLimited | NoticeKind::QuotaExceeded) {
                         NoticeLevel::Warning
                     } else {
                         NoticeLevel::Error
@@ -1581,6 +1582,8 @@ fn map_codex_tool_status(raw: Option<&str>) -> ToolStatus {
     match raw {
         Some("failed") => ToolStatus::Failed,
         Some("declined" | "denied") => ToolStatus::Denied,
+        // 回合被打断时还在跑的命令：不是失败，也不是被拒
+        Some("interrupted" | "cancelled" | "canceled") => ToolStatus::Interrupted,
         _ => ToolStatus::Completed,
     }
 }
@@ -1709,6 +1712,7 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                                 id: iid,
                                 markdown: text.to_string(),
                                 finished: true,
+                                parent_tool_use_id: None,
                             });
                         }
                     }

@@ -52,7 +52,7 @@ pub fn tool_action_verb(
                     format!("Calling {pretty}")
                 }
             }
-            ToolStatus::Failed | ToolStatus::Denied => {
+            ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Interrupted => {
                 if is_zh {
                     format!("尝试调用 {pretty}")
                 } else {
@@ -66,7 +66,12 @@ pub fn tool_action_verb(
     let is_write = raw_name.eq_ignore_ascii_case("write")
         || raw_name.eq_ignore_ascii_case("write_file");
     let running = matches!(status, ToolStatus::Running | ToolStatus::WaitingApproval);
-    let failed = matches!(status, ToolStatus::Failed | ToolStatus::Denied);
+    // 被 Stop 截断的调用与失败 / 被拒同用「尝试…」：动作没有完成（orca 的 interrupted 持久化为
+    // failed + endedAs，行内动词同 failed）。
+    let failed = matches!(
+        status,
+        ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Interrupted
+    );
 
     if is_zh {
         match category {
@@ -1025,18 +1030,31 @@ pub struct SubagentCallSummary {
 }
 
 /// 从一个回合的条目中聚合每个顶层子代理（`ToolCategory::Subagent`）及归属其下的子工具（`parent_tool_use_id == Some(sub_id)`）。
+///
+/// 子代理自己的正文（带归属的 `AssistantText`）不进主回复，挂在这里：Task 还没有输出时，
+/// `output_preview` 显示子代理最近一段正文。
 pub fn collect_subagent_summaries(items: &[TimelineItem]) -> Vec<SubagentCallSummary> {
     let mut children_by_parent: HashMap<&str, Vec<&TimelineItem>> = HashMap::new();
+    let mut latest_prose_by_parent: HashMap<&str, &str> = HashMap::new();
     for item in items {
-        if let TimelineItem::ToolCall {
-            parent_tool_use_id: Some(parent),
-            ..
-        } = item
-        {
-            children_by_parent
-                .entry(parent.as_str())
-                .or_default()
-                .push(item);
+        match item {
+            TimelineItem::ToolCall {
+                parent_tool_use_id: Some(parent),
+                ..
+            } => {
+                children_by_parent
+                    .entry(parent.as_str())
+                    .or_default()
+                    .push(item);
+            }
+            TimelineItem::AssistantText {
+                markdown,
+                parent_tool_use_id: Some(parent),
+                ..
+            } if !markdown.trim().is_empty() => {
+                latest_prose_by_parent.insert(parent.as_str(), markdown.as_str());
+            }
+            _ => {}
         }
     }
 
@@ -1078,6 +1096,14 @@ pub fn collect_subagent_summaries(items: &[TimelineItem]) -> Vec<SubagentCallSum
             } else {
                 summary.trim().to_string()
             };
+            let output_preview = if output_text.trim().is_empty() {
+                latest_prose_by_parent
+                    .get(id.as_str())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            } else {
+                output_text.clone()
+            };
             out.push(SubagentCallSummary {
                 id: id.clone(),
                 label,
@@ -1085,7 +1111,7 @@ pub fn collect_subagent_summaries(items: &[TimelineItem]) -> Vec<SubagentCallSum
                 duration_ms: *duration_ms,
                 child_tool_count: kids.len(),
                 last_child_action,
-                output_preview: output_text.clone(),
+                output_preview,
             });
         }
     }
@@ -1312,5 +1338,34 @@ mod tests {
         assert_eq!(subs[0].label, "Explore auth module");
         assert_eq!(subs[0].child_tool_count, 1);
         assert_eq!(subs[0].last_child_action.as_deref(), Some("Read: src/auth.rs"));
+    }
+
+    /// 子代理的正文挂在它的 Task 下：Task 还没输出时预览显示子代理最近一段正文。
+    #[test]
+    fn subagent_prose_attaches_to_its_task_call() {
+        let task = |output: &str| TimelineItem::ToolCall {
+            id: "sub-1".into(),
+            category: ToolCategory::Subagent,
+            name: "Task".into(),
+            summary: "Explore".into(),
+            input_json: String::new(),
+            output_text: output.into(),
+            file_diff: None,
+            status: ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            started_at_ms: None,
+            parent_tool_use_id: None,
+        };
+        let prose = |id: &str, text: &str| TimelineItem::AssistantText {
+            id: id.into(),
+            markdown: text.into(),
+            finished: true,
+            parent_tool_use_id: Some("sub-1".into()),
+        };
+        let items = vec![task(""), prose("p1", "looking"), prose("p2", " found it ")];
+        assert_eq!(collect_subagent_summaries(&items)[0].output_preview, "found it");
+        let items = vec![task("final report"), prose("p1", "looking")];
+        assert_eq!(collect_subagent_summaries(&items)[0].output_preview, "final report");
     }
 }

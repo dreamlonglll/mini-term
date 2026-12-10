@@ -51,7 +51,7 @@ use super::diff_view::{render_inline_diff_card, render_turn_diff_summary_card};
 use super::icons::{
     ICON_ALERT, ICON_BOT, ICON_BRAIN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
     ICON_CLOSE, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_IMAGE, ICON_PLAN, ICON_REPLY, ICON_REWIND,
-    icon, tool_category_icon,
+    ICON_STOP, icon, tool_category_icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
 
@@ -321,6 +321,7 @@ pub(super) fn project_rows_with_options(
                 id,
                 markdown,
                 finished: true,
+                parent_tool_use_id: None,
             } if !markdown.trim().is_empty() => Some((turn.seq, id.clone())),
             _ => None,
         })
@@ -345,7 +346,10 @@ pub(super) fn project_rows_with_options(
         let can_rewind = matches!(turn.turn_diff, Some(TurnDiffRef::GitCheckpoint { .. }));
         let work_step_count = items
             .iter()
-            .filter(|it| matches!(it, TimelineItem::Thinking { .. } | TimelineItem::ToolCall { .. }))
+            .filter(|it| {
+                matches!(it, TimelineItem::Thinking { .. } | TimelineItem::ToolCall { .. })
+                    && !it.is_subagent_prose()
+            })
             .count();
 
         let mut seg_idx = 0usize;
@@ -434,7 +438,21 @@ pub(super) fn project_rows_with_options(
                     i += 1;
                 }
                 let seg_items = &items[start..i];
-                let is_active = is_last_turn && turn_in_progress && i == items.len();
+                // 段落之后只剩通知（审批记录这类会接在工具后面）就还算回合末尾；段里还有工具在跑
+                // 也算进行中 —— 只看「是不是最后一条」会把还在跑的命令画成已完成
+                let at_tail = items[i..]
+                    .iter()
+                    .all(|it| matches!(it, TimelineItem::SystemNotice { .. }));
+                let seg_running = seg_items.iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItem::ToolCall {
+                            status: ToolStatus::Running | ToolStatus::WaitingApproval,
+                            ..
+                        }
+                    )
+                });
+                let is_active = is_last_turn && turn_in_progress && (at_tail || seg_running);
                 let is_zh = matches!(mt_i18n::locale(), mt_i18n::Locale::Zh);
                 if let Some(row) = build_work_log_row(
                     turn.seq,
@@ -447,7 +465,8 @@ pub(super) fn project_rows_with_options(
                 ) {
                     rows.push(row);
                     emitted_agent_in_turn = true;
-                    active_work_log_shown |= is_active;
+                    // 只有停在末尾的进行中摘要才顶替底部活动行；后面已经在出正文时活动行照常
+                    active_work_log_shown |= is_active && at_tail;
                     seg_idx += 1;
                 }
                 continue;
@@ -477,6 +496,7 @@ pub(super) fn project_rows_with_options(
                     id,
                     markdown,
                     finished,
+                    ..
                 } => {
                     let split = split_streaming_markdown(markdown, *finished);
                     let mut pushed_any = false;
@@ -735,11 +755,13 @@ fn active_turn_activity_label(
     (tr!("agentSession", "turnWorkingFor", duration = dur), false)
 }
 
+/// 归入工作过程段的条目。子代理的正文 / 思考也算（被段吸收、不单独成行，挂在 Task 汇总下），
+/// 这样它们与主线交错到达时既不混进主回复，也不把一段工作过程拆成两段。
 fn is_work_log_item(item: &TimelineItem) -> bool {
     matches!(
         item,
         TimelineItem::Thinking { .. } | TimelineItem::ToolCall { .. }
-    )
+    ) || item.is_subagent_prose()
 }
 
 fn build_work_log_row(
@@ -767,7 +789,12 @@ fn build_work_log_row(
                 estimated_tokens,
                 duration_ms,
                 finished,
+                parent_tool_use_id,
             } => {
+                // 子代理的思考同其内部工具：收敛在子代理汇总下，不进主线工作过程
+                if parent_tool_use_id.is_some() {
+                    continue;
+                }
                 thinking_count += 1;
                 entries.push(WorkLogEntry::Thinking {
                     id: id.clone(),
@@ -800,9 +827,10 @@ fn build_work_log_row(
                     continue;
                 }
                 categories.push(*category);
+                // orca `NativeChatToolRunCallCounts`：失败与被拒都算 failed，被 Stop 截断的单算 interrupted
                 match status {
-                    ToolStatus::Failed => failed_count += 1,
-                    ToolStatus::Denied => interrupted_count += 1,
+                    ToolStatus::Failed | ToolStatus::Denied => failed_count += 1,
+                    ToolStatus::Interrupted => interrupted_count += 1,
                     _ => {}
                 }
                 let (verb, target, is_mono_target, clickable_path) =
@@ -1976,10 +2004,11 @@ pub(super) fn render_row(
                 NoticeLevel::Error => (tokens.error, tokens.error),
                 NoticeLevel::AuthRequired => (tokens.attention, tokens.attention),
             };
+            // 额度用尽不挂「重新登录」（旧库里存过这种错配，按 orca 口径纠正为「继续」）
             let effective_action = if *is_stale {
                 None
             } else {
-                action.or((*level == NoticeLevel::AuthRequired).then_some(NoticeAction::SignIn))
+                mt_app_core::agent_session::effective_notice_action(*notice_kind, *level, *action)
             };
             let details_key = format!("notice-details:{id}");
             let details_open = expanded.contains(&details_key);
@@ -3068,7 +3097,9 @@ fn render_work_log_entry(
                 ToolStatus::Running => ui::color_ai_working(),
                 ToolStatus::WaitingApproval => tokens.attention,
                 ToolStatus::Failed => tokens.error,
-                ToolStatus::Completed | ToolStatus::Denied => tokens.text_muted,
+                ToolStatus::Completed | ToolStatus::Denied | ToolStatus::Interrupted => {
+                    tokens.text_muted
+                }
             };
             let non_zero_exit = exit_code.filter(|&c| c != 0);
             let full_cmd = if *category == ToolCategory::Shell {
@@ -3378,6 +3409,8 @@ fn render_tool_status_badge(status: ToolStatus, tokens: ChatTokens) -> AnyElemen
         ToolStatus::WaitingApproval => icon(ICON_ALERT, 11.5, tokens.attention).into_any_element(),
         ToolStatus::Failed => icon(ICON_CLOSE, 11.5, tokens.error).into_any_element(),
         ToolStatus::Denied => icon(ICON_CLOSE, 11.0, tokens.text_muted).into_any_element(),
+        // 被 Stop 截断：不是失败，灰色停止标记
+        ToolStatus::Interrupted => icon(ICON_STOP, 9.0, tokens.text_muted).into_any_element(),
         ToolStatus::Completed => div().into_any_element(),
     }
 }
@@ -3459,6 +3492,7 @@ mod tests {
                     estimated_tokens: Some(120),
                     duration_ms: Some(2500),
                     finished: true,
+                    parent_tool_use_id: None,
                 },
                 TimelineItem::ToolCall {
                     id: "tc1".into(),
@@ -3506,6 +3540,7 @@ mod tests {
                     id: "a1".into(),
                     markdown: "分析完成。".into(),
                     finished: true,
+                    parent_tool_use_id: None,
                 },
             ],
             turn_diff: None,
@@ -3563,6 +3598,122 @@ mod tests {
             }
             other => panic!("expected WorkLog, got {other:?}"),
         }
+    }
+
+    fn tool(id: &str, status: ToolStatus, parent: Option<&str>) -> TimelineItem {
+        TimelineItem::ToolCall {
+            id: id.into(),
+            category: if id.starts_with("task") {
+                ToolCategory::Subagent
+            } else {
+                ToolCategory::Shell
+            },
+            name: if id.starts_with("task") { "Task" } else { "Bash" }.into(),
+            summary: format!("run {id}"),
+            input_json: String::new(),
+            output_text: String::new(),
+            file_diff: None,
+            status,
+            exit_code: None,
+            duration_ms: None,
+            started_at_ms: None,
+            parent_tool_use_id: parent.map(String::from),
+        }
+    }
+
+    fn text(id: &str, md: &str, parent: Option<&str>) -> TimelineItem {
+        TimelineItem::AssistantText {
+            id: id.into(),
+            markdown: md.into(),
+            finished: true,
+            parent_tool_use_id: parent.map(String::from),
+        }
+    }
+
+    /// 子代理的正文与主线交错：主回复只渲染主线正文，子代理的不单独成行、也不把工作过程段拆开，
+    /// 而是挂在 Task 汇总的预览上。
+    #[test]
+    fn subagent_prose_is_not_rendered_as_part_of_the_main_reply() {
+        let mut st = AgentThreadState::new(
+            AgentSessionId("s1".into()),
+            "p1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from(r"D:\Git\mini-term"),
+            None,
+            1000,
+        );
+        st.turns.push(AgentTurn {
+            id: "t1".into(),
+            seq: 1,
+            status: TurnStatus::Completed,
+            started_at_ms: 1000,
+            completed_at_ms: Some(9000),
+            items: vec![
+                tool("task-1", ToolStatus::Running, None),
+                text("sub-a", "SUB looking around", Some("task-1")),
+                tool("child-1", ToolStatus::Completed, Some("task-1")),
+                TimelineItem::Thinking {
+                    id: "sub-th".into(),
+                    text: "SUB thinking".into(),
+                    estimated_tokens: None,
+                    duration_ms: None,
+                    finished: true,
+                    parent_tool_use_id: Some("task-1".into()),
+                },
+                text("main", "Main reply.", None),
+                text("sub-b", "SUB final words", Some("task-1")),
+            ],
+            turn_diff: None,
+            cost_usd: None,
+            cli_anchor: None,
+        });
+        let mut expanded = HashSet::new();
+        expanded.insert(1);
+        let rows = project_rows(&st, &expanded, 16_000);
+        let markdown: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::MarkdownBlock { raw_markdown, .. } => Some(raw_markdown.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markdown, vec!["Main reply."]);
+        let work_logs = rows
+            .iter()
+            .filter(|r| matches!(r, TimelineRow::WorkLog { .. }))
+            .count();
+        assert_eq!(work_logs, 1, "子代理正文被工作过程段吸收，不把它拆成两段");
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::SubagentSummary { subagents, .. }
+                if subagents[0].output_preview == "SUB final words"
+        )));
+        // 最新一条助手消息的操作行属于主线正文
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::AssistantActions { message_id, is_latest: true, .. } if message_id == "1-main"
+        )));
+    }
+
+    /// orca `NativeChatToolRunCallCounts`：失败与被拒算 failed，被 Stop 截断的单算 interrupted。
+    #[test]
+    fn work_log_counts_denied_as_failed_and_stop_as_interrupted() {
+        let items = vec![
+            tool("a", ToolStatus::Failed, None),
+            tool("b", ToolStatus::Denied, None),
+            tool("c", ToolStatus::Interrupted, None),
+            tool("d", ToolStatus::Completed, None),
+        ];
+        let row = build_work_log_row(1, 0, false, &items, Path::new("/repo"), false, false)
+            .expect("work log");
+        let TimelineRow::WorkLog { failure_suffix, .. } = row else {
+            panic!("expected WorkLog");
+        };
+        assert_eq!(
+            failure_suffix,
+            format_tool_run_failure_suffix(2, 1, false),
+            "两次失败（含被拒）+ 一次中断"
+        );
     }
 
     #[test]
@@ -3631,8 +3782,42 @@ mod tests {
             id: "a1".into(),
             markdown: "查到了".into(),
             finished: false,
+            parent_tool_use_id: None,
         });
         assert!(has_activity(&project_rows(&st, &HashSet::new(), 19_000)));
+
+        // 5. 工具获批后在跑、审批记录接在它后面：摘要仍是进行中，不能先画成 ✓ 已完成（12-10 E2E）
+        st.turns[0].items = vec![
+            user,
+            TimelineItem::ToolCall {
+                id: "tc-ping".into(),
+                category: ToolCategory::Shell,
+                name: "Bash".into(),
+                summary: "ping -n 60 127.0.0.1".into(),
+                input_json: String::new(),
+                output_text: String::new(),
+                file_diff: None,
+                status: ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                started_at_ms: Some(2000),
+                parent_tool_use_id: None,
+            },
+            TimelineItem::SystemNotice {
+                id: "approved-tc-ping".into(),
+                level: mt_app_core::agent_session::NoticeLevel::Info,
+                text: "Allowed Bash".into(),
+                notice_kind: Default::default(),
+                details: None,
+                action: None,
+            },
+        ];
+        let rows = project_rows(&st, &HashSet::new(), 19_000);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, TimelineRow::WorkLog { is_active: true, .. })),
+            "工具还在跑，摘要应保持进行中"
+        );
     }
 
     #[test]

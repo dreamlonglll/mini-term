@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
-    PendingRewind, PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, TurnDiffRef, TurnStatus,
-    estimate_turn_visual_rows,
+    PendingRewind, PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, ToolStatus,
+    TurnDiffRef, TurnStatus, estimate_turn_visual_rows,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -978,7 +978,7 @@ fn upsert_item_tx(
     item_idx: usize,
     item: &TimelineItem,
 ) -> Result<()> {
-    let item_json = serde_json::to_string(item)?;
+    let item_json = encode_item_json(item)?;
     tx.execute(
         "INSERT INTO agent_items (thread_id, turn_seq, item_idx, item_id, item_json)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -994,6 +994,45 @@ fn upsert_item_tx(
         ],
     )?;
     Ok(())
+}
+
+/// 落盘时「中断」的工具调用写成 `status: "failed"` + `endedAs: "interrupted"`（orca 同一招）：
+/// 旧版本的 `ToolStatus` 不认识 `interrupted`，严格反序列化会把整条丢掉；写成 `failed` 它照常读出
+/// （显示为失败），未知字段 `endedAs` 被忽略。本版本读回时再还原成「中断」。
+const ENDED_AS_INTERRUPTED: &str = "interrupted";
+
+fn encode_item_json(item: &TimelineItem) -> Result<String> {
+    let mut value = serde_json::to_value(item)?;
+    if let TimelineItem::ToolCall {
+        status: ToolStatus::Interrupted,
+        ..
+    } = item
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert(
+            "status".into(),
+            serde_json::Value::String(ToolStatus::Failed.wire_name().into()),
+        );
+        obj.insert(
+            "endedAs".into(),
+            serde_json::Value::String(ENDED_AS_INTERRUPTED.into()),
+        );
+    }
+    Ok(serde_json::to_string(&value)?)
+}
+
+fn decode_item_json(raw: &str) -> Option<TimelineItem> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let interrupted = value.get("kind").and_then(serde_json::Value::as_str) == Some("toolCall")
+        && value.get("endedAs").and_then(serde_json::Value::as_str) == Some(ENDED_AS_INTERRUPTED);
+    let mut item: TimelineItem = serde_json::from_value(value).ok()?;
+    if interrupted
+        && let TimelineItem::ToolCall { status, .. } = &mut item
+        && *status == ToolStatus::Failed
+    {
+        *status = ToolStatus::Interrupted;
+    }
+    Some(item)
 }
 
 fn init_connection(conn: &Connection) -> Result<()> {
@@ -1114,6 +1153,9 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         pending_interactions: Vec::new(),
         queued_prompts: Vec::new(),
         queue_paused: false,
+        queue_edit_hold: None,
+        queue_drain_blocked: false,
+        next_queue_id: 0,
         usage,
         last_error: None,
         pending_rewind,
@@ -1136,7 +1178,7 @@ fn load_turns(conn: &Connection, id: &AgentSessionId) -> Result<Vec<AgentTurn>> 
         })?;
         for r in item_rows {
             let (seq, raw) = r?;
-            if let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) {
+            if let Some(item) = decode_item_json(&raw) {
                 items_by_seq.entry(seq).or_default().push(item);
             }
         }
@@ -1250,7 +1292,7 @@ fn load_turns_page_conn(
         let items: Vec<TimelineItem> = item_stmt
             .query_map(params![tid, turn.seq as i64], |r| r.get::<_, String>(0))?
             .filter_map(Result::ok)
-            .filter_map(|raw| serde_json::from_str::<TimelineItem>(&raw).ok())
+            .filter_map(|raw| decode_item_json(&raw))
             .collect();
         if !items.is_empty() {
             turn.items = items;
@@ -1330,6 +1372,7 @@ mod tests {
                     id: "a1".into(),
                     markdown: "已修复".into(),
                     finished: true,
+                    parent_tool_use_id: None,
                 },
             ],
             turn_diff: None,
@@ -1357,6 +1400,105 @@ mod tests {
             .unwrap()
             .expect("persisted thread still queryable by cli id");
         assert_eq!(by_cli.turns.len(), 1);
+    }
+
+    fn tool_call(id: &str, status: ToolStatus) -> TimelineItem {
+        TimelineItem::ToolCall {
+            id: id.into(),
+            category: ToolCategory::Shell,
+            name: "Bash".into(),
+            summary: "cargo build".into(),
+            input_json: String::new(),
+            output_text: String::new(),
+            file_diff: None,
+            status,
+            exit_code: None,
+            duration_ms: None,
+            started_at_ms: None,
+            parent_tool_use_id: None,
+        }
+    }
+
+    /// 「中断」落盘成 failed + endedAs，旧版本读得出（显示为失败）、本版本还原成中断；
+    /// 更新的版本写下的未知状态按失败读出，不把整条丢掉。子代理正文的归属随条目往返。
+    #[test]
+    fn interrupted_tool_status_is_forward_compatible_on_disk() {
+        let raw = encode_item_json(&tool_call("t1", ToolStatus::Interrupted)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["status"], "failed", "旧版本只认识 failed");
+        assert_eq!(v["endedAs"], "interrupted");
+        assert_eq!(
+            decode_item_json(&raw),
+            Some(tool_call("t1", ToolStatus::Interrupted))
+        );
+
+        // 其它状态原样往返，不带 endedAs
+        for status in [ToolStatus::Failed, ToolStatus::Denied, ToolStatus::Completed] {
+            let raw = encode_item_json(&tool_call("t2", status)).unwrap();
+            assert!(!raw.contains("endedAs"));
+            assert_eq!(decode_item_json(&raw), Some(tool_call("t2", status)));
+        }
+
+        // 更新版本的未知状态：读成失败
+        let mut v: serde_json::Value =
+            serde_json::from_str(&encode_item_json(&tool_call("t3", ToolStatus::Completed)).unwrap())
+                .unwrap();
+        v["status"] = "pausedForReview".into();
+        assert_eq!(
+            decode_item_json(&v.to_string()),
+            Some(tool_call("t3", ToolStatus::Failed))
+        );
+
+        let sub = TimelineItem::AssistantText {
+            id: "s1".into(),
+            markdown: "sub".into(),
+            finished: true,
+            parent_tool_use_id: Some("task-1".into()),
+        };
+        assert_eq!(decode_item_json(&encode_item_json(&sub).unwrap()), Some(sub));
+        // 旧库里没有归属字段的正文照常读出，算主线
+        let main_raw = r#"{"kind":"assistantText","id":"a","markdown":"hi","finished":true}"#;
+        assert!(matches!(
+            decode_item_json(main_raw),
+            Some(TimelineItem::AssistantText { parent_tool_use_id: None, .. })
+        ));
+    }
+
+    /// 经数据库整条往返：中断状态读回仍是中断。
+    #[test]
+    fn interrupted_tool_survives_a_db_roundtrip() {
+        let db = AgentSessionDb::open_in_memory().unwrap();
+        let mut st = AgentThreadState::new(
+            AgentSessionId("sess-int".into()),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/repo"),
+            None,
+            1000,
+        );
+        st.turns.push(AgentTurn {
+            id: "turn-1".into(),
+            seq: 1,
+            status: TurnStatus::Interrupted,
+            started_at_ms: 1000,
+            completed_at_ms: Some(2000),
+            items: vec![
+                tool_call("t-int", ToolStatus::Interrupted),
+                tool_call("t-den", ToolStatus::Denied),
+            ],
+            turn_diff: None,
+            cost_usd: None,
+            cli_anchor: None,
+        });
+        db.save_thread(&st, true, 0).unwrap();
+        let loaded = db.load_all_open_tabs().unwrap();
+        assert_eq!(
+            loaded[0].turns[0].items,
+            vec![
+                tool_call("t-int", ToolStatus::Interrupted),
+                tool_call("t-den", ToolStatus::Denied),
+            ]
+        );
     }
 
     #[test]
@@ -1390,6 +1532,7 @@ mod tests {
                         id: format!("a-{seq}"),
                         markdown: format!("answer {seq}"),
                         finished: true,
+                        parent_tool_use_id: None,
                     },
                 ],
                 turn_diff: None,
@@ -1558,6 +1701,7 @@ mod tests {
                         id: format!("a-{seq}"),
                         markdown: format!("a {seq}"),
                         finished: true,
+                        parent_tool_use_id: None,
                     },
                 ],
                 turn_diff: None,

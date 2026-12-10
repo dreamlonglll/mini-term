@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2359;
+pub const ZH_ENTRY_COUNT: usize = 2364;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2359;
+pub const EN_ENTRY_COUNT: usize = 2364;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -92,6 +92,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("fontSizeReset", "重置"),
     ("fullTaskList", "完整任务清单"),
     ("hideTaskList", "收起完整清单"),
+    ("imageNotBroughtBack", "{name} 没能随草稿一起恢复。请重新附加，或把它移除。"),
     ("imagePreviewTitle", "图片预览"),
     ("jumpToLatest", "回到最新"),
     ("jumpToUserMessageTip", "跳转到：{preview}"),
@@ -101,7 +102,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("loadingFiles", "正在扫描项目文件…"),
     ("loadingOlderMessages", "正在加载更早消息…"),
     ("mentionFiles", "引用项目文件"),
-    ("missingImageAttachment", "图片文件已丢失"),
     ("modeAcceptEdits", "自动写文件"),
     ("modeAcceptEditsDesc", "文件编辑自动通过，终端命令仍需审批"),
     ("modeAuto", "全自动"),
@@ -128,6 +128,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("openFile", "打开文件"),
     ("openInTerminal", "在终端打开"),
     ("partialDiff", "部分差异"),
+    ("pastedImageNotBroughtBack", "这张粘贴的图片没能随草稿一起恢复。请把它移除，仍需要的话重新粘贴。"),
     ("pastedTextLabel", "粘贴文本 · {lines} 行"),
     ("pastedTextPreviewTitle", "粘贴文本预览"),
     ("pendingMore", "+{count} 待处理"),
@@ -151,8 +152,12 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("queueSendNow", "立即发送"),
     ("queued", "排队中"),
     ("queuedCount", "排队中（{count}）"),
+    ("queuedEditChanged", "这条消息在你编辑期间有了变动，你的修改已放回输入框。"),
+    ("queuedEditGone", "这条消息已经发出或被移除，你的修改已放回输入框。"),
     ("relogin", "重新登录"),
     ("remoteNotSupportedYet", "GUI 会话暂仅支持本地项目"),
+    ("removeImageToSend", "有一张图片没能恢复，移除后才能发送。"),
+    ("removeImagesToSend", "有几张图片没能恢复，移除后才能发送。"),
     ("replyMessage", "回复"),
     ("retryAttachImage", "重新选择图片"),
     ("retryTurn", "重试"),
@@ -317,6 +322,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("fontSizeReset", "Reset"),
     ("fullTaskList", "Full task list"),
     ("hideTaskList", "Hide full list"),
+    ("imageNotBroughtBack", "{name} couldn't be brought back with this draft. Attach it again or remove it."),
     ("imagePreviewTitle", "Image preview"),
     ("jumpToLatest", "Jump to latest"),
     ("jumpToUserMessageTip", "Jump to: {preview}"),
@@ -326,7 +332,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("loadingFiles", "Loading files…"),
     ("loadingOlderMessages", "Loading earlier messages…"),
     ("mentionFiles", "Mention project files"),
-    ("missingImageAttachment", "Image file missing"),
     ("modeAcceptEdits", "Accept edits"),
     ("modeAcceptEditsDesc", "Auto-approve file edits; shell commands still prompt"),
     ("modeAuto", "Auto"),
@@ -353,6 +358,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("openFile", "Open file"),
     ("openInTerminal", "Open in terminal"),
     ("partialDiff", "Partial diff"),
+    ("pastedImageNotBroughtBack", "This pasted image couldn't be brought back with this draft. Remove it, and paste it again if you still need it."),
     ("pastedTextLabel", "Pasted text · {lines} lines"),
     ("pastedTextPreviewTitle", "Pasted text preview"),
     ("pendingMore", "+{count} pending"),
@@ -376,8 +382,12 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("queueSendNow", "Send now"),
     ("queued", "Queued"),
     ("queuedCount", "{count} queued"),
+    ("queuedEditChanged", "This message changed while you were editing. Your edit is in the chat box."),
+    ("queuedEditGone", "This message was already sent or removed. Your edit is in the chat box."),
     ("relogin", "Sign in again"),
     ("remoteNotSupportedYet", "GUI sessions currently support local projects only"),
+    ("removeImageToSend", "An image couldn't be brought back. Remove it to send."),
+    ("removeImagesToSend", "Some images couldn't be brought back. Remove them to send."),
     ("replyMessage", "Reply"),
     ("retryAttachImage", "Pick image again"),
     ("retryTurn", "Retry"),

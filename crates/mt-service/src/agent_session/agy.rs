@@ -1337,10 +1337,13 @@ fn parse_acp_session_update(
             match status_raw {
                 "completed" | "failed" | "cancelled" | "canceled" | "denied" => {
                     let now_ms = chrono::Utc::now().timestamp_millis();
+                    // cancelled = 回合被打断时没跑完（被用户拒绝的那条已由审批回执记成「被拒」，
+                    // 归并时不会被这里覆盖）
                     let status = match status_raw {
                         "completed" => ToolStatus::Completed,
                         "failed" => ToolStatus::Failed,
-                        _ => ToolStatus::Denied,
+                        "denied" => ToolStatus::Denied,
+                        _ => ToolStatus::Interrupted,
                     };
                     let output_text = extract_acp_tool_output(update);
                     let exit_code = extract_acp_exit_code(update);

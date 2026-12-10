@@ -486,25 +486,35 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             effects.persist_delta.thread_meta = true;
         }
         DriverEvent::ThinkingDelta { item_id, delta } => {
-            let (turn, created) = ensure_active_turn(state);
-            if let Some((_, TimelineItem::Thinking { text, .. })) =
-                find_item_mut(turn, &item_id)
-            {
-                text.push_str(&delta);
-            } else {
-                turn.items.push(TimelineItem::Thinking {
-                    id: item_id,
-                    text: delta,
-                    estimated_tokens: None,
-                    duration_ms: None,
-                    finished: false,
-                });
-            }
-            if created {
-                effects.persist_delta.mark_turn(turn.seq);
-            }
-            effects.content_changed = true;
+            apply_thinking_delta(state, item_id, delta, None, &mut effects);
         }
+        DriverEvent::SubagentContent {
+            parent_tool_use_id,
+            event,
+        } => match *event {
+            DriverEvent::ThinkingDelta { item_id, delta } => {
+                apply_thinking_delta(state, item_id, delta, Some(parent_tool_use_id), &mut effects);
+            }
+            DriverEvent::TextDelta { item_id, delta } => {
+                apply_text_delta(state, item_id, delta, Some(parent_tool_use_id), &mut effects);
+            }
+            DriverEvent::TextReplaced {
+                item_id,
+                markdown,
+                finished,
+            } => {
+                apply_text_replaced(
+                    state,
+                    item_id,
+                    markdown,
+                    finished,
+                    Some(parent_tool_use_id),
+                    &mut effects,
+                );
+            }
+            // ThinkingFinished 等按 id 找已有条目，归属不影响结果
+            other => return reduce_event(state, other),
+        },
         DriverEvent::ThinkingTokens {
             item_id,
             estimated_tokens,
@@ -523,6 +533,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     estimated_tokens: Some(estimated_tokens),
                     duration_ms: None,
                     finished: false,
+                    parent_tool_use_id: None,
                 });
             }
             if created {
@@ -554,60 +565,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             effects.content_changed = true;
         }
         DriverEvent::TextDelta { item_id, delta } => {
-            let (turn, created) = ensure_active_turn(state);
-            if let Some((_, TimelineItem::AssistantText { markdown, .. })) =
-                find_item_mut(turn, &item_id)
-            {
-                markdown.push_str(&delta);
-            } else {
-                turn.items.push(TimelineItem::AssistantText {
-                    id: item_id,
-                    markdown: delta,
-                    finished: false,
-                });
-            }
-            if created {
-                effects.persist_delta.mark_turn(turn.seq);
-            }
-            effects.content_changed = true;
+            apply_text_delta(state, item_id, delta, None, &mut effects);
         }
         DriverEvent::TextReplaced {
             item_id,
             markdown,
             finished,
         } => {
-            let (turn, created) = ensure_active_turn(state);
-            let seq = turn.seq;
-            if created {
-                effects.persist_delta.mark_turn(seq);
-            }
-            let touched_idx = if let Some((idx, TimelineItem::AssistantText {
-                markdown: md,
-                finished: fin,
-                ..
-            })) = find_item_mut(turn, &item_id)
-            {
-                if !markdown.is_empty() {
-                    *md = markdown;
-                }
-                *fin = finished;
-                Some(idx)
-            } else if !markdown.is_empty() {
-                turn.items.push(TimelineItem::AssistantText {
-                    id: item_id,
-                    markdown,
-                    finished,
-                });
-                Some(turn.items.len() - 1)
-            } else {
-                None
-            };
-            effects.content_changed = true;
-            if finished
-                && let Some(idx) = touched_idx
-            {
-                effects.persist_delta.mark_item(seq, idx);
-            }
+            apply_text_replaced(state, item_id, markdown, finished, None, &mut effects);
         }
         DriverEvent::ToolStarted {
             item_id,
@@ -718,7 +683,13 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 if duration_ms.is_some() {
                     *dur = duration_ms;
                 }
-                *st = status;
+                // 用户拒绝后驱动再回报的 failed / cancelled 只是拒绝的后果：仍记「被拒」，
+                // 不让它变成失败或中断
+                let keep_denied = *st == ToolStatus::Denied
+                    && matches!(status, ToolStatus::Failed | ToolStatus::Interrupted);
+                if !keep_denied {
+                    *st = status;
+                }
                 effects.persist_delta.mark_item(seq, idx);
             }
             effects.content_changed = true;
@@ -1057,9 +1028,11 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                         TimelineItem::ToolCall { status, .. }
                             if matches!(*status, ToolStatus::Running | ToolStatus::WaitingApproval) =>
                         {
+                            // 中断（Stop）收尾时还没跑完的调用记「中断」，不是「被拒」：
+                            // 被拒只来自审批 / 驱动回报（orca：interrupted ≠ failed / declined）
                             *status = match outcome {
                                 TurnOutcome::Completed => ToolStatus::Completed,
-                                TurnOutcome::Interrupted => ToolStatus::Denied,
+                                TurnOutcome::Interrupted => ToolStatus::Interrupted,
                                 TurnOutcome::Failed => ToolStatus::Failed,
                             };
                             effects.persist_delta.mark_item(seq, idx);
@@ -1068,12 +1041,15 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     }
                 }
                 if let Some(err) = &error {
+                    let (kind, action) = classify_error_notice(err);
                     let level = if err.auth_required {
                         NoticeLevel::AuthRequired
+                    } else if kind == NoticeKind::QuotaExceeded {
+                        // orca：额度用尽是提醒（warning），不是错误，更不是未登录
+                        NoticeLevel::Warning
                     } else {
                         NoticeLevel::Error
                     };
-                    let (kind, action) = classify_error_notice(err);
                     let id = format!("err-{}-{}", turn.seq, turn.items.len());
                     turn.items.push(TimelineItem::SystemNotice {
                         id,
@@ -1272,6 +1248,104 @@ fn ensure_active_turn(state: &mut AgentThreadState) -> (&mut AgentTurn, bool) {
     (state.turns.last_mut().expect("turns non-empty"), created)
 }
 
+/// 思考增量。`parent` 是子代理归属（主线为 `None`），只在新建条目时记下。
+fn apply_thinking_delta(
+    state: &mut AgentThreadState,
+    item_id: String,
+    delta: String,
+    parent: Option<String>,
+    effects: &mut ReduceEffects,
+) {
+    let (turn, created) = ensure_active_turn(state);
+    if let Some((_, TimelineItem::Thinking { text, .. })) = find_item_mut(turn, &item_id) {
+        text.push_str(&delta);
+    } else {
+        turn.items.push(TimelineItem::Thinking {
+            id: item_id,
+            text: delta,
+            estimated_tokens: None,
+            duration_ms: None,
+            finished: false,
+            parent_tool_use_id: parent,
+        });
+    }
+    if created {
+        effects.persist_delta.mark_turn(turn.seq);
+    }
+    effects.content_changed = true;
+}
+
+/// 正文增量。`parent` 是子代理归属（主线为 `None`），只在新建条目时记下。
+fn apply_text_delta(
+    state: &mut AgentThreadState,
+    item_id: String,
+    delta: String,
+    parent: Option<String>,
+    effects: &mut ReduceEffects,
+) {
+    let (turn, created) = ensure_active_turn(state);
+    if let Some((_, TimelineItem::AssistantText { markdown, .. })) = find_item_mut(turn, &item_id)
+    {
+        markdown.push_str(&delta);
+    } else {
+        turn.items.push(TimelineItem::AssistantText {
+            id: item_id,
+            markdown: delta,
+            finished: false,
+            parent_tool_use_id: parent,
+        });
+    }
+    if created {
+        effects.persist_delta.mark_turn(turn.seq);
+    }
+    effects.content_changed = true;
+}
+
+/// 整段正文（流式结束时的定稿或非流式的整条消息）。
+fn apply_text_replaced(
+    state: &mut AgentThreadState,
+    item_id: String,
+    markdown: String,
+    finished: bool,
+    parent: Option<String>,
+    effects: &mut ReduceEffects,
+) {
+    let (turn, created) = ensure_active_turn(state);
+    let seq = turn.seq;
+    if created {
+        effects.persist_delta.mark_turn(seq);
+    }
+    let touched_idx = if let Some((
+        idx,
+        TimelineItem::AssistantText {
+            markdown: md,
+            finished: fin,
+            ..
+        },
+    )) = find_item_mut(turn, &item_id)
+    {
+        if !markdown.is_empty() {
+            *md = markdown;
+        }
+        *fin = finished;
+        Some(idx)
+    } else if !markdown.is_empty() {
+        turn.items.push(TimelineItem::AssistantText {
+            id: item_id,
+            markdown,
+            finished,
+            parent_tool_use_id: parent,
+        });
+        Some(turn.items.len() - 1)
+    } else {
+        None
+    };
+    effects.content_changed = true;
+    if finished && let Some(idx) = touched_idx {
+        effects.persist_delta.mark_item(seq, idx);
+    }
+}
+
 fn find_item_mut<'a>(
     turn: &'a mut AgentTurn,
     item_id: &str,
@@ -1349,12 +1423,9 @@ pub fn classify_error_notice(err: &AgentErrorInfo) -> (NoticeKind, Option<Notice
     {
         return (NoticeKind::RateLimited, Some(NoticeAction::Retry));
     }
-    if combined.contains("quota")
-        || combined.contains("billing")
-        || combined.contains("credit")
-        || combined.contains("usage limit")
-    {
-        return (NoticeKind::QuotaExceeded, Some(NoticeAction::SignIn));
+    if is_usage_limit_text(&combined) {
+        // 额度用尽不是未登录（orca `usageLimitReached`）：额度重置后接着干，动作是「继续」
+        return (NoticeKind::QuotaExceeded, Some(NoticeAction::Continue));
     }
     if combined.contains("context")
         && (combined.contains("length")
@@ -1387,6 +1458,30 @@ pub fn classify_error_notice(err: &AgentErrorInfo) -> (NoticeKind, Option<Notice
     (NoticeKind::Generic, Some(NoticeAction::Retry))
 }
 
+/// 额度 / 用量上限类错误（已小写）：Codex `usageLimitExceeded`、各家 quota / billing / credit 字样。
+fn is_usage_limit_text(lower: &str) -> bool {
+    lower.contains("quota")
+        || lower.contains("billing")
+        || lower.contains("credit")
+        || lower.contains("usage limit")
+        || lower.contains("usage_limit")
+        || lower.contains("usagelimit")
+}
+
+/// 通知条上实际挂的一键动作。修正旧版本落进库里的错配：额度用尽曾被挂上「重新登录」，
+/// 按 orca 口径它的动作是「继续」（额度重置后接着干），与登录无关。
+pub fn effective_notice_action(
+    kind: NoticeKind,
+    level: NoticeLevel,
+    action: Option<NoticeAction>,
+) -> Option<NoticeAction> {
+    match (kind, action) {
+        (NoticeKind::QuotaExceeded, Some(NoticeAction::SignIn)) => Some(NoticeAction::Continue),
+        (_, Some(act)) => Some(act),
+        (_, None) => (level == NoticeLevel::AuthRequired).then_some(NoticeAction::SignIn),
+    }
+}
+
 fn classify_notice_from_text(level: NoticeLevel, text: &str) -> (NoticeKind, Option<NoticeAction>) {
     if level == NoticeLevel::AuthRequired {
         return (NoticeKind::AuthRequired, Some(NoticeAction::SignIn));
@@ -1407,8 +1502,8 @@ fn classify_notice_from_text(level: NoticeLevel, text: &str) -> (NoticeKind, Opt
 /// P0-4：应用重启加载持久化会话时，收尾遗留的进行中回合与未完成工具。
 ///
 /// - 把所有 `TurnStatus::InProgress` 转为 `TurnStatus::Interrupted`；
-/// - 把其中的 `ToolStatus::Running | WaitingApproval` 转为 `ToolStatus::Failed`，
-///   未结束的 `Thinking` / `AssistantText` 标为 `finished = true`；
+/// - 把其中的 `ToolStatus::Running | WaitingApproval` 转为 `ToolStatus::Interrupted`（回合被应用
+///   退出截断，与 Stop 同口径，不算失败），未结束的 `Thinking` / `AssistantText` 标为 `finished = true`；
 /// - 清空 `pending_interactions` 与 `rate_limit_banner`；
 /// - 若确实存在被中断的回合，在末回合追加一条带 `NoticeAction::Continue` 的
 ///   `NoticeKind::InterruptedOnRestart` 通知。
@@ -1430,7 +1525,7 @@ pub fn reconcile_interrupted_on_load(state: &mut AgentThreadState) -> bool {
                 TimelineItem::ToolCall { status, .. }
                     if matches!(*status, ToolStatus::Running | ToolStatus::WaitingApproval) =>
                 {
-                    *status = ToolStatus::Failed;
+                    *status = ToolStatus::Interrupted;
                     turn_touched = true;
                     last_interrupted_turn_idx = Some(t_idx);
                 }
@@ -1535,6 +1630,7 @@ mod tests {
                 id: format!("a-{seq}"),
                 markdown: format!("local rich turn {seq}"),
                 finished: true,
+                parent_tool_use_id: None,
             }],
             ..AgentTurn::default()
         }
@@ -1626,7 +1722,7 @@ mod tests {
     #[test]
     fn turn_lifecycle_emits_stop_and_flushes_queue() {
         let mut st = new_state(AgentDriverKind::ClaudeStream);
-        st.queued_prompts.push(ComposerSubmission {
+        st.enqueue_prompt(ComposerSubmission {
             text: "second prompt".into(),
             attachments: vec![],
             steer: false,
@@ -1784,7 +1880,7 @@ mod tests {
         assert_eq!(st.turns[0].status, TurnStatus::Interrupted);
         assert!(matches!(
             &st.turns[0].items[1],
-            TimelineItem::ToolCall { status: ToolStatus::Failed, .. }
+            TimelineItem::ToolCall { status: ToolStatus::Interrupted, .. }
         ));
         assert!(st.turns[0].items.iter().any(|it| matches!(
             it,
@@ -1801,7 +1897,7 @@ mod tests {
     #[test]
     fn interrupted_turn_does_not_flush_queue_and_graceful_exit_stays_detached() {
         let mut st = new_state(AgentDriverKind::ClaudeStream);
-        st.queued_prompts.push(ComposerSubmission {
+        st.enqueue_prompt(ComposerSubmission {
             text: "queued".into(),
             attachments: vec![],
             steer: false,
@@ -1838,6 +1934,244 @@ mod tests {
         );
         assert_eq!(st.status, AgentRunStatus::Detached);
         assert!(st.last_error.is_none());
+    }
+
+    fn start_turn(st: &mut AgentThreadState) {
+        reduce_event(
+            st,
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: None,
+                now_ms: 1000,
+            },
+        );
+    }
+
+    fn start_tool(st: &mut AgentThreadState, id: &str) {
+        reduce_event(
+            st,
+            DriverEvent::ToolStarted {
+                item_id: id.into(),
+                name: "Bash".into(),
+                summary: "cargo build".into(),
+                input_json: "{}".into(),
+                file_diff: None,
+                started_at_ms: Some(1000),
+                parent_tool_use_id: None,
+            },
+        );
+    }
+
+    fn tool_status(st: &AgentThreadState, id: &str) -> ToolStatus {
+        st.turns
+            .iter()
+            .flat_map(|t| &t.items)
+            .find_map(|it| match it {
+                TimelineItem::ToolCall { id: tid, status, .. } if tid == id => Some(*status),
+                _ => None,
+            })
+            .expect("tool item")
+    }
+
+    /// Stop 收尾：还在跑的调用记「中断」，已被拒的保持「被拒」，二者不混。
+    #[test]
+    fn stop_marks_running_tools_interrupted_and_keeps_denied_ones() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        start_turn(&mut st);
+        start_tool(&mut st, "denied");
+        reduce_event(
+            &mut st,
+            DriverEvent::ToolCompleted {
+                item_id: "denied".into(),
+                output_text: None,
+                file_diff: None,
+                status: ToolStatus::Denied,
+                exit_code: None,
+                duration_ms: None,
+            },
+        );
+        // 驱动随后回报的 cancelled / failed 是拒绝的后果，不改写「被拒」
+        reduce_event(
+            &mut st,
+            DriverEvent::ToolCompleted {
+                item_id: "denied".into(),
+                output_text: Some("rejected".into()),
+                file_diff: None,
+                status: ToolStatus::Interrupted,
+                exit_code: None,
+                duration_ms: None,
+            },
+        );
+        assert_eq!(tool_status(&st, "denied"), ToolStatus::Denied);
+        start_tool(&mut st, "running");
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Interrupted,
+                error: None,
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        );
+        assert_eq!(tool_status(&st, "denied"), ToolStatus::Denied);
+        assert_eq!(tool_status(&st, "running"), ToolStatus::Interrupted);
+
+        // 失败收尾仍记失败
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        start_turn(&mut st);
+        start_tool(&mut st, "running");
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        );
+        assert_eq!(tool_status(&st, "running"), ToolStatus::Failed);
+    }
+
+    /// 子代理的思考与正文带上 Task 归属；与主线交错时主回复只含主线正文。
+    #[test]
+    fn subagent_content_is_attributed_to_its_task_call() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        start_turn(&mut st);
+        reduce_event(
+            &mut st,
+            DriverEvent::TextDelta {
+                item_id: "main-1".into(),
+                delta: "Main ".into(),
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::SubagentContent {
+                parent_tool_use_id: "task-1".into(),
+                event: Box::new(DriverEvent::TextDelta {
+                    item_id: "sub-1".into(),
+                    delta: "sub text".into(),
+                }),
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::SubagentContent {
+                parent_tool_use_id: "task-1".into(),
+                event: Box::new(DriverEvent::ThinkingDelta {
+                    item_id: "sub-th".into(),
+                    delta: "sub thinking".into(),
+                }),
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::TextDelta {
+                item_id: "main-1".into(),
+                delta: "reply".into(),
+            },
+        );
+        reduce_event(
+            &mut st,
+            DriverEvent::SubagentContent {
+                parent_tool_use_id: "task-1".into(),
+                event: Box::new(DriverEvent::TextReplaced {
+                    item_id: "sub-1".into(),
+                    markdown: "sub text final".into(),
+                    finished: true,
+                }),
+            },
+        );
+        let items = &st.turns[0].items;
+        let main: Vec<&str> = items
+            .iter()
+            .filter_map(|it| match it {
+                TimelineItem::AssistantText {
+                    markdown,
+                    parent_tool_use_id: None,
+                    ..
+                } => Some(markdown.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(main, vec!["Main reply"]);
+        let sub: Vec<_> = items.iter().filter(|it| it.is_subagent_prose()).collect();
+        assert_eq!(sub.len(), 2);
+        assert!(sub.iter().all(|it| it.subagent_parent() == Some("task-1")));
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TimelineItem::AssistantText { markdown, finished: true, parent_tool_use_id: Some(_), .. }
+                if markdown == "sub text final"
+        )));
+        let (_, final_idx) = crate::agent_session::split_turn_work_and_answer(items);
+        assert!(matches!(
+            &items[final_idx.unwrap()],
+            TimelineItem::AssistantText { markdown, .. } if markdown == "Main reply"
+        ));
+    }
+
+    /// 额度用尽不是未登录：分类为 QuotaExceeded + 继续，提醒级别；旧库里挂着 SignIn 的也纠正。
+    #[test]
+    fn quota_errors_are_not_sign_in() {
+        for msg in [
+            "You've hit your usage limit. Upgrade or try again later.",
+            "insufficient_quota: You exceeded your current quota",
+            "Your credit balance is too low",
+        ] {
+            let err = AgentErrorInfo {
+                code: String::new(),
+                message: msg.into(),
+                auth_required: false,
+            };
+            assert_eq!(
+                classify_error_notice(&err),
+                (NoticeKind::QuotaExceeded, Some(NoticeAction::Continue)),
+                "{msg}"
+            );
+        }
+
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        start_turn(&mut st);
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed,
+                error: Some(AgentErrorInfo {
+                    code: "usage_limit_reached".into(),
+                    message: "usage limit reached".into(),
+                    auth_required: false,
+                }),
+                cost_usd: None,
+                now_ms: 2000,
+            },
+        );
+        assert!(st.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice {
+                level: NoticeLevel::Warning,
+                notice_kind: NoticeKind::QuotaExceeded,
+                action: Some(NoticeAction::Continue),
+                ..
+            }
+        )));
+        assert_ne!(st.status, AgentRunStatus::Error);
+
+        assert_eq!(
+            effective_notice_action(
+                NoticeKind::QuotaExceeded,
+                NoticeLevel::Error,
+                Some(NoticeAction::SignIn)
+            ),
+            Some(NoticeAction::Continue)
+        );
+        assert_eq!(
+            effective_notice_action(NoticeKind::AuthRequired, NoticeLevel::AuthRequired, None),
+            Some(NoticeAction::SignIn)
+        );
+        assert_eq!(
+            effective_notice_action(NoticeKind::Generic, NoticeLevel::Error, None),
+            None
+        );
     }
 
     #[test]

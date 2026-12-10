@@ -13,8 +13,9 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ComposerDraft, ComposerSubmission, DriverEvent, InteractionReply,
-    MessageAttachment, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode, ReplyQuote,
-    SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
+    MessageAttachment, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode,
+    QueuedEditOutcome, ReplyQuote, SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef,
+    TurnOutcome, TurnStatus,
     collect_edit_touched_paths, is_skill_reload_command, reconcile_interrupted_on_load,
     reduce_events_batch,
 };
@@ -80,6 +81,35 @@ pub struct ResumeSessionRequest {
     pub cwd: PathBuf,
     pub title: Option<String>,
     pub fork: bool,
+}
+
+/// 一条用户消息的去向（[`AgentSessionManager::send_submission`] 的返回值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionRoute {
+    /// 开了一个新回合（含冷启动）。
+    Sent,
+    /// 插进了正在跑的回合（Steer）。
+    Steered,
+    /// 会话正忙，进了排队。
+    Queued,
+    /// 会话不存在，什么都没做。
+    Dropped,
+}
+
+impl SubmissionRoute {
+    /// 自己发出去、马上会出现在时间线末尾的消息：视图应滚到最新并恢复跟随（orca 口径）。
+    pub fn lands_in_timeline(self) -> bool {
+        matches!(self, Self::Sent | Self::Steered)
+    }
+}
+
+/// 开始编辑一条排队消息的结果。
+#[derive(Clone, Debug)]
+pub enum QueuedEditStart {
+    /// 拿到编辑租约：这条在编辑期间不会被自动发出。附带它此刻的内容，保存时用来比较。
+    Held(ComposerSubmission),
+    /// 这条已经不在队列里（发走了 / 删掉了）。
+    Gone,
 }
 
 /// 管理器发往宿主壳（`AppStore`）的事件流。
@@ -518,9 +548,14 @@ impl AgentSessionManager {
     }
 
     /// 发送用户消息（运行中支持 Steer 或入队 Queue；冷态立刻写入乐观气泡并并发握手与 checkpoint）。
-    pub fn send_submission(self: &Arc<Self>, id: &AgentSessionId, submission: ComposerSubmission) {
+    /// 返回这条消息的去向：视图据此决定要不要滚到最新（排队的不滚，orca 同口径）。
+    pub fn send_submission(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+        submission: ComposerSubmission,
+    ) -> SubmissionRoute {
         let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
+            return SubmissionRoute::Dropped;
         };
 
         let (is_busy, is_working, can_steer, project_id) = {
@@ -536,8 +571,9 @@ impl AgentSessionManager {
             )
         };
 
-        if is_busy && !(is_working && submission.steer && can_steer) {
-            slot.state.write().queued_prompts.push(submission);
+        let steering = is_working && submission.steer && can_steer;
+        if is_busy && !steering {
+            slot.state.write().enqueue_prompt(submission);
             slot.bump_revision();
             self.emit_event(AgentManagerEvent {
                 session_id: id.clone(),
@@ -546,11 +582,11 @@ impl AgentSessionManager {
                 content_changed: true,
                 status_notice: None,
             });
-            return;
+            return SubmissionRoute::Queued;
         }
 
         // 非 Steer 路径：在同步入口立刻推进乐观回合，首条消息气泡 0ms 现身（P0-3）
-        let optimistic_seq = if !(is_working && submission.steer && can_steer) {
+        let optimistic_seq = if !steering {
             self.start_optimistic_turn(id, &submission)
         } else {
             None
@@ -563,6 +599,11 @@ impl AgentSessionManager {
                 .send_submission_inner(&sid, submission, optimistic_seq)
                 .await;
         });
+        if steering {
+            SubmissionRoute::Steered
+        } else {
+            SubmissionRoute::Sent
+        }
     }
 
     /// 供无头测试与内部任务直接 await 的发送入口。
@@ -863,15 +904,20 @@ impl AgentSessionManager {
         };
 
         let guard = slot.driver_handle.lock().await;
+        // Codex 的 `decline` 与 agy 的 reject 选项都带不了话：理由在拒绝之后作为下一条用户消息发出
+        let mut decline_follow_up = None;
         match &*guard {
             ActiveDriverHandle::Codex { .. } => {
                 self.codex_pool.reply_interaction(&cwd, &reply).await?;
+                decline_follow_up = decline_reason_follow_up(&reply);
             }
             ActiveDriverHandle::Claude(proc_arc) => {
+                // Claude 的 deny 回包自己带话（`claude_deny_message`），不另发消息
                 let _ = proc_arc.reply_interaction(&reply).await?;
             }
             ActiveDriverHandle::Agy { .. } => {
                 self.agy_pool.reply_interaction(&cwd, &reply).await?;
+                decline_follow_up = decline_reason_follow_up(&reply);
             }
             ActiveDriverHandle::None => {
                 return Err(anyhow!("会话未连接，无法回复交互"));
@@ -892,6 +938,11 @@ impl AgentSessionManager {
         if let Some(restore) = plan_restore_mode {
             self.set_permission_mode(id, restore);
         }
+
+        // 理由按普通消息走：回合还在跑就排队，等它收尾后发出（orca 的 follow-up 默认排队）
+        if let Some(follow_up) = decline_follow_up {
+            self.send_submission(id, follow_up);
+        }
         Ok(())
     }
 
@@ -906,9 +957,9 @@ impl AgentSessionManager {
     }
 
     /// 重试最后一条用户消息（供通知条 `Retry` 一键动作调用）。
-    pub fn retry_last_turn(self: &Arc<Self>, id: &AgentSessionId) {
+    pub fn retry_last_turn(self: &Arc<Self>, id: &AgentSessionId) -> SubmissionRoute {
         let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
+            return SubmissionRoute::Dropped;
         };
         let last_user = {
             let st = slot.state.read();
@@ -929,13 +980,14 @@ impl AgentSessionManager {
                 })
             })
         };
-        if let Some(sub) = last_user {
-            self.send_submission(id, sub);
+        match last_user {
+            Some(sub) => self.send_submission(id, sub),
+            None => SubmissionRoute::Dropped,
         }
     }
 
     /// 续上上次被中断的任务（供通知条 `Continue` 一键动作调用）。
-    pub fn continue_interrupted_turn(self: &Arc<Self>, id: &AgentSessionId) {
+    pub fn continue_interrupted_turn(self: &Arc<Self>, id: &AgentSessionId) -> SubmissionRoute {
         self.send_submission(
             id,
             ComposerSubmission {
@@ -944,7 +996,7 @@ impl AgentSessionManager {
                 steer: false,
                 reply_to: None,
             },
-        );
+        )
     }
 
     pub async fn interrupt_async(self: &Arc<Self>, id: &AgentSessionId) -> Result<()> {
@@ -1177,46 +1229,17 @@ impl AgentSessionManager {
         self.emit_structural(id, &project_id, None);
     }
 
-    pub fn remove_queued_prompt(&self, id: &AgentSessionId, index: usize) {
-        let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
-        };
-        let project_id = {
-            let mut st = slot.state.write();
-            if index < st.queued_prompts.len() {
-                st.queued_prompts.remove(index);
-            }
-            if st.queued_prompts.is_empty() {
-                st.queue_paused = false;
-            }
-            st.project_id.clone()
-        };
-        slot.bump_revision();
-        self.emit_event(AgentManagerEvent {
-            session_id: id.clone(),
-            project_id,
-            structural_changed: false,
-            content_changed: true,
-            status_notice: None,
-        });
-    }
-
-    /// §5.6：就地编辑排队中的指定消息。
-    pub fn edit_queued_prompt(
-        &self,
+    /// 改一下排队区的状态并通知视图；闭包返回的消息（被放开的队首 / 立即发送的那条）随后发出。
+    fn mutate_queue<R>(
+        self: &Arc<Self>,
         id: &AgentSessionId,
-        index: usize,
-        submission: ComposerSubmission,
-    ) {
-        let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
-        };
-        let project_id = {
+        f: impl FnOnce(&mut AgentThreadState) -> (R, Option<ComposerSubmission>),
+    ) -> Option<(R, SubmissionRoute)> {
+        let slot = self.sessions.read().get(id).cloned()?;
+        let (result, to_send, project_id) = {
             let mut st = slot.state.write();
-            if let Some(target) = st.queued_prompts.get_mut(index) {
-                *target = submission;
-            }
-            st.project_id.clone()
+            let (result, to_send) = f(&mut st);
+            (result, to_send, st.project_id.clone())
         };
         slot.bump_revision();
         self.emit_event(AgentManagerEvent {
@@ -1226,63 +1249,87 @@ impl AgentSessionManager {
             content_changed: true,
             status_notice: None,
         });
+        let route = match to_send {
+            Some(sub) => self.send_submission(id, sub),
+            None => SubmissionRoute::Dropped,
+        };
+        Some((result, route))
     }
 
-    /// §5.6：重排排队列表顺序（拖拽手柄或手柄上 ↑ / ↓）。
-    pub fn reorder_queued_prompt(&self, id: &AgentSessionId, from: usize, to: usize) {
-        let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
-        };
-        let project_id = {
-            let mut st = slot.state.write();
-            let len = st.queued_prompts.len();
-            if from < len && to < len && from != to {
-                let item = st.queued_prompts.remove(from);
-                st.queued_prompts.insert(to, item);
-            }
-            st.project_id.clone()
-        };
-        slot.bump_revision();
-        self.emit_event(AgentManagerEvent {
-            session_id: id.clone(),
-            project_id,
-            structural_changed: false,
-            content_changed: true,
-            status_notice: None,
+    /// 按 id 删除一条排队消息。删的若正是挡住冲刷的那条（编辑中），会话空闲时补发队首。
+    pub fn remove_queued_prompt(self: &Arc<Self>, id: &AgentSessionId, queue_id: u64) {
+        self.mutate_queue(id, |st| {
+            st.take_queued(queue_id);
+            ((), st.drain_after_release())
         });
     }
 
-    /// §5.6：清空该会话全部排队消息并解除暂停态。
-    pub fn clear_queued_prompts(&self, id: &AgentSessionId) {
-        let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
-        };
-        let project_id = {
-            let mut st = slot.state.write();
+    /// 开始编辑一条排队消息：拿编辑租约，编辑期间这条不会被自动发出（orca 的排队编辑口径）。
+    pub fn begin_edit_queued_prompt(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+        queue_id: u64,
+    ) -> QueuedEditStart {
+        self.mutate_queue(id, |st| {
+            let start = match st.hold_queued_for_edit(queue_id) {
+                Some(current) => QueuedEditStart::Held(current),
+                None => QueuedEditStart::Gone,
+            };
+            (start, None)
+        })
+        .map_or(QueuedEditStart::Gone, |(start, _)| start)
+    }
+
+    /// 取消编辑：放开租约；编辑期间有一次冲刷被它挡下、且会话已空闲时，补发队首。
+    pub fn cancel_edit_queued_prompt(self: &Arc<Self>, id: &AgentSessionId, queue_id: u64) {
+        self.mutate_queue(id, |st| ((), st.release_queued_hold(queue_id)));
+    }
+
+    /// 保存编辑：比较后写入（编辑期间这条被发走 / 删掉 / 改过都不写，由视图把编辑内容退回输入框）。
+    /// `expected` 是开始编辑时拿到的内容。
+    pub fn save_edit_queued_prompt(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+        queue_id: u64,
+        expected: &ComposerSubmission,
+        edited: ComposerSubmission,
+    ) -> QueuedEditOutcome {
+        self.mutate_queue(id, |st| st.save_queued_edit(queue_id, expected, edited))
+            .map_or(QueuedEditOutcome::Gone, |(outcome, _)| outcome)
+    }
+
+    /// §5.6：重排排队列表顺序（手柄上 ↑ / ↓）：把这条（按 id）挪到 `to`（越界夹到两端）。
+    pub fn reorder_queued_prompt(self: &Arc<Self>, id: &AgentSessionId, queue_id: u64, to: usize) {
+        self.mutate_queue(id, |st| {
+            if let Some(from) = st.queued_index(queue_id) {
+                let to = to.min(st.queued_prompts.len() - 1);
+                if from != to {
+                    let item = st.queued_prompts.remove(from);
+                    st.queued_prompts.insert(to, item);
+                }
+            }
+            ((), None)
+        });
+    }
+
+    /// §5.6：清空该会话全部排队消息并解除暂停态（编辑租约一并失效）。
+    pub fn clear_queued_prompts(self: &Arc<Self>, id: &AgentSessionId) {
+        self.mutate_queue(id, |st| {
             st.queued_prompts.clear();
             st.queue_paused = false;
-            st.project_id.clone()
-        };
-        slot.bump_revision();
-        self.emit_event(AgentManagerEvent {
-            session_id: id.clone(),
-            project_id,
-            structural_changed: false,
-            content_changed: true,
-            status_notice: None,
+            st.queue_edit_hold = None;
+            st.queue_drain_blocked = false;
+            ((), None)
         });
     }
 
     /// §5.6：立即发送排队中的指定消息（运行中且支持 Steer 时插话发送，空闲时直接发送，否则置顶队首）。
-    pub fn send_queued_now(self: &Arc<Self>, id: &AgentSessionId, index: usize) {
-        let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
-        };
-        let (to_send, project_id) = {
-            let mut st = slot.state.write();
-            if index >= st.queued_prompts.len() {
-                return;
-            }
+    /// 返回实际去向（`Dropped` = 这条已经不在 / 只是被置顶）。
+    pub fn send_queued_now(self: &Arc<Self>, id: &AgentSessionId, queue_id: u64) -> SubmissionRoute {
+        self.mutate_queue(id, |st| {
+            let Some(index) = st.queued_index(queue_id) else {
+                return ((), None);
+            };
             let is_working = st.status == AgentRunStatus::Working;
             let is_busy = matches!(
                 st.status,
@@ -1292,64 +1339,33 @@ impl AgentSessionManager {
             st.queue_paused = false;
 
             if is_working && can_steer {
-                let mut item = st.queued_prompts.remove(index);
+                let mut item = st.take_queued(queue_id).expect("index checked").submission;
                 item.steer = true;
-                (Some(item), st.project_id.clone())
+                ((), Some(item))
             } else if !is_busy {
-                let mut item = st.queued_prompts.remove(index);
+                let mut item = st.take_queued(queue_id).expect("index checked").submission;
                 item.steer = false;
-                (Some(item), st.project_id.clone())
+                ((), Some(item))
             } else {
                 // 不支持 steer 且正在运行：置顶到队首，待本回合结束最先发送
                 let item = st.queued_prompts.remove(index);
                 st.queued_prompts.insert(0, item);
-                (None, st.project_id.clone())
+                ((), None)
             }
-        };
-        slot.bump_revision();
-        self.emit_event(AgentManagerEvent {
-            session_id: id.clone(),
-            project_id,
-            structural_changed: false,
-            content_changed: true,
-            status_notice: None,
-        });
-        if let Some(sub) = to_send {
-            self.send_submission(id, sub);
-        }
+        })
+        .map_or(SubmissionRoute::Dropped, |(_, route)| route)
     }
 
-    /// §5.6：恢复因回合失败而暂停的排队发送；若会话当前空闲则立刻弹出队首发出。
-    pub fn resume_queue(self: &Arc<Self>, id: &AgentSessionId) {
-        let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
-        };
-        let (next_item, project_id) = {
-            let mut st = slot.state.write();
+    /// §5.6：恢复因回合失败而暂停的排队发送；若会话当前空闲则立刻弹出队首发出
+    /// （队首正被编辑时不发，等编辑结束）。返回实际去向。
+    pub fn resume_queue(self: &Arc<Self>, id: &AgentSessionId) -> SubmissionRoute {
+        self.mutate_queue(id, |st| {
             st.queue_paused = false;
-            let is_idle = matches!(
-                st.status,
-                AgentRunStatus::Idle | AgentRunStatus::Detached
-            );
-            let next = if is_idle && !st.queued_prompts.is_empty() {
-                Some(st.queued_prompts.remove(0))
-            } else {
-                None
-            };
-            (next, st.project_id.clone())
-        };
-        slot.bump_revision();
-        self.emit_event(AgentManagerEvent {
-            session_id: id.clone(),
-            project_id,
-            structural_changed: false,
-            content_changed: true,
-            status_notice: None,
-        });
-        if let Some(mut sub) = next_item {
-            sub.steer = false;
-            self.send_submission(id, sub);
-        }
+            let is_idle = matches!(st.status, AgentRunStatus::Idle | AgentRunStatus::Detached);
+            let next = if is_idle { st.take_next_queued() } else { None };
+            ((), next)
+        })
+        .map_or(SubmissionRoute::Dropped, |(_, route)| route)
     }
 
     /// §5.6：保存按会话输入框草稿（内存即时生效 + 写线程落 `agent_drafts`）。
@@ -1584,6 +1600,8 @@ impl AgentSessionManager {
             st.pending_interactions.clear();
             st.queued_prompts.clear();
             st.queue_paused = false;
+            st.queue_edit_hold = None;
+            st.queue_drain_blocked = false;
             st.rate_limit_banner = None;
             st.last_error = None;
             st.status = AgentRunStatus::Detached;
@@ -2056,8 +2074,9 @@ impl AgentSessionManager {
         let (effects, project_id, persist_patch, flush_immediately, next_queued) = {
             let mut st = slot.state.write();
             let effects = reduce_events_batch(&mut st, events);
-            let next_queued = if effects.flush_queue && !st.queue_paused && !st.queued_prompts.is_empty() {
-                Some(st.queued_prompts.remove(0))
+            // 队首正被编辑时不发、也不越过它（屏障），编辑结束再补发
+            let next_queued = if effects.flush_queue {
+                st.take_next_queued()
             } else {
                 None
             };
@@ -2327,11 +2346,31 @@ fn load_local_preview_turns(
                         id: format!("hist-a-{idx}"),
                         markdown: m.content,
                         finished: true,
+                        parent_tool_use_id: None,
                     });
             }
         }
     }
     Some(turns)
+}
+
+/// 带理由的拒绝在协议层带不了话（Codex `decline` / agy reject）时，把理由包成下一条用户消息。
+/// 没写理由（或只有空白）就不发。
+fn decline_reason_follow_up(reply: &InteractionReply) -> Option<ComposerSubmission> {
+    let InteractionReply::Approval {
+        decision: ApprovalDecision::Deny {
+            reason: Some(reason),
+        },
+        ..
+    } = reply
+    else {
+        return None;
+    };
+    let text = reason.trim();
+    (!text.is_empty()).then(|| ComposerSubmission {
+        text: text.to_string(),
+        ..ComposerSubmission::default()
+    })
 }
 
 fn format_approval_decision_summary(

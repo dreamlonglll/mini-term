@@ -366,8 +366,12 @@ use mt_i18n::{
 /// 2357 → 2358：M6 收尾补齐新建会话 Worktree 创建失败报错的国际化文案（`agentSession.worktreeCreateFailed`）。
 ///
 /// 2358 → 2359：「回到此处」后驱动无法从截断点续接上下文时的提示（`agentSession.rewindHereDoneContextReset`）。
+///
+/// 2359 → 2364：B0 功能缺陷修复，照 orca 文案补排队编辑冲突回填（`agentSession.queuedEdit{Changed,Gone}`）
+/// 与草稿缺图提示（`agentSession.{imageNotBroughtBack,pastedImageNotBroughtBack,removeImageToSend,
+/// removeImagesToSend}`），旧的 `agentSession.missingImageAttachment` 由 `imageNotBroughtBack` 取代（+6 −1）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2359;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2364;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
