@@ -15,6 +15,7 @@ use gpui::{
     ParentElement, PathPromptOptions, RenderImage, Resource, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_component::input::Input;
 use mt_ui::theme_bridge::{ThemePackListing, ThemeSlot, resolve_theme_pack};
 
 use crate::i18n::{Locale, t, tr};
@@ -246,88 +247,7 @@ impl SettingsView {
             );
         }
 
-        let chat_font_size = self.store.read(cx).chat_font_size();
-        let chat_width = self.store.read(cx).chat_content_width().to_string();
-        let chat_enter_to_queue = self.store.read(cx).chat_enter_to_queue();
-
-        let mut width_group = choice_group();
-        for (value, label_key) in [
-            ("comfortable", "appearance.chatWidthComfortable"),
-            ("wide", "appearance.chatWidthWide"),
-            ("full", "appearance.chatWidthFull"),
-        ] {
-            let selected = chat_width == value;
-            width_group = width_group.child(
-                ui::choice_button(
-                    SharedString::from(format!("chat-width-{value}")),
-                    t("settings", label_key),
-                    selected,
-                )
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.store
-                        .update(cx, |store, cx| store.set_chat_content_width(value, cx));
-                })),
-            );
-        }
-
-        let font_controls = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                ui::ghost_button("chat-font-dec", "−").on_click(cx.listener(
-                    move |this, _, _window, cx| {
-                        let next = chat_font_size.saturating_sub(1).max(12);
-                        this.store
-                            .update(cx, |store, cx| store.set_chat_font_size(Some(next), cx));
-                    },
-                )),
-            )
-            .child(
-                ui::mono(div())
-                    .min_w(px(44.0))
-                    .flex()
-                    .justify_center()
-                    .text_size(ui::font_px(12.0))
-                    .text_color(ui::text_primary())
-                    .child(format!("{chat_font_size}px")),
-            )
-            .child(
-                ui::ghost_button("chat-font-inc", "+").on_click(cx.listener(
-                    move |this, _, _window, cx| {
-                        let next = (chat_font_size + 1).min(28);
-                        this.store
-                            .update(cx, |store, cx| store.set_chat_font_size(Some(next), cx));
-                    },
-                )),
-            )
-            .when(chat_font_size != 13, |el| {
-                el.child(
-                    ui::ghost_button("chat-font-reset", t("settings", "appearance.chatFontReset"))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.store
-                                .update(cx, |store, cx| store.set_chat_font_size(None, cx));
-                        })),
-                )
-            });
-
-        let mut send_mode_group = choice_group();
-        for (enter_queues, id, label_key) in [
-            (true, "chat-send-queue", "appearance.chatEnterQueue"),
-            (false, "chat-send-steer", "appearance.chatEnterSteer"),
-        ] {
-            let selected = chat_enter_to_queue == enter_queues;
-            send_mode_group = send_mode_group.child(
-                ui::choice_button(id, t("settings", label_key), selected).on_click(cx.listener(
-                    move |this, _, _window, cx| {
-                        this.store.update(cx, |store, cx| {
-                            store.set_chat_enter_to_queue(enter_queues, cx)
-                        });
-                    },
-                )),
-            );
-        }
-
+        let chat_section = self.render_chat_appearance(cx);
         page_root()
             .child(section("appearance.language").child(ui::setting_row(
                 t("settings", "appearance.languageLabel"),
@@ -352,29 +272,254 @@ impl SettingsView {
                         cx,
                     )),
             )
-            .child(
-                section("appearance.chatSection")
-                    .child(ui::setting_row(
-                        t("settings", "appearance.chatFontSize"),
-                        Some(ui::desc_text(t("settings", "appearance.chatFontSizeDesc")).into_any_element()),
-                        false,
-                        font_controls,
-                    ))
-                    .child(ui::setting_row(
-                        t("settings", "appearance.chatWidth"),
-                        None,
-                        false,
-                        width_group,
-                    ))
-                    .child(ui::setting_row(
-                        t("settings", "appearance.chatRunningEnter"),
-                        Some(ui::desc_text(t("settings", "appearance.chatRunningEnterDesc")).into_any_element()),
-                        false,
-                        send_mode_group,
-                    )),
-            )
+            .child(chat_section)
             .child(self.render_theme_packs(window, cx))
             .into_any_element()
+    }
+
+    /// 「AI 聊天界面」段（orca `AppearanceChatSection` + 聊天行为两项）：对比度、字体（带预览）、
+    /// 文字大小、代码文字大小、行高、宽度、重置聊天外观，再接发送时滚到最新 / 返回时标记新消息 /
+    /// 运行中按 Enter。与 ⚙ 菜单、Ctrl+= / Ctrl+- / Ctrl+0 读写同一份配置，实时双向同步。
+    fn render_chat_appearance(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        use mt_app_core::agent_session::{
+            CHAT_CODE_FONT_SIZE_MAX, CHAT_CODE_FONT_SIZE_MIN, CHAT_CONTRAST_MAX, CHAT_CONTRAST_MIN,
+            CHAT_FONT_SIZE_DEFAULT, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN, CHAT_LINE_HEIGHT_MAX,
+            CHAT_LINE_HEIGHT_MIN, CHAT_LINE_HEIGHT_STEP, ChatTypeScale,
+        };
+        let (font_size, code_size, line_height, contrast, width, enter_to_queue, scroll_on_send, mark_new, family) = {
+            let store = self.store.read(cx);
+            (
+                store.chat_font_size(),
+                store.chat_code_font_size(),
+                store.chat_line_height(),
+                store.chat_contrast(),
+                store.chat_content_width().to_string(),
+                store.chat_enter_to_queue(),
+                store.chat_scroll_to_latest_on_send(),
+                store.chat_mark_new_messages(),
+                store.chat_font_family().and_then(ui::first_font_family),
+            )
+        };
+
+        let mut width_group = choice_group();
+        for (value, label_key) in [
+            ("comfortable", "appearance.chatWidthComfortable"),
+            ("wide", "appearance.chatWidthWide"),
+            ("full", "appearance.chatWidthFull"),
+        ] {
+            width_group = width_group.child(
+                ui::choice_button(
+                    SharedString::from(format!("chat-width-{value}")),
+                    t("settings", label_key),
+                    width == value,
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.store
+                        .update(cx, |store, cx| store.set_chat_content_width(value, cx));
+                })),
+            );
+        }
+
+        let mut send_mode_group = choice_group();
+        for (enter_queues, id, label_key) in [
+            (true, "chat-send-queue", "appearance.chatEnterQueue"),
+            (false, "chat-send-steer", "appearance.chatEnterSteer"),
+        ] {
+            send_mode_group = send_mode_group.child(
+                ui::choice_button(id, t("settings", label_key), enter_to_queue == enter_queues)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.set_chat_enter_to_queue(enter_queues, cx)
+                        });
+                    })),
+            );
+        }
+
+        let font_size_desc = tr!(
+            "settings",
+            "appearance.chatFontSizeDesc",
+            increase = crate::hotkeys::hotkey_label("zoomIn"),
+            decrease = crate::hotkeys::hotkey_label("zoomOut"),
+        );
+        let font_stepper = chat_stepper(
+            "chat-font",
+            format!("{font_size}px"),
+            font_size > CHAT_FONT_SIZE_MIN,
+            font_size < CHAT_FONT_SIZE_MAX,
+            move |this, cx| {
+                let next = (font_size - 1).max(CHAT_FONT_SIZE_MIN);
+                this.store.update(cx, |s, cx| {
+                    s.set_chat_font_size((next != CHAT_FONT_SIZE_DEFAULT).then_some(next), cx)
+                });
+            },
+            move |this, cx| {
+                let next = (font_size + 1).min(CHAT_FONT_SIZE_MAX);
+                this.store.update(cx, |s, cx| {
+                    s.set_chat_font_size((next != CHAT_FONT_SIZE_DEFAULT).then_some(next), cx)
+                });
+            },
+            cx,
+        );
+        let code_stepper = chat_stepper(
+            "chat-code-font",
+            format!("{code_size}px"),
+            code_size > CHAT_CODE_FONT_SIZE_MIN,
+            code_size < CHAT_CODE_FONT_SIZE_MAX,
+            move |this, cx| {
+                this.store
+                    .update(cx, |s, cx| s.set_chat_code_font_size(Some(code_size - 1), cx));
+            },
+            move |this, cx| {
+                this.store
+                    .update(cx, |s, cx| s.set_chat_code_font_size(Some(code_size + 1), cx));
+            },
+            cx,
+        );
+        let step = f64::from(CHAT_LINE_HEIGHT_STEP);
+        let line_stepper = chat_stepper(
+            "chat-line-height",
+            format!("{line_height:.1}"),
+            line_height > f64::from(CHAT_LINE_HEIGHT_MIN) + 1e-6,
+            line_height < f64::from(CHAT_LINE_HEIGHT_MAX) - 1e-6,
+            move |this, cx| {
+                this.store
+                    .update(cx, |s, cx| s.set_chat_line_height(Some(line_height - step), cx));
+            },
+            move |this, cx| {
+                this.store
+                    .update(cx, |s, cx| s.set_chat_line_height(Some(line_height + step), cx));
+            },
+            cx,
+        );
+        let contrast_control = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(ui::desc_text(t("settings", "appearance.chatSofter")))
+            .child(chat_stepper(
+                "chat-contrast",
+                contrast.to_string(),
+                contrast > CHAT_CONTRAST_MIN,
+                contrast < CHAT_CONTRAST_MAX,
+                move |this, cx| {
+                    let next = contrast.saturating_sub(CHAT_CONTRAST_STEP).max(CHAT_CONTRAST_MIN);
+                    this.store.update(cx, |s, cx| s.set_chat_contrast(Some(next), cx));
+                },
+                move |this, cx| {
+                    let next = (contrast + CHAT_CONTRAST_STEP).min(CHAT_CONTRAST_MAX);
+                    this.store.update(cx, |s, cx| s.set_chat_contrast(Some(next), cx));
+                },
+                cx,
+            ))
+            .child(ui::desc_text(t("settings", "appearance.chatSharper")));
+
+        // 字体预览（orca `ChatFontFamilySetting` 底下那段）：聊天字体 + 正文字号 + 散文行高
+        let scale = ChatTypeScale::resolve(font_size, code_size, line_height as f32);
+        let preview = div()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(ui::border_default())
+            .text_size(px(scale.body_px))
+            .line_height(px(scale.prose_line_height_px))
+            .text_color(ui::text_primary())
+            .when_some(family, |el, family| el.font_family(family))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(4.0))
+                    .child(t("settings", "appearance.chatFontPreview"))
+                    .child(
+                        ui::mono(div())
+                            .text_size(px(scale.code_px))
+                            .child("fontFamily"),
+                    ),
+            )
+            .child(t("settings", "appearance.chatFontPreviewLineSpacing"));
+
+        section("appearance.chatSection")
+            .child(ui::setting_row(
+                t("settings", "appearance.chatContrast"),
+                Some(ui::desc_text(t("settings", "appearance.chatContrastDesc")).into_any_element()),
+                false,
+                contrast_control,
+            ))
+            .child(ui::setting_row(
+                t("settings", "appearance.chatFontFamily"),
+                Some(ui::desc_text(t("settings", "appearance.chatFontFamilyDesc")).into_any_element()),
+                false,
+                div().w(px(220.0)).child(Input::new(&self.txt_chat_font)),
+            ))
+            .child(preview)
+            .child(ui::setting_row(
+                t("settings", "appearance.chatFontSize"),
+                Some(ui::desc_text(font_size_desc).into_any_element()),
+                false,
+                font_stepper,
+            ))
+            .child(ui::setting_row(
+                t("settings", "appearance.chatCodeFontSize"),
+                Some(ui::desc_text(t("settings", "appearance.chatCodeFontSizeDesc")).into_any_element()),
+                false,
+                code_stepper,
+            ))
+            .child(ui::setting_row(
+                t("settings", "appearance.chatLineHeight"),
+                Some(ui::desc_text(t("settings", "appearance.chatLineHeightDesc")).into_any_element()),
+                false,
+                line_stepper,
+            ))
+            .child(ui::setting_row(
+                t("settings", "appearance.chatWidth"),
+                Some(ui::desc_text(t("settings", "appearance.chatWidthDesc")).into_any_element()),
+                false,
+                width_group,
+            ))
+            .child(ui::setting_row(
+                t("settings", "appearance.chatResetAppearance"),
+                Some(ui::desc_text(t("settings", "appearance.chatResetDesc")).into_any_element()),
+                false,
+                ui::ghost_button("chat-appearance-reset", t("settings", "appearance.chatFontReset"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.store.update(cx, |store, cx| store.reset_chat_appearance(cx));
+                        this.txt_chat_font
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    })),
+            ))
+            .child(toggle_row(
+                "chat-scroll-to-latest-on-send",
+                "appearance.chatScrollToLatestOnSend",
+                "appearance.chatScrollToLatestOnSendDesc",
+                scroll_on_send,
+                false,
+                |this, next, _window, cx| {
+                    this.store.update(cx, |store, cx| {
+                        store.set_chat_scroll_to_latest_on_send(next, cx)
+                    });
+                },
+                cx,
+            ))
+            .child(toggle_row(
+                "chat-mark-new-messages",
+                "appearance.chatMarkNewMessages",
+                "appearance.chatMarkNewMessagesDesc",
+                mark_new,
+                false,
+                |this, next, _window, cx| {
+                    this.store
+                        .update(cx, |store, cx| store.set_chat_mark_new_messages(next, cx));
+                },
+                cx,
+            ))
+            .child(ui::setting_row(
+                t("settings", "appearance.chatRunningEnter"),
+                Some(ui::desc_text(t("settings", "appearance.chatRunningEnterDesc")).into_any_element()),
+                false,
+                send_mode_group,
+            ))
     }
 
     /// 语言切换段控件。逐条对照 `src/components/LanguageToggle.tsx`:
@@ -997,6 +1142,46 @@ impl SettingsView {
             )
             .into_any_element()
     }
+}
+
+
+/// 对比度步进器一格（orca 是 1 步长的滑块；这里用步进器，5 一格）。
+const CHAT_CONTRAST_STEP: u32 = 5;
+
+/// 「− 值 +」步进器：到边界的那一侧按钮置灰且不挂点击。
+#[allow(clippy::too_many_arguments)]
+fn chat_stepper(
+    id: &'static str,
+    value_text: String,
+    can_dec: bool,
+    can_inc: bool,
+    on_dec: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+    on_inc: impl Fn(&mut SettingsView, &mut Context<SettingsView>) + 'static,
+    cx: &mut Context<SettingsView>,
+) -> gpui::Div {
+    let button = |suffix: &str, label: &'static str, enabled: bool| {
+        ui::ghost_button(SharedString::from(format!("{id}-{suffix}")), label)
+            .when(!enabled, |el| el.opacity(0.4).cursor_default())
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(button("dec", "−", can_dec).when(can_dec, |el| {
+            el.on_click(cx.listener(move |this, _, _window, cx| on_dec(this, cx)))
+        }))
+        .child(
+            ui::mono(div())
+                .min_w(px(44.0))
+                .flex()
+                .justify_center()
+                .text_size(ui::font_px(12.0))
+                .text_color(ui::text_primary())
+                .child(value_text),
+        )
+        .child(button("inc", "+", can_inc).when(can_inc, |el| {
+            el.on_click(cx.listener(move |this, _, _window, cx| on_inc(this, cx)))
+        }))
 }
 
 #[cfg(test)]

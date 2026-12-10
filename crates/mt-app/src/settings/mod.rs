@@ -333,6 +333,8 @@ enum TextField {
     UiFontFamily,
     TerminalFontFamily,
     TerminalCjkFontFamily,
+    /// 聊天字体(外观页「AI 聊天界面」段;空串 = 跟随界面字体)。
+    ChatFontFamily,
     /// 扩展下载地址模板(扩展页)。不合规的不落盘,页上就地标红。
     ExtensionsDownloadUrl,
 }
@@ -481,6 +483,7 @@ pub struct SettingsView {
     txt_ui_font: Entity<InputState>,
     txt_terminal_font: Entity<InputState>,
     txt_terminal_cjk_font: Entity<InputState>,
+    pub(super) txt_chat_font: Entity<InputState>,
 
     // ── appearance 页:外置皮肤 ──
     theme_cards: Vec<ThemeCard>,
@@ -789,6 +792,11 @@ impl SettingsView {
                 .placeholder(TERMINAL_CJK_FONT_PLACEHOLDER)
                 .default_value(config.terminal_cjk_font_family.clone().unwrap_or_default())
         });
+        let txt_chat_font = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("settings", "appearance.chatFontFamilyDefault"))
+                .default_value(config.chat_font_family.clone().unwrap_or_default())
+        });
         let txt_extensions_url = cx.new(|cx| {
             InputState::new(window, cx)
                 // placeholder 就是默认地址本身(留空 = 用它)
@@ -836,6 +844,7 @@ impl SettingsView {
             txt_ui_font,
             txt_terminal_font,
             txt_terminal_cjk_font,
+            txt_chat_font,
             theme_cards: Vec::new(),
             theme_thumbs: HashSet::new(),
             theme_error: None,
@@ -958,7 +967,7 @@ impl SettingsView {
     }
 
     /// 文本草稿行,同 [`Self::number_inputs`]。
-    fn text_inputs(&self) -> [(Entity<InputState>, TextField); 5] {
+    fn text_inputs(&self) -> [(Entity<InputState>, TextField); 6] {
         [
             (self.txt_remote_paste_dir.clone(), TextField::RemotePasteDir),
             (self.txt_ui_font.clone(), TextField::UiFontFamily),
@@ -970,6 +979,7 @@ impl SettingsView {
                 self.txt_terminal_cjk_font.clone(),
                 TextField::TerminalCjkFontFamily,
             ),
+            (self.txt_chat_font.clone(), TextField::ChatFontFamily),
             (
                 self.txt_extensions_url.clone(),
                 TextField::ExtensionsDownloadUrl,
@@ -1092,6 +1102,11 @@ impl SettingsView {
                 let next = Some(draft.clone()).filter(|s| !s.trim().is_empty());
                 self.store
                     .update(cx, |store, cx| store.set_terminal_cjk_font_family(next, cx));
+            }
+            TextField::ChatFontFamily => {
+                let next = Some(draft.clone()).filter(|s| !s.trim().is_empty());
+                self.store
+                    .update(cx, |store, cx| store.set_chat_font_family(next, cx));
             }
             // 空串 = 默认地址;不合规的不落盘,输入框留着原文、页上标红(见扩展页)
             TextField::ExtensionsDownloadUrl => {

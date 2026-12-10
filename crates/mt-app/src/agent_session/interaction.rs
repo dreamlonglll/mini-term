@@ -81,12 +81,16 @@ impl InteractionCardState {
         }
     }
 
-    /// 当首条待处理交互发生切换时重置卡片瞬态，并决定是否让位于正在编辑的主输入框草稿。
+    /// 当首条待处理交互发生切换时重置卡片瞬态，并按 orca `use-native-chat-prompt-card-focus` 决定焦点：
+    /// - `take_focus`：焦点此刻在本面板里（或无人持有）、且不在查找条 / 排队编辑里 → 卡片接焦点；
+    /// - `mid_draft`：被顶替的输入框正获焦且草稿非空 → 焦点落在卡片容器而不是默认按钮
+    ///   （`yielded_to_draft`，Enter 不会误批准），草稿留在输入框实体里不丢。
     pub fn sync_for_pending(
         &mut self,
         first: Option<&PendingInteraction>,
         driver: AgentDriverKind,
-        composer_has_focus_or_draft: bool,
+        take_focus: bool,
+        mid_draft: bool,
         window: &mut Window,
         cx: &mut Context<AgentSessionView>,
     ) {
@@ -102,7 +106,7 @@ impl InteractionCardState {
         self.question_step = 0;
         self.question_focus_row = 0;
         self.auto_advance_task = None;
-        self.yielded_to_draft = composer_has_focus_or_draft;
+        self.yielded_to_draft = mid_draft;
 
         let agent_name = driver.label();
         self.reason_input.update(cx, |inp, cx| {
@@ -117,8 +121,8 @@ impl InteractionCardState {
             inp.set_value(String::new(), window, cx);
         });
 
-        // 未与草稿冲突时默认把键盘焦点交给新交互卡（首项主按钮默认获焦带 ↵）
-        if first.is_some() && !self.yielded_to_draft {
+        // 卡片顶替了输入框：焦点在面板里就交给卡片（未让位时首项主按钮默认获焦带 ↵）
+        if first.is_some() && take_focus {
             self.card_focus.focus(window, cx);
         }
     }
@@ -135,10 +139,13 @@ pub(super) fn split_recommended_label(raw: &str) -> (&str, bool) {
 }
 
 /// 渲染第一条待用户处理的交互卡（支持折叠 strip、审批卡、计划审批卡与分步提问卡）。
+/// `scroll_body`：dock 分级收缩到「交互卡内滚」档（orca `data-dock-fit~=card`）时卡片可压矮、内部滚动。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_pending_interaction(
     view: &AgentSessionView,
     pending: &[PendingInteraction],
     drafts: &HashMap<String, HashMap<String, String>>,
+    scroll_body: bool,
     tokens: ChatTokens,
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
@@ -299,18 +306,24 @@ pub(super) fn render_pending_interaction(
 
     Some(
         div()
-            .flex_none()
+            .when(!scroll_body, |el| el.flex_none())
+            .when(scroll_body, |el| el.flex_shrink(1.0).min_h(px(0.0)))
             .w_full()
             .flex()
             .justify_center()
             .px(px(24.0))
             .pb(px(8.0))
             .child(
-                apply_max_w(div().w_full()).child(
+                apply_max_w(div().w_full())
+                    .when(scroll_body, |el| el.min_h(px(0.0)).flex().flex_col())
+                    .child(
                     div()
                         .id("agent-interaction-card-root")
                         .track_focus(&card_focus)
                         .w_full()
+                        .when(scroll_body, |el| {
+                            el.flex_shrink(1.0).min_h(px(0.0)).overflow_y_scroll()
+                        })
                         .rounded(px(12.0))
                         .bg(tokens.card_bg)
                         .border_1()
@@ -1567,7 +1580,7 @@ fn primary_action_btn(
         .text_color(if disabled {
             tokens.text_subtle
         } else {
-            gpui::white()
+            tokens.primary_fg
         })
         .flex()
         .items_center()

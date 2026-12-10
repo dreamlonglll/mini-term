@@ -3,14 +3,16 @@
 //! 组件树：
 //! ```text
 //! AgentSessionView
-//!  ├─ Header (36px: Agent 标识 / 标题 / Worktree 分支 / 用量 / 外观设置 ⚙)
+//!  ├─ Timeline (ChatScroller 虚拟列表 + 居中对话流 + 增量冻结 Markdown + 聚合 WorkLog + 右侧导航 rail
+//!  │            + 「回到最新」32px 圆钮；最小高度 clamp(20, 40%, 65) 个 spacing 单位)
+//!  ├─ Dock (分级收缩：任务清单 / diff / 交互卡 / 引用条 / 排队卡 / 输入框；有待处理交互时卡片顶替输入框)
+//!  ├─ Header (24px 透明叠加条，只有右侧图标钮：在终端打开 / ⚙ 聊天设置下拉菜单)
 //!  ├─ ChatFindBar (可选 Ctrl+F 会话内查找条)
-//!  ├─ Timeline (MessageScroller + 居中对话流 + 增量冻结 Markdown + 聚合 WorkLog + 右侧导航 rail)
-//!  ├─ PlanDock (可选粘性任务清单卡片)
-//!  ├─ PendingInteraction (粘性审批 / 计划审批 / 分步提问卡片)
-//!  ├─ Composer (排队条 / 附件缩略图 / @·/ 补全浮层 / 行内 pill Textarea / 模型·effort·权限·上下文环·发送停止)
-//!  └─ Overlays (Rewind 确认浮层 / 拖拽遮罩 / 图片大图预览 / 右键菜单)
+//!  └─ Overlays (Rewind 确认浮层 / 拖拽遮罩 / 图片大图预览 / pane 右键菜单)
 //! ```
+//!
+//! 骨架、字号阶梯、配色混比、贴底跟随与键位路由对标 orca native chat（B1，纯逻辑在
+//! `mt_app_core::agent_session::chat_layout`）。
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -22,22 +24,20 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels,
-    Point, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Point, Render, SharedString, StatefulInteractiveElement, Styled,
     StyledImage as _, Subscription, Task, Window, actions, canvas, div, img,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::Sizable as _;
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::diff::DiffState;
 use gpui_component::input::{
     InlineToken, InlineTokenClickEvent, Input, InputContent, InputEvent, InputState, TextareaState,
 };
-use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_component::shimmer::ShimmerText;
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
     AgentThreadState, ApprovalDecision,
-    BuiltinSlashCommand, CHAT_FONT_SIZE_DEFAULT, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN,
-    ChatContentWidth, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
+    BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
     ComposerTriggerKind, DraftInlineToken, InlinePillKind, InteractionReply, KeyedRow,
     LARGE_PASTE_THRESHOLD_BYTES, MessageAttachment, NoticeAction, PendingInteraction,
     PermissionMode, PlanStep, PlanStepStatus, QueuedEditOutcome, ReplyQuote, RowDiff,
@@ -49,8 +49,16 @@ use mt_app_core::agent_session::{
     search_skill_items, search_slash_menu_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
 };
+use mt_app_core::agent_session::chat_layout::{
+    DockFitApplies, DockFitMeasure, DockFitState, JUMP_BUTTON_BOTTOM_UNITS,
+    JUMP_BUTTON_HIDDEN_SHIFT_PX, JUMP_BUTTON_SIZE_PX, JUMP_BUTTON_TRANSITION_MS,
+    PANE_HEADER_BUTTON_WIDTH_PX, PANE_HEADER_HEIGHT_PX, PANE_HEADER_ICON_PX, ReaderScroll,
+    RootKey, RootKeyRoute, TRANSCRIPT_BOTTOM_UNITS, TRANSCRIPT_TOP_UNITS, WIDE_VIEWPORT_PX,
+    chat_font_size_action_enabled, chat_font_size_for_action, empty_state_compact, rail_fits,
+    reader_scroll_for_key, root_key_route, timeline_floor_px, transcript_inset_x_px,
+};
+use mt_app_core::agent_session::session_context_for_copy;
 use mt_service::agent_session::{AgentSessionManager, QueuedEditStart, SubmissionRoute};
-use mt_ui::icons::{AiVendor, BrandIcon, StatusDot, StatusKind};
 use mt_ui::tooltip::TooltipExt as _;
 
 use crate::clipboard::{self, ClipboardImage};
@@ -59,7 +67,6 @@ use crate::notify::ToastKind;
 use crate::prompt::Confirm;
 use crate::store::{AppStore, StoreEvent};
 use crate::toast;
-use crate::tree::StatusLight;
 use crate::ui;
 
 mod code_block;
@@ -69,6 +76,7 @@ mod diff_view;
 mod icons;
 mod interaction;
 mod new_dialog;
+mod scroller;
 mod theme;
 mod timeline;
 
@@ -95,10 +103,12 @@ impl EventEmitter<AgentViewEvent> for AgentSessionView {}
 use code_block::SessionCodeFeedback;
 use diff_view::DiffStateCache;
 use icons::{
-    ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN,
-    ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_PLAN, ICON_REPLY, ICON_REWIND, ICON_SEARCH,
-    ICON_SETTINGS, ICON_TERMINAL, icon,
+    ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN,
+    ICON_CHEVRON_RIGHT, ICON_CLIPBOARD, ICON_CLOSE, ICON_COPY, ICON_MESSAGE_SQUARE, ICON_MINUS,
+    ICON_PLAN, ICON_PLUS, ICON_REPLY, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS,
+    ICON_TERMINAL, icon,
 };
+use scroller::ChatScrollerState;
 use interaction::{InteractionCardState, question_auto_advance_delay};
 use theme::{ChatTokens, ChatTypography};
 use timeline::{
@@ -117,6 +127,16 @@ struct RewindHereDialog {
     turn_seq: u64,
     has_checkpoint: bool,
     restore_files: bool,
+}
+
+/// dock 分级收缩一帧的测量（canvas 探针在 prepaint 时写入，同帧末尾的观察探针读）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DockProbe {
+    pane_height: f32,
+    dock_top: f32,
+    dock_bottom: f32,
+    /// dock 内容末尾探针的 y（内容按当前档排出来的自然底边）。
+    content_bottom: f32,
 }
 
 /// 流式 delta 期间的渲染节流窗口（约 30Hz，避免每个 token 都触发整页重排）。
@@ -194,7 +214,10 @@ pub struct AgentSessionView {
     focus_handle: FocusHandle,
     pub(super) composer_input: Entity<TextareaState>,
     pub(super) attachments: Vec<MessageAttachment>,
-    scroller_state: Entity<MessageScrollerState>,
+    scroller_state: Entity<ChatScrollerState>,
+    /// 时间线视口自己的焦点：点空白处落在这里，PageUp / PageDown / Home / End / ↑↓ / 空格按它滚
+    /// （orca `native-chat-reader-scroll-input`），可打印键转进输入框。
+    timeline_focus: FocusHandle,
     cached_rows: Rc<Vec<TimelineRow>>,
     last_seen_revision: u64,
     dirty_while_hidden: bool,
@@ -218,8 +241,18 @@ pub struct AgentSessionView {
     copied_msg_id: Option<String>,
     copy_reset_task: Option<Task<()>>,
     reply_quote: Option<ReplyQuote>,
-    appearance_menu_open: bool,
+    /// ⚙ 按钮上一帧的窗口坐标（下拉菜单按它右对齐，orca `align="end"`）。
+    settings_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) queued_collapsed: bool,
+    /// dock 分级收缩折起了排队列表（不改用户自己的折叠态，回到放得下时自动展开）。
+    pub(super) queue_folded_by_fit: bool,
+    /// dock 分级收缩状态机与本帧测量（见 [`Self::observe_dock_fit`]）。
+    dock_fit: DockFitState,
+    dock_probe: Rc<Cell<DockProbe>>,
+    /// 上一帧有没有显示交互卡（卡片离开时把焦点还给输入框，orca `use-native-chat-composer-reveal-focus`）。
+    card_was_shown: bool,
+    /// 离开页签时是否正贴底阅读（回来时只在那种情况下滚到「新消息」分隔线）。
+    left_while_following: bool,
     /// 正在编辑的排队消息：稳定 id + 开始编辑时它的内容（保存时比较后写入）。编辑期间
     /// 管理器给这条挂着编辑租约，它不会被自动发出。
     pub(super) editing_queued: Option<(u64, ComposerSubmission)>,
@@ -337,7 +370,7 @@ impl AgentSessionView {
             })
             .unwrap_or_default();
         let row_count = initial_rows.len();
-        let scroller_state = cx.new(|cx| MessageScrollerState::new(row_count, cx));
+        let scroller_state = cx.new(|cx| ChatScrollerState::new(row_count, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
@@ -360,6 +393,8 @@ impl AgentSessionView {
                 _ => {}
             }
         }));
+        // 跟随态 / 「回到最新」显隐变了才会通知（见 `ChatScrollerState::on_scrolled`）
+        subs.push(cx.observe(&scroller_state, |_, _, cx| cx.notify()));
         subs.push(cx.observe(&code_feedback, |this, _, cx| {
             this.scroller_state.update(cx, |scroller, cx| {
                 if scroller.item_count() > 0 {
@@ -444,6 +479,7 @@ impl AgentSessionView {
             composer_input,
             attachments: initial_attachments,
             scroller_state,
+            timeline_focus: cx.focus_handle(),
             cached_rows: Rc::new(initial_rows),
             last_seen_revision: initial_revision,
             dirty_while_hidden: false,
@@ -466,8 +502,13 @@ impl AgentSessionView {
             copied_msg_id: None,
             copy_reset_task: None,
             reply_quote: initial_reply_quote,
-            appearance_menu_open: false,
+            settings_btn_bounds: Rc::new(Cell::new(Bounds::default())),
             queued_collapsed: false,
+            queue_folded_by_fit: false,
+            dock_fit: DockFitState::default(),
+            dock_probe: Rc::new(Cell::new(DockProbe::default())),
+            card_was_shown: false,
+            left_while_following: true,
             editing_queued: None,
             saved_draft_before_queue_edit: None,
             model_popover_open: false,
@@ -555,6 +596,7 @@ impl AgentSessionView {
                         )
                     })
                     .map(|r| r.row_key().to_string());
+                self.left_while_following = self.scroller_state.read(cx).is_following_tail();
             }
             self.dirty_while_hidden = true;
             self.throttle_task = None;
@@ -570,18 +612,24 @@ impl AgentSessionView {
         }
     }
 
-    /// 切到本页签时刷新行、若有离开期间到达的新消息则展示并滚到 NEW 分隔线（§5.1），并把焦点交到 Composer。
+    /// 切到本页签时刷新行；离开期间有新消息且开着「返回聊天时标记新消息」时画 NEW 分隔线，
+    /// 离开时正贴底阅读才滚到它（orca `markNewMessages` 口径，§5.1），并把焦点交到 Composer。
     pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rev = self.manager.session_revision(&self.id);
         if self.dirty_while_hidden || rev != self.last_seen_revision {
-            if let Some(prev_key) = self.last_seen_tail_key_when_left.take() {
+            let mark_new = self.store.read(cx).chat_mark_new_messages();
+            if let Some(prev_key) = self.last_seen_tail_key_when_left.take()
+                && mark_new
+            {
                 self.new_divider_after_key = Some(prev_key);
             }
             self.refresh_rows_now(cx);
-            if let Some(divider_ix) = self
+            let divider_ix = self
                 .cached_rows
                 .iter()
-                .position(|r| matches!(r, TimelineRow::NewDivider { .. }))
+                .position(|r| matches!(r, TimelineRow::NewDivider { .. }));
+            if let Some(divider_ix) = divider_ix
+                && self.left_while_following
             {
                 self.scroller_state.update(cx, |sc, cx| {
                     sc.scroll_to_item(divider_ix, cx);
@@ -605,6 +653,7 @@ impl AgentSessionView {
 
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.contains_focused(window, cx)
+            || self.timeline_focus.is_focused(window)
             || self
                 .composer_input
                 .read(cx)
@@ -1561,8 +1610,13 @@ impl AgentSessionView {
                     }
                     return;
                 }
+                // 顶替了写到一半的草稿：卡片拿着焦点但默认按钮不响应 Enter，
+                // 其它键（方向键 / Tab / 打字）照常进卡片并解除让位（orca mid-draft 口径）
                 if self.interaction_card.yielded_to_draft {
-                    return;
+                    if ks.key.as_str() == "enter" {
+                        return;
+                    }
+                    self.interaction_card.yielded_to_draft = false;
                 }
                 match ks.key.as_str() {
                     "left" => {
@@ -1649,8 +1703,13 @@ impl AgentSessionView {
                     }
                     return;
                 }
+                // 顶替了写到一半的草稿：卡片拿着焦点但默认按钮不响应 Enter，
+                // 其它键（方向键 / Tab / 打字）照常进卡片并解除让位（orca mid-draft 口径）
                 if self.interaction_card.yielded_to_draft {
-                    return;
+                    if ks.key.as_str() == "enter" {
+                        return;
+                    }
+                    self.interaction_card.yielded_to_draft = false;
                 }
                 match ks.key.as_str() {
                     "left" | "right" | "tab" => {
@@ -1732,8 +1791,13 @@ impl AgentSessionView {
                     }
                     return;
                 }
+                // 顶替了写到一半的草稿：卡片拿着焦点但默认按钮不响应 Enter，
+                // 其它键（方向键 / Tab / 打字）照常进卡片并解除让位（orca mid-draft 口径）
                 if self.interaction_card.yielded_to_draft {
-                    return;
+                    if ks.key.as_str() == "enter" {
+                        return;
+                    }
+                    self.interaction_card.yielded_to_draft = false;
                 }
                 let row_count = q.options.len() + 1; // 选项瓦片 + 自由输入栏
                 match ks.key.as_str() {
@@ -1860,7 +1924,6 @@ impl AgentSessionView {
         let any = self.model_popover_open
             || self.mode_popover_open
             || self.more_controls_open
-            || self.appearance_menu_open
             || self.context_popover_open
             || self.pasted_preview.is_some()
             || self.image_preview.is_some()
@@ -1868,7 +1931,6 @@ impl AgentSessionView {
         self.model_popover_open = false;
         self.mode_popover_open = false;
         self.more_controls_open = false;
-        self.appearance_menu_open = false;
         self.context_popover_open = false;
         self.context_hover_task = None;
         self.pasted_preview = None;
@@ -2113,7 +2175,8 @@ impl AgentSessionView {
     /// 自己发出去、马上出现在时间线末尾的消息：滚到最新并恢复跟随（orca 默认行为，
     /// 用户此前往上翻过也一样）。进了排队的不滚——它还没进时间线。
     pub(super) fn follow_own_send(&mut self, route: SubmissionRoute, cx: &mut Context<Self>) {
-        if route.lands_in_timeline() {
+        // 设置「发送时滚动到最新消息」关掉时保持原位（orca `nativeChatScrollToLatestOnSend`）
+        if route.lands_in_timeline() && self.store.read(cx).chat_scroll_to_latest_on_send() {
             self.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
             cx.notify();
         }
@@ -2799,7 +2862,12 @@ impl AgentSessionView {
         }
     }
 
-    /// 焦点停在时间线区域（不在 `Textarea` 内）按 Ctrl/Cmd+V 时，同样支持直接贴入剪贴板图片/长文本并聚焦输入框。
+    /// 面板根节点的按键（冒泡到这里的都是焦点在本面板里的键）：
+    /// 1. Ctrl/Cmd+F 查找、查找条里的 Enter / Esc、Esc 收浮层；
+    /// 2. 聊天字号快捷键（命中 `zoomIn / zoomOut / zoomReset` 此刻的键位，orca `use-native-chat-font-size`）；
+    /// 3. 焦点在时间线 / 根节点（不在任何输入框）时：阅读滚动键（R5#28）与打字转入输入框（R5#27）；
+    /// 4. Ctrl/Cmd+V：剪贴板里的图片 / 文件 / 长文本转附件（面板内任何焦点）；焦点不在输入框时
+    ///    纯文本直接贴进输入框（orca 先换焦点再原生粘贴，gpui 里换焦点改不了这次按键的派发去向）。
     fn handle_root_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2848,6 +2916,13 @@ impl AgentSessionView {
                 return;
             }
         }
+        if let Some(action) = chat_font_size_shortcut(ks) {
+            self.apply_chat_font_size_action(action, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl/Cmd+V：剪贴板里的图片 / 文件 / 长文本转附件（焦点在面板里任何位置都认，
+        // 消费掉这次按键，输入框自己的 `Paste` 不再重复贴）
         let is_paste = ks.key.eq_ignore_ascii_case("v")
             && ((cfg!(target_os = "macos") && ks.modifiers.platform)
                 || (!cfg!(target_os = "macos") && ks.modifiers.control))
@@ -2856,7 +2931,138 @@ impl AgentSessionView {
         if is_paste && self.try_paste_clipboard_attachment(window, cx) {
             self.focus_composer(window, cx);
             cx.stop_propagation();
+            return;
         }
+
+        // 以下只在焦点停在时间线 / 根节点上（没有任何输入框持有按键）时生效
+        let transcript_focused = self.timeline_focus.is_focused(window);
+        if !(transcript_focused || self.focus_handle.is_focused(window)) {
+            return;
+        }
+        let other_modifier = ks.modifiers.control
+            || ks.modifiers.alt
+            || ks.modifiers.platform
+            || ks.modifiers.function;
+        let space_pages = ks.key.as_str() != "space" || transcript_focused;
+        if space_pages {
+            let viewport = self.scroller_state.read(cx).viewport_height();
+            if let Some(scroll) =
+                reader_scroll_for_key(&ks.key, ks.modifiers.shift, other_modifier, viewport)
+            {
+                self.apply_reader_scroll(scroll, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let route = root_key_route(
+            RootKey {
+                key: &ks.key,
+                key_char: ks.key_char.as_deref(),
+                control: ks.modifiers.control,
+                alt: ks.modifiers.alt,
+                shift: ks.modifiers.shift,
+                platform: ks.modifiers.platform,
+                function: ks.modifiers.function,
+            },
+            cfg!(target_os = "macos"),
+            transcript_focused,
+        );
+        match route {
+            RootKeyRoute::Insert(text) => {
+                self.redirect_typed_text(&text, window, cx);
+                cx.stop_propagation();
+            }
+            RootKeyRoute::FocusComposer => {
+                self.focus_primary_input(window, cx);
+                cx.stop_propagation();
+            }
+            RootKeyRoute::FocusForPaste => {
+                // Ctrl/Cmd+V 的附件已在上面试过；Shift+Insert 走到这里再试一次
+                if !is_paste && self.try_paste_clipboard_attachment(window, cx) {
+                    self.focus_composer(window, cx);
+                } else if let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|text| !text.is_empty())
+                {
+                    self.redirect_typed_text(&text, window, cx);
+                } else {
+                    self.focus_primary_input(window, cx);
+                }
+                cx.stop_propagation();
+            }
+            RootKeyRoute::None => {}
+        }
+    }
+
+    /// 键盘阅读滚动：按像素 / 到顶 / 到底（到底即恢复跟随）。
+    fn apply_reader_scroll(&mut self, scroll: ReaderScroll, cx: &mut Context<Self>) {
+        self.scroller_state.update(cx, |sc, cx| match scroll {
+            ReaderScroll::By(delta) => sc.scroll_by(delta, cx),
+            ReaderScroll::ToTop => sc.scroll_to_top(cx),
+            ReaderScroll::ToEnd => sc.scroll_to_end(cx),
+        });
+        cx.notify();
+    }
+
+    /// 有待处理交互时卡片顶替了输入框：主输入落在卡片的答题框 / 理由框，否则是输入框。
+    fn focus_primary_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.pending_card_kind(cx) {
+            Some(true) => self
+                .interaction_card
+                .question_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx),
+            Some(false) => self.interaction_card.card_focus.focus(window, cx),
+            None => self.focus_composer(window, cx),
+        }
+    }
+
+    /// 首条待处理交互：`Some(true)` = 提问卡，`Some(false)` = 审批 / 计划审批卡，`None` = 没有。
+    fn pending_card_kind(&self, cx: &App) -> Option<bool> {
+        self.snapshot(cx)?
+            .pending_interactions
+            .first()
+            .map(|p| matches!(p, PendingInteraction::UserQuestion { .. }))
+    }
+
+    /// 打字转入输入框：替换选区写进去并聚焦（orca `insertTypedText`）。卡片顶替输入框时写进
+    /// 卡片自己的输入：提问卡的自由作答框、审批卡的理由框。
+    fn redirect_typed_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.pending_card_kind(cx) {
+            Some(true) => Some(self.interaction_card.question_input.clone()),
+            Some(false) => Some(self.interaction_card.reason_input.clone()),
+            None => None,
+        };
+        match target {
+            Some(input) => {
+                self.interaction_card.yielded_to_draft = false;
+                input.update(cx, |inp, cx| {
+                    inp.replace(text.to_string(), window, cx);
+                    inp.focus_handle(cx).focus(window, cx);
+                });
+            }
+            None => {
+                self.dismiss_new_divider(cx);
+                self.composer_input.update(cx, |inp, cx| {
+                    inp.replace(text.to_string(), window, cx);
+                });
+                self.focus_composer(window, cx);
+                self.refresh_completion(window, cx);
+                self.schedule_draft_save(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 改聊天字号（⚙ 菜单与 Ctrl+= / Ctrl+- / Ctrl+0 共用）。
+    pub(super) fn apply_chat_font_size_action(
+        &mut self,
+        action: ChatFontSizeAction,
+        cx: &mut Context<Self>,
+    ) {
+        apply_chat_font_size_action(&self.store, action, cx);
     }
 
     pub(super) fn on_completion_item_mouse_move(
@@ -3345,464 +3551,225 @@ impl AgentSessionView {
         });
     }
 
+    /// 24px 透明叠加顶栏（orca `NativeChatPaneHeader` + `.pane-title-bar[data-chromeless]`）。
+    ///
+    /// 只有右侧图标钮簇（在终端打开 / ⚙ 聊天设置）：每枚 18×24、图标 12px，前景 50% → 悬停 100%；
+    /// 面板获焦（`data-active-pane`）或指针在顶栏上时显出，否则透明。图标后垫一圈画布色圆底，
+    /// 压在首行文字上也看得清（`::before` 径向渐变的近似：外圈半透明 + 内圈实心）。
     fn render_header(
         &self,
-        state: &AgentThreadState,
+        active: bool,
         tokens: ChatTokens,
-        typo: ChatTypography,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let light = state.status_light();
-        let dot_kind = status_light_to_dot(light);
-        let vendor = AiVendor::from_session_type(state.driver.key());
-        let status_text = match state.status {
-            AgentRunStatus::Detached => t("agentSession", "statusDetached"),
-            AgentRunStatus::Connecting => t("agentSession", "statusConnecting"),
-            AgentRunStatus::Idle => t("agentSession", "statusIdle"),
-            AgentRunStatus::Working => t("agentSession", "statusWorking"),
-            AgentRunStatus::Stopping => t("agentSession", "statusStopping"),
-            AgentRunStatus::Error => t("agentSession", "statusError"),
-        };
-
-        div()
-            .flex_none()
-            .h(px(36.0))
-            .w_full()
-            .px(px(16.0))
-            .border_b_1()
-            .border_color(tokens.border_soft)
-            .bg(tokens.header_bg)
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(BrandIcon::new(vendor).size(px(14.0)).color(tokens.text_strong))
-            .child(
+        let header_group = SharedString::from(format!("agent-pane-header-{}", self.id));
+        let rest = ui::with_alpha(tokens.text_strong, 0.5);
+        let full = tokens.text_strong;
+        let backing = tokens.canvas_solid;
+        let button = |id: &'static str, shape: &'static [mt_ui::icons::Shape]| {
+            let btn_group = SharedString::from(format!("{id}-{}", self.id));
+            let layer = || {
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(ui::font_px(12.5))
-                    .text_color(tokens.text_strong)
-                    .child(state.title.clone()),
-            )
-            .when_some(state.worktree_branch.as_ref(), |el, branch| {
-                el.child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(tokens.pill_bg)
-                        .border_1()
-                        .border_color(tokens.border_soft)
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(typo.xxs_size())
-                        .text_color(tokens.text_body)
-                        .child(icon(ICON_BRANCH, 11.5, tokens.accent))
-                        .child(ui::mono(div()).child(branch.clone())),
-                )
-            })
-            .when(state.usage.total_cost_usd > 0.0, |el| {
-                el.child(
-                    ui::mono(div())
-                        .text_size(typo.xxs_size())
-                        .text_color(tokens.text_muted)
-                        .child(format!("${:.4}", state.usage.total_cost_usd)),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(typo.xxs_size())
-                    .text_color(tokens.text_muted)
-                    .child(StatusDot::new(dot_kind).size(px(7.5)))
-                    .child(status_text),
-            )
-            .child(
-                div()
-                    .id("agent-open-terminal-btn")
-                    .px(px(7.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(typo.xxs_size())
-                    .text_color(tokens.text_body)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
-                    .child(icon(ICON_TERMINAL, 12.0, tokens.text_muted))
-                    .child(t("agentSession", "openInTerminal"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_cwd_in_terminal(window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("agent-appearance-menu-btn")
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .when(self.appearance_menu_open, |el| el.bg(tokens.hover_bg))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(tokens.hover_bg))
-                    .tip(t("agentSession", "appearanceSettings"))
-                    .child(icon(
-                        ICON_SETTINGS,
-                        13.0,
-                        if self.appearance_menu_open {
-                            tokens.text_strong
-                        } else {
-                            tokens.text_muted
-                        },
-                    ))
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.appearance_menu_open = !this.appearance_menu_open;
-                        cx.notify();
-                    })),
+            };
+            div()
+                .id(id)
+                .group(btn_group.clone())
+                .relative()
+                .flex_none()
+                .w(px(PANE_HEADER_BUTTON_WIDTH_PX))
+                .h(px(PANE_HEADER_HEIGHT_PX))
+                .cursor_pointer()
+                .child(
+                    layer().child(
+                        div()
+                            .size(px(23.0))
+                            .rounded_full()
+                            .bg(ui::with_alpha(backing, 0.65))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(15.0)).rounded_full().bg(backing)),
+                    ),
+                )
+                .child(layer().child(icon(shape, PANE_HEADER_ICON_PX, rest)))
+                .child(
+                    layer()
+                        .opacity(0.0)
+                        .group_hover(btn_group, |s| s.opacity(1.0))
+                        .child(icon(shape, PANE_HEADER_ICON_PX, full)),
+                )
+        };
+        let bounds_cell = Rc::clone(&self.settings_btn_bounds);
+        let settings_probe = canvas(
+            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| bounds_cell.set(bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h(px(PANE_HEADER_HEIGHT_PX))
+            .px(px(2.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .id("agent-pane-header-actions")
+                    .group(header_group.clone())
+                    .flex()
+                    .items_center()
+                    .opacity(if active { 1.0 } else { 0.0 })
+                    .group_hover(header_group, |s| s.opacity(1.0))
+                    .child(
+                        button("agent-open-terminal-btn", ICON_TERMINAL)
+                            .tip(t("agentSession", "openInTerminal"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_cwd_in_terminal(window, cx);
+                            })),
+                    )
+                    .child(
+                        button("agent-chat-settings-btn", ICON_SETTINGS)
+                            .child(settings_probe)
+                            .tip(t("agentSession", "chatSettings"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_chat_settings_menu(window, cx);
+                            })),
+                    ),
             )
     }
 
-    /// 面板右上角 ⚙ 轻量外观设置弹出卡（字号 12–28px / 内容列宽 Comfortable · Wide · Full /
-    /// 运行中按 Enter 语义，直接读写 `AppStore` → `config.db`，与全局设置「外观」页实时双向同步）。
-    fn render_appearance_popover(
-        &self,
-        font_size: u32,
-        width: ChatContentWidth,
-        enter_to_queue: bool,
-        tokens: ChatTokens,
-        typo: ChatTypography,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        if !self.appearance_menu_open {
-            return None;
-        }
-        let can_dec = font_size > CHAT_FONT_SIZE_MIN;
-        let can_inc = font_size < CHAT_FONT_SIZE_MAX;
-        let is_default = font_size == CHAT_FONT_SIZE_DEFAULT;
-        let store_dec = self.store.clone();
-        let store_inc = self.store.clone();
-        let store_reset = self.store.clone();
+    /// ⚙ 聊天设置下拉菜单（orca `NativeChatSettingsButton`，`align="end"`、下偏 4px）：
+    /// 「文字大小 … 13 px」标签行 + 增大 / 减小 / 重置（执行后菜单不关、数值与禁用态随之刷新）
+    /// + 宽度三选一。
+    pub(super) fn open_chat_settings_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.settings_btn_bounds.get();
+        let position = gpui::point(bounds.right(), bounds.bottom() + px(4.0));
+        let store = self.store.clone();
+        crate::menu::show_live(
+            position,
+            crate::menu::MenuOptions {
+                anchor_right: true,
+                ..Default::default()
+            },
+            move |cx| chat_settings_menu_entries(&store, cx),
+            window,
+            cx,
+        );
+    }
 
-        let width_choices = [
-            (
-                ChatContentWidth::Comfortable,
-                t("agentSession", "widthComfortable"),
-            ),
-            (ChatContentWidth::Wide, t("agentSession", "widthWide")),
-            (ChatContentWidth::Full, t("agentSession", "widthFull")),
-        ];
-
-        Some(
-            div()
-                .id("agent-appearance-popover")
-                .absolute()
-                .top(px(40.0))
-                .right(px(14.0))
-                .w(px(252.0))
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(tokens.card_bg)
-                .border_1()
-                .border_color(tokens.border_card)
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
+    /// 面板级右键菜单项（orca `useNativeChatContextMenu` 的会话段 + `NativeChatStructuredPaneMenuItems`，
+    /// 范围内的几项）：在聊天中查找、复制上下文、复制会话 ID、关闭标签页。
+    pub(super) fn pane_menu_entries(view: &Entity<Self>, cx: &App) -> Vec<crate::menu::MenuEntry> {
+        use crate::menu::{MenuEntry, MenuItem};
+        let this = view.read(cx);
+        let cli_session_id = this
+            .snapshot(cx)
+            .and_then(|state| state.cli_session_id.clone())
+            .filter(|id| !id.trim().is_empty());
+        let mut entries = Vec::new();
+        let view_find = view.clone();
+        entries.push(
+            MenuItem::new(t("agentSession", "findInChat"))
+                .icon(|_, _| menu_icon(ICON_SEARCH))
+                .shortcut(crate::menu::hotkey_label(true, false, false, "F"))
+                .on_click(move |window, cx| {
+                    view_find.update(cx, |this, cx| this.open_chat_find_bar(window, cx));
                 })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(typo.xs_size())
-                                .text_color(tokens.text_strong)
-                                .child(t("agentSession", "appearanceSettings")),
-                        )
-                        .child(
-                            div()
-                                .id("close-appearance-popover")
-                                .p(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .child(icon(ICON_CLOSE, 11.5, tokens.text_muted))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.appearance_menu_open = false;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_muted)
-                                .child(t("agentSession", "fontSizeLabel")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .id("chat-font-dec")
-                                        .w(px(24.0))
-                                        .h(px(22.0))
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(tokens.border_soft)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(typo.xs_size())
-                                        .text_color(if can_dec {
-                                            tokens.text_body
-                                        } else {
-                                            tokens.text_subtle
-                                        })
-                                        .when(can_dec, |el| {
-                                            el.cursor_pointer()
-                                                .hover(move |s| s.bg(tokens.hover_bg))
-                                                .on_click(move |_, _window, cx| {
-                                                    store_dec.update(cx, |s, cx| {
-                                                        s.set_chat_font_size(
-                                                            Some(font_size.saturating_sub(1)),
-                                                            cx,
-                                                        );
-                                                    });
-                                                })
-                                        })
-                                        .child("−"),
-                                )
-                                .child(
-                                    ui::mono(div())
-                                        .min_w(px(36.0))
-                                        .text_center()
-                                        .text_size(typo.xxs_size())
-                                        .text_color(tokens.text_strong)
-                                        .child(format!("{font_size}px")),
-                                )
-                                .child(
-                                    div()
-                                        .id("chat-font-inc")
-                                        .w(px(24.0))
-                                        .h(px(22.0))
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(tokens.border_soft)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(typo.xs_size())
-                                        .text_color(if can_inc {
-                                            tokens.text_body
-                                        } else {
-                                            tokens.text_subtle
-                                        })
-                                        .when(can_inc, |el| {
-                                            el.cursor_pointer()
-                                                .hover(move |s| s.bg(tokens.hover_bg))
-                                                .on_click(move |_, _window, cx| {
-                                                    store_inc.update(cx, |s, cx| {
-                                                        s.set_chat_font_size(
-                                                            Some(font_size + 1),
-                                                            cx,
-                                                        );
-                                                    });
-                                                })
-                                        })
-                                        .child("+"),
-                                )
-                                .when(!is_default, |el| {
-                                    el.child(
-                                        div()
-                                            .id("chat-font-reset")
-                                            .px(px(6.0))
-                                            .h(px(22.0))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(typo.xxs_size())
-                                            .text_color(tokens.text_muted)
-                                            .cursor_pointer()
-                                            .hover(move |s| {
-                                                s.bg(tokens.hover_bg)
-                                                    .text_color(tokens.text_strong)
-                                            })
-                                            .on_click(move |_, _window, cx| {
-                                                store_reset.update(cx, |s, cx| {
-                                                    s.set_chat_font_size(None, cx);
-                                                });
-                                            })
-                                            .child(t("agentSession", "fontSizeReset")),
-                                    )
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_muted)
-                                .child(t("agentSession", "widthLabel")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .children(width_choices.into_iter().map(|(opt, label)| {
-                                    let active = opt == width;
-                                    let store_w = self.store.clone();
-                                    let key = opt.as_str();
-                                    div()
-                                        .id(SharedString::from(format!("chat-width-{key}")))
-                                        .flex_1()
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(if active {
-                                            tokens.accent
-                                        } else {
-                                            tokens.border_soft
-                                        })
-                                        .bg(if active {
-                                            tokens.accent_subtle
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .text_center()
-                                        .text_size(typo.xxs_size())
-                                        .text_color(if active {
-                                            tokens.text_strong
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(tokens.hover_bg).text_color(tokens.text_strong)
-                                        })
-                                        .on_click(move |_, _window, cx| {
-                                            store_w.update(cx, |s, cx| {
-                                                s.set_chat_content_width(key, cx);
-                                            });
-                                        })
-                                        .child(label)
-                                })),
-                        ),
-                )
-                .child({
-                    let store_q = self.store.clone();
-                    let store_s = self.store.clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_muted)
-                                .child(t("agentSession", "runningEnterLabel")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .id("chat-enter-queue")
-                                        .flex_1()
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(if enter_to_queue {
-                                            tokens.accent
-                                        } else {
-                                            tokens.border_soft
-                                        })
-                                        .bg(if enter_to_queue {
-                                            tokens.accent_subtle
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .text_center()
-                                        .text_size(typo.xxs_size())
-                                        .text_color(if enter_to_queue {
-                                            tokens.text_strong
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(tokens.hover_bg).text_color(tokens.text_strong)
-                                        })
-                                        .on_click(move |_, _window, cx| {
-                                            store_q.update(cx, |s, cx| {
-                                                s.set_chat_enter_to_queue(true, cx);
-                                            });
-                                        })
-                                        .child(t("agentSession", "runningEnterQueueLabel")),
-                                )
-                                .child(
-                                    div()
-                                        .id("chat-enter-steer")
-                                        .flex_1()
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(if !enter_to_queue {
-                                            tokens.accent
-                                        } else {
-                                            tokens.border_soft
-                                        })
-                                        .bg(if !enter_to_queue {
-                                            tokens.accent_subtle
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .text_center()
-                                        .text_size(typo.xxs_size())
-                                        .text_color(if !enter_to_queue {
-                                            tokens.text_strong
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(tokens.hover_bg).text_color(tokens.text_strong)
-                                        })
-                                        .on_click(move |_, _window, cx| {
-                                            store_s.update(cx, |s, cx| {
-                                                s.set_chat_enter_to_queue(false, cx);
-                                            });
-                                        })
-                                        .child(t("agentSession", "runningEnterSteerLabel")),
-                                ),
-                        )
-                }),
-        )
+                .into(),
+        );
+        let view_ctx = view.clone();
+        entries.push(
+            MenuItem::new(t("agentSession", "copyContext"))
+                .icon(|_, _| menu_icon(ICON_CLIPBOARD))
+                .on_click(move |window, cx| {
+                    view_ctx.update(cx, |this, cx| this.copy_session_context(window, cx));
+                })
+                .into(),
+        );
+        if let Some(id) = cli_session_id {
+            entries.push(MenuEntry::Separator);
+            let view_id = view.clone();
+            entries.push(
+                MenuItem::new(t("agentSession", "copySessionId"))
+                    .icon(|_, _| menu_icon(ICON_COPY))
+                    .on_click(move |_window, cx| {
+                        view_id.update(cx, |this, cx| this.copy_cli_session_id(&id, cx));
+                    })
+                    .into(),
+            );
+        }
+        entries.push(MenuEntry::Separator);
+        let view_close = view.clone();
+        entries.push(
+            MenuItem::new(t("agentSession", "closeTab"))
+                .icon(|_, _| menu_icon(ICON_CLOSE))
+                .danger()
+                .shortcut(crate::hotkeys::hotkey_label("closeTab"))
+                .on_click(move |window, cx| {
+                    view_close.update(cx, |this, cx| this.close_own_tab(window, cx));
+                })
+                .into(),
+        );
+        entries
+    }
+
+    /// 面板空白处右键：只有面板级菜单项（最小宽 224px，orca `min-w-56`）。
+    fn show_pane_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = Self::pane_menu_entries(&cx.entity(), cx);
+        crate::menu::show_with(position, entries, pane_menu_options(), window, cx);
+    }
+
+    /// 复制上下文（orca `copyAgentSessionContext`）：把本会话整理成交接摘录写进剪贴板；
+    /// 没有可复制的内容时报「没有可用的聊天上下文」。
+    pub(super) fn copy_session_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .snapshot(cx)
+            .and_then(|state| session_context_for_copy(&state.turns));
+        match text {
+            Some(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.toast(ToastKind::Info, t("agentSession", "contextCopied").to_string(), cx);
+            }
+            None => {
+                self.toast(ToastKind::Error, t("agentSession", "noChatContext").to_string(), cx);
+            }
+        }
+        self.focus_composer(window, cx);
+    }
+
+    /// 复制 CLI 会话 ID（orca `NativeChatProviderSessionIdMenuItem`）。
+    pub(super) fn copy_cli_session_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.to_string()));
+        self.toast(ToastKind::Info, t("agentSession", "sessionIdCopied").to_string(), cx);
+    }
+
+    /// 关掉本面板所在的标签页（与页签上的 ×、`closeTab` 快捷键同一个确认入口）。
+    fn close_own_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((project_id, pane_id)) = self.store.read(cx).find_agent_pane(&self.id) else {
+            return;
+        };
+        crate::pane_actions::close_pane(self.store.clone(), project_id, pane_id, window, cx);
     }
 
     fn render_pasted_preview_overlay(
@@ -4048,8 +4015,9 @@ impl AgentSessionView {
             div()
                 .id("agent-chat-find-bar")
                 .absolute()
-                .top(px(42.0))
-                .right(px(16.0))
+                // 叠加顶栏之下再空 2 单位（orca `top-[calc(find-top-inset + spacing*2)] right-4`）
+                .top(px(PANE_HEADER_HEIGHT_PX) + typo.sp(2.0))
+                .right(typo.sp(4.0))
                 .w(px(310.0))
                 .px(px(8.0))
                 .py(px(6.0))
@@ -4776,6 +4744,179 @@ impl Focusable for AgentSessionView {
     }
 }
 
+/// 时间线区域的占位态（orca `NativeChatEmptyState` 的 `empty / loading / error`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatPlaceholder {
+    Empty,
+    Loading,
+    Error,
+}
+
+impl AgentSessionView {
+    /// 占位态（orca `NativeChatEmptyState`）：48px 圆底图标 + 标题（UI 字号、加粗 500、强调前景）
+    /// + 副标题（xs、faint、最宽 24rem）；面板矮于 12rem 时收成紧凑档（隐藏图标，间距 2 单位）。
+    fn render_chat_placeholder(
+        kind: ChatPlaceholder,
+        title: SharedString,
+        subtitle: Option<SharedString>,
+        compact: bool,
+        tokens: ChatTokens,
+        typo: ChatTypography,
+    ) -> gpui::Div {
+        let (circle_bg, icon_color, shape) = match kind {
+            ChatPlaceholder::Error => (ui::with_alpha(tokens.error, 0.10), tokens.error, ICON_ALERT),
+            ChatPlaceholder::Empty | ChatPlaceholder::Loading => {
+                (tokens.accent_subtle, tokens.text_strong, ICON_MESSAGE_SQUARE)
+            }
+        };
+        let gap = typo.sp(if compact { 2.0 } else { 3.0 });
+        let pad_y = typo.sp(if compact { 2.0 } else { 6.0 });
+        div()
+            .size_full()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(gap)
+                    .px(typo.sp(6.0))
+                    .py(pad_y)
+                    .when(!compact, |el| {
+                        el.child(
+                            div()
+                                .size(typo.sp(12.0))
+                                .rounded_full()
+                                .bg(circle_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(shape, typo.sp(6.0).as_f32(), icon_color)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(typo.ui_size())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(tokens.text_strong)
+                            .text_center()
+                            .child(title),
+                    )
+                    .when_some(subtitle, |el, subtitle| {
+                        el.child(
+                            div()
+                                .max_w(px(384.0))
+                                .text_size(typo.xs_size())
+                                .text_color(tokens.text_subtle)
+                                .text_center()
+                                .child(subtitle),
+                        )
+                    }),
+            )
+    }
+
+    /// 面板尺寸探针（绝对定位铺满根节点）：宽度驱动 Composer 控件行档位、时间线留白与 rail，
+    /// 高度驱动时间线最小高度、空态紧凑档与 dock 分级收缩。
+    fn render_size_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let width_cell = Rc::clone(&self.panel_width_cell);
+        let probe = Rc::clone(&self.dock_probe);
+        let weak = cx.entity().downgrade();
+        canvas(
+            move |bounds: Bounds<Pixels>, _window: &mut Window, cx: &mut App| {
+                let w = bounds.size.width.as_f32();
+                let h = bounds.size.height.as_f32();
+                let mut p = probe.get();
+                let height_changed = (p.pane_height - h).abs() >= 1.0;
+                p.pane_height = h;
+                probe.set(p);
+                let old_w = width_cell.get();
+                let width_changed = w > 0.0
+                    && ((w - old_w).abs() >= 12.0
+                        || rail_fits(w) != rail_fits(old_w)
+                        || (w >= WIDE_VIEWPORT_PX) != (old_w >= WIDE_VIEWPORT_PX));
+                if width_changed {
+                    width_cell.set(w);
+                }
+                if width_changed || height_changed {
+                    let _ = weak.update(cx, |this, cx| {
+                        if width_changed {
+                            this.panel_width_px = w;
+                        }
+                        cx.notify();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// dock 内容的指纹：只含内容本身（挂上 / 收起的部件、输入框行数），不含分级收缩自己改的
+    /// 东西 —— 否则升一档就换指纹、从零重跑，永远停不下来。
+    fn dock_fit_signature(&self, state: &AgentThreadState, cx: &App) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state
+            .pending_interactions
+            .first()
+            .map(|p| p.request_id().to_string())
+            .hash(&mut h);
+        state.pending_interactions.len().hash(&mut h);
+        state.queued_prompts.len().hash(&mut h);
+        // 任务清单条：步数与回合是否结束（全部完成且回合结束时它会收起）
+        let latest_turn = state.turns.last();
+        latest_turn
+            .and_then(|turn| {
+                turn.items.iter().rev().find_map(|it| match it {
+                    TimelineItem::Plan { steps, .. } if !steps.is_empty() => Some(steps.len()),
+                    _ => None,
+                })
+            })
+            .hash(&mut h);
+        latest_turn
+            .is_some_and(|turn| turn.status == TurnStatus::InProgress)
+            .hash(&mut h);
+        self.queued_collapsed.hash(&mut h);
+        self.editing_queued.as_ref().map(|(id, _)| *id).hash(&mut h);
+        self.plan_dock_expanded.hash(&mut h);
+        self.turn_diff_preview.as_ref().map(|(seq, _)| *seq).hash(&mut h);
+        self.reply_quote.is_some().hash(&mut h);
+        self.attachments.len().hash(&mut h);
+        self.interaction_card.collapsed.hash(&mut h);
+        self.interaction_card.details_expanded.hash(&mut h);
+        self.interaction_card.question_step.hash(&mut h);
+        self.composer_input.read(cx).value().lines().count().hash(&mut h);
+        h.finish()
+    }
+
+    /// 喂一帧 dock 测量；档位变了就要一帧重排（见 [`DockFitState`]）。
+    fn observe_dock_fit(
+        &mut self,
+        probe: DockProbe,
+        applies: DockFitApplies,
+        signature: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let measure = DockFitMeasure {
+            pane_height_px: probe.pane_height,
+            dock_allotted_px: probe.dock_bottom - probe.dock_top,
+            dock_content_px: probe.content_bottom - probe.dock_top,
+        };
+        if self.dock_fit.observe(measure, applies, signature) {
+            cx.notify();
+        }
+    }
+}
+
 impl Render for AgentSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.dirty_while_hidden
@@ -4784,37 +4925,59 @@ impl Render for AgentSessionView {
             let _ = self.sync_rows_from_manager(cx);
         }
 
-        let (has_bg, font_size, width_pref, enter_to_queue) = {
+        let (has_bg, font_size, width_pref, enter_to_queue, code_font_size, line_height, contrast, chat_font) = {
             let store = self.store.read(cx);
             (
                 store.background_art().is_some(),
                 store.chat_font_size(),
                 ChatContentWidth::from_config_str(store.chat_content_width()),
                 store.chat_enter_to_queue(),
+                store.chat_code_font_size(),
+                store.chat_line_height() as f32,
+                store.chat_contrast(),
+                store.chat_font_family().and_then(ui::first_font_family),
             )
         };
         // 与当前活动拖拽对账，拖出窗口或 Esc 取消后自动清除遮罩
         if self.drag_over_active && !cx.has_active_drag() {
             self.drag_over_active = false;
         }
-        // 读取上一帧实测的面板宽度（供 Composer 响应式控件行档位判定）
+        // 读取上一帧实测的面板宽度（Composer 响应式控件行、时间线留白、rail 显隐）
         let measured_w = self.panel_width_cell.get();
         if (measured_w - self.panel_width_px).abs() >= 1.0 {
             self.panel_width_px = measured_w;
         }
-        let tokens = ChatTokens::resolve(has_bg);
-        let typo = ChatTypography::resolve(font_size, width_pref);
+        let pane_height = self.dock_probe.get().pane_height;
+        let tokens = ChatTokens::resolve_with(has_bg, contrast);
+        let rail_visible = rail_fits(self.panel_width_px);
+        let base_typo = ChatTypography::with(font_size, code_font_size, line_height, width_pref);
+        let typo = base_typo.with_inset(transcript_inset_x_px(
+            base_typo.scale(),
+            self.panel_width_px,
+            rail_visible,
+        ));
+        let root_id = SharedString::from(format!("agent-session-view-{}", self.id));
+        let root_eid = gpui::ElementId::Name(root_id.clone());
+        let compact_placeholder = empty_state_compact(pane_height);
 
         let Some(state) = self.snapshot(cx) else {
+            // 会话记录读不出来（快照已不存在）：错误占位（orca `kind="error"`）
             return div()
+                .id(root_id)
+                .relative()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .bg(tokens.canvas_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(typo.body_size())
-                .text_color(tokens.text_muted)
-                .child(t("agentSession", "sessionClosed"))
+                .when_some(chat_font, |el, family| el.font_family(family))
+                .child(self.render_size_probe(cx))
+                .child(Self::render_chat_placeholder(
+                    ChatPlaceholder::Error,
+                    t("agentSession", "loadErrorTitle").into(),
+                    Some(t("agentSession", "loadErrorSubtitle").into()),
+                    compact_placeholder,
+                    tokens,
+                    typo,
+                ))
                 .into_any_element();
         };
 
@@ -4841,6 +5004,63 @@ impl Render for AgentSessionView {
         // §5.1：距顶 600px 内自动预取更早一页历史
         self.maybe_prefetch_older_turns(&state, cx);
 
+        // ── 交互卡顶替输入框（orca：提问 / 审批卡出现时输入框整个让位，草稿留在输入框实体里）──
+        let card_shown = !state.pending_interactions.is_empty();
+        let composer_focused = self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let mid_draft =
+            composer_focused && !self.composer_input.read(cx).value().trim().is_empty();
+        let find_focused = self.find_bar_open
+            && self.find_input.read(cx).focus_handle(cx).is_focused(window);
+        let take_focus = !find_focused
+            && self.editing_queued.is_none()
+            && (self.contains_focus(window, cx) || window.focused(cx).is_none());
+        self.interaction_card.sync_for_pending(
+            state.pending_interactions.first(),
+            state.driver,
+            take_focus,
+            mid_draft,
+            window,
+            cx,
+        );
+        if self.card_was_shown && !card_shown {
+            // 卡片离开、输入框回来：焦点原本在卡片（或面板）里就交还输入框
+            let card_had_focus = self.interaction_card.card_focus.is_focused(window)
+                || self
+                    .interaction_card
+                    .question_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || self
+                    .interaction_card
+                    .reason_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || self.focus_handle.is_focused(window)
+                || window.focused(cx).is_none();
+            if card_had_focus {
+                self.focus_composer(window, cx);
+            }
+        }
+        self.card_was_shown = card_shown;
+
+        // ── dock 分级收缩（本帧按上一帧量出的档位排版）──
+        let fit_level = self.dock_fit.level();
+        self.queue_folded_by_fit = fit_level.folds_queue() && self.editing_queued.is_none();
+        let fit_applies = DockFitApplies {
+            queue: !state.queued_prompts.is_empty()
+                && !self.queued_collapsed
+                && self.editing_queued.is_none(),
+            composer_cap: false,
+            card: card_shown && !self.interaction_card.collapsed,
+        };
+        let fit_signature = self.dock_fit_signature(&state, cx);
+
         let rows = Rc::clone(&self.cached_rows);
         let is_empty = rows.is_empty();
         let cwd = state.cwd.clone();
@@ -4860,66 +5080,69 @@ impl Render for AgentSessionView {
         } else {
             None
         };
-        let nav_rail = self.render_message_nav_rail(tokens, cx);
+        let nav_rail = if rail_visible {
+            self.render_message_nav_rail(tokens, cx)
+        } else {
+            None
+        };
 
-        let timeline_area = if is_empty {
-            let vendor = AiVendor::from_session_type(state.driver.key());
-            div()
-                .flex_1()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .w(px(42.0))
-                        .h(px(42.0))
-                        .rounded(px(12.0))
-                        .bg(tokens.card_bg)
-                        .border_1()
-                        .border_color(tokens.border_card)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(BrandIcon::new(vendor).size(px(22.0)).color(tokens.text_strong)),
+        let timeline_content = if is_empty {
+            let loading = self.connecting_spinner_visible
+                && state.status == AgentRunStatus::Connecting
+                && state.cli_session_id.is_some();
+            let resuming = state.status == AgentRunStatus::Connecting
+                && state.cli_session_id.is_some();
+            if loading {
+                Self::render_chat_placeholder(
+                    ChatPlaceholder::Loading,
+                    t("agentSession", "loadingTitle").into(),
+                    Some(t("agentSession", "loadingSubtitle").into()),
+                    compact_placeholder,
+                    tokens,
+                    typo,
                 )
-                .child(
-                    div()
-                        .text_size(ui::font_px(15.0))
-                        .text_color(tokens.text_strong)
-                        .child(state.driver.label()),
-                )
-                .child(if self.connecting_spinner_visible {
-                    div()
-                        .text_size(typo.xs_size())
-                        .text_color(tokens.text_muted)
-                        .child(ShimmerText::new(t("agentSession", "connectingSession")))
-                } else {
-                    div()
-                        .text_size(typo.xs_size())
-                        .text_color(tokens.text_muted)
-                        .child(t("agentSession", "emptyHint"))
-                })
                 .into_any_element()
+            } else if resuming {
+                // 续接中的会话前 250ms 什么都不画，免得空态一闪而过
+                div().size_full().into_any_element()
+            } else {
+                let agent = state.driver.label();
+                Self::render_chat_placeholder(
+                    ChatPlaceholder::Empty,
+                    tr!("agentSession", "emptyTitle", agent = agent).into(),
+                    Some(tr!("agentSession", "emptySubtitle", agent = agent).into()),
+                    compact_placeholder,
+                    tokens,
+                    typo,
+                )
+                .into_any_element()
+            }
         } else {
             let view_entity = cx.entity();
-            let scroller = MessageScroller::new(
-                SharedString::from(format!("agent-timeline-{}", self.id)),
-                self.scroller_state.clone(),
-                move |ix, _window, cx| {
-                    let Some(row) = rows.get(ix) else {
-                        return div().into_any_element();
-                    };
-                    let search_match = if current_find_row == Some(ix) {
-                        Some(true)
-                    } else if find_match_set.contains(&ix) {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    render_row(
+            let (list_state, jump_shown) = self.scroller_state.update(cx, |sc, _| {
+                sc.sync_on_render();
+                (sc.list_state().clone(), sc.shows_jump_button())
+            });
+            let item_count = list_state.item_count();
+            let top_pad = typo.sp(TRANSCRIPT_TOP_UNITS);
+            let bottom_pad = typo.sp(TRANSCRIPT_BOTTOM_UNITS);
+            // 首尾行的上下留白骑在行上（列表自带 padding 会让滚动范围短一截，同 `MessageScroller`）
+            let list = gpui::list(list_state.clone(), move |ix, _window, cx| {
+                let Some(row) = rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                let search_match = if current_find_row == Some(ix) {
+                    Some(true)
+                } else if find_match_set.contains(&ix) {
+                    Some(false)
+                } else {
+                    None
+                };
+                div()
+                    .w_full()
+                    .when(ix == 0, |el| el.pt(top_pad))
+                    .when(ix + 1 == item_count, |el| el.pb(bottom_pad))
+                    .child(render_row(
                         row,
                         ix,
                         &cwd,
@@ -4934,62 +5157,143 @@ impl Render for AgentSessionView {
                         &wrapped_text_style,
                         view_entity.clone(),
                         cx,
-                    )
-                },
-            )
-            .scrollbar(true)
-            .jump_button(true)
-            .with_jump_button_label(t("agentSession", "jumpToLatest"))
-            .with_list_style(StyleRefinement::default().pt(px(40.0)).pb(px(32.0)))
-            .with_row_style(StyleRefinement::default().px(px(0.0)).pb(px(0.0)))
-            .with_jump_button_style(
-                StyleRefinement::default()
-                    .bg(ui::bg_overlay())
-                    .border_color(tokens.border_card)
-                    .text_color(tokens.text_strong),
+                    ))
+                    .into_any_element()
+            })
+            .size_full()
+            .min_h(px(0.0));
+            let scroller_weak = self.scroller_state.downgrade();
+            let viewport = div()
+                .id((root_eid.clone(), "viewport"))
+                .size_full()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(
+                    // 回弹手势绕过列表自己的滚动处理器，滚完转告状态（同 `MessageScroller`）
+                    gpui_base::ScrollBounce::new((root_eid.clone(), "bounce"), &list_state, list)
+                        .on_scroll(move |_, cx| {
+                            let _ = scroller_weak.update(cx, |sc, cx| sc.note_external_scroll(cx));
+                        }),
+                )
+                .vertical_scrollbar(&list_state);
+
+            // 「回到最新」：32px 玻璃圆钮，距底 3 单位，显隐 150ms 淡入 + 4px 位移；按下不抢焦点
+            let jump_visibility = gpui_base::motion::transition(
+                (root_eid.clone(), "jump-to-latest"),
+                if jump_shown { 1.0_f32 } else { 0.0 },
+                gpui_base::motion::Transition::new(Duration::from_millis(JUMP_BUTTON_TRANSITION_MS)),
+                window,
+                cx,
             );
+            let jump_button = (jump_visibility > 0.0).then(|| {
+                let (jump_bg, jump_hover, jump_border) = if tokens.is_dark {
+                    (
+                        ui::with_alpha(tokens.muted_bg, 0.95),
+                        tokens.hover_bg,
+                        ui::with_alpha(gpui::white(), 0.18),
+                    )
+                } else {
+                    (
+                        ui::with_alpha(tokens.popover_bg, 0.8),
+                        ui::with_alpha(tokens.popover_bg, 0.95),
+                        tokens.composer_border,
+                    )
+                };
+                let size = typo.scaled(JUMP_BUTTON_SIZE_PX);
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(
+                        typo.sp(JUMP_BUTTON_BOTTOM_UNITS)
+                            - px(JUMP_BUTTON_HIDDEN_SHIFT_PX * (1.0 - jump_visibility)),
+                    )
+                    .flex()
+                    .justify_center()
+                    .opacity(jump_visibility)
+                    // 按下不让根节点 / 时间线抢焦点（orca `keepFocus`）：挂在外层，按钮自己的
+                    // 点击先登记，再轮到这里
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .child(
+                        div()
+                            .id("agent-jump-to-latest")
+                            .size(size)
+                            .rounded_full()
+                            .border_1()
+                            .border_color(jump_border)
+                            .bg(jump_bg)
+                            .shadow_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(jump_hover))
+                            .tip(t("agentSession", "jumpToLatest"))
+                            .child(icon(ICON_ARROW_DOWN, typo.sp(4.0).as_f32(), tokens.text_strong))
+                            .when(jump_shown, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
+                                    cx.notify();
+                                }))
+                            }),
+                    )
+            });
 
             div()
                 .relative()
-                .flex_1()
+                .size_full()
                 .min_h(px(0.0))
-                .w_full()
-                .child(scroller)
+                .overflow_hidden()
+                .child(viewport)
                 .children(nav_rail)
+                .children(jump_button)
                 .into_any_element()
         };
 
-        let composer_has_focus_or_draft = self
-            .composer_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-            || !self.composer_input.read(cx).value().trim().is_empty();
-        self.interaction_card.sync_for_pending(
-            state.pending_interactions.first(),
-            state.driver,
-            composer_has_focus_or_draft,
-            window,
-            cx,
-        );
+        // 时间线：自带焦点（阅读滚动键），空白处右键出面板菜单；最小高度 clamp(20, 40%, 65) 单位，
+        // dock 收缩到「放弃时间线最小高度」档后让出
+        let timeline_floor = if fit_level.drops_transcript_floor() {
+            px(0.0)
+        } else {
+            px(timeline_floor_px(pane_height, typo.scale()))
+        };
+        let timeline_area = div()
+            .id((root_eid.clone(), "timeline"))
+            .relative()
+            .flex_1()
+            .min_h(timeline_floor)
+            .w_full()
+            .track_focus(&self.timeline_focus)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.show_pane_context_menu(ev.position, window, cx);
+                }),
+            )
+            .child(timeline_content);
 
         let plan_dock = self.render_plan_dock(&state, tokens, typo, cx);
         let pending_el = interaction::render_pending_interaction(
             self,
             &state.pending_interactions,
             &self.question_drafts,
+            fit_level.card_scrolls(),
             tokens,
             typo,
             cx,
         );
         let diff_sheet = self.render_turn_diff_sheet(tokens, typo, cx);
-        let reply_bar = self.render_reply_quote_bar(tokens, typo, cx);
-        let composer_el =
-            composer::render_composer(self, &state, enter_to_queue, tokens, typo, cx);
-        let appearance_popover = self.render_appearance_popover(
-            font_size,
-            width_pref,
+        let reply_bar = if card_shown {
+            None
+        } else {
+            self.render_reply_quote_bar(tokens, typo, cx)
+        };
+        let composer_el = composer::render_composer(
+            self,
+            &state,
             enter_to_queue,
+            !card_shown,
             tokens,
             typo,
             cx,
@@ -4999,44 +5303,88 @@ impl Render for AgentSessionView {
         let drop_overlay = self.render_drop_overlay(tokens, typo);
         let find_bar = self.render_find_bar(tokens, typo, cx);
         let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, cx);
+        let header = self.render_header(self.contains_focus(window, cx), tokens, cx);
 
-        // 0px 隐藏测量画布：跟踪本面板实际像素宽度以驱动响应式控件行
-        let width_cell = Rc::clone(&self.panel_width_cell);
-        let weak_width = cx.entity().downgrade();
-        let width_probe = canvas(
-            move |bounds: Bounds<Pixels>, _window: &mut Window, cx: &mut App| {
-                let w = bounds.size.width.as_f32();
-                if w > 0.0 && (w - width_cell.get()).abs() >= 12.0 {
-                    width_cell.set(w);
-                    let _ = weak_width.update(cx, |this, cx| {
-                        this.panel_width_px = w;
-                        cx.notify();
+        // dock 探针：dock 实际分到的框 + 内容排到哪（末尾 0 高探针的顶边）
+        let dock_box_probe = {
+            let probe = Rc::clone(&self.dock_probe);
+            canvas(
+                move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
+                    let mut p = probe.get();
+                    p.dock_top = bounds.top().as_f32();
+                    p.dock_bottom = bounds.bottom().as_f32();
+                    probe.set(p);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        let dock_end_probe = {
+            let probe = Rc::clone(&self.dock_probe);
+            canvas(
+                move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
+                    let mut p = probe.get();
+                    p.content_bottom = bounds.top().as_f32();
+                    probe.set(p);
+                },
+                |_, _, _, _| {},
+            )
+            .flex_none()
+            .w_full()
+            .h(px(0.0))
+        };
+        // 同帧最后一个探针：探针都写完了，喂给分级收缩状态机
+        let fit_observer = {
+            let probe = Rc::clone(&self.dock_probe);
+            let weak = cx.entity().downgrade();
+            canvas(
+                move |_: Bounds<Pixels>, _window: &mut Window, cx: &mut App| {
+                    let p = probe.get();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.observe_dock_fit(p, fit_applies, fit_signature, cx);
                     });
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .w_full()
-        .h(px(0.0));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(0.0))
+        };
 
-        // 底部弹性 dock（任务清单 / diff / 审批提问 / 引用 / 输入卡），支持在极矮窗口下平滑收缩
+        // 底部 dock（任务清单 / diff / 交互卡 / 引用 / 排队 + 输入框）：放不下时分级收缩，
+        // 终档整体滚动（orca `NativeChatDock`）
+        let dock_scrolls = fit_level.dock_scrolls();
         let bottom_dock = div()
+            .id((root_eid.clone(), "dock"))
+            .relative()
             .flex_shrink(1.0)
+            .min_h(px(0.0))
             .w_full()
             .flex()
             .flex_col()
-            .children(plan_dock)
-            .children(diff_sheet)
+            .when(fit_level.drops_transcript_floor(), |el| {
+                el.pt(px(PANE_HEADER_HEIGHT_PX))
+            })
+            .when(dock_scrolls, |el| el.overflow_y_scroll())
+            .child(dock_box_probe)
+            .children(plan_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
+            .children(diff_sheet.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(pending_el)
             .children(reply_bar)
-            .child(composer_el);
+            .child(composer_el)
+            .child(dock_end_probe);
 
         div()
-            .id(SharedString::from(format!("agent-session-view-{}", self.id)))
+            .id(root_id)
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(tokens.canvas_bg)
+            .when_some(chat_font, |el, family| el.font_family(family))
             .flex()
             .flex_col()
             .on_mouse_down(
@@ -5088,16 +5436,16 @@ impl Render for AgentSessionView {
                     this.handle_composer_enter_action(true, true, window, cx);
                 }),
             )
-            .child(width_probe)
-            .child(self.render_header(&state, tokens, typo, cx))
+            .child(self.render_size_probe(cx))
             .child(timeline_area)
             .child(bottom_dock)
-            .children(appearance_popover)
+            .child(header)
             .children(find_bar)
             .children(pasted_preview_overlay)
             .children(image_preview_overlay)
             .children(rewind_here_overlay)
             .children(drop_overlay)
+            .child(fit_observer)
             .into_any_element()
     }
 }
@@ -5119,14 +5467,87 @@ fn printable_typing_char(ks: &gpui::Keystroke) -> Option<String> {
     None
 }
 
-pub(crate) fn status_light_to_dot(light: StatusLight) -> StatusKind {
-    match light {
-        StatusLight::Error => StatusKind::Error,
-        StatusLight::Attention => StatusKind::Attention,
-        StatusLight::AiWorking => StatusKind::AiWorking,
-        StatusLight::AiIdle => StatusKind::AiIdle,
-        StatusLight::Idle => StatusKind::Idle,
+/// 这次按键是不是聊天字号快捷键：按 `zoomIn / zoomOut / zoomReset` 此刻生效的键位认
+/// （与终端缩放共用改键；焦点在聊天面板里时它们只改聊天字号，orca `use-native-chat-font-size`）。
+fn chat_font_size_shortcut(ks: &gpui::Keystroke) -> Option<ChatFontSizeAction> {
+    [
+        ("zoomIn", ChatFontSizeAction::Increase),
+        ("zoomOut", ChatFontSizeAction::Decrease),
+        ("zoomReset", ChatFontSizeAction::Reset),
+    ]
+    .into_iter()
+    .find(|(id, _)| crate::hotkeys::keystroke_matches(id, ks))
+    .map(|(_, action)| action)
+}
+
+/// 菜单项领位图标（14px、弱化前景，shadcn 菜单里 svg 的 `text-muted-foreground`）。
+pub(super) fn menu_icon(shape: &'static [mt_ui::icons::Shape]) -> gpui::AnyElement {
+    icon(shape, 14.0, ui::text_muted()).into_any_element()
+}
+
+/// 聊天右键菜单的版式：最小宽 224px（orca `min-w-56`）。
+pub(super) fn pane_menu_options() -> crate::menu::MenuOptions {
+    crate::menu::MenuOptions {
+        min_width: Some(px(224.0)),
+        ..Default::default()
     }
+}
+
+/// ⚙ 聊天设置菜单的条目（每次 keep-open 项执行完由菜单重建，数值与禁用态随之刷新）。
+fn chat_settings_menu_entries(store: &Entity<AppStore>, cx: &mut App) -> Vec<crate::menu::MenuEntry> {
+    use crate::menu::{MenuEntry, MenuItem};
+    let (size, width) = {
+        let s = store.read(cx);
+        (s.chat_font_size(), s.chat_content_width())
+    };
+    let mut entries = vec![MenuEntry::HeaderValue(
+        t("agentSession", "textSizeLabel").into(),
+        tr!("agentSession", "fontSizePx", size = size).into(),
+    )];
+    for (action, label_key, shape, hotkey_id) in [
+        (ChatFontSizeAction::Increase, "increaseFontSize", ICON_PLUS, "zoomIn"),
+        (ChatFontSizeAction::Decrease, "decreaseFontSize", ICON_MINUS, "zoomOut"),
+        (ChatFontSizeAction::Reset, "fontSizeReset", ICON_RESET, "zoomReset"),
+    ] {
+        let store = store.clone();
+        entries.push(
+            MenuItem::new(t("agentSession", label_key))
+                .icon(move |_, _| menu_icon(shape))
+                .shortcut(crate::hotkeys::hotkey_label(hotkey_id))
+                .disabled(!chat_font_size_action_enabled(size, action))
+                .keep_open()
+                .on_click(move |_window, cx| apply_chat_font_size_action(&store, action, cx))
+                .into(),
+        );
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Header(t("agentSession", "widthLabel").into()));
+    for (value, label_key) in [
+        ("comfortable", "widthComfortable"),
+        ("wide", "widthWide"),
+        ("full", "widthFull"),
+    ] {
+        let store = store.clone();
+        let mut item = MenuItem::new(t("agentSession", label_key)).on_click(move |_window, cx| {
+            store.update(cx, |s, cx| s.set_chat_content_width(value, cx));
+        });
+        if width == value {
+            item = item.icon(|_, _| menu_icon(ICON_CHECK));
+        }
+        entries.push(item.into());
+    }
+    entries
+}
+
+/// 按动作改聊天字号（到边界时不动）。
+fn apply_chat_font_size_action(store: &Entity<AppStore>, action: ChatFontSizeAction, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        let current = s.chat_font_size();
+        if !chat_font_size_action_enabled(current, action) {
+            return;
+        }
+        s.set_chat_font_size(chat_font_size_for_action(current, action), cx);
+    });
 }
 
 fn skill_source_badge(kind: SkillSourceKind) -> &'static str {
@@ -5809,6 +6230,7 @@ mod tests {
                         v,
                         &approval,
                         &v.question_drafts,
+                        false,
                         tokens,
                         typo,
                         cx,
@@ -5820,6 +6242,7 @@ mod tests {
                         v,
                         &plan_approval,
                         &v.question_drafts,
+                        false,
                         tokens,
                         typo,
                         cx,
@@ -5831,6 +6254,7 @@ mod tests {
                         v,
                         &question,
                         &v.question_drafts,
+                        false,
                         tokens,
                         typo,
                         cx,
@@ -6205,6 +6629,7 @@ mod tests {
         cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
         cx.update(toast::init);
+        cx.update(crate::menu::init);
 
         let config = mt_config::AppConfig::default();
         let store = cx.new(|cx| AppStore::git_test_store(config, cx));
@@ -6329,18 +6754,16 @@ mod tests {
                 .any(|r| matches!(r, TimelineRow::WorkLog { .. })))
         );
 
-        // 3. 切换字号与内容列宽（Wide / Full）+ 打开外观弹窗绘制无 panic
+        // 3. 切换字号与内容列宽（Wide / Full）+ 打开 ⚙ 聊天设置菜单绘制无 panic
         vcx.update(|window, cx| {
             store.update(cx, |s, cx| {
                 s.set_chat_font_size(Some(16), cx);
                 s.set_chat_content_width("wide", cx);
             });
-            view.update(cx, |v, cx| {
-                v.appearance_menu_open = true;
-                cx.notify();
-            });
+            view.update(cx, |v, cx| v.open_chat_settings_menu(window, cx));
             let _ = window.draw(cx);
         });
+        assert!(vcx.update(|_, cx| crate::menu::is_open(cx)));
         assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 16);
         assert_eq!(store.read_with(&*vcx, |s, _| s.chat_content_width()), "wide");
     }
@@ -7824,5 +8247,424 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    // ─── B1：面板骨架（orca 对标）────────────────────────────────
+
+    /// B1 测试公共装配：菜单层、toast 层、一个 Claude 会话视图。
+    fn b1_view(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<AgentSessionView>,
+        &mut gpui::VisualTestContext,
+        Entity<AppStore>,
+        Arc<AgentSessionManager>,
+        AgentSessionId,
+    ) {
+        use mt_app_core::agent_session::AgentDriverKind;
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        cx.update(crate::menu::init);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let id = created.id.clone();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        (view, vcx, store, mgr, id)
+    }
+
+    /// 一轮「用户提问 → 助手回答」的已完成回合。
+    fn b1_finished_turn(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId, user: &str, answer: &str) {
+        use mt_app_core::agent_session::{DriverEvent, TurnOutcome};
+        mgr.apply_driver_events_batch(
+            id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: format!("t-{user}"),
+                    user_submission: Some(ComposerSubmission {
+                        text: user.into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: format!("a-{user}"),
+                    delta: answer.into(),
+                },
+                DriverEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                    cost_usd: None,
+                    now_ms: 2000,
+                },
+            ],
+        );
+    }
+
+    /// R5#12：⚙ 菜单 = 「文字大小 … N px」标签行 + 增大 / 减小 / 重置（执行后不关菜单、数值与禁用态
+    /// 随之刷新）+ 宽度三选一（选完关菜单）。
+    #[gpui::test]
+    fn b1_齿轮菜单字号项不关菜单且数值刷新(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, store, _mgr, _id) = b1_view(cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| v.open_chat_settings_menu(window, cx));
+        });
+        let text_size = t("agentSession", "textSizeLabel");
+        let px_label = |n: u32| tr!("agentSession", "fontSizePx", size = n);
+        let increase = t("agentSession", "increaseFontSize");
+        let decrease = t("agentSession", "decreaseFontSize");
+        let reset = t("agentSession", "fontSizeReset");
+        let entries = vcx.update(|_, cx| crate::menu::open_entries_snapshot(cx)).unwrap();
+        assert_eq!(entries[0], format!("# {text_size} | {}", px_label(13)));
+        assert_eq!(entries[1], increase);
+        assert_eq!(entries[2], decrease);
+        assert_eq!(entries[3], format!("{reset} [disabled]"), "缺省字号时「重置」禁用");
+        assert_eq!(entries[4], "---");
+        assert_eq!(entries[5], format!("# {}", t("agentSession", "widthLabel")));
+        assert_eq!(entries.len(), 9);
+
+        assert!(vcx.update(|window, cx| crate::menu::activate_open_item(increase, window, cx)));
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 14);
+        assert!(vcx.update(|_, cx| crate::menu::is_open(cx)), "字号项执行后菜单不关");
+        let entries = vcx.update(|_, cx| crate::menu::open_entries_snapshot(cx)).unwrap();
+        assert_eq!(entries[0], format!("# {text_size} | {}", px_label(14)));
+        assert_eq!(entries[3], reset, "离开缺省后「重置」可用");
+
+        assert!(vcx.update(|window, cx| crate::menu::activate_open_item(reset, window, cx)));
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 13);
+        assert!(store.read_with(&*vcx, |s, _| s.config().chat_font_size.is_none()));
+
+        let wide = t("agentSession", "widthWide");
+        assert!(vcx.update(|window, cx| crate::menu::activate_open_item(wide, window, cx)));
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_content_width()), "wide");
+        assert!(!vcx.update(|_, cx| crate::menu::is_open(cx)), "宽度项选完关菜单");
+    }
+
+    /// R5#24：焦点在面板里时 Ctrl+= / Ctrl+- / Ctrl+0 只改聊天字号（终端字号不动）。
+    #[gpui::test]
+    fn b1_面板内缩放快捷键只改聊天字号(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, store, _mgr, _id) = b1_view(cx);
+        let terminal_before = store.read_with(&*vcx, |s, _| s.config().terminal_font_size);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| v.focus_composer(window, cx));
+        });
+        let (zoom_in, zoom_out, zoom_reset) = if cfg!(target_os = "macos") {
+            ("cmd-=", "cmd--", "cmd-0")
+        } else {
+            ("ctrl-=", "ctrl--", "ctrl-0")
+        };
+        vcx.simulate_keystrokes(zoom_in);
+        vcx.simulate_keystrokes(zoom_in);
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 15);
+        vcx.simulate_keystrokes(zoom_out);
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 14);
+        vcx.simulate_keystrokes(zoom_reset);
+        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 13);
+        assert_eq!(
+            store.read_with(&*vcx, |s, _| s.config().terminal_font_size),
+            terminal_before,
+            "聊天面板里的缩放键不碰终端字号"
+        );
+        assert!(
+            view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().is_empty()),
+            "缩放键不往输入框里打字"
+        );
+    }
+
+    /// R5#27 / R1#37：焦点在时间线上时，可打印键转进输入框并聚焦；Backspace 只聚焦不删字。
+    #[gpui::test]
+    fn b1_时间线获焦时打字转入输入框(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        b1_finished_turn(&mgr, &id, "hello", "world");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| v.timeline_focus.focus(window, cx));
+        });
+        vcx.simulate_keystrokes("a");
+        let (text, composer_focused) = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                (
+                    v.composer_input.read(cx).value().to_string(),
+                    v.composer_input.read(cx).focus_handle(cx).is_focused(window),
+                )
+            })
+        });
+        assert_eq!(text, "a");
+        assert!(composer_focused, "打字后焦点落到输入框");
+
+        vcx.update(|window, cx| view.update(cx, |v, cx| v.timeline_focus.focus(window, cx)));
+        vcx.simulate_keystrokes("backspace");
+        let (text, composer_focused) = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                (
+                    v.composer_input.read(cx).value().to_string(),
+                    v.composer_input.read(cx).focus_handle(cx).is_focused(window),
+                )
+            })
+        });
+        assert_eq!(text, "a", "Backspace 只把焦点交给输入框，不删字");
+        assert!(composer_focused);
+    }
+
+    /// R5#28：时间线获焦时 Home / End 滚到顶 / 回到最新（End 恢复跟随）。
+    #[gpui::test]
+    fn b1_阅读滚动键滚时间线(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        for i in 0..12 {
+            b1_finished_turn(&mgr, &id, &format!("q{i}"), &"一段较长的回答。".repeat(20));
+        }
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| v.timeline_focus.focus(window, cx));
+        });
+        assert!(view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).is_following_tail()));
+        vcx.simulate_keystrokes("home");
+        let (following, top) = view.read_with(&*vcx, |v, cx| {
+            let sc = v.scroller_state.read(cx);
+            (sc.is_following_tail(), sc.logical_scroll_top().item_ix)
+        });
+        assert!(!following, "Home 脱离跟随");
+        assert_eq!(top, 0, "Home 滚到第一行");
+        vcx.simulate_keystrokes("end");
+        assert!(
+            view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).is_following_tail()),
+            "End 回到最新并恢复跟随"
+        );
+    }
+
+    /// R4#1 / R1#39：待处理交互卡顶替整个输入框，草稿不丢；正打着草稿时卡片不抢默认按钮焦点
+    /// （`yielded_to_draft`，Enter 不会误批准）；卡片离开后输入框回来、草稿还在。
+    #[gpui::test]
+    fn b1_交互卡顶替输入框且草稿不丢(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{ApprovalDetail, DriverEvent};
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.composer_input
+                    .update(cx, |inp, cx| inp.set_value("还没写完的草稿", window, cx));
+                v.focus_composer(window, cx);
+            });
+        });
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t-card".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "deploy".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::ToolApproval {
+                    request_id: "req-card".into(),
+                    tool_use_id: None,
+                    tool_name: "Bash".into(),
+                    title: "Run".into(),
+                    detail: ApprovalDetail::Command {
+                        command: "echo hi".into(),
+                        cwd: None,
+                        reason: None,
+                    },
+                    suggestions: vec![],
+                    decision_reason: None,
+                    blocked_path: None,
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        let (yielded, card_focused, draft) = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                (
+                    v.interaction_card.yielded_to_draft,
+                    v.interaction_card.card_focus.is_focused(window),
+                    v.composer_input.read(cx).value().to_string(),
+                )
+            })
+        });
+        assert!(yielded, "正打着草稿：卡片让位，Enter 不批准");
+        assert!(card_focused, "焦点交给卡片容器（输入框已被顶替）");
+        assert_eq!(draft, "还没写完的草稿", "草稿留在输入框实体里");
+        assert!(
+            view.read_with(&*vcx, |v, _| v.card_was_shown),
+            "交互卡在场"
+        );
+
+        // 交互处理完：卡片离开，输入框回来并拿回焦点，草稿原样
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![DriverEvent::InteractionResolved {
+                request_id: "req-card".into(),
+                denied: true,
+                summary_text: None,
+            }],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        let (draft, composer_focused) = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                (
+                    v.composer_input.read(cx).value().to_string(),
+                    v.composer_input.read(cx).focus_handle(cx).is_focused(window),
+                )
+            })
+        });
+        assert_eq!(draft, "还没写完的草稿");
+        assert!(composer_focused, "卡片离开后焦点回到输入框");
+    }
+
+    /// R5#11 / R5#25 / R5#26：面板右键菜单 = 在聊天中查找 / 复制上下文 /（有 CLI 会话 ID 时）复制
+    /// 会话 ID / 关闭标签页；复制上下文写进剪贴板的是交接摘录，复制会话 ID 写的是 CLI 会话 ID。
+    #[gpui::test]
+    fn b1_面板右键菜单复制上下文与会话id(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::DriverEvent;
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        // 还没有任何消息：复制上下文报「没有可用的聊天上下文」，剪贴板不动
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".into()));
+            view.update(cx, |v, cx| v.copy_session_context(window, cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+            Some("sentinel".to_string())
+        );
+
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![DriverEvent::Initialized {
+                cli_session_id: Some("cli-b1".into()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                models: vec![],
+                efforts: vec![],
+                commands: vec![],
+                skills: vec![],
+            }],
+        );
+        b1_finished_turn(&mgr, &id, "请检查 README", "已检查，没有问题。");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+
+        let labels: Vec<String> = vcx.update(|window, cx| {
+            let entries = AgentSessionView::pane_menu_entries(&view, cx);
+            crate::menu::show_with(
+                gpui::point(px(10.0), px(10.0)),
+                entries,
+                pane_menu_options(),
+                window,
+                cx,
+            );
+            crate::menu::open_entries_snapshot(cx).unwrap()
+        });
+        assert_eq!(
+            labels,
+            vec![
+                t("agentSession", "findInChat").to_string(),
+                t("agentSession", "copyContext").to_string(),
+                "---".to_string(),
+                t("agentSession", "copySessionId").to_string(),
+                "---".to_string(),
+                t("agentSession", "closeTab").to_string(),
+            ]
+        );
+
+        assert!(vcx.update(|window, cx| {
+            crate::menu::activate_open_item(t("agentSession", "copyContext"), window, cx)
+        }));
+        let copied = vcx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .unwrap_or_default();
+        assert!(copied.contains("请检查 README"), "上下文含用户消息：{copied}");
+        assert!(copied.contains("已检查，没有问题。"), "上下文含助手回答：{copied}");
+
+        vcx.update(|window, cx| {
+            let entries = AgentSessionView::pane_menu_entries(&view, cx);
+            crate::menu::show_with(
+                gpui::point(px(10.0), px(10.0)),
+                entries,
+                pane_menu_options(),
+                window,
+                cx,
+            );
+        });
+        assert!(vcx.update(|window, cx| {
+            crate::menu::activate_open_item(t("agentSession", "copySessionId"), window, cx)
+        }));
+        assert_eq!(
+            vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+            Some("cli-b1".to_string())
+        );
+    }
+
+    /// R5#10：贴底时不显示「回到最新」；往上滚超过 48px 显示，End 回到最新后收起。
+    #[gpui::test]
+    fn b1_回到最新按钮只在离底超过阈值时出现(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        for i in 0..12 {
+            b1_finished_turn(&mgr, &id, &format!("q{i}"), &"一段较长的回答。".repeat(20));
+        }
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(!view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.scroller_state.update(cx, |sc, cx| sc.scroll_by(-20.0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()),
+            "离底 20px 还不显示"
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.scroller_state.update(cx, |sc, cx| sc.scroll_by(-200.0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx)));
+            let _ = window.draw(cx);
+        });
+        assert!(!view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()));
     }
 }

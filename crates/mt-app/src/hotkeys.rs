@@ -979,6 +979,26 @@ pub fn hotkey_label(id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 一次按键是否命中 `id` **此刻**生效的键位(只认单键;解绑 / 认不出的 id 返回 `false`)。
+///
+/// 给不经 keymap 派发、在视图自己的 `on_key_down` 里认键的地方用 —— 聊天面板的
+/// Ctrl+= / Ctrl+- / Ctrl+0 只在焦点落在面板里时改聊天字号(orca `use-native-chat-font-size`
+/// 按 `zoom.in/out/reset` 的键位认),与终端那三条 action 共用同一份改键结果。
+pub fn keystroke_matches(id: &str, typed: &Keystroke) -> bool {
+    let Some(def) = find(id) else {
+        return false;
+    };
+    let Some(binding) = APPLIED
+        .with(|applied| effective_keystroke_for(def, &applied.borrow(), Platform::current()))
+    else {
+        return false;
+    };
+    let Some(target) = parse_single(&binding) else {
+        return false;
+    };
+    typed.modifiers == target.modifiers && typed.key.eq_ignore_ascii_case(&target.key)
+}
+
 /// tooltip 里那个 `{shortcut}` 的取值:有键位就是显示串,解绑了是「未设置」——
 /// 「在终端中查找(未设置)」比留一对空括号好认。
 pub fn hotkey_tip(id: &str) -> String {

@@ -202,7 +202,14 @@ pub enum MenuEntry {
     /// 最早的消费方是终端右键的「SSH 连接」子菜单(连接按 group 分段),那里现已
     /// 换成自绘的快速连接面板;Git 面板的拉取方式、分支操作菜单与启动器段仍在用。
     Header(SharedString),
+    /// 左标签、右侧弱化数值的标签行(不可交互)。聊天 ⚙ 菜单的「文字大小 … 13 px」
+    /// (orca `DropdownMenuLabel` + 右侧 muted 数值)。
+    HeaderValue(SharedString, SharedString),
 }
+
+/// [`show_live`] 的条目构造器:菜单打开时调一次,之后每次「不关菜单」的项
+/// ([`MenuItem::keep_open`])执行完再调一次,把禁用态 / 数值刷新成执行后的样子。
+pub type MenuBuilder = Rc<dyn Fn(&mut App) -> Vec<MenuEntry>>;
 
 /// 一个可点的菜单项。
 pub struct MenuItem {
@@ -225,6 +232,8 @@ pub struct MenuItem {
     /// 展开/坐标/关闭语义完全相同,只是内容由调用方画。
     submenu_element: Option<SubmenuRender>,
     on_click: Option<MenuHandler>,
+    /// 执行后不关菜单(orca 字号项的 `preventDefault`):连按「增大字号」不用反复打开。
+    keep_open: bool,
 }
 
 impl MenuItem {
@@ -239,7 +248,14 @@ impl MenuItem {
             submenu: Vec::new(),
             submenu_element: None,
             on_click: None,
+            keep_open: false,
         }
+    }
+
+    /// 点击 / 回车执行后菜单保持打开。由 [`show_live`] 打开的菜单随后按构造器重建条目。
+    pub fn keep_open(mut self) -> Self {
+        self.keep_open = true;
+        self
     }
 
     /// 标题左侧挂一枚领位图标(每帧重绘调用,见 [`MenuIcon`])。
@@ -369,6 +385,10 @@ pub struct MenuOptions {
     ///
     /// 给的值再大也超不过视口那道兜底 —— 两者取小。
     pub max_height: Option<Pixels>,
+    /// `true` = `position` 是根面板的**右上角**(下拉菜单与触发钮右缘对齐,orca `align="end"`)。
+    pub anchor_right: bool,
+    /// 根面板最小宽度(缺省 160px)。
+    pub min_width: Option<Pixels>,
 }
 
 impl MenuOptions {
@@ -376,6 +396,7 @@ impl MenuOptions {
     pub fn max_height(height: Pixels) -> Self {
         Self {
             max_height: Some(height),
+            ..Self::default()
         }
     }
 }
@@ -402,6 +423,8 @@ struct OpenMenu {
     /// 还在退场的都在表里,退场播完由 render 摘掉。每层各管各的:上一层还没长全时又展开
     /// 下一层,上一层照常长完;收起一层时它里面更深的几层同一刻一起收(见 [`retarget_panels`])。
     panels: HashMap<Vec<usize>, Presence>,
+    /// [`show_live`] 打开的菜单的条目构造器(`keep_open` 项执行后重建条目用)。
+    rebuild: Option<MenuBuilder>,
 }
 
 #[derive(Default)]
@@ -453,6 +476,31 @@ pub fn show_with(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_menu(position, entries, options, None, window, cx);
+}
+
+/// 条目随状态刷新的菜单:`build` 现在调一次出条目,之后每个 [`MenuItem::keep_open`]
+/// 项执行完再调一次(禁用态、标签行数值跟着变)。
+pub fn show_live(
+    position: Point<Pixels>,
+    options: MenuOptions,
+    build: impl Fn(&mut App) -> Vec<MenuEntry> + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let build: MenuBuilder = Rc::new(build);
+    let entries = build(cx);
+    open_menu(position, entries, options, Some(build), window, cx);
+}
+
+fn open_menu(
+    position: Point<Pixels>,
+    entries: Vec<MenuEntry>,
+    options: MenuOptions,
+    rebuild: Option<MenuBuilder>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if entries.is_empty() {
         return;
     }
@@ -485,9 +533,54 @@ pub fn show_with(
             reveal,
             // 还没有子面板:第一次真展开时才进表、起播
             panels: HashMap::new(),
+            rebuild,
         });
         cx.notify();
     });
+}
+
+/// 当前开着的菜单的条目快照:每项一行(禁用项带 ` [disabled]`,标签行以 `# ` 起头)。测试探针。
+#[cfg(test)]
+pub fn open_entries_snapshot(cx: &App) -> Option<Vec<String>> {
+    let menu = layer(cx).read(cx);
+    let open = menu.open.as_ref()?;
+    Some(
+        open.entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(item) => format!(
+                    "{}{}",
+                    item.label,
+                    if item.disabled { " [disabled]" } else { "" }
+                ),
+                MenuEntry::Separator => "---".to_string(),
+                MenuEntry::Header(text) => format!("# {text}"),
+                MenuEntry::HeaderValue(text, value) => format!("# {text} | {value}"),
+            })
+            .collect(),
+    )
+}
+
+/// 按标签执行当前根菜单里的一项,语义同鼠标点击(测试用)。找不到 / 点不动返回 `false`。
+#[cfg(test)]
+pub fn activate_open_item(label: &str, window: &mut Window, cx: &mut App) -> bool {
+    let entity = layer(cx);
+    entity.update(cx, |menu, cx| {
+        let Some(index) = menu.open.as_ref().and_then(|open| {
+            open.entries.iter().position(|entry| {
+                matches!(entry, MenuEntry::Item(item) if item.label.as_ref() == label)
+            })
+        }) else {
+            return false;
+        };
+        menu.run_item(&[], index, window, cx)
+    })
+}
+
+/// 菜单此刻开着吗(测试用)。
+#[cfg(test)]
+pub fn is_open(cx: &App) -> bool {
+    layer(cx).read(cx).open.is_some()
 }
 
 /// 关掉当前菜单(幂等)。焦点还给打开菜单前的那个元素。
@@ -1039,20 +1132,51 @@ impl ContextMenu {
                 let Some((ancestors, index)) = self.active_pos() else {
                     return false;
                 };
-                let handler = self
-                    .item_at(&ancestors, index)
-                    .filter(|item| item.is_actionable())
-                    .and_then(|item| item.on_click.clone());
                 // 选中的是子菜单父项 / 禁用项时不做事,但这一下仍算菜单吃掉了
                 // (原版:active 只要是 `.ctx-menu-item` 就 preventDefault)
-                if let Some(handler) = handler {
-                    // 与鼠标点击同一条顺序:先收菜单(顺带还焦点)再跑动作
-                    self.dismiss(window, cx);
-                    handler(window, cx);
-                }
+                self.run_item(&ancestors, index, window, cx);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// 执行一项(点击与回车共用)。普通项先收菜单(顺带还焦点)再跑动作 —— 动作可能同步开
+    /// 一个输入弹窗并聚焦输入框,反过来的话还原焦点会把光标从那儿抢走;`keep_open` 项跑完
+    /// 动作后菜单留着,条目按构造器重建。点不动的项返回 `false`。
+    fn run_item(
+        &mut self,
+        ancestors: &[usize],
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((handler, keep_open)) = self
+            .item_at(ancestors, index)
+            .filter(|item| item.is_actionable())
+            .and_then(|item| item.on_click.clone().map(|h| (h, item.keep_open)))
+        else {
+            return false;
+        };
+        if keep_open {
+            handler(window, cx);
+            self.rebuild_entries(cx);
+            cx.notify();
+        } else {
+            self.dismiss(window, cx);
+            handler(window, cx);
+        }
+        true
+    }
+
+    /// [`show_live`] 打开的菜单按构造器重建条目(展开路径与键盘选中项保留)。
+    fn rebuild_entries(&mut self, cx: &mut App) {
+        let Some(build) = self.open.as_ref().and_then(|open| open.rebuild.clone()) else {
+            return;
+        };
+        let entries = build(cx);
+        if let Some(open) = self.open.as_mut() {
+            open.entries = entries;
         }
     }
 
@@ -1075,10 +1199,15 @@ impl ContextMenu {
         let is_root = ancestors.is_empty();
         let (progress, live) = panel_motion(menu, &ancestors, interactive, window);
 
+        let min_w = menu
+            .options
+            .min_width
+            .filter(|_| is_root)
+            .unwrap_or(px(160.0));
         let panel = div()
             .flex()
             .flex_col()
-            .min_w(px(160.0))
+            .min_w(min_w)
             .p(px(4.0))
             // 框体(圆角 / 边框色 / 底色 / 阴影)由开合动画按插值矩形画(`panel_chrome`),
             // 这里只留版式:边框宽度照占位
@@ -1108,6 +1237,31 @@ impl ContextMenu {
                             .text_size(ui::font_px(10.0))
                             .text_color(ui::text_muted())
                             .child(text.clone()),
+                    );
+                }
+                MenuEntry::HeaderValue(text, value) => {
+                    // orca 的 `DropdownMenuLabel` 不留图标槽,标签贴左缘起笔
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(20.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .text_size(ui::font_px(12.0))
+                            .child(
+                                div()
+                                    .text_color(ui::text_secondary())
+                                    .child(text.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(ui::font_px(11.0))
+                                    .text_color(ui::text_muted())
+                                    .child(value.clone()),
+                            ),
                     );
                 }
                 MenuEntry::Item(item) => {
@@ -1365,14 +1519,12 @@ impl ContextMenu {
 
         if interactive {
             match (item.is_actionable(), handler) {
-                (true, Some(handler)) => {
+                (true, Some(_)) => {
+                    let item_ancestors = ancestors.to_vec();
                     row = row.on_click(cx.listener(move |this, _event, window, cx| {
                         cx.stop_propagation();
-                        // 先收菜单(顺带把焦点还回去)再跑动作 —— 动作可能同步开一个
-                        // 输入弹窗并聚焦输入框,反过来的话还原焦点会把光标从那儿抢走。
-                        // 动作当场执行,菜单自己播退场
-                        this.dismiss(window, cx);
-                        handler(window, cx);
+                        // 顺序与 `keep_open` 的分支见 `run_item`
+                        this.run_item(&item_ancestors, index, window, cx);
                     }));
                 }
                 // 子菜单父项 / 禁用项:点自己不触发动作、也不关菜单
@@ -1484,6 +1636,11 @@ impl Render for ContextMenu {
             return div();
         };
         let (position, focus) = (menu.position, menu.focus.clone());
+        let corner = if menu.options.anchor_right {
+            gpui::Anchor::TopRight
+        } else {
+            gpui::Anchor::TopLeft
+        };
         // 根面板开合(`overlay_motion::reveal_box`)。**浮层豁免面**:
         // 系统开着「减少动画」照播(见 `mt_ui::motion` 的豁免表)。
         let panel = self.render_panel(menu, &menu.entries, Vec::new(), interactive, window, cx);
@@ -1516,6 +1673,7 @@ impl Render for ContextMenu {
                         .child(
                             anchored()
                                 .position(position)
+                                .anchor(corner)
                                 .snap_to_window_with_margin(px(4.0))
                                 .child(
                                     div()
@@ -2041,6 +2199,7 @@ mod tests {
                     focus: cx.focus_handle(),
                     reveal: opened(),
                     panels: HashMap::from([(vec![0], opened())]),
+                    rebuild: None,
                 });
                 cx.notify();
             });

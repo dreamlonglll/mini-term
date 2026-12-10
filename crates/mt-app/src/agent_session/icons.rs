@@ -117,44 +117,6 @@ pub(super) const ICON_MCP: &[Shape] = &[Shape::line(
     ]),
 )];
 
-/// Git 分支 / 子代理（分叉节点）。
-pub(super) const ICON_BRANCH: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Circle {
-            c: (u(4.8), u(4.0)),
-            r: u(1.6),
-        },
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Circle {
-            c: (u(4.8), u(12.0)),
-            r: u(1.6),
-        },
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Circle {
-            c: (u(11.4), u(6.2)),
-            r: u(1.6),
-        },
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(4.8), u(5.6)), (u(4.8), u(10.4))]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(4.8), u(9.2)), (u(11.4), u(7.8))]),
-    ),
-];
-
 /// 星芒（思考 / 空态 / GUI Agent 会话页签标识）。
 pub(crate) const ICON_SPARKLE: &[Shape] = &[Shape::line(
     Ink::Current,
@@ -721,6 +683,69 @@ pub(super) const ICON_MORE: &[Shape] = &[
             c: (u(12.4), u(8.0)),
             r: u(1.15),
         },
+    ),
+];
+
+/// 减号（⚙ 菜单「减小字体大小」，lucide `Minus`）。
+pub(super) const ICON_MINUS: &[Shape] = &[Shape::line(
+    Ink::Current,
+    STROKE,
+    Geom::Polyline(&[(u(3.5), u(8.0)), (u(12.5), u(8.0))]),
+)];
+
+/// 逆时针回转（⚙ 菜单「重置」，lucide `RotateCcw`）。
+pub(super) const ICON_RESET: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Arc {
+            c: (u(8.0), u(8.0)),
+            r: u(5.2),
+            from: 200.0,
+            sweep: 290.0,
+        },
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(2.6), u(3.2)), (u(2.9), u(6.4)), (u(6.0), u(6.0))]),
+    ),
+];
+
+/// 对话气泡（空态，lucide `MessageSquare`）。
+pub(super) const ICON_MESSAGE_SQUARE: &[Shape] = &[Shape::line(
+    Ink::Current,
+    STROKE_THIN,
+    Geom::Polygon(&[
+        (u(2.4), u(3.0)),
+        (u(13.6), u(3.0)),
+        (u(13.6), u(10.6)),
+        (u(5.4), u(10.6)),
+        (u(2.4), u(13.4)),
+    ]),
+)];
+
+/// 引号（右键「添加到聊天」，lucide `TextQuote`）。
+pub(super) const ICON_QUOTE: &[Shape] = &[
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(3.0), u(3.4)), (u(3.0), u(12.6))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(6.2), u(4.6)), (u(13.4), u(4.6))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(6.2), u(8.0)), (u(13.4), u(8.0))]),
+    ),
+    Shape::line(
+        Ink::Current,
+        STROKE_THIN,
+        Geom::Polyline(&[(u(6.2), u(11.4)), (u(11.0), u(11.4))]),
     ),
 ];
 

@@ -370,8 +370,13 @@ use mt_i18n::{
 /// 2359 → 2364：B0 功能缺陷修复，照 orca 文案补排队编辑冲突回填（`agentSession.queuedEdit{Changed,Gone}`）
 /// 与草稿缺图提示（`agentSession.{imageNotBroughtBack,pastedImageNotBroughtBack,removeImageToSend,
 /// removeImagesToSend}`），旧的 `agentSession.missingImageAttachment` 由 `imageNotBroughtBack` 取代（+6 −1）。
+///
+/// 2364 → 2395：B1 面板骨架与视觉 token 对齐 orca —— `agentSession` 补 ⚙ 下拉菜单（聊天设置 / 文字大小 /
+/// 增减字号）、空态 / 加载中 / 加载失败态、pane 右键菜单（复制上下文 / 复制会话 ID / 关闭标签页）共 17 条，⚙ 自绘卡片
+/// 下线删去 `appearanceSettings` / `fontSizeLabel` / `runningEnter{,Queue,Steer}Label` / `sessionClosed` 6 条；
+/// 设置页聊天外观补字体、代码字号、行高、对比度、整体重置与两项行为开关共 20 条（+37 −6）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2364;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2395;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

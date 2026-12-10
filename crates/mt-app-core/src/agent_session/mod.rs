@@ -3,6 +3,7 @@
 //! 本模块位于 `mt-app-core`：零 GPUI、零 tokio、零 `mt-remote` 依赖，
 //! 供 `mt-service::agent_session`（无头运行时）与 `mt-app::agent_session`（GPUI 视图）共用。
 
+pub mod chat_layout;
 pub mod composer_logic;
 pub mod composer_menu;
 pub mod model;
@@ -10,9 +11,11 @@ pub mod presentation;
 pub mod queue;
 pub mod reducer;
 pub mod row_diff;
+pub mod session_context;
 pub mod stream_md;
 pub mod tools;
 
+pub use chat_layout::*;
 pub use composer_logic::*;
 pub use composer_menu::*;
 pub use model::*;
@@ -24,5 +27,6 @@ pub use reducer::{
     reduce_events_batch,
 };
 pub use row_diff::{KeyedRow, RowDiff, diff_keyed_rows};
+pub use session_context::{build_handoff_context, session_context_for_copy};
 pub use stream_md::{StreamingMarkdownSplit, split_streaming_markdown};
 pub use tools::*;

@@ -42,10 +42,14 @@ pub const COMPOSER_CONTEXT: &str = "AgentSessionComposer";
 pub const EFFORT_SLIDER_CONTEXT: &str = "AgentEffortSlider";
 
 /// 渲染底部居中浮空 Composer（排队卡 + 补全浮层 + 浮出弹窗 + 输入卡）。
+///
+/// `input_visible = false`：有待处理的审批 / 提问，交互卡顶替了输入框（orca `composerShown =
+/// prompt === null`），只留排队列表；输入框实体与草稿原样留着，卡片离开后原样回来。
 pub(super) fn render_composer(
     view: &AgentSessionView,
     state: &AgentThreadState,
     enter_to_queue: bool,
+    input_visible: bool,
     tokens: ChatTokens,
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
@@ -99,6 +103,15 @@ pub(super) fn render_composer(
     let ultra_narrow = view.panel_width_px < 420.0;
 
     let queued_bar = render_queued_card(view, state, tokens, typo, cx);
+    if !input_visible {
+        return div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(queued_bar)
+            .into_any_element();
+    }
     let completion_popup = view
         .completion
         .as_ref()
@@ -612,7 +625,7 @@ pub(super) fn render_composer(
                                                     },
                                                     14.0,
                                                     if has_text {
-                                                        gpui::white()
+                                                        tokens.primary_fg
                                                     } else {
                                                         tokens.text_muted
                                                     },
@@ -868,8 +881,10 @@ fn render_queued_card(
     }
     let count = state.queued_prompts.len();
     let paused = state.queue_paused;
-    let collapsed = view.queued_collapsed;
     let editing_id = view.editing_queued.as_ref().map(|(qid, _)| *qid);
+    // dock 放不下时先折起排队列表（orca dock-fit 首档）；正在原地编辑的那条不折
+    let collapsed =
+        view.queued_collapsed || (view.queue_folded_by_fit && editing_id.is_none());
 
     let mut card = div()
         .w_full()
@@ -1207,7 +1222,7 @@ fn render_editing_queued_banner(
                                 .rounded(px(5.0))
                                 .bg(tokens.accent)
                                 .text_size(typo.xxs_size())
-                                .text_color(gpui::white())
+                                .text_color(tokens.primary_fg)
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
                                 .child(t("agentSession", "saveEdit"))
@@ -1814,9 +1829,11 @@ fn render_model_effort_popover(
                                     .when(selected, |row| {
                                         row.child(icon(ICON_CHECK, 12.0, tokens.accent))
                                     })
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.select_model(mid.clone(), cx);
                                         this.model_popover_open = false;
+                                        // 选完焦点回输入框（orca `native-chat-picker-focus-return`）
+                                        this.focus_composer(window, cx);
                                         cx.notify();
                                     }))
                             })),
@@ -1959,9 +1976,11 @@ fn render_mode_popover(
                                     accent_c,
                                 )))
                             })
-                            .on_click(cx.listener(move |this, _, _window, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_permission_mode(mode, cx);
                                 this.mode_popover_open = false;
+                                // 选完焦点回输入框（orca `native-chat-picker-focus-return`）
+                                this.focus_composer(window, cx);
                                 cx.notify();
                             }))
                     })),

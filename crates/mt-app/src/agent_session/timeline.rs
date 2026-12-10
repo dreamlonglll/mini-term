@@ -38,6 +38,7 @@ use mt_app_core::agent_session::{
     linkify_verified_file_paths, should_collapse_user_message, split_streaming_markdown,
     split_turn_work_and_answer, tool_action_verb,
 };
+use mt_app_core::agent_session::chat_layout::TRANSCRIPT_COLUMN_PAD_PX;
 use mt_ui::icons::{StatusDot, StatusKind};
 
 use crate::file_viewer::sanitize_session_markdown;
@@ -45,13 +46,13 @@ use crate::i18n::{t, tr};
 use crate::menu::{self, MenuEntry, MenuItem};
 use crate::ui;
 
-use super::AgentSessionView;
+use super::{AgentSessionView, menu_icon, pane_menu_options};
 use super::code_block::{CODE_HEADER_HEIGHT, SessionCodeFeedback, session_code_block_actions};
 use super::diff_view::{render_inline_diff_card, render_turn_diff_summary_card};
 use super::icons::{
     ICON_ALERT, ICON_BOT, ICON_BRAIN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CLOSE, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_IMAGE, ICON_PLAN, ICON_REPLY, ICON_REWIND,
-    ICON_STOP, icon, tool_category_icon,
+    ICON_CLOSE, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_IMAGE, ICON_PLAN, ICON_QUOTE, ICON_REPLY,
+    ICON_REWIND, ICON_STOP, icon, tool_category_icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
 
@@ -1017,9 +1018,11 @@ pub(super) fn session_markdown_style(
     })
 }
 
-/// 居中阅读列包装：外层完全透明，内层按 `typo.max_width_px` 限制列宽（736 / 960 / Full）。
+/// 居中阅读列包装：外层左右留白 `typo.inset_x_px`（orca `nativeChatTranscriptOuterClass`：rail
+/// 显示时 `px-9`，否则 `px-3 sm:px-4`），内容列按 `typo.max_width_px` 限宽（736 / 960 / Full）
+/// 并自带 5px 内边距（`px-[5px]`）。
 fn centered(typo: ChatTypography, child: impl IntoElement) -> gpui::Div {
-    let mut inner = div().w_full().min_w_0();
+    let mut inner = div().w_full().min_w_0().px(px(TRANSCRIPT_COLUMN_PAD_PX));
     if let Some(max_w) = typo.max_width_px {
         inner = inner.max_w(px(max_w));
     }
@@ -1027,7 +1030,7 @@ fn centered(typo: ChatTypography, child: impl IntoElement) -> gpui::Div {
         .w_full()
         .flex()
         .justify_center()
-        .px(px(24.0))
+        .px(px(typo.inset_x_px))
         .child(inner.child(child))
 }
 
@@ -2116,7 +2119,7 @@ pub(super) fn render_row(
                                                         .rounded(px(6.0))
                                                         .bg(tokens.accent)
                                                         .text_size(typo.xxs_size())
-                                                        .text_color(gpui::white())
+                                                        .text_color(tokens.primary_fg)
                                                         .cursor_pointer()
                                                         .hover(|s| s.opacity(0.9))
                                                         .child(label)
@@ -2233,7 +2236,9 @@ fn extract_first_fenced_code(markdown: &str) -> Option<String> {
     None
 }
 
-/// §5.2 时间线右键菜单：Add to chat / 复制路径 / 复制代码 / 复制消息 / 回复 / 在聊天中查找 / 回到此处。
+/// §5.2 时间线右键菜单（orca `NativeChatContextMenuTargetItems` + 面板段）：
+/// Add to chat / 复制路径 / 复制代码 / 复制消息 / 回复 / 回到此处，分隔线后接面板级菜单项
+/// （在聊天中查找 / 复制上下文 / 复制会话 ID / 关闭标签页，见 `AgentSessionView::pane_menu_entries`）。
 #[allow(clippy::too_many_arguments)]
 fn show_message_context_menu(
     pos: gpui::Point<gpui::Pixels>,
@@ -2264,11 +2269,13 @@ fn show_message_context_menu(
         });
         let view_add = view.clone();
         entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "addToChat")).on_click(move |window, cx| {
-                view_add.update(cx, |this, cx| {
-                    this.append_quote_to_composer(&snippet, window, cx);
-                });
-            }),
+            MenuItem::new(t("agentSession", "addToChat"))
+                .icon(|_, _| menu_icon(ICON_QUOTE))
+                .on_click(move |window, cx| {
+                    view_add.update(cx, |this, cx| {
+                        this.append_quote_to_composer(&snippet, window, cx);
+                    });
+                }),
         ));
     }
 
@@ -2281,18 +2288,22 @@ fn show_message_context_menu(
             cwd.join(p).to_string_lossy().into_owned()
         };
         entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "copyLinkPath")).on_click(move |_window, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
-            }),
+            MenuItem::new(t("agentSession", "copyLinkPath"))
+                .icon(|_, _| menu_icon(ICON_COPY))
+                .on_click(move |_window, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
+                }),
         ));
     }
 
     // 3. 复制代码（若消息内含围栏代码块）
     if let Some(code_body) = extract_first_fenced_code(raw_text) {
         entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "copyCode")).on_click(move |_window, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(code_body.clone()));
-            }),
+            MenuItem::new(t("agentSession", "copyCode"))
+                .icon(|_, _| menu_icon(ICON_COPY))
+                .on_click(move |_window, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(code_body.clone()));
+                }),
         ));
     }
 
@@ -2300,50 +2311,48 @@ fn show_message_context_menu(
     if !trimmed.is_empty() {
         let copy_all = trimmed.clone();
         entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "copyMessage")).on_click(move |_window, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_all.clone()));
-            }),
+            MenuItem::new(t("agentSession", "copyMessage"))
+                .icon(|_, _| menu_icon(ICON_COPY))
+                .on_click(move |_window, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_all.clone()));
+                }),
         ));
 
         // 5. 回复（带结构化 ReplyQuote 写入回复条）
         let view_reply = view.clone();
         let reply_excerpt = trimmed.clone();
         entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "replyMessage")).on_click(move |window, cx| {
-                view_reply.update(cx, |this, cx| {
-                    this.start_reply_quote(author.into(), reply_excerpt.clone(), window, cx);
-                });
-            }),
+            MenuItem::new(t("agentSession", "replyMessage"))
+                .icon(|_, _| menu_icon(ICON_REPLY))
+                .on_click(move |window, cx| {
+                    view_reply.update(cx, |this, cx| {
+                        this.start_reply_quote(author.into(), reply_excerpt.clone(), window, cx);
+                    });
+                }),
         ));
     }
 
-    entries.push(MenuEntry::Separator);
-
-    // 6. 在聊天中查找（打开面板内 Ctrl+F 查找条）
-    {
-        let view_find = view.clone();
-        entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "findInChat")).on_click(move |window, cx| {
-                view_find.update(cx, |this, cx| {
-                    this.open_chat_find_bar(window, cx);
-                });
-            }),
-        ));
-    }
-
-    // 7. 回到此处（用户气泡专属，弹出 Rewind to here? 确认浮层）
+    // 6. 回到此处（用户气泡专属，弹出 Rewind to here? 确认浮层）
     if let Some((turn_seq, has_checkpoint)) = rewind_info {
         let view_rw = view.clone();
         entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "rewindToHere")).on_click(move |_window, cx| {
-                view_rw.update(cx, |this, cx| {
-                    this.open_rewind_here_dialog(turn_seq, has_checkpoint, cx);
-                });
-            }),
+            MenuItem::new(t("agentSession", "rewindToHere"))
+                .icon(|_, _| menu_icon(ICON_REWIND))
+                .on_click(move |_window, cx| {
+                    view_rw.update(cx, |this, cx| {
+                        this.open_rewind_here_dialog(turn_seq, has_checkpoint, cx);
+                    });
+                }),
         ));
     }
 
-    menu::show(pos, entries, window, cx);
+    // 7. 面板段（查找 / 复制上下文 / 复制会话 ID / 关闭标签页）
+    if !entries.is_empty() {
+        entries.push(MenuEntry::Separator);
+    }
+    entries.extend(AgentSessionView::pane_menu_entries(&view, cx));
+
+    menu::show_with(pos, entries, pane_menu_options(), window, cx);
 }
 
 fn render_user_attachments(

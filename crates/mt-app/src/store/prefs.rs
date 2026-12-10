@@ -115,6 +115,121 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::Settings));
     }
 
+    pub fn chat_code_font_size(&self) -> u32 {
+        self.config.resolved_chat_code_font_size()
+    }
+
+    pub fn chat_line_height(&self) -> f64 {
+        self.config.resolved_chat_line_height()
+    }
+
+    pub fn chat_contrast(&self) -> u32 {
+        self.config.resolved_chat_contrast()
+    }
+
+    /// 聊天字体（`None` = 跟随界面字体）。
+    pub fn chat_font_family(&self) -> Option<&str> {
+        self.config.chat_font_family.as_deref()
+    }
+
+    /// 聊天代码字号（`None` = 缺省 12）。
+    pub fn set_chat_code_font_size(&mut self, size: Option<u32>, cx: &mut Context<Self>) {
+        let next = size.map(|v| v.clamp(10, 24)).filter(|v| *v != 12);
+        if self.config.chat_code_font_size == next {
+            return;
+        }
+        self.config.chat_code_font_size = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 聊天正文行高系数（`None` = 缺省 1.5；两位小数后钳到 1.2–2.2）。
+    pub fn set_chat_line_height(&mut self, value: Option<f64>, cx: &mut Context<Self>) {
+        let next = value
+            .filter(|v| v.is_finite())
+            .map(|v| ((v * 100.0).round() / 100.0).clamp(1.2, 2.2))
+            .filter(|v| (*v - 1.5).abs() > f64::EPSILON);
+        if self.config.chat_line_height == next {
+            return;
+        }
+        self.config.chat_line_height = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 聊天文字对比度（`None` = 缺省 100）。
+    pub fn set_chat_contrast(&mut self, value: Option<u32>, cx: &mut Context<Self>) {
+        let next = value.map(|v| v.clamp(50, 150)).filter(|v| *v != 100);
+        if self.config.chat_contrast == next {
+            return;
+        }
+        self.config.chat_contrast = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 聊天字体（空串 = 跟随界面字体，写 `None`）。
+    pub fn set_chat_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
+        let next = family
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty());
+        if self.config.chat_font_family == next {
+            return;
+        }
+        self.config.chat_font_family = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    /// 「重置聊天外观」：字体、字号、代码字号、行高、对比度、宽度全回缺省
+    /// （orca `resetNativeChatAppearanceSettings`；行为开关不在外观里，不动）。
+    pub fn reset_chat_appearance(&mut self, cx: &mut Context<Self>) {
+        let c = &mut self.config;
+        if c.chat_font_family.is_none()
+            && c.chat_font_size.is_none()
+            && c.chat_code_font_size.is_none()
+            && c.chat_line_height.is_none()
+            && c.chat_contrast.is_none()
+            && c.chat_content_width.is_none()
+        {
+            return;
+        }
+        c.chat_font_family = None;
+        c.chat_font_size = None;
+        c.chat_code_font_size = None;
+        c.chat_line_height = None;
+        c.chat_contrast = None;
+        c.chat_content_width = None;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Appearance));
+    }
+
+    pub fn chat_scroll_to_latest_on_send(&self) -> bool {
+        self.config.resolved_chat_scroll_to_latest_on_send()
+    }
+
+    pub fn set_chat_scroll_to_latest_on_send(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.config.chat_scroll_to_latest_on_send == Some(on) {
+            return;
+        }
+        self.config.chat_scroll_to_latest_on_send = Some(on);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
+    pub fn chat_mark_new_messages(&self) -> bool {
+        self.config.resolved_chat_mark_new_messages()
+    }
+
+    pub fn set_chat_mark_new_messages(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.config.chat_mark_new_messages == Some(on) {
+            return;
+        }
+        self.config.chat_mark_new_messages = Some(on);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
     // === 会话记录扫描范围 ===
 
     /// 当前配置下的扫描范围(停用名单见 `AppConfig::session_scan_disabled`)。
