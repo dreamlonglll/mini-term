@@ -1327,6 +1327,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         queue_paused: false,
         queue_edit_hold: None,
         queue_drain_blocked: false,
+        background_tasks: Vec::new(),
         send_after_interrupt: None,
         next_queue_id: 0,
         usage,

@@ -3,6 +3,7 @@
 //! 本模块位于 `mt-app-core`：零 GPUI、零 tokio、零 `mt-remote` 依赖，
 //! 供 `mt-service::agent_session`（无头运行时）与 `mt-app::agent_session`（GPUI 视图）共用。
 
+pub mod background_tasks;
 pub mod chat_layout;
 pub mod composer_controls;
 pub mod composer_logic;
@@ -26,6 +27,7 @@ pub mod thread_extras;
 pub mod tools;
 pub mod transcript_nav;
 
+pub use background_tasks::*;
 pub use chat_layout::*;
 pub use composer_controls::*;
 pub use composer_logic::*;

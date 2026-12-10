@@ -1333,6 +1333,31 @@ impl AgentSessionManager {
         Ok(())
     }
 
+    /// 停掉一个子代理 / 后台任务（R4#42 / R4#43：sheet 的 Stop、名册的逐行 Stop 与「Stop all」）。
+    /// 只有 Claude 能单独停（`control_request: stop_task`）；结果随 CLI 之后的
+    /// `task_notification` 回来，下发失败时落一条警告。
+    pub fn stop_task(self: &Arc<Self>, id: &AgentSessionId, task_id: String) {
+        let mgr = Arc::clone(self);
+        let sid = id.clone();
+        self.runtime.spawn(async move {
+            let Some(slot) = mgr.sessions.read().get(&sid).cloned() else {
+                return;
+            };
+            let guard = slot.driver_handle.lock().await;
+            if let ActiveDriverHandle::Claude(proc_arc) = &*guard
+                && let Err(err) = proc_arc.stop_task(&task_id).await
+            {
+                mgr.apply_driver_event(
+                    &sid,
+                    DriverEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        text: format!("停止后台任务失败: {err:#}"),
+                    },
+                );
+            }
+        });
+    }
+
     /// Plan 模式期间改权限档：只记下退出 Plan 后回到的那一档（不下发给 CLI —— CLI 此刻仍在
     /// Plan，退出 Plan 时 `set_permission_mode` 才把它带过去）。不在 Plan 时直接切档。
     pub fn set_plan_base_mode(self: &Arc<Self>, id: &AgentSessionId, mode: PermissionMode) {

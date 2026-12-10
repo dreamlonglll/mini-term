@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
-    AgentErrorInfo, ApprovalDecision, ApprovalDetail, CompactionSizes, ComposerSubmission,
+    AgentErrorInfo, ApprovalDecision, BackgroundTask, BackgroundTaskKind, BackgroundTaskState, ApprovalDetail, CompactionSizes, ComposerSubmission,
     DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
     InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction,
     NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
@@ -294,6 +294,15 @@ impl ClaudeSessionProcess {
                 "subtype": "apply_flag_settings",
                 "settings": { "effortLevel": effort },
             }))
+            .await?;
+        Ok(())
+    }
+
+    /// 停掉一个子代理 / 后台任务（orca `stopTask`：`control_request { subtype: "stop_task", task_id }`）。
+    /// 结果随之后的 `task_notification(status=killed|stopped)` 回来。
+    pub async fn stop_task(&self, task_id: &str) -> Result<()> {
+        let _ = self
+            .send_control(json!({ "subtype": "stop_task", "task_id": task_id }))
             .await?;
         Ok(())
     }
@@ -1024,6 +1033,9 @@ struct ClaudeStreamParser {
     /// 跨回合保留：已发起、还没收到 `task_notification` 的后台子代理（Task / Agent 调用 id）。
     /// 调用本身立刻回「Async agent launched」，真正的回答、状态与耗时随通知才到。
     background_agents: HashSet<String>,
+    /// 跨回合保留：后台任务（命令 / 监视器 / 工作流）的 `task_id` → 种类（见
+    /// [`Self::background_task_update`]）。
+    background_tasks: HashMap<String, BackgroundTaskKind>,
     /// 跨回合保留：`TaskCreate` / `TaskUpdate` 维护的任务清单（CLI 的清单是整个会话一份）。
     tasks: ClaudeTaskList,
     /// 单测钉住的时钟（毫秒）；`None` 走系统时间。
@@ -1211,6 +1223,10 @@ impl ClaudeStreamParser {
     /// 子代理，`task_notification` 把后台子代理的回答与耗时并回那一行。
     fn on_task_frame(&mut self, msg: &Value) -> Vec<DriverEvent> {
         let mut out = Vec::new();
+        if let Some(task) = self.background_task_update(msg) {
+            out.push(DriverEvent::BackgroundTaskUpdated(task));
+            return out;
+        }
         if let Some((item_id, meta)) = claude_task_frame_meta(msg) {
             if meta.subagent.background {
                 self.background_agents.insert(item_id.clone());
@@ -1223,6 +1239,60 @@ impl ClaudeStreamParser {
             out.push(done);
         }
         out
+    }
+
+    /// 后台任务（命令 / 监视器 / 工作流，R4#43）的任务帧：`task_started` 带非子代理类的
+    /// `task_type` 时记下它的 `task_id`，之后的 `task_notification` / `task_updated` 只带
+    /// `task_id`，凭这张表认出是它。不是后台任务的帧返回 `None`，照子代理帧处理。
+    fn background_task_update(&mut self, msg: &Value) -> Option<BackgroundTask> {
+        let sub = msg.get("subtype").and_then(Value::as_str)?;
+        let task_id = non_blank_str(msg.get("task_id"))?;
+        let now_ms = self.now_ms();
+        let description = non_blank_str(msg.get("description")).unwrap_or_default();
+        match sub {
+            "task_started" => {
+                let kind = BackgroundTaskKind::from_claude_task_type(
+                    msg.get("task_type").and_then(Value::as_str)?,
+                )?;
+                self.background_tasks.insert(task_id.clone(), kind);
+                Some(BackgroundTask {
+                    task_id,
+                    kind,
+                    description,
+                    tool_use_id: non_blank_str(msg.get("tool_use_id")),
+                    state: BackgroundTaskState::Running,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                    summary: None,
+                })
+            }
+            "task_progress" | "task_notification" | "task_updated" => {
+                let kind = *self.background_tasks.get(&task_id)?;
+                let status = msg
+                    .get("status")
+                    .or_else(|| msg.get("patch").and_then(|p| p.get("status")))
+                    .and_then(Value::as_str)
+                    .map(BackgroundTaskState::from_claude_status)
+                    .unwrap_or(BackgroundTaskState::Running);
+                // 进度帧的 description 是「正在做什么」，不覆盖任务说明
+                let description = if sub == "task_progress" {
+                    String::new()
+                } else {
+                    description
+                };
+                Some(BackgroundTask {
+                    task_id,
+                    kind,
+                    description,
+                    tool_use_id: None,
+                    state: status,
+                    started_at_ms: now_ms,
+                    ended_at_ms: (!status.is_running()).then_some(now_ms),
+                    summary: non_blank_str(msg.get("summary")),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// `system/task_notification`：后台子代理跑完（或失败 / 被停）。`summary` 就是它的最终回答，
@@ -2481,6 +2551,8 @@ fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
         tool_use_count: usage.and_then(|u| u.get("tool_uses")).and_then(Value::as_u64),
         // 只有 task_started 带 `is_backgrounded`
         background: msg.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
+        // 停掉子代理（`stop_task`）要用
+        task_id: non_blank_str(msg.get("task_id")),
     };
     (!subagent.is_empty()).then(|| {
         (
@@ -3086,6 +3158,51 @@ mod tests {
         )));
         // 同一条通知再来一次不重复结算
         assert!(completed_events(&parser.on_task_frame(&notification)).is_empty());
+    }
+
+    #[test]
+    fn 后台命令任务帧进名册_子代理任务帧带_task_id() {
+        let mut parser = ClaudeStreamParser::default();
+        let started = parser.on_task_frame(&json!({
+            "type": "system", "subtype": "task_started", "task_id": "b1",
+            "tool_use_id": "toolu_bash", "description": "npm run dev",
+            "task_type": "local_bash"
+        }));
+        assert!(matches!(
+            started.as_slice(),
+            [DriverEvent::BackgroundTaskUpdated(t)]
+                if t.task_id == "b1" && t.kind == BackgroundTaskKind::Command
+                    && t.state == BackgroundTaskState::Running && t.description == "npm run dev"
+                    && t.tool_use_id.as_deref() == Some("toolu_bash")
+        ));
+        // 只带 task_id 的 task_updated 也认得出是它
+        let updated = parser.on_task_frame(&json!({
+            "type": "system", "subtype": "task_updated", "task_id": "b1",
+            "patch": { "status": "killed" }
+        }));
+        assert!(matches!(
+            updated.as_slice(),
+            [DriverEvent::BackgroundTaskUpdated(t)]
+                if t.task_id == "b1" && t.state == BackgroundTaskState::Stopped
+                    && t.ended_at_ms.is_some()
+        ));
+        // 子代理任务帧不进名册，`task_id` 随用量并到 Task 行上（停它要用）
+        let agent = parser.on_task_frame(&json!({
+            "type": "system", "subtype": "task_started", "task_id": "a1",
+            "tool_use_id": "toolu_task", "task_type": "local_agent", "subagent_type": "Explore"
+        }));
+        assert!(matches!(
+            agent.as_slice(),
+            [DriverEvent::ToolMetaUpdated { item_id, meta }]
+                if item_id == "toolu_task" && meta.subagent.task_id.as_deref() == Some("a1")
+        ));
+        // 不认识的 task_id 的通知不进名册
+        assert!(parser
+            .on_task_frame(&json!({
+                "type": "system", "subtype": "task_updated", "task_id": "zzz",
+                "patch": { "status": "completed" }
+            }))
+            .is_empty());
     }
 
     #[test]
