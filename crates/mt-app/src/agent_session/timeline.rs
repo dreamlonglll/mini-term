@@ -34,7 +34,7 @@ use mt_app_core::agent_session::{
     extract_candidate_file_paths, fork_context_floor, format_run_duration_secs, format_tool_duration,
     format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index,
     parse_compaction_sizes, NewRowsAnchor, NewRowsRow, MessageSegment, classify_chat_image_src,
-    split_standalone_images,
+    split_standalone_images, split_streaming_images,
     retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
     subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
 };
@@ -392,6 +392,8 @@ pub(super) struct ProjectOptions<'a> {
     pub verified_file_paths: &'a HashMap<String, String>,
     /// 分叉会话的源会话此刻的情况：`(当前名字，开着时取实时标题；库里已没有它)`。
     pub fork_source: Option<(&'a str, bool)>,
+    /// 画的是只读历史窗口（R5#30）：不给「回到此处」「Fork」「Continue」（只对实时状态里的回合有效）。
+    pub read_only_window: bool,
 }
 
 /// 兼容无附加选项的投影薄包装（用于单测及初始投影）。
@@ -410,6 +412,7 @@ pub(super) fn project_rows(
             new_divider: None,
             verified_file_paths: &empty_verified,
             fork_source: None,
+            read_only_window: false,
         },
     )
 }
@@ -468,7 +471,8 @@ pub(super) fn project_rows_with_options(
             .iter()
             .any(|t| t.status == TurnStatus::Completed);
         let turn_in_progress = turn.status == TurnStatus::InProgress;
-        let fork_seq = turn_offers_fork(turn, fork_floor).then_some(turn.seq);
+        let fork_seq = (!opts.read_only_window && turn_offers_fork(turn, fork_floor))
+            .then_some(turn.seq);
         let items = &turn.items;
         let (has_collapsible_work, final_answer_idx) = split_turn_work_and_answer(items);
         let work_expanded = turn_in_progress || expanded_turns.contains(&turn.seq);
@@ -479,7 +483,8 @@ pub(super) fn project_rows_with_options(
             .filter(|&d| d > 0)
             .map(|d| d as u64);
         let has_diff = turn.turn_diff.is_some();
-        let can_rewind = matches!(turn.turn_diff, Some(TurnDiffRef::GitCheckpoint { .. }));
+        let can_rewind = !opts.read_only_window
+            && matches!(turn.turn_diff, Some(TurnDiffRef::GitCheckpoint { .. }));
         let holder_id = holders[turn_idx].as_deref();
         // 没发出去的回合：投递失败画在气泡下，不再单独出一张错误卡
         let send_failed: Option<String> = items.iter().find_map(|it| match it {
@@ -495,6 +500,7 @@ pub(super) fn project_rows_with_options(
         let mut emitted_agent_in_turn = false;
         // 最近一次被停下的回合（且重启续跑通知没有自带 Continue）：状态条给「▶ Continue」
         let can_continue = is_last_turn
+            && !opts.read_only_window
             && turn.status == TurnStatus::Interrupted
             && !matches!(
                 state.status,
@@ -672,11 +678,14 @@ pub(super) fn project_rows_with_options(
                         timestamp_ms: turn.completed_at_ms,
                         is_latest: latest_holder == Some((turn.seq, id.as_str())),
                     });
-                    // 独占一行的图片只在定稿后拎出来（流式期间换结构会打断淡入）
-                    let segments = finished
-                        .then(|| split_standalone_images(markdown))
-                        .flatten()
-                        .map(|segs| row_segments(segs, &state.cwd, opts.verified_file_paths));
+                    // 独占一行的图片与 mermaid：定稿后整段切；流式中只切已经收尾的行（R3#20，
+                    // 前面各段下标不变，正在长的那段一直是同一个 TextView，淡入不被打断）
+                    let segments = if *finished {
+                        split_standalone_images(markdown)
+                    } else {
+                        split_streaming_images(markdown)
+                    }
+                    .map(|segs| row_segments(segs, &state.cwd, opts.verified_file_paths, *finished));
                     rows.push(TimelineRow::AssistantMessage {
                         key: format!("md-{}-{id}", turn.seq),
                         message_id: format!("{}-{id}", turn.seq),
@@ -900,6 +909,7 @@ pub(super) fn project_subagent_rows(
             new_divider: None,
             verified_file_paths: verified,
             fork_source: None,
+            read_only_window: false,
         },
     )
     .into_iter()
@@ -931,20 +941,24 @@ pub(super) fn project_subagent_rows(
     })
 }
 
-/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化）再加路径链接，图片按来源分类。
+/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化），定稿后再加路径链接（`linkify`，
+/// 流式期间改写前文会让淡入退化成整段直出），图片按来源分类。
 fn row_segments(
     segments: Vec<MessageSegment>,
     cwd: &Path,
     verified: &HashMap<String, String>,
+    linkify: bool,
 ) -> Vec<RowSegment> {
     segments
         .into_iter()
         .map(|seg| match seg {
             MessageSegment::Text(text) => {
                 let sanitized = sanitize_session_markdown(&escape_single_tildes(&text));
-                RowSegment::Markdown(SharedString::from(linkify_verified_file_paths(
-                    &sanitized, verified,
-                )))
+                RowSegment::Markdown(SharedString::from(if linkify {
+                    linkify_verified_file_paths(&sanitized, verified)
+                } else {
+                    sanitized
+                }))
             }
             MessageSegment::Mermaid { code, fence } => RowSegment::Mermaid {
                 code: std::sync::Arc::from(code),
@@ -3717,13 +3731,30 @@ mod tests {
             TimelineRow::AssistantMessage { segments: Some(_), .. }
         )));
 
-        // 流式中不切
+        // 流式中：图片那一行还在写（没换行）不切
         let st = b3_state(TurnStatus::InProgress, vec![reply("a1", "![shot](a.png)", false)]);
         let rows = project_rows(&st, &HashSet::new(), 10_000);
         assert!(rows.iter().all(|r| !matches!(
             r,
             TimelineRow::AssistantMessage { segments: Some(_), .. }
         )));
+        // 流式中：那一行写完了就拎出来，后面正在写的半行是最后一段文字（不加路径链接）
+        let mut st = b3_state(
+            TurnStatus::InProgress,
+            vec![reply("a1", "看图：\n\n![shot](out/a.png)\n继续写", false)],
+        );
+        st.cwd = PathBuf::from("/proj");
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        let segs = rows
+            .iter()
+            .find_map(|r| match r {
+                TimelineRow::AssistantMessage { segments: Some(s), .. } => Some(s.clone()),
+                _ => None,
+            })
+            .expect("流式中已收尾的图片行切开");
+        assert_eq!(segs.len(), 3);
+        assert!(matches!(&segs[1], RowSegment::Images(imgs) if imgs.len() == 1));
+        assert!(matches!(&segs[2], RowSegment::Markdown(t) if t.as_ref() == "继续写"));
     }
 
     #[test]

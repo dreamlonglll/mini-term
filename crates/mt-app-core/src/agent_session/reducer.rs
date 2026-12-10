@@ -3032,6 +3032,7 @@ mod tests {
                             },
                         ],
                         default_effort: Some("low".into()),
+                        is_default: false,
                     },
                     ModelOption {
                         id: "gpt-5.2".into(),
@@ -3051,6 +3052,7 @@ mod tests {
                             },
                         ],
                         default_effort: Some("medium".into()),
+                        is_default: false,
                     },
                 ],
                 efforts: vec![],

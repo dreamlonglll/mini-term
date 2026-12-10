@@ -30,7 +30,7 @@ use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, CompactionSizes, MessageAttachment,
     MessageTimeLabel, NoticeAction, NoticeKind, NoticeLevel, ReplyQuote, TurnStatus,
     USER_MESSAGE_COLLAPSED_HEIGHT_PX, classify_message_time, clipboard_line_endings,
-    MessageLinkTarget, classify_message_link, format_message_time_full, format_token_count_short, format_turn_elapsed,
+    format_message_time_full, format_token_count_short, format_turn_elapsed,
     month_short_en, reply_quote_first_line, should_collapse_user_message,
 };
 use mt_ui::tooltip::TooltipExt as _;
@@ -194,8 +194,8 @@ pub(super) struct MessageLinkCtx {
     pub title: String,
 }
 
-/// 消息里的链接被点（R3#36 / #37）：网址交给浏览器；文件跳到对应行列，Shift+点击用系统
-/// 默认程序打开；目录在文件树里定位（不在项目里就交给文件管理器）；不存在 / 解析不了时 toast。
+/// 消息里的链接被点（R3#36 / #37）：不带修饰键的单击弹动作菜单（打开 / 默认程序 / 定位 /
+/// 复制路径），带修饰键直接打开、Shift 走默认程序；解析不了 / 不存在时 toast。见 `link_menu`。
 pub(super) fn open_message_link(
     href: &SharedString,
     ev: &gpui::ClickEvent,
@@ -203,60 +203,7 @@ pub(super) fn open_message_link(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let toast = |msg: String, cx: &mut App| {
-        crate::toast::push_message(
-            crate::notify::ToastKind::Info,
-            ctx.project_id.clone(),
-            ctx.title.clone(),
-            msg,
-            cx,
-        );
-    };
-    match classify_message_link(href.as_ref(), &ctx.cwd) {
-        MessageLinkTarget::Web(url) => cx.open_url(&url),
-        MessageLinkTarget::Ignore => {}
-        MessageLinkTarget::File { path, line, column } => {
-            // 工作目录外的网络共享不 stat：Windows 上一 stat 就连 SMB、交出 NTLM 凭据（同正文图片）
-            let raw = path.to_string_lossy();
-            let network = raw.starts_with("\\\\") || raw.starts_with("//");
-            if path.as_os_str().is_empty() || (network && !path.starts_with(&ctx.cwd)) {
-                toast(tr!("agentSession", "linkUnresolved", path = href.to_string()), cx);
-                return;
-            }
-            if !path.exists() {
-                toast(
-                    tr!("agentSession", "linkFileNotFound", path = path.display().to_string()),
-                    cx,
-                );
-                return;
-            }
-            if ev.modifiers().shift {
-                crate::fs_ops::open_external(crate::fs_ops::ExternalOpen::DefaultApp, path, cx);
-                return;
-            }
-            if path.is_dir() {
-                let store = crate::store::AppStore::global(cx);
-                let in_project = store
-                    .read(cx)
-                    .project(&ctx.project_id)
-                    .is_some_and(|p| path.starts_with(&p.path));
-                if in_project {
-                    crate::file_tree::reveal_in_tree(&ctx.project_id, path, cx);
-                } else {
-                    crate::fs_ops::open_external(crate::fs_ops::ExternalOpen::DefaultApp, path, cx);
-                }
-                return;
-            }
-            let store = crate::store::AppStore::global(cx);
-            crate::workbench_area::open_active_file(
-                store,
-                path,
-                line.map(|line| crate::file_viewer::LineTarget::line(line).with_column(column)),
-                window,
-                cx,
-            );
-        }
-    }
+    super::link_menu::handle_message_link_click(href, ev, ctx, window, cx);
 }
 
 /// 一条消息的代码块交互作用域（换行开关按消息记，键用消息 id 的哈希，行号变了也不串）。

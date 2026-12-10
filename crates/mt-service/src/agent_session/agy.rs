@@ -966,6 +966,7 @@ fn parse_acp_session_config(res: &Value) -> AcpParsedConfig {
                         resolved_id: None,
                         supported_efforts: Vec::new(),
                         default_effort: None,
+                        is_default: false,
                     })
                 })
                 .collect();
@@ -1018,6 +1019,7 @@ pub(crate) fn parse_acp_config_options_value(container: &Value) -> AcpParsedConf
                     resolved_id: None,
                     supported_efforts: Vec::new(),
                     default_effort: None,
+                    is_default: false,
                 })
                 .collect();
             if !models.is_empty() {

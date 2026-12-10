@@ -9,9 +9,15 @@
 //! - 跳转：当前匹配所在行不在视口里先滚过去，再把那一行文字滚进视野；命中折叠的用户消息、
 //!   收起的工具组 / 推理时自动展开。
 //! - 关闭：Esc / ✕；焦点还给打开前的元素（不在了就回输入框）。查询词保留，下次打开全选。
+//! - 整段历史（R5#30，orca `use-native-chat-host-find.ts`）：没画着的回合（库里还没加载的更早历史，
+//!   或历史窗口开着时窗口之外的部分）由服务层在库里数（用户消息与最终回复），合成一条序列
+//!   `[之前][画着的][之后]`；走到没画着的命中时开只读历史窗口（或回到实时）把它画出来再选中。
+//!   库读不出来时状态写「Chat search incomplete」，只在画着的命中里走。
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement,
@@ -23,8 +29,9 @@ use gpui_component::Sizable as _;
 use gpui_component::input::{Enter, Escape, Input};
 use mt_app_core::agent_session::chat_layout::PANE_HEADER_HEIGHT_PX;
 use mt_app_core::agent_session::{
-    FindStatus, KeyedRow as _, find_occurrences, find_status, fold_query, keep_find_index,
-    step_find_index,
+    AgentThreadState, FindSlot, FindStatus, HistoryFindEntry, HistoryFindHit, HistoryHits,
+    KeyedRow as _, TurnStatus, find_occurrences, find_slot, find_status, first_history_landing,
+    fold_query, keep_find_index, landing_drawn_index, split_history_hits, step_find_index,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -40,6 +47,54 @@ use super::timeline::{RowSegment, TimelineRow, WorkLogEntry};
 const FIND_BAR_WIDTH_PX: f32 = 340.0;
 /// 正文改动后重搜的合并窗口（流式期间别每个 delta 都扫一遍）。
 const FIND_RESCAN_DELAY_MS: u64 = 60;
+/// 整史查找：打字停 100ms 再问库，同一查询因回合落定重问等 300ms（orca `QUERY_DELAY_MS` /
+/// `REFRESH_DELAY_MS`）。
+const HOST_QUERY_DELAY_MS: u64 = 100;
+const HOST_REFRESH_DELAY_MS: u64 = 300;
+
+/// 服务层对一个查询的整史答案（orca `agentSession.find` 的结果）。
+struct HostAnswer {
+    needle: String,
+    /// 答案对应的库内落定情况（见 [`settled_signature`]）：变了就重问。
+    settled: (u64, u64),
+    entries: Vec<HistoryFindEntry>,
+    /// 读库失败：状态写「Chat search incomplete」，只在画着的命中里走。
+    failed: bool,
+}
+
+/// 正在落向的整史命中：所在消息画出来后，按「这条消息里的第几处」选中。
+#[derive(Clone, Debug)]
+struct FindLanding {
+    needle: String,
+    hit: HistoryFindHit,
+}
+
+/// 重算前的当前项（重算后据此找回它的位置）。
+enum CurrentTarget {
+    Drawn(FindHit),
+    Host(HistoryFindHit),
+}
+
+/// 库内落定情况的签名：最新回合序号与最后一个已结束回合的序号（新回合落定、回退截断都会变）。
+fn settled_signature(state: &AgentThreadState) -> (u64, u64) {
+    let last = state.turns.last().map_or(0, |t| t.seq);
+    let settled = state
+        .turns
+        .iter()
+        .rev()
+        .find(|t| t.status != TurnStatus::InProgress)
+        .map_or(0, |t| t.seq);
+    (last, settled)
+}
+
+/// 行对应的消息 id（`{回合}-{条目}`，与库里一致）；不是消息的行为空。
+fn row_message_id(row: &TimelineRow) -> Option<&str> {
+    match row {
+        TimelineRow::UserBubble { message_id, .. }
+        | TimelineRow::AssistantMessage { message_id, .. } => Some(message_id.as_str()),
+        _ => None,
+    }
+}
 
 /// 一处命中落在哪。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +110,9 @@ pub(super) struct FindHit {
     pub row_ix: usize,
     pub row_key: String,
     pub target: FindTarget,
+    /// 所在消息（`{回合}-{条目}`）与它在这条消息里是第几处：与整史命中对位用。
+    pub message_id: Option<String>,
+    pub occurrence: usize,
 }
 
 /// 一段查找期间自管的正文：自己的 `TextViewState`（挂区间高亮用）与上次搜过的结果。
@@ -71,15 +129,53 @@ struct FindProse {
 
 #[derive(Default)]
 pub(super) struct FindState {
+    /// 画着的命中（时间线里逐字搜出来的）。
     pub hits: Vec<FindHit>,
+    /// 合并序列 `[之前][画着的][之后]` 里的当前项。没有整史命中时就是 `hits` 的下标。
     pub current: usize,
     prose: HashMap<SharedString, FindProse>,
     /// 打开前焦点在哪（关闭时还回去）。
     return_focus: Option<FocusHandle>,
     rescan_task: Option<Task<()>>,
+    /// 整史查找：服务层答案、在问的那一次、切出来的前后两段、正在落向的命中。
+    host: Option<HostAnswer>,
+    host_asking: Option<(String, (u64, u64))>,
+    host_task: Option<Task<()>>,
+    pub before: HistoryHits,
+    pub after: HistoryHits,
+    landing: Option<FindLanding>,
+    /// 查询刚变、画着的一处都没有：整史答案到了先落到之后的第一处（orca `firstOnly`）。
+    awaiting_first: bool,
 }
 
 impl FindState {
+    /// 合并序列的总处数。
+    pub fn total(&self) -> usize {
+        self.before.total() + self.hits.len() + self.after.total()
+    }
+
+    /// 当前项若是画着的命中，它在 `hits` 里的下标。
+    pub fn current_drawn(&self) -> Option<usize> {
+        match find_slot(self.current, self.before.total(), self.hits.len(), self.after.total())? {
+            FindSlot::Drawn(ix) => Some(ix),
+            _ => None,
+        }
+    }
+
+    fn current_target(&self) -> Option<CurrentTarget> {
+        match find_slot(self.current, self.before.total(), self.hits.len(), self.after.total())? {
+            FindSlot::Before(ix) => self.before.hit(ix).map(CurrentTarget::Host),
+            FindSlot::Drawn(ix) => self.hits.get(ix).cloned().map(CurrentTarget::Drawn),
+            FindSlot::After(ix) => self.after.hit(ix).map(CurrentTarget::Host),
+        }
+    }
+
+    /// 整段历史读不出来（状态写「Chat search incomplete」）。
+    pub fn incomplete(&self, needle: &str) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|h| h.failed && h.needle == needle)
+    }
     /// 查找打开期间各段正文改用的自管 state（渲染时按 `TextView` id 取）。
     pub fn text_states(&self) -> HashMap<SharedString, Entity<TextViewState>> {
         self.prose
@@ -97,9 +193,10 @@ impl FindState {
     /// 当前匹配所在行，以及它是不是整行标出（非 Markdown 行）。
     pub fn row_marks(&self) -> HashMap<usize, bool> {
         let mut marks = HashMap::new();
+        let current_drawn = self.current_drawn();
         for (ix, hit) in self.hits.iter().enumerate() {
             if matches!(hit.target, FindTarget::Row { .. }) {
-                let current = ix == self.current;
+                let current = Some(ix) == current_drawn;
                 marks
                     .entry(hit.row_ix)
                     .and_modify(|c: &mut bool| *c |= current)
@@ -221,6 +318,13 @@ impl AgentSessionView {
         self.find.current = 0;
         self.find.prose.clear();
         self.find.rescan_task = None;
+        // 整史答案留着（下次打开同一查询、库没变就不用再问），在问的与落点作废
+        self.find.host_task = None;
+        self.find.host_asking = None;
+        self.find.landing = None;
+        self.find.awaiting_first = false;
+        self.find.before = HistoryHits::default();
+        self.find.after = HistoryHits::default();
         let focus_in_bar = self.find_input.read(cx).focus_handle(cx).is_focused(window)
             || window.focused(cx).is_none();
         let back = self.find.return_focus.take();
@@ -259,6 +363,12 @@ impl AgentSessionView {
         let Some(needle) = fold_query(&query) else {
             self.find.hits.clear();
             self.find.current = 0;
+            self.find.before = HistoryHits::default();
+            self.find.after = HistoryHits::default();
+            self.find.landing = None;
+            self.find.awaiting_first = false;
+            self.find.host_task = None;
+            self.find.host_asking = None;
             for prose in self.find.prose.values_mut() {
                 prose.state.update(cx, |s, cx| s.clear_range_highlights(cx));
                 prose.applied = None;
@@ -267,14 +377,17 @@ impl AgentSessionView {
             }
             return;
         };
-        let previous = (!jump)
-            .then(|| self.find.hits.get(self.find.current).cloned())
-            .flatten();
+        let previous = if jump { None } else { self.find.current_target() };
+        if jump {
+            self.find.landing = None;
+        }
 
         let rows = std::rc::Rc::clone(&self.cached_rows);
         let mut hits: Vec<FindHit> = Vec::new();
         let mut alive: Vec<SharedString> = Vec::new();
         for (row_ix, row) in rows.iter().enumerate() {
+            let message_id = row_message_id(row).map(str::to_string);
+            let mut occurrence = 0usize;
             let segments = prose_segments(row);
             if !segments.is_empty() {
                 for (seg, source) in segments {
@@ -288,7 +401,10 @@ impl AgentSessionView {
                                 seg: seg.clone(),
                                 nth,
                             },
+                            message_id: message_id.clone(),
+                            occurrence,
                         });
+                        occurrence += 1;
                     }
                 }
                 continue;
@@ -303,6 +419,8 @@ impl AgentSessionView {
                             nth,
                             expand: expand.clone(),
                         },
+                        message_id: None,
+                        occurrence: 0,
                     });
                     nth += 1;
                 }
@@ -310,24 +428,265 @@ impl AgentSessionView {
         }
         self.find.prose.retain(|seg, _| alive.contains(seg));
 
-        // 当前项：原来那一处还在就留着；刚打开 / 改了查询从视口顶那一行起
-        let top_row = self.scroller_state.read(cx).logical_scroll_top().item_ix;
-        let current = match previous
+        // 整段历史：答案过期就（延后）再问；手上的答案对得上这个查询就按画着的范围切前后两段
+        let state = self.snapshot(cx);
+        if let Some(st) = state.as_ref() {
+            self.ensure_host_find(&needle, st, cx);
+        }
+        let drawn_range = state.as_ref().and_then(|st| self.find_drawn_range(st));
+        let (before, after) = match self.find.host.as_ref() {
+            Some(h) if h.needle == needle && !h.failed && self.host_find_needed(state.as_ref()) => {
+                split_history_hits(&h.entries, drawn_range)
+            }
+            _ => (HistoryHits::default(), HistoryHits::default()),
+        };
+        let (n_before, n_drawn) = (before.total(), hits.len());
+        let drawn_messages: Vec<&str> = hits
+            .iter()
+            .map(|h| h.message_id.as_deref().unwrap_or(""))
+            .collect();
+
+        // 当前项：正在落向的命中画出来了就选它；否则原来那一处还在就留着（画着的按行 + 第几处认，
+        // 整史的按消息 + 第几处认）；刚打开 / 改了查询从视口顶那一行起
+        let mut reveal = jump && !hits.is_empty();
+        let landed = self
+            .find
+            .landing
             .as_ref()
-            .and_then(|p| hits.iter().position(|h| h.row_key == p.row_key && h.target == p.target))
-        {
-            Some(ix) => ix,
-            None => {
+            .filter(|l| l.needle == needle)
+            .and_then(|l| landing_drawn_index(&drawn_messages, &l.hit.message_id, l.hit.occurrence));
+        let current = if let Some(ix) = landed {
+            self.find.landing = None;
+            reveal = true;
+            n_before + ix
+        } else {
+            let top_row = self.scroller_state.read(cx).logical_scroll_top().item_ix;
+            let keep_drawn = |prev_row: Option<usize>| {
                 let keyed: Vec<(usize, ())> = hits.iter().map(|h| (h.row_ix, ())).collect();
-                let prev = previous.as_ref().map(|p| (p.row_ix, ()));
-                keep_find_index(&keyed, prev.as_ref(), if jump { top_row } else { 0 })
+                let prev = prev_row.map(|r| (r, ()));
+                n_before + keep_find_index(&keyed, prev.as_ref(), if jump { top_row } else { 0 })
+            };
+            match previous {
+                Some(CurrentTarget::Drawn(p)) => {
+                    if let Some(ix) = hits
+                        .iter()
+                        .position(|h| h.row_key == p.row_key && h.target == p.target)
+                    {
+                        n_before + ix
+                    } else if let Some(ix) = p
+                        .message_id
+                        .as_deref()
+                        .and_then(|m| before.index_of(m, p.occurrence))
+                    {
+                        ix
+                    } else if let Some(ix) = p
+                        .message_id
+                        .as_deref()
+                        .and_then(|m| after.index_of(m, p.occurrence))
+                    {
+                        n_before + n_drawn + ix
+                    } else if !hits.is_empty() {
+                        keep_drawn(Some(p.row_ix))
+                    } else {
+                        0
+                    }
+                }
+                Some(CurrentTarget::Host(h)) => {
+                    if let Some(ix) =
+                        landing_drawn_index(&drawn_messages, &h.message_id, h.occurrence)
+                    {
+                        n_before + ix
+                    } else if let Some(ix) = before.index_of(&h.message_id, h.occurrence) {
+                        ix
+                    } else if let Some(ix) = after.index_of(&h.message_id, h.occurrence) {
+                        n_before + n_drawn + ix
+                    } else if !hits.is_empty() {
+                        keep_drawn(None)
+                    } else {
+                        0
+                    }
+                }
+                None if !hits.is_empty() => keep_drawn(None),
+                None => 0,
             }
         };
+        drop(drawn_messages);
         self.find.hits = hits;
-        self.find.current = current;
+        self.find.before = before;
+        self.find.after = after;
+        self.find.current = current.min(self.find.total().saturating_sub(1));
+        // 查询刚改、画着的一处都没有、整史答案已在手：直接落到之后的第一处（否则等答案到了再落）
+        let answered = self.find.host.as_ref().is_some_and(|h| h.needle == needle)
+            && self.find.host_asking.is_none();
+        if jump && self.find.awaiting_first && (answered || !self.find.hits.is_empty()) {
+            self.find.awaiting_first = false;
+            if let Some(place) = first_history_landing(
+                self.find.before.total(),
+                self.find.hits.len(),
+                self.find.after.total(),
+            ) {
+                self.find.current = place;
+                self.land_on_current_find(cx);
+                return;
+            }
+        }
         self.apply_find_highlights(&needle, cx);
-        if jump && !self.find.hits.is_empty() {
+        if reveal && self.find.current_drawn().is_some() {
             self.reveal_current_find_hit(cx);
+        }
+    }
+
+    /// 查询改了（输入框 Change）：从视口顶起重新找；画着的没有命中时整史答案到了先落到那里。
+    pub(super) fn on_find_query_changed(&mut self, cx: &mut Context<Self>) {
+        self.find.awaiting_first = true;
+        self.recompute_find_matches(true, cx);
+    }
+
+    /// 画着的回合范围：历史窗口开着时是窗口；否则是实时尾部（第一个已加载的回合起到最新）。
+    fn find_drawn_range(&self, live: &AgentThreadState) -> Option<(u64, u64)> {
+        if self.history_window_shown() {
+            return self.history_window_range();
+        }
+        live.turns.first().map(|t| (t.seq, u64::MAX))
+    }
+
+    /// 有没有没画着的历史要问库（实时尾部之前还有更早的回合，或开着历史窗口）。
+    fn host_find_needed(&self, live: Option<&AgentThreadState>) -> bool {
+        self.history_window_shown() || live.is_some_and(|st| st.has_older_turns)
+    }
+
+    /// 整史答案过期（查询变了、库里有新回合落定）就延后问一次服务层；同一次不重复问。
+    fn ensure_host_find(&mut self, needle: &str, live: &AgentThreadState, cx: &mut Context<Self>) {
+        if !self.host_find_needed(Some(live)) {
+            self.find.host_task = None;
+            self.find.host_asking = None;
+            self.find.awaiting_first = false;
+            return;
+        }
+        let settled = settled_signature(live);
+        let fresh = self
+            .find
+            .host
+            .as_ref()
+            .is_some_and(|h| h.needle == needle && h.settled == settled);
+        if fresh {
+            return;
+        }
+        let key = (needle.to_string(), settled);
+        if self.find.host_asking.as_ref() == Some(&key) {
+            return;
+        }
+        let refresh = self.find.host.as_ref().is_some_and(|h| h.needle == needle);
+        let delay = if refresh {
+            HOST_REFRESH_DELAY_MS
+        } else {
+            HOST_QUERY_DELAY_MS
+        };
+        self.find.host_asking = Some(key);
+        let mgr = Arc::clone(&self.manager);
+        let sid = self.id.clone();
+        let needle = needle.to_string();
+        self.find.host_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let ask = needle.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.find_history(&sid, &ask) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.find.host_task = None;
+                this.find.host_asking = None;
+                if !this.find_bar_open {
+                    return;
+                }
+                let failed = res.is_err();
+                if let Err(err) = &res {
+                    tracing::warn!(error = %format!("{err:#}"), "整段历史查找失败");
+                }
+                this.find.host = Some(HostAnswer {
+                    needle: needle.clone(),
+                    settled,
+                    entries: res.unwrap_or_default(),
+                    failed,
+                });
+                let current_query = this.find_input.read(cx).value().to_string();
+                if fold_query(&current_query).as_deref() != Some(needle.as_str()) {
+                    return;
+                }
+                let land_first = std::mem::take(&mut this.find.awaiting_first)
+                    && this.find.hits.is_empty();
+                this.recompute_find_matches(false, cx);
+                if land_first
+                    && let Some(place) = first_history_landing(
+                        this.find.before.total(),
+                        this.find.hits.len(),
+                        this.find.after.total(),
+                    )
+                {
+                    this.find.current = place;
+                    this.land_on_current_find(cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 把当前项带进视野：画着的直接滚过去；没画着的（整史命中）先把它画出来——所在回合在实时
+    /// 尾部里就回到实时，否则开一个以它结尾的只读历史窗口；画出来后重算命中时选中它。
+    fn land_on_current_find(&mut self, cx: &mut Context<Self>) {
+        let hit = match find_slot(
+            self.find.current,
+            self.find.before.total(),
+            self.find.hits.len(),
+            self.find.after.total(),
+        ) {
+            Some(FindSlot::Drawn(_)) => {
+                self.find.landing = None;
+                let query = self.find_input.read(cx).value().to_string();
+                if let Some(needle) = fold_query(&query) {
+                    self.apply_find_highlights(&needle, cx);
+                }
+                self.reveal_current_find_hit(cx);
+                return;
+            }
+            Some(FindSlot::Before(ix)) => self.find.before.hit(ix),
+            Some(FindSlot::After(ix)) => self.find.after.hit(ix),
+            None => None,
+        };
+        let Some(hit) = hit else {
+            return;
+        };
+        let query = self.find_input.read(cx).value().to_string();
+        let Some(needle) = fold_query(&query) else {
+            return;
+        };
+        self.find.landing = Some(FindLanding {
+            needle: needle.clone(),
+            hit: hit.clone(),
+        });
+        // 画着的那一处不再是当前项：撤掉它的橙色
+        self.apply_find_highlights(&needle, cx);
+        self.note_reader_acted();
+        let in_live = self
+            .snapshot(cx)
+            .is_some_and(|st| st.turns.iter().any(|t| t.seq == hit.turn_seq));
+        if in_live {
+            if self.history_window_shown() {
+                self.return_to_live(cx);
+            } else {
+                self.recompute_find_matches(false, cx);
+            }
+        } else {
+            self.open_history_window(
+                hit.turn_seq,
+                |this, cx| {
+                    this.find.landing = None;
+                    cx.notify();
+                },
+                cx,
+            );
         }
     }
 
@@ -388,7 +747,10 @@ impl AgentSessionView {
     /// 把高亮挂到各段正文上（其他匹配黄 50%、当前匹配橙 60%）；和上次一样的段不重设。
     fn apply_find_highlights(&mut self, needle: &str, cx: &mut Context<Self>) {
         let (other, current_color) = self.find_colors(cx);
-        let current = self.find.hits.get(self.find.current).cloned();
+        let current = self
+            .find
+            .current_drawn()
+            .and_then(|ix| self.find.hits.get(ix).cloned());
         for (seg, prose) in self.find.prose.iter_mut() {
             let current_nth = match &current {
                 Some(FindHit {
@@ -428,23 +790,25 @@ impl AgentSessionView {
         (tokens.search_match_bg, tokens.search_current_bg)
     }
 
-    /// 上 / 下一处（首尾相接）。
+    /// 上 / 下一处（首尾相接，整段历史的命中也在序列里：走到没画着的先把它画出来）。
     pub(super) fn step_find_match(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.find.hits.is_empty() {
+        let total = self.find.total();
+        if total == 0 {
             return;
         }
-        self.find.current = step_find_index(self.find.current, self.find.hits.len(), delta);
-        let query = self.find_input.read(cx).value().to_string();
-        if let Some(needle) = fold_query(&query) {
-            self.apply_find_highlights(&needle, cx);
-        }
-        self.reveal_current_find_hit(cx);
+        self.find.awaiting_first = false;
+        self.find.current = step_find_index(self.find.current, total, delta);
+        self.land_on_current_find(cx);
         cx.notify();
     }
 
     /// 把当前匹配带进视野：先展开它所在的折叠内容，行不在视口里先滚过去，再把那一行文字滚进来。
     fn reveal_current_find_hit(&mut self, cx: &mut Context<Self>) {
-        let Some(hit) = self.find.hits.get(self.find.current).cloned() else {
+        let Some(hit) = self
+            .find
+            .current_drawn()
+            .and_then(|ix| self.find.hits.get(ix).cloned())
+        else {
             return;
         };
         // 命中折叠的用户消息 / 收起的工具组与推理：先展开
@@ -502,9 +866,12 @@ impl AgentSessionView {
             return None;
         }
         let query = self.find_input.read(cx).value().to_string();
-        let total = self.find.hits.len();
+        let total = self.find.total();
+        // 整段历史读不出来：orca 状态写「Chat search incomplete」（只在画着的命中里走）
+        let incomplete = fold_query(&query).is_some_and(|needle| self.find.incomplete(&needle));
         let status = match find_status(&query, total, self.find.current) {
             FindStatus::Empty => None,
+            _ if incomplete => Some(t("agentSession", "findIncomplete").to_string()),
             FindStatus::NoResults => Some(t("agentSession", "findNoMatches").to_string()),
             FindStatus::Position { current, total } => Some(format!("{current}/{total}")),
         };

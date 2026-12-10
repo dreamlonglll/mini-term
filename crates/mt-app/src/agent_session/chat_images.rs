@@ -2,6 +2,7 @@
 //! 图片查看器 / 画廊（R2#24、R3#22 / #23 第一阶段）。
 //!
 //! - 本地 / 工作区图片：`max-h 384px`、6px 圆角、细描边，点开查看器；套了网址链接的点开网址。
+//!   读不出来的画成一行弱色名字，点了重读一次（R3#22）；流式中那一行写完就画（R3#20）。
 //! - 网络图片：`https` 先画一张闸卡（图片图标 + alt + 等宽主机名 +「Load image」+ 复制地址），
 //!   点过的地址进程内记住、之后自动显示；`http` 不在应用里拉，只给「Open in browser」。
 //!   字节经进程级 `PreviewHttpClient`（10s 超时、32MB 上限）拉回。
@@ -171,24 +172,53 @@ struct ChatMarkdownImage {
 }
 
 impl ChatMarkdownImage {
-    /// 读不出来 / 不支持的写法：图片图标 + 名字的小标签。
-    fn fallback(&self, detail: Option<String>) -> gpui::AnyElement {
-        let tokens = self.tokens;
+    /// 不支持的写法（`data:`、不是图片的文件）：只剩 alt 文字（orca 没有 `src` 时 `<span>{alt}</span>`，
+    /// 没有 alt 就什么都不画）。
+    fn unsupported(&self) -> gpui::AnyElement {
+        let alt = self.image.alt.trim().to_string();
         div()
             .id(self.id.clone())
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(tokens.border_soft)
-            .text_size(self.typo.xs_size())
-            .text_color(tokens.text_muted)
-            .child(icon(ICON_IMAGE, 14.0, tokens.text_subtle))
-            .child(div().truncate().max_w(px(320.0)).child(self.image.label()))
-            .when_some(detail, |el, d| el.tip(d))
+            .when(!alt.is_empty(), |el| {
+                el.text_size(self.typo.ui_size())
+                    .text_color(self.tokens.text_muted)
+                    .child(alt)
+            })
+            .into_any_element()
+    }
+
+    /// 读不出来的图（R3#22，orca `ExpandableMarkdownImage` 在图没到手时）：一行弱色的名字
+    /// （alt / 文件名 /「图片」），悬停给原因；点了重读一次再开查看器 —— 读到了就看图（文件
+    /// 后来生成了也认），还读不到 toast「预览不可用」（orca 的灯箱里画 `Preview unavailable`）。
+    fn missing(&self, resource: Resource, detail: String) -> gpui::AnyElement {
+        let label = self.image.label();
+        let label = if label.trim().is_empty() {
+            t("agentSession", "imageFallbackName").to_string()
+        } else {
+            label
+        };
+        let view = self.view.clone();
+        let gallery: Vec<MediaItem> = self.group.iter().filter_map(RowImage::media_item).collect();
+        let me = self.image.media_item();
+        div()
+            .id(self.id.clone())
+            .debug_selector(|| "chat-image-missing".into())
+            .max_w_full()
+            .cursor_pointer()
+            .text_size(self.typo.ui_size())
+            .text_color(self.tokens.text_muted)
+            .tip(detail)
+            .child(label)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                // orca 打开灯箱时 `retryKey + 1`：丢掉缓存里的失败结果，重读一次
+                cx.remove_asset::<gpui::ImgResourceLoader>(&resource);
+                let Some(me) = me.clone() else {
+                    return;
+                };
+                let index = gallery.iter().position(|g| *g == me).unwrap_or(0);
+                let items = gallery.clone();
+                view.update(cx, |this, cx| this.open_media_viewer(items, index, window, cx));
+            })
             .into_any_element()
     }
 
@@ -330,7 +360,7 @@ impl RenderOnce for ChatMarkdownImage {
             ChatImageSrc::RemoteHttp { url, host } => {
                 return self.gate(url, host, false, copied(url, cx));
             }
-            ChatImageSrc::Unsupported => return self.fallback(None),
+            ChatImageSrc::Unsupported => return self.unsupported(),
         };
         let resource = item.resource.clone();
         let data = match window.use_asset::<gpui::ImgResourceLoader>(&resource, cx) {
@@ -348,7 +378,7 @@ impl RenderOnce for ChatMarkdownImage {
                     .bg(tokens.muted_bg)
                     .into_any_element();
             }
-            Some(Err(err)) => return self.fallback(Some(err.to_string())),
+            Some(Err(err)) => return self.missing(resource, err.to_string()),
         };
         let natural = natural_size(&data, item.is_svg());
         let ratio = natural.width / natural.height;
@@ -374,7 +404,13 @@ impl RenderOnce for ChatMarkdownImage {
             .border_color(tokens.border_soft)
             .cursor_pointer()
             .tip(self.image.label())
-            .child(img(ImageSource::Render(data)).size_full().object_fit(ObjectFit::Contain))
+            // 框上的选择器是按图定位的 id（B5 E2E 测试用）；「正文里有没有画成图」另挂在图本身上（B6b 测试用）
+            .child(
+                img(ImageSource::Render(data))
+                    .debug_selector(|| "chat-image-frame".into())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 if let Some(href) = &href {
@@ -540,7 +576,8 @@ impl AgentSessionView {
 
     /// 打开图片查看器（画廊 = `items`，从第 `index` 张开始）。在点击 / 事件回调里调：
     /// 位图从资源缓存里取（`cx.fetch_asset`，与 `img()` 同一份），已经解好就当场开；还没解好先记下，
-    /// 由 render 订阅资源（[`Self::poll_pending_media`]），到了再开。
+    /// 由 render 订阅资源（[`Self::poll_pending_media`]），到了再开；读不出来 toast「预览不可用」。
+    /// 缺图那行点了先 `remove_asset` 丢掉缓存里的失败结果再调这里，于是走的是同一条「重读 → 订阅 → 再开」。
     ///
     /// ⚠️ 不能在这里调 `window.use_asset`：它只能在 request_layout / prepaint / paint 里调，
     /// 点击回调里调会 debug 断言失败、release 下拿错视图（B5 E2E 点图即崩）。
@@ -578,10 +615,11 @@ impl AgentSessionView {
             }
             // 还在读：render 里订阅资源，到了再开
             None => self.pending_media = Some((items, index)),
-            Some(Err(err)) => {
+            // 读不出来（orca 灯箱里画 `Preview unavailable`）
+            Some(Err(_)) => {
                 self.pending_media = None;
-                let error = err.to_string();
-                self.toast(ToastKind::Error, tr!("agentSession", "imageActionFailed", error = error), cx);
+                let name = item.name.clone();
+                self.toast(ToastKind::Info, tr!("agentSession", "imagePreviewUnavailable", name = name), cx);
             }
         }
         cx.notify();
@@ -612,7 +650,12 @@ impl AgentSessionView {
                 self.pending_media_nav = Some(target);
                 cx.notify();
             }
-            Some(Err(_)) => self.pending_media_nav = None,
+            // 画廊翻到读不出来的那张：原图留着，说一声（不然按 ← → 像没反应）
+            Some(Err(_)) => {
+                self.pending_media_nav = None;
+                let name = item.name.clone();
+                self.toast(ToastKind::Info, tr!("agentSession", "imagePreviewUnavailable", name = name), cx);
+            }
         }
     }
 
@@ -654,5 +697,190 @@ impl AgentSessionView {
         if let Some(target) = self.pending_media_nav.take() {
             self.navigate_media_viewer(target, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use mt_app_core::agent_session::{
+        AgentDriverKind, AgentSessionId, ComposerSubmission, DriverEvent, PermissionMode, TurnOutcome,
+    };
+    use mt_service::agent_session::{AgentSessionManager, CreateSessionRequest};
+
+    use crate::store::AppStore;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-term-chat-images-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_png(path: &std::path::Path) {
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([0, 128, 255, 255]))
+            .save_with_format(path, image::ImageFormat::Png)
+            .unwrap();
+    }
+
+    fn setup<'a>(
+        cx: &'a mut TestAppContext,
+        root: &std::path::Path,
+    ) -> (
+        Entity<AgentSessionView>,
+        &'a mut VisualTestContext,
+        Arc<AgentSessionManager>,
+        AgentSessionId,
+    ) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(crate::toast::init);
+        cx.update(crate::menu::init);
+        let root_str = root.to_string_lossy().into_owned();
+        let config = mt_config::AppConfig {
+            projects: vec![mt_config::ProjectConfig::new("p1", "img-proj", &root_str)],
+            ..Default::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: root.to_path_buf(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let id = created.id.clone();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        (view, vcx, mgr, id)
+    }
+
+    fn start_turn(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId, delta: &str) {
+        mgr.apply_driver_events_batch(
+            id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t-1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "看看图".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::TextDelta {
+                    item_id: "a-1".into(),
+                    delta: delta.into(),
+                },
+            ],
+        );
+    }
+
+    fn push_delta(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId, delta: &str) {
+        mgr.apply_driver_events_batch(
+            id,
+            vec![DriverEvent::TextDelta {
+                item_id: "a-1".into(),
+                delta: delta.into(),
+            }],
+        );
+    }
+
+    fn finish_turn(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId) {
+        mgr.apply_driver_events_batch(
+            id,
+            vec![DriverEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2000,
+            }],
+        );
+    }
+
+    /// 刷行、画几帧，让后台读图的结果回到界面上。
+    fn settle(vcx: &mut VisualTestContext, view: &Entity<AgentSessionView>) {
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| v.refresh_rows_now(cx));
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+    }
+
+    /// R3#22：读不出来的图画成一行弱色名字（不是带边框的小标签）；点了重读一次 —— 还读不到不开
+    /// 查看器，文件补上后再点就开。
+    #[gpui::test]
+    fn r3_22_缺图显示名字_点了重读_文件补上后能开查看器(cx: &mut TestAppContext) {
+        let root = scratch_dir("missing");
+        let (view, vcx, mgr, id) = setup(cx, &root);
+        start_turn(&mgr, &id, "看图：\n\n![shot](shot.png)\n\n完。");
+        finish_turn(&mgr, &id);
+        settle(vcx, &view);
+
+        let label = vcx.debug_bounds("chat-image-missing").expect("缺图画成名字");
+        assert!(vcx.debug_bounds("chat-image-frame").is_none());
+        vcx.simulate_click(label.center(), Modifiers::none());
+        settle(vcx, &view);
+        assert!(
+            view.read_with(&*vcx, |v, _| v.media_lightbox.is_none() && v.pending_media.is_none()),
+            "还读不到：不开查看器（toast 预览不可用）"
+        );
+
+        write_png(&root.join("shot.png"));
+        let label = vcx.debug_bounds("chat-image-missing").expect("文件补上之前仍是名字");
+        vcx.simulate_click(label.center(), Modifiers::none());
+        settle(vcx, &view);
+        assert!(
+            view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()),
+            "重读到了：开查看器"
+        );
+        assert!(vcx.debug_bounds("chat-image-frame").is_some(), "正文里换成了图");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R3#20：流式中独占一行的图片那一行写完就画成图片，后面接着写的字照常长在下一段里。
+    #[gpui::test]
+    fn r3_20_流式中收尾的图片行就画成图片(cx: &mut TestAppContext) {
+        let root = scratch_dir("stream");
+        write_png(&root.join("a.png"));
+        let (view, vcx, mgr, id) = setup(cx, &root);
+        start_turn(&mgr, &id, "看图：\n\n![shot](a.pn");
+        settle(vcx, &view);
+        assert!(vcx.debug_bounds("chat-image-frame").is_none(), "那一行还在写：不切");
+
+        push_delta(&mgr, &id, "g)\n继续");
+        settle(vcx, &view);
+        assert!(vcx.debug_bounds("chat-image-frame").is_some(), "那一行写完了：画成图片");
+
+        push_delta(&mgr, &id, "写下去");
+        settle(vcx, &view);
+        assert!(vcx.debug_bounds("chat-image-frame").is_some());
+        finish_turn(&mgr, &id);
+        settle(vcx, &view);
+        assert!(vcx.debug_bounds("chat-image-frame").is_some(), "定稿后照旧");
+
+        // 点开正文里已经画出来的图进查看器（取图曾在点击回调里走 `use_asset`，画帧外调用会 panic）
+        let frame = vcx.debug_bounds("chat-image-frame").unwrap();
+        vcx.simulate_click(frame.center(), Modifiers::none());
+        settle(vcx, &view);
+        assert!(view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()), "点图开查看器");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

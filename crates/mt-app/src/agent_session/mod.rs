@@ -36,8 +36,8 @@ use gpui_component::input::{
 };
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
-    AgentThreadState, FollowUpBehavior, ModelOption, STEER_CHORD_HOLD_MS, SteerPreview,
-    ComposerPlaceholder, ToolbarFit, composer_placeholder, model_option_search_matches,
+    AgentThreadState, FollowUpBehavior, STEER_CHORD_HOLD_MS, SteerPreview,
+    ComposerPlaceholder, ToolbarFit, composer_placeholder, ModelPickerRow, model_picker_rows,
     running_send_behavior,
     BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
     ComposerTriggerKind, DraftInlineToken, InlinePillKind, KeyedRow,
@@ -81,6 +81,8 @@ mod aux_ui;
 #[cfg(test)]
 mod b5_e2e_fix_tests;
 #[cfg(test)]
+mod b6b_tests;
+#[cfg(test)]
 mod b7_tests;
 mod chained_scroll;
 mod chat_images;
@@ -92,8 +94,10 @@ mod diff_view;
 mod e2e_fix_tests;
 mod find;
 mod goal;
+mod history_window;
 mod icons;
 mod interaction;
+mod link_menu;
 mod markdown_keys;
 mod math;
 mod message_rows;
@@ -194,6 +198,10 @@ const CONNECTING_SPINNER_DELAY: Duration = Duration::from_millis(250);
 const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// 草稿自动落盘防抖窗口（§5.6：250ms）。
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+/// 存完多久回头看写线程的结果（R1#48）。
+const DRAFT_SAVE_CHECK: Duration = Duration::from_millis(400);
+/// 草稿没存进去时隔多久重存一次（R1#48）。
+const DRAFT_SAVE_RETRY: Duration = Duration::from_secs(5);
 /// 上下文环悬停打开延迟（§5.6：150ms 防滑过误闪）。
 const CONTEXT_HOVER_OPEN_DELAY: Duration = Duration::from_millis(150);
 /// 上下文环鼠标移出关闭宽限期（允许鼠标移入浮卡）。
@@ -336,6 +344,11 @@ pub struct AgentSessionView {
     pub(super) more_controls_open: bool,
     /// 模型弹层里键盘 / 悬停高亮的那一行（过滤后列表的下标）与列表滚动句柄。
     pub(super) model_highlight: usize,
+    /// 模型弹层里旧模型那一截：用户点过「More models / Fewer models」就按用户的（`None` = 没点过，
+    /// 当前模型是旧模型时自动展开）。每次打开弹层重来（R1#9）。
+    pub(super) legacy_models_choice: Option<bool>,
+    /// 输入卡闪一次的起点（R1#51：「Add to chat」、回到此处回填时触发，见 `composer_glow_strength`）。
+    pub(super) composer_glow_at: Option<std::time::Instant>,
     pub(super) model_list_scroll: ScrollHandle,
     /// 权限下拉的焦点（打开即聚焦，↑↓ / 首字母 / Enter / Esc）与高亮行。
     pub(super) mode_menu_focus: FocusHandle,
@@ -378,6 +391,9 @@ pub struct AgentSessionView {
     older_load_error: Option<String>,
     /// 自动加载停了（上次失败，或上次一行也没拿到）：顶部改出「Load earlier messages」按钮（orca `autoloadEnabled`）。
     older_autoload_paused: bool,
+    /// 只读历史窗口（R5#30，见 `history_window.rs`）与它的代号（每开 / 关一次加一，旧代的页作废）。
+    history_window: Option<history_window::HistoryWindowView>,
+    history_generation: u64,
     /// 读者离开（页签隐藏 / 窗口失去激活）时读到的位置；回来时据此定 NEW（R5#8）。
     left_at: Option<NewRowsLeftAt>,
     /// `left_at` 是窗口失去激活时记的（页签还显示着）：之后读者在会话里按了鼠标 / 键盘就算回来了
@@ -493,6 +509,7 @@ impl AgentSessionView {
                         new_divider: None,
                         verified_file_paths: &empty_verified,
                         fork_source: None,
+                        read_only_window: false,
                     },
                 )
             })
@@ -600,7 +617,7 @@ impl AgentSessionView {
                 window,
                 |this, _, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.recompute_find_matches(true, cx);
+                        this.on_find_query_changed(cx);
                         cx.notify();
                     }
                 },
@@ -658,6 +675,8 @@ impl AgentSessionView {
             mode_popover_open: false,
             more_controls_open: false,
             model_highlight: 0,
+            legacy_models_choice: None,
+            composer_glow_at: None,
             model_list_scroll: ScrollHandle::new(),
             mode_menu_focus: cx.focus_handle(),
             mode_highlight: 0,
@@ -690,6 +709,8 @@ impl AgentSessionView {
             older_spinner_task: None,
             older_load_error: None,
             older_autoload_paused: false,
+            history_window: None,
+            history_generation: 0,
             left_at: None,
             left_by_window: false,
             new_divider: None,
@@ -723,6 +744,9 @@ impl AgentSessionView {
     }
 
     fn project_rows_for_state(&self, state: &AgentThreadState, now_ms: i64) -> Vec<TimelineRow> {
+        // R5#30：历史窗口开着时画窗口里的回合（只读）
+        let windowed = self.windowed_state(state);
+        let state = windowed.as_ref().unwrap_or(state);
         let history_loader = state.has_older_turns.then(|| {
             if let Some(err) = &self.older_load_error {
                 HistoryLoaderPhase::Failed(err.clone())
@@ -755,6 +779,7 @@ impl AgentSessionView {
                 new_divider: self.new_divider.as_ref(),
                 verified_file_paths: &self.verified_file_paths,
                 fork_source,
+                read_only_window: windowed.is_some(),
             },
         )
     }
@@ -1075,6 +1100,7 @@ impl AgentSessionView {
         let state = self.snapshot(cx);
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Some(st) = state.as_ref() {
+            self.sync_history_window_with_live(st, cx);
             self.schedule_file_path_verification(st, cx);
             if self.fork_source_missing.is_none()
                 && let Some(origin) = st.forked_from.as_ref()
@@ -1121,27 +1147,16 @@ impl AgentSessionView {
     /// 同样停掉自动加载、改出手动按钮（orca `useNativeChatHistoryPaging` 的 `autoloadEnabled`）。
     /// 加载条行固定高度、始终占在最前，新行插在它后面，`prepend` 保住视口不跳。
     pub(super) fn trigger_load_older_turns(&mut self, cx: &mut Context<Self>) {
+        // R5#30：历史窗口开着时翻的是窗口（只读）
+        if self.history_window_shown() {
+            self.trigger_load_older_window(cx);
+            return;
+        }
         if self.older_loading {
             return;
         }
-        self.older_loading = true;
-        self.older_load_error = None;
-        self.older_spinner_visible = false;
-        self.refresh_history_loader_row(cx);
-        self.older_spinner_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(OLDER_LOADER_SPINNER_DELAY)
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.older_spinner_task = None;
-                if this.older_loading {
-                    this.older_spinner_visible = true;
-                    this.refresh_history_loader_row(cx);
-                    cx.notify();
-                }
-            });
-        }));
-
+        self.begin_older_loading(cx);
+        let generation = self.history_generation;
         let mgr = Arc::clone(&self.manager);
         let sid = self.id.clone();
         let bg = cx
@@ -1150,6 +1165,10 @@ impl AgentSessionView {
         cx.spawn(async move |this, cx| {
             let res = bg.await;
             let _ = this.update(cx, |this, cx| {
+                // 这期间开了历史窗口（或又回来了）：这一页已经并进实时状态，加载条状态归新的那边管
+                if this.history_generation != generation {
+                    return;
+                }
                 this.older_loading = false;
                 this.older_spinner_visible = false;
                 this.older_spinner_task = None;
@@ -1174,6 +1193,27 @@ impl AgentSessionView {
             });
         })
         .detach();
+    }
+
+    /// 开始加载更早一页：加载条进「加载中」，200ms 后还没好才淡显文字。
+    fn begin_older_loading(&mut self, cx: &mut Context<Self>) {
+        self.older_loading = true;
+        self.older_load_error = None;
+        self.older_spinner_visible = false;
+        self.refresh_history_loader_row(cx);
+        self.older_spinner_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(OLDER_LOADER_SPINNER_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.older_spinner_task = None;
+                if this.older_loading {
+                    this.older_spinner_visible = true;
+                    this.refresh_history_loader_row(cx);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// 只重投影一遍让加载条换状态（行数不变，`apply_projected_rows` 只重测那一行）。
@@ -1237,7 +1277,11 @@ impl AgentSessionView {
     /// 不按像素算：重启后视口上方的行大多还没测过，像素距离会被低估成「到顶了」，
     /// 一路把整段历史都拉进来。
     fn maybe_prefetch_older_turns(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
-        if !state.has_older_turns
+        let has_older = self
+            .history_window
+            .as_ref()
+            .map_or(state.has_older_turns, |w| w.has_older);
+        if !has_older
             || self.older_loading
             || self.older_autoload_paused
             || self.cached_rows.len() <= 2
@@ -1650,6 +1694,13 @@ impl AgentSessionView {
         });
         self.schedule_draft_save(cx);
         self.focus_composer(window, cx);
+        self.glow_composer(cx);
+        cx.notify();
+    }
+
+    /// 输入卡闪一次（R1#51，orca `glowNativeChatComposer`）：再触发从头来。
+    pub(super) fn glow_composer(&mut self, cx: &mut Context<Self>) {
+        self.composer_glow_at = Some(std::time::Instant::now());
         cx.notify();
     }
 
@@ -1740,6 +1791,7 @@ impl AgentSessionView {
                         this.schedule_draft_save(cx);
                         this.refresh_rows_now(cx);
                         this.focus_composer(window, cx);
+                        this.glow_composer(cx);
                         // 驱动没法从截断点续接时，agent 会忘掉保留下来的对话：必须说清楚
                         let msg = if res.context_reset {
                             t("agentSession", "rewindHereDoneContextReset")
@@ -1815,16 +1867,36 @@ impl AgentSessionView {
         if self.editing_queued.is_some() {
             return;
         }
+        // 存完隔一会儿看写线程有没有存进去：没存进去就亮「草稿未保存」图标、每 5s 重存一次，
+        // 存进去了图标随重画消失（R1#48，orca「Orca keeps trying」）
         self.draft_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DRAFT_SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |this, cx| {
-                this.draft_save_task = None;
-                if this.editing_queued.is_some() {
+            loop {
+                let saved = this
+                    .update(cx, |this, cx| {
+                        if this.editing_queued.is_some() {
+                            return false;
+                        }
+                        let draft = this.collect_current_draft(cx);
+                        this.manager.save_draft(&this.id, draft);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !saved {
                     return;
                 }
-                let draft = this.collect_current_draft(cx);
-                this.manager.save_draft(&this.id, draft);
-            });
+                cx.background_executor().timer(DRAFT_SAVE_CHECK).await;
+                let unsaved = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        this.manager.draft_unsaved(&this.id)
+                    })
+                    .unwrap_or(false);
+                if !unsaved {
+                    return;
+                }
+                cx.background_executor().timer(DRAFT_SAVE_RETRY).await;
+            }
         }));
     }
 
@@ -1862,6 +1934,7 @@ impl AgentSessionView {
                 inp.set_value(String::new(), window, cx);
                 inp.focus_handle(cx).focus(window, cx);
             });
+            self.legacy_models_choice = None;
             // 高亮落在当前模型上（cmdk 打开时选中当前值）
             self.model_highlight = self
                 .snapshot(cx)
@@ -1870,9 +1943,9 @@ impl AgentSessionView {
                         .active_model_option()
                         .map(|m| m.id.clone())
                         .or_else(|| st.model.clone())?;
-                    st.available_models
-                        .iter()
-                        .position(|m| m.id.eq_ignore_ascii_case(&current))
+                    self.model_rows(&st, cx).iter().position(|row| {
+                        matches!(row, ModelPickerRow::Model(m) if m.id.eq_ignore_ascii_case(&current))
+                    })
                 })
                 .unwrap_or(0);
         } else {
@@ -1903,15 +1976,35 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 模型弹层按当前搜索词过滤后的列表（渲染与键盘选择共用同一份）。
-    pub(super) fn filtered_models(&self, state: &AgentThreadState, cx: &App) -> Vec<ModelOption> {
+    /// 模型弹层按当前搜索词列出的行（渲染与键盘选择共用同一份）：隐藏的别名只在搜索时出，
+    /// 旧模型折进末尾的「More models (N)」（R1#9，见 `mt_app_core::agent_session::model_catalog`）。
+    pub(super) fn model_rows(&self, state: &AgentThreadState, cx: &App) -> Vec<ModelPickerRow> {
         let query = self.model_search_input.read(cx).value().to_string();
-        state
-            .available_models
-            .iter()
-            .filter(|m| model_option_search_matches(&query, m))
-            .cloned()
-            .collect()
+        let current = state
+            .active_model_option()
+            .map(|m| m.id.clone())
+            .or_else(|| state.model.clone());
+        model_picker_rows(
+            state.driver,
+            &state.available_models,
+            &query,
+            current.as_deref(),
+            self.legacy_models_choice,
+        )
+    }
+
+    /// 「More models (N)」/「Fewer models」：切换旧模型那一截，高亮留在切换行上。
+    pub(super) fn toggle_legacy_models(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.legacy_models_choice = Some(!expanded);
+        if let Some(state) = self.snapshot(cx)
+            && let Some(ix) = self
+                .model_rows(&state, cx)
+                .iter()
+                .position(|r| matches!(r, ModelPickerRow::LegacyToggle { .. }))
+        {
+            self.model_highlight = ix;
+        }
+        cx.notify();
     }
 
     pub(super) fn model_search_focused(&self, window: &Window, cx: &App) -> bool {
@@ -1926,7 +2019,7 @@ impl AgentSessionView {
         let Some(state) = self.snapshot(cx) else {
             return;
         };
-        let len = self.filtered_models(&state, cx).len();
+        let len = self.model_rows(&state, cx).len();
         if len == 0 {
             return;
         }
@@ -1942,10 +2035,17 @@ impl AgentSessionView {
         let Some(state) = self.snapshot(cx) else {
             return;
         };
-        let models = self.filtered_models(&state, cx);
-        if let Some(m) = models.get(self.model_highlight.min(models.len().saturating_sub(1))) {
-            let id = m.id.clone();
-            self.choose_model(id, window, cx);
+        let rows = self.model_rows(&state, cx);
+        match rows.get(self.model_highlight.min(rows.len().saturating_sub(1))) {
+            Some(ModelPickerRow::Model(m)) => {
+                let id = m.id.clone();
+                self.choose_model(id, window, cx);
+            }
+            Some(ModelPickerRow::LegacyToggle { expanded, .. }) => {
+                let expanded = *expanded;
+                self.toggle_legacy_models(expanded, cx);
+            }
+            None => {}
         }
     }
 
@@ -2382,8 +2482,8 @@ impl AgentSessionView {
     pub(super) fn follow_own_send(&mut self, route: SubmissionRoute, cx: &mut Context<Self>) {
         // 设置「发送时滚动到最新消息」关掉时保持原位（orca `nativeChatScrollToLatestOnSend`）
         if route.lands_in_timeline() && self.store.read(cx).chat_scroll_to_latest_on_send() {
-            self.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
-            cx.notify();
+            // 历史窗口开着：先回到实时（orca `revealLatest` 走 `jumpToLatest`）
+            self.jump_to_latest(cx);
         }
     }
 
@@ -5435,6 +5535,8 @@ impl Render for AgentSessionView {
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
         );
+        // 历史窗口里的行按「忙」画：不给「回到此处」（只对实时状态里的回合有效，R5#30）
+        let rows_busy = chat_busy || self.history_window_shown();
         // 查找：非 Markdown 行整行标出（行下标 → 是不是当前项）；Markdown 正文改用自管 state 挂区间高亮
         let find_row_marks = if self.find_bar_open {
             self.find.row_marks()
@@ -5477,7 +5579,16 @@ impl Render for AgentSessionView {
                 fork_pending,
                 link_ctx: &link_ctx,
             };
-            self.render_subagent_sheet(&state, &env, sheet_shown, pane_height, now_ms, cx)
+            // 历史窗口里的子代理行也能开 sheet：查找范围带上窗口里的回合
+            let sheet_state = self.sheet_lookup_state(&state);
+            self.render_subagent_sheet(
+                sheet_state.as_ref().unwrap_or(&state),
+                &env,
+                sheet_shown,
+                pane_height,
+                now_ms,
+                cx,
+            )
         } else {
             None
         };
@@ -5521,6 +5632,8 @@ impl Render for AgentSessionView {
                 let pending = sc.sync_on_render();
                 (sc.list_state().clone(), sc.shows_jump_button(), pending)
             });
+            // R5#30：历史窗口开着时「回到最新」常显，点了回到实时
+            let jump_shown = jump_shown || self.history_window_shown();
             if scroll_pending {
                 // 键盘翻页分帧走（见 `scroller::MAX_SCROLL_STEP_PX`）
                 window.request_animation_frame();
@@ -5546,7 +5659,7 @@ impl Render for AgentSessionView {
                     text_style: &text_style,
                     md: &message_styles,
                     landing_key: landing_key.as_deref(),
-                    chat_busy,
+                    chat_busy: rows_busy,
                     fork_pending,
                     link_ctx: &link_ctx,
                 };
@@ -5629,8 +5742,7 @@ impl Render for AgentSessionView {
                             .child(icon(ICON_ARROW_DOWN, typo.sp(4.0).as_f32(), tokens.text_strong))
                             .when(jump_shown, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| {
-                                    this.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
-                                    cx.notify();
+                                    this.jump_to_latest(cx);
                                 }))
                             }),
                     )
@@ -8515,6 +8627,7 @@ mod tests {
                             description: Some("Balanced".into()),
                             supported_efforts: vec![],
                             default_effort: None,
+                            is_default: false,
                         },
                         ModelOption {
                             id: "claude-opus-4-6".into(),
@@ -8523,6 +8636,7 @@ mod tests {
                             description: Some("Deep reasoning".into()),
                             supported_efforts: vec![],
                             default_effort: None,
+                            is_default: false,
                         },
                     ],
                     efforts: vec![
@@ -8849,6 +8963,7 @@ mod tests {
                         description: None,
                         supported_efforts: vec![],
                         default_effort: None,
+                        is_default: false,
                     }],
                     efforts: vec![
                         effort("low", "Low"),

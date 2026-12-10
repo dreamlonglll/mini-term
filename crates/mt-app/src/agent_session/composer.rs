@@ -32,7 +32,7 @@ use mt_app_core::agent_session::{
     PrimaryButton, SendAllBlock, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
     composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
     fit_composer_toolbar, is_pasted_image_path, model_pill_label, steer_chord_preview,
-    steer_preview_interrupts,
+    steer_preview_interrupts, ModelPickerRow,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -113,6 +113,61 @@ pub(super) fn shown_permission_mode(state: &AgentThreadState) -> PermissionMode 
     } else {
         state.permission_mode
     }
+}
+
+/// 「草稿未保存」图标占的宽（16px 图标，orca `size-4`）。
+const DRAFT_UNSAVED_PX: f32 = 16.0;
+
+/// 草稿没存进去时控件行上那枚 16px 警告色 CircleAlert，悬停说明会一直重试（R1#48 / R2#25，
+/// orca「This draft couldn't be saved yet. Orca keeps trying.」）。
+fn render_draft_unsaved_icon(tokens: ChatTokens) -> AnyElement {
+    div()
+        .id("agent-draft-unsaved")
+        .debug_selector(|| "agent-draft-unsaved".into())
+        .flex_none()
+        .size(px(DRAFT_UNSAVED_PX))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tip(t("agentSession", "draftUnsaved"))
+        .child(icon(ICON_CIRCLE_ALERT, DRAFT_UNSAVED_PX, tokens.warning))
+        .into_any_element()
+}
+
+/// 输入卡闪一次（R1#51）这一帧的阴影：1px ring + 16px 光晕（正文色 35%），强度按
+/// `composer_glow_strength` 淡出；播着就要下一帧。
+fn composer_glow_shadow(
+    view: &AgentSessionView,
+    tokens: ChatTokens,
+    window: &mut Window,
+) -> Option<Vec<gpui::BoxShadow>> {
+    let started = view.composer_glow_at?;
+    let elapsed = started.elapsed().as_millis() as u64;
+    let strength = mt_app_core::agent_session::composer_glow_strength(
+        elapsed,
+        mt_ui::motion::reduce_motion(),
+    )?;
+    window.request_animation_frame();
+    let mut ring = tokens.ring;
+    ring.a *= strength;
+    let mut halo = tokens.text_strong;
+    halo.a *= 0.35 * strength;
+    Some(vec![
+        gpui::BoxShadow {
+            color: ring,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(1.0),
+            inset: false,
+        },
+        gpui::BoxShadow {
+            color: halo,
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(16.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ])
 }
 
 /// 渲染底部居中浮空 Composer（排队卡 + 补全浮层 + 浮出弹窗 + 输入卡）。
@@ -237,6 +292,16 @@ pub(super) fn render_composer(
             priority: Some(0),
             width: CONTEXT_RING_PX,
             compact_width: CONTEXT_RING_PX,
+        });
+    }
+    // R1#48：草稿没存进去（orca 控件行收缩优先级 1 的那枚图标）
+    let draft_unsaved = view.manager.draft_unsaved(&view.id);
+    if draft_unsaved {
+        right.push(ToolbarControl {
+            id: "draft-unsaved",
+            priority: Some(1),
+            width: DRAFT_UNSAVED_PX,
+            compact_width: DRAFT_UNSAVED_PX,
         });
     }
     // 菜单开着时成员不变（orca：`…` 弹层打开期间不重新分档），弹层挂着的那个控件也不收
@@ -377,6 +442,9 @@ pub(super) fn render_composer(
         .items_center()
         .justify_end()
         .gap(px(6.0))
+        .when(draft_unsaved && !fit.hides("draft-unsaved"), |el| {
+            el.child(render_draft_unsaved_icon(tokens))
+        })
         .child(render_model_pill(view, &pill, fit.compact, tokens, typo, cx))
         .when(!fit.hides("context"), |el| el.children(context_ring_el))
         .child(primary);
@@ -482,6 +550,7 @@ pub(super) fn render_composer(
                 .border_1()
                 .border_color(tokens.composer_border)
                 .shadow_xs()
+                .when_some(composer_glow_shadow(view, tokens, window), |el, shadow| el.shadow(shadow))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -2286,6 +2355,55 @@ fn render_reply_strip(
     )
 }
 
+/// 「More models (N)」/「Fewer models」切换行（orca `AgentPickerLegacyModelsToggle`：与模型行同高同
+/// 高亮，右侧 14px chevron，展开时朝下）。点它或高亮时 Enter 切换，弹层不关（R1#9）。
+fn render_legacy_models_toggle(
+    midx: usize,
+    highlight: usize,
+    total: usize,
+    expanded: bool,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let label = if expanded {
+        t("agentSession", "fewerModels").to_string()
+    } else {
+        tr!("agentSession", "moreModelsWithCount", total = total)
+    };
+    div()
+        .id("model-legacy-toggle")
+        .h(px(28.0))
+        .flex_none()
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .when(midx == highlight, |row| row.bg(tokens.hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _window, cx| {
+            if this.model_highlight != midx {
+                this.model_highlight = midx;
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(typo.xs_size())
+                .text_color(tokens.text_body)
+                .child(label),
+        )
+        .child(super::timeline::disclosure_chevron("model-legacy", expanded, 14.0, tokens.text_muted))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.toggle_legacy_models(expanded, cx);
+        }))
+        .into_any_element()
+}
+
 /// 模型 · effort 弹层（orca `NativeChatSessionOptionPickers`：384px、向上右对齐、搜索框自动获焦、
 /// 多词搜索、↑↓ / Enter 选择、选完不关、行内只放名称与右侧固定的 ✓ 位；底部一行 effort 轨道）。
 fn render_model_effort_popover(
@@ -2295,14 +2413,14 @@ fn render_model_effort_popover(
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let models = view.filtered_models(state, cx);
-    let highlight = view.model_highlight.min(models.len().saturating_sub(1));
+    let rows = view.model_rows(state, cx);
+    let highlight = view.model_highlight.min(rows.len().saturating_sub(1));
     let current_model_id = state
         .active_model_option()
         .map(|m| m.id.clone())
         .or_else(|| state.model.clone());
 
-    let list: AnyElement = if state.available_models.is_empty() || models.is_empty() {
+    let list: AnyElement = if state.available_models.is_empty() || rows.is_empty() {
         div()
             .px(px(8.0))
             .py(px(10.0))
@@ -2322,7 +2440,13 @@ fn render_model_effort_popover(
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .children(models.into_iter().enumerate().map(|(midx, m)| {
+            .children(rows.into_iter().enumerate().map(|(midx, row)| {
+                let m = match row {
+                    ModelPickerRow::Model(m) => m,
+                    ModelPickerRow::LegacyToggle { total, expanded } => {
+                        return render_legacy_models_toggle(midx, highlight, total, expanded, tokens, typo, cx);
+                    }
+                };
                 let selected = current_model_id
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case(&m.id));
@@ -2362,6 +2486,7 @@ fn render_model_effort_popover(
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_model(mid.clone(), window, cx);
                     }))
+                    .into_any_element()
             }))
             .into_any_element()
     };
@@ -2837,6 +2962,22 @@ fn render_more_controls_popover(
                         this.focus_composer(window, cx);
                         cx.notify();
                     })),
+            )
+        })
+        // 收进「…」的「草稿未保存」：一行说明，不可点（R1#48）
+        .when(fit.hides("draft-unsaved"), |el| {
+            el.child(
+                div()
+                    .id("more-draft-unsaved")
+                    .min_h(px(30.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(typo.xs_size())
+                    .text_color(tokens.text_muted)
+                    .child(icon(ICON_CIRCLE_ALERT, 14.0, tokens.warning))
+                    .child(div().flex_1().child(t("agentSession", "draftUnsaved"))),
             )
         })
         .children(context_summary)

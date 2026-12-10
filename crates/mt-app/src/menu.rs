@@ -205,6 +205,9 @@ pub enum MenuEntry {
     /// 左标签、右侧弱化数值的标签行(不可交互)。聊天 ⚙ 菜单的「文字大小 … 13 px」
     /// (orca `DropdownMenuLabel` + 右侧 muted 数值)。
     HeaderValue(SharedString, SharedString),
+    /// 自绘的不可交互行(聊天链接菜单的「路径 + 复制钮」头,orca `LinkActionPopover`)。
+    /// 每次重绘调一遍,纪律同 [`MenuIcon`];行里自己挂的按钮照常可点(面板 `occlude` 只挡遮罩)。
+    Custom(MenuIcon),
 }
 
 /// [`show_live`] 的条目构造器:菜单打开时调一次,之后每次「不关菜单」的项
@@ -389,6 +392,11 @@ pub struct MenuOptions {
     pub anchor_right: bool,
     /// 根面板最小宽度(缺省 160px)。
     pub min_width: Option<Pixels>,
+    /// 根面板最大宽度(缺省不封)。长路径头靠它折行(聊天链接菜单 orca `max-w-[21rem]`)。
+    pub max_width: Option<Pixels>,
+    /// `true` = `position` 是根面板的**下沿**那个角(面板长在锚点上方,orca `side="top"`)。
+    /// 上方放不下时照常由贴边平移收拢。
+    pub anchor_bottom: bool,
 }
 
 impl MenuOptions {
@@ -556,6 +564,7 @@ pub fn open_entries_snapshot(cx: &App) -> Option<Vec<String>> {
                 MenuEntry::Separator => "---".to_string(),
                 MenuEntry::Header(text) => format!("# {text}"),
                 MenuEntry::HeaderValue(text, value) => format!("# {text} | {value}"),
+                MenuEntry::Custom(_) => "[custom]".to_string(),
             })
             .collect(),
     )
@@ -1204,10 +1213,12 @@ impl ContextMenu {
             .min_width
             .filter(|_| is_root)
             .unwrap_or(px(160.0));
+        let max_w = menu.options.max_width.filter(|_| is_root);
         let panel = div()
             .flex()
             .flex_col()
             .min_w(min_w)
+            .when_some(max_w, |el, w| el.max_w(w))
             .p(px(4.0))
             // 框体(圆角 / 边框色 / 底色 / 阴影)由开合动画按插值矩形画(`panel_chrome`),
             // 这里只留版式:边框宽度照占位
@@ -1238,6 +1249,9 @@ impl ContextMenu {
                             .text_color(ui::text_muted())
                             .child(text.clone()),
                     );
+                }
+                MenuEntry::Custom(render) => {
+                    list = list.child(render(window, cx));
                 }
                 MenuEntry::HeaderValue(text, value) => {
                     // orca 的 `DropdownMenuLabel` 不留图标槽,标签贴左缘起笔
@@ -1636,10 +1650,11 @@ impl Render for ContextMenu {
             return div();
         };
         let (position, focus) = (menu.position, menu.focus.clone());
-        let corner = if menu.options.anchor_right {
-            gpui::Anchor::TopRight
-        } else {
-            gpui::Anchor::TopLeft
+        let corner = match (menu.options.anchor_bottom, menu.options.anchor_right) {
+            (false, false) => gpui::Anchor::TopLeft,
+            (false, true) => gpui::Anchor::TopRight,
+            (true, false) => gpui::Anchor::BottomLeft,
+            (true, true) => gpui::Anchor::BottomRight,
         };
         // 根面板开合(`overlay_motion::reveal_box`)。**浮层豁免面**:
         // 系统开着「减少动画」照播(见 `mt_ui::motion` 的豁免表)。
