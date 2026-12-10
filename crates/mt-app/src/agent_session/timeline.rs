@@ -392,6 +392,8 @@ pub(super) struct ProjectOptions<'a> {
     pub verified_file_paths: &'a HashMap<String, String>,
     /// 分叉会话的源会话此刻的情况：`(当前名字，开着时取实时标题；库里已没有它)`。
     pub fork_source: Option<(&'a str, bool)>,
+    /// 画的是只读历史窗口（R5#30）：不给「回到此处」「Fork」「Continue」（只对实时状态里的回合有效）。
+    pub read_only_window: bool,
 }
 
 /// 兼容无附加选项的投影薄包装（用于单测及初始投影）。
@@ -410,6 +412,7 @@ pub(super) fn project_rows(
             new_divider: None,
             verified_file_paths: &empty_verified,
             fork_source: None,
+            read_only_window: false,
         },
     )
 }
@@ -468,7 +471,8 @@ pub(super) fn project_rows_with_options(
             .iter()
             .any(|t| t.status == TurnStatus::Completed);
         let turn_in_progress = turn.status == TurnStatus::InProgress;
-        let fork_seq = turn_offers_fork(turn, fork_floor).then_some(turn.seq);
+        let fork_seq = (!opts.read_only_window && turn_offers_fork(turn, fork_floor))
+            .then_some(turn.seq);
         let items = &turn.items;
         let (has_collapsible_work, final_answer_idx) = split_turn_work_and_answer(items);
         let work_expanded = turn_in_progress || expanded_turns.contains(&turn.seq);
@@ -479,7 +483,8 @@ pub(super) fn project_rows_with_options(
             .filter(|&d| d > 0)
             .map(|d| d as u64);
         let has_diff = turn.turn_diff.is_some();
-        let can_rewind = matches!(turn.turn_diff, Some(TurnDiffRef::GitCheckpoint { .. }));
+        let can_rewind = !opts.read_only_window
+            && matches!(turn.turn_diff, Some(TurnDiffRef::GitCheckpoint { .. }));
         let holder_id = holders[turn_idx].as_deref();
         // 没发出去的回合：投递失败画在气泡下，不再单独出一张错误卡
         let send_failed: Option<String> = items.iter().find_map(|it| match it {
@@ -495,6 +500,7 @@ pub(super) fn project_rows_with_options(
         let mut emitted_agent_in_turn = false;
         // 最近一次被停下的回合（且重启续跑通知没有自带 Continue）：状态条给「▶ Continue」
         let can_continue = is_last_turn
+            && !opts.read_only_window
             && turn.status == TurnStatus::Interrupted
             && !matches!(
                 state.status,
@@ -900,6 +906,7 @@ pub(super) fn project_subagent_rows(
             new_divider: None,
             verified_file_paths: verified,
             fork_source: None,
+            read_only_window: false,
         },
     )
     .into_iter()

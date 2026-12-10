@@ -13,7 +13,8 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
-    DriverEvent, ForkMode, ForkOrigin, InteractionRecord, InteractionReply, MessageAttachment,
+    DriverEvent, ForkMode, ForkOrigin, HistoryFindEntry, InteractionRecord, InteractionReply,
+    MessageAttachment,
     NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome,
     QuestionRecordAnswer, QueuedEditOutcome, RailOutlineEntry, ReplyQuote, SkillOption,
     StatusChangeNotice,
@@ -1877,6 +1878,33 @@ impl AgentSessionManager {
             (true, Some(before)) => self.db.user_message_outline(id, before),
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// 只读的历史窗口（R5#30，orca `useStructuredAgentSessionHistoryWindow.open`）：以 `end_seq`（含）
+    /// 结尾的一页回合，**不并进**会话状态，实时尾部照常在后面读。读库，调用方放后台线程。
+    pub fn history_window(
+        &self,
+        id: &AgentSessionId,
+        end_seq: u64,
+        row_budget: usize,
+    ) -> Result<TurnsPage> {
+        self.db.load_history_window(id, end_seq, row_budget)
+    }
+
+    /// 历史窗口里往前翻一页（`before_seq` 之前，只读，不并进会话状态）。
+    pub fn history_window_older(
+        &self,
+        id: &AgentSessionId,
+        before_seq: u64,
+        row_budget: usize,
+    ) -> Result<TurnsPage> {
+        self.db.load_turns_page(id, Some(before_seq), row_budget)
+    }
+
+    /// 整段历史查找（R5#30，orca `agentSession.find`）：库里各条已落定、查找能看到的消息各有几处
+    /// 命中。`needle` 是 `fold_query` 的结果。读库，调用方放后台线程。
+    pub fn find_history(&self, id: &AgentSessionId, needle: &str) -> Result<Vec<HistoryFindEntry>> {
+        self.db.find_history(id, needle)
     }
 
     /// P0-6：校验同 Git 仓库工作区下是否存在其他活跃中的 GUI 会话（防止并发改文件时误回滚）。

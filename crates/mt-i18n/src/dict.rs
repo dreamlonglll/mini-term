@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2654;
+pub const ZH_ENTRY_COUNT: usize = 2655;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2654;
+pub const EN_ENTRY_COUNT: usize = 2655;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -101,6 +101,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("filesLoadFailed", "扫描项目文件失败：{err}"),
     ("findCloseTip", "关闭"),
     ("findInChat", "在聊天中查找"),
+    ("findIncomplete", "聊天记录未能全部搜索"),
     ("findNextTip", "下一个匹配"),
     ("findNoMatches", "无结果"),
     ("findPlaceholder", "在聊天中查找"),
@@ -595,6 +596,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("filesLoadFailed", "Failed to scan project files: {err}"),
     ("findCloseTip", "Close"),
     ("findInChat", "Find in chat"),
+    ("findIncomplete", "Chat search incomplete"),
     ("findNextTip", "Next match"),
     ("findNoMatches", "No results"),
     ("findPlaceholder", "Find in chat"),

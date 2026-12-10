@@ -85,6 +85,7 @@ mod diff_view;
 #[cfg(test)]
 mod e2e_fix_tests;
 mod find;
+mod history_window;
 mod icons;
 mod interaction;
 mod message_rows;
@@ -365,6 +366,9 @@ pub struct AgentSessionView {
     older_load_error: Option<String>,
     /// 自动加载停了（上次失败，或上次一行也没拿到）：顶部改出「Load earlier messages」按钮（orca `autoloadEnabled`）。
     older_autoload_paused: bool,
+    /// 只读历史窗口（R5#30，见 `history_window.rs`）与它的代号（每开 / 关一次加一，旧代的页作废）。
+    history_window: Option<history_window::HistoryWindowView>,
+    history_generation: u64,
     /// 读者离开（页签隐藏 / 窗口失去激活）时读到的位置；回来时据此定 NEW（R5#8）。
     left_at: Option<NewRowsLeftAt>,
     /// 回来时定下的 NEW 锚点，输入或发送后清掉。
@@ -475,6 +479,7 @@ impl AgentSessionView {
                         new_divider: None,
                         verified_file_paths: &empty_verified,
                         fork_source: None,
+                        read_only_window: false,
                     },
                 )
             })
@@ -582,7 +587,7 @@ impl AgentSessionView {
                 window,
                 |this, _, event: &InputEvent, _window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.recompute_find_matches(true, cx);
+                        this.on_find_query_changed(cx);
                         cx.notify();
                     }
                 },
@@ -672,6 +677,8 @@ impl AgentSessionView {
             older_spinner_task: None,
             older_load_error: None,
             older_autoload_paused: false,
+            history_window: None,
+            history_generation: 0,
             left_at: None,
             new_divider: None,
             new_divider_arriving: false,
@@ -703,6 +710,9 @@ impl AgentSessionView {
     }
 
     fn project_rows_for_state(&self, state: &AgentThreadState, now_ms: i64) -> Vec<TimelineRow> {
+        // R5#30：历史窗口开着时画窗口里的回合（只读）
+        let windowed = self.windowed_state(state);
+        let state = windowed.as_ref().unwrap_or(state);
         let history_loader = state.has_older_turns.then(|| {
             if let Some(err) = &self.older_load_error {
                 HistoryLoaderPhase::Failed(err.clone())
@@ -735,6 +745,7 @@ impl AgentSessionView {
                 new_divider: self.new_divider.as_ref(),
                 verified_file_paths: &self.verified_file_paths,
                 fork_source,
+                read_only_window: windowed.is_some(),
             },
         )
     }
@@ -1039,6 +1050,7 @@ impl AgentSessionView {
         let state = self.snapshot(cx);
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Some(st) = state.as_ref() {
+            self.sync_history_window_with_live(st, cx);
             self.schedule_file_path_verification(st, cx);
             if self.fork_source_missing.is_none()
                 && let Some(origin) = st.forked_from.as_ref()
@@ -1085,27 +1097,16 @@ impl AgentSessionView {
     /// 同样停掉自动加载、改出手动按钮（orca `useNativeChatHistoryPaging` 的 `autoloadEnabled`）。
     /// 加载条行固定高度、始终占在最前，新行插在它后面，`prepend` 保住视口不跳。
     pub(super) fn trigger_load_older_turns(&mut self, cx: &mut Context<Self>) {
+        // R5#30：历史窗口开着时翻的是窗口（只读）
+        if self.history_window_shown() {
+            self.trigger_load_older_window(cx);
+            return;
+        }
         if self.older_loading {
             return;
         }
-        self.older_loading = true;
-        self.older_load_error = None;
-        self.older_spinner_visible = false;
-        self.refresh_history_loader_row(cx);
-        self.older_spinner_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(OLDER_LOADER_SPINNER_DELAY)
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.older_spinner_task = None;
-                if this.older_loading {
-                    this.older_spinner_visible = true;
-                    this.refresh_history_loader_row(cx);
-                    cx.notify();
-                }
-            });
-        }));
-
+        self.begin_older_loading(cx);
+        let generation = self.history_generation;
         let mgr = Arc::clone(&self.manager);
         let sid = self.id.clone();
         let bg = cx
@@ -1114,6 +1115,10 @@ impl AgentSessionView {
         cx.spawn(async move |this, cx| {
             let res = bg.await;
             let _ = this.update(cx, |this, cx| {
+                // 这期间开了历史窗口（或又回来了）：这一页已经并进实时状态，加载条状态归新的那边管
+                if this.history_generation != generation {
+                    return;
+                }
                 this.older_loading = false;
                 this.older_spinner_visible = false;
                 this.older_spinner_task = None;
@@ -1138,6 +1143,27 @@ impl AgentSessionView {
             });
         })
         .detach();
+    }
+
+    /// 开始加载更早一页：加载条进「加载中」，200ms 后还没好才淡显文字。
+    fn begin_older_loading(&mut self, cx: &mut Context<Self>) {
+        self.older_loading = true;
+        self.older_load_error = None;
+        self.older_spinner_visible = false;
+        self.refresh_history_loader_row(cx);
+        self.older_spinner_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(OLDER_LOADER_SPINNER_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.older_spinner_task = None;
+                if this.older_loading {
+                    this.older_spinner_visible = true;
+                    this.refresh_history_loader_row(cx);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// 只重投影一遍让加载条换状态（行数不变，`apply_projected_rows` 只重测那一行）。
@@ -1201,7 +1227,11 @@ impl AgentSessionView {
     /// 不按像素算：重启后视口上方的行大多还没测过，像素距离会被低估成「到顶了」，
     /// 一路把整段历史都拉进来。
     fn maybe_prefetch_older_turns(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
-        if !state.has_older_turns
+        let has_older = self
+            .history_window
+            .as_ref()
+            .map_or(state.has_older_turns, |w| w.has_older);
+        if !has_older
             || self.older_loading
             || self.older_autoload_paused
             || self.cached_rows.len() <= 2
@@ -2327,8 +2357,8 @@ impl AgentSessionView {
     pub(super) fn follow_own_send(&mut self, route: SubmissionRoute, cx: &mut Context<Self>) {
         // 设置「发送时滚动到最新消息」关掉时保持原位（orca `nativeChatScrollToLatestOnSend`）
         if route.lands_in_timeline() && self.store.read(cx).chat_scroll_to_latest_on_send() {
-            self.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
-            cx.notify();
+            // 历史窗口开着：先回到实时（orca `revealLatest` 走 `jumpToLatest`）
+            self.jump_to_latest(cx);
         }
     }
 
@@ -5332,6 +5362,8 @@ impl Render for AgentSessionView {
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
         );
+        // 历史窗口里的行按「忙」画：不给「回到此处」（只对实时状态里的回合有效，R5#30）
+        let rows_busy = chat_busy || self.history_window_shown();
         // 查找：非 Markdown 行整行标出（行下标 → 是不是当前项）；Markdown 正文改用自管 state 挂区间高亮
         let find_row_marks = if self.find_bar_open {
             self.find.row_marks()
@@ -5374,7 +5406,16 @@ impl Render for AgentSessionView {
                 fork_pending,
                 link_ctx: &link_ctx,
             };
-            self.render_subagent_sheet(&state, &env, sheet_shown, pane_height, now_ms, cx)
+            // 历史窗口里的子代理行也能开 sheet：查找范围带上窗口里的回合
+            let sheet_state = self.sheet_lookup_state(&state);
+            self.render_subagent_sheet(
+                sheet_state.as_ref().unwrap_or(&state),
+                &env,
+                sheet_shown,
+                pane_height,
+                now_ms,
+                cx,
+            )
         } else {
             None
         };
@@ -5418,6 +5459,8 @@ impl Render for AgentSessionView {
                 let pending = sc.sync_on_render();
                 (sc.list_state().clone(), sc.shows_jump_button(), pending)
             });
+            // R5#30：历史窗口开着时「回到最新」常显，点了回到实时
+            let jump_shown = jump_shown || self.history_window_shown();
             if scroll_pending {
                 // 键盘翻页分帧走（见 `scroller::MAX_SCROLL_STEP_PX`）
                 window.request_animation_frame();
@@ -5443,7 +5486,7 @@ impl Render for AgentSessionView {
                     text_style: &text_style,
                     md: &message_styles,
                     landing_key: landing_key.as_deref(),
-                    chat_busy,
+                    chat_busy: rows_busy,
                     fork_pending,
                     link_ctx: &link_ctx,
                 };
@@ -5526,8 +5569,7 @@ impl Render for AgentSessionView {
                             .child(icon(ICON_ARROW_DOWN, typo.sp(4.0).as_f32(), tokens.text_strong))
                             .when(jump_shown, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| {
-                                    this.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
-                                    cx.notify();
+                                    this.jump_to_latest(cx);
                                 }))
                             }),
                     )

@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
-    ForkOrigin, MessageAttachment, PendingRewind, PermissionMode, PersistDelta, RailOutlineEntry,
-    ThreadUsageSummary, TimelineItem, ToolStatus, TurnDiffRef, TurnStatus, apply_thread_extras,
-    assistant_reply_prose, encode_thread_extras, estimate_turn_visual_rows, rail_message_preview,
+    ForkOrigin, HistoryFindEntry, MessageAttachment, PendingRewind, PermissionMode, PersistDelta,
+    RailOutlineEntry, ThreadUsageSummary, TimelineItem, ToolStatus, TurnDiffRef, TurnStatus,
+    apply_thread_extras, assistant_reply_prose, count_turn_matches, encode_thread_extras,
+    estimate_turn_visual_rows, rail_message_preview,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -672,6 +673,71 @@ impl AgentSessionDb {
             }
         }
         Ok(out)
+    }
+
+    /// 整段历史查找（R5#30，orca `agentSession.find`）：库里各个已结束回合里查找能看到的正文
+    /// （用户消息与最终回复）各有几处命中，按回合 / 条目顺序。`needle` 是 `fold_query` 的结果。
+    /// 只解码用户消息与助手正文两类条目（最终回复只看助手正文就判得出来）。
+    pub fn find_history(
+        &self,
+        thread_id: &AgentSessionId,
+        needle: &str,
+    ) -> Result<Vec<HistoryFindEntry>> {
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT t.seq, t.status, i.item_json
+             FROM agent_turns t
+             JOIN agent_items i ON i.thread_id = t.thread_id AND i.turn_seq = t.seq
+             WHERE t.thread_id = ?1
+               AND (i.item_json LIKE '%\"kind\":\"userMessage\"%'
+                    OR i.item_json LIKE '%\"kind\":\"assistantText\"%')
+             ORDER BY t.seq ASC, i.item_idx ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id.as_str()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        let mut current: Option<(u64, TurnStatus)> = None;
+        let mut items: Vec<TimelineItem> = Vec::new();
+        let mut flush = |turn: Option<(u64, TurnStatus)>, items: &mut Vec<TimelineItem>| {
+            if let Some((seq, status)) = turn {
+                out.extend(count_turn_matches(seq, status, items, needle));
+            }
+            items.clear();
+        };
+        for (seq, status, raw) in rows {
+            let seq = seq.max(0) as u64;
+            if current.map(|(s, _)| s) != Some(seq) {
+                flush(current, &mut items);
+                current = Some((seq, serde_json::from_str(&status).unwrap_or_default()));
+            }
+            if let Some(item) = decode_item_json(&raw) {
+                items.push(item);
+            }
+        }
+        flush(current, &mut items);
+        Ok(out)
+    }
+
+    /// 只读的历史窗口（R5#30，orca `historyWindow.open(sequence)`）：以 `end_seq`（含）结尾的一页
+    /// 回合，不并进会话状态；实时尾部照常在后面读。
+    pub fn load_history_window(
+        &self,
+        thread_id: &AgentSessionId,
+        end_seq: u64,
+        row_budget: usize,
+    ) -> Result<TurnsPage> {
+        let conn = self.conn.lock();
+        load_turns_page_conn(&conn, thread_id, Some(end_seq.saturating_add(1)), row_budget)
     }
 
     /// 库里有没有这个会话（含已关掉的页签）：「Forked from」分隔线判断源会话还能不能打开。
@@ -1769,6 +1835,23 @@ mod tests {
         assert!(!outline[0].has_images);
         assert!(outline[1].has_images);
         assert!(db.user_message_outline(&st.id, 1).unwrap().is_empty());
+
+        // R5#30：整段历史查找只数用户消息与最终回复（子代理正文不数）
+        let found = db.find_history(&st.id, "答复").unwrap();
+        let ids: Vec<&str> = found.iter().map(|e| e.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["1-a1", "2-a2", "3-a3"]);
+        assert!(found.iter().all(|e| e.count == 1));
+        assert!(db.find_history(&st.id, "子代理").unwrap().is_empty());
+        assert!(db.find_history(&st.id, "").unwrap().is_empty());
+        // 历史窗口：以 seq 2（含）结尾的一页，不碰更新的回合
+        let window = db.load_history_window(&st.id, 2, 300).unwrap();
+        let seqs: Vec<u64> = window.turns.iter().map(|t| t.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        assert!(!window.has_more);
+        assert_eq!(window.turns[1].items.len(), 3);
+        let tight = db.load_history_window(&st.id, 3, 1).unwrap();
+        assert_eq!(tight.turns.iter().map(|t| t.seq).collect::<Vec<_>>(), vec![3]);
+        assert!(tight.has_more);
     }
 
     fn tool_call(id: &str, status: ToolStatus) -> TimelineItem {
