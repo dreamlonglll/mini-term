@@ -648,3 +648,40 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     vcx.run_until_parked();
     assert_ne!(composer_text(vcx, &view), "提交");
 }
+
+/// R3#41：助手正文里的 `$…$` 画成行内公式、`$$…$$` 画成居中的展示式；价格那样的 `$` 文字
+/// 不当公式（定界判断见 mt-app-core `math_markup` 的单测）。
+#[gpui::test]
+fn 助手正文里的公式画出来(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "推一下".into(),
+                    ..ComposerSubmission::default()
+                }),
+                now_ms: 1_000,
+            },
+            DriverEvent::TextDelta {
+                item_id: "a1".into(),
+                delta: "面积是 $\\pi r^2$，花了 $5 和 $10。\n\n$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n".into(),
+            },
+            DriverEvent::TurnCompleted {
+                outcome: mt_app_core::agent_session::TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2_000,
+            },
+        ],
+    );
+    settle(vcx, &view);
+    settle(vcx, &view);
+    assert!(drawn(vcx, "agent-math-inline"), "行内公式");
+    assert!(drawn(vcx, "agent-math-block"), "展示式公式");
+    let block = vcx.debug_bounds("agent-math-block").unwrap();
+    let inline = vcx.debug_bounds("agent-math-inline").unwrap();
+    assert!(inline.size.height < block.size.height, "行内比展示式矮");
+}

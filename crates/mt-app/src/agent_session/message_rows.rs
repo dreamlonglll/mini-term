@@ -424,6 +424,8 @@ pub(super) fn render_assistant_message(
     let markdown = |id: SharedString, text: SharedString| {
         gpui_base::TextView::markdown(id, text)
             .style(style.clone())
+            // 数学公式（R3#41）：`$…$` / `$$…$$`
+            .markdown_extensions(super::math::MATH_EXTENSIONS.clone())
             .selectable(true)
             .motion(stream_motion())
             .code_block_actions(session_code_block_actions(

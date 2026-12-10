@@ -13,6 +13,7 @@ pub mod diff_rows;
 pub mod fork;
 pub mod host_commands;
 pub mod markdown_line_edits;
+pub mod math_markup;
 pub mod message_format;
 pub mod message_images;
 pub mod message_links;
@@ -41,6 +42,7 @@ pub use host_commands::*;
 pub use markdown_line_edits::{
     MarkdownKey, MarkdownTextChange, MarkdownTextEdit, apply_markdown_text_edit, markdown_key_edit,
 };
+pub use math_markup::{accept_inline_math, is_dollar_amount};
 pub use message_format::*;
 pub use message_images::*;
 pub use message_links::*;

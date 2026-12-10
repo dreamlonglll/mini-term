@@ -93,6 +93,7 @@ mod goal;
 mod icons;
 mod interaction;
 mod markdown_keys;
+mod math;
 mod message_rows;
 mod new_dialog;
 mod prompt_suggestion;

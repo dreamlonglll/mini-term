@@ -104,6 +104,12 @@ markdown = "1.0"
 # 余下依赖(fontdb 0.23 / ttf-parser 0.25 / regex / serde / once_cell)全在树里,
 # 净新增只有 json5(+ucd-trie)。
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+# GUI 会话正文里的数学公式（R3#41，orca 用 KaTeX）：纯 Rust 的 TeX 数学排版，LaTeX →
+# SVG（字形是 STIX Two Math 轮廓的 `<path>`，不嵌字体），栅格化同 mermaid 走 gpui 自带的
+# `SvgRenderer`。唯一的依赖 ttf-parser 0.25 已在树里，净新增只有它自己：源码约 1.7 MB，
+# 其中内嵌的 STIX Two Math 字体 819 KB（OFL）进二进制。钉在 2.1.x：3.x 要 rustc 1.99，
+# 工具链是 1.98。不开 png（tiny-skia）/ egui 特性。
+latex-rust = { version = "~2.1.1", default-features = false, features = ["std"] }
 # `image::Frame` / `RgbaImage` 只当 `gpui::RenderImage` 的字节容器
 # (弹窗毛玻璃快照 frost.rs);版本跟随 gpui
 # 已锁定的那份(0.25.x),不引第二份 image。
