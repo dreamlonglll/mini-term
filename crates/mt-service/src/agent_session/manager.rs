@@ -470,7 +470,7 @@ impl AgentSessionManager {
                         &sid,
                         DriverEvent::Notice {
                             level: NoticeLevel::Error,
-                            text: format!("连接失败: {err:#}"),
+                            text: mt_i18n::tr!("agentSession", "noticeConnectFailed", err = format!("{err:#}")),
                         },
                     );
                 }
@@ -680,7 +680,7 @@ impl AgentSessionManager {
                     &sid,
                     DriverEvent::Notice {
                         level: NoticeLevel::Error,
-                        text: format!("连接失败: {err:#}"),
+                        text: mt_i18n::tr!("agentSession", "noticeConnectFailed", err = format!("{err:#}")),
                     },
                 );
             }
@@ -1038,7 +1038,7 @@ impl AgentSessionManager {
             id,
             DriverEvent::Notice {
                 level: NoticeLevel::Info,
-                text: format!("{label} 已收到分叉前的对话作为上下文。"),
+                text: mt_i18n::tr!("agentSession", "noticeForkContextDelivered", agent = label),
             },
         );
     }
@@ -1051,7 +1051,7 @@ impl AgentSessionManager {
                 outcome: TurnOutcome::Failed,
                 error: Some(AgentErrorInfo {
                     code: mt_app_core::agent_session::SEND_FAILED_CODE.into(),
-                    message: format!("发送失败: {err:#}"),
+                    message: mt_i18n::tr!("agentSession", "noticeSendFailed", err = format!("{err:#}")),
                     auth_required: false,
                 }),
                 cost_usd: None,
@@ -1079,7 +1079,7 @@ impl AgentSessionManager {
                         &sid,
                         DriverEvent::Notice {
                             level: NoticeLevel::Error,
-                            text: format!("回复审批失败: {msg}"),
+                            text: mt_i18n::tr!("agentSession", "noticeReplyFailed", err = msg),
                         },
                     );
                     Err(msg)
@@ -1366,7 +1366,7 @@ impl AgentSessionManager {
                     &sid,
                     DriverEvent::Notice {
                         level: NoticeLevel::Warning,
-                        text: format!("停止后台任务失败: {err:#}"),
+                        text: mt_i18n::tr!("agentSession", "noticeStopTaskFailed", err = format!("{err:#}")),
                     },
                 );
             }
@@ -1436,7 +1436,9 @@ impl AgentSessionManager {
                             "modeFullAccessNotLaunched",
                             mode = claude_permission_mode_label(step)
                         )),
-                        _ => last_err.map(|err| format!("切换权限模式失败: {err:#}")),
+                        _ => last_err.map(|err| {
+                            mt_i18n::tr!("agentSession", "noticeSetPermissionFailed", err = format!("{err:#}"))
+                        }),
                     };
                     if let Some(text) = text {
                         mgr.apply_driver_event(
@@ -1473,7 +1475,7 @@ impl AgentSessionManager {
                                 &sid,
                                 DriverEvent::Notice {
                                     level: NoticeLevel::Warning,
-                                    text: format!("切换权限模式失败: {err:#}"),
+                                    text: mt_i18n::tr!("agentSession", "noticeSetPermissionFailed", err = format!("{err:#}")),
                                 },
                             );
                         }
@@ -1502,7 +1504,7 @@ impl AgentSessionManager {
                             &sid,
                             DriverEvent::Notice {
                                 level: NoticeLevel::Warning,
-                                text: format!("切换模型失败: {err:#}"),
+                                text: mt_i18n::tr!("agentSession", "noticeSetModelFailed", err = format!("{err:#}")),
                             },
                         );
                     }
@@ -1532,7 +1534,7 @@ impl AgentSessionManager {
                                 &sid,
                                 DriverEvent::Notice {
                                     level: NoticeLevel::Warning,
-                                    text: format!("切换模型失败: {err:#}"),
+                                    text: mt_i18n::tr!("agentSession", "noticeSetModelFailed", err = format!("{err:#}")),
                                 },
                             );
                         }
@@ -1561,7 +1563,7 @@ impl AgentSessionManager {
                             &sid,
                             DriverEvent::Notice {
                                 level: NoticeLevel::Warning,
-                                text: format!("切换推理强度失败: {err:#}"),
+                                text: mt_i18n::tr!("agentSession", "noticeSetEffortFailed", err = format!("{err:#}")),
                             },
                         );
                     }
@@ -1591,7 +1593,7 @@ impl AgentSessionManager {
                                 &sid,
                                 DriverEvent::Notice {
                                     level: NoticeLevel::Warning,
-                                    text: format!("切换推理强度失败: {err:#}"),
+                                    text: mt_i18n::tr!("agentSession", "noticeSetEffortFailed", err = format!("{err:#}")),
                                 },
                             );
                         }
@@ -1915,8 +1917,8 @@ impl AgentSessionManager {
             });
             if other_root == target_root {
                 anyhow::bail!(
-                    "同工作区存在正在运行的会话「{}」，为保护并发修改已拒绝文件回滚",
-                    ost.title
+                    "{}",
+                    mt_i18n::tr!("agentSession", "rewindBlockedByRunning", title = ost.title)
                 );
             }
         }
@@ -2087,8 +2089,8 @@ impl AgentSessionManager {
                         .get("authUrl")
                         .or_else(|| val.get("url"))
                         .and_then(|v| v.as_str())
-                        .map(|u| format!("请在浏览器完成 Codex 登录：{u}"))
-                        .unwrap_or_else(|| "已发起 Codex 登录流程，请在浏览器中完成授权。".into());
+                        .map(|u| mt_i18n::tr!("agentSession", "noticeCodexLoginUrl", url = u))
+                        .unwrap_or_else(|| mt_i18n::t("agentSession", "noticeCodexLoginStarted").to_string());
                     mgr.apply_driver_event(
                         &sid,
                         DriverEvent::Notice {
@@ -2102,7 +2104,7 @@ impl AgentSessionManager {
                         &sid,
                         DriverEvent::Notice {
                             level: NoticeLevel::Error,
-                            text: format!("发起 Codex 登录失败: {err:#}"),
+                            text: mt_i18n::tr!("agentSession", "noticeCodexLoginFailed", err = format!("{err:#}")),
                         },
                     );
                 }
@@ -2401,14 +2403,18 @@ impl AgentSessionManager {
                     if let Some(patch) = patch {
                         self.persist.enqueue(patch, true);
                     }
-                    format!(
-                        "{} 没能复制这段对话（{err:#}），已改为开启新的上下文：发第一条消息时会把分叉前的对话作为上下文一起交过去。",
-                        driver.label()
+                    mt_i18n::tr!(
+                        "agentSession",
+                        "noticeForkFallbackPortable",
+                        agent = driver.label(),
+                        err = format!("{err:#}")
                     )
                 } else {
-                    format!(
-                        "无法从「回到此处」的截断点续接 {} 会话（{err:#}），已改为开启新的上下文：agent 不记得此前的对话。",
-                        driver.label()
+                    mt_i18n::tr!(
+                        "agentSession",
+                        "noticeRewindFallbackFresh",
+                        agent = driver.label(),
+                        err = format!("{err:#}")
                     )
                 };
                 (handle, events, Some(notice))

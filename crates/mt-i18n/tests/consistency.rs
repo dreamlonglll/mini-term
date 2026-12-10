@@ -417,7 +417,11 @@ use mt_i18n::{
 const EXPECTED_NAMESPACES: usize = 40;
 /// 合入 B4 E2E 修复（`modeFullAccessNotLaunched`，+1）与 B5（+23）：2591 → 2615；B6（+39）→ 2654；
 /// B7（Goal、异步提问、侧聊、提示建议、数学公式，+33）→ 2687。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2687;
+/// B8 文案收口（+16）→ 2703：回合 Diff 标题 `turnDiffTitle`、重启收尾提示 `noticeInterruptedOnRestart`、
+/// 服务层原先写死中文的时间线提示 `notice{ConnectFailed,ForkContextDelivered,SendFailed,ReplyFailed,
+/// StopTaskFailed,SetPermissionFailed,SetModelFailed,SetEffortFailed,ForkFallbackPortable,
+/// RewindFallbackFresh,CodexLoginUrl,CodexLoginStarted,CodexLoginFailed}` 与 `rewindBlockedByRunning`。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2703;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

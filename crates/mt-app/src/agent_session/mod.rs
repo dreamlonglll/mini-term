@@ -4932,7 +4932,7 @@ impl AgentSessionView {
                             .justify_between()
                             .text_size(typo.xs_size())
                             .text_color(tokens.text_body)
-                            .child(format!("Turn #{seq_val} Diff"))
+                            .child(tr!("agentSession", "turnDiffTitle", seq = seq_val))
                             .child(
                                 div()
                                     .id("close-turn-diff-sheet")
