@@ -328,9 +328,10 @@ export const agentSession = {
     toolVerbTask: "任务",
     toolVerbScheduling: "正在安排",
     toolVerbScheduled: "已安排",
-    runPair: "{first} 和 {second}",
-    runList: "{first}、{last}",
-    runListSeparator: "、",
+    // 分句各自带「已 / 正在」，用「和」连成「正在读取 2 个文件 和 正在运行 1 条命令」不通顺（orca 中文版同此问题），改用逗号
+    runPair: "{first}，{second}",
+    runList: "{first}，{last}",
+    runListSeparator: "，",
     runFailedCount: "{count} 个失败",
     runInterruptedCount: "{count} 已中断",
     toolExitCode: "退出码 {code}",

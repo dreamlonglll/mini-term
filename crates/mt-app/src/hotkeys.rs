@@ -1990,6 +1990,20 @@ fn internal_bindings() -> Vec<KeyBinding> {
     bindings.push(KeyBinding::new("tab", NoAction, Some(TERMINAL)));
     bindings.push(KeyBinding::new("shift-tab", NoAction, Some(TERMINAL)));
 
+    // GUI 会话审批卡同理：Tab / Shift+Tab 归卡片自己在选项间移动（orca 审批卡的 onKeyDown），
+    // 不让 `Root` 的焦点遍历把焦点挪进理由框。卡内理由框另挂一条 `> Input`：同深度才压得过
+    // 组件库 Input 自带的 tab → `IndentInline`（否则 Tab 在理由框里插缩进而不是交还选项）。
+    let approval_card = crate::agent_session::APPROVAL_CARD_CONTEXT;
+    let approval_card_input = format!("{approval_card} > Input");
+    for keystroke in ["tab", "shift-tab"] {
+        bindings.push(KeyBinding::new(keystroke, NoAction, Some(approval_card)));
+        bindings.push(KeyBinding::new(
+            keystroke,
+            NoAction,
+            Some(approval_card_input.as_str()),
+        ));
+    }
+
     bindings
 }
 
@@ -2575,6 +2589,41 @@ mod tests {
         }
         // 反面:终端之外(文件树 / 面板)照旧是组件库的焦点导航,别把 Tab 一并废掉
         assert_eq!(hits(&keymap, "tab", &contexts(&["Root"])).len(), 1);
+    }
+
+    // 组件库 Input 自带 tab → IndentInline / shift-tab → OutdentInline 的替身
+    gpui::actions!(input_stub, [InputIndentStub, InputOutdentStub]);
+
+    /// GUI 会话审批卡:卡片容器与卡内理由框里的 Tab / Shift+Tab 都匹配不出 action,
+    /// 按键才到得了卡片的 `handle_approval_key`(选项间移动 / 让位后第一次 Tab 落默认项)。
+    /// 理由框要压过的是同深度的 Input 缩进,所以注册顺序照真实的来:组件库在前。
+    #[test]
+    fn 审批卡里的_tab_压得过焦点导航与理由框缩进() {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new("tab", RootTab, Some("Root")),
+            KeyBinding::new("shift-tab", RootTabPrev, Some("Root")),
+            KeyBinding::new("tab", InputIndentStub, Some("Input")),
+            KeyBinding::new("shift-tab", InputOutdentStub, Some("Input")),
+        ]);
+        keymap.add_bindings(table_bindings(Platform::Other));
+        keymap.add_bindings(internal_bindings());
+        let card = crate::agent_session::APPROVAL_CARD_CONTEXT;
+        let on_card = contexts(&["Root", WORKSPACE, card]);
+        let in_reason = contexts(&["Root", WORKSPACE, card, "Input"]);
+        for stack in [&on_card, &in_reason] {
+            for keystroke in ["tab", "shift-tab"] {
+                assert!(
+                    hits(&keymap, keystroke, stack).is_empty(),
+                    "{keystroke} 在审批卡里不该匹配到 action"
+                );
+            }
+        }
+        // 反面:卡片之外的输入框照旧缩进、面板照旧焦点导航
+        assert_eq!(
+            hits(&keymap, "tab", &contexts(&["Root", WORKSPACE, "Input"])).first(),
+            Some(&InputIndentStub.name())
+        );
+        assert_eq!(hits(&keymap, "tab", &contexts(&["Root", WORKSPACE])).len(), 1);
     }
 
     /// Git diff 吸附栏(`git_diff::dock`):单文件 diff 形态里 Esc 先清行勾选、没有勾选才落到

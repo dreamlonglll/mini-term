@@ -2753,7 +2753,10 @@ fn render_work_log(
     let toggle_key = key.to_string();
     let group = SharedString::from(format!("run-hdr-{key}"));
 
+    // group_hover 改字色要带 id：gpui-fast 在排版（取字色）时还没推入组 hitbox，
+    // 只能读子元素自己元素状态里的 `hover_state.group`，没 id 就没有元素状态，悬停变色永远不生效
     let sentence = div()
+        .id(SharedString::from(format!("run-hdr-sent-{key}-{ix}")))
         .min_w_0()
         .line_clamp(2)
         .text_size(typo.body_size())
@@ -2798,6 +2801,7 @@ fn render_work_log(
         .when_some(counts_text, |el, counts| {
             el.child(
                 div()
+                    .id(SharedString::from(format!("run-hdr-cnt-{key}-{ix}")))
                     .flex_none()
                     .h(px(typo.body_px * 1.625))
                     .flex()
@@ -2947,6 +2951,7 @@ fn render_subagent_summary_row(
                     ))
                     .child(
                         div()
+                            .id(SharedString::from(format!("sub-grp-txt-{key}-{ix}")))
                             .min_w_0()
                             .truncate()
                             .group_hover(group.clone(), move |s| s.text_color(tokens.text_body))
@@ -3105,6 +3110,7 @@ fn render_subagent_event_row(
                 .child(subagent_icon_with_badge(&sub.id, working, failed, tokens))
                 .child(
                     div()
+                        .id(SharedString::from(format!("sub-row-name-{}-{ix}", sub.id)))
                         .min_w_0()
                         .truncate()
                         .text_color(tokens.text_body)
@@ -3364,6 +3370,9 @@ fn render_work_log_entry(
                 };
                 Some(
                     div()
+                        .id(SharedString::from(format!(
+                            "wl-verb-{entry_id}-{row_ix}-{entry_ix}"
+                        )))
                         .min_w_0()
                         .flex_none()
                         .text_color(faint)

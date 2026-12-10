@@ -18,8 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
-    AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ApprovalSuggestion,
-    ComposerSubmission, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff,
+    AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ComposerSubmission, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff,
     InteractionReply, InteractiveQuestion, InteractiveQuestionOption, MessageAttachment,
     ModelOption, NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep,
     PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus,
@@ -904,20 +903,9 @@ fn parse_server_request(
                 .get("reason")
                 .and_then(Value::as_str)
                 .map(String::from);
-            let mut suggestions = Vec::new();
-            if let Some(amend) = params.get("proposedExecpolicyAmendment") {
-                if !amend.is_null() {
-                    let payload = json!({
-                        "acceptWithExecpolicyAmendment": {
-                            "execpolicy_amendment": amend
-                        }
-                    });
-                    suggestions.push(ApprovalSuggestion {
-                        label: "允许并记住此类命令规则".into(),
-                        payload_json: payload.to_string(),
-                    });
-                }
-            }
+            // `proposedExecpolicyAmendment`（记住此类命令规则）不单独成按钮：orca 只给
+            // Allow / Allow for this session / Deny / Stop 四项（`codex-structured-prompt-items.ts`）
+            let suggestions = Vec::new();
             let blocked_path = params
                 .get("blockedPath")
                 .or_else(|| params.get("grantRoot"))

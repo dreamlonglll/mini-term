@@ -296,13 +296,18 @@ impl InteractionCardState {
     }
 }
 
+/// 审批卡根节点的 key context。组件库 `Root` 把 Tab / Shift+Tab 绑成焦点遍历，且 gpui 先派发
+/// 动作绑定、后跑 key 监听：不压掉的话第一次 Tab 直接把焦点挪进理由框（12-10 B3 E2E），
+/// 卡片自己的「Tab 在选项间移动 / 让位后第一次 Tab 落默认项」（orca `NativeChatApprovalCard`
+/// 的 onKeyDown）永远收不到。`hotkeys::internal_bindings` 在这个 context（及卡内 Input）上
+/// 绑 `NoAction`，按键退回 `handle_approval_key`。
+pub const APPROVAL_CARD_CONTEXT: &str = "AgentApprovalCard";
+
 /// 交互卡用到的审批选项列表（按驱动与卡种）。
 fn options_for(pending: &PendingInteraction, driver: AgentDriverKind) -> Vec<ApprovalOption> {
     match pending {
-        PendingInteraction::ToolApproval { suggestions, .. } => {
-            approval_options(driver, false, suggestions.len())
-        }
-        PendingInteraction::PlanApproval { .. } => approval_options(driver, true, 0),
+        PendingInteraction::ToolApproval { .. } => approval_options(driver, false),
+        PendingInteraction::PlanApproval { .. } => approval_options(driver, true),
         PendingInteraction::UserQuestion { .. } => Vec::new(),
     }
 }
@@ -312,7 +317,6 @@ fn option_tag(option: ApprovalOption) -> String {
     match option {
         ApprovalOption::Allow => "allow".into(),
         ApprovalOption::AllowForSession => "allow_session".into(),
-        ApprovalOption::Suggestion(i) => format!("sug-{i}"),
         ApprovalOption::Deny => "deny".into(),
         ApprovalOption::Stop => "stop".into(),
         ApprovalOption::ApprovePlan => "approve_plan".into(),
@@ -497,17 +501,6 @@ impl AgentSessionView {
         let decision = match option {
             ApprovalOption::Allow | ApprovalOption::ApprovePlan => ApprovalDecision::AllowOnce,
             ApprovalOption::AllowForSession => ApprovalDecision::AllowForSession,
-            ApprovalOption::Suggestion(i) => {
-                let PendingInteraction::ToolApproval { suggestions, .. } = &first else {
-                    return;
-                };
-                let Some(sug) = suggestions.get(i) else {
-                    return;
-                };
-                ApprovalDecision::AllowWithSuggestion {
-                    payload_json: sug.payload_json.clone(),
-                }
-            }
             ApprovalOption::Deny | ApprovalOption::KeepPlanning => {
                 ApprovalDecision::Deny { reason: None }
             }
@@ -931,6 +924,25 @@ impl AgentSessionView {
                         self.cancel_pending_interaction(window, cx);
                     }
                 }
+                // orca 页脚里理由框排在选项前：Tab 落到最左的选项、Shift+Tab 落到默认项（最右），
+                // 焦点交还卡片、亮焦点环
+                "tab" => {
+                    cx.stop_propagation();
+                    let options = options_for(pending, driver);
+                    let visual = approval_footer_options(&options, typed);
+                    let target = if ks.modifiers.shift {
+                        visual.last()
+                    } else {
+                        visual.first()
+                    };
+                    if let Some(idx) = target.and_then(|(opt, _)| options.iter().position(|o| o == opt)) {
+                        self.interaction_card.focused_btn_idx = idx;
+                    }
+                    self.interaction_card.yielded_to_draft = false;
+                    self.interaction_card.focus_visible = true;
+                    self.interaction_card.card_focus.focus(window, cx);
+                    cx.notify();
+                }
                 _ => {}
             }
             return;
@@ -1299,6 +1311,8 @@ pub(super) fn render_pending_interaction(
     let is_question = matches!(first, PendingInteraction::UserQuestion { .. });
     let root = div()
         .id("agent-interaction-card-root")
+        // 审批卡的 Tab 要归卡片自己（在选项间移动），见 `hotkeys` 里对它的 `NoAction`
+        .when(!is_question, |el| el.key_context(APPROVAL_CARD_CONTEXT))
         .track_focus(&card_focus)
         .w_full()
         .when(scroll_body, |el| {
@@ -1440,17 +1454,10 @@ fn option_button(
         })
 }
 
-fn approval_option_label(option: ApprovalOption, pending: &PendingInteraction) -> SharedString {
+fn approval_option_label(option: ApprovalOption) -> SharedString {
     match option {
         ApprovalOption::Allow => t("agentSession", "promptAllow").into(),
         ApprovalOption::AllowForSession => t("agentSession", "promptAllowForSession").into(),
-        ApprovalOption::Suggestion(i) => match pending {
-            PendingInteraction::ToolApproval { suggestions, .. } => suggestions
-                .get(i)
-                .map(|s| SharedString::from(s.label.clone()))
-                .unwrap_or_default(),
-            _ => SharedString::default(),
-        },
         ApprovalOption::Deny => t("agentSession", "deny").into(),
         ApprovalOption::Stop => t("agentSession", "promptStop").into(),
         ApprovalOption::ApprovePlan => t("agentSession", "approvePlan").into(),
@@ -1765,7 +1772,7 @@ fn render_approval_card(
                 t("agentSession", "denyAndSend").into()
             }
         } else {
-            approval_option_label(option, pending)
+            approval_option_label(option)
         };
         let tag = option_tag(option);
         let sending = is_submitting && submitting_tag.as_deref() == Some(tag.as_str());
