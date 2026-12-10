@@ -13,6 +13,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::model::{AgentThreadState, EffortOption, ModelOption, PermissionMode, QueuedPrompt};
+use super::async_questions::AsyncQuestionSet;
+use super::thread_goal::ThreadGoal;
 
 /// 把线程的附加状态编码成 JSON；全是缺省值时返回 `None`（列里存 NULL）。
 pub fn encode_thread_extras(state: &AgentThreadState) -> Option<String> {
@@ -34,6 +36,12 @@ pub fn encode_thread_extras(state: &AgentThreadState) -> Option<String> {
         if state.queue_paused {
             put("queuePaused", Value::Bool(true));
         }
+    }
+    if let Some(goal) = &state.thread_goal {
+        put("threadGoal", to_value(goal));
+    }
+    if !state.async_questions.is_empty() {
+        put("asyncQuestions", to_value(&state.async_questions));
     }
     (!obj.is_empty()).then(|| Value::Object(obj).to_string())
 }
@@ -75,6 +83,13 @@ pub fn apply_thread_extras(state: &mut AgentThreadState, raw: Option<&str>) {
         state.next_queue_id = state.next_queue_id.max(next);
         state.queued_prompts = queued;
         state.queue_paused = true;
+    }
+    // 目标状态读不懂（更新的版本写了新状态）就当没有目标，宿主重连后 Codex 会再报
+    if let Some(goal) = field("threadGoal").and_then(|v| serde_json::from_value::<ThreadGoal>(v).ok()) {
+        state.thread_goal = Some(goal);
+    }
+    if let Some(sets) = field("asyncQuestions").and_then(lenient_list::<AsyncQuestionSet>) {
+        state.async_questions = sets;
     }
 }
 
@@ -169,6 +184,43 @@ mod tests {
         // 整段读不懂：什么都不动
         apply_thread_extras(&mut st, Some("not json"));
         apply_thread_extras(&mut st, None);
+    }
+
+    #[test]
+    fn 会话目标往返_读不懂的状态当没有() {
+        let mut st = state();
+        let mut goal = ThreadGoal::new_active("让 CI 全绿", 5);
+        goal.checks = 2;
+        goal.last_check = Some("还差 lint".into());
+        st.thread_goal = Some(goal.clone());
+        let raw = encode_thread_extras(&st).unwrap();
+        let mut restored = state();
+        apply_thread_extras(&mut restored, Some(&raw));
+        assert_eq!(restored.thread_goal, Some(goal));
+
+        let mut future = state();
+        apply_thread_extras(
+            &mut future,
+            Some(r#"{"threadGoal":{"objective":"x","status":"someFutureStatus"}}"#),
+        );
+        assert_eq!(future.thread_goal, None);
+    }
+
+    #[test]
+    fn 异步提问往返() {
+        use crate::agent_session::AsyncQuestion;
+        let mut st = state();
+        st.async_questions = vec![AsyncQuestionSet {
+            item_id: "m1".into(),
+            questions: vec![AsyncQuestion {
+                title: "用哪个？".into(),
+                options: vec!["A".into()],
+            }],
+        }];
+        let raw = encode_thread_extras(&st).unwrap();
+        let mut restored = state();
+        apply_thread_extras(&mut restored, Some(&raw));
+        assert_eq!(restored.async_questions, st.async_questions);
     }
 
     #[test]

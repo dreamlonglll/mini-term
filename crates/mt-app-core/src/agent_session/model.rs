@@ -1491,6 +1491,15 @@ pub struct AgentThreadState {
     /// 本会话是从哪个会话「Fork from this response」分叉出来的（R3#34；落库 `fork_json`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<super::fork::ForkOrigin>,
+    /// 会话目标（R5#7 / R1#45，见 `thread_goal`；落 `extras_json.threadGoal`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_goal: Option<super::thread_goal::ThreadGoal>,
+    /// 还等着用户答的异步提问（R4#22，见 `async_questions`；落 `extras_json.asyncQuestions`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub async_questions: Vec<super::async_questions::AsyncQuestionSet>,
+    /// agent 猜的下一句（R1#42，见 `prompt_suggestion`）：只活在内存里，不落库。
+    #[serde(skip)]
+    pub prompt_suggestion: Option<super::prompt_suggestion::PromptSuggestion>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1542,6 +1551,9 @@ impl AgentThreadState {
             last_error: None,
             pending_rewind: None,
             forked_from: None,
+            thread_goal: None,
+            async_questions: Vec::new(),
+            prompt_suggestion: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -1812,6 +1824,31 @@ pub enum DriverEvent {
     Compacting {
         active: bool,
     },
+    /// 宿主管的目标快照（Codex `thread/goal/updated` / `thread/goal/cleared`、`thread/goal/set`
+    /// 的回包）；`None` = 目标没了。
+    ThreadGoalUpdated {
+        goal: Option<super::thread_goal::ThreadGoal>,
+    },
+    /// Claude `/goal` 的合成回复：`Some` = 目标在跑（新设或仍是这个），`None` = 清掉了。
+    ClaudeGoalReported {
+        objective: Option<String>,
+        now_ms: i64,
+    },
+    /// Claude 注入的「Stop hook feedback:」用户消息（目标检查或别的 Stop hook 反馈），原文。
+    StopHookFeedback {
+        text: String,
+    },
+    /// Codex 的异步提问（`agentMessage.delivery == "async"`）：回合不等，用户下一条消息作答。
+    AsyncQuestionsAsked {
+        item_id: String,
+        questions: Vec<super::async_questions::AsyncQuestion>,
+    },
+    /// 用户在卡片上点了「跳过」（或已作答）：收起全部异步提问。
+    AsyncQuestionsDismissed,
+    /// agent 猜的下一句（Claude `prompt_suggestion` / Codex `thread/sample`）。回合进行中到的不算。
+    PromptSuggestion(super::prompt_suggestion::PromptSuggestion),
+    /// 作废当前建议（关了「提示建议」设置）。
+    PromptSuggestionCleared,
     TurnCompleted {
         outcome: TurnOutcome,
         error: Option<AgentErrorInfo>,

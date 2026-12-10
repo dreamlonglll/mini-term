@@ -19,6 +19,10 @@ pub enum HostSlashCommand {
     Default,
     /// `/fork`：从最新一条可分叉的回复分叉出新会话（orca `nativeChatForkCommand`）。
     Fork,
+    /// `/goal`（R5#7）：无参数进 Goal 模式；`/goal pause|resume|clear` 改当前目标，其余参数是
+    /// 新目标。只有宿主管目标的 agent（Codex）把它当宿主命令，别的 agent 照常当文本发出
+    /// （由调用方按 `goal_host_changes` 判断）。
+    Goal(Option<String>),
 }
 
 impl HostSlashCommand {
@@ -27,8 +31,31 @@ impl HostSlashCommand {
         match self {
             Self::Model(_) => "[model]",
             Self::Effort(_) => "[level]",
-            Self::Plan | Self::Default | Self::Fork => "",
+            Self::Plan | Self::Default | Self::Fork | Self::Goal(_) => "",
         }
+    }
+}
+
+/// `/side 问题` 或 `/btw 问题`（整条草稿就是它；问题可以为空 = 只开侧聊）→ 问题。orca
+/// `parseNativeChatSideChatDraft`。
+pub fn parse_side_chat_command(text: &str) -> Option<String> {
+    let rest = text.trim().strip_prefix('/')?;
+    let (name, question) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    (name.eq_ignore_ascii_case("side") || name.eq_ignore_ascii_case("btw"))
+        .then(|| question.to_string())
+}
+
+/// `/goal` 的参数 → 对目标的改动（orca `structuredAgentSessionGoalChange`）。
+pub fn goal_change_from_argument(argument: &str) -> super::thread_goal::GoalChange {
+    use super::thread_goal::{GoalChange, GoalStatusChange};
+    match argument.trim().to_ascii_lowercase().as_str() {
+        "pause" => GoalChange::Status(GoalStatusChange::Pause),
+        "resume" => GoalChange::Status(GoalStatusChange::Resume),
+        "clear" => GoalChange::Clear,
+        _ => GoalChange::Set(argument.trim().to_string()),
     }
 }
 
@@ -48,6 +75,7 @@ pub fn parse_host_slash_command(text: &str) -> Option<HostSlashCommand> {
         "plan" if arg.is_none() => Some(HostSlashCommand::Plan),
         "default" if arg.is_none() => Some(HostSlashCommand::Default),
         "fork" if arg.is_none() => Some(HostSlashCommand::Fork),
+        "goal" => Some(HostSlashCommand::Goal(arg)),
         _ => None,
     }
 }
@@ -156,6 +184,41 @@ mod tests {
         assert_eq!(parse_host_slash_command("model"), None);
         assert_eq!(parse_host_slash_command("看看 /model"), None);
         assert_eq!(parse_host_slash_command("/models"), None);
+        // `/goal`：无参数 = 进 Goal 模式，带参数 = 改目标（是否当宿主命令由调用方按 agent 判断）
+        assert_eq!(parse_host_slash_command(" /goal "), Some(HostSlashCommand::Goal(None)));
+        assert_eq!(
+            parse_host_slash_command("/GOAL 修完 lint"),
+            Some(HostSlashCommand::Goal(Some("修完 lint".into())))
+        );
+        assert_eq!(parse_host_slash_command("/goals"), None);
+    }
+
+    #[test]
+    fn 侧聊命令_整条草稿才算() {
+        assert_eq!(parse_side_chat_command("/btw 这个函数为什么慢？").as_deref(), Some("这个函数为什么慢？"));
+        assert_eq!(parse_side_chat_command(" /SIDE\n多行\n问题 ").as_deref(), Some("多行\n问题"));
+        assert_eq!(parse_side_chat_command("/side").as_deref(), Some(""));
+        assert_eq!(parse_side_chat_command("/sidebar x"), None);
+        assert_eq!(parse_side_chat_command("顺便 /btw x"), None);
+        assert_eq!(parse_host_slash_command("/btw x"), None, "不是 parse_host_slash_command 管的");
+    }
+
+    #[test]
+    fn goal_参数_控制词与新目标() {
+        use crate::agent_session::{GoalChange, GoalStatusChange};
+        assert_eq!(
+            goal_change_from_argument("Pause"),
+            GoalChange::Status(GoalStatusChange::Pause)
+        );
+        assert_eq!(
+            goal_change_from_argument("resume"),
+            GoalChange::Status(GoalStatusChange::Resume)
+        );
+        assert_eq!(goal_change_from_argument(" clear "), GoalChange::Clear);
+        assert_eq!(
+            goal_change_from_argument("pause the build"),
+            GoalChange::Set("pause the build".into())
+        );
     }
 
     #[test]

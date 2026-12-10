@@ -24,7 +24,8 @@ use mt_app_core::agent_session::{
     PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus,
     TurnDiffRef, TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category,
     format_effort_label, normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
-    parse_retry_attempt_ratio, retry_is_server_busy,
+    parse_codex_async_questions, parse_codex_thread_goal, parse_retry_attempt_ratio,
+    retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -32,6 +33,9 @@ use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
+
+mod goal;
+mod prompt_suggestion;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -49,6 +53,8 @@ struct CodexProcess {
     tool_started_at: Mutex<HashMap<String, i64>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    /// 这个进程不认识 `thread/sample`（Codex 0.164 之前）：不再问它要提示建议。
+    sample_unsupported: AtomicBool,
 }
 
 impl CodexProcess {
@@ -81,6 +87,7 @@ impl CodexProcess {
             tool_started_at: Mutex::new(HashMap::new()),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
+            sample_unsupported: AtomicBool::new(false),
         });
 
         // 后台 stdout 读取与分发任务
@@ -189,6 +196,15 @@ impl CodexProcess {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_with_timeout(method, params, RPC_TIMEOUT).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending_rpc.lock().insert(id, tx);
@@ -203,12 +219,12 @@ impl CodexProcess {
             return Err(err);
         }
 
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("codex RPC {method} 通道已关闭")),
             Err(_) => {
                 self.pending_rpc.lock().remove(&id);
-                Err(anyhow!("codex RPC {method} 超时 ({}s)", RPC_TIMEOUT.as_secs()))
+                Err(anyhow!("codex RPC {method} 超时 ({}s)", timeout.as_secs()))
             }
         }
     }
@@ -1306,6 +1322,11 @@ fn parse_notification(
             DriverEvent::Compacting { active: false },
             codex_compaction_notice(),
         ],
+        // 会话目标（R5#7）：读不懂的状态（更新的 Codex）整条忽略，不当成清掉
+        "thread/goal/updated" => vec![DriverEvent::ThreadGoalUpdated {
+            goal: Some(parse_codex_thread_goal(params.get("goal")?)?),
+        }],
+        "thread/goal/cleared" => vec![DriverEvent::ThreadGoalUpdated { goal: None }],
         "error" => {
             let err_obj = params.get("error").unwrap_or(params);
             let msg = err_obj
@@ -1478,11 +1499,20 @@ fn parse_codex_item_event(
                 .unwrap_or("")
                 .to_string();
             if completed {
-                vec![DriverEvent::TextReplaced {
+                // 异步提问（R4#22）：正文照常显示问题，另报一组待答提问给卡片
+                let asked = parse_codex_async_questions(item).map(|questions| {
+                    DriverEvent::AsyncQuestionsAsked {
+                        item_id: item_id.clone(),
+                        questions,
+                    }
+                });
+                std::iter::once(DriverEvent::TextReplaced {
                     item_id,
                     markdown: text,
                     finished: true,
-                }]
+                })
+                .chain(asked)
+                .collect()
             } else if !text.is_empty() {
                 vec![DriverEvent::TextDelta {
                     item_id,
@@ -1983,6 +2013,31 @@ fn codex_available_decisions(params: &Value) -> Vec<String> {
 #[cfg(test)]
 mod sandbox_policy_tests {
     use super::*;
+
+    /// R4#22：`delivery: async` 的 agent 消息除了正文，另报一组待答提问；普通消息不报。
+    #[test]
+    fn async_delivered_agent_message_asks_questions() {
+        let started = Mutex::new(HashMap::new());
+        let item = serde_json::json!({
+            "type": "agentMessage", "id": "m1", "text": "选一个", "delivery": "async",
+            "questions": [{ "title": "用哪个？", "options": ["A", "B"] }]
+        });
+        let events = parse_codex_item_event(&item, true, 0, &started);
+        assert!(matches!(&events[0], DriverEvent::TextReplaced { markdown, .. } if markdown == "选一个"));
+        let DriverEvent::AsyncQuestionsAsked { item_id, questions } = &events[1] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(item_id, "m1");
+        assert_eq!(questions[0].options, ["A", "B"]);
+        let plain = serde_json::json!({ "type": "agentMessage", "id": "m2", "text": "hi" });
+        assert_eq!(parse_codex_item_event(&plain, true, 0, &started).len(), 1);
+        // 流式中途（未完成）不报提问
+        assert!(
+            parse_codex_item_event(&item, false, 0, &started)
+                .iter()
+                .all(|e| !matches!(e, DriverEvent::AsyncQuestionsAsked { .. }))
+        );
+    }
 
     /// 命令审批请求声明的 `availableDecisions` 原样（只留认得的、按顺序）进 `ToolApproval`。
     #[test]

@@ -3,6 +3,7 @@
 //! 本模块位于 `mt-app-core`：零 GPUI、零 tokio、零 `mt-remote` 依赖，
 //! 供 `mt-service::agent_session`（无头运行时）与 `mt-app::agent_session`（GPUI 视图）共用。
 
+pub mod async_questions;
 pub mod background_tasks;
 pub mod chat_layout;
 pub mod composer_controls;
@@ -12,21 +13,26 @@ pub mod composer_notices;
 pub mod diff_rows;
 pub mod fork;
 pub mod host_commands;
+pub mod markdown_line_edits;
+pub mod math_markup;
 pub mod message_format;
 pub mod message_images;
 pub mod message_links;
 pub mod model;
 pub mod new_rows;
 pub mod presentation;
+pub mod prompt_suggestion;
 mod prompts;
 pub mod queue;
 pub mod reducer;
 pub mod row_diff;
 pub mod session_context;
 pub mod thread_extras;
+pub mod thread_goal;
 pub mod tools;
 pub mod transcript_nav;
 
+pub use async_questions::*;
 pub use background_tasks::*;
 pub use chat_layout::*;
 pub use composer_controls::*;
@@ -36,12 +42,17 @@ pub use composer_notices::*;
 pub use diff_rows::*;
 pub use fork::*;
 pub use host_commands::*;
+pub use markdown_line_edits::{
+    MarkdownKey, MarkdownTextChange, MarkdownTextEdit, apply_markdown_text_edit, markdown_key_edit,
+};
+pub use math_markup::{accept_inline_math, is_dollar_amount};
 pub use message_format::*;
 pub use message_images::*;
 pub use message_links::*;
 pub use model::*;
 pub use new_rows::*;
 pub use presentation::*;
+pub use prompt_suggestion::*;
 pub use prompts::*;
 pub use queue::{QueuedEditOutcome, SendAllBlock};
 pub use reducer::{
@@ -52,5 +63,6 @@ pub use reducer::{
 pub use row_diff::{KeyedRow, RowDiff, diff_keyed_rows};
 pub use session_context::{build_handoff_context, session_context_for_copy};
 pub use thread_extras::{apply_thread_extras, encode_thread_extras};
+pub use thread_goal::*;
 pub use tools::*;
 pub use transcript_nav::*;

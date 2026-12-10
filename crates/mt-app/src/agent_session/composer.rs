@@ -21,12 +21,14 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::attachment::{Attachment, AttachmentMedia, AttachmentStatus};
 use gpui_component::input::{
-    Enter, Escape, IndentInline, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea,
+    Enter, Escape, IndentInline, InlineTokenContext, Input, MoveDown, MoveRight, MoveUp,
+    OutdentInline, Paste, Textarea,
 };
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerNoticeKind,
     ComposerSendInput,
-    ComposerSendState, InlinePillKind, MessageAttachment, ModelPillLabel, PermissionMode,
+    ComposerSendState, InlinePillKind, MarkdownKey, MessageAttachment, ModelPillLabel,
+    PermissionMode,
     PrimaryButton, SendAllBlock, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
     composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
     fit_composer_toolbar, is_pasted_image_path, model_pill_label, steer_chord_preview,
@@ -213,6 +215,16 @@ pub(super) fn render_composer(
             compact_width: COMPACT_CONTROL_PX,
         });
     }
+    // Goal 模式芯片（R5#7，orca 与 Plan 芯片同优先级）
+    let in_goal = view.aux.goal_mode;
+    if in_goal {
+        left.push(ToolbarControl {
+            id: "goal",
+            priority: Some(4),
+            width: 8.0 + 12.0 + 4.0 + measure_text(window, t("agentSession", "goalChip"), xs) + 8.0,
+            compact_width: COMPACT_CONTROL_PX,
+        });
+    }
     let mut right = vec![ToolbarControl {
         id: "model",
         priority: None,
@@ -297,6 +309,10 @@ pub(super) fn render_composer(
     };
 
     let attachments_bar = render_attachments_bar(view, tokens, typo, cx);
+    // 提示建议（R1#42）显示着：编辑区右上角给一个 Tab 键帽
+    let suggestion_badge = view
+        .visible_prompt_suggestion(state, cx)
+        .map(|_| super::prompt_suggestion::render_prompt_suggestion_badge(tokens, typo, cx));
 
     // Textarea 挂载原子 InlineToken 渲染与点击回调
     let view_weak_click = cx.entity().downgrade();
@@ -325,6 +341,9 @@ pub(super) fn render_composer(
         })
         .when(in_plan && !fit.hides("plan"), |el| {
             el.child(render_plan_chip(fit.compact, tokens, typo, cx))
+        })
+        .when(in_goal && !fit.hides("goal"), |el| {
+            el.child(super::goal::render_goal_chip(fit.compact, tokens, typo, cx))
         })
         .when(!fit.hidden.is_empty(), |el| {
             el.child(
@@ -411,7 +430,34 @@ pub(super) fn render_composer(
             composer_nav_action(this, ComposerNavKey::Down, window, cx);
         }))
         .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+            // 空输入框里显示着提示建议（R1#42）：Tab 接受它
+            if composer_accept_suggestion(this, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             composer_nav_action(this, ComposerNavKey::Tab, window, cx);
+        }))
+        // Markdown 行键（R1#41）：Shift+Enter 续写列表 / 代码块换行，Shift+Tab 反缩进，
+        // 草稿末尾闭合围栏上 → 跳出代码块（这几个键同样被 Textarea 绑成动作，捕获阶段先截）
+        .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+            if action.shift
+                && !action.secondary
+                && composer_markdown_action(this, MarkdownKey::Enter, true, window, cx)
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+            if composer_markdown_action(this, MarkdownKey::Tab, true, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
+            if composer_accept_suggestion(this, window, cx)
+                || composer_markdown_action(this, MarkdownKey::ArrowRight, false, window, cx)
+            {
+                cx.stop_propagation();
+            }
         }))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             this.handle_composer_key_down(event, window, cx);
@@ -444,7 +490,11 @@ pub(super) fn render_composer(
                 // 编辑区最小 48px（`min-h-12`），点到单行下面的空白也聚焦输入框
                 .child(
                     div()
+                        .relative()
                         .px(px(8.0))
+                        .when(suggestion_badge.is_some(), |el| {
+                            el.pr(px(8.0 + super::prompt_suggestion::SUGGESTION_BADGE_RESERVE_PX))
+                        })
                         .py(px(4.0))
                         .min_h(px(48.0))
                         .text_color(tokens.text_strong)
@@ -455,7 +505,8 @@ pub(super) fn render_composer(
                                 this.focus_composer(window, cx);
                             }),
                         )
-                        .child(textarea_el),
+                        .child(textarea_el)
+                        .children(suggestion_badge),
                 )
                 .child(toolbar),
                 ),
@@ -715,6 +766,48 @@ fn composer_nav_action(
     }
 }
 
+/// 输入卡捕获阶段截下的 Tab / →：主输入框有焦点、空着且显示着提示建议时接受建议（R1#42）。
+fn composer_accept_suggestion(
+    this: &mut AgentSessionView,
+    window: &mut Window,
+    cx: &mut Context<AgentSessionView>,
+) -> bool {
+    if !this
+        .composer_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window)
+    {
+        return false;
+    }
+    if this.try_accept_prompt_suggestion(window, cx) {
+        this.cancel_steer_chord(cx);
+        return true;
+    }
+    false
+}
+
+/// 输入卡捕获阶段截下的 Markdown 行键动作：只认主输入框有焦点（排队编辑框、弹层搜索框也在这棵
+/// 子树下）；命中就返回 `true`，调用方停止传播。
+fn composer_markdown_action(
+    this: &mut AgentSessionView,
+    key: MarkdownKey,
+    shift: bool,
+    window: &mut Window,
+    cx: &mut Context<AgentSessionView>,
+) -> bool {
+    if !this
+        .composer_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window)
+    {
+        return false;
+    }
+    this.cancel_steer_chord(cx);
+    this.try_markdown_key(key, shift, window, cx)
+}
+
 /// 两枚同尺寸图标叠放，组悬停时从 `rest` 换成 `hovered`（orca `group-hover:hidden` /
 /// `hidden group-hover:block`）。
 ///
@@ -723,7 +816,7 @@ fn composer_nav_action(
 /// paint 时组已悬停、改按 flex 去画这棵没 prepaint 过的子树，gpui-fast 直接 abort
 /// 「must call prepaint before paint」（B4 E2E P0）。visibility / opacity 只在 paint 时生效，
 /// 子树每帧都照常 prepaint。`e2e_fix_tests` 里有扫源码的守门测试。
-fn hover_swap_icons(
+pub(super) fn hover_swap_icons(
     group: impl Into<SharedString>,
     size: f32,
     rest: impl IntoElement,
@@ -2726,6 +2819,21 @@ fn render_more_controls_popover(
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.more_controls_open = false;
                         this.exit_plan_mode(cx);
+                        this.focus_composer(window, cx);
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(fit.hides("goal"), |el| {
+            el.child(
+                row("more-exit-goal")
+                    .child(icon(super::icons::ICON_GOAL, 14.0, tokens.text_muted))
+                    .child(div().flex_1().child(t("agentSession", "goalChip")))
+                    .child(icon(ICON_X, 12.0, tokens.text_muted))
+                    .tip(t("agentSession", "goalExitMode"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.more_controls_open = false;
+                        this.exit_goal_mode(cx);
                         this.focus_composer(window, cx);
                         cx.notify();
                     })),

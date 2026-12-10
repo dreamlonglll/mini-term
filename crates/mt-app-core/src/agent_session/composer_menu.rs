@@ -71,15 +71,25 @@ pub enum BuiltinSlashCommand {
     Default,
     /// `/fork`：从最新一条可分叉的回复分叉（宿主执行）。
     Fork,
+    /// `/goal`：进入 Goal 模式（R5#7）。Codex 是宿主命令；Claude 等只在 agent 自带 `/goal` 时
+    /// 出现，替掉 agent 那一行（orca `structuredAgentSessionPickEntersGoalMode`）。
+    Goal,
+    /// `/side 问题`：在旁边分叉出的会话里问个题外问题（R1#46）。选中只补全成 `/side `，发送才执行。
+    Side,
+    /// `/btw 问题`：同 `/side`。
+    Btw,
 }
 
 impl BuiltinSlashCommand {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Model,
         Self::Effort,
         Self::Plan,
         Self::Default,
         Self::Fork,
+        Self::Goal,
+        Self::Side,
+        Self::Btw,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -89,6 +99,9 @@ impl BuiltinSlashCommand {
             Self::Plan => "plan",
             Self::Default => "default",
             Self::Fork => "fork",
+            Self::Goal => "goal",
+            Self::Side => "side",
+            Self::Btw => "btw",
         }
     }
 
@@ -97,7 +110,8 @@ impl BuiltinSlashCommand {
         match self {
             Self::Model => "[model]",
             Self::Effort => "[level]",
-            Self::Plan | Self::Default | Self::Fork => "",
+            Self::Side | Self::Btw => "<question>",
+            Self::Plan | Self::Default | Self::Fork | Self::Goal => "",
         }
     }
 
@@ -105,8 +119,13 @@ impl BuiltinSlashCommand {
     pub const fn requires_prompt_start(self) -> bool {
         match self {
             Self::Model | Self::Effort => false,
-            Self::Plan | Self::Default | Self::Fork => true,
+            Self::Plan | Self::Default | Self::Fork | Self::Goal | Self::Side | Self::Btw => true,
         }
+    }
+
+    /// 选中只补全成文本、等发送时才执行的命令（`/side`、`/btw` 后面要写问题）。
+    pub const fn completes_only(self) -> bool {
+        matches!(self, Self::Side | Self::Btw)
     }
 }
 
@@ -380,13 +399,20 @@ pub fn slash_commands_for_slash_menu(
         .filter(|s| is_skill_user_invocable(s))
         .map(|s| s.name.trim().to_ascii_lowercase())
         .collect();
-    hidden.extend(BuiltinSlashCommand::ALL.iter().map(|c| c.name().to_string()));
+    hidden.extend(
+        BuiltinSlashCommand::ALL
+            .iter()
+            .filter(|c| **c != BuiltinSlashCommand::Goal)
+            .map(|c| c.name().to_string()),
+    );
     let mut seen_cmds = HashSet::new();
     let (mut builtin, rest): (Vec<_>, Vec<_>) = commands
         .iter()
         .filter(|cmd| {
             let key = cmd.name.trim().to_ascii_lowercase();
-            !key.is_empty() && !hidden.contains(&key) && seen_cmds.insert(key)
+            // agent 自带的 `/goal` 换成宿主那一行（进 Goal 模式）；同名的自定义命令照常列出
+            let replaced_goal = cmd.builtin && key == BuiltinSlashCommand::Goal.name();
+            !key.is_empty() && !hidden.contains(&key) && !replaced_goal && seen_cmds.insert(key)
         })
         .cloned()
         .partition(|cmd| cmd.builtin);
@@ -1178,6 +1204,19 @@ mod tests {
             .collect();
         // 自带命令按名字在前、`model` 让给客户端那一行，技能型命令保持 CLI 顺序在后
         assert_eq!(names, ["clear", "compact", "simplify", "caveman:caveman", "tdd"]);
+
+        // agent 自带的 `/goal` 让给宿主那一行（进 Goal 模式）；同名的自定义命令照常列出
+        let names = |cmds: Vec<SlashCommandOption>| -> Vec<String> {
+            slash_commands_for_slash_menu(&cmds, &[])
+                .into_iter()
+                .map(|c| c.name)
+                .collect()
+        };
+        assert!(names(vec![cmd("goal", true, &[])]).is_empty());
+        assert_eq!(names(vec![cmd("goal", false, &[])]), ["goal"]);
+        // `/side`、`/btw` 换成宿主的侧聊（orca 的行替掉 agent 自己的）
+        assert!(names(vec![cmd("btw", true, &[]), cmd("side", false, &[])]).is_empty());
+        assert!(BuiltinSlashCommand::Btw.completes_only() && !BuiltinSlashCommand::Fork.completes_only());
     }
 
     #[test]

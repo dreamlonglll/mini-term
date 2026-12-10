@@ -133,6 +133,13 @@ rl.on('line', (line) => {
     send({ method: 'turn/diff/updated', params: { threadId: activeThread, diff: '--- a/x.rs\n+++ b/x.rs\n+let ok = true;\n' } });
     send({ method: 'thread/tokenUsage/updated', params: { threadId: activeThread, tokenUsage: { modelContextWindow: 272000, last: { totalTokens: 48000, inputTokens: 42000, cachedInputTokens: 6000 }, total: { inputTokens: 42000, outputTokens: 1200, cachedInputTokens: 6000 } } } });
     send({ method: 'turn/completed', params: { threadId: activeThread, turn: { id: activeTurn, status: 'completed' } } });
+  } else if (msg.method === 'thread/sample') {
+    // 提示建议（R1#42）：只认刚结束的那个回合
+    if (msg.params.expectedTurnId !== activeTurn || !msg.params.prompt.includes('NO_PREDICTION')) {
+      process.stderr.write('UNEXPECTED SAMPLE: ' + JSON.stringify(msg.params) + '\n');
+      process.exit(95);
+    }
+    send({ id: msg.id, result: { responseId: 'resp-1', text: ' Run the full test suite ' } });
   } else if (msg.method === 'thread/unsubscribe') {
     send({ id: msg.id, result: {} });
   }
@@ -156,6 +163,7 @@ if (idx === -1 || argv[idx + 1] !== 'stdio') {
 
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 let interruptedExit = false;
+let suggests = false;
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
@@ -164,6 +172,7 @@ rl.on('line', (line) => {
   if (msg.type === 'control_request') {
     const sub = msg.request?.subtype;
     if (sub === 'initialize') {
+      suggests = msg.request.promptSuggestions === true;
       send({
         type: 'control_response',
         response: {
@@ -195,6 +204,10 @@ rl.on('line', (line) => {
       const resolved = msg.request.model === 'sonnet' ? 'claude-sonnet-5-5' : 'claude-opus-5-5';
       send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { model: resolved } } });
     } else if (sub === 'apply_flag_settings') {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
+    } else if (sub === 'set_prompt_suggestions_paused') {
+      // 只有 initialize 开了建议的进程才该收到暂停 / 恢复
+      if (!suggests || typeof msg.request.paused !== 'boolean') process.exit(94);
       send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
     } else if (sub === 'set_permission_mode') {
       send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode: msg.request.mode } } });
@@ -308,6 +321,10 @@ rl.on('line', (line) => {
       usage: { input_tokens: 2600, output_tokens: 730, cache_read_input_tokens: 126900, cache_creation_input_tokens: 2000 },
       modelUsage: { 'claude-opus-5-5': { contextWindow: 200000 } }
     });
+    // 提示建议（R1#42）：initialize 开了才发，在 result 之后
+    if (suggests) {
+      send({ type: 'prompt_suggestion', suggestion: 'Commit demo.txt', uuid: 'sugg-1', session_id: 'claude-sess-77' });
+    }
   }
 });
 rl.on('close', () => process.exit(interruptedExit ? 1 : 0));
@@ -634,6 +651,20 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
             Some(TurnDiffRef::UnifiedPatch { ref patch }) if patch.contains("+let ok = true;")
         ));
 
+        // 提示建议（R1#42）：回合正常结束后问一次 `thread/sample`，回包成了会话的建议
+        let suggested = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(s) = mgr.snapshot(&s1.id).unwrap().prompt_suggestion {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Codex prompt suggestion");
+        assert_eq!(suggested.text, "Run the full test suite");
+        assert_eq!(suggested.id, "resp-1");
+
         // 第二个会话复用同一进程（threadId 前缀同 PID）
         let s2 = mgr.create_session(CreateSessionRequest {
             project_id: "p1".into(),
@@ -843,6 +874,23 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
             it,
             TimelineItem::AssistantText { markdown, .. } if markdown.contains("Claude DONE!")
         )));
+        // 提示建议（R1#42）：initialize 开了建议，CLI 在 result 之后发的 `prompt_suggestion` 记到会话上；
+        // 关掉设置即作废，并让进程暂停生成
+        let suggested = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(s) = mgr.snapshot(&s1.id).unwrap().prompt_suggestion {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Claude prompt suggestion");
+        assert_eq!(suggested.text, "Commit demo.txt");
+        mgr.set_prompt_suggestions(false);
+        assert!(mgr.snapshot(&s1.id).unwrap().prompt_suggestion.is_none());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        mgr.set_prompt_suggestions(true);
 
         // 4. 动态切换模型 / 推理强度 / 模式 + 中断后优雅关闭（退码 1 不可误报 Error）
         mgr.set_model(&s1.id, "sonnet".into());

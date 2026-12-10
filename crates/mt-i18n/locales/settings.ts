@@ -110,6 +110,8 @@ export const settings = {
       chatEnterSteer: "Enter 插话 / Ctrl+Enter 排队",
       chatShowTurnDiffs: "显示回合改动汇总",
       chatShowTurnDiffsDesc: "每个回合结束后在回复下方列出本回合改动的文件",
+      chatPromptSuggestions: "提示建议",
+      chatPromptSuggestionsDesc: "回合结束后请 agent 猜你下一句要说什么，显示在空输入框里，按 Tab 填入（每条建议是一次额外的模型请求）",
     },
     system: {
       trayGroup: "状态栏",
@@ -585,6 +587,8 @@ export const settings = {
       chatEnterSteer: "Enter steers / Ctrl+Enter queues",
       chatShowTurnDiffs: "Show turn diffs",
       chatShowTurnDiffsDesc: "List the files each turn changed under its reply",
+      chatPromptSuggestions: "Prompt suggestions",
+      chatPromptSuggestionsDesc: "After a turn, ask the agent to guess your next message and show it in the empty composer; press Tab to use it (each suggestion is an extra model request)",
     },
     system: {
       trayGroup: "Status bar",

@@ -393,6 +393,10 @@ pub struct AppConfig {
     /// `None` / `Some(true)` = 显示；`Some(false)` = 卡头「隐藏」点过，设置页可恢复。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_show_turn_diffs: Option<bool>,
+    /// 原生 GUI 聊天回合结束后是否请 agent 猜下一句、显示成空输入框的占位（orca
+    /// `nativeChatPromptSuggestions`，Tab 接受）：`None` / `Some(true)` = 开。每条建议是一次模型请求。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_prompt_suggestions: Option<bool>,
 }
 
 /// 远程通知配置(`remoteNotify`)。
@@ -1022,6 +1026,10 @@ impl AppConfig {
     }
 
     /// 回合尾的改动文件汇总卡是否显示（缺省显示）。
+    pub fn resolved_chat_prompt_suggestions(&self) -> bool {
+        self.chat_prompt_suggestions.unwrap_or(true)
+    }
+
     pub fn resolved_chat_show_turn_diffs(&self) -> bool {
         self.chat_show_turn_diffs.unwrap_or(true)
     }
@@ -1166,6 +1174,7 @@ impl Default for AppConfig {
             chat_scroll_to_latest_on_send: None,
             chat_mark_new_messages: None,
             chat_show_turn_diffs: None,
+            chat_prompt_suggestions: None,
         }
     }
 }
@@ -4402,5 +4411,21 @@ mod tests {
         assert_eq!(json.get("chatShowTurnDiffs"), Some(&serde_json::json!(false)));
         let back: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(back.chat_show_turn_diffs, Some(false));
+    }
+
+    #[test]
+    fn 提示建议开关_缺省开且键名为驼峰() {
+        let cfg = AppConfig::default();
+        assert!(cfg.resolved_chat_prompt_suggestions());
+        assert!(serde_json::to_value(&cfg).unwrap().get("chatPromptSuggestions").is_none());
+        let off = AppConfig {
+            chat_prompt_suggestions: Some(false),
+            ..AppConfig::default()
+        };
+        assert!(!off.resolved_chat_prompt_suggestions());
+        let json = serde_json::to_value(&off).unwrap();
+        assert_eq!(json.get("chatPromptSuggestions"), Some(&serde_json::json!(false)));
+        let back: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.chat_prompt_suggestions, Some(false));
     }
 }

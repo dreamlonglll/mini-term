@@ -32,6 +32,10 @@ use super::claude::ClaudeSessionProcess;
 use super::codex::CodexServerPool;
 use super::store::{AgentPersistWriter, AgentSessionDb, ThreadWritePatch, TurnsPage, WriteStats};
 
+mod async_questions;
+mod goal;
+mod prompt_suggestions;
+
 /// 按用户消息「回到此处（Rewind）」的返回结果，供 UI 回填主输入框并展示提示。
 #[derive(Clone, Debug, Default)]
 pub struct RewindResult {
@@ -207,6 +211,8 @@ pub struct AgentSessionManager {
     checkpoint_ns: CheckpointNamespace,
     /// 下一个页签顺序号：进程内单调递增、全局唯一（[`Self::next_tab_order`]）。
     tab_order_seq: AtomicI64,
+    /// 设置 →「提示建议」（R1#42，缺省开；宿主启动后按配置推进来）。
+    prompt_suggestions: AtomicBool,
 }
 
 impl AgentSessionManager {
@@ -253,6 +259,7 @@ impl AgentSessionManager {
             runtime,
             checkpoint_ns,
             tab_order_seq: AtomicI64::new(0),
+            prompt_suggestions: AtomicBool::new(true),
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -1334,6 +1341,8 @@ impl AgentSessionManager {
         let guard = slot.driver_handle.lock().await;
         match &*guard {
             ActiveDriverHandle::Codex { thread_id } => {
+                // 在跑的目标先暂停，否则打断后 Codex 马上又开下一回合
+                self.pause_codex_goal_for_stop(id, &cwd, thread_id).await;
                 if let Some(tid) = turn_id {
                     self.codex_pool.interrupt_turn(&cwd, thread_id, &tid).await?;
                 }
@@ -2512,6 +2521,7 @@ impl AgentSessionManager {
                     model,
                     effort,
                     mode,
+                    self.prompt_suggestions_enabled(),
                     drv_tx,
                 )
                 .await
@@ -2694,6 +2704,8 @@ impl AgentSessionManager {
 
         if let Some(queued) = next_queued {
             self.send_submission(id, queued);
+        } else if is_turn_completed {
+            self.sample_prompt_suggestion_after_turn(id);
         }
     }
 

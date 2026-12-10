@@ -1080,3 +1080,16 @@ pub(super) const ICON_EXTERNAL_LINK: &[Shape] = &[
     tool_lucide_path("M10 14 21 3"),
     tool_lucide_path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"),
 ];
+
+/// Lucide `goal`（目标横幅 / Goal 芯片）。
+pub(super) const ICON_GOAL: &[Shape] = &[
+    tool_lucide_path("M12 13V2l8 4-8 4"),
+    tool_lucide_path("M20.561 10.222a9 9 0 1 1-12.55-5.29"),
+    tool_lucide_path("M8.002 9.997a5 5 0 1 0 8.9 2.02"),
+];
+
+/// Lucide `pause`（暂停目标）。
+pub(super) const ICON_PAUSE: &[Shape] = &[
+    tool_lucide_path("M15 3h3a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"),
+    tool_lucide_path("M6 3h3a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"),
+];

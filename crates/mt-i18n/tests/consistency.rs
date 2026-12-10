@@ -415,8 +415,10 @@ use mt_i18n::{
 /// `pasteNotSavedTip`、附件筛选 `attach{TooMany,Unreadable,TooLarge}`、拖放遮罩副标题
 /// `dropFilesOverlayHint`、粘贴图片名 `pastedImageName`（+8；`dropFilesOverlay` 改文案）。
 const EXPECTED_NAMESPACES: usize = 40;
-/// 合入 B4 E2E 修复（`modeFullAccessNotLaunched`，+1）与 B5（+23）：2591 → 2615；B6（+39）→ 2654；B5 E2E 修复（`modeFullAccessWithdrawn`、`hostEffortNoLevels`，+2）→ 2656。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2656;
+/// 合入 B4 E2E 修复（`modeFullAccessNotLaunched`，+1）与 B5（+23）：2591 → 2615；B6（+39）→ 2654；
+/// B5 E2E 修复（`modeFullAccessWithdrawn`、`hostEffortNoLevels`，+2）→ 2656；
+/// B7（Goal、异步提问、侧聊、提示建议、数学公式，+33）→ 2689。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2689;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

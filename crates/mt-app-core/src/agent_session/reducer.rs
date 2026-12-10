@@ -9,6 +9,9 @@ use crate::tree::PaneStatus;
 
 use super::composer_logic::infer_model_context_window;
 use super::model::*;
+use super::thread_goal::{
+    ThreadGoal, ThreadGoalStatus, goal_check_summary_text, parse_claude_goal_check,
+};
 
 /// 自动从首条用户消息生成标题时的最大字素数。
 const AUTO_TITLE_MAX_GRAPHEMES: usize = 24;
@@ -424,6 +427,12 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             user_submission,
             now_ms,
         } => {
+            // 用户发出了一条消息：之前的异步提问就算答过了（orca 送达的人类消息清掉待答提问）
+            if user_submission.is_some() {
+                state.async_questions.clear();
+            }
+            // 新回合开始：上一回合猜的下一句作废（orca `ClaudeOpenTurn.open` / Codex `turn/started`）
+            state.prompt_suggestion = None;
             let is_optimistic = turn_id.starts_with("optimistic-");
             let was_cold = matches!(
                 state.status,
@@ -1127,6 +1136,97 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 effects.content_changed = true;
             }
         }
+        DriverEvent::ThreadGoalUpdated { goal } => {
+            // 同一个目标的检查记录（宿主快照里没有）留着
+            let next = goal.map(|mut g| {
+                if let Some(prev) = state
+                    .thread_goal
+                    .as_ref()
+                    .filter(|p| p.objective == g.objective)
+                {
+                    g.checks = prev.checks;
+                    g.last_check = prev.last_check.clone();
+                    g.turn_checks = prev.turn_checks;
+                }
+                g
+            });
+            set_thread_goal(state, next, &mut effects);
+        }
+        DriverEvent::ClaudeGoalReported { objective, now_ms } => {
+            let next = objective.map(|objective| match state.thread_goal.as_ref() {
+                Some(cur) if cur.status == ThreadGoalStatus::Active && cur.objective == objective => {
+                    cur.clone()
+                }
+                _ => ThreadGoal::new_active(objective, now_ms),
+            });
+            set_thread_goal(state, next, &mut effects);
+        }
+        DriverEvent::AsyncQuestionsAsked { item_id, questions } => {
+            if !questions.is_empty() && !state.async_questions.iter().any(|s| s.item_id == item_id) {
+                state
+                    .async_questions
+                    .push(super::async_questions::AsyncQuestionSet { item_id, questions });
+                effects.structural_changed = true;
+                effects.content_changed = true;
+                effects.persist_delta.thread_meta = true;
+            }
+        }
+        DriverEvent::AsyncQuestionsDismissed => {
+            if !state.async_questions.is_empty() {
+                state.async_questions.clear();
+                effects.structural_changed = true;
+                effects.content_changed = true;
+                effects.persist_delta.thread_meta = true;
+            }
+        }
+        DriverEvent::PromptSuggestion(suggestion) => {
+            // 回合进行中到的（或发出消息之后才到的）已经过时
+            if super::prompt_suggestion::suggestion_session_idle(state)
+                && state.prompt_suggestion.as_ref() != Some(&suggestion)
+            {
+                state.prompt_suggestion = Some(suggestion);
+                effects.content_changed = true;
+            }
+        }
+        DriverEvent::PromptSuggestionCleared => {
+            if state.prompt_suggestion.take().is_some() {
+                effects.content_changed = true;
+            }
+        }
+        DriverEvent::StopHookFeedback { text } => {
+            let reason = state
+                .thread_goal
+                .as_ref()
+                .and_then(|g| parse_claude_goal_check(&text, &g.objective));
+            match (reason, state.thread_goal.as_mut()) {
+                (Some(reason), Some(goal)) => {
+                    goal.checks = goal.checks.saturating_add(1);
+                    goal.turn_checks = goal.turn_checks.saturating_add(1);
+                    goal.last_check = Some(reason);
+                    // 完成只是推断出来的：之后又来一次检查说明还没达成，重新打开
+                    if goal.status == ThreadGoalStatus::Complete {
+                        goal.status = ThreadGoalStatus::Active;
+                    }
+                    effects.structural_changed = true;
+                    effects.content_changed = true;
+                    effects.persist_delta.thread_meta = true;
+                }
+                _ => {
+                    // 别的 Stop hook 反馈：一条普通事件行，原文进详情
+                    let body = text
+                        .strip_prefix("Stop hook feedback:")
+                        .unwrap_or(&text)
+                        .trim()
+                        .to_string();
+                    push_info_event(
+                        state,
+                        "Stop hook feedback".to_string(),
+                        (!body.is_empty()).then_some(body),
+                        &mut effects,
+                    );
+                }
+            }
+        }
         DriverEvent::TurnCompleted {
             outcome,
             error,
@@ -1209,6 +1309,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 }
                 effects.persist_delta.mark_turn(seq);
             }
+            settle_goal_on_turn_end(state, outcome, now_ms, &mut effects);
 
             if let Some(c) = cost_usd {
                 if c > state.usage.total_cost_usd {
@@ -1229,6 +1330,8 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 TurnOutcome::Interrupted => {
                     state.status = AgentRunStatus::Idle;
                     explicit_cause = Some("Interrupt");
+                    // 被打断的回合留下的异步提问不再等答（orca 打断状态行清掉待答提问）
+                    state.async_questions.clear();
                     // 「打断并发送」：被打断后立刻发出那条（已挪到队首）
                     if state.settle_send_after_interrupt(true) {
                         effects.flush_queue = true;
@@ -1504,6 +1607,111 @@ fn ensure_active_turn(state: &mut AgentThreadState) -> (&mut AgentTurn, bool) {
         created = true;
     }
     (state.turns.last_mut().expect("turns non-empty"), created)
+}
+
+/// 往当前回合末尾加一条普通 Info 事件行（`NoticeKind::Generic`、无动作，时间线画成可展开详情的
+/// 事件行）。
+fn push_info_event(
+    state: &mut AgentThreadState,
+    text: String,
+    details: Option<String>,
+    effects: &mut ReduceEffects,
+) {
+    let (turn, created) = ensure_active_turn(state);
+    let seq = turn.seq;
+    if created {
+        effects.persist_delta.mark_turn(seq);
+    }
+    let id = format!("notice-{}-{}", turn.seq, turn.items.len());
+    turn.items.push(TimelineItem::SystemNotice {
+        id,
+        level: NoticeLevel::Info,
+        text,
+        notice_kind: NoticeKind::Generic,
+        details,
+        action: None,
+        record: None,
+    });
+    effects.persist_delta.mark_item(seq, turn.items.len() - 1);
+    effects.content_changed = true;
+}
+
+/// 换掉 / 清掉会话目标。旧目标这一回合攒下的检查先收成一行汇总（换了目标就对不上了）。
+fn set_thread_goal(
+    state: &mut AgentThreadState,
+    next: Option<ThreadGoal>,
+    effects: &mut ReduceEffects,
+) {
+    if state.thread_goal == next {
+        return;
+    }
+    let pending_summary = state.thread_goal.as_ref().and_then(|prev| {
+        let replaced = next.as_ref().is_none_or(|n| n.objective != prev.objective);
+        (replaced && prev.turn_checks > 0).then(|| (prev.turn_checks, prev.last_check.clone()))
+    });
+    if let Some((count, last)) = pending_summary {
+        push_info_event(state, goal_check_summary_text(count), last, effects);
+    }
+    state.thread_goal = next;
+    effects.structural_changed = true;
+    effects.content_changed = true;
+    effects.persist_delta.thread_meta = true;
+}
+
+/// 回合收尾时结算目标（orca `ClaudeThreadGoal.settle`）：
+/// - Claude 的目标在跑、这一回合模型确实干了活（主线有正文 / 思考 / 工具调用）：累加用时；
+///   干净完成（不是中断 / 失败）且没有后台子代理还在跑 = 目标的 Stop hook 放行了 → 完成；
+/// - 这一回合攒下的目标检查收成时间线里的一行汇总。
+fn settle_goal_on_turn_end(
+    state: &mut AgentThreadState,
+    outcome: TurnOutcome,
+    now_ms: i64,
+    effects: &mut ReduceEffects,
+) {
+    let Some(turn) = state.turns.last() else {
+        return;
+    };
+    let turn_started = turn.started_at_ms;
+    let worked = turn.items.iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::AssistantText {
+                parent_tool_use_id: None,
+                ..
+            } | TimelineItem::Thinking {
+                parent_tool_use_id: None,
+                ..
+            } | TimelineItem::ToolCall {
+                parent_tool_use_id: None,
+                ..
+            }
+        )
+    });
+    let background_running = turn.items.iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::ToolCall { status: ToolStatus::Running, meta, .. } if meta.subagent.background
+        )
+    });
+    let driver = state.driver;
+    let Some(goal) = state.thread_goal.as_mut() else {
+        return;
+    };
+    let checks = std::mem::take(&mut goal.turn_checks);
+    let last_check = goal.last_check.clone();
+    if driver == AgentDriverKind::ClaudeStream && goal.status == ThreadGoalStatus::Active && worked {
+        let since = goal.updated_at_ms.max(turn_started);
+        goal.time_used_seconds += ((now_ms - since).max(0) / 1000) as u64;
+        goal.updated_at_ms = now_ms;
+        if outcome == TurnOutcome::Completed && !background_running {
+            goal.status = ThreadGoalStatus::Complete;
+        }
+        effects.structural_changed = true;
+        effects.persist_delta.thread_meta = true;
+    }
+    if checks > 0 {
+        push_info_event(state, goal_check_summary_text(checks), last_check, effects);
+    }
 }
 
 /// 发送失败（连接 / 握手没成，消息没到 CLI）的错误码，`TurnCompleted` 带它时推
@@ -3301,5 +3509,227 @@ mod tests {
         let quote: ReplyQuote = serde_json::from_str(r#"{"author":"assistant","excerpt":"x"}"#).unwrap();
         assert_eq!(quote.message_id, None);
         assert!(!serde_json::to_string(&quote).unwrap().contains("messageId"));
+    }
+
+    fn started(text: &str, now_ms: i64) -> DriverEvent {
+        DriverEvent::TurnStarted {
+            turn_id: format!("t-{now_ms}"),
+            user_submission: Some(ComposerSubmission {
+                text: text.into(),
+                ..ComposerSubmission::default()
+            }),
+            now_ms,
+        }
+    }
+
+    fn completed(outcome: TurnOutcome, now_ms: i64) -> DriverEvent {
+        DriverEvent::TurnCompleted {
+            outcome,
+            error: None,
+            cost_usd: None,
+            now_ms,
+        }
+    }
+
+    fn notices(st: &AgentThreadState) -> Vec<(String, Option<String>)> {
+        st.turns
+            .iter()
+            .flat_map(|t| t.items.iter())
+            .filter_map(|it| match it {
+                TimelineItem::SystemNotice { text, details, .. } => Some((text.clone(), details.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// R5#7：Claude `/goal` 只有合成回复，完成靠推断；检查记次数、回合收尾汇成一行。
+    #[test]
+    fn claude_目标_设定_检查_推断完成与重新打开() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        reduce_event(&mut st, started("/goal 全绿", 2_000));
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::ClaudeGoalReported {
+                objective: Some("全绿".into()),
+                now_ms: 2_100,
+            },
+        );
+        assert!(fx.persist_delta.thread_meta, "目标落盘");
+        let goal = st.thread_goal.clone().unwrap();
+        assert_eq!(goal.status, ThreadGoalStatus::Active);
+        // 光秃秃的 /goal 回合：模型没干活，不结算
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 2_500));
+        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Active);
+
+        // 模型干活的回合里来了两次检查
+        reduce_event(&mut st, started("继续", 10_000));
+        reduce_event(
+            &mut st,
+            DriverEvent::TextDelta {
+                item_id: "a1".into(),
+                delta: "在修".into(),
+            },
+        );
+        for reason in ["lint 还红", "测试还差一个"] {
+            reduce_event(
+                &mut st,
+                DriverEvent::StopHookFeedback {
+                    text: format!("Stop hook feedback:\n[全绿]: {reason}"),
+                },
+            );
+        }
+        let goal = st.thread_goal.as_ref().unwrap();
+        assert_eq!((goal.checks, goal.turn_checks), (2, 2));
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 25_000));
+        let goal = st.thread_goal.as_ref().unwrap();
+        assert_eq!(goal.status, ThreadGoalStatus::Complete, "干净收尾 = Stop hook 放行");
+        assert_eq!(goal.time_used_seconds, 15, "从回合开始算到收尾");
+        assert_eq!(goal.turn_checks, 0);
+        assert_eq!(
+            notices(&st).last().cloned(),
+            Some(("2 goal checks".to_string(), Some("测试还差一个".to_string())))
+        );
+        // 之后又来一次本目标的检查：完成被推翻，重新打开
+        reduce_event(
+            &mut st,
+            DriverEvent::StopHookFeedback {
+                text: "Stop hook feedback:\n[全绿]: 还有一个失败".into(),
+            },
+        );
+        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Active);
+        // 清掉：攒着的那次检查先汇总
+        reduce_event(
+            &mut st,
+            DriverEvent::ClaudeGoalReported {
+                objective: None,
+                now_ms: 30_000,
+            },
+        );
+        assert_eq!(st.thread_goal, None);
+        assert_eq!(notices(&st).last().unwrap().0, "1 goal check");
+    }
+
+    #[test]
+    fn 被打断或后台子代理还在跑时不算完成_别的_stop_hook_反馈照常显示() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        st.thread_goal = Some(ThreadGoal::new_active("x", 1_000));
+        reduce_event(&mut st, started("做", 2_000));
+        reduce_event(
+            &mut st,
+            DriverEvent::TextDelta {
+                item_id: "a1".into(),
+                delta: "…".into(),
+            },
+        );
+        reduce_event(&mut st, completed(TurnOutcome::Interrupted, 4_000));
+        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Active);
+        assert_eq!(st.thread_goal.as_ref().unwrap().time_used_seconds, 2);
+
+        reduce_event(
+            &mut st,
+            DriverEvent::StopHookFeedback {
+                text: "Stop hook feedback:\n[lint]: 有警告".into(),
+            },
+        );
+        assert_eq!(st.thread_goal.as_ref().unwrap().checks, 0);
+        assert_eq!(
+            notices(&st).last().cloned(),
+            Some(("Stop hook feedback".to_string(), Some("[lint]: 有警告".to_string())))
+        );
+    }
+
+    /// R4#22：异步提问记下来（同一条消息只记一次），用户发消息 / 打断 / 跳过时收起。
+    #[test]
+    fn 异步提问_发消息打断跳过都收起() {
+        use crate::agent_session::AsyncQuestion;
+        let ask = |item: &str| DriverEvent::AsyncQuestionsAsked {
+            item_id: item.into(),
+            questions: vec![AsyncQuestion {
+                title: "用哪个？".into(),
+                options: vec!["A".into(), "B".into()],
+            }],
+        };
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        reduce_event(&mut st, started("做", 1_000));
+        let fx = reduce_event(&mut st, ask("m1"));
+        assert!(fx.persist_delta.thread_meta && fx.structural_changed);
+        reduce_event(&mut st, ask("m1"));
+        assert_eq!(st.async_questions.len(), 1, "同一条消息重复报只记一次");
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 2_000));
+        assert_eq!(st.async_questions.len(), 1, "回合照常收尾，提问还在");
+        // agent 自己开的回合（没有用户消息）不算作答
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "t-auto".into(),
+                user_submission: None,
+                now_ms: 3_000,
+            },
+        );
+        assert_eq!(st.async_questions.len(), 1);
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 3_500));
+        reduce_event(&mut st, started("> 用哪个？\n\nA", 4_000));
+        assert!(st.async_questions.is_empty(), "用户发了消息就算答过");
+
+        reduce_event(&mut st, ask("m2"));
+        reduce_event(&mut st, completed(TurnOutcome::Interrupted, 5_000));
+        assert!(st.async_questions.is_empty(), "打断收起");
+
+        reduce_event(&mut st, ask("m3"));
+        let fx = reduce_event(&mut st, DriverEvent::AsyncQuestionsDismissed);
+        assert!(st.async_questions.is_empty() && fx.persist_delta.thread_meta, "跳过收起并落盘");
+    }
+
+    /// R1#42：回合结束后到的建议记下（不落库），回合进行中到的不算，新回合 / 关设置时作废。
+    #[test]
+    fn 提示建议_只收闲着时到的_新回合作废() {
+        use crate::agent_session::PromptSuggestion;
+        let guess = |text: &str| {
+            DriverEvent::PromptSuggestion(PromptSuggestion {
+                id: format!("u-{text}"),
+                text: text.into(),
+            })
+        };
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        reduce_event(&mut st, started("做", 1_000));
+        reduce_event(&mut st, guess("太早"));
+        assert!(st.prompt_suggestion.is_none(), "回合进行中到的不算");
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 2_000));
+        let fx = reduce_event(&mut st, guess("跑一下测试"));
+        assert_eq!(st.prompt_suggestion.as_ref().unwrap().text, "跑一下测试");
+        assert!(fx.content_changed && !fx.persist_delta.thread_meta, "不落库");
+        reduce_event(&mut st, started("别的", 3_000));
+        assert!(st.prompt_suggestion.is_none(), "新回合作废");
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 4_000));
+        reduce_event(&mut st, guess("提交"));
+        let fx = reduce_event(&mut st, DriverEvent::PromptSuggestionCleared);
+        assert!(st.prompt_suggestion.is_none() && fx.content_changed);
+    }
+
+    #[test]
+    fn codex_目标快照_同一目标保留检查记录() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        let mut goal = ThreadGoal::new_active("ship", 1_000);
+        goal.checks = 3;
+        st.thread_goal = Some(goal);
+        let mut paused = ThreadGoal::new_active("ship", 2_000);
+        paused.status = ThreadGoalStatus::Paused;
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::ThreadGoalUpdated {
+                goal: Some(paused),
+            },
+        );
+        assert!(fx.structural_changed && fx.persist_delta.thread_meta);
+        let goal = st.thread_goal.as_ref().unwrap();
+        assert_eq!((goal.status, goal.checks), (ThreadGoalStatus::Paused, 3));
+        // Codex 的用时由它自己报，回合收尾不动
+        reduce_event(&mut st, started("x", 3_000));
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 9_000));
+        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Paused);
+        reduce_event(&mut st, DriverEvent::ThreadGoalUpdated { goal: None });
+        assert_eq!(st.thread_goal, None);
+        let fx = reduce_event(&mut st, DriverEvent::ThreadGoalUpdated { goal: None });
+        assert!(!fx.structural_changed, "没变化不重绘");
     }
 }
