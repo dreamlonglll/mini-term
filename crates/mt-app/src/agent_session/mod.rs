@@ -88,7 +88,9 @@ mod interaction;
 mod message_rows;
 mod new_dialog;
 mod rail;
+mod roster;
 mod scroller;
+mod subagent_sheet;
 mod theme;
 mod timeline;
 mod tool_words;
@@ -371,6 +373,10 @@ pub struct AgentSessionView {
     find_input: Entity<InputState>,
     /// 会话内查找的命中与自管正文 state（R5#4，见 `find.rs`）。
     find: find::FindState,
+    /// 子代理全屏 sheet（R4#42，见 `subagent_sheet.rs`）。
+    subagent_sheet: subagent_sheet::SubagentSheetState,
+    /// 后台任务名册展开着（R4#43，见 `roster.rs`）。
+    roster_open: bool,
     connecting_spinner_visible: bool,
     connecting_delay_task: Option<Task<()>>,
     elapsed_timer_task: Option<Task<()>>,
@@ -665,6 +671,8 @@ impl AgentSessionView {
             find_bar_open: false,
             find_input,
             find: find::FindState::default(),
+            subagent_sheet: subagent_sheet::SubagentSheetState::new(cx),
+            roster_open: false,
             connecting_spinner_visible: false,
             connecting_delay_task: None,
             elapsed_timer_task: None,
@@ -3154,6 +3162,10 @@ impl AgentSessionView {
             return;
         }
         if ks.key.as_str() == "escape" {
+            if self.subagent_sheet_escape(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             if self.find_bar_open {
                 self.close_chat_find_bar(window, cx);
                 cx.stop_propagation();
@@ -5268,6 +5280,41 @@ impl Render for AgentSessionView {
         let nav_rail =
             self.render_message_rail(rail_visible && !is_empty, &root_eid, tokens, typo, window, cx);
 
+        // R4#42：子代理 sheet（滑入进度每帧都取：关上后再打开才有动画）
+        let sheet_shown = gpui_base::motion::transition(
+            (root_eid.clone(), "subagent-sheet"),
+            if self.subagent_sheet.is_open() { 1.0_f32 } else { 0.0 },
+            subagent_sheet::sheet_transition(),
+            window,
+            cx,
+        );
+        self.prune_stopping(&state);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let subagent_sheet_el = if self.subagent_sheet.is_open() {
+            let no_find_states = HashMap::new();
+            let env = timeline::RowEnv {
+                find_states: &no_find_states,
+                cwd: &cwd,
+                tokens,
+                typo,
+                expanded: &expanded,
+                copied_msg_id: copied_msg_id.as_deref(),
+                code_feedback: &code_feedback,
+                diff_cache: &diff_cache,
+                text_style: &text_style,
+                md: &message_styles,
+                landing_key: None,
+                chat_busy,
+                fork_pending,
+                link_ctx: &link_ctx,
+            };
+            self.render_subagent_sheet(&state, &env, sheet_shown, pane_height, now_ms, cx)
+        } else {
+            None
+        };
+        // R4#43：后台任务名册（输入框上方）
+        let roster_dock = self.render_background_roster(&state, now_ms, tokens, typo, cx);
+
         let timeline_content = if is_empty {
             let loading = self.connecting_spinner_visible
                 && state.status == AgentRunStatus::Connecting
@@ -5574,6 +5621,7 @@ impl Render for AgentSessionView {
             .child(dock_box_probe)
             .children(plan_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(diff_sheet.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
+            .children(roster_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(pending_el)
             .child(composer_el)
             .child(dock_end_probe);
@@ -5647,6 +5695,7 @@ impl Render for AgentSessionView {
             .child(bottom_dock)
             .child(header)
             .children(find_bar)
+            .children(subagent_sheet_el)
             .children(pasted_preview_overlay)
             // 图片查看器整窗浮层（deferred，不受祖先裁剪）
             .children(self.media_lightbox.clone())
@@ -9226,6 +9275,170 @@ mod tests {
             view.read_with(&*vcx, |v, cx| v.find_input.read(cx).value().to_string()),
             "alpha"
         );
+    }
+
+    /// R4#42 / R4#43：子代理 sheet 与后台任务名册。sheet 打开后焦点进 sheet、Ctrl+F 不开查找
+    /// （查找搜的是被盖住的主时间线）；Esc 先收切换器、再关 sheet 并把焦点还给打开前的输入框；
+    /// sheet 正文 = Prompt + 子代理自己的时间线 + 结尾；名册列出在跑的子代理与后台命令，Stop 记「停止中」。
+    #[gpui::test]
+    fn b6_子代理sheet按键关闭与切换_名册列出后台任务(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{
+            BackgroundTask, BackgroundTaskKind, DriverEvent, RosterKind, SubagentEnding,
+            SubagentMeta, ToolCallMeta, ToolStatus, collect_roster,
+        };
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        vcx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-f", crate::TerminalSearch, None)]);
+        });
+        let task = |item: &str, summary: &str, prompt: &str, start: i64| DriverEvent::ToolStarted {
+            item_id: item.into(),
+            name: "Task".into(),
+            summary: summary.into(),
+            input_json: format!(r#"{{"prompt":"{prompt}","description":"{summary}"}}"#),
+            file_diff: None,
+            started_at_ms: Some(start),
+            parent_tool_use_id: None,
+        };
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t-sub".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "派两个子代理".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                task("task-a", "Explore repo", "look at the repo", 1000),
+                task("task-b", "Write tests", "write tests", 1100),
+                DriverEvent::ToolMetaUpdated {
+                    item_id: "task-a".into(),
+                    meta: ToolCallMeta {
+                        subagent: SubagentMeta {
+                            role: Some("Explore".into()),
+                            task_id: Some("ta".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+                DriverEvent::SubagentContent {
+                    parent_tool_use_id: "task-a".into(),
+                    event: Box::new(DriverEvent::TextDelta {
+                        item_id: "a-text".into(),
+                        delta: "子代理正在看代码".into(),
+                    }),
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "child-read".into(),
+                    name: "Read".into(),
+                    summary: "src/main.rs".into(),
+                    input_json: r#"{"file_path":"src/main.rs"}"#.into(),
+                    file_diff: None,
+                    started_at_ms: Some(1200),
+                    parent_tool_use_id: Some("task-a".into()),
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "task-b".into(),
+                    output_text: Some(
+                        "[Subagent hand-back] done\n  tests written\nagentId: x".into(),
+                    ),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(2000),
+                },
+                DriverEvent::BackgroundTaskUpdated(BackgroundTask {
+                    task_id: "bash-1".into(),
+                    kind: BackgroundTaskKind::Command,
+                    description: "npm run dev".into(),
+                    started_at_ms: 1000,
+                    ..Default::default()
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_rows_now(cx);
+                v.roster_open = true;
+            });
+            let _ = window.draw(cx);
+            let composer = view.read(cx).composer_input.clone();
+            composer.read(cx).focus_handle(cx).focus(window, cx);
+            let _ = window.draw(cx);
+        });
+
+        // 名册：在跑的子代理 + 后台命令（已完成的子代理不在名册里）
+        let roster = collect_roster(&mgr.snapshot(&id).unwrap());
+        let kinds: Vec<(&str, RosterKind)> =
+            roster.iter().map(|e| (e.id.as_str(), e.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![("task-a", RosterKind::Subagent), ("bash-1", RosterKind::Command)]
+        );
+
+        // sheet 正文：Prompt + 自己的时间线；完成的那个有 Result
+        let state = mgr.snapshot(&id).unwrap();
+        let a = timeline::project_subagent_rows(&state, "task-a", 5000, &HashMap::new()).unwrap();
+        assert_eq!(a.prompt.as_deref(), Some("look at the repo"));
+        assert!(
+            a.rows.iter().any(|r| matches!(r, TimelineRow::WorkLog { .. })),
+            "子代理自己的 Read 调用成行"
+        );
+        assert!(a.rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::AssistantMessage { content, actions: None, .. } if content.contains("正在看代码")
+        )));
+        assert_eq!(a.ending, None, "还在跑、已有步骤：不收尾");
+        let b = timeline::project_subagent_rows(&state, "task-b", 5000, &HashMap::new()).unwrap();
+        assert_eq!(b.ending, Some(SubagentEnding::Reply("tests written".into())));
+
+        // 打开（↗ / 名册行）：焦点进 sheet，Ctrl+F 不开查找
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_subagent_sheet("task-a", window, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.update(|window, cx| view.read(cx).subagent_sheet.focus.is_focused(window)));
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(!view.read_with(&*vcx, |v, _| v.find_bar_open), "sheet 盖着时不开查找");
+
+        // Stop：记「停止中」，任务还在跑就一直记着
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.stop_background_task("ta".into(), cx));
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(&*vcx, |v, _| v.subagent_sheet.stopping.contains("ta")));
+
+        // 切换器开着时 Esc 先收切换器，再按才关 sheet
+        vcx.update(|window, cx| {
+            view.update(cx, |v, _| v.subagent_sheet.switcher_open = true);
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        assert!(view.read_with(&*vcx, |v, _| {
+            !v.subagent_sheet.switcher_open && v.subagent_sheet.is_open()
+        }));
+        // 切到另一个子代理
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_subagent_sheet("task-b", window, cx));
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.subagent_sheet.open.clone()).as_deref(),
+            Some("task-b")
+        );
+        vcx.simulate_keystrokes("escape");
+        assert!(!view.read_with(&*vcx, |v, _| v.subagent_sheet.is_open()), "Esc 关 sheet");
+        assert!(
+            vcx.update(|window, cx| view.read(cx).composer_input.read(cx).focus_handle(cx).is_focused(window)),
+            "焦点还给打开前的输入框"
+        );
+        // 关上后 Ctrl+F 照常打开查找
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(view.read_with(&*vcx, |v, _| v.find_bar_open));
     }
 
     /// R5#12：⚙ 菜单 = 「文字大小 … N px」标签行 + 增大 / 减小 / 重置（执行后不关菜单、数值与禁用态

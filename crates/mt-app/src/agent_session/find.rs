@@ -192,6 +192,10 @@ fn row_plain_texts(row: &TimelineRow) -> Vec<(String, Vec<String>)> {
 impl AgentSessionView {
     /// 打开查找条（Ctrl/Cmd+F 或右键菜单）。已经开着就把焦点拉回输入框、保留当前匹配。
     pub(super) fn open_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 子代理 sheet 盖着聊天时不开（查找搜的是主时间线，命中都在 sheet 底下）
+        if self.subagent_sheet.is_open() {
+            return;
+        }
         let input_focus = self.find_input.read(cx).focus_handle(cx);
         if !self.find_bar_open {
             self.find.return_focus = window
