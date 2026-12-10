@@ -3,7 +3,7 @@
 //!
 //! 只认「整条草稿就是这一条命令」的写法（前后空白不计）；带别的正文时照常当文本发出。
 
-use super::composer_controls::{effort_short_label, model_search_matches};
+use super::composer_controls::{effort_short_label, model_search_matches_fields};
 use super::model::{EffortOption, ModelOption};
 
 /// 宿主执行的斜杠命令。
@@ -75,9 +75,16 @@ pub fn resolve_model_argument(models: &[ModelOption], arg: &str) -> ModelArgMatc
     }) {
         return ModelArgMatch::Found(m.id.clone());
     }
+    // 多词搜索同样认别名解析后的完整型号（`/model opus 5` → 目录 id `opus`）；不比对描述，
+    // 免得描述里的常见词把 `/model` 的参数搅成多选
     let hits: Vec<&ModelOption> = models
         .iter()
-        .filter(|m| model_search_matches(needle, &m.label, &m.id))
+        .filter(|m| {
+            model_search_matches_fields(
+                needle,
+                &[&m.label, &m.id, m.resolved_id.as_deref().unwrap_or("")],
+            )
+        })
         .collect();
     match hits.as_slice() {
         [] => ModelArgMatch::NotFound,
@@ -170,6 +177,24 @@ mod tests {
             ModelArgMatch::Ambiguous(vec!["Opus 5.5".into(), "Sonnet 5.5".into()])
         );
         assert_eq!(resolve_model_argument(&models, "gpt"), ModelArgMatch::NotFound);
+
+        // 目录 id 是别名时，多词搜索认 resolved_id 里的完整型号
+        let aliased = vec![ModelOption {
+            id: "opus".into(),
+            label: "Opus".into(),
+            description: Some("Most capable".into()),
+            resolved_id: Some("claude-opus-5-5".into()),
+            ..ModelOption::default()
+        }];
+        assert_eq!(
+            resolve_model_argument(&aliased, "opus 5"),
+            ModelArgMatch::Found("opus".into())
+        );
+        assert_eq!(
+            resolve_model_argument(&aliased, "capable"),
+            ModelArgMatch::NotFound,
+            "`/model` 不比对描述"
+        );
     }
 
     #[test]

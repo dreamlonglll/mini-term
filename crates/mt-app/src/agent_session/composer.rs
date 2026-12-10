@@ -1186,6 +1186,8 @@ fn render_queued_card(
         (true, true) => tr!("agentSession", "queuePausedCount", count = count).into(),
     };
 
+    // 窄面板：右侧按钮组不缩、文字不换行，挤的是左边的状态文字（截断），
+    // 免得「继续执行 / 清空队列」被裁成半截（B4 E2E）
     let header = div()
         .h(px(32.0))
         .pl(px(6.0))
@@ -1198,6 +1200,7 @@ fn render_queued_card(
             div()
                 .id("agent-queue-toggle")
                 .h(px(24.0))
+                .min_w_0()
                 .px(px(4.0))
                 .rounded(px(6.0))
                 .flex()
@@ -1215,20 +1218,25 @@ fn render_queued_card(
                     12.0,
                     tokens.text_muted,
                 ))
-                .child(status_text)
+                .child(div().min_w_0().truncate().child(status_text))
                 .on_click(cx.listener(|this, _, _window, cx| {
                     this.toggle_queued_collapsed(cx);
                 })),
         )
         .child(
             div()
+                .debug_selector(|| "agent-queue-header-actions".into())
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
+                .whitespace_nowrap()
                 .when(paused, |el| {
                     el.child(
                         div()
                             .id("agent-queue-clear-all")
+                            .debug_selector(|| "agent-queue-clear-all".into())
+                            .flex_none()
                             .h(px(24.0))
                             .px(px(8.0))
                             .rounded(px(6.0))
@@ -1248,6 +1256,8 @@ fn render_queued_card(
                     .child(
                         div()
                             .id("agent-queue-resume")
+                            .debug_selector(|| "agent-queue-resume".into())
+                            .flex_none()
                             .h(px(24.0))
                             .px(px(8.0))
                             .rounded(px(6.0))
@@ -1270,6 +1280,7 @@ fn render_queued_card(
                     el.child(
                         div()
                             .id("agent-queue-send-all")
+                            .flex_none()
                             .h(px(24.0))
                             .px(px(8.0))
                             .rounded(px(6.0))
@@ -2532,9 +2543,12 @@ fn render_mode_popover(
     let driver = state.driver;
     div()
         .id("agent-mode-popover")
+        .debug_selector(|| "agent-mode-popover".into())
         .track_focus(&view.mode_menu_focus)
         .occlude()
         .w(px(288.0))
+        // 窄面板夹到输入列可用宽度内（同「…」弹层）
+        .max_w_full()
         .p(px(4.0))
         .rounded(px(8.0))
         .bg(tokens.popover_bg)
@@ -2643,8 +2657,12 @@ fn render_more_controls_popover(
         .flatten();
     div()
         .id("agent-more-controls-popover")
+        .debug_selector(|| "agent-more-controls-popover".into())
         .occlude()
         .w(px(288.0))
+        // 窄面板夹到输入列可用宽度内（orca 靠 Radix 的碰撞检测挪位；这里锚在输入卡上方，
+        // 至少别比面板还宽、被右侧裁掉）
+        .max_w_full()
         .p(px(4.0))
         .rounded(px(8.0))
         .bg(tokens.popover_bg)
@@ -2712,13 +2730,19 @@ fn render_more_controls_popover(
 }
 
 pub(super) fn permission_mode_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Manual => t("agentSession", "modeManual"),
-        PermissionMode::AcceptEdits => t("agentSession", "modeAcceptEdits"),
-        PermissionMode::Plan => t("agentSession", "modePlan"),
-        PermissionMode::Auto => t("agentSession", "modeAuto"),
-        PermissionMode::FullAccess => t("agentSession", "modeFullAccess"),
-    }
+    permission_mode_label_in(mt_i18n::locale(), mode)
+}
+
+/// 指定语言的档名（权限下拉首字母跳转另认英文档名）。
+pub(super) fn permission_mode_label_in(locale: mt_i18n::Locale, mode: PermissionMode) -> &'static str {
+    let key = match mode {
+        PermissionMode::Manual => "modeManual",
+        PermissionMode::AcceptEdits => "modeAcceptEdits",
+        PermissionMode::Plan => "modePlan",
+        PermissionMode::Auto => "modeAuto",
+        PermissionMode::FullAccess => "modeFullAccess",
+    };
+    mt_i18n::t_in(locale, "agentSession", key)
 }
 
 /// 每档的说明按 agent 区分（orca `nativeChatPermissionModeDescription`）。Codex 的「代我审批」

@@ -38,7 +38,7 @@ use gpui_component::input::{
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
     AgentThreadState, FollowUpBehavior, ModelOption, STEER_CHORD_HOLD_MS, SteerPreview,
-    ComposerPlaceholder, ToolbarFit, composer_placeholder, model_search_matches,
+    ComposerPlaceholder, ToolbarFit, composer_placeholder, model_option_search_matches,
     running_send_behavior,
     BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
     ComposerTriggerKind, DraftInlineToken, InlinePillKind, KeyedRow,
@@ -1634,7 +1634,7 @@ impl AgentSessionView {
         state
             .available_models
             .iter()
-            .filter(|m| model_search_matches(&query, &m.label, &m.id))
+            .filter(|m| model_option_search_matches(&query, m))
             .cloned()
             .collect()
     }
@@ -1731,14 +1731,18 @@ impl AgentSessionView {
                 return;
             }
             key if key.chars().count() == 1 && !ks.modifiers.modified() => {
-                // 首字母跳转：从当前项之后找第一个以该字母开头的
-                let needle = key.to_lowercase();
-                let hit = (1..=len).map(|step| (cur + step) % len).find(|&i| {
-                    composer::permission_mode_label(modes[i])
-                        .to_lowercase()
-                        .starts_with(&needle)
-                });
-                match hit {
+                // 首字母跳转：界面语言的档名 + 英文档名都认（中文界面下按 A / F 也能跳，
+                // 见 `menu_typeahead_target`）
+                let names: Vec<Vec<&str>> = modes
+                    .iter()
+                    .map(|&m| {
+                        vec![
+                            composer::permission_mode_label(m),
+                            composer::permission_mode_label_in(mt_i18n::Locale::En, m),
+                        ]
+                    })
+                    .collect();
+                match mt_app_core::agent_session::menu_typeahead_target(&names, cur, key) {
                     Some(i) => self.mode_highlight = i,
                     None => return,
                 }
@@ -2031,6 +2035,8 @@ impl AgentSessionView {
         self.dismissed_trigger_key = None;
         self.draft_save_task = None;
         self.composer_notices.on_draft_cleared();
+        // 发出去了：旧的发送 / 命令错误一并清掉（orca 同上 `run_host_command`）
+        self.composer_notices.clear_kind(ComposerNoticeKind::CommandError);
         self.history_cursor.exit_on_edit();
         self.suppress_history_exit = true;
         self.composer_input.update(cx, |input, cx| {
@@ -3445,9 +3451,23 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 执行宿主斜杠命令（orca `structured-agent-session-composer.ts`）。成功返回 `true`；参数
-    /// 解析不了时在输入卡上方提示条里报错、草稿留着（返回 `false`）。
+    /// 执行宿主斜杠命令（orca `structured-agent-session-composer.ts`）。成功返回 `true`，并清掉
+    /// 提示条里旧的命令错误（orca 每次命令有了结果都 `onError(error)`，成功时为 null）；参数
+    /// 解析不了时在输入卡上方提示条里报错（同类替换）、草稿留着（返回 `false`）。
     pub(super) fn run_host_command(
+        &mut self,
+        command: HostSlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ok = self.execute_host_command(command, window, cx);
+        if ok && self.composer_notices.clear_kind(ComposerNoticeKind::CommandError) {
+            cx.notify();
+        }
+        ok
+    }
+
+    fn execute_host_command(
         &mut self,
         command: HostSlashCommand,
         window: &mut Window,
@@ -5006,7 +5026,13 @@ impl AgentSessionView {
             }
         };
         let gap = typo.sp(if compact { 2.0 } else { 3.0 });
-        let pad_y = typo.sp(if compact { 2.0 } else { 6.0 });
+        // 贴顶档不留上下内边距：面板矮到时间线只剩顶栏那 24px（dock 收掉时间线下限）时，
+        // 带着 8px 内边距的标题下半截会被时间线区裁掉（B4 E2E：170px 高时标题被截一半）
+        let pad_y = if cramped {
+            px(0.0)
+        } else {
+            typo.sp(if compact { 2.0 } else { 6.0 })
+        };
         div()
             .size_full()
             .min_h(px(0.0))
@@ -5541,6 +5567,7 @@ impl Render for AgentSessionView {
         };
         let timeline_area = div()
             .id((root_eid.clone(), "timeline"))
+            .debug_selector(|| "agent-timeline-area".into())
             .relative()
             .flex_1()
             .min_h(timeline_floor)
@@ -8065,6 +8092,14 @@ mod tests {
                 v.handle_composer_enter_action(false, false, window, cx);
                 assert!(v.model_popover_open);
                 assert_eq!(v.composer_input.read(cx).value(), "");
+                // 宿主命令成功：旧的命令错误随之清掉（orca 每次命令有结果都 onError(error|null)）
+                assert!(
+                    !v.composer_notices
+                        .ordered()
+                        .iter()
+                        .any(|n| n.kind == ComposerNoticeKind::CommandError),
+                    "成功的宿主命令清掉旧错误"
+                );
             });
         });
         assert_eq!(

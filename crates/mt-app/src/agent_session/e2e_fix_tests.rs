@@ -124,6 +124,104 @@ fn 悬停plan芯片与排队行不崩(cx: &mut gpui::TestAppContext) {
     }
 }
 
+/// 权限下拉的首字母跳转经真实按键分发：界面是中文时按 F / A 也能跳（另认英文档名）。
+#[gpui::test]
+fn 权限下拉首字母按英文档名跳转(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, _mgr, _id) = open_view(cx);
+    settle(vcx, &view, 900.0, 760.0);
+    vcx.update(|window, cx| view.update(cx, |v, cx| v.toggle_mode_popover(window, cx)));
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let modes = PermissionMode::modes_for(AgentDriverKind::ClaudeStream);
+    let at = |m: PermissionMode| modes.iter().position(|x| *x == m).unwrap();
+    let highlight = |vcx: &mut gpui::VisualTestContext| view.read_with(&*vcx, |v, _| v.mode_highlight);
+
+    vcx.simulate_keystrokes("f");
+    assert_eq!(highlight(vcx), at(PermissionMode::FullAccess), "F → 完全访问 / Full access");
+    // A：Ask / Accept / Approve 依次轮转（从当前项之后找起）
+    vcx.simulate_keystrokes("a");
+    assert_eq!(highlight(vcx), at(PermissionMode::Manual));
+    vcx.simulate_keystrokes("a");
+    assert_eq!(highlight(vcx), at(PermissionMode::AcceptEdits));
+}
+
+/// 窄面板：排队卡暂停时的「继续执行 / 清空队列」不被挤窄裁掉；「…」弹层不比面板宽。
+#[gpui::test]
+fn 窄面板排队卡头按钮完整且更多弹层不超宽(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, mgr, id) = open_view(cx);
+    // 有用量 → 上下文环在控件行上、窄了先收进「…」（弹层里带 236px 宽的上下文详情）
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::UsageUpdated {
+            input_tokens: Some(120_000),
+            output_tokens: Some(8_500),
+            cache_read_tokens: Some(65_000),
+            turn_cost_usd: None,
+            total_cost_usd: Some(0.245),
+            context_used_tokens: Some(185_000),
+            context_window_tokens: Some(200_000),
+        }],
+    );
+    start_turn(&mgr, &id, "第一问");
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.composer_input
+                .update(cx, |inp, cx| inp.set_value("排队的一条，文字写长一点好占满一行", window, cx));
+            v.submit_composer(false, window, cx);
+        });
+    });
+    // 回合失败 → 队列暂停（卡头出「继续执行」「清空队列」）
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::TurnCompleted {
+            outcome: mt_app_core::agent_session::TurnOutcome::Failed,
+            error: None,
+            cost_usd: None,
+            now_ms: 3000,
+        }],
+    );
+    assert!(mgr.snapshot(&id).unwrap().queue_paused);
+
+    settle(vcx, &view, 900.0, 760.0);
+    let wide_resume = vcx.debug_bounds("agent-queue-resume").expect("继续执行钮");
+    let wide_clear = vcx.debug_bounds("agent-queue-clear-all").expect("清空队列钮");
+
+    // 测试字体下约 200px 起状态文字就该让位（修复前状态文字不缩、按钮组被挤出右缘裁掉）
+    for w in [300.0_f32, 200.0, 180.0] {
+        settle(vcx, &view, w, 760.0);
+        let resume = vcx.debug_bounds("agent-queue-resume").expect("继续执行钮");
+        let clear = vcx.debug_bounds("agent-queue-clear-all").expect("清空队列钮");
+        assert!(
+            (resume.size.width - wide_resume.size.width).abs() < px(0.5)
+                && (clear.size.width - wide_clear.size.width).abs() < px(0.5),
+            "{w}px：按钮保持原宽（{resume:?} / {clear:?}）"
+        );
+        assert!(resume.right() <= px(w + 0.5), "{w}px：继续执行钮没出右边界 {resume:?}");
+        assert!(clear.left() >= px(-0.5), "{w}px：清空队列钮没出左边界 {clear:?}");
+    }
+
+    // 「…」弹层：窄到控件收进「…」时，弹层夹在面板里
+    let narrow = [240.0_f32, 200.0, 180.0, 160.0]
+        .into_iter()
+        .find(|&w| {
+            settle(vcx, &view, w, 760.0);
+            view.read_with(&*vcx, |v, _| !v.last_toolbar_fit.borrow().hidden.is_empty())
+        })
+        .expect("窄到一定程度有控件收进「…」");
+    assert!(narrow < 288.0, "这一档比弹层的 288px 还窄：{narrow}");
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.toggle_more_controls(cx));
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    let pop = vcx
+        .debug_bounds("agent-more-controls-popover")
+        .expect("「…」弹层画出来了");
+    assert!(pop.right() <= px(narrow + 0.5), "{narrow}px：「…」弹层不超出面板右缘：{pop:?}");
+    assert!(pop.left() >= px(-0.5), "{pop:?}");
+}
+
 /// 守门：`group_hover` 的样式闭包里不许切 display（`hidden()` / `flex()` / `block()` / `grid()` /
 /// `display(..)`）——组悬停在 prepaint 阶段读不到、paint 阶段才生效，切 display 会让刚显示出来的
 /// 子树没 prepaint 就被 paint，gpui-fast abort（B4 E2E P0）。显隐改用 `visible()` / `invisible()` /
@@ -326,4 +424,21 @@ fn 空输入按上下键经真实按键分发取回历史(cx: &mut gpui::TestApp
         view.read_with(&*vcx, |v, _| v.completion.is_none()),
         "取回的文本不弹补全"
     );
+}
+
+/// 面板只有 170px 高：dock 收掉时间线下限后时间线区只剩顶栏那 24px，空态标题要整行落在里面
+/// （B4 E2E：带着 8px 上内边距，标题下半截被时间线区裁掉）。
+#[gpui::test]
+fn 矮面板空态标题不被时间线区裁掉(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, _mgr, _id) = open_view(cx);
+    for h in [170.0_f32, 192.0, 260.0] {
+        settle(vcx, &view, 520.0, h);
+        settle(vcx, &view, 520.0, h);
+        let area = vcx.debug_bounds("agent-timeline-area").expect("时间线区");
+        let title = vcx.debug_bounds("agent-empty-title").expect("空态标题");
+        assert!(
+            title.top() >= area.top() - px(0.5) && title.bottom() <= area.bottom() + px(0.5),
+            "{h}px：标题整行在时间线区里（{title:?} / {area:?}）"
+        );
+    }
 }

@@ -68,6 +68,15 @@ impl ComposerNotices {
         before != self.items.len()
     }
 
+    /// 去掉某一类提示；返回是否有变化。发送 / 宿主命令成功时清 [`ComposerNoticeKind::CommandError`]：
+    /// orca 每次发送或宿主命令有了结果都 `onError(error)`，成功时 `error` 为 null，旧错误随之消失
+    /// （`NC/composer/submit/use-native-chat-structured-composer-send.ts` 的 `.then`）。
+    pub fn clear_kind(&mut self, kind: ComposerNoticeKind) -> bool {
+        let before = self.items.len();
+        self.items.retain(|n| n.kind != kind);
+        before != self.items.len()
+    }
+
     /// 草稿清空（发送或用户删光）时去掉跟着草稿走的提示；返回是否有变化。
     pub fn on_draft_cleared(&mut self) -> bool {
         let before = self.items.len();
@@ -245,6 +254,17 @@ mod tests {
         assert!(n.dismiss(err2));
         assert!(n.is_empty());
         assert!(!n.on_draft_cleared());
+    }
+
+    #[test]
+    fn clear_kind_only_drops_that_kind() {
+        let mut n = ComposerNotices::default();
+        n.push(ComposerNoticeKind::CommandError, "e".into(), None);
+        n.push(ComposerNoticeKind::Attachment, "a".into(), None);
+        assert!(n.clear_kind(ComposerNoticeKind::CommandError));
+        assert!(!n.clear_kind(ComposerNoticeKind::CommandError), "再清一次没变化");
+        let left: Vec<&str> = n.ordered().iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(left, ["a"]);
     }
 
     #[test]

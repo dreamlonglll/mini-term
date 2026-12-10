@@ -174,6 +174,8 @@ pub(super) fn render_context_popover(
             .id("agent-context-popover")
             .occlude()
             .w(px(236.0))
+            // 窄面板 / 收进「…」弹层时不超出所在的列
+            .max_w_full()
             .p(px(10.0))
             .rounded(px(10.0))
             .bg(tokens.card_bg)
