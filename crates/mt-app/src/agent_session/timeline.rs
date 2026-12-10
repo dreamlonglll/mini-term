@@ -752,7 +752,12 @@ pub(super) fn project_rows_with_options(
                                 id: id.clone(),
                                 level: *level,
                                 notice_kind: *notice_kind,
-                                text: text.clone(),
+                                // 重启收尾提示由 core 归约器落一句固定英文，界面按当前语言重写
+                                text: if *notice_kind == NoticeKind::InterruptedOnRestart {
+                                    t("agentSession", "noticeInterruptedOnRestart").to_string()
+                                } else {
+                                    text.clone()
+                                },
                                 details: details.clone(),
                                 action: *action,
                                 record: record.clone(),

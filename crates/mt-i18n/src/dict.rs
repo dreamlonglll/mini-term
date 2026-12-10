@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2708;
+pub const ZH_ENTRY_COUNT: usize = 2724;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2708;
+pub const EN_ENTRY_COUNT: usize = 2724;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -226,7 +226,21 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("noMatchingModels", "没有匹配的模型"),
     ("noMatchingSkill", "未找到可用技能，试试输入 / 浏览命令"),
     ("noModelsYet", "等待会话连接后获取模型列表"),
+    ("noticeCodexLoginFailed", "发起 Codex 登录失败：{err}"),
+    ("noticeCodexLoginStarted", "已发起 Codex 登录流程，请在浏览器中完成授权。"),
+    ("noticeCodexLoginUrl", "请在浏览器完成 Codex 登录：{url}"),
+    ("noticeConnectFailed", "连接失败：{err}"),
     ("noticeDetails", "详情"),
+    ("noticeForkContextDelivered", "{agent} 已收到分叉前的对话作为上下文。"),
+    ("noticeForkFallbackPortable", "{agent} 没能复制这段对话（{err}），已改为开启新的上下文：发第一条消息时会把分叉前的对话作为上下文一起交过去。"),
+    ("noticeInterruptedOnRestart", "上次运行在结束前被中断。"),
+    ("noticeReplyFailed", "回复审批失败：{err}"),
+    ("noticeRewindFallbackFresh", "无法从「回到此处」的截断点续接 {agent} 会话（{err}），已改为开启新的上下文：agent 不记得此前的对话。"),
+    ("noticeSendFailed", "发送失败：{err}"),
+    ("noticeSetEffortFailed", "切换推理强度失败：{err}"),
+    ("noticeSetModelFailed", "切换模型失败：{err}"),
+    ("noticeSetPermissionFailed", "切换权限模式失败：{err}"),
+    ("noticeStopTaskFailed", "停止后台任务失败：{err}"),
     ("openFile", "打开文件"),
     ("openInTerminal", "在终端打开"),
     ("partialDiff", "部分差异"),
@@ -343,6 +357,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("retrying", "{kind} · 正在重试"),
     ("retryingCount", "{kind} · 正在重试（{attempt}/{max}）"),
     ("rewindAvailableWhenIdle", "会话空闲时可用"),
+    ("rewindBlockedByRunning", "同工作区存在正在运行的会话「{title}」，为保护并发修改已拒绝文件回滚"),
     ("rewindChatAndFiles", "回退对话和文件"),
     ("rewindConfirmMessage", "将把工作区文件回滚到 Turn #{seq} 执行前的 Checkpoint 快照，确认继续？"),
     ("rewindConfirmOk", "确认回滚"),
@@ -536,6 +551,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("turnDiffHiddenToast", "以后不再显示回合改动汇总，可在 设置 → 外观 → AI 聊天界面 中恢复"),
     ("turnDiffHide", "隐藏"),
     ("turnDiffShowDiff", "显示 diff：{path}"),
+    ("turnDiffTitle", "第 {seq} 回合 Diff"),
     ("turnDone", "已完成"),
     ("turnFailed", "执行失败"),
     ("turnFailedAfter", "在 {duration} 后失败"),
@@ -772,7 +788,21 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("noMatchingModels", "No models match your search."),
     ("noMatchingSkill", "No skills found. Try / to browse commands."),
     ("noModelsYet", "Models load once the session connects"),
+    ("noticeCodexLoginFailed", "Couldn't start Codex sign-in: {err}"),
+    ("noticeCodexLoginStarted", "Codex sign-in started. Finish authorizing in your browser."),
+    ("noticeCodexLoginUrl", "Finish signing in to Codex in your browser: {url}"),
+    ("noticeConnectFailed", "Connection failed: {err}"),
     ("noticeDetails", "Details"),
+    ("noticeForkContextDelivered", "{agent} received the conversation before the fork as context."),
+    ("noticeForkFallbackPortable", "{agent} couldn't copy this conversation ({err}), so the fork starts a new context: the conversation before the fork is sent along with your first message."),
+    ("noticeInterruptedOnRestart", "Previous run was interrupted before finishing."),
+    ("noticeReplyFailed", "Couldn't send your response: {err}"),
+    ("noticeRewindFallbackFresh", "Couldn't continue the {agent} session from the rewind point ({err}), so it starts a new context: the agent no longer remembers the earlier conversation."),
+    ("noticeSendFailed", "Send failed: {err}"),
+    ("noticeSetEffortFailed", "Couldn't change the reasoning effort: {err}"),
+    ("noticeSetModelFailed", "Couldn't change the model: {err}"),
+    ("noticeSetPermissionFailed", "Couldn't change the permission mode: {err}"),
+    ("noticeStopTaskFailed", "Couldn't stop the background task: {err}"),
     ("openFile", "Open file"),
     ("openInTerminal", "Open in terminal"),
     ("partialDiff", "Partial diff"),
@@ -889,6 +919,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("retrying", "{kind} · retrying"),
     ("retryingCount", "{kind} · retrying ({attempt}/{max})"),
     ("rewindAvailableWhenIdle", "Available when chat is idle"),
+    ("rewindBlockedByRunning", "Session “{title}” is running in the same workspace, so file rollback was refused to protect its changes."),
     ("rewindChatAndFiles", "Rewind chat & files"),
     ("rewindConfirmMessage", "Restore workspace files to the checkpoint snapshot before Turn #{seq}?"),
     ("rewindConfirmOk", "Rewind"),
@@ -1082,6 +1113,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("turnDiffHiddenToast", "Mini-Term won't show turn diffs anymore. Turn them back on in Settings → Appearance → AI chat interface."),
     ("turnDiffHide", "Hide"),
     ("turnDiffShowDiff", "Show diff: {path}"),
+    ("turnDiffTitle", "Turn #{seq} Diff"),
     ("turnDone", "Done"),
     ("turnFailed", "Failed"),
     ("turnFailedAfter", "Failed after {duration}"),

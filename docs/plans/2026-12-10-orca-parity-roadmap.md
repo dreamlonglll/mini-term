@@ -135,3 +135,34 @@ Goal（R5#7 R1#45）、输入框实时 Markdown 与行键（R1#40 R1#41）、提
 - 验证：`cargo test -p mt-app-core -p mt-service` 与 `cargo test -p mt-app agent_session`；dev 实例在跑时不要 `cargo build -p mt-app`（用 `cargo check` / `cargo test`）。
 - 文案先进 `crates/mt-i18n/locales/*.ts`，再跑 `node crates/mt-i18n/tools/gen_from_ts.mjs`。
 - 每批结束重启 dev 给用户试，用户认可后一批一提交。
+
+## 4. 完成情况（12-11）
+
+以 `feat/gui-session-b8`（= B7 + 合入的 B4 修复 / B5 / B6，再加本批 B8）为准；各批细节见 `b2-progress.md`、`b4-progress.md`～`b7-progress.md`，B0 / B1 / B3 没有单独的进度文档（结论在各批提交说明与记忆页里）。「GPUI 限制」= gpui / gpui-component / gpui-base 0.10 没有对应接口；「驱动无数据」= CLI 协议里没有或驱动层还没接；「工作量」= 可做、排期给了别的项。
+
+### 逐批
+
+| 批 | 已完成 | 部分完成 | 未做（原因） |
+|---|---|---|---|
+| B0 功能缺陷 | 十项全修：排队编辑按 id + 编辑租约、只有进时间线的发送才滚到底、`Interrupted` 状态（落盘 `failed`+`endedAs`）、Claude 子代理按 `parent_tool_use_id` 分流、Codex / agy 拒绝理由作下一条消息、额度错误不挂 SignIn、agy 升级命令、粘贴文件进数据目录 `agent-session-pastes`、文字 + 位图都要、Effort 滑块可聚焦 | — | — |
+| B1 骨架与 token | 11 项：24px 透明顶栏、dock 分级收缩、贴底 4px / 回到最新 48px、外观菜单与设置页、字号阶梯与配色混比、空态 / 加载 / 错误态、聊天字号快捷键、打字转入、键盘滚动、pane 右键菜单 / 复制会话 ID / 复制上下文、交互卡顶替输入框；自写 `ChatScrollerState` 取代 `MessageScroller` | 对比度用 5 一格的步进器（orca 是 1 步长滑块）；dock 收缩逐帧升档，有 1–5 帧过渡（orca 同帧完成） | — |
+| B2 消息与正文 | 14 项：流式尾段 Markdown、每回合一个操作行、用户气泡 Markdown 与悬停 meta、回合状态条、活动行、推理块与时长、时间戳、折叠、引用回复、回到此处确认框、发送状态 / 失败行、通知行类型、压缩 / 清空分隔行、限流重试活动行 | 代码块头只能做右上浮条（gpui-base `code_block_actions` 定位写死，GPUI 限制）；通用事件行没有运行中 / 失败徽标（驱动无数据）；`ContextCleared` 未经真机核实 | — |
+| B3 工具与交互卡 | 审批卡两档与理由页脚、计划审批卡、提问卡全套、等待输入行与回执、运行摘要与动词规则、工具行与 exit 码、diff 行与回合汇总（`chatShowTurnDiffs`）、任务清单与 dock、子代理行内汇总、中断后继续、看过的图片、Claude `TaskCreate` / `TaskUpdate` 任务清单 | 提问卡标题 / 页脚钉住（orca 整卡滚，有意偏离） | 提问附件 R4#20、卡片高度动画、命令语法高亮（工作量） |
+| B4 输入框 | 发送 / 停止合一与 Ctrl 改形、Interrupt & send、控件行分级收缩、模型弹层与 effort 滑块、权限四档与 Plan 独立、补全菜单全套、宿主斜杠命令、提示条、隐藏字符、回复条、排队卡全套（原地编辑、拖动重排、跨重启保留）、行内 pill、长粘贴只给路径、附件筛选、拖放遮罩、IME、新会话首条消息、Codex `availableDecisions`；E2E 修复 11 项（含悬停即崩、Claude 跳过权限参数） | R1#32 / R2#26 ↑↓ 按逻辑行判（视觉行不公开，GPUI 限制）；R1#36 挡发原因只有缺图；R1#43 宿主命令只做 model / effort / plan / default（B5 / B7 又补了 fork / goal / side / btw）；R2#6 Add to chat 只在右键菜单（正文没有选区事件，GPUI 限制）；R2#9 / R2#11 / R2#16 / R2#21 / R2#28 排队卡与图片 chip 细节 | R1#11 Fast / serviceTier（驱动无数据）；R1#18 图片 chip 与编辑器 token 联动、R1#26 `@` 工作区索引、R2#17 粘贴等待态 / HEIC、R2#24 图片标注（工作量）；R1#24 技能目录刷新 / 失败重试、R1#44 选项写入回执与回滚、R2#12 / R2#13 单条排队失败重试（服务层无接口） |
+| B5 分叉 / 图片 / 历史 | Fork 全套（原生 + portable、checkpoint 复制、Forked from 分隔线、`/fork`）、历史分页加载条、PageUp 分帧、NEW 分隔线、重启还原激活页签、文件路径链接（行列号、目录、推理正文、Markdown 相对链接）、正文图片与网络图片闸卡、图片查看器画廊 / 复制 / 下载、Mermaid | R3#37 链接操作菜单、R3#22 缺图标签、R3#20 流式中图片（三项在 B6b 补，见下） | R5#30 历史窗口与回到实时（B6b 补）；R3#23 第二阶段批注（工作量，约 orca 4000 行）；R3#46 助手回复里的图片块（驱动无数据）；回到底部后裁剪历史（工作量） |
+| B6 导航 / 查找 / 子代理 / 后台任务 | 消息导航 rail（含全史大纲）、会话内逐字查找（键位跟随「在当前终端中查找」）、子代理全屏 sheet（Claude `stop_task`）、后台任务名册 | 查找只搜已载入且显示出来的行（整段历史查找在 B6b）；非 Markdown 行整行着色；sheet 不自动跟随（B6b 已修）；名册是简化卡，只有 Claude 能单独停（Codex / agy 驱动无数据） | — |
+| B7 编辑器与扩展渲染 | Markdown 行键、Goal 与 Goal 模式（Codex 宿主管 / Claude、agy 走自带 `/goal`）、Codex 异步提问卡、`/side` `/btw` 侧聊、提示建议（Claude / Codex）、数学公式（`latex-rust`） | 提示建议不分是否有人在看；侧聊是普通分屏格，没有 orca 的侧聊放置记忆；数学不认 `\(…\)` / `\[…\]`（工作量） | R1#40 输入框实时 Markdown（GPUI 限制：`AutoGrow` 输入框没有区间样式接口，方案写在 `b7-progress.md`） |
+| B8 收尾 | i18n 收口（`Turn #{seq} Diff`、重启收尾提示、服务层写死中文的时间线提示，+16 条 → 2703）；AGENTS.md「GUI AI 会话」一节与 crate 表；`docs/features*.md` 独立小节与 README 一行；设置页「宽度」「运行中按 Enter」分段按钮修挤；测试计数 59 目标 / 4901 例 | i18n 仍有未挪的文案（见下） | — |
+
+### E2E 记档表的去向
+
+- B0 E2E 十行：模型 pill / effort、排队持久化、编辑时 × 丢内容、矮面板与空态（B4）；零步骤回合状态条、Codex 鉴权卡重复（B2）；子代理重复卡（B3）；顶栏费用（B1 顶栏改版后不显示）；PageUp 跳屏（B5）—— 均已修。
+- B3 E2E 五行：`availableDecisions`（B4）、状态条金额（B2 之后状态条不显示费用）、重启激活页签（B5）、宽度按钮（B8）已修；回合汇总卡列项目外文件核对后与 orca 一致，不改。
+- 合并版 E2E：无语言代码块的按钮按整条消息悬停（gpui-base 代码块不挂 group，GPUI 限制，记档）；旧数据推理块无时长（与 orca 同口径，不处理）。
+
+### 进行中 / 遗留到以后
+
+- **B6b（`feat/gui-session-b6b`，未合入本分支）**：已提交 R5#30 只读历史窗口与回到实时 + 整段历史查找、R3#37 链接动作菜单、R3#22 / R3#20 缺图与流式图片、R1#9 旧模型折叠、R1#51 输入卡闪一次、R1#48 / R2#25 草稿未保存图标与重试、rail 点刻度落点与 sheet 贴底跟随。合入后以它的进度文档为准，并回头核对 `docs/features*.md` 的「已知限制」。
+- **i18n 剩余**（落盘数据或协议文本，挪进字典要么改 core 依赖、要么让旧库里的文字跟着语言变，留给以后）：`mt-app-core` 归约器落盘的 `{agent} 进程异常退出 (exit=N)` / `进程意外终止`、`N goal checks`、`Request for X cancelled` / `Plan review cancelled` / `Question cancelled`、`Rate limited · Retry …`（活动行实际走 `rate_limit_retry`，此句只是兜底）、默认标题 `{agent} 会话`；`mt-service` 的审批回执 `Allowed / Denied / Cancelled turn at …`（`timeline.rs` 靠前缀嗅探 Denied，改文案要连判定一起改）、Codex / Claude / agy 审批请求的原始 `title`（`请求执行命令` 等，卡片标题由 `approval_title` 另算，只在通知等处可见）、`transport.rs` 的「无法启动 {program}」。
+- **大件**：图片标注（R3#23 二阶段）、助手图片块（R3#46）、输入框实时 Markdown（R1#40，等上游给 `AutoGrow` 开 `InputHighlighter`）、Codex / agy 的单独停止子代理与后台任务、Fast / serviceTier 选项、技能目录按需刷新。
+- **记档不修**：弹层没有碰撞检测 / 翻转、按钮不可聚焦（模型 pill / 排队把手的键盘操作）、代码块悬停组——都等 GPUI 侧接口。
