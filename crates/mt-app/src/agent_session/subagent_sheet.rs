@@ -495,6 +495,15 @@ impl AgentSessionView {
                 })
                 .into_any_element(),
         });
+        // 还在跑、上一帧贴着底：新内容进来跟着滚到底；往上翻过就不抢（B6 遗留风险）
+        {
+            let scroll = &self.subagent_sheet.scroll;
+            let scrolled = -f32::from(scroll.offset().y);
+            let max = f32::from(scroll.max_offset().y);
+            if mt_app_core::agent_session::sheet_follows_tail(working, scrolled, max) {
+                scroll.scroll_to_bottom();
+            }
+        }
         let body = div()
             .id("subagent-sheet-body")
             .flex_1()

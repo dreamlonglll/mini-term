@@ -162,3 +162,107 @@ fn r1_51_add_to_chat_输入卡闪一次(cx: &mut TestAppContext) {
     let second = view.read_with(&*vcx, |v, _| v.composer_glow_at).unwrap();
     assert!(second >= first, "再触发从头来");
 }
+
+/// B6 遗留：子代理还在跑时 sheet 正文贴着底就跟着新内容滚到底；用户往上翻过就不抢滚动。
+#[gpui::test]
+fn b6_子代理sheet贴底跟随新内容_翻上去不抢(cx: &mut TestAppContext) {
+    use mt_app_core::agent_session::ComposerSubmission;
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+    cx.update(crate::toast::init);
+    cx.update(crate::menu::init);
+    let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+    cx.update(|cx| AppStore::set_global(store.clone(), cx));
+    let mgr = store.read_with(cx, |s, _| s.agent_manager());
+    let created = mgr.create_session(CreateSessionRequest {
+        project_id: "p1".into(),
+        driver: AgentDriverKind::ClaudeStream,
+        cwd: std::env::temp_dir(),
+        worktree_branch: None,
+        model: None,
+        effort: None,
+        permission_mode: PermissionMode::Manual,
+        warm_connect: false,
+        ephemeral: true,
+    });
+    let id = created.id.clone();
+    let paragraphs = |from: usize, n: usize| -> String {
+        (from..from + n).map(|i| format!("第 {i} 段子代理输出。\n\n")).collect()
+    };
+    let delta = |text: String| DriverEvent::SubagentContent {
+        parent_tool_use_id: "task-a".into(),
+        event: Box::new(DriverEvent::TextDelta {
+            item_id: "a-text".into(),
+            delta: text,
+        }),
+    };
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: "t-sub".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "派一个子代理".into(),
+                    attachments: vec![],
+                    steer: false,
+                    reply_to: None,
+                }),
+                now_ms: 1000,
+            },
+            DriverEvent::ToolStarted {
+                item_id: "task-a".into(),
+                name: "Task".into(),
+                summary: "Explore repo".into(),
+                input_json: r#"{"prompt":"look","description":"Explore repo"}"#.into(),
+                file_diff: None,
+                started_at_ms: Some(1000),
+                parent_tool_use_id: None,
+            },
+            delta(paragraphs(0, 60)),
+        ],
+    );
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        AgentSessionView::new(id.clone(), store.clone(), mgr.clone(), window, cx)
+    });
+    // Markdown 正文在后台解析：画一帧、等解析完、再画两帧（第二帧才用上新的最大可滚距离）
+    let draw = |vcx: &mut gpui::VisualTestContext| {
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                view.update(cx, |_, cx| cx.notify());
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+    };
+    // (已往下滚的距离, 最大可滚距离)
+    let pos = |vcx: &mut gpui::VisualTestContext| {
+        view.read_with(&*vcx, |v, _| {
+            let s = &v.subagent_sheet.scroll;
+            (-f32::from(s.offset().y), f32::from(s.max_offset().y))
+        })
+    };
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.open_subagent_sheet("task-a", window, cx));
+    });
+    draw(vcx);
+    let (scrolled, max) = pos(vcx);
+    assert!(max > 0.0, "内容要超过一屏：{max}");
+    assert!((max - scrolled).abs() < 1.0, "打开在底部：{scrolled}/{max}");
+
+    // 贴着底：新内容进来跟着滚到底
+    mgr.apply_driver_events_batch(&id, vec![delta(paragraphs(60, 30))]);
+    draw(vcx);
+    let (scrolled2, max2) = pos(vcx);
+    assert!(max2 > max, "内容变长：{max} → {max2}");
+    assert!((max2 - scrolled2).abs() < 1.0, "跟到新底：{scrolled2}/{max2}");
+
+    // 往上翻：不抢
+    view.read_with(&*vcx, |v, _| {
+        v.subagent_sheet.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-40.)))
+    });
+    mgr.apply_driver_events_batch(&id, vec![delta(paragraphs(90, 30))]);
+    draw(vcx);
+    let (scrolled3, max3) = pos(vcx);
+    assert!(max3 > max2);
+    assert!((scrolled3 - 40.0).abs() < 1.0, "翻上去后停在原处：{scrolled3}/{max3}");
+}

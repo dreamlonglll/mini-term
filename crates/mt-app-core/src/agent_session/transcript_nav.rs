@@ -454,9 +454,28 @@ pub fn rail_list_highlight(
     )
 }
 
+/// 子代理 sheet 正文跟不跟着新内容滚到底（B6 遗留「sheet 正文不自动跟随」）：子代理还在跑、且上一帧
+/// 贴着底（离底不超过 [`SHEET_FOLLOW_SLACK_PX`]）才跟；用户往上翻过就不抢滚动。`scrolled_px` 是已经往下
+/// 滚了多少，`max_scroll_px` 是上一帧量到的最大可滚距离。
+pub fn sheet_follows_tail(working: bool, scrolled_px: f32, max_scroll_px: f32) -> bool {
+    working && max_scroll_px - scrolled_px <= SHEET_FOLLOW_SLACK_PX
+}
+
+/// 判定「贴着底」的容差。
+pub const SHEET_FOLLOW_SLACK_PX: f32 = 8.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sheet_跑着且贴底才跟随() {
+        assert!(sheet_follows_tail(true, 400.0, 400.0));
+        assert!(sheet_follows_tail(true, 395.0, 400.0));
+        assert!(sheet_follows_tail(true, 0.0, 0.0), "内容不满一屏");
+        assert!(!sheet_follows_tail(true, 100.0, 400.0), "往上翻过：不抢滚动");
+        assert!(!sheet_follows_tail(false, 400.0, 400.0), "结束了：不跟");
+    }
 
     #[test]
     fn 折叠大小写不敏感且映射回原文区间() {
