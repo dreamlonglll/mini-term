@@ -35,6 +35,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
 
 mod goal;
+mod prompt_suggestion;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -52,6 +53,8 @@ struct CodexProcess {
     tool_started_at: Mutex<HashMap<String, i64>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    /// 这个进程不认识 `thread/sample`（Codex 0.164 之前）：不再问它要提示建议。
+    sample_unsupported: AtomicBool,
 }
 
 impl CodexProcess {
@@ -84,6 +87,7 @@ impl CodexProcess {
             tool_started_at: Mutex::new(HashMap::new()),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
+            sample_unsupported: AtomicBool::new(false),
         });
 
         // 后台 stdout 读取与分发任务
@@ -192,6 +196,15 @@ impl CodexProcess {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_with_timeout(method, params, RPC_TIMEOUT).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending_rpc.lock().insert(id, tx);
@@ -206,12 +219,12 @@ impl CodexProcess {
             return Err(err);
         }
 
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("codex RPC {method} 通道已关闭")),
             Err(_) => {
                 self.pending_rpc.lock().remove(&id);
-                Err(anyhow!("codex RPC {method} 超时 ({}s)", RPC_TIMEOUT.as_secs()))
+                Err(anyhow!("codex RPC {method} 超时 ({}s)", timeout.as_secs()))
             }
         }
     }

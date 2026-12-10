@@ -309,6 +309,10 @@ pub(super) fn render_composer(
     };
 
     let attachments_bar = render_attachments_bar(view, tokens, typo, cx);
+    // 提示建议（R1#42）显示着：编辑区右上角给一个 Tab 键帽
+    let suggestion_badge = view
+        .visible_prompt_suggestion(state, cx)
+        .map(|_| super::prompt_suggestion::render_prompt_suggestion_badge(tokens, typo, cx));
 
     // Textarea 挂载原子 InlineToken 渲染与点击回调
     let view_weak_click = cx.entity().downgrade();
@@ -426,6 +430,11 @@ pub(super) fn render_composer(
             composer_nav_action(this, ComposerNavKey::Down, window, cx);
         }))
         .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+            // 空输入框里显示着提示建议（R1#42）：Tab 接受它
+            if composer_accept_suggestion(this, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             composer_nav_action(this, ComposerNavKey::Tab, window, cx);
         }))
         // Markdown 行键（R1#41）：Shift+Enter 续写列表 / 代码块换行，Shift+Tab 反缩进，
@@ -444,7 +453,9 @@ pub(super) fn render_composer(
             }
         }))
         .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
-            if composer_markdown_action(this, MarkdownKey::ArrowRight, false, window, cx) {
+            if composer_accept_suggestion(this, window, cx)
+                || composer_markdown_action(this, MarkdownKey::ArrowRight, false, window, cx)
+            {
                 cx.stop_propagation();
             }
         }))
@@ -479,7 +490,11 @@ pub(super) fn render_composer(
                 // 编辑区最小 48px（`min-h-12`），点到单行下面的空白也聚焦输入框
                 .child(
                     div()
+                        .relative()
                         .px(px(8.0))
+                        .when(suggestion_badge.is_some(), |el| {
+                            el.pr(px(8.0 + super::prompt_suggestion::SUGGESTION_BADGE_RESERVE_PX))
+                        })
                         .py(px(4.0))
                         .min_h(px(48.0))
                         .text_color(tokens.text_strong)
@@ -490,7 +505,8 @@ pub(super) fn render_composer(
                                 this.focus_composer(window, cx);
                             }),
                         )
-                        .child(textarea_el),
+                        .child(textarea_el)
+                        .children(suggestion_badge),
                 )
                 .child(toolbar),
                 ),
@@ -748,6 +764,27 @@ fn composer_nav_action(
     if this.handle_composer_nav_key(key, true, window, cx) {
         cx.stop_propagation();
     }
+}
+
+/// 输入卡捕获阶段截下的 Tab / →：主输入框有焦点、空着且显示着提示建议时接受建议（R1#42）。
+fn composer_accept_suggestion(
+    this: &mut AgentSessionView,
+    window: &mut Window,
+    cx: &mut Context<AgentSessionView>,
+) -> bool {
+    if !this
+        .composer_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window)
+    {
+        return false;
+    }
+    if this.try_accept_prompt_suggestion(window, cx) {
+        this.cancel_steer_chord(cx);
+        return true;
+    }
+    false
 }
 
 /// 输入卡捕获阶段截下的 Markdown 行键动作：只认主输入框有焦点（排队编辑框、弹层搜索框也在这棵

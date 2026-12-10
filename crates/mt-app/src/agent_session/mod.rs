@@ -95,6 +95,7 @@ mod interaction;
 mod markdown_keys;
 mod message_rows;
 mod new_dialog;
+mod prompt_suggestion;
 mod scroller;
 mod side_chat;
 mod theme;
@@ -5573,8 +5574,11 @@ impl Render for AgentSessionView {
 
         // 占位文案（orca `nativeChatComposerPlaceholder`）：运行中不变；停止中发出的消息排进
         // 队列，写「停止后排队」（排队消息的原地编辑框自带「Edit message」）。Goal 模式等
-        // 另有说法的先说（`placeholder_override`）
-        let desired_placeholder: String = match self.placeholder_override(&state) {
+        // 另有说法的先说（`placeholder_override`），其次是 agent 猜的下一句（R1#42）
+        let desired_placeholder: String = match self
+            .placeholder_override(&state)
+            .or_else(|| self.visible_prompt_suggestion(&state, cx))
+        {
             Some(text) => text,
             None => match composer_placeholder(state.status) {
                 ComposerPlaceholder::QueueAfterStop => {

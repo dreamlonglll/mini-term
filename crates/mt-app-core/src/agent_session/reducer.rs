@@ -422,6 +422,8 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             if user_submission.is_some() {
                 state.async_questions.clear();
             }
+            // 新回合开始：上一回合猜的下一句作废（orca `ClaudeOpenTurn.open` / Codex `turn/started`）
+            state.prompt_suggestion = None;
             let is_optimistic = turn_id.starts_with("optimistic-");
             let was_cold = matches!(
                 state.status,
@@ -1137,6 +1139,20 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 effects.structural_changed = true;
                 effects.content_changed = true;
                 effects.persist_delta.thread_meta = true;
+            }
+        }
+        DriverEvent::PromptSuggestion(suggestion) => {
+            // 回合进行中到的（或发出消息之后才到的）已经过时
+            if super::prompt_suggestion::suggestion_session_idle(state)
+                && state.prompt_suggestion.as_ref() != Some(&suggestion)
+            {
+                state.prompt_suggestion = Some(suggestion);
+                effects.content_changed = true;
+            }
+        }
+        DriverEvent::PromptSuggestionCleared => {
+            if state.prompt_suggestion.take().is_some() {
+                effects.content_changed = true;
             }
         }
         DriverEvent::StopHookFeedback { text } => {
@@ -3540,6 +3556,32 @@ mod tests {
         reduce_event(&mut st, ask("m3"));
         let fx = reduce_event(&mut st, DriverEvent::AsyncQuestionsDismissed);
         assert!(st.async_questions.is_empty() && fx.persist_delta.thread_meta, "跳过收起并落盘");
+    }
+
+    /// R1#42：回合结束后到的建议记下（不落库），回合进行中到的不算，新回合 / 关设置时作废。
+    #[test]
+    fn 提示建议_只收闲着时到的_新回合作废() {
+        use crate::agent_session::PromptSuggestion;
+        let guess = |text: &str| {
+            DriverEvent::PromptSuggestion(PromptSuggestion {
+                id: format!("u-{text}"),
+                text: text.into(),
+            })
+        };
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        reduce_event(&mut st, started("做", 1_000));
+        reduce_event(&mut st, guess("太早"));
+        assert!(st.prompt_suggestion.is_none(), "回合进行中到的不算");
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 2_000));
+        let fx = reduce_event(&mut st, guess("跑一下测试"));
+        assert_eq!(st.prompt_suggestion.as_ref().unwrap().text, "跑一下测试");
+        assert!(fx.content_changed && !fx.persist_delta.thread_meta, "不落库");
+        reduce_event(&mut st, started("别的", 3_000));
+        assert!(st.prompt_suggestion.is_none(), "新回合作废");
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 4_000));
+        reduce_event(&mut st, guess("提交"));
+        let fx = reduce_event(&mut st, DriverEvent::PromptSuggestionCleared);
+        assert!(st.prompt_suggestion.is_none() && fx.content_changed);
     }
 
     #[test]

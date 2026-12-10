@@ -25,7 +25,8 @@ use mt_app_core::agent_session::{
     NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
     SkillOption, SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome,
     WebSearchResult, build_unified_file_patch, compaction_details_json, format_effort_label,
-    parse_claude_goal_report, plan_claude_skill_dispatch, retry_fallback_message,
+    parse_claude_goal_report, parse_claude_prompt_suggestion, plan_claude_skill_dispatch,
+    retry_fallback_message,
     retry_is_server_busy,
 };
 use parking_lot::Mutex;
@@ -53,6 +54,8 @@ pub struct ClaudeSessionProcess {
     /// 以完全访问启动（带了 `--dangerously-skip-permissions`）：只有这样的进程中途才切得进
     /// `bypassPermissions`，别的进程 Claude 回「session was not launched with --dangerously-skip-permissions」。
     launched_full_access: bool,
+    /// initialize 时开了提示建议（R1#42）：只有这样的进程才需要、也才认 `set_prompt_suggestions_paused`。
+    prompt_suggestions: bool,
 }
 
 /// 权限相关的启动参数，口径照 orca `claudeStructuredPermissionOptions`
@@ -78,6 +81,17 @@ pub(crate) fn claude_permission_ladder(
         vec![PermissionMode::Manual, PermissionMode::Auto]
     } else {
         vec![requested]
+    }
+}
+
+/// initialize 握手请求。开了提示建议时带 `promptSuggestions: true`（R1#42，SDK 的同名选项）：
+/// 不认识这个字段的旧 CLI 照常握手、只是不出建议，比 `--prompt-suggestions` 启动参数稳妥
+/// （旧 CLI 遇到不认识的参数直接退出）。
+pub(crate) fn claude_initialize_request(prompt_suggestions: bool) -> Value {
+    if prompt_suggestions {
+        json!({ "subtype": "initialize", "promptSuggestions": true })
+    } else {
+        json!({ "subtype": "initialize" })
     }
 }
 
@@ -113,6 +127,7 @@ impl ClaudeSessionProcess {
         model: Option<&str>,
         effort: Option<&str>,
         permission_mode: PermissionMode,
+        prompt_suggestions: bool,
         tx: mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<ClaudeInitResult> {
         let mut args = vec![
@@ -160,6 +175,7 @@ impl ClaudeSessionProcess {
             alive: Arc::clone(&alive),
             interrupt_requested: AtomicBool::new(false),
             launched_full_access: permission_mode == PermissionMode::FullAccess,
+            prompt_suggestions,
         });
 
         // 后台 stdout 读取循环
@@ -222,7 +238,7 @@ impl ClaudeSessionProcess {
 
         // 发起 control_request initialize 握手
         let init_val = proc_arc
-            .send_control(json!({ "subtype": "initialize" }))
+            .send_control(claude_initialize_request(prompt_suggestions))
             .await
             .context("claude stream-json initialize 失败")?;
 
@@ -304,6 +320,23 @@ impl ClaudeSessionProcess {
             }
         }))
         .await
+    }
+
+    /// 运行中暂停 / 恢复提示建议（`set_prompt_suggestions_paused`）。启动时没开建议的进程不用管；
+    /// 不认识这个请求的旧 CLI 回错，忽略。
+    pub async fn set_prompt_suggestions_paused(&self, paused: bool) {
+        if !self.prompt_suggestions {
+            return;
+        }
+        if let Err(err) = self
+            .send_control(json!({
+                "subtype": "set_prompt_suggestions_paused",
+                "paused": paused,
+            }))
+            .await
+        {
+            tracing::debug!(target: "mt_service::claude", error = %err, "暂停 / 恢复提示建议未成");
+        }
     }
 
     /// 这个进程是不是以完全访问启动的（只有这样才切得进 `bypassPermissions`）。
@@ -519,6 +552,12 @@ impl ClaudeSessionProcess {
                     );
                     let interaction = build_claude_interaction(&req_id, &tool_name, req, &input);
                     let _ = tx.send(DriverEvent::InteractionRequested(interaction));
+                }
+            }
+            // 回合结束（`result` 之后）猜的下一句：不进回合 / 上下文 / 活动逻辑
+            "prompt_suggestion" => {
+                if let Some(suggestion) = parse_claude_prompt_suggestion(&msg) {
+                    let _ = tx.send(DriverEvent::PromptSuggestion(suggestion));
                 }
             }
             "system" => {
@@ -2598,6 +2637,16 @@ fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R1#42：开了提示建议才在 initialize 里带 `promptSuggestions`，启动参数不变。
+    #[test]
+    fn initialize_请求按设置带提示建议() {
+        assert_eq!(
+            claude_initialize_request(true),
+            json!({ "subtype": "initialize", "promptSuggestions": true })
+        );
+        assert_eq!(claude_initialize_request(false), json!({ "subtype": "initialize" }));
+    }
 
     /// R5#7：`/goal` 的合成回复认成目标报告；模型的正常回复、子代理的、别的合成消息都不算。
     #[test]

@@ -301,6 +301,7 @@ impl SettingsView {
             )
         };
         let show_turn_diffs = self.store.read(cx).chat_show_turn_diffs();
+        let prompt_suggestions = self.store.read(cx).chat_prompt_suggestions();
 
         let mut width_group = choice_group();
         for (value, label_key) in [
@@ -525,6 +526,19 @@ impl SettingsView {
                 |this, next, _window, cx| {
                     this.store
                         .update(cx, |store, cx| store.set_chat_show_turn_diffs(next, cx));
+                },
+                cx,
+            ))
+            // 提示建议（R1#42）：行为开关，重置外观不动它
+            .child(toggle_row(
+                "chat-prompt-suggestions",
+                "appearance.chatPromptSuggestions",
+                "appearance.chatPromptSuggestionsDesc",
+                prompt_suggestions,
+                false,
+                |this, next, _window, cx| {
+                    this.store
+                        .update(cx, |store, cx| store.set_chat_prompt_suggestions(next, cx));
                 },
                 cx,
             ))

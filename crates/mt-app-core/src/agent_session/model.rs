@@ -1483,6 +1483,9 @@ pub struct AgentThreadState {
     /// 还等着用户答的异步提问（R4#22，见 `async_questions`；落 `extras_json.asyncQuestions`）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub async_questions: Vec<super::async_questions::AsyncQuestionSet>,
+    /// agent 猜的下一句（R1#42，见 `prompt_suggestion`）：只活在内存里，不落库。
+    #[serde(skip)]
+    pub prompt_suggestion: Option<super::prompt_suggestion::PromptSuggestion>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1535,6 +1538,7 @@ impl AgentThreadState {
             forked_from: None,
             thread_goal: None,
             async_questions: Vec::new(),
+            prompt_suggestion: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -1818,6 +1822,10 @@ pub enum DriverEvent {
     },
     /// 用户在卡片上点了「跳过」（或已作答）：收起全部异步提问。
     AsyncQuestionsDismissed,
+    /// agent 猜的下一句（Claude `prompt_suggestion` / Codex `thread/sample`）。回合进行中到的不算。
+    PromptSuggestion(super::prompt_suggestion::PromptSuggestion),
+    /// 作废当前建议（关了「提示建议」设置）。
+    PromptSuggestionCleared,
     TurnCompleted {
         outcome: TurnOutcome,
         error: Option<AgentErrorInfo>,

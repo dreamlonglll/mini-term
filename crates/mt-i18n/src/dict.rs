@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2645;
+pub const ZH_ENTRY_COUNT: usize = 2648;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2645;
+pub const EN_ENTRY_COUNT: usize = 2648;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -266,6 +266,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("promptRunCommand", "运行命令？"),
     ("promptStepOf", "{index} / {total}"),
     ("promptStop", "停止"),
+    ("promptSuggestionAccept", "使用建议（Tab）"),
     ("questionOf", "第 {current} / {total} 题"),
     ("questionRecommended", "推荐"),
     ("queue", "排队"),
@@ -751,6 +752,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("promptRunCommand", "Run a command?"),
     ("promptStepOf", "{index} of {total}"),
     ("promptStop", "Stop"),
+    ("promptSuggestionAccept", "Accept suggestion (Tab)"),
     ("questionOf", "{current} of {total}"),
     ("questionRecommended", "Recommended"),
     ("queue", "Queue"),
@@ -4108,6 +4110,8 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("appearance.chatLineHeightDesc", "消息段落和列表的行间距。"),
     ("appearance.chatMarkNewMessages", "返回聊天时标记新消息"),
     ("appearance.chatMarkNewMessagesDesc", "返回聊天时，在你离开期间收到的内容上方显示“新消息”分隔线；如果你之前在看最新消息，会滚动到该处"),
+    ("appearance.chatPromptSuggestions", "提示建议"),
+    ("appearance.chatPromptSuggestionsDesc", "回合结束后请 agent 猜你下一句要说什么，显示在空输入框里，按 Tab 填入（每条建议是一次额外的模型请求）"),
     ("appearance.chatResetAppearance", "重置聊天外观"),
     ("appearance.chatResetDesc", "恢复上述默认设置"),
     ("appearance.chatRunningEnter", "运行中按 Enter"),
@@ -4530,6 +4534,8 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("appearance.chatLineHeightDesc", "Line spacing for message paragraphs and lists."),
     ("appearance.chatMarkNewMessages", "Mark new messages when returning to a chat"),
     ("appearance.chatMarkNewMessagesDesc", "Coming back to a chat draws a New line above what arrived while you were away, and scrolls to it if you were reading the latest."),
+    ("appearance.chatPromptSuggestions", "Prompt suggestions"),
+    ("appearance.chatPromptSuggestionsDesc", "After a turn, ask the agent to guess your next message and show it in the empty composer; press Tab to use it (each suggestion is an extra model request)"),
     ("appearance.chatResetAppearance", "Reset chat appearance"),
     ("appearance.chatResetDesc", "Restore the defaults above."),
     ("appearance.chatRunningEnter", "Enter while running"),

@@ -33,6 +33,7 @@ use super::store::{AgentPersistWriter, AgentSessionDb, ThreadWritePatch, TurnsPa
 
 mod async_questions;
 mod goal;
+mod prompt_suggestions;
 
 /// 按用户消息「回到此处（Rewind）」的返回结果，供 UI 回填主输入框并展示提示。
 #[derive(Clone, Debug, Default)]
@@ -207,6 +208,8 @@ pub struct AgentSessionManager {
     /// 本实例的 checkpoint 引用命名空间（由数据目录派生）：同一仓库被装机版与 dev 隔离实例
     /// 同时使用时，孤儿清扫只碰自己的引用。
     checkpoint_ns: CheckpointNamespace,
+    /// 设置 →「提示建议」（R1#42，缺省开；宿主启动后按配置推进来）。
+    prompt_suggestions: AtomicBool,
 }
 
 impl AgentSessionManager {
@@ -252,6 +255,7 @@ impl AgentSessionManager {
             events_rx: parking_lot::Mutex::new(Some(events_rx)),
             runtime,
             checkpoint_ns,
+            prompt_suggestions: AtomicBool::new(true),
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -2443,6 +2447,7 @@ impl AgentSessionManager {
                     model,
                     effort,
                     mode,
+                    self.prompt_suggestions_enabled(),
                     drv_tx,
                 )
                 .await
@@ -2625,6 +2630,8 @@ impl AgentSessionManager {
 
         if let Some(queued) = next_queued {
             self.send_submission(id, queued);
+        } else if is_turn_completed {
+            self.sample_prompt_suggestion_after_turn(id);
         }
     }
 

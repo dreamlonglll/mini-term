@@ -538,3 +538,113 @@ fn codex_光秃秃的_goal_进模式_横幅给暂停与恢复(cx: &mut gpui::Tes
     settle(vcx, &view);
     assert!(!drawn(vcx, "agent-goal-banner"), "完成的目标不出横幅");
 }
+
+/// 一个已经结束的回合（会话闲着）。
+fn finish_turn(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId, text: &str) {
+    mgr.apply_driver_events_batch(
+        id,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: format!("t-{text}"),
+                user_submission: Some(ComposerSubmission {
+                    text: text.into(),
+                    ..ComposerSubmission::default()
+                }),
+                now_ms: 1_000,
+            },
+            DriverEvent::TextDelta {
+                item_id: format!("a-{text}"),
+                delta: "好了".into(),
+            },
+            DriverEvent::TurnCompleted {
+                outcome: mt_app_core::agent_session::TurnOutcome::Completed,
+                error: None,
+                cost_usd: None,
+                now_ms: 2_000,
+            },
+        ],
+    );
+}
+
+fn suggest(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId, text: &str) {
+    mgr.apply_driver_events_batch(
+        id,
+        vec![DriverEvent::PromptSuggestion(
+            mt_app_core::agent_session::PromptSuggestion {
+                id: format!("u-{text}"),
+                text: text.into(),
+            },
+        )],
+    );
+}
+
+fn placeholder(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> String {
+    view.read_with(&*vcx, |v, _| v.last_placeholder_text.clone())
+}
+
+/// R1#42：回合结束后 agent 猜的下一句显示成空输入框的占位，右上角有 Tab 键帽；Tab / → / 点键帽
+/// 把它填进草稿（不发送）；有草稿、新回合开始、关掉设置时都不显示。
+#[gpui::test]
+fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
+    finish_turn(&mgr, &id, "第一问");
+    suggest(&mgr, &id, "跑一下全部测试");
+    settle(vcx, &view);
+    set_composer(vcx, &view, "");
+    settle(vcx, &view);
+    assert_eq!(placeholder(vcx, &view), "跑一下全部测试");
+    assert!(drawn(vcx, "agent-prompt-suggestion-accept"), "Tab 键帽");
+    let turns = mgr.snapshot(&id).unwrap().turns.len();
+
+    // Tab 接受：填进草稿、不发送
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    assert_eq!(composer_text(vcx, &view), "跑一下全部测试");
+    assert_eq!(mgr.snapshot(&id).unwrap().turns.len(), turns, "不发送");
+    assert!(queued_texts(&mgr, &id).is_empty());
+    settle(vcx, &view);
+    assert!(!drawn(vcx, "agent-prompt-suggestion-accept"), "有草稿就不显示");
+    // 有草稿时 Tab 照常（不再填一遍）
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    assert!(composer_text(vcx, &view).starts_with("跑一下全部测试"));
+    assert_eq!(composer_text(vcx, &view).matches("跑一下").count(), 1);
+
+    // → 也接受
+    set_composer(vcx, &view, "");
+    settle(vcx, &view);
+    vcx.simulate_keystrokes("right");
+    vcx.run_until_parked();
+    assert_eq!(composer_text(vcx, &view), "跑一下全部测试");
+
+    // 点键帽
+    set_composer(vcx, &view, "");
+    settle(vcx, &view);
+    click(vcx, &view, "agent-prompt-suggestion-accept");
+    assert_eq!(composer_text(vcx, &view), "跑一下全部测试");
+
+    // 关掉设置：不显示，Tab 不填
+    set_composer(vcx, &view, "");
+    vcx.update(|_, cx| {
+        AppStore::global(cx).update(cx, |s, cx| s.set_chat_prompt_suggestions(false, cx));
+    });
+    settle(vcx, &view);
+    assert_ne!(placeholder(vcx, &view), "跑一下全部测试");
+    assert!(!drawn(vcx, "agent-prompt-suggestion-accept"));
+    assert!(mgr.snapshot(&id).unwrap().prompt_suggestion.is_none(), "关设置作废建议");
+    vcx.update(|_, cx| {
+        AppStore::global(cx).update(cx, |s, cx| s.set_chat_prompt_suggestions(true, cx));
+    });
+
+    // 新回合开始：作废
+    suggest(&mgr, &id, "提交");
+    settle(vcx, &view);
+    assert_eq!(placeholder(vcx, &view), "提交");
+    start_turn(&mgr, &id, "第二问");
+    settle(vcx, &view);
+    assert_ne!(placeholder(vcx, &view), "提交");
+    assert!(!drawn(vcx, "agent-prompt-suggestion-accept"));
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    assert_ne!(composer_text(vcx, &view), "提交");
+}

@@ -19,6 +19,7 @@ pub mod message_links;
 pub mod model;
 pub mod new_rows;
 pub mod presentation;
+pub mod prompt_suggestion;
 mod prompts;
 pub mod queue;
 pub mod reducer;
@@ -46,6 +47,7 @@ pub use message_links::*;
 pub use model::*;
 pub use new_rows::*;
 pub use presentation::*;
+pub use prompt_suggestion::*;
 pub use prompts::*;
 pub use queue::{QueuedEditOutcome, SendAllBlock};
 pub use reducer::{

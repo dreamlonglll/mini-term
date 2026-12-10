@@ -343,6 +343,7 @@ impl AppStore {
             let data_dir = crate::app_data_dir();
             AgentSessionManager::open(&data_dir, DriverBinaryConfig::default())
         };
+        agent_manager.set_prompt_suggestions(config.resolved_chat_prompt_suggestions());
 
         let mut agent_event_rx = agent_manager.take_event_receiver();
         let agent_event_pump = cx.spawn(async move |this, cx| {

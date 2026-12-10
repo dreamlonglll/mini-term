@@ -245,6 +245,23 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::Appearance));
     }
 
+    /// 回合结束后显示 agent 猜的下一句（R1#42，orca `nativeChatPromptSuggestions`，缺省开）。
+    pub fn chat_prompt_suggestions(&self) -> bool {
+        self.config.resolved_chat_prompt_suggestions()
+    }
+
+    /// 改「提示建议」：落盘，并即时推给会话管理器（已启动的 Claude 进程暂停 / 恢复生成，关掉时
+    /// 作废各会话手上的建议）。
+    pub fn set_chat_prompt_suggestions(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.chat_prompt_suggestions() == on && self.config.chat_prompt_suggestions.is_some() {
+            return;
+        }
+        self.config.chat_prompt_suggestions = Some(on);
+        self.agent_manager.set_prompt_suggestions(on);
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
     // === 会话记录扫描范围 ===
 
     /// 当前配置下的扫描范围(停用名单见 `AppConfig::session_scan_disabled`)。
