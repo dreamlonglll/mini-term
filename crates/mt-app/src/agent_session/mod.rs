@@ -310,6 +310,9 @@ pub struct AgentSessionView {
     pub(super) context_popover_open: bool,
     context_hover_task: Option<Task<()>>,
     history_cursor: ComposerHistoryCursor,
+    /// ↑↓ 取回写进输入框的那段文字：输入框的 Change 事件是异步送达的，靠它认出「这是取回、不是
+    /// 用户编辑」——不退出浏览、也不弹补全菜单（orca recalledFromHistory）。
+    history_recalled_text: Option<String>,
     suppress_history_exit: bool,
     last_stop_click_at: Option<Instant>,
     draft_save_task: Option<Task<()>>,
@@ -459,12 +462,20 @@ impl AgentSessionView {
             cx.subscribe_in(&composer_input, window, |this, _, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
-                        if !this.suppress_history_exit {
+                        let recalled = this.history_recalled_text.as_deref()
+                            == Some(this.composer_input.read(cx).value().as_ref());
+                        if !recalled && !this.suppress_history_exit {
                             this.history_cursor.exit_on_edit();
+                            this.history_recalled_text = None;
                         }
                         // §5.1：用户一旦开始输入即消除 NEW 分隔线
                         this.dismiss_new_divider(cx);
-                        this.refresh_completion(window, cx);
+                        // 取回的文本在用户改动前不弹补全菜单
+                        if recalled {
+                            this.completion = None;
+                        } else {
+                            this.refresh_completion(window, cx);
+                        }
                         this.schedule_draft_save(cx);
                         // 草稿删光：跟着草稿走的提示（隐藏字符）一起消失
                         if this.attachments.is_empty()
@@ -582,6 +593,7 @@ impl AgentSessionView {
             context_popover_open: false,
             context_hover_task: None,
             history_cursor: ComposerHistoryCursor::default(),
+            history_recalled_text: None,
             suppress_history_exit: false,
             last_stop_click_at: None,
             draft_save_task: None,
@@ -2804,7 +2816,8 @@ impl AgentSessionView {
             && !ks.modifiers.alt
             && !ks.modifiers.platform
             && !ks.modifiers.shift;
-        if no_mods && ks.key.as_str() == "up" {
+        // 有附件时不进历史浏览（取回会把附件晾在一边，orca 同样禁用）
+        if no_mods && ks.key.as_str() == "up" && self.attachments.is_empty() {
             let (cur_text, on_first_line) = {
                 let inp = self.composer_input.read(cx);
                 (inp.value().to_string(), inp.cursor_position().line == 0)
@@ -2814,31 +2827,36 @@ impl AgentSessionView {
                     .history_cursor
                     .navigate_up(&st.turns, &cur_text, on_first_line)
             {
-                self.suppress_history_exit = true;
-                self.composer_input.update(cx, |inp, cx| {
-                    let len = hist.len();
-                    inp.set_value(hist, window, cx);
-                    inp.set_selected_range(len..len, cx);
-                });
-                self.suppress_history_exit = false;
+                self.show_recalled_history(hist, window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }
         } else if no_mods && ks.key.as_str() == "down" && self.history_cursor.is_active() {
+            let on_last_line = {
+                let inp = self.composer_input.read(cx);
+                let last_line = inp.value().matches('\n').count();
+                inp.cursor_position().line as usize >= last_line
+            };
             if let Some(st) = self.snapshot(cx)
-                && let Some(hist) = self.history_cursor.navigate_down(&st.turns)
+                && let Some(hist) = self.history_cursor.navigate_down(&st.turns, on_last_line)
             {
-                self.suppress_history_exit = true;
-                self.composer_input.update(cx, |inp, cx| {
-                    let len = hist.len();
-                    inp.set_value(hist, window, cx);
-                    inp.set_selected_range(len..len, cx);
-                });
-                self.suppress_history_exit = false;
+                self.show_recalled_history(hist, window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }
         }
+    }
+
+    /// 把取回的历史写进输入框（光标放末尾），并记下这段文字好让 Change 事件认出它。
+    fn show_recalled_history(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_recalled_text = Some(text.clone());
+        self.completion = None;
+        self.suppress_history_exit = true;
+        self.composer_input.update(cx, |inp, cx| {
+            let len = text.len();
+            inp.set_value(text, window, cx);
+            inp.set_selected_range(len..len, cx);
+        });
+        self.suppress_history_exit = false;
+        cx.notify();
     }
 
     /// 面板根节点的按键（冒泡到这里的都是焦点在本面板里的键）：

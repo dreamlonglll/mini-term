@@ -70,13 +70,34 @@ pub fn resolve_composer_enter_action(
 
 // ─── 2. ↑ / ↓ 历史取回（从时间线推导，连续去重） ─────────────────────
 
-/// 从时间线回合中按「最近 → 最早」提取用户发过的非空消息文本，连续重复压缩为一条（§5.6）。
+/// 去掉历史文本里的 `[Image #k]` 图片占位（取回的是文字，图片不跟着回来，orca `sent-prompt-history`）。
+fn strip_image_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("[Image #") {
+        let after = &rest[pos + "[Image #".len()..];
+        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && after[digits..].starts_with(']') {
+            out.push_str(&rest[..pos]);
+            rest = &after[digits + 1..];
+        } else {
+            out.push_str(&rest[..pos + 1]);
+            rest = &rest[pos + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 从时间线回合中按「最近 → 最早」提取用户发过的非空消息文本，连续重复压缩为一条（§5.6）；
+/// 去掉 `[Image #k]` 占位。
 pub fn extract_user_message_history(turns: &[AgentTurn]) -> Vec<String> {
     let mut history: Vec<String> = Vec::new();
     for turn in turns.iter().rev() {
         for item in turn.items.iter().rev() {
             if let TimelineItem::UserMessage { text, .. } = item {
-                let trimmed = text.trim();
+                let cleaned = strip_image_placeholders(text);
+                let trimmed = cleaned.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -110,14 +131,15 @@ impl ComposerHistoryCursor {
         self.saved_draft.clear();
     }
 
-    /// 按 ↑ 回溯更早一条历史；仅当处于浏览态或当前输入为空且光标在首行时触发。
+    /// 按 ↑ 回溯更早一条历史（orca R1#32 / R2#26）：只能从空输入开始；光标不在首行时把按键
+    /// 交还给光标移动（多行消息里能正常上移）；到最旧一条后也交还（返回 `None`）。
     pub fn navigate_up(
         &mut self,
         turns: &[AgentTurn],
         current_text: &str,
         cursor_on_first_line: bool,
     ) -> Option<String> {
-        if !self.is_active() && (!current_text.trim().is_empty() || !cursor_on_first_line) {
+        if !cursor_on_first_line || (!self.is_active() && !current_text.trim().is_empty()) {
             return None;
         }
         let history = extract_user_message_history(turns);
@@ -129,14 +151,23 @@ impl ComposerHistoryCursor {
                 self.saved_draft = current_text.to_string();
                 0
             }
-            Some(i) => (i + 1).min(history.len() - 1),
+            Some(i) if i + 1 >= history.len() => return None,
+            Some(i) => i + 1,
         };
         self.index = Some(next_idx);
         Some(history[next_idx].clone())
     }
 
-    /// 按 ↓ 朝更新的消息前进；退到 0 之后还原进入前的原始草稿并退出浏览态。
-    pub fn navigate_down(&mut self, turns: &[AgentTurn]) -> Option<String> {
+    /// 按 ↓ 朝更新的消息前进；光标不在末行时交还按键；退到 0 之后还原进入前的草稿（从空输入
+    /// 开始，所以就是清空）并退出浏览态。
+    pub fn navigate_down(
+        &mut self,
+        turns: &[AgentTurn],
+        cursor_on_last_line: bool,
+    ) -> Option<String> {
+        if !cursor_on_last_line {
+            return None;
+        }
         let cur = self.index?;
         if cur == 0 {
             self.index = None;
@@ -533,9 +564,7 @@ pub fn quote_block_for_composer(current: &str, snippet: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let sep = if current.trim().is_empty() {
-        ""
-    } else if current.ends_with("\n\n") {
+    let sep = if current.trim().is_empty() || current.ends_with("\n\n") {
         ""
     } else if current.ends_with('\n') {
         "\n"
@@ -826,12 +855,23 @@ mod tests {
             cursor.navigate_up(&turns, "third", true).as_deref(),
             Some("second")
         );
-        assert_eq!(
-            cursor.navigate_down(&turns).as_deref(),
-            Some("third")
-        );
-        assert_eq!(cursor.navigate_down(&turns).as_deref(), Some(""));
+        // 光标不在首行 / 末行：按键交还给光标移动，不换条目
+        assert_eq!(cursor.navigate_up(&turns, "second", false), None);
+        assert_eq!(cursor.navigate_down(&turns, false), None);
+        assert_eq!(cursor.navigate_up(&turns, "second", true).as_deref(), Some("first"));
+        // 到最旧一条后交还按键
+        assert_eq!(cursor.navigate_up(&turns, "first", true), None);
+        assert!(cursor.is_active());
+        assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some("second"));
+        assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some("third"));
+        assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some(""));
         assert!(!cursor.is_active());
+    }
+
+    #[test]
+    fn history_strips_image_placeholders() {
+        assert_eq!(strip_image_placeholders("看 [Image #1] 和 [Image #12]"), "看  和 ");
+        assert_eq!(strip_image_placeholders("[Image #x] [Image #"), "[Image #x] [Image #");
     }
 
     #[test]

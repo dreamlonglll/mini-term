@@ -93,6 +93,31 @@
 - 行数：默认 6 行；有交互卡时 3 行；面板矮于 660px 时 1 行；多出来的「+N more / Show less」；列表最高 160px
   （编辑时 288px）可滚动。
 
+### 阶段 5（部分）：pill、长粘贴、附件、拖放遮罩、草稿回复对象、历史取回
+
+- 行内 pill（R1#17）：全圆角、边框、secondary 底、左右 6px、xs medium、muted 色、12px 图标、选中 ring；文件只写
+  文件名 + mt-ui 文件类型彩色图标（悬停完整路径）；技能写名字 + Package；长粘贴写「Pasted text」，落盘文件丢了写
+  「Paste not saved」（FileX、虚线、70% 透明、悬停说明）。
+- 长粘贴（R2#3）：≥32KB 仍转 pill，发送时作为 `FileMention` 附件只给路径、正文写 `@路径`，**不再把全文展开进
+  正文**（用户气泡不再出现几十 KB 文本）。
+- 非图片文件（R2#15 / R1#19）：拖入、粘贴、`+` 选取的非图片文件（含目录，带结尾 `/`）作为行内文件 pill 插到光标处，
+  工作区内用相对路径、外面用绝对路径；图片仍进缩略图行。
+- 附件筛选（R2#27）：`plan_attachment_intake`：一次最多 256 个（超了整批不收）、单个 50MB、读不到的跳过，问题报在
+  提示条（Attachment 类），不用 toast。
+- 拖放遮罩（R2#14）：盖满面板、画布色 80%；居中卡片（圆角 14、fg/30 虚线、卡片底、32×20 内边距、浮起阴影）：
+  36px 圆底 18px 回形针 +「Drop to attach to this chat」+「Files are added to your message as paths the agent can read.」；
+  不拦鼠标。
+- 图片 chip（R2#16 部分）：每张图都编号（1 张也写 `#1`），徽标左下 2px、全圆角、background/85、正文色；粘贴的图片
+  名写「Pasted image」。
+- Add to chat（R2#6 部分）：引用格式改为 orca 的整段 `> 行`（空行写 `>`、与已有内容空一行、末尾 `\n\n`），去掉
+  6 行截断；改为光标移到末尾再插入，草稿里已有的 pill 不再被 `set_value` 冲掉。
+- 草稿回复对象（R2#25 部分）：`ComposerDraft.reply_author` / `reply_message_id`（前向兼容），恢复后回复条照样写
+  「Replying to …」、还能点回原消息。
+- 排队操作后的焦点（R2#28 部分）：立即发送 / 删除 / 清空后，没有交互卡时焦点回输入框。
+- ↑↓ 取回历史（R1#32 / R2#26 部分）：有附件时不进入；浏览中光标不在首行（↑）/ 末行（↓）时把按键交还给光标移动；
+  到最旧一条后交还按键；去掉 `[Image #k]` 占位；取回的文本在用户改动前不弹补全菜单（Change 事件异步送达，按
+  「值等于取回文本」认出来，不再靠同步标志）。
+
 ### 阶段 6（部分）：矮面板、空态、首条消息、Codex 审批选项
 
 - Codex 审批卡按请求的 `availableDecisions` 过滤（B3 E2E）：`PendingInteraction::ToolApproval` 加前向兼容字段
@@ -109,9 +134,31 @@
 
 （无）
 
-## 未做
+## 未做 / 部分（交接）
 
-（随阶段推进更新）
+- R1#9 部分：隐藏模型只在搜索时出现、旧模型折叠「More models (N)」—— 驱动没给隐藏 / 旧模型标记。
+- R1#11 未做：Fast / serviceTier 等会话选项 —— 驱动层没有这些选项的数据（Claude `fastMode`、Codex `serviceTier`）。
+- R1#18 未做：图片行内「Image #N」chip 与缩略图联动 —— 需要缩略图行与编辑器 token 双向同步，本批只做了缩略图编号。
+- R1#24 未做：技能加载中 / 失败 / 重试 / SSH 不可列 —— 服务层没有按需刷新技能目录的接口，菜单直接用快照。
+- R1#26 未做：`@` 用工作区索引与全局最近打开 —— 仍是视图内 DFS 扫描 + 本视图最近选过。
+- R1#32 / R2#26 部分：「视觉行」判定做不到，用逻辑行近似（见 GPUI 限制）。
+- R1#36 部分：Send 的挡发原因只有「缺图」；「Saving pasted text…」不存在（长粘贴同步落盘），上传状态无。
+- R1#43 部分：只做 `/model` `/effort` `/plan` `/default`；`/clear` `/compact` `/new` `/mcp` `/goal` `/resume` `/usage`
+  `/fork` `/side` 仍按 agent 命令当文本发（需要服务层 thread/compact 等）。
+- R1#44 未做：模型 / 选项写入的 pending 与失败回滚 —— 服务层没有确认 / 拒绝回执。
+- R1#48 未做：草稿未保存图标 —— 草稿落盘失败只在服务层日志里，没有回传视图的信号。
+- R1#51 未做：输入框 glow（1s 保持 2s 淡出）—— 触发入口（选区 Add to chat 浮钮、回到此处回填）本批都没有。
+- R2#6 部分：选中文字后的「Add to chat」浮钮未做 —— 时间线正文没有可监听的文本选区（见 GPUI 限制）；右键菜单项保留，
+  格式已对齐。
+- R2#9 部分：截断时的 chevron 展开全文、回复引用胶囊、需要处理时的红色 AlertCircle 未做。
+- R2#11 部分：把手获焦 ↑↓ 移动、「The queue changed before this move」提示未做（把手不可聚焦）。
+- R2#12 / R2#13 未做：单条排队消息失败 / 重试、发送失败退回输入框与 Edit / Dismiss —— 服务层只有整队暂停。
+- R2#16 部分：× 仍是 gpui-component `Attachment` 的悬停 20px 钮（组件不支持常显外置 ×）。
+- R2#17 未做：粘贴图片等待态 / HEIC 转换 —— 仍在 UI 线程同步写盘。
+- R2#20 部分：「超出单条消息上限」这条挡发原因未做（没有消息体积上限）。
+- R2#21 部分：dock 空间不够时自动折叠列表未做（只按面板高度给行数）。
+- R2#24 未做：图片查看器（缩放 / 复制 / 下载 / 翻页 / 标注）。
+- R2#28 部分：200ms 后才转圈的等待态未做（队列操作同步）。
 
 ## 调研结论
 
@@ -129,7 +176,13 @@
   （`composer.rs` `anchor_popover`），不随窗口边缘翻转。
 - 控件宽度按 `window.text_style().font()` 量字（与实际渲染同族），compact / 收起判定用的是上一帧的面板宽。
 - 按钮不可聚焦：模型 pill「焦点在按钮上按 ↓ 打开」做不了（gpui-component 没有可聚焦的 ghost 按钮原语，
-  `div` 没有 tab 焦点环）。
+  `div` 没有 tab 焦点环）；排队卡把手同理，↑↓ 移动没做。
+- 视觉行：`TextareaState` 只公开逻辑行 `cursor_position().line`；软换行的显示行在 gpui-base
+  `input/editor/display_map/display_map.rs`（`display_row_to_buffer_line` 等）里，不对 Textarea 使用方公开，
+  所以 ↑↓ 取回历史按逻辑首行 / 末行判。
+- 时间线文本选区：消息正文是只读渲染，没有「选区变化 / 松开鼠标」的选区事件可挂浮钮，「Add to chat」只能留在右键
+  菜单（剪贴板里刚复制的文字属于本消息时用它，否则取前 4 行）。
+- 图片 chip 的 ×：gpui-component `attachment.rs:101-108` 的移除钮只在悬停时出现、尺寸固定，做不了常显外置 16px ×。
 
 ## 提交
 
