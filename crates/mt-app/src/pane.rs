@@ -33,7 +33,7 @@ use mt_terminal::alacritty_terminal::grid::{Dimensions, Scroll};
 use mt_terminal::alacritty_terminal::term::TermMode;
 use mt_terminal::{TermSize, TerminalEmulator};
 use mt_ui::icons::ShellKind;
-use mt_ui::terminal::{MouseMods, TerminalLink, prefers_local_handling};
+use mt_ui::terminal::{FileLinkKind, MouseMods, TerminalLink, prefers_local_handling};
 use mt_ui::tooltip::TooltipExt as _;
 use mt_ui::{
     CopiedTip, DwellConfig, FlashLine, PasteAction, SearchBarEvent, TerminalSearch,
@@ -254,7 +254,7 @@ impl TerminalPane {
                     crate::terminal_links::open,
                     crate::terminal_links::open_url,
                 )
-                .link_hover_hint(|| SharedString::from(link_hover_hint_label()))
+                .link_hover_hint(|kind| SharedString::from(link_hover_hint_label(kind)))
                 .selection_dwell(dwell)
                 .on_selection_copied(move |_text, origin, _window, cx| {
                     let _ = this_for_tip.update(cx, |pane: &mut TerminalPane, cx| {
@@ -856,13 +856,16 @@ fn branch_entries_for_pty(pty_id: u32, cx: &mut gpui::App) -> Vec<menu::MenuEntr
     crate::branch_family::branch_menu_entries(&store, &project_id, &pane_id, project_path, &segment)
 }
 
-fn link_hover_hint_label() -> String {
+fn link_hover_hint_label(kind: FileLinkKind) -> String {
     let modifier = if cfg!(target_os = "macos") {
         "⌘"
     } else {
         "Ctrl"
     };
-    tr!("terminal", "linkHoverHint", modifier = modifier)
+    match kind {
+        FileLinkKind::Open => tr!("terminal", "linkHoverHint", modifier = modifier),
+        FileLinkKind::Reveal => tr!("terminal", "linkHoverHintReveal", modifier = modifier),
+    }
 }
 
 fn link_menu_entries(link: TerminalLink) -> Vec<menu::MenuEntry> {
@@ -880,11 +883,16 @@ fn link_menu_entries(link: TerminalLink) -> Vec<menu::MenuEntry> {
         }
         TerminalLink::File(file) => {
             let path = file.path.to_string_lossy().into_owned();
+            // 打开所在位置的那种可能是文件夹:「复制路径」不说「文件」
+            let (open_label, copy_label) = match file.kind {
+                FileLinkKind::Open => ("openFileLink", "copyFilePath"),
+                FileLinkKind::Reveal => ("revealFileLink", "copyPath"),
+            };
             vec![
-                menu::item(t("terminal", "openFileLink"), move |window, cx| {
+                menu::item(t("terminal", open_label), move |window, cx| {
                     crate::terminal_links::open(&file, window, cx)
                 }),
-                menu::item(t("terminal", "copyFilePath"), move |_window, cx| {
+                menu::item(t("terminal", copy_label), move |_window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                 }),
             ]
@@ -1922,14 +1930,18 @@ mod tests {
 
     #[test]
     fn 悬停提示文案带上平台的修饰键() {
-        let label = link_hover_hint_label();
         let modifier = if cfg!(target_os = "macos") {
             "⌘"
         } else {
             "Ctrl"
         };
-        assert!(label.starts_with(modifier), "{label}");
-        assert!(!label.contains('{'), "占位符要替换掉: {label}");
+        let open = link_hover_hint_label(FileLinkKind::Open);
+        let reveal = link_hover_hint_label(FileLinkKind::Reveal);
+        for label in [&open, &reveal] {
+            assert!(label.starts_with(modifier), "{label}");
+            assert!(!label.contains('{'), "占位符要替换掉: {label}");
+        }
+        assert_ne!(open, reveal, "打开所在位置的提示要说清楚");
     }
 
     #[test]

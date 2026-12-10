@@ -423,7 +423,10 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 服务层原先写死中文的时间线提示 `notice{ConnectFailed,ForkContextDelivered,SendFailed,ReplyFailed,
 /// StopTaskFailed,SetPermissionFailed,SetModelFailed,SetEffortFailed,ForkFallbackPortable,
 /// RewindFallbackFresh,CodexLoginUrl,CodexLoginStarted,CodexLoginFailed}` 与 `rewindBlockedByRunning`。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2724;
+/// 合入 main：2121 → 2124：终端里项目外的绝对路径 / 文件夹可 Ctrl+单击「打开所在位置」—— 右键菜单与悬停提示
+/// （`terminal.{revealFileLink,copyPath,linkHoverHintReveal}` 共 3 条）。
+/// （以上 main 侧 +3）→ 2727。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2727;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

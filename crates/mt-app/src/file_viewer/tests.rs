@@ -184,3 +184,133 @@ fn 打开文件定位带列号时光标落在那一列(cx: &mut gpui::TestAppCon
     assert_eq!((pos.line, pos.character), (2, 8), "第 3 行第 9 列（0 起算 2 / 8）");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 回归测试：文件查看器工具栏与左栏「项目」栏头并排在标题栏下缘，高度必须严格等于
+/// `ui::PANEL_HEADER_H`（底边线齐平，不被内部按钮或字号撑高）。
+#[gpui::test]
+fn 工具栏高度与左栏项目标题行一致(cx: &mut gpui::TestAppContext) {
+    cx.background_executor.allow_parking();
+    cx.update(gpui_component::init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "mt-fv-toolbar-height-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let md_path = dir.join("SKILL.md");
+    std::fs::write(&md_path, "# 第一节\n\n正文\n\n# 第二节\n\n更多正文\n").expect("写出测试文档");
+    let root_str = dir.to_string_lossy().into_owned();
+
+    let config = mt_config::AppConfig {
+        projects: vec![mt_config::ProjectConfig::new("p1", "mini-term", &root_str)],
+        last_active_project_id: Some("p1".into()),
+        ..Default::default()
+    };
+    let store = cx.new(|cx| crate::store::AppStore::git_test_store(config, cx));
+    cx.update(|cx| crate::store::AppStore::set_global(store.clone(), cx));
+
+    let source = DocumentSource::Local {
+        project_id: "p1".into(),
+        project_root: dir.clone(),
+        path: md_path,
+    };
+
+    struct SideBySide {
+        project_list: Entity<crate::project_list::ProjectList>,
+        viewer: Entity<FileViewer>,
+    }
+
+    impl Render for SideBySide {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .child(div().w(px(240.0)).h_full().child(self.project_list.clone()))
+                .child(div().flex_1().h_full().child(self.viewer.clone()))
+        }
+    }
+
+    let mut viewer_slot: Option<Entity<FileViewer>> = None;
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let project_list = cx.new(|cx| crate::project_list::ProjectList::new(store.clone(), cx));
+        let viewer = cx.new(|cx| FileViewer::new_document(source, None, window, cx));
+        viewer_slot = Some(viewer.clone());
+        let shell = cx.new(|_| SideBySide {
+            project_list,
+            viewer,
+        });
+        gpui_component::Root::new(shell, window, cx)
+    });
+    let viewer = viewer_slot.expect("viewer 已创建");
+
+    for _ in 0..20 {
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        if !viewer.read_with(vcx, |v, _| v.doc.loading()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+
+    let project_header = vcx
+        .debug_bounds("project-list-header")
+        .expect("应量到左栏项目标题行");
+    let toolbar = vcx
+        .debug_bounds("file-viewer-toolbar")
+        .expect("应量到文件查看器工具栏");
+
+    assert!(
+        (f32::from(project_header.size.height) - ui::PANEL_HEADER_H).abs() <= 0.5,
+        "左栏项目标题行高度应为 {}，实际 {:?}",
+        ui::PANEL_HEADER_H,
+        project_header.size.height
+    );
+    assert!(
+        (f32::from(toolbar.size.height) - ui::PANEL_HEADER_H).abs() <= 0.5,
+        "预览态工具栏高度应为 {}，实际 {:?}",
+        ui::PANEL_HEADER_H,
+        toolbar.size.height
+    );
+    assert!(
+        (f32::from(toolbar.bottom()) - f32::from(project_header.bottom())).abs() <= 0.5,
+        "预览态工具栏底边线应与项目标题行齐平: toolbar={:?}, project={:?}",
+        toolbar.bottom(),
+        project_header.bottom()
+    );
+
+    // 切到源码态再量一次（含保存按钮、预览/源码段控件）
+    vcx.update(|_window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.set_preview(false, false);
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+
+    let source_toolbar = vcx
+        .debug_bounds("file-viewer-toolbar")
+        .expect("应量到源码态工具栏");
+    assert!(
+        (f32::from(source_toolbar.size.height) - ui::PANEL_HEADER_H).abs() <= 0.5,
+        "源码态工具栏高度应为 {}，实际 {:?}",
+        ui::PANEL_HEADER_H,
+        source_toolbar.size.height
+    );
+    assert!(
+        (f32::from(source_toolbar.bottom()) - f32::from(project_header.bottom())).abs() <= 0.5,
+        "源码态工具栏底边线应与项目标题行齐平: toolbar={:?}, project={:?}",
+        source_toolbar.bottom(),
+        project_header.bottom()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

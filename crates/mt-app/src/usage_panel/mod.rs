@@ -119,7 +119,7 @@ pub fn phase_of(
 
 // ─── 面板 ────────────────────────────────────────────────────
 
-/// agent 过滤的五档(mt-usage 的 `AgentFilter` 不带 Debug,这里自己带一份)。
+/// agent 过滤的六档(mt-usage 的 `AgentFilter` 不带 Debug,这里自己带一份)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
     All,
@@ -127,10 +127,18 @@ enum Scope {
     Codex,
     Grok,
     Agy,
+    Pi,
 }
 
 impl Scope {
-    const ALL: [Scope; 5] = [Self::All, Self::Claude, Self::Codex, Self::Grok, Self::Agy];
+    const ALL: [Scope; 6] = [
+        Self::All,
+        Self::Claude,
+        Self::Codex,
+        Self::Grok,
+        Self::Agy,
+        Self::Pi,
+    ];
 
     /// 稳定标识(元素 id 用;也是落盘的 `usage_scope` 取值,与账本 agent 串同名)。
     /// 理由同 [`UsageRange::key`]。
@@ -141,6 +149,7 @@ impl Scope {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::Agy => "agy",
+            Self::Pi => "pi",
         }
     }
 
@@ -161,6 +170,7 @@ impl Scope {
             Self::Grok => "Grok",
             // 产品名同样不翻译,取 agent 表的展示名(与历史面板等处同一来源)
             Self::Agy => mt_ai::AgentKind::Agy.spec().label,
+            Self::Pi => mt_ai::AgentKind::Pi.spec().label,
         }
     }
 
@@ -171,6 +181,7 @@ impl Scope {
             Self::Codex => AgentFilter::Codex,
             Self::Grok => AgentFilter::Grok,
             Self::Agy => AgentFilter::Agy,
+            Self::Pi => AgentFilter::Pi,
         }
     }
 
@@ -182,6 +193,7 @@ impl Scope {
             Self::Codex => Some(mt_ai::AgentKind::Codex),
             Self::Grok => Some(mt_ai::AgentKind::Grok),
             Self::Agy => Some(mt_ai::AgentKind::Agy),
+            Self::Pi => Some(mt_ai::AgentKind::Pi),
         }
     }
 
@@ -999,7 +1011,7 @@ impl UsagePanel {
         cx: &mut Context<Self>,
     ) {
         // `UsageTopSessionStat / RequestLogStat → AiSession` 的字段对应照抄
-        // `UsageStatsModal.tsx:385-393`:只认接了历史正文读取的几家(codex / grok / agy),
+        // `UsageStatsModal.tsx:385-393`:只认接了历史正文读取的几家(codex / grok / agy / pi),
         // 其余按 claude
         let session_type = mt_ai::AgentKind::parse(agent)
             .filter(|k| k.spec().history)
@@ -3666,6 +3678,7 @@ mod tests {
         assert_eq!(UsageRange::from_key(""), UsageRange::Days30);
         assert_eq!(Scope::from_key("grok"), Scope::Grok);
         assert_eq!(Scope::from_key("agy"), Scope::Agy);
+        assert_eq!(Scope::from_key("pi"), Scope::Pi);
         assert_eq!(Scope::from_key("gemini"), Scope::All, "认不出回落 all");
         // scope key 即账本 agent 串:筛选项与 mt-usage 的 serde 口径一一对上
         for s in Scope::ALL {
@@ -3674,6 +3687,7 @@ mod tests {
             assert!(parsed == s.filter(), "{s:?}");
         }
         assert_eq!(Scope::Agy.label(), "Antigravity CLI");
+        assert_eq!(Scope::Pi.label(), "pi");
         // key 与 TS 侧联合类型字面量一字不差
         assert_eq!(
             UsageRange::ALL.map(|r| r.key()),
@@ -3692,8 +3706,15 @@ mod tests {
             [Scope::All, Scope::Claude, Scope::Agy]
         );
         assert_eq!(Scope::Codex.effective_in(scan), Scope::All);
+        assert_eq!(Scope::Pi.effective_in(scan), Scope::All);
         assert_eq!(Scope::Claude.effective_in(scan), Scope::Claude);
         assert_eq!(Scope::All.effective_in(scan), Scope::All);
+        let with_pi = ScanScope::without([AgentKind::Codex, AgentKind::Grok]);
+        assert_eq!(
+            Scope::visible_in(with_pi),
+            [Scope::All, Scope::Claude, Scope::Agy, Scope::Pi]
+        );
+        assert_eq!(Scope::Pi.effective_in(with_pi), Scope::Pi);
         // 全停了也至少有「全部」
         assert_eq!(
             Scope::visible_in(ScanScope::without(AgentKind::ALL)),

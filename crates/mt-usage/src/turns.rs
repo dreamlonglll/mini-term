@@ -152,10 +152,10 @@ fn push_tool_events(
     }
 }
 
-/// 单个会话解析结果（Claude 主转录 + 子代理转录已合并；Codex 一文件一会话）。
+/// 单个会话解析结果（Claude 主转录 + 子代理转录已合并；Codex / pi 一文件一会话）。
 #[derive(Debug, Clone)]
 pub struct ParsedSession {
-    pub agent: &'static str, // "claude" | "codex" | "grok" | "agy"
+    pub agent: &'static str, // "claude" | "codex" | "grok" | "agy" | "pi"
     pub session_id: String,
     pub cwd: Option<String>,
     pub title: Option<String>,
@@ -1106,6 +1106,338 @@ pub(crate) fn parse_agy_session(
     })
 }
 
+// ─── pi 会话解析 ──────────────────────────────────────────────
+//
+// pi（earendil-works/pi）会话存放在 `{pi_agent_dir}/sessions/<绝对编码 cwd>/
+// <timestamp>_<session-id>.jsonl`，是 append-only 树状 JSONL：
+// - `type = "session"`：会话头（id / cwd / timestamp / parentSession）
+// - `type = "model_change"`：切换 `(provider, modelId)`
+// - `type = "session_info"`：用户重命名（最新一条覆盖，空名清空回落首条用户消息）
+// - `type = "message"`：
+//   - `role = "user"`：首条非空文本作为兜底标题
+//   - `role = "assistant"`：每次模型调用，`usage` / `model` / `provider` / `durationMs`
+//     与 `content[].type == "toolCall"` 均齐全；`stopReason = "error"` 且全 0 用量的记录跳过
+// - `type = "usage"` / `"compaction"` / `"branch_summary"`：后台预热或摘要调用的真实 token
+//   开销，一并计入（缺 model/provider 时回落当前 `model_change` 状态）。
+//
+// 顺序扫描整份 JSONL（含 `/tree` 切枝后的非活动分支，那些调用也是真实花掉的 token）。
+// `/fork`（`createBranchedSession`）把分支点前的条目原样复制到新文件并保留 `entry.id` 与
+// `timestamp`，用 `pi:{entry_id}@{ts}` 交给聚合层跨会话去重，既防 fork 双算，又避免
+// 8 位随机 `entry.id` 在无关会话间碰撞。
+
+/// pi 的 `usage` → 互斥语义的 `UsageTotals`。
+///
+/// 实测本机样本与 `pi-ai/dist/types.d.ts` 双重确认：`output` **已包含** `reasoning`
+/// （`input + output + cacheRead + cacheWrite === totalTokens`），拆成互斥分量与 Codex
+/// 同口径；`cacheWrite1h` 是 `cacheWrite` 的 1h 留存子集，钳到 `<= cacheWrite` 直接对位。
+fn usage_from_pi(usage: &serde_json::Value) -> UsageTotals {
+    let raw_output = u64_at(usage, "output");
+    let reasoning = u64_at(usage, "reasoning");
+    let cache_write = u64_at(usage, "cacheWrite");
+    let cache_write_1h = u64_at(usage, "cacheWrite1h").min(cache_write);
+    UsageTotals {
+        input: u64_at(usage, "input"),
+        output: raw_output.saturating_sub(reasoning),
+        reasoning,
+        cache_read: u64_at(usage, "cacheRead"),
+        cache_write,
+        cache_write_1h,
+    }
+}
+
+fn pi_message_id(entry_id: Option<&str>, ts_ms: Option<i64>) -> Option<String> {
+    let id = entry_id.filter(|s| !s.is_empty())?;
+    Some(match ts_ms {
+        Some(ts) => format!("pi:{id}@{ts}"),
+        None => format!("pi:{id}"),
+    })
+}
+
+fn pi_tool_dedup_base(
+    entry_id: Option<&str>,
+    ts_ms: Option<i64>,
+    call_id: Option<&str>,
+    block_idx: usize,
+) -> Option<String> {
+    let call_id = call_id.filter(|s| !s.is_empty());
+    if let Some(id) = entry_id.filter(|s| !s.is_empty()) {
+        return Some(match (ts_ms, call_id) {
+            (Some(ts), Some(cid)) => format!("pi:{id}@{ts}#{cid}"),
+            (Some(ts), None) => format!("pi:{id}@{ts}#{block_idx}"),
+            (None, Some(cid)) => format!("pi:{id}#{cid}"),
+            (None, None) => format!("pi:{id}#{block_idx}"),
+        });
+    }
+    call_id.map(|cid| format!("pi:call:{cid}"))
+}
+
+fn pi_user_title_from_content(content: &serde_json::Value) -> Option<String> {
+    let text = match content {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Array(arr) => arr.iter().find_map(|item| {
+            (item.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .then(|| item.get("text").and_then(|t| t.as_str()))
+                .flatten()
+                .filter(|t| !t.trim().is_empty())
+        })?,
+        _ => return None,
+    };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(100).collect())
+}
+
+fn pi_duration_ms(msg: &serde_json::Value) -> Option<u64> {
+    let raw = msg.get("durationMs").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+    })?;
+    clamp_estimated_duration_ms(raw)
+}
+
+/// 逐行解析 pi JSONL，返回 `(session_id, cwd, title, provider, turns, tool_uses)`。
+#[allow(clippy::type_complexity)]
+fn pi_turns_from_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<Turn>,
+    Vec<ToolUse>,
+) {
+    let mut session_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut session_info_name: Option<Option<String>> = None;
+    let mut first_user_title: Option<String> = None;
+    let mut current_model: Option<String> = None;
+    let mut current_provider: Option<String> = None;
+    // 会话级 provider 归属：按计费 turn 出现次数最多者选，平手取最后出现者（全序确定）
+    let mut provider_counts: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut turn_seq: usize = 0;
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut tool_uses: Vec<ToolUse> = Vec::new();
+
+    for line in lines {
+        let obj: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let Some(kind) = obj.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let entry_id = obj.get("id").and_then(|v| v.as_str());
+        let entry_ts = obj
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339_ms);
+
+        match kind {
+            "session" => {
+                if session_id.is_none() {
+                    session_id = obj
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                }
+                if cwd.is_none() {
+                    cwd = obj
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                }
+            }
+            "model_change" => {
+                if let Some(m) = obj
+                    .get("modelId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    current_model = Some(m.to_string());
+                }
+                if let Some(p) = obj
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    current_provider = Some(p.to_string());
+                }
+            }
+            "session_info" => {
+                let name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(100).collect());
+                session_info_name = Some(name);
+            }
+            "message" => {
+                let Some(msg) = obj.get("message") else {
+                    continue;
+                };
+                match msg.get("role").and_then(|v| v.as_str()) {
+                    Some("user") => {
+                        if first_user_title.is_none()
+                            && let Some(content) = msg.get("content")
+                        {
+                            first_user_title = pi_user_title_from_content(content);
+                        }
+                    }
+                    Some("assistant") => {
+                        let ts_ms = entry_ts.or_else(|| {
+                            msg.get("timestamp").and_then(|v| v.as_i64())
+                        });
+
+                        // 工具 / Shell / MCP 排行：独立于 usage 收集
+                        if let Some(blocks) = msg.get("content").and_then(|v| v.as_array()) {
+                            for (block_idx, b) in blocks.iter().enumerate() {
+                                if b.get("type").and_then(|v| v.as_str()) != Some("toolCall") {
+                                    continue;
+                                }
+                                let Some(name) = b
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    continue;
+                                };
+                                let shell_cmd = name
+                                    .eq_ignore_ascii_case("bash")
+                                    .then(|| {
+                                        b.pointer("/arguments/command").and_then(|v| v.as_str())
+                                    })
+                                    .flatten();
+                                let call_id = b.get("id").and_then(|v| v.as_str());
+                                let dedup_base =
+                                    pi_tool_dedup_base(entry_id, ts_ms, call_id, block_idx);
+                                push_tool_events(
+                                    &mut tool_uses,
+                                    name,
+                                    shell_cmd,
+                                    ts_ms,
+                                    dedup_base,
+                                );
+                            }
+                        }
+
+                        let Some(usage_val) = msg.get("usage") else {
+                            continue;
+                        };
+                        let usage = usage_from_pi(usage_val);
+                        // 全 0 用量（如 stopReason="error"）不是一次计费调用
+                        if usage.total() == 0 {
+                            continue;
+                        }
+                        let model = msg
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .or_else(|| current_model.clone());
+                        let provider = msg
+                            .get("provider")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .or_else(|| current_provider.clone());
+                        if let Some(p) = provider {
+                            turn_seq += 1;
+                            let entry = provider_counts.entry(p).or_insert((0, 0));
+                            entry.0 += 1;
+                            entry.1 = turn_seq;
+                        }
+                        turns.push(Turn {
+                            message_id: pi_message_id(entry_id, ts_ms),
+                            model,
+                            timestamp_ms: ts_ms,
+                            usage,
+                            duration_ms: pi_duration_ms(msg),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            "usage" | "compaction" | "branch_summary" => {
+                let Some(usage_val) = obj.get("usage") else {
+                    continue;
+                };
+                let usage = usage_from_pi(usage_val);
+                if usage.total() == 0 {
+                    continue;
+                }
+                let model = obj
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| current_model.clone());
+                let provider = obj
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| current_provider.clone());
+                if let Some(p) = provider {
+                    turn_seq += 1;
+                    let entry = provider_counts.entry(p).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 = turn_seq;
+                }
+                turns.push(Turn {
+                    message_id: pi_message_id(entry_id, entry_ts),
+                    model,
+                    timestamp_ms: entry_ts,
+                    usage,
+                    duration_ms: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let title = session_info_name.flatten().or(first_user_title);
+    let provider = provider_counts
+        .into_iter()
+        .max_by_key(|(_, score)| *score)
+        .map(|(p, _)| p)
+        .or(current_provider);
+
+    (session_id, cwd, title, provider, turns, tool_uses)
+}
+
+/// 解析单个 pi 会话 JSONL。
+pub(crate) fn parse_pi_session(path: &Path) -> Option<ParsedSession> {
+    let lines = read_lines(path)?;
+    let (header_id, cwd, title, provider, turns, tool_uses) =
+        pi_turns_from_lines(lines.iter().map(String::as_str));
+    let session_id = header_id.or_else(|| {
+        let stem = path.file_stem()?.to_str()?;
+        let id = stem.rsplit_once('_').map(|(_, tail)| tail).unwrap_or(stem);
+        (!id.is_empty()).then(|| id.to_string())
+    })?;
+    Some(ParsedSession {
+        agent: "pi",
+        session_id,
+        cwd,
+        title,
+        provider,
+        mtime_ms: mtime_ms(path),
+        turns,
+        tool_uses,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,5 +2089,114 @@ mod tests {
         assert_eq!(clamp_estimated_duration_ms(200), Some(200));
         assert_eq!(clamp_estimated_duration_ms(600_000), Some(600_000));
         assert_eq!(clamp_estimated_duration_ms(600_001), None);
+    }
+
+    #[test]
+    fn pi_session_parses_turns_reasoning_duration_tools_and_summary_usage() {
+        let root = std::env::temp_dir().join(format!(
+            "mini-term-pi-turns-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("2026-12-10T11-19-33-264Z_01a25fae-test.jsonl");
+        let content = concat!(
+            r#"{"type":"session","version":3,"id":"01a25fae-test","timestamp":"2026-12-10T11:19:33.264Z","cwd":"D:\\Git\\mini-term"}"#, "\n",
+            r#"{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-12-10T11:19:33.270Z","provider":"deepseek","modelId":"deepseek-v4-pro"}"#, "\n",
+            r#"{"type":"message","id":"u1","parentId":"m1","timestamp":"2026-12-10T11:19:40.000Z","message":{"role":"user","content":[{"type":"text","text":"看看当前项目记忆"}]}}"#, "\n",
+            // 1. 正常 assistant 回合：output=490 已含 reasoning=110，cacheWrite1h=30 钳到 <= cacheWrite=100，含 bash + mcp + 普通工具
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T11:19:46.258Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","stopReason":"toolUse","durationMs":6258,"usage":{"input":7144,"output":490,"reasoning":110,"cacheRead":200,"cacheWrite":100,"cacheWrite1h":30,"totalTokens":7934},"content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.rs"}},{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"cd crates && cargo test -p mt-usage"}},{"type":"toolCall","id":"c3","name":"mcp__ai_memory__query","arguments":{}}]}}"#, "\n",
+            // 2. 失败全 0 用量：不得占 calls
+            r#"{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-10T11:19:50.000Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","stopReason":"error","durationMs":51,"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"content":[]}}"#, "\n",
+            // 3. 后台 usage 条目（如 cache_warm）
+            r#"{"type":"usage","id":"bg1","parentId":"a2","timestamp":"2026-12-10T11:20:00.000Z","kind":"cache_warm","provider":"google-ai-ultra","model":"gemini-4-neon","usage":{"input":100,"output":0,"cacheRead":0,"cacheWrite":500,"totalTokens":600}}"#, "\n",
+            // 4. compaction 带可选 usage：无顶层 model/provider，回落最近 model_change
+            r#"{"type":"compaction","id":"cmp1","parentId":"bg1","timestamp":"2026-12-10T11:21:00.000Z","summary":"sum","firstKeptEntryId":"u1","tokensBefore":9000,"usage":{"input":800,"output":200,"reasoning":50,"cacheRead":0,"cacheWrite":0,"totalTokens":1000}}"#, "\n",
+            // 5. branch_summary 带可选 usage
+            r#"{"type":"branch_summary","id":"br1","parentId":"cmp1","timestamp":"2026-12-10T11:22:00.000Z","fromId":"a1","summary":"bsum","usage":{"input":300,"output":100,"cacheRead":0,"cacheWrite":0,"totalTokens":400}}"#, "\n",
+            // 6. session_info 重命名，随后清空 → 标题应回落到首条用户消息
+            r#"{"type":"session_info","id":"si1","parentId":"br1","timestamp":"2026-12-10T11:22:05.000Z","name":"自定义标题"}"#, "\n",
+            r#"{"type":"session_info","id":"si2","parentId":"si1","timestamp":"2026-12-10T11:22:06.000Z","name":"   "}"#, "\n",
+        );
+        fs::write(&file, content).unwrap();
+
+        let s = parse_pi_session(&file).unwrap();
+        assert_eq!(s.agent, "pi");
+        assert_eq!(s.session_id, "01a25fae-test");
+        assert_eq!(s.cwd.as_deref(), Some(r"D:\Git\mini-term"));
+        assert_eq!(s.title.as_deref(), Some("看看当前项目记忆"), "清空 session_info 后回落首条用户消息");
+        // google-ai-ultra 占 2 次（a1 + bg1），deepseek 占 2 次（cmp1 + br1，出现更晚），平手取后者
+        assert_eq!(s.provider.as_deref(), Some("deepseek"));
+
+        assert_eq!(s.turns.len(), 4, "error 全 0 回合跳过，其余 4 条全部收录");
+        let t0 = &s.turns[0];
+        assert_eq!(t0.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(t0.duration_ms, Some(6258));
+        assert_eq!(t0.usage.input, 7144);
+        assert_eq!(t0.usage.output, 380, "output 必须扣除 reasoning 避免重复计费");
+        assert_eq!(t0.usage.reasoning, 110);
+        assert_eq!(t0.usage.cache_read, 200);
+        assert_eq!(t0.usage.cache_write, 100);
+        assert_eq!(t0.usage.cache_write_1h, 30);
+        assert_eq!(t0.usage.total(), 7934, "total() 必须精确等于原 totalTokens");
+        assert_eq!(
+            t0.message_id.as_deref(),
+            Some("pi:a1@1796901586258"),
+            "去重键同时绑定 entry.id 与毫秒时间戳"
+        );
+
+        assert_eq!(s.turns[1].usage.cache_write, 500);
+        assert_eq!(s.turns[1].duration_ms, None);
+        assert_eq!(s.turns[2].model.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(s.turns[2].usage.output, 150);
+        assert_eq!(s.turns[2].usage.reasoning, 50);
+        assert_eq!(s.turns[3].model.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(s.turns[3].usage.total(), 400);
+
+        // 工具 / Shell / MCP 提取
+        assert_eq!(s.tool_uses.len(), 4);
+        assert_eq!((s.tool_uses[0].kind, s.tool_uses[0].name.as_str()), ("tool", "read"));
+        assert_eq!((s.tool_uses[1].kind, s.tool_uses[1].name.as_str()), ("tool", "bash"));
+        assert_eq!((s.tool_uses[2].kind, s.tool_uses[2].name.as_str()), ("shell", "cargo"));
+        assert_eq!((s.tool_uses[3].kind, s.tool_uses[3].name.as_str()), ("mcp", "ai_memory"));
+        assert_eq!(
+            s.tool_uses[0].dedup_key.as_deref(),
+            Some("pi:a1@1796901586258#c1")
+        );
+        assert_eq!(
+            s.tool_uses[2].dedup_key.as_deref(),
+            Some("pi:a1@1796901586258#c2#s")
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pi_session_info_overrides_title_and_fork_shares_dedup_keys() {
+        let base = concat!(
+            r#"{"type":"session","version":3,"id":"sess-parent","timestamp":"2026-12-10T10:00:00.000Z","cwd":"/proj"}"#, "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"原始提问"}}"#, "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":150},"content":[{"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"git status"}}]}}"#, "\n",
+            r#"{"type":"session_info","id":"si1","parentId":"a1","timestamp":"2026-12-10T10:00:10.000Z","name":"重命名会话"}"#, "\n",
+        );
+        let fork = concat!(
+            r#"{"type":"session","version":3,"id":"sess-child","timestamp":"2026-12-10T10:05:00.000Z","cwd":"/proj","parentSession":"/proj/parent.jsonl"}"#, "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"原始提问"}}"#, "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":150},"content":[{"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"git status"}}]}}"#, "\n",
+            r#"{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-10T10:06:00.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":200,"output":80,"cacheRead":0,"cacheWrite":0,"totalTokens":280},"content":[]}}"#, "\n",
+        );
+        let (pid, _, ptitle, pprov, pturns, ptools) = pi_turns_from_lines(base.lines());
+        let (cid, _, _, _, cturns, ctools) = pi_turns_from_lines(fork.lines());
+
+        assert_eq!(pid.as_deref(), Some("sess-parent"));
+        assert_eq!(cid.as_deref(), Some("sess-child"));
+        assert_eq!(ptitle.as_deref(), Some("重命名会话"));
+        assert_eq!(pprov.as_deref(), Some("anthropic"));
+        assert_eq!(pturns[0].message_id, cturns[0].message_id, "fork 复制回合共享 message_id");
+        assert_ne!(pturns[0].message_id, cturns[1].message_id, "fork 新增回合独立计费");
+        assert_eq!(ptools[0].dedup_key, ctools[0].dedup_key, "fork 复制工具事件共享 dedup_key");
+        assert_eq!(ptools[1].dedup_key, ctools[1].dedup_key, "fork 复制 shell 事件共享 dedup_key");
     }
 }

@@ -400,6 +400,7 @@ impl Ledger {
             SessionJob::Codex { path } => turns::parse_codex_session(path, thread_names),
             SessionJob::Grok { dir } => turns::parse_grok_session(dir),
             SessionJob::Agy { conv, transcript } => turns::parse_agy_session(conv, transcript),
+            SessionJob::Pi { path } => turns::parse_pi_session(path),
         };
         // 解析失败（文件消失/无读权限）：不记指纹，下轮枚举到再试
         let Some(s) = parsed else { return Ok(false) };
@@ -453,6 +454,8 @@ impl Ledger {
                     // agy 的 message_id 是跨会话去重键(带模型与用量),主键只取其中
                     // 的会话内身份——同一步被原地改写时覆盖,而不是多出一行
                     (Some(id), "agy") => turns::agy_request_id(id).to_string(),
+                    // pi 的 message_id 已含 `pi:{entry_id}@{ts}` 前缀，单会话内 entry.id 唯一
+                    (Some(id), "pi") => id.clone(),
                     (_, "codex") => format!("codex:{i}"),
                     _ => format!("noid:{i}"),
                 };
@@ -537,6 +540,7 @@ impl Ledger {
             AgentFilter::Codex => Some("codex"),
             AgentFilter::Grok => Some("grok"),
             AgentFilter::Agy => Some("agy"),
+            AgentFilter::Pi => Some("pi"),
         };
         let mut stmt = self.conn.prepare_cached(TURNS_IN_WINDOW_SQL)?;
         let mut sessions: Vec<ParsedSession> = Vec::new();
@@ -702,6 +706,7 @@ fn job_fingerprint(job: &SessionJob) -> (PathBuf, i64, i64) {
             turns::mtime_ms(transcript),
             size_of(transcript),
         ),
+        SessionJob::Pi { path } => (path.clone(), turns::mtime_ms(path), size_of(path)),
     }
 }
 
@@ -1040,6 +1045,7 @@ mod tests {
                 SessionJob::Codex { path } => turns::parse_codex_session(path, &names),
                 SessionJob::Grok { dir } => turns::parse_grok_session(dir),
                 SessionJob::Agy { conv, transcript } => turns::parse_agy_session(conv, transcript),
+                SessionJob::Pi { path } => turns::parse_pi_session(path),
             })
             .collect();
         mem.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -2479,6 +2485,76 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sync_state WHERE file_path='marker'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(marker, 1, "非损坏错误不得删除账本数据");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// pi 会话同步入账本、按 AgentFilter::Pi 过滤、以及 /fork 复制历史的跨会话去重（含工具事件）。
+    #[test]
+    fn pi_ledger_sync_filter_and_fork_dedup() {
+        let root = temp_root("pi-fork");
+        let names = HashMap::new();
+        let mut ledger = Ledger::open(&root.join("usage.db")).unwrap();
+
+        let parent_path = root.join("2026-12-10T10-00-00Z_pi-a-parent.jsonl");
+        let fork_path = root.join("2026-12-10T10-05-00Z_pi-b-fork.jsonl");
+        let shared_a1 = r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T10:00:05.000Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","durationMs":1500,"usage":{"input":1000,"output":200,"reasoning":80,"cacheRead":50,"cacheWrite":0,"totalTokens":1250},"content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"git status"}}]}}"#;
+        let parent_lines = vec![
+            r#"{"type":"session","version":3,"id":"pi-a-parent","timestamp":"2026-12-10T10:00:00.000Z","cwd":"D:\\Git\\mini-term"}"#.to_string(),
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"查一下记忆"}}"#.to_string(),
+            shared_a1.to_string(),
+        ];
+        let fork_lines = vec![
+            r#"{"type":"session","version":3,"id":"pi-b-fork","timestamp":"2026-12-10T10:05:00.000Z","cwd":"D:\\Git\\mini-term","parentSession":"parent.jsonl"}"#.to_string(),
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"查一下记忆"}}"#.to_string(),
+            shared_a1.to_string(),
+            r#"{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-10T10:06:00.000Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","durationMs":2400,"usage":{"input":500,"output":100,"reasoning":20,"cacheRead":0,"cacheWrite":0,"totalTokens":600},"content":[{"type":"toolCall","id":"c2","name":"read","arguments":{"path":"README.md"}}]}}"#.to_string(),
+        ];
+
+        write_with_mtime(&parent_path, &parent_lines, 1_796_900_000_000);
+        write_with_mtime(&fork_path, &fork_lines, 1_796_900_360_000);
+
+        let p_job = SessionJob::Pi { path: parent_path.clone() };
+        let f_job = SessionJob::Pi { path: fork_path };
+        assert!(ledger.sync_job(&p_job, &names).unwrap());
+        assert!(!ledger.sync_job(&p_job, &names).unwrap(), "指纹未变应跳过");
+        assert!(ledger.sync_job(&f_job, &names).unwrap());
+
+        // AgentFilter 过滤与 ScanScope 隐藏
+        let pi_sessions = ledger.query_sessions(AgentFilter::Pi, 0, None).unwrap();
+        assert_eq!(pi_sessions.len(), 2);
+        assert!(pi_sessions.iter().all(|s| s.agent == "pi"));
+        assert!(ledger.query_sessions(AgentFilter::Claude, 0, None).unwrap().is_empty());
+        assert!(
+            ledger
+                .query_sessions_in(AgentFilter::All, ScanScope::without([AgentKind::Pi]), 0, None)
+                .unwrap()
+                .is_empty(),
+            "停用 pi 扫描后查询层整会话跳过"
+        );
+
+        // 聚合跨会话去重：shared_a1 只计 1 次，加上 a2 共 2 calls、1850 tokens、2 tools（bash + read）
+        let mut agg = Aggregator::new(0, None, -480, Some("Asia/Shanghai"), false);
+        let table = PricingTable::new(HashMap::new());
+        for s in &pi_sessions {
+            agg.add_session(s, &table);
+        }
+        let snap = agg.snapshot();
+        assert_eq!(snap.total_calls, 2, "fork 复制来的 a1 只计一次");
+        assert_eq!(snap.session_count, 2);
+        assert_eq!(snap.input_tokens, 1500);
+        assert_eq!(snap.output_tokens, 300, "展示口径含 reasoning: 200 + 100");
+        assert_eq!(snap.cache_read_tokens, 50);
+        assert_eq!(snap.request_logs.len(), 2);
+        assert_eq!(snap.request_logs[0].duration_ms, Some(2400));
+        assert_eq!(snap.request_logs[0].reasoning_tokens, 20);
+        assert_eq!(snap.request_logs[1].duration_ms, Some(1500));
+        assert_eq!(snap.request_logs[1].reasoning_tokens, 80);
+        assert_eq!(snap.by_tool.len(), 2, "bash 与 read 各 1 次，fork 复制的 bash 不双计");
+        assert_eq!(snap.by_shell.len(), 1);
+        assert_eq!(snap.by_shell[0].name, "git");
+        assert_eq!(snap.by_shell[0].count, 1);
+
+        drop(ledger);
         fs::remove_dir_all(&root).ok();
     }
 }

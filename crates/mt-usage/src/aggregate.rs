@@ -82,7 +82,7 @@ pub struct CountStat {
 pub struct RequestLogStat {
     /// 有效时间戳（epoch ms；turn 缺失时间戳时已回落所属会话 mtime）
     pub timestamp_ms: i64,
-    /// agent 标识：`"claude" | "codex" | "grok" | "agy"`
+    /// agent 标识：`"claude" | "codex" | "grok" | "agy" | "pi"`
     pub agent: String,
     /// 所属会话 id（用于点行预览对应会话正文）
     pub session_id: String,

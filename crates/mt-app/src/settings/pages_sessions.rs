@@ -140,7 +140,7 @@ mod tests {
         assert!(!listed.contains(&AgentKind::OpenCode));
     }
 
-    /// 副标题按「接没接用量统计」分两档(pi / omp 只有历史)。
+    /// 副标题按「接没接用量统计」分两档(omp 只有历史)。
     #[test]
     fn 副标题标出影响范围() {
         assert_eq!(
@@ -148,7 +148,7 @@ mod tests {
             "aiSessions.coversHistoryUsage"
         );
         assert_eq!(covers_key(AgentKind::Agy), "aiSessions.coversHistoryUsage");
-        assert_eq!(covers_key(AgentKind::Pi), "aiSessions.coversHistory");
+        assert_eq!(covers_key(AgentKind::Pi), "aiSessions.coversHistoryUsage");
         assert_eq!(covers_key(AgentKind::Omp), "aiSessions.coversHistory");
     }
 }
