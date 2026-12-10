@@ -386,7 +386,151 @@ impl RenderOnce for ChatMarkdownImage {
     }
 }
 
+/// 一块 ```mermaid 图（R3#40，复用文件预览的 [`crate::file_viewer::MermaidAsset`]：后台排版 +
+/// 栅格化、按配色缓存）。画好之前显示源码（orca `keepMermaidSourceWhilePending`），画不出来时
+/// 显示源码并在下面补一行原因；画好后点开在查看器里放大。
+pub(super) fn render_mermaid(
+    id_prefix: &str,
+    code: &Arc<str>,
+    source: gpui::AnyElement,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    view: Entity<AgentSessionView>,
+) -> gpui::AnyElement {
+    ChatMermaid {
+        id: SharedString::from(format!("{id_prefix}-mermaid")),
+        code: code.clone(),
+        source,
+        tokens,
+        typo,
+        view,
+    }
+    .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct ChatMermaid {
+    id: SharedString,
+    code: Arc<str>,
+    source: gpui::AnyElement,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    view: Entity<AgentSessionView>,
+}
+
+impl RenderOnce for ChatMermaid {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = crate::file_viewer::MermaidKey::with_background(
+            &self.code,
+            self.tokens.canvas_solid,
+            cx,
+        );
+        match window.use_asset::<crate::file_viewer::MermaidAsset>(&key, cx) {
+            None => self.source,
+            Some(Err(err)) => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(self.source)
+                .child(
+                    div()
+                        .text_size(self.typo.xs_size())
+                        .text_color(self.tokens.text_muted)
+                        .child(format!("{}: {err}", t("fileViewer", "mermaidRenderFailed"))),
+                )
+                .into_any_element(),
+            Some(Ok(data)) => {
+                let natural = natural_size(&data, true);
+                let mut frame = div().id(self.id.clone());
+                frame.style().aspect_ratio = Some(natural.width / natural.height);
+                let view = self.view.clone();
+                let image = data.clone();
+                frame
+                    .my(px(6.0))
+                    .w(px(natural.width))
+                    .max_w_full()
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(self.tokens.border_soft)
+                    .cursor_pointer()
+                    .child(img(ImageSource::Render(data)).size_full().object_fit(ObjectFit::Contain))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let image = image.clone();
+                        view.update(cx, |this, cx| {
+                            this.open_rendered_image(image, natural, "mermaid".into(), window, cx)
+                        });
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+}
+
 impl AgentSessionView {
+    /// 已经在手里的位图（Mermaid 图）直接进查看器：不进画廊，复制 / 下载存 PNG。
+    pub(super) fn open_rendered_image(
+        &mut self,
+        data: Arc<gpui::RenderImage>,
+        natural: gpui::Size<f32>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.pending_media = None;
+        self.media_lightbox = None;
+        self._media_sub = None;
+        let lightbox = cx.new(|cx| {
+            ImageLightbox::new(data, natural, false, window, cx)
+                .with_actions(LightboxActions { name, source: None })
+        });
+        self.subscribe_media_lightbox(&lightbox, window, cx);
+        self.media_items = Vec::new();
+        self.media_lightbox = Some(lightbox);
+        cx.notify();
+    }
+
+    fn subscribe_media_lightbox(
+        &mut self,
+        lightbox: &Entity<ImageLightbox>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._media_sub = Some(cx.subscribe_in(
+            lightbox,
+            window,
+            |this: &mut Self, _, event: &ImageLightboxEvent, window, cx| match event {
+                // 只丢实体，不动正在跑的这条订阅（同文件预览）
+                ImageLightboxEvent::Dismissed => {
+                    this.media_lightbox = None;
+                    this.pending_media = None;
+                    cx.notify();
+                }
+                ImageLightboxEvent::Navigate(target) => {
+                    this.navigate_media_viewer(*target, window, cx);
+                }
+                ImageLightboxEvent::Copied => {
+                    this.toast(ToastKind::Info, t("agentSession", "imageCopiedPng").to_string(), cx);
+                }
+                ImageLightboxEvent::Saved(path) => {
+                    let path = path.display().to_string();
+                    this.toast(ToastKind::Info, tr!("agentSession", "imageSaved", path = path), cx);
+                }
+                ImageLightboxEvent::ActionFailed(err) => {
+                    let error = err.clone();
+                    this.toast(
+                        ToastKind::Error,
+                        tr!("agentSession", "imageActionFailed", error = error),
+                        cx,
+                    );
+                }
+            },
+        ));
+    }
+
     /// 打开图片查看器（画廊 = `items`，从第 `index` 张开始）。图片还没解好时先记下，
     /// 资源到了视图重画时再开（见 [`Self::retry_pending_media`]）。
     pub(super) fn open_media_viewer(
@@ -417,32 +561,7 @@ impl AgentSessionView {
                         .with_gallery(LightboxGallery { index, count })
                         .with_actions(actions)
                 });
-                self._media_sub = Some(cx.subscribe_in(
-                    &lightbox,
-                    window,
-                    |this: &mut Self, _, event: &ImageLightboxEvent, window, cx| match event {
-                        // 只丢实体，不动正在跑的这条订阅（同文件预览）
-                        ImageLightboxEvent::Dismissed => {
-                            this.media_lightbox = None;
-                            this.pending_media = None;
-                            cx.notify();
-                        }
-                        ImageLightboxEvent::Navigate(target) => {
-                            this.navigate_media_viewer(*target, window, cx);
-                        }
-                        ImageLightboxEvent::Copied => {
-                            this.toast(ToastKind::Info, t("agentSession", "imageCopiedPng").to_string(), cx);
-                        }
-                        ImageLightboxEvent::Saved(path) => {
-                            let path = path.display().to_string();
-                            this.toast(ToastKind::Info, tr!("agentSession", "imageSaved", path = path), cx);
-                        }
-                        ImageLightboxEvent::ActionFailed(err) => {
-                            let error = err.clone();
-                            this.toast(ToastKind::Error, tr!("agentSession", "imageActionFailed", error = error), cx);
-                        }
-                    },
-                ));
+                self.subscribe_media_lightbox(&lightbox, window, cx);
                 self.media_items = items;
                 self.media_lightbox = Some(lightbox);
             }

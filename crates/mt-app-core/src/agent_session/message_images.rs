@@ -1,5 +1,6 @@
-//! 会话正文里的 Markdown 图片（orca `media/images/NativeChatMarkdownImage.tsx`、
-//! `shared/native-chat/media/remote-chat-image-url.ts`，R3#20 / #21）。
+//! 会话正文里的 Markdown 图片与 Mermaid 图（orca `media/images/NativeChatMarkdownImage.tsx`、
+//! `shared/native-chat/media/remote-chat-image-url.ts`、`NativeChatMarkdown.tsx` 的
+//! `renderMermaid`，R3#20 / #21 / #40）。
 //!
 //! 正文整体仍按「不读盘、不联网」清洗（图片一律退成 alt 文字），只有**独占一行**的图片
 //! （`![alt](src)`、`[![alt](src)](href)`，一行可以并排几张）被单独拎出来，由会话视图自己画：
@@ -17,11 +18,13 @@ pub struct MdImageRef {
     pub href: Option<String>,
 }
 
-/// 正文按独占一行的图片切开后的一段。
+/// 正文按独占一行的图片、```mermaid 围栏切开后的一段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessageSegment {
     Text(String),
     Images(Vec<MdImageRef>),
+    /// 一块闭合的 ```mermaid 围栏：`code` 是图表正文，`fence` 是含围栏的原文（画不出来时照它显示源码）。
+    Mermaid { code: String, fence: String },
 }
 
 /// 图片从哪儿来。
@@ -140,15 +143,56 @@ fn parse_image_line(line: &str) -> Option<Vec<MdImageRef>> {
     (!images.is_empty()).then_some(images)
 }
 
-/// 把正文按独占一行的图片切开；没有这样的图片时返回 `None`（照旧整段一个 TextView）。
-/// 代码围栏里的不算。相邻的图片行并成一组（画廊里按组左右切换）。
+/// 一行是不是 ```mermaid 围栏的开头（`~~~mermaid` 同理），返回围栏记号。
+fn mermaid_fence_open(line: &str) -> Option<&'static str> {
+    let t = line.trim();
+    for mark in ["```", "~~~"] {
+        if let Some(info) = t.strip_prefix(mark)
+            && info.trim().eq_ignore_ascii_case("mermaid")
+        {
+            return Some(mark);
+        }
+    }
+    None
+}
+
+/// 把正文按独占一行的图片与 ```mermaid 围栏切开；都没有时返回 `None`（照旧整段一个 TextView）。
+/// 别的代码围栏里的不算；没闭合的 mermaid 围栏留在文字里。相邻的图片行并成一组（画廊里按组左右切换）。
 pub fn split_standalone_images(markdown: &str) -> Option<Vec<MessageSegment>> {
     let mut segments: Vec<MessageSegment> = Vec::new();
     let mut text = String::new();
     let mut in_fence = false;
     let mut found = false;
-    for line in markdown.split_inclusive('\n') {
+    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
         let trimmed = line.trim_start();
+        if !in_fence && let Some(mark) = mermaid_fence_open(line) {
+            // 收尾围栏：同一种记号、至少三个、整行只有它
+            let mark_char = if mark == "```" { '`' } else { '~' };
+            let close = lines[i..].iter().position(|l| {
+                let t = l.trim();
+                t.len() >= 3 && t.chars().all(|c| c == mark_char)
+            });
+            if let Some(rel) = close {
+                let body: String = lines[i..i + rel].concat();
+                let fence: String = lines[i - 1..i + rel + 1].concat();
+                i += rel + 1;
+                found = true;
+                if !text.trim().is_empty() {
+                    segments.push(MessageSegment::Text(std::mem::take(&mut text)));
+                } else {
+                    text.clear();
+                }
+                segments.push(MessageSegment::Mermaid {
+                    code: body.trim_end().to_string(),
+                    fence: fence.trim_end().to_string(),
+                });
+                continue;
+            }
+        }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
             text.push_str(line);
@@ -218,6 +262,26 @@ mod tests {
                 MessageSegment::Text("\nAfter\n".into()),
             ]
         );
+    }
+
+    #[test]
+    fn mermaid_fences_become_their_own_segment() {
+        let md = "图：\n```mermaid\ngraph TD\n  A-->B\n```\n结束\n";
+        let segs = split_standalone_images(md).expect("有 mermaid 围栏");
+        assert_eq!(
+            segs,
+            vec![
+                MessageSegment::Text("图：\n".into()),
+                MessageSegment::Mermaid {
+                    code: "graph TD\n  A-->B".into(),
+                    fence: "```mermaid\ngraph TD\n  A-->B\n```".into(),
+                },
+                MessageSegment::Text("结束\n".into()),
+            ]
+        );
+        // 没闭合的围栏、别的语言不切
+        assert_eq!(split_standalone_images("```mermaid\ngraph TD\n"), None);
+        assert_eq!(split_standalone_images("```rust\nfn a() {}\n```\n"), None);
     }
 
     #[test]

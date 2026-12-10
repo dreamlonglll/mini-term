@@ -75,6 +75,11 @@ pub(super) enum RowSegment {
     /// 清洗 + 路径链接后的 Markdown。
     Markdown(SharedString),
     Images(Vec<super::chat_images::RowImage>),
+    /// ```mermaid 围栏（R3#40）：`fence` 是含围栏的源码（画好之前 / 画不出来时显示它）。
+    Mermaid {
+        code: std::sync::Arc<str>,
+        fence: SharedString,
+    },
 }
 
 /// 顶部历史加载条的固定高度（orca 的哨兵 40px）。
@@ -838,6 +843,10 @@ fn row_segments(
                     &sanitized, verified,
                 )))
             }
+            MessageSegment::Mermaid { code, fence } => RowSegment::Mermaid {
+                code: std::sync::Arc::from(code),
+                fence: SharedString::from(fence),
+            },
             MessageSegment::Images(images) => RowSegment::Images(
                 images
                     .into_iter()

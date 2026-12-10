@@ -456,6 +456,15 @@ pub(super) fn render_assistant_message(
                     typo,
                     view.clone(),
                 ),
+                RowSegment::Mermaid { code, fence } => super::chat_images::render_mermaid(
+                    &format!("{key}-seg{i}"),
+                    code,
+                    markdown(SharedString::from(format!("{key}-seg{i}-src")), fence.clone())
+                        .into_any_element(),
+                    tokens,
+                    typo,
+                    view.clone(),
+                ),
             }))
             .into_any_element(),
         None => markdown(SharedString::from(key.to_string()), content.clone()).into_any_element(),

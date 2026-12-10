@@ -145,6 +145,7 @@ pub use http::PreviewHttpClient;
 pub(crate) use image_pixels::{FrameGeom, PIXELATE_FROM, PixelTiles, paint_with_tile, visible_src};
 pub(crate) use image_view::{format_dimensions, format_zoom, step_zoom};
 pub use reveal::LineTarget;
+pub(crate) use mermaid::{MermaidAsset, MermaidKey};
 pub use sanitize::sanitize_session_markdown;
 
 use document::{
@@ -162,7 +163,7 @@ use images::{
     IMAGE_RELOAD_DEBOUNCE, ReloadDebounce, ViewerImage, ViewerImageHolds, evict_viewer_image,
     local_image_resource, release_viewer_images,
 };
-use mermaid::{MermaidKey, release_mermaid_assets};
+use mermaid::release_mermaid_assets;
 use preview::MdCache;
 use reveal::PendingReveal;
 use view_motion::{seg_tween, strip_tween};
