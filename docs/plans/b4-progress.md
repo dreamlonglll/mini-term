@@ -188,6 +188,23 @@
 
 | 提交 | 内容 |
 |---|---|
+| `4fc5662b` | 阶段 1–2：发送 / 停止合一、控件行收缩、模型弹层、权限四档、Plan 独立、Interrupt & send、schema v6 |
+| `3de15aac` | 阶段 4：排队卡（原地编辑、拖拽重排、立即发送三态、Send all、行数封顶、跨重启保留） |
+| `ace96b1b` | 阶段 6 部分：Codex 审批 availableDecisions、矮面板输入卡与空态、新会话首条消息 |
+| `8099e665` | 阶段 3：补全菜单、宿主斜杠命令、提示条、隐藏字符、回复条 |
+| `18c37ebb` | 阶段 5 部分：行内 pill、长粘贴只给路径、非图片文件转 pill、附件筛选、拖放遮罩、图片编号、草稿回复对象 |
+| `f9b69581` | ↑↓ 取回历史边界、交接文档 |
 
 ## 验证
+
+最后一轮（`f9b69581` 之上）：
+
+- `cargo test -p mt-app-core --lib`：558 passed
+- `cargo test -p mt-service`：lib 210 passed；`agent_session_smoke` 17 passed / 1 ignored；`headless_service_smoke` 2 passed；
+  `agent_session_real_e2e` 5 ignored
+- `cargo test -p mt-app --bin mini-term`：1354 passed / 4 ignored
+- `cargo test -p mt-i18n`：全过（每语言 2591 条）
+- `cargo clippy -p mt-app -p mt-app-core -p mt-service --all-targets`：102 条（基线 103，无新增；少的一条是
+  `mod.rs` 里被重写掉的 collapsible if）
+- `cargo build -p mt-app`：通过（唯一告警 `timeline.rs` `project_rows` 未使用，基线已有）
 
