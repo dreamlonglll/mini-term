@@ -127,13 +127,36 @@ pub enum PermissionMode {
     AcceptEdits,
     /// 规划只读模式，不直接落盘修改。
     Plan,
-    /// 全自动放行（Codex `never`；Claude `auto`）。
+    /// 替你审批（orca「Approve for me」；Codex `never` + 工作区沙箱；Claude `auto`）。
     Auto,
+    /// 完全放行（orca「Full access」：从不询问；Claude `bypassPermissions`，Codex `never` +
+    /// `danger-full-access`）。B4 新增：旧版本读库时不认识 `fullAccess`，按「手动审批」读出
+    /// （收紧，不会放宽）。
+    FullAccess,
 }
 
 impl PermissionMode {
     pub fn all() -> &'static [Self] {
-        &[Self::Manual, Self::AcceptEdits, Self::Plan, Self::Auto]
+        &[
+            Self::Manual,
+            Self::AcceptEdits,
+            Self::Plan,
+            Self::Auto,
+            Self::FullAccess,
+        ]
+    }
+
+    /// 权限选择器里给这个 agent 列的模式（orca `agentChatPermissionModes`，从少到多）。Plan 不在
+    /// 这里——它是独立的「交互模式」维度，由 Plan 芯片 / `/plan` 进出。
+    pub fn modes_for(driver: AgentDriverKind) -> &'static [Self] {
+        match driver {
+            AgentDriverKind::ClaudeStream => {
+                &[Self::Manual, Self::AcceptEdits, Self::Auto, Self::FullAccess]
+            }
+            AgentDriverKind::CodexAppServer => &[Self::Manual, Self::Auto, Self::FullAccess],
+            // agy 的 ACP `mode` 只有 default / accept-edits / auto / plan，没有完全放行
+            AgentDriverKind::AgyAcp => &[Self::Manual, Self::AcceptEdits, Self::Auto],
+        }
     }
 
     /// Claude CLI `--permission-mode` / `set_permission_mode` 线缆取值。
@@ -143,6 +166,7 @@ impl PermissionMode {
             Self::AcceptEdits => "acceptEdits",
             Self::Plan => "plan",
             Self::Auto => "auto",
+            Self::FullAccess => "bypassPermissions",
         }
     }
 
@@ -151,7 +175,8 @@ impl PermissionMode {
         match raw {
             "acceptEdits" => Self::AcceptEdits,
             "plan" => Self::Plan,
-            "auto" | "bypassPermissions" => Self::Auto,
+            "auto" => Self::Auto,
+            "bypassPermissions" => Self::FullAccess,
             _ => Self::Manual,
         }
     }
@@ -162,7 +187,7 @@ impl PermissionMode {
             Self::Manual => "untrusted",
             Self::AcceptEdits => "on-request",
             Self::Plan => "on-request",
-            Self::Auto => "never",
+            Self::Auto | Self::FullAccess => "never",
         }
     }
 
@@ -170,6 +195,7 @@ impl PermissionMode {
     pub fn as_codex_sandbox(self) -> &'static str {
         match self {
             Self::Plan => "read-only",
+            Self::FullAccess => "danger-full-access",
             Self::Manual | Self::AcceptEdits | Self::Auto => "workspace-write",
         }
     }
@@ -178,7 +204,9 @@ impl PermissionMode {
         if sandbox == Some("read-only") || sandbox == Some("readOnly") {
             return Self::Plan;
         }
+        let full = sandbox == Some("danger-full-access") || sandbox == Some("dangerFullAccess");
         match approval {
+            "never" if full => Self::FullAccess,
             "never" => Self::Auto,
             "on-request" => Self::AcceptEdits,
             _ => Self::Manual,
@@ -186,12 +214,13 @@ impl PermissionMode {
     }
 
     /// ACP `mode` 配置项线缆取值（实测 `agy acp`: `default` / `accept-edits` / `auto` / `plan`）。
+    /// agy 没有完全放行，`FullAccess` 退到 `auto`（选择器里本来也不列）。
     pub fn as_acp_mode(self) -> &'static str {
         match self {
             Self::Manual => "default",
             Self::AcceptEdits => "accept-edits",
             Self::Plan => "plan",
-            Self::Auto => "auto",
+            Self::Auto | Self::FullAccess => "auto",
         }
     }
 
@@ -1408,6 +1437,10 @@ pub struct AgentThreadState {
     /// 有一次回合收尾的自动冲刷被编辑租约挡下了：租约放开时补发队首。
     #[serde(default)]
     pub queue_drain_blocked: bool,
+    /// 「打断并发送」（orca `Interrupt & send`）：这条排队消息等当前回合被打断后立即发出
+    /// （agent 不支持回合中插话时，插话 = 先取消当前回合再发）。回合一收尾就清。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_after_interrupt: Option<u64>,
     /// 下一条排队消息的 id（会话内自增；排队不落盘，重启后从 0 重新数即可）。
     #[serde(default)]
     pub next_queue_id: u64,
@@ -1463,6 +1496,7 @@ impl AgentThreadState {
             queue_paused: false,
             queue_edit_hold: None,
             queue_drain_blocked: false,
+            send_after_interrupt: None,
             next_queue_id: 0,
             usage: ThreadUsageSummary::default(),
             last_error: None,
@@ -1662,6 +1696,10 @@ pub enum DriverEvent {
         record: Option<InteractionRecord>,
     },
     ModeChanged(PermissionMode),
+    /// Plan 模式期间在权限选择器里改了权限档：只改「退出 Plan 后回到的那一档」
+    /// （orca 的 Plan 是独立的 interactionMode 维度，权限选择器显示与修改的是底下那一档）。
+    /// 不在 Plan 模式时忽略。
+    PlanBaseModeChanged(PermissionMode),
     ModelChanged(String),
     EffortChanged(Option<String>),
     UsageUpdated {

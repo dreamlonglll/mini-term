@@ -658,6 +658,10 @@ fn codex_turn_sandbox_policy(mode: PermissionMode, thread_sandbox: Option<&Value
     if mode == PermissionMode::Plan {
         return json!({ "type": "readOnly" });
     }
+    // Full access：不受沙箱限制（orca `danger-full-access`：可改任意文件、可联网）
+    if mode == PermissionMode::FullAccess {
+        return json!({ "type": "dangerFullAccess" });
+    }
     match thread_sandbox {
         Some(policy)
             if policy

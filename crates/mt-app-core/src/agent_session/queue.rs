@@ -114,6 +114,36 @@ impl AgentThreadState {
         (outcome, self.drain_after_release())
     }
 
+    /// 「打断并发送」（orca `Interrupt & send`）：把这条挪到队首、记下「回合一被打断就发它」，
+    /// 并解除暂停（用户明确要立刻发这条）。返回是否还要发打断请求（已在停止中就不用再发）；
+    /// 这条不在队列里时什么都不做、返回 `None`。
+    pub fn mark_send_after_interrupt(&mut self, id: u64) -> Option<bool> {
+        let idx = self.queued_index(id)?;
+        let item = self.queued_prompts.remove(idx);
+        self.queued_prompts.insert(0, item);
+        self.queue_paused = false;
+        self.send_after_interrupt = Some(id);
+        Some(self.status == AgentRunStatus::Working)
+    }
+
+    /// 回合收尾：被打断且有一条「打断并发送」在等，就把它挪到队首、返回 `true`（调用方冲刷
+    /// 队首）；无论哪种收尾，标记都清掉（正常完成本来就会冲刷队首；失败暂停时留在队里等用户处理）。
+    pub fn settle_send_after_interrupt(&mut self, interrupted: bool) -> bool {
+        let Some(id) = self.send_after_interrupt.take() else {
+            return false;
+        };
+        if !interrupted {
+            return false;
+        }
+        let Some(idx) = self.queued_index(id) else {
+            return false;
+        };
+        let item = self.queued_prompts.remove(idx);
+        self.queued_prompts.insert(0, item);
+        self.queue_paused = false;
+        true
+    }
+
     /// 此前有一次冲刷被编辑租约挡下、而现在挡路的那条已经不在（删除 / 立即发送）或租约已放开、
     /// 且会话空闲时，取出该补发的队首；否则 `None`。
     pub fn drain_after_release(&mut self) -> Option<ComposerSubmission> {
@@ -283,6 +313,32 @@ mod tests {
             QueuedEditOutcome::Removed
         );
         assert!(st.queued_prompts.is_empty());
+    }
+
+    #[test]
+    fn interrupt_and_send_moves_the_message_to_the_head_and_flushes_after_the_stop() {
+        let mut st = state();
+        st.enqueue_prompt(sub("A"));
+        let b = st.enqueue_prompt(sub("B"));
+        st.queue_paused = true;
+        // 运行中：要发打断请求；挪到队首并解除暂停
+        assert_eq!(st.mark_send_after_interrupt(b), Some(true));
+        assert_eq!(st.queued_prompts[0].id, b);
+        assert!(!st.queue_paused);
+        // 停止中再点：不用再发打断
+        st.status = AgentRunStatus::Stopping;
+        assert_eq!(st.mark_send_after_interrupt(b), Some(false));
+        // 回合被打断：冲刷队首（就是它），标记清掉
+        st.queued_prompts.swap(0, 1);
+        assert!(st.settle_send_after_interrupt(true));
+        assert_eq!(st.queued_prompts[0].id, b);
+        assert!(st.send_after_interrupt.is_none());
+        // 正常完成 / 不在队里：不额外冲刷
+        st.send_after_interrupt = Some(b);
+        assert!(!st.settle_send_after_interrupt(false));
+        st.send_after_interrupt = Some(999);
+        assert!(!st.settle_send_after_interrupt(true));
+        assert_eq!(st.mark_send_after_interrupt(999), None);
     }
 
     #[test]

@@ -35,6 +35,18 @@ struct NewAgentSessionForm {
     busy: bool,
 }
 
+impl NewAgentSessionForm {
+    /// 换 agent 时，新 agent 没有的权限档（如 agy 没有完全访问）回落到「请求审批」。
+    fn set_driver(&mut self, driver: AgentDriverKind) {
+        self.driver = driver;
+        if self.mode != PermissionMode::Plan
+            && !PermissionMode::modes_for(driver).contains(&self.mode)
+        {
+            self.mode = PermissionMode::Manual;
+        }
+    }
+}
+
 impl Render for NewAgentSessionForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -75,7 +87,7 @@ impl Render for NewAgentSessionForm {
                                 "Claude Code",
                                 self.driver == AgentDriverKind::ClaudeStream,
                                 cx.listener(|this, _, _window, cx| {
-                                    this.driver = AgentDriverKind::ClaudeStream;
+                                    this.set_driver(AgentDriverKind::ClaudeStream);
                                     cx.notify();
                                 }),
                             ))
@@ -85,7 +97,7 @@ impl Render for NewAgentSessionForm {
                                 "Codex",
                                 self.driver == AgentDriverKind::CodexAppServer,
                                 cx.listener(|this, _, _window, cx| {
-                                    this.driver = AgentDriverKind::CodexAppServer;
+                                    this.set_driver(AgentDriverKind::CodexAppServer);
                                     cx.notify();
                                 }),
                             ))
@@ -95,7 +107,7 @@ impl Render for NewAgentSessionForm {
                                 "Antigravity (agy)",
                                 self.driver == AgentDriverKind::AgyAcp,
                                 cx.listener(|this, _, _window, cx| {
-                                    this.driver = AgentDriverKind::AgyAcp;
+                                    this.set_driver(AgentDriverKind::AgyAcp);
                                     cx.notify();
                                 }),
                             )),
@@ -117,7 +129,12 @@ impl Render for NewAgentSessionForm {
                             .flex()
                             .flex_wrap()
                             .gap(px(6.0))
-                            .children(PermissionMode::all().iter().map(|&mode| {
+                            // 权限档按 agent 区分（orca 每家可选的档不同）；Plan 独立于权限，另列一项
+                            .children(
+                                PermissionMode::modes_for(self.driver)
+                                    .iter()
+                                    .chain(std::iter::once(&PermissionMode::Plan))
+                                    .map(|&mode| {
                                 choice_pill(
                                     SharedString::from(format!("pm-{mode:?}")),
                                     permission_mode_label(mode),
@@ -127,7 +144,8 @@ impl Render for NewAgentSessionForm {
                                         cx.notify();
                                     }),
                                 )
-                            })),
+                                    }),
+                            ),
                     ),
             )
             // 可选独立 Git Worktree 隔离

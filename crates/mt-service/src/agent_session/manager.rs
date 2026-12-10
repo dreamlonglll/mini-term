@@ -573,9 +573,28 @@ impl AgentSessionManager {
         };
 
         let steering = is_working && submission.steer && can_steer;
+        // 不支持回合中插话的 agent 要插话：先打断当前回合、等它收尾再发（orca `Interrupt & send`）
+        let interrupt_and_send = is_busy && submission.steer && !can_steer;
         if is_busy && !steering {
-            slot.state.write().enqueue_prompt(submission);
+            let (needs_interrupt, patch) = {
+                let mut st = slot.state.write();
+                let qid = st.enqueue_prompt(submission);
+                let needs_interrupt = if interrupt_and_send {
+                    st.mark_send_after_interrupt(qid).unwrap_or(false)
+                } else {
+                    false
+                };
+                let patch = (!slot.ephemeral)
+                    .then(|| ThreadWritePatch::meta_only(&st, true, slot.tab_order));
+                (needs_interrupt, patch)
+            };
+            if let Some(patch) = patch {
+                self.persist.enqueue(patch, false);
+            }
             slot.bump_revision();
+            if needs_interrupt {
+                self.interrupt(id);
+            }
             self.emit_event(AgentManagerEvent {
                 session_id: id.clone(),
                 project_id,
@@ -1098,6 +1117,19 @@ impl AgentSessionManager {
         Ok(())
     }
 
+    /// Plan 模式期间改权限档：只记下退出 Plan 后回到的那一档（不下发给 CLI —— CLI 此刻仍在
+    /// Plan，退出 Plan 时 `set_permission_mode` 才把它带过去）。不在 Plan 时直接切档。
+    pub fn set_plan_base_mode(self: &Arc<Self>, id: &AgentSessionId, mode: PermissionMode) {
+        let in_plan = self
+            .snapshot(id)
+            .is_some_and(|st| st.permission_mode == PermissionMode::Plan);
+        if in_plan {
+            self.apply_driver_event(id, DriverEvent::PlanBaseModeChanged(mode));
+        } else {
+            self.set_permission_mode(id, mode);
+        }
+    }
+
     /// 动态切换权限模式（Claude / Agy 立即下发协议控制请求，Codex 下一回合起生效）。
     pub fn set_permission_mode(self: &Arc<Self>, id: &AgentSessionId, mode: PermissionMode) {
         self.apply_driver_event(id, DriverEvent::ModeChanged(mode));
@@ -1305,11 +1337,17 @@ impl AgentSessionManager {
         f: impl FnOnce(&mut AgentThreadState) -> (R, Option<ComposerSubmission>),
     ) -> Option<(R, SubmissionRoute)> {
         let slot = self.sessions.read().get(id).cloned()?;
-        let (result, to_send, project_id) = {
+        let (result, to_send, project_id, patch) = {
             let mut st = slot.state.write();
             let (result, to_send) = f(&mut st);
-            (result, to_send, st.project_id.clone())
+            // 排队消息随附加状态落盘（进程崩溃 / 重启不丢）
+            let patch = (!slot.ephemeral)
+                .then(|| ThreadWritePatch::meta_only(&st, true, slot.tab_order));
+            (result, to_send, st.project_id.clone(), patch)
         };
+        if let Some(patch) = patch {
+            self.persist.enqueue(patch, false);
+        }
         slot.bump_revision();
         self.emit_event(AgentManagerEvent {
             session_id: id.clone(),
@@ -1392,37 +1430,49 @@ impl AgentSessionManager {
         });
     }
 
-    /// §5.6：立即发送排队中的指定消息（运行中且支持 Steer 时插话发送，空闲时直接发送，否则置顶队首）。
-    /// 返回实际去向（`Dropped` = 这条已经不在 / 只是被置顶）。
+    /// §5.6：立即发送排队中的指定消息（orca 排队卡的 Steer / Interrupt & send / Send）：
+    /// 运行中且支持插话时插话发送；空闲时直接发送；运行中 / 停止中但不支持插话时「打断并发送」——
+    /// 挪到队首、打断当前回合，收尾后立刻发它。连接中只置顶。
+    /// 返回实际去向（`Dropped` = 这条已经不在 / 等打断后再发 / 只是被置顶）。
     pub fn send_queued_now(self: &Arc<Self>, id: &AgentSessionId, queue_id: u64) -> SubmissionRoute {
-        self.mutate_queue(id, |st| {
-            let Some(index) = st.queued_index(queue_id) else {
-                return ((), None);
-            };
-            let is_working = st.status == AgentRunStatus::Working;
-            let is_busy = matches!(
-                st.status,
-                AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
-            );
-            let can_steer = st.capabilities.can_steer;
-            st.queue_paused = false;
+        let mut needs_interrupt = false;
+        let route = self
+            .mutate_queue(id, |st| {
+                let Some(index) = st.queued_index(queue_id) else {
+                    return ((), None);
+                };
+                let is_working = st.status == AgentRunStatus::Working;
+                let is_stopping = st.status == AgentRunStatus::Stopping;
+                let is_busy = matches!(
+                    st.status,
+                    AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+                );
+                let can_steer = st.capabilities.can_steer;
+                st.queue_paused = false;
 
-            if is_working && can_steer {
-                let mut item = st.take_queued(queue_id).expect("index checked").submission;
-                item.steer = true;
-                ((), Some(item))
-            } else if !is_busy {
-                let mut item = st.take_queued(queue_id).expect("index checked").submission;
-                item.steer = false;
-                ((), Some(item))
-            } else {
-                // 不支持 steer 且正在运行：置顶到队首，待本回合结束最先发送
-                let item = st.queued_prompts.remove(index);
-                st.queued_prompts.insert(0, item);
-                ((), None)
-            }
-        })
-        .map_or(SubmissionRoute::Dropped, |(_, route)| route)
+                if is_working && can_steer {
+                    let mut item = st.take_queued(queue_id).expect("index checked").submission;
+                    item.steer = true;
+                    ((), Some(item))
+                } else if !is_busy {
+                    let mut item = st.take_queued(queue_id).expect("index checked").submission;
+                    item.steer = false;
+                    ((), Some(item))
+                } else if is_working || is_stopping {
+                    needs_interrupt = st.mark_send_after_interrupt(queue_id).unwrap_or(false);
+                    ((), None)
+                } else {
+                    // 连接中：置顶到队首，连上后的第一个回合结束时最先发送
+                    let item = st.queued_prompts.remove(index);
+                    st.queued_prompts.insert(0, item);
+                    ((), None)
+                }
+            })
+            .map_or(SubmissionRoute::Dropped, |(_, route)| route);
+        if needs_interrupt {
+            self.interrupt(id);
+        }
+        route
     }
 
     /// §5.6：恢复因回合失败而暂停的排队发送；若会话当前空闲则立刻弹出队首发出

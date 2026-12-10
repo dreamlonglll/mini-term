@@ -20,13 +20,13 @@ use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
     PendingRewind, PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, ToolStatus,
-    TurnDiffRef, TurnStatus, estimate_turn_visual_rows,
+    TurnDiffRef, TurnStatus, apply_thread_extras, encode_thread_extras, estimate_turn_visual_rows,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DB_FILE_NAME: &str = "agent_sessions.db";
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
 const SCHEMA: &str = "
@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS agent_threads (
     tab_order        INTEGER NOT NULL DEFAULT 0,
     usage_json       TEXT,
     pending_rewind   TEXT,
+    extras_json      TEXT,
     created_at_ms    INTEGER NOT NULL,
     updated_at_ms    INTEGER NOT NULL
 );
@@ -160,6 +161,8 @@ pub struct ThreadMetaRow {
     pub tab_order: i64,
     pub usage: ThreadUsageSummary,
     pub pending_rewind: Option<PendingRewind>,
+    /// 附加状态（模型目录、Plan 前模式、排队消息，见 `mt_app_core::agent_session::thread_extras`）。
+    pub extras_json: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -182,6 +185,7 @@ impl ThreadMetaRow {
             tab_order,
             usage: state.usage.clone(),
             pending_rewind: state.pending_rewind.clone(),
+            extras_json: encode_thread_extras(state),
             created_at_ms: state.created_at_ms,
             updated_at_ms: state.updated_at_ms,
         }
@@ -559,7 +563,7 @@ impl AgentSessionDb {
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
                     title, custom_title, model, reasoning_effort, permission_mode, usage_json,
-                    created_at_ms, updated_at_ms, pending_rewind
+                    created_at_ms, updated_at_ms, pending_rewind, extras_json
              FROM agent_threads
              WHERE is_open_tab = 1
              ORDER BY project_id ASC, tab_order ASC, created_at_ms ASC",
@@ -615,7 +619,7 @@ impl AgentSessionDb {
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
                     title, custom_title, model, reasoning_effort, permission_mode, usage_json,
-                    created_at_ms, updated_at_ms, pending_rewind
+                    created_at_ms, updated_at_ms, pending_rewind, extras_json
              FROM agent_threads
              WHERE driver = ?1 AND cli_session_id = ?2
              ORDER BY updated_at_ms DESC
@@ -894,8 +898,8 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
         "INSERT INTO agent_threads (
             id, project_id, driver, cwd, worktree_branch, cli_session_id,
             title, custom_title, model, reasoning_effort, permission_mode, is_open_tab, tab_order,
-            usage_json, created_at_ms, updated_at_ms, pending_rewind
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            usage_json, created_at_ms, updated_at_ms, pending_rewind, extras_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(id) DO UPDATE SET
             cwd = excluded.cwd,
             worktree_branch = excluded.worktree_branch,
@@ -909,7 +913,8 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
             tab_order = excluded.tab_order,
             usage_json = excluded.usage_json,
             updated_at_ms = excluded.updated_at_ms,
-            pending_rewind = excluded.pending_rewind",
+            pending_rewind = excluded.pending_rewind,
+            extras_json = excluded.extras_json",
         params![
             meta.id.as_str(),
             meta.project_id,
@@ -928,6 +933,7 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
             meta.created_at_ms,
             meta.updated_at_ms,
             pending_rewind_json,
+            meta.extras_json,
         ],
     )?;
     Ok(())
@@ -1046,6 +1052,8 @@ fn init_connection(conn: &Connection) -> Result<()> {
     ensure_column(conn, "agent_threads", "reasoning_effort", "TEXT")?;
     ensure_column(conn, "agent_turns", "cli_anchor", "TEXT")?;
     ensure_column(conn, "agent_threads", "pending_rewind", "TEXT")?;
+    // v6（B4）：模型目录 / Plan 前模式 / 排队消息的附加状态
+    ensure_column(conn, "agent_threads", "extras_json", "TEXT")?;
     migrate_legacy_turn_items(conn)?;
     // 只往上抬版本号：更新的版本写过的库被旧版本打开时不把版本号改回去
     conn.execute(
@@ -1122,13 +1130,14 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
     let pending_rewind = pending_rewind_raw
         .as_deref()
         .and_then(|s| serde_json::from_str::<PendingRewind>(s).ok());
+    let extras_raw: Option<String> = row.get(15)?;
 
     let usage = usage_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<ThreadUsageSummary>(s).ok())
         .unwrap_or_default();
 
-    Ok(AgentThreadState {
+    let mut state = AgentThreadState {
         id,
         project_id,
         driver,
@@ -1157,13 +1166,16 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         queue_paused: false,
         queue_edit_hold: None,
         queue_drain_blocked: false,
+        send_after_interrupt: None,
         next_queue_id: 0,
         usage,
         last_error: None,
         pending_rewind,
         created_at_ms,
         updated_at_ms,
-    })
+    };
+    apply_thread_extras(&mut state, extras_raw.as_deref());
+    Ok(state)
 }
 
 fn load_turns(conn: &Connection, id: &AgentSessionId) -> Result<Vec<AgentTurn>> {
@@ -1316,12 +1328,15 @@ fn load_turns_page_conn(
     })
 }
 
+/// ⚠️ 旧版本只认 manual / acceptEdits / plan / auto，读到不认识的值按 manual（收紧）读出，
+/// 所以新增的 `fullAccess` 对旧版本是安全的。
 fn permission_mode_to_db(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Manual => "manual",
         PermissionMode::AcceptEdits => "acceptEdits",
         PermissionMode::Plan => "plan",
         PermissionMode::Auto => "auto",
+        PermissionMode::FullAccess => "fullAccess",
     }
 }
 
@@ -1330,6 +1345,7 @@ fn permission_mode_from_db(raw: &str) -> PermissionMode {
         "acceptEdits" => PermissionMode::AcceptEdits,
         "plan" => PermissionMode::Plan,
         "auto" => PermissionMode::Auto,
+        "fullAccess" => PermissionMode::FullAccess,
         _ => PermissionMode::Manual,
     }
 }
@@ -1402,6 +1418,59 @@ mod tests {
             .unwrap()
             .expect("persisted thread still queryable by cli id");
         assert_eq!(by_cli.turns.len(), 1);
+    }
+
+    /// B4：排队消息、模型 / effort 目录、Plan 退出后回到的档、完全访问档随库往返（`extras_json`）；
+    /// 恢复出来的队列先暂停，不会一开会话就自动发出去。
+    #[test]
+    fn queue_catalogs_and_plan_base_survive_a_db_roundtrip() {
+        use mt_app_core::agent_session::{ComposerSubmission, EffortOption, ModelOption};
+        let db = AgentSessionDb::open_in_memory().unwrap();
+        let mut st = AgentThreadState::new(
+            AgentSessionId("sess-q".into()),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/workspace/demo"),
+            None,
+            1000,
+        );
+        st.model = Some("claude-sonnet-5-5".into());
+        st.available_models = vec![ModelOption {
+            id: "claude-sonnet-5-5".into(),
+            label: "Sonnet 5.5".into(),
+            ..ModelOption::default()
+        }];
+        st.available_efforts = vec![EffortOption {
+            id: "high".into(),
+            label: "High".into(),
+            description: None,
+        }];
+        st.permission_mode = PermissionMode::Plan;
+        st.pre_plan_mode = Some(PermissionMode::FullAccess);
+        st.enqueue_prompt(ComposerSubmission {
+            text: "排队 A".into(),
+            ..ComposerSubmission::default()
+        });
+        st.enqueue_prompt(ComposerSubmission {
+            text: "排队 B".into(),
+            ..ComposerSubmission::default()
+        });
+        db.save_thread(&st, true, 0).unwrap();
+
+        let loaded = db.load_all_open_tabs().unwrap().remove(0);
+        assert_eq!(loaded.display_model_label().as_deref(), Some("Sonnet 5.5"));
+        assert_eq!(loaded.available_efforts.len(), 1);
+        assert_eq!(loaded.permission_mode, PermissionMode::Plan);
+        assert_eq!(loaded.pre_plan_mode, Some(PermissionMode::FullAccess));
+        let texts: Vec<&str> = loaded.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+        assert_eq!(texts, vec!["排队 A", "排队 B"]);
+        assert!(loaded.queue_paused, "恢复出来的队列先暂停");
+        assert_eq!(permission_mode_from_db("fullAccess"), PermissionMode::FullAccess);
+        assert_eq!(
+            permission_mode_from_db("someFutureMode"),
+            PermissionMode::Manual,
+            "更新版本写下的未知档按最保守的请求审批读"
+        );
     }
 
     fn tool_call(id: &str, status: ToolStatus) -> TimelineItem {

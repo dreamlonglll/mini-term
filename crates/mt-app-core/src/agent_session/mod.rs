@@ -4,6 +4,7 @@
 //! 供 `mt-service::agent_session`（无头运行时）与 `mt-app::agent_session`（GPUI 视图）共用。
 
 pub mod chat_layout;
+pub mod composer_controls;
 pub mod composer_logic;
 pub mod composer_menu;
 pub mod diff_rows;
@@ -15,9 +16,11 @@ pub mod queue;
 pub mod reducer;
 pub mod row_diff;
 pub mod session_context;
+pub mod thread_extras;
 pub mod tools;
 
 pub use chat_layout::*;
+pub use composer_controls::*;
 pub use composer_logic::*;
 pub use composer_menu::*;
 pub use diff_rows::*;
@@ -33,4 +36,5 @@ pub use reducer::{
 };
 pub use row_diff::{KeyedRow, RowDiff, diff_keyed_rows};
 pub use session_context::{build_handoff_context, session_context_for_copy};
+pub use thread_extras::{apply_thread_extras, encode_thread_extras};
 pub use tools::*;

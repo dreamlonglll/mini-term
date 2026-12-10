@@ -85,6 +85,9 @@ impl ClaudeSessionProcess {
             "--replay-user-messages".to_string(),
             "--permission-mode".to_string(),
             permission_mode.as_claude_cli_arg().to_string(),
+            // 允许会话中途切到 Full access（`set_permission_mode bypassPermissions`）；不加的话
+            // Claude 会拒绝：「session was not launched with --dangerously-skip-permissions」
+            "--allow-dangerously-skip-permissions".to_string(),
             "--permission-prompt-tool".to_string(),
             "stdio".to_string(),
             "--forward-subagent-text".to_string(),

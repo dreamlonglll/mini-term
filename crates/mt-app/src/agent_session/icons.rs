@@ -103,20 +103,6 @@ pub(super) const ICON_EDIT: &[Shape] = &[
     ),
 ];
 
-/// MCP / 外部工具连接（折线闪电）。
-pub(super) const ICON_MCP: &[Shape] = &[Shape::line(
-    Ink::Current,
-    STROKE_THIN,
-    Geom::Polygon(&[
-        (u(9.2), u(2.0)),
-        (u(4.0), u(8.8)),
-        (u(8.0), u(8.8)),
-        (u(6.8), u(14.0)),
-        (u(12.0), u(7.2)),
-        (u(8.0), u(7.2)),
-    ]),
-)];
-
 /// 星芒（思考 / 空态 / GUI Agent 会话页签标识）。
 pub(crate) const ICON_SPARKLE: &[Shape] = &[Shape::line(
     Ink::Current,
@@ -269,46 +255,6 @@ pub(super) const ICON_REWIND: &[Shape] = &[
         Ink::Current,
         STROKE_THIN,
         Geom::Polyline(&[(u(3.2), u(3.8)), (u(3.6), u(7.2)), (u(7.0), u(6.8))]),
-    ),
-];
-
-/// 清单（Plan 卡片）。
-pub(super) const ICON_PLAN: &[Shape] = &[
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(6.0), u(4.5)), (u(13.2), u(4.5))]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(6.0), u(8.0)), (u(13.2), u(8.0))]),
-    ),
-    Shape::line(
-        Ink::Current,
-        STROKE_THIN,
-        Geom::Polyline(&[(u(6.0), u(11.5)), (u(13.2), u(11.5))]),
-    ),
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (u(3.4), u(4.5)),
-            r: u(0.9),
-        },
-    ),
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (u(3.4), u(8.0)),
-            r: u(0.9),
-        },
-    ),
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (u(3.4), u(11.5)),
-            r: u(0.9),
-        },
     ),
 ];
 
@@ -537,20 +483,6 @@ pub(super) const ICON_ARROW_DOWN: &[Shape] = &[
     ),
 ];
 
-/// 盾牌（手动审批模式）。
-pub(super) const ICON_SHIELD: &[Shape] = &[Shape::line(
-    Ink::Current,
-    STROKE_THIN,
-    Geom::Polygon(&[
-        (u(8.0), u(2.2)),
-        (u(13.0), u(4.2)),
-        (u(12.6), u(9.2)),
-        (u(8.0), u(13.8)),
-        (u(3.4), u(9.2)),
-        (u(3.0), u(4.2)),
-    ]),
-)];
-
 /// 剪贴板文档（≥32KB 长粘贴文本 pill）。
 pub(super) const ICON_CLIPBOARD: &[Shape] = &[
     Shape::line(
@@ -584,31 +516,6 @@ pub(super) const ICON_CLIPBOARD: &[Shape] = &[
         Ink::Current,
         STROKE_THIN,
         Geom::Polyline(&[(u(5.6), u(10.6)), (u(9.0), u(10.6))]),
-    ),
-];
-
-/// 水平省略号 `···`（极窄面板溢出控件菜单）。
-pub(super) const ICON_MORE: &[Shape] = &[
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (u(3.6), u(8.0)),
-            r: u(1.15),
-        },
-    ),
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (u(8.0), u(8.0)),
-            r: u(1.15),
-        },
-    ),
-    Shape::fill(
-        Ink::Current,
-        Geom::Circle {
-            c: (u(12.4), u(8.0)),
-            r: u(1.15),
-        },
     ),
 ];
 
@@ -963,6 +870,170 @@ pub(super) const ICON_FILE_TEXT: &[Shape] = &[
 pub(super) const ICON_ROTATE_CCW: &[Shape] = &[
     tool_lucide_path("M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"),
     tool_lucide_path("M3 3v5h5"),
+];
+
+// ── B4 输入框图标（Lucide，viewBox 24） ──
+
+/// Lucide `list-end`（排队 / 排队卡行首）。
+pub(super) const ICON_LIST_END: &[Shape] = &[
+    tool_lucide_path("M16 12H3"),
+    tool_lucide_path("M16 6H3"),
+    tool_lucide_path("M10 18H3"),
+    tool_lucide_path("M21 6v10a2 2 0 0 1-2 2h-5"),
+    tool_lucide_path("m16 16-2 2 2 2"),
+];
+
+/// Lucide `corner-down-right`（插话 / Steer queued）。
+pub(super) const ICON_CORNER_DOWN_RIGHT: &[Shape] = &[
+    tool_lucide_path("m15 10 5 5-5 5"),
+    tool_lucide_path("M4 4v7a4 4 0 0 0 4 4h12"),
+];
+
+/// Lucide `circle-stop`（打断并发送）。
+pub(super) const ICON_CIRCLE_STOP: &[Shape] = &[
+    tool_lucide_path(LUCIDE_CIRCLE),
+    tool_lucide_path("M10 9h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z"),
+];
+
+/// Lucide `hand`（权限：Ask for approval）。
+pub(super) const ICON_HAND: &[Shape] = &[
+    tool_lucide_path("M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"),
+    tool_lucide_path("M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"),
+    tool_lucide_path("M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"),
+    tool_lucide_path(
+        "M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15",
+    ),
+];
+
+/// Lucide `file-pen-line`（权限：Accept edits）。
+pub(super) const ICON_FILE_PEN_LINE: &[Shape] = &[
+    tool_lucide_path(
+        "m18 5-2.414-2.414A2 2 0 0 0 14.172 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2",
+    ),
+    tool_lucide_path(
+        "M21.378 12.626a1 1 0 0 0-3.004-3.004l-4.01 4.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z",
+    ),
+    tool_lucide_path("M8 18h1"),
+];
+
+/// Lucide `shield-alert`（权限：Full access，警告色）。
+pub(super) const ICON_SHIELD_ALERT: &[Shape] = &[
+    prompt_lucide_path(SHIELD_OUTLINE),
+    tool_lucide_path("M12 8v4"),
+    prompt_lucide_dot(12.0, 16.0),
+];
+
+/// Lucide `pencil-ruler`（Plan 芯片）。
+pub(super) const ICON_PENCIL_RULER: &[Shape] = &[
+    tool_lucide_path("M13 7 8.7 2.7a2.41 2.41 0 0 0-3.4 0L2.7 5.3a2.41 2.41 0 0 0 0 3.4L7 13"),
+    tool_lucide_path("m8 6 2-2"),
+    tool_lucide_path("m18 16 2-2"),
+    tool_lucide_path("m17 11 4.3 4.3c.94.94.94 2.46 0 3.4l-2.6 2.6c-.94.94-2.46.94-3.4 0L11 17"),
+    tool_lucide_path(
+        "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z",
+    ),
+    tool_lucide_path("m15 5 4 4"),
+];
+
+/// Lucide `x`（芯片悬停时的退出、提示条关闭）。
+pub(super) const ICON_X: &[Shape] = &[tool_lucide_path("M18 6 6 18"), tool_lucide_path("m6 6 12 12")];
+
+/// Lucide `sliders-horizontal`（compact 档的模型 pill）。
+pub(super) const ICON_SLIDERS: &[Shape] = &[
+    tool_lucide_path("M10 5H3"),
+    tool_lucide_path("M12 19H3"),
+    tool_lucide_path("M14 3v4"),
+    tool_lucide_path("M16 17v4"),
+    tool_lucide_path("M21 12h-9"),
+    tool_lucide_path("M21 19h-5"),
+    tool_lucide_path("M21 5h-7"),
+    tool_lucide_path("M8 10v4"),
+    tool_lucide_path("M8 12H3"),
+];
+
+/// Lucide `ellipsis`（More chat controls）。
+pub(super) const ICON_ELLIPSIS: &[Shape] = &[
+    prompt_lucide_dot(5.0, 12.0),
+    prompt_lucide_dot(12.0, 12.0),
+    prompt_lucide_dot(19.0, 12.0),
+];
+
+/// Lucide `trash-2`（排队卡删除 / Clear all）。
+pub(super) const ICON_TRASH: &[Shape] = &[
+    tool_lucide_path("M3 6h18"),
+    tool_lucide_path("M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"),
+    tool_lucide_path("M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"),
+    tool_lucide_path("M10 11v6"),
+    tool_lucide_path("M14 11v6"),
+];
+
+/// Lucide `grip-vertical`（排队卡拖拽把手）。
+pub(super) const ICON_GRIP_VERTICAL: &[Shape] = &[
+    prompt_lucide_dot(9.0, 5.0),
+    prompt_lucide_dot(9.0, 12.0),
+    prompt_lucide_dot(9.0, 19.0),
+    prompt_lucide_dot(15.0, 5.0),
+    prompt_lucide_dot(15.0, 12.0),
+    prompt_lucide_dot(15.0, 19.0),
+];
+
+/// Lucide `paperclip`（拖拽遮罩）。
+pub(super) const ICON_PAPERCLIP: &[Shape] = &[tool_lucide_path(
+    "m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48",
+)];
+
+/// Lucide `file-x`（粘贴没存下的长文本 pill）。
+pub(super) const ICON_FILE_X: &[Shape] = &[
+    tool_lucide_path("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"),
+    tool_lucide_path("M14 2v4a2 2 0 0 0 2 2h4"),
+    tool_lucide_path("m14.5 12.5-5 5"),
+    tool_lucide_path("m9.5 12.5 5 5"),
+];
+
+/// Lucide `package`（技能 pill / 技能补全行）。
+pub(super) const ICON_PACKAGE: &[Shape] = &[
+    tool_lucide_path(
+        "M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z",
+    ),
+    tool_lucide_path("M12 22V12"),
+    tool_lucide_path("m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"),
+    tool_lucide_path("m7.5 4.27 9 5.15"),
+];
+
+/// Lucide `arrow-up-right`（回复条跳到原消息）。
+pub(super) const ICON_ARROW_UP_RIGHT: &[Shape] = &[
+    tool_lucide_path("M7 7h10v10"),
+    tool_lucide_path("M7 17 17 7"),
+];
+
+/// Lucide `send`（纸飞机：排队卡 Send / Send all）。
+pub(super) const ICON_PAPER_PLANE: &[Shape] = &[
+    tool_lucide_path(
+        "M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z",
+    ),
+    tool_lucide_path("m21.854 2.147-10.94 10.939"),
+];
+
+/// Lucide `image-off`（草稿里没能带回来的图片）。
+pub(super) const ICON_IMAGE_OFF: &[Shape] = &[
+    tool_lucide_path("M2 2l20 20"),
+    tool_lucide_path("M10.41 10.41a2 2 0 1 1-2.83-2.83"),
+    tool_lucide_path("M13.5 13.5 6 21"),
+    tool_lucide_path("M18 12l3 3"),
+    tool_lucide_path(
+        "M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59",
+    ),
+    tool_lucide_path("M21 15V5a2 2 0 0 0-2-2H9"),
+];
+
+/// Lucide `hourglass`（长粘贴保存中）。
+pub(super) const ICON_HOURGLASS: &[Shape] = &[
+    tool_lucide_path("M5 22h14"),
+    tool_lucide_path("M5 2h14"),
+    tool_lucide_path(
+        "M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22",
+    ),
+    tool_lucide_path("M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"),
 ];
 
 /// 运行头 / 工具行图标（orca `NATIVE_CHAT_TOOL_ICON_NAMES`）。

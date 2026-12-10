@@ -1,27 +1,33 @@
-//! 原生聊天底部浮空居中 Composer（§5.6 完整实现）：
-//! - 外围透明保留背景图透出，居中按 `typo.max_width_px` 对齐；
+//! 原生聊天底部浮空居中 Composer（B4 对齐 orca `NativeChatComposer`）：
+//! - 外围透明保留背景图透出，居中按 `typo.max_width_px` 对齐；外围留白上 8 下 16、左右 12（≥640px 16）；
+//! - 输入卡：恒定 1px 边框、`p-1.5`、圆角 14px、`shadow-xs`；编辑区 `px-2 py-1`、最小 48px、8 行后滚动；
+//! - 控件行：左组 [+ 附件][权限（只有图标）][Plan 芯片]，右组 [模型 · 选项 pill][上下文环][主圆钮]，
+//!   按实测宽度先进 compact、再按优先级收进「…」（`fit_composer_toolbar`）；
+//! - 32px 主圆钮：空闲 Send、运行中空输入 Stop、单独按住 Ctrl/Cmd ≥150ms 改形
+//!   Queue / Steer / Steer queued / Interrupt & send（`composer_controls`）；
 //! - 排队卡（`N queued` 可折叠、暂停横幅 + Resume / Clear all、重排 / 编辑 / 立即发送 / 删除）；
-//! - `@` / `/` / `$` 补全浮层（分组标题、Recent 置顶、目录项、加载中与错误态、鼠标坐标防抖）；
-//! - 行内不可编辑原子 pill（`InlineToken`：文件 / 技能 / ≥32KB 长粘贴 / 图片）+ 点击打开/预览；
-//! - 附件缩略图区（`gpui_component::attachment::Attachment` 56px 方形、`#n` 多图序号、丢图红框重选）；
-//! - 合并「模型 · effort」弹窗（内嵌搜索框 + 自绘分档滑块：点击/拖动/键盘）；
-//! - 权限模式弹窗（4 项含图标与描述、`Auto` 警告色、`Plan` 芯片、下一条生效 tooltip）；
-//! - 响应式控件行（按实测面板宽度自动收缩文字或折入 `…` 菜单）；
-//! - 16px 上下文环 + 32px 发送/停止合一圆钮（运行中空输入变红 Stop，350ms 防双击）。
+//! - `@` / `/` / `$` 补全浮层；行内不可编辑原子 pill（`InlineToken`）；附件缩略图区；
+//! - 模型弹层（384px、右对齐、多词搜索、↑↓ / Enter、选完不关）+ effort 轨道滑块；
+//! - 权限下拉（288px、左对齐、↑↓ / 首字母 / Enter，描述放 tooltip）。
 
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Axis, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder as _, px,
+    AnyElement, Axis, ClickEvent, Context, Focusable as _, InteractiveElement, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, TextRun, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::attachment::{Attachment, AttachmentMedia, AttachmentStatus};
-use gpui_component::input::{InlineTokenContext, Input, Paste, Textarea};
+use gpui_component::input::{Enter, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea};
 use mt_app_core::agent_session::{
-    AgentDriverKind, AgentRunStatus, AgentThreadState, InlinePillKind, MessageAttachment,
-    PermissionMode, decode_pill_token_id, effort_slider_key_target, is_pasted_image_path,
+    AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerSendInput,
+    ComposerSendState, InlinePillKind, MessageAttachment, ModelPillLabel, PermissionMode,
+    PrimaryButton, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
+    composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
+    fit_composer_toolbar, is_pasted_image_path, model_pill_label, steer_chord_preview,
+    steer_preview_interrupts,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -31,8 +37,10 @@ use crate::ui;
 use super::context_ring::{render_context_popover, render_context_ring_button};
 use super::icons::{
     ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CLIPBOARD, ICON_CLOSE, ICON_EDIT, ICON_FILE, ICON_FOLDER, ICON_IMAGE, ICON_MCP, ICON_MORE,
-    ICON_PLAN, ICON_SHIELD, ICON_SPARKLE, ICON_STOP, icon,
+    ICON_CIRCLE_STOP, ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT, ICON_EDIT,
+    ICON_ELLIPSIS, ICON_FILE, ICON_FILE_PEN_LINE, ICON_FOLDER, ICON_HAND, ICON_IMAGE,
+    ICON_LIST_END, ICON_PENCIL_RULER, ICON_PLUS, ICON_SHIELD_ALERT, ICON_SHIELD_CHECK,
+    ICON_SLIDERS, ICON_SPARKLE, ICON_STOP, ICON_X, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup};
@@ -41,10 +49,68 @@ pub const COMPOSER_CONTEXT: &str = "AgentSessionComposer";
 /// Effort 分档滑块获得焦点时的键位上下文。
 pub const EFFORT_SLIDER_CONTEXT: &str = "AgentEffortSlider";
 
+/// 主圆钮直径（orca `icon-round` size-8）。
+const PRIMARY_BUTTON_PX: f32 = 32.0;
+/// 附件按钮（ghost size-8）。
+const ATTACH_BUTTON_PX: f32 = 32.0;
+/// 只有图标的权限按钮（size-7）。
+const PERMISSION_BUTTON_PX: f32 = 28.0;
+/// 「…」更多控件按钮、compact 档的模型 pill / Plan 芯片（h-6 的方形）。
+const COMPACT_CONTROL_PX: f32 = 24.0;
+/// 上下文环按钮。
+const CONTEXT_RING_PX: f32 = 26.0;
+/// 模型 pill 最大宽（`max-w-64`）。
+const MODEL_PILL_MAX_PX: f32 = 256.0;
+/// 输入卡的边框 + `p-1.5` 内边距（控件行可用宽度要扣掉）。
+const CARD_CHROME_PX: f32 = 2.0 + 12.0;
+
+/// 输入卡外围左右留白（orca composer gutter：`px-3`，视口 ≥640px 时 `px-4`）。
+pub(super) fn composer_gutter_x(panel_width_px: f32) -> f32 {
+    if panel_width_px >= 640.0 { 16.0 } else { 12.0 }
+}
+
+/// 发送快捷键的显示名（orca `getScreenSubmitShortcutLabel`）。
+fn submit_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘Enter"
+    } else {
+        "Ctrl+Enter"
+    }
+}
+
+/// 按当前字号量一段文字的宽（控件行分档用；字体取窗口文字样式，与实际渲染同族）。
+fn measure_text(window: &Window, text: &str, size: gpui::Pixels) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(SharedString::from(text.to_string()), size, &[run], None);
+    shaped.width / px(1.0)
+}
+
+/// 权限选择器显示的那一档：Plan 期间显示退出后回到的那一档（orca Plan 独立于权限）。
+pub(super) fn shown_permission_mode(state: &AgentThreadState) -> PermissionMode {
+    if state.permission_mode == PermissionMode::Plan {
+        state.pre_plan_mode.unwrap_or(PermissionMode::Manual)
+    } else {
+        state.permission_mode
+    }
+}
+
 /// 渲染底部居中浮空 Composer（排队卡 + 补全浮层 + 浮出弹窗 + 输入卡）。
 ///
 /// `input_visible = false`：有待处理的审批 / 提问，交互卡顶替了输入框（orca `composerShown =
 /// prompt === null`），只留排队列表；输入框实体与草稿原样留着，卡片离开后原样回来。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_composer(
     view: &AgentSessionView,
     state: &AgentThreadState,
@@ -52,6 +118,7 @@ pub(super) fn render_composer(
     input_visible: bool,
     tokens: ChatTokens,
     typo: ChatTypography,
+    window: &mut Window,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
     let apply_max_w = move |d: gpui::Div| -> gpui::Div {
@@ -61,47 +128,6 @@ pub(super) fn render_composer(
             d
         }
     };
-    let is_stopping = state.status == AgentRunStatus::Stopping;
-    let is_working = matches!(
-        state.status,
-        AgentRunStatus::Working | AgentRunStatus::Stopping
-    );
-    let can_steer = state.capabilities.can_steer && !is_stopping;
-    let has_text = !view.composer_input.read(cx).value().trim().is_empty()
-        || !view.attachments.is_empty();
-    let is_editing_queued = view.editing_queued.is_some();
-
-    let model_label = state
-        .display_model_label()
-        .unwrap_or_else(|| t("agentSession", "defaultModel").to_string());
-    let show_effort = state.capabilities.can_switch_effort && !state.available_efforts.is_empty();
-    let effort_label = state.display_effort_label();
-    let combined_model_label = match (show_effort, effort_label.as_deref()) {
-        (true, Some(ef)) if !ef.is_empty() => format!("{model_label} · {ef}"),
-        _ => model_label.clone(),
-    };
-
-    let current_mode = state.permission_mode;
-    let mode_label = permission_mode_label(current_mode);
-    let mode_tip: SharedString = if is_working
-        && let Some(applied) = view.applied_turn_mode
-        && applied != current_mode
-    {
-        tr!(
-            "agentSession",
-            "modeNextEffectiveTip",
-            next = mode_label,
-            current = permission_mode_label(applied)
-        )
-        .into()
-    } else {
-        t("agentSession", "modeTip").into()
-    };
-
-    // 响应式控件行档位（宽 >= 560 / 中 420..560 / 极窄 < 420）
-    let compact_controls = view.panel_width_px < 560.0;
-    let ultra_narrow = view.panel_width_px < 420.0;
-
     let queued_bar = render_queued_card(view, state, tokens, typo, cx);
     if !input_visible {
         return div()
@@ -112,6 +138,114 @@ pub(super) fn render_composer(
             .children(queued_bar)
             .into_any_element();
     }
+    let is_editing_queued = view.editing_queued.is_some();
+    let has_draft = view.composer_has_draft(cx);
+    let blocked_reason = view.send_blocked_reason();
+    let send_state = composer_send_state(ComposerSendInput {
+        status: state.status,
+        can_steer: state.capabilities.can_steer,
+        has_draft,
+        blocked: blocked_reason.is_some(),
+        enter_to_queue,
+    });
+    let composer_focused = view
+        .composer_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
+    // 按住 Ctrl/Cmd ≥150ms 的改形；Send 禁用时只有「立即发出队首」可改（orca 同口径）
+    let preview = if is_editing_queued {
+        None
+    } else {
+        steer_chord_preview(
+            view.steer_chord_held && composer_focused,
+            view.completion.is_some(),
+            send_state,
+            has_draft,
+            state.status == AgentRunStatus::Working && !state.queued_prompts.is_empty(),
+        )
+        .filter(|p| {
+            *p == SteerPreview::SteerQueued
+                || !matches!(send_state.primary, PrimaryButton::Send { disabled: true })
+        })
+    };
+
+    // ── 控件行分档（按上一帧量到的面板宽度与当前字号实测控件宽）──
+    let gutter_x = composer_gutter_x(view.panel_width_px);
+    let card_w = {
+        let w = (view.panel_width_px - gutter_x * 2.0).max(0.0);
+        typo.max_width_px.map_or(w, |m| w.min(m))
+    };
+    let toolbar_available = (card_w - CARD_CHROME_PX).max(0.0);
+    let pill = model_pill_label(state, t("agentSession", "defaultModel"));
+    let xs = typo.xs_size();
+    let model_w = {
+        let mut w = 8.0 + measure_text(window, &pill.model, xs) + 4.0 + 12.0 + 8.0;
+        if !pill.options.is_empty() {
+            w += 4.0 + measure_text(window, &pill.options, xs);
+        }
+        w.min(MODEL_PILL_MAX_PX)
+    };
+    let in_plan = state.permission_mode == PermissionMode::Plan;
+    let plan_w = 8.0 + 12.0 + 4.0 + measure_text(window, t("agentSession", "modePlan"), xs) + 8.0;
+    let context_ring_el = render_context_ring_button(state, tokens, cx);
+    let mut left = vec![
+        ToolbarControl {
+            id: "attach",
+            priority: Some(6),
+            width: ATTACH_BUTTON_PX,
+            compact_width: ATTACH_BUTTON_PX,
+        },
+        ToolbarControl {
+            id: "permissions",
+            priority: Some(5),
+            width: PERMISSION_BUTTON_PX,
+            compact_width: PERMISSION_BUTTON_PX,
+        },
+    ];
+    if in_plan {
+        left.push(ToolbarControl {
+            id: "plan",
+            priority: Some(4),
+            width: plan_w,
+            compact_width: COMPACT_CONTROL_PX,
+        });
+    }
+    let mut right = vec![ToolbarControl {
+        id: "model",
+        priority: None,
+        width: model_w,
+        compact_width: COMPACT_CONTROL_PX,
+    }];
+    if context_ring_el.is_some() {
+        right.push(ToolbarControl {
+            id: "context",
+            priority: Some(0),
+            width: CONTEXT_RING_PX,
+            compact_width: CONTEXT_RING_PX,
+        });
+    }
+    // 菜单开着时成员不变（orca：`…` 弹层打开期间不重新分档），弹层挂着的那个控件也不收
+    let fit = if view.more_controls_open {
+        view.last_toolbar_fit.borrow().clone()
+    } else {
+        let keep_open = view.mode_popover_open.then_some("permissions");
+        fit_composer_toolbar(
+            &left,
+            &right,
+            ToolbarMetrics {
+                available: toolbar_available,
+                primary_width: PRIMARY_BUTTON_PX,
+                more_width: COMPACT_CONTROL_PX,
+                left_gap: 2.0,
+                right_gap: 6.0,
+                group_gap: 8.0,
+            },
+            keep_open,
+        )
+    };
+    *view.last_toolbar_fit.borrow_mut() = fit.clone();
+
     let completion_popup = view
         .completion
         .as_ref()
@@ -122,43 +256,48 @@ pub(super) fn render_composer(
         render_editing_queued_banner(idx, tokens, typo, cx)
     });
 
-    // 浮层（模型·effort / 权限模式 / 更多控件 / 上下文环详情）挂在输入卡正上方
+    // 浮层（模型·effort / 权限 / 更多控件 / 上下文环详情）挂在输入卡正上方：
+    // 模型弹层右对齐（pill 文字会变，只有右边缘稳定）；权限与「…」左对齐到各自按钮
+    let card_inset = CARD_CHROME_PX / 2.0;
+    let permission_inset = card_inset
+        + if fit.hides("attach") {
+            0.0
+        } else {
+            ATTACH_BUTTON_PX + 2.0
+        };
     let active_popover: Option<AnyElement> = if view.model_popover_open {
-        Some(render_model_effort_popover(view, state, tokens, typo, cx))
-    } else if view.mode_popover_open {
-        Some(render_mode_popover(state, tokens, typo, cx))
-    } else if view.more_controls_open {
-        Some(render_more_controls_popover(
-            state,
-            current_mode,
-            tokens,
+        Some(anchor_popover(
+            render_model_effort_popover(view, state, tokens, typo, cx),
+            PopoverAlign::End(card_inset),
+            gutter_x,
             typo,
-            cx,
+        ))
+    } else if view.mode_popover_open {
+        Some(anchor_popover(
+            render_mode_popover(view, state, tokens, typo, cx),
+            PopoverAlign::Start(if fit.hides("permissions") {
+                card_inset
+            } else {
+                permission_inset
+            }),
+            gutter_x,
+            typo,
+        ))
+    } else if view.more_controls_open {
+        Some(anchor_popover(
+            render_more_controls_popover(state, &fit, tokens, typo, cx),
+            PopoverAlign::Start(card_inset),
+            gutter_x,
+            typo,
         ))
     } else if view.context_popover_open {
-        render_context_popover(state, tokens, typo, cx).map(|card| {
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .px(px(24.0))
-                .pb(px(6.0))
-                .child(
-                    apply_max_w(div().w_full())
-                        .flex()
-                        .justify_end()
-                        .child(card),
-                )
-                .into_any_element()
-        })
+        render_context_popover(state, tokens, typo, cx)
+            .map(|card| anchor_popover(card, PopoverAlign::End(card_inset), gutter_x, typo))
     } else {
         None
     };
 
     let attachments_bar = render_attachments_bar(view, tokens, typo, cx);
-    let context_ring_el = (!ultra_narrow)
-        .then(|| render_context_ring_button(state, tokens, cx))
-        .flatten();
 
     // Textarea 挂载原子 InlineToken 渲染与点击回调
     let view_weak_click = cx.entity().downgrade();
@@ -173,29 +312,70 @@ pub(super) fn render_composer(
             });
         });
 
-    // 32px 发送 / 停止合一圆钮判定（§5.6）
-    let primary_is_stop = is_working && !has_text && !is_editing_queued;
-    let primary_tip = if is_editing_queued {
-        t("agentSession", "saveEdit")
-    } else if primary_is_stop {
-        if is_stopping {
-            t("agentSession", "statusStopping")
-        } else {
-            t("agentSession", "stop")
-        }
-    } else if is_working {
-        if !enter_to_queue && can_steer {
-            t("agentSession", "steer")
-        } else {
-            t("agentSession", "queue")
-        }
+    // ── 控件行 ──
+    let left_group = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .when(!fit.hides("attach"), |el| {
+            el.child(render_attach_button(tokens, cx))
+        })
+        .when(!fit.hides("permissions"), |el| {
+            el.child(render_permission_button(view, state, tokens, cx))
+        })
+        .when(in_plan && !fit.hides("plan"), |el| {
+            el.child(render_plan_chip(fit.compact, tokens, typo, cx))
+        })
+        .when(!fit.hidden.is_empty(), |el| {
+            el.child(
+                div()
+                    .id("agent-more-controls-btn")
+                    .size(px(COMPACT_CONTROL_PX))
+                    .flex_none()
+                    .rounded(px(6.0))
+                    .when(view.more_controls_open, |el| el.bg(tokens.hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tokens.hover_bg))
+                    .tip(t("agentSession", "moreControlsTip"))
+                    .child(icon(ICON_ELLIPSIS, 14.0, tokens.text_muted))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_more_controls(cx);
+                        }),
+                    ),
+            )
+        });
+    let primary = if is_editing_queued {
+        render_save_edit_button(has_draft, tokens, cx)
     } else {
-        t("agentSession", "send")
+        render_primary_button(send_state, preview, blocked_reason, tokens, cx)
     };
-
-    // 运行中且有内容时，根据配置提供互补快捷按钮（排队↔插话）+ 旁置轻量停止钮
-    let show_alt_send_chip = is_working && !is_editing_queued && has_text && can_steer;
-    let alt_send_is_steer = enter_to_queue; // 默认 Enter 排队，则旁置「插话引导」；互换后旁置「排队」
+    let right_group = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(6.0))
+        .child(render_model_pill(view, &pill, fit.compact, tokens, typo, cx))
+        .when(!fit.hides("context"), |el| el.children(context_ring_el))
+        .child(primary);
+    let toolbar = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .when(fit.wraps, |el| el.flex_wrap())
+        .text_color(tokens.text_subtle)
+        .child(left_group)
+        .child(right_group);
 
     // 补全浮层 / 各弹窗浮在输入卡（连同编辑排队横幅）正上方，绝对定位、不占布局高度：
     // 放进文档流会把 Composer 撑高、压矮时间线，整页随之往上跳一截。各卡片自身 `occlude()`，
@@ -213,431 +393,53 @@ pub(super) fn render_composer(
     });
 
     let input_region = div()
-                .key_context(COMPOSER_CONTEXT)
-                .w_full()
+        .key_context(COMPOSER_CONTEXT)
+        .w_full()
+        .flex()
+        .justify_center()
+        .px(px(gutter_x))
+        .pt(px(8.0))
+        .pb(px(16.0))
+        // 捕获阶段优先拦截 `input::Paste`：外部文件 / 截图 / 单行图路径 / >=32KB 长文本转 pill
+        .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+            if this.try_paste_clipboard_attachment(window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.handle_composer_key_down(event, window, cx);
+        }))
+        // 单独按住 Ctrl/Cmd ≥150ms：主圆钮改形（松键、按别的键、失焦时还原）
+        .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _window, cx| {
+            this.on_composer_modifiers_changed(event, cx);
+        }))
+        .child(
+            apply_max_w(div().w_full())
+                .id("agent-composer-card")
+                .p(px(6.0))
+                .rounded(px(14.0))
+                .bg(tokens.composer_bg)
+                .border_1()
+                .border_color(if is_editing_queued {
+                    tokens.accent
+                } else {
+                    tokens.composer_border
+                })
+                .shadow_xs()
                 .flex()
-                .justify_center()
-                .px(px(24.0))
-                .pt(px(6.0))
-                .pb(px(14.0))
-                // 捕获阶段优先拦截 `input::Paste`：外部文件 / 截图 / 单行图路径 / >=32KB 长文本转 pill
-                .capture_action(cx.listener(|this, _: &Paste, window, cx| {
-                    if this.try_paste_clipboard_attachment(window, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.handle_composer_key_down(event, window, cx);
-                }))
+                .flex_col()
+                .gap(px(4.0))
+                .children(attachments_bar)
                 .child(
-                    apply_max_w(div().w_full())
-                        .p(px(6.0))
-                        .rounded(px(12.0))
-                        .bg(tokens.composer_bg)
-                        .border_1()
-                        .border_color(if is_editing_queued {
-                            tokens.accent
-                        } else {
-                            tokens.composer_border
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .children(attachments_bar)
-                        .child(div().px(px(6.0)).pt(px(4.0)).child(textarea_el))
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .pb(px(2.0))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                // 左侧控件行
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        // Plan 模式显眼芯片（在控件行最左侧）
-                                        .when(current_mode == PermissionMode::Plan, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("agent-plan-mode-chip")
-                                                    .h(px(24.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(tokens.accent_subtle)
-                                                    .border_1()
-                                                    .border_color(ui::with_alpha(
-                                                        tokens.accent,
-                                                        0.45,
-                                                    ))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .text_size(typo.xxs_size())
-                                                    .text_color(tokens.accent)
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.opacity(0.9))
-                                                    .child(icon(ICON_PLAN, 11.5, tokens.accent))
-                                                    .child(t("agentSession", "modePlan"))
-                                                    .child(icon(ICON_CLOSE, 9.5, tokens.accent))
-                                                    .on_click(cx.listener(
-                                                        |this, _, _window, cx| {
-                                                            this.select_permission_mode(
-                                                                PermissionMode::Manual,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        // 附加图片（极窄时收入 `…` 菜单）
-                                        .when(!ultra_narrow, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("agent-attach-img")
-                                                    .w(px(26.0))
-                                                    .h(px(26.0))
-                                                    .rounded(px(7.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                                    .tip(t("agentSession", "attachImage"))
-                                                    .child(icon(
-                                                        ICON_IMAGE,
-                                                        14.0,
-                                                        tokens.text_muted,
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.pick_image_files(window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        // 合并「模型 · effort」选择器
-                                        .child(
-                                            div()
-                                                .id("agent-model-effort-picker")
-                                                .h(px(26.0))
-                                                .px(px(8.0))
-                                                .max_w(px(if ultra_narrow {
-                                                    128.0
-                                                } else if compact_controls {
-                                                    156.0
-                                                } else {
-                                                    240.0
-                                                }))
-                                                .rounded(px(6.0))
-                                                .when(view.model_popover_open, |el| {
-                                                    el.bg(tokens.hover_bg)
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(typo.xs_size())
-                                                .text_color(if view.model_popover_open {
-                                                    tokens.text_strong
-                                                } else {
-                                                    tokens.text_muted
-                                                })
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    s.bg(tokens.hover_bg)
-                                                        .text_color(tokens.text_strong)
-                                                })
-                                                .tip(t("agentSession", "modelEffortTip"))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(combined_model_label),
-                                                )
-                                                .child(icon(
-                                                    ICON_CHEVRON_DOWN,
-                                                    11.0,
-                                                    tokens.text_muted,
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        |this, _: &MouseDownEvent, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_model_popover(window, cx);
-                                                        },
-                                                    ),
-                                                ),
-                                        )
-                                        // 权限模式选择器（中窄隐藏文案仅留图标，极窄收入 `…` 菜单）
-                                        .when(!ultra_narrow, |el| {
-                                            let is_auto = current_mode == PermissionMode::Auto;
-                                            let icon_color = if is_auto {
-                                                tokens.warning
-                                            } else if current_mode == PermissionMode::Plan {
-                                                tokens.accent
-                                            } else {
-                                                tokens.text_muted
-                                            };
-                                            el.child(
-                                                div()
-                                                    .id("agent-mode-picker")
-                                                    .h(px(26.0))
-                                                    .px(px(if compact_controls { 6.0 } else { 8.0 }))
-                                                    .rounded(px(6.0))
-                                                    .when(view.mode_popover_open, |el| {
-                                                        el.bg(tokens.hover_bg)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .text_size(typo.xs_size())
-                                                    .text_color(if is_auto {
-                                                        tokens.warning
-                                                    } else if view.mode_popover_open {
-                                                        tokens.text_strong
-                                                    } else {
-                                                        tokens.text_muted
-                                                    })
-                                                    .cursor_pointer()
-                                                    .hover(move |s| {
-                                                        s.bg(tokens.hover_bg)
-                                                            .text_color(tokens.text_strong)
-                                                    })
-                                                    .tip(mode_tip)
-                                                    .child(icon(
-                                                        permission_mode_icon(current_mode),
-                                                        12.5,
-                                                        icon_color,
-                                                    ))
-                                                    .when(!compact_controls, |el| {
-                                                        el.child(mode_label)
-                                                    })
-                                                    .child(icon(
-                                                        ICON_CHEVRON_DOWN,
-                                                        10.5,
-                                                        tokens.text_muted,
-                                                    ))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(
-                                                            |this,
-                                                             _: &MouseDownEvent,
-                                                             _window,
-                                                             cx| {
-                                                                cx.stop_propagation();
-                                                                this.toggle_mode_popover(cx);
-                                                            },
-                                                        ),
-                                                    ),
-                                            )
-                                        })
-                                        // 极窄面板溢出 `…` 按钮
-                                        .when(ultra_narrow, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("agent-more-controls-btn")
-                                                    .w(px(26.0))
-                                                    .h(px(26.0))
-                                                    .rounded(px(6.0))
-                                                    .when(view.more_controls_open, |el| {
-                                                        el.bg(tokens.hover_bg)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                                    .tip(t("agentSession", "moreControlsTip"))
-                                                    .child(icon(ICON_MORE, 13.0, tokens.text_muted))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(
-                                                            |this,
-                                                             _: &MouseDownEvent,
-                                                             _window,
-                                                             cx| {
-                                                                cx.stop_propagation();
-                                                                this.toggle_more_controls(cx);
-                                                            },
-                                                        ),
-                                                    ),
-                                            )
-                                        }),
-                                )
-                                // 右侧：上下文环 + 互补发送快捷钮 + 32px 发送/停止合一圆钮
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .children(context_ring_el)
-                                        .when(show_alt_send_chip, |el| {
-                                            let alt_label = if alt_send_is_steer {
-                                                t("agentSession", "steer")
-                                            } else {
-                                                t("agentSession", "queue")
-                                            };
-                                            el.child(
-                                                div()
-                                                    .id("agent-alt-send-btn")
-                                                    .h(px(26.0))
-                                                    .px(px(9.0))
-                                                    .rounded_full()
-                                                    .bg(tokens.accent_subtle)
-                                                    .border_1()
-                                                    .border_color(ui::with_alpha(
-                                                        tokens.accent,
-                                                        0.45,
-                                                    ))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(typo.xxs_size())
-                                                    .text_color(tokens.accent)
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.opacity(0.9))
-                                                    .child(alt_label)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.submit_composer(
-                                                                alt_send_is_steer,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        // 运行中且有内容时，旁置紧凑 Stop 图标防止紧急中止要先清空输入
-                                        .when(is_working && !primary_is_stop, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("agent-stop-aux-btn")
-                                                    .w(px(26.0))
-                                                    .h(px(26.0))
-                                                    .rounded_full()
-                                                    .bg(if is_stopping {
-                                                        tokens.pill_bg
-                                                    } else {
-                                                        ui::with_alpha(tokens.error, 0.14)
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if is_stopping {
-                                                        tokens.border_soft
-                                                    } else {
-                                                        ui::with_alpha(tokens.error, 0.45)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .tip(if is_stopping {
-                                                        t("agentSession", "statusStopping")
-                                                    } else {
-                                                        t("agentSession", "stop")
-                                                    })
-                                                    .child(icon(
-                                                        ICON_STOP,
-                                                        10.0,
-                                                        if is_stopping {
-                                                            tokens.text_subtle
-                                                        } else {
-                                                            tokens.error
-                                                        },
-                                                    ))
-                                                    .when(!is_stopping, |btn| {
-                                                        btn.cursor_pointer()
-                                                            .hover(|s| s.opacity(0.88))
-                                                            .on_click(cx.listener(
-                                                                |this, _, _window, cx| {
-                                                                    this.request_stop_with_debounce(
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                    }),
-                                            )
-                                        })
-                                        // 主 32px 发送 / 停止合一圆钮
-                                        .child(if primary_is_stop {
-                                            div()
-                                                .id("agent-primary-stop-btn")
-                                                .w(px(32.0))
-                                                .h(px(32.0))
-                                                .rounded_full()
-                                                .bg(if is_stopping {
-                                                    tokens.pill_bg
-                                                } else {
-                                                    tokens.error
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tip(primary_tip)
-                                                .child(icon(
-                                                    ICON_STOP,
-                                                    12.0,
-                                                    if is_stopping {
-                                                        tokens.text_subtle
-                                                    } else {
-                                                        gpui::white()
-                                                    },
-                                                ))
-                                                .when(!is_stopping, |btn| {
-                                                    btn.cursor_pointer()
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .on_click(cx.listener(
-                                                            |this, _, _window, cx| {
-                                                                this.request_stop_with_debounce(cx);
-                                                            },
-                                                        ))
-                                                })
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id("agent-send-btn")
-                                                .w(px(32.0))
-                                                .h(px(32.0))
-                                                .rounded_full()
-                                                .bg(if has_text {
-                                                    tokens.accent
-                                                } else {
-                                                    tokens.pill_bg
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(has_text, |el| {
-                                                    el.cursor_pointer().hover(|s| s.opacity(0.9))
-                                                })
-                                                .tip(primary_tip)
-                                                .child(icon(
-                                                    if is_editing_queued {
-                                                        ICON_CHECK
-                                                    } else {
-                                                        ICON_ARROW_UP
-                                                    },
-                                                    14.0,
-                                                    if has_text {
-                                                        tokens.primary_fg
-                                                    } else {
-                                                        tokens.text_muted
-                                                    },
-                                                ))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit_composer_primary(window, cx);
-                                                }))
-                                                .into_any_element()
-                                        }),
-                                ),
-                        ),
-                );
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .min_h(px(48.0))
+                        .text_color(tokens.text_strong)
+                        .child(textarea_el),
+                )
+                .child(toolbar),
+        );
 
     div()
         .flex_none()
@@ -654,6 +456,369 @@ pub(super) fn render_composer(
                 .children(editing_banner)
                 .child(input_region)
                 .children(popover_layer),
+        )
+        .into_any_element()
+}
+
+/// 浮层在输入列里的对齐方式（参数是距输入卡外沿的内缩）。
+#[derive(Clone, Copy)]
+enum PopoverAlign {
+    Start(f32),
+    End(f32),
+}
+
+/// 把一张浮层卡片摆到输入卡正上方（与输入卡同一列、同一外围留白，间距 4px）。
+fn anchor_popover(
+    card: AnyElement,
+    align: PopoverAlign,
+    gutter_x: f32,
+    typo: ChatTypography,
+) -> AnyElement {
+    let mut column = div().w_full().flex();
+    column = match align {
+        PopoverAlign::Start(inset) => column.justify_start().pl(px(inset)),
+        PopoverAlign::End(inset) => column.justify_end().pr(px(inset)),
+    };
+    if let Some(w) = typo.max_width_px {
+        column = column.max_w(px(w));
+    }
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .px(px(gutter_x))
+        .pb(px(4.0))
+        .child(column.child(card))
+        .into_any_element()
+}
+
+/// 32px 主圆钮（orca `NativeChatComposerPrimaryButton`）：Send / Stop / 按住 Ctrl 的改形。
+/// 连击只认第一下（`click_count > 1` 丢弃，orca `event.detail > 1`）。
+fn render_primary_button(
+    send_state: ComposerSendState,
+    preview: Option<SteerPreview>,
+    blocked_reason: Option<&'static str>,
+    tokens: ChatTokens,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let round = |id: &'static str| {
+        div()
+            .id(id)
+            .size(px(PRIMARY_BUTTON_PX))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+    };
+    if let Some(preview) = preview {
+        let interrupts = steer_preview_interrupts(preview, send_state);
+        let (shape, label) = match preview {
+            SteerPreview::Queue => (ICON_LIST_END, t("agentSession", "queue")),
+            _ if interrupts => (ICON_CIRCLE_STOP, t("agentSession", "interruptAndSend")),
+            SteerPreview::Steer => (ICON_CORNER_DOWN_RIGHT, t("agentSession", "steer")),
+            SteerPreview::SteerQueued => {
+                (ICON_CORNER_DOWN_RIGHT, t("agentSession", "previewSteerQueued"))
+            }
+        };
+        return round("agent-steer-preview-btn")
+            .debug_selector(|| "agent-steer-preview-btn".into())
+            .bg(tokens.accent)
+            .cursor_pointer()
+            .hover(move |s| s.bg(tokens.primary_hover))
+            .tip(label)
+            .child(icon(shape, 16.0, tokens.primary_fg))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if ev.click_count() > 1 {
+                    return;
+                }
+                this.perform_steer_preview(preview, window, cx);
+            }))
+            .into_any_element();
+    }
+    match send_state.primary {
+        PrimaryButton::Stop { stopping } => round("agent-primary-stop-btn")
+            .bg(tokens.muted_bg)
+            .tip(if stopping {
+                t("agentSession", "statusStopping")
+            } else {
+                t("agentSession", "stopAgent")
+            })
+            .child(icon(ICON_STOP, 14.0, tokens.text_strong))
+            .when(stopping, |btn| btn.opacity(0.5))
+            .when(!stopping, |btn| {
+                btn.cursor_pointer()
+                    .hover(move |s| s.bg(tokens.hover_bg))
+                    .on_click(cx.listener(|this, ev: &ClickEvent, _window, cx| {
+                        if ev.click_count() > 1 {
+                            return;
+                        }
+                        this.request_stop_with_debounce(cx);
+                    }))
+            })
+            .into_any_element(),
+        PrimaryButton::Send { disabled } => {
+            let shortcut = submit_shortcut_label();
+            let tip: SharedString = match (blocked_reason, alternate_send_hint(send_state)) {
+                (Some(reason), _) => reason.into(),
+                (None, Some(AlternateSendHint::Steer)) => {
+                    tr!("agentSession", "alternateSteerHint", shortcut = shortcut).into()
+                }
+                (None, Some(AlternateSendHint::Queue)) => {
+                    tr!("agentSession", "alternateQueueHint", shortcut = shortcut).into()
+                }
+                (None, Some(AlternateSendHint::InterruptAndSend)) => {
+                    tr!("agentSession", "alternateInterruptHint", shortcut = shortcut).into()
+                }
+                (None, None) => t("agentSession", "send").into(),
+            };
+            round("agent-send-btn")
+                .bg(if disabled {
+                    ui::with_alpha(tokens.text_strong, 0.12)
+                } else {
+                    tokens.accent
+                })
+                .tip(tip)
+                .child(icon(
+                    ICON_ARROW_UP,
+                    16.0,
+                    if disabled {
+                        tokens.text_muted
+                    } else {
+                        tokens.primary_fg
+                    },
+                ))
+                .when(!disabled, |btn| {
+                    btn.cursor_pointer()
+                        .hover(move |s| s.bg(tokens.primary_hover))
+                })
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    if disabled || ev.click_count() > 1 {
+                        return;
+                    }
+                    this.submit_composer_primary(window, cx);
+                }))
+                .into_any_element()
+        }
+    }
+}
+
+/// 在主输入框里编辑排队消息时的「保存」圆钮。
+fn render_save_edit_button(
+    has_draft: bool,
+    tokens: ChatTokens,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    div()
+        .id("agent-send-btn")
+        .size(px(PRIMARY_BUTTON_PX))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if has_draft {
+            tokens.accent
+        } else {
+            ui::with_alpha(tokens.text_strong, 0.12)
+        })
+        .tip(t("agentSession", "saveEdit"))
+        .child(icon(
+            ICON_CHECK,
+            15.0,
+            if has_draft {
+                tokens.primary_fg
+            } else {
+                tokens.text_muted
+            },
+        ))
+        .when(has_draft, |el| el.cursor_pointer().hover(|s| s.opacity(0.9)))
+        .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+            if ev.click_count() > 1 {
+                return;
+            }
+            this.submit_composer_primary(window, cx);
+        }))
+        .into_any_element()
+}
+
+/// `+` 附件按钮（orca `NativeChatAttachButton`：32px ghost、「Attach file」，任意文件）。
+fn render_attach_button(tokens: ChatTokens, cx: &mut Context<AgentSessionView>) -> AnyElement {
+    div()
+        .id("agent-attach-img")
+        .size(px(ATTACH_BUTTON_PX))
+        .flex_none()
+        .rounded(px(8.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(tokens.hover_bg))
+        .tip(t("agentSession", "attachFile"))
+        .child(icon(ICON_PLUS, 16.0, tokens.text_muted))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.pick_attachment_files(window, cx);
+        }))
+        .into_any_element()
+}
+
+/// 只有图标的 28px 权限按钮（orca `NativeChatComposerPermissionPicker` 的触发钮）。
+fn render_permission_button(
+    view: &AgentSessionView,
+    state: &AgentThreadState,
+    tokens: ChatTokens,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let shown = shown_permission_mode(state);
+    let is_working = matches!(
+        state.status,
+        AgentRunStatus::Working | AgentRunStatus::Stopping
+    );
+    let tip: SharedString = match view.applied_turn_mode {
+        Some(applied) if is_working && applied != state.permission_mode => tr!(
+            "agentSession",
+            "modeNextEffectiveTip",
+            next = permission_mode_label(state.permission_mode),
+            current = permission_mode_label(applied)
+        )
+        .into(),
+        _ => permission_mode_label(shown).into(),
+    };
+    let icon_color = if shown == PermissionMode::FullAccess {
+        tokens.warning
+    } else {
+        tokens.text_muted
+    };
+    div()
+        .id("agent-mode-picker")
+        .size(px(PERMISSION_BUTTON_PX))
+        .flex_none()
+        .rounded(px(6.0))
+        .when(view.mode_popover_open, |el| el.bg(tokens.hover_bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(tokens.hover_bg))
+        .tip(tip)
+        .child(icon(permission_mode_icon(shown), 14.0, icon_color))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_mode_popover(window, cx);
+            }),
+        )
+        .into_any_element()
+}
+
+/// Plan 芯片（orca `NativeChatComposerPlanChip`：secondary xs、PencilRuler 悬停换成 X、
+/// 「Exit plan mode」；点击只退出 Plan，权限档保持原值）。
+fn render_plan_chip(
+    compact: bool,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    div()
+        .id("agent-plan-mode-chip")
+        .group("agent-plan-chip")
+        .h(px(24.0))
+        .flex_none()
+        .px(px(if compact { 6.0 } else { 8.0 }))
+        .rounded(px(6.0))
+        .bg(tokens.muted_bg)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(typo.xs_size())
+        .text_color(tokens.text_body)
+        .cursor_pointer()
+        .hover(move |s| s.bg(tokens.hover_bg))
+        .tip(t("agentSession", "exitPlanMode"))
+        .child(
+            div()
+                .flex()
+                .group_hover("agent-plan-chip", |s| s.hidden())
+                .child(icon(ICON_PENCIL_RULER, 12.0, tokens.text_body)),
+        )
+        .child(
+            div()
+                .hidden()
+                .group_hover("agent-plan-chip", |s| s.flex())
+                .child(icon(ICON_X, 12.0, tokens.text_body)),
+        )
+        .when(!compact, |el| el.child(t("agentSession", "modePlan")))
+        .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+            if ev.click_count() > 1 {
+                return;
+            }
+            this.exit_plan_mode(cx);
+            this.more_controls_open = false;
+            this.focus_composer(window, cx);
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+/// 模型 · 选项 pill（orca `NativeChatSessionOptionPickerTrigger`：ghost xs、最大 256px，
+/// 模型名正文色 + 选项值淡色 + 12px chevron；compact 档换成 SlidersHorizontal 图标）。
+#[allow(clippy::too_many_arguments)]
+fn render_model_pill(
+    view: &AgentSessionView,
+    pill: &ModelPillLabel,
+    compact: bool,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
+    let tip: SharedString = if pill.options.is_empty() {
+        pill.model.clone().into()
+    } else {
+        format!("{} · {}", pill.model, pill.options).into()
+    };
+    div()
+        .id("agent-model-effort-picker")
+        .h(px(24.0))
+        .min_w_0()
+        .max_w(px(MODEL_PILL_MAX_PX))
+        .px(px(if compact { 5.0 } else { 8.0 }))
+        .rounded(px(6.0))
+        .when(view.model_popover_open, |el| el.bg(tokens.hover_bg))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(typo.xs_size())
+        .cursor_pointer()
+        .hover(move |s| s.bg(tokens.hover_bg))
+        .tip(tip)
+        .when(compact, |el| {
+            el.child(icon(ICON_SLIDERS, 14.0, tokens.text_muted))
+        })
+        .when(!compact, |el| {
+            el.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tokens.text_body)
+                    .child(pill.model.clone()),
+            )
+            .when(!pill.options.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_color(tokens.text_subtle)
+                        .child(pill.options.clone()),
+                )
+            })
+            .child(icon(ICON_CHEVRON_DOWN, 12.0, tokens.text_subtle))
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_model_popover(window, cx);
+            }),
         )
         .into_any_element()
 }
@@ -1472,7 +1637,8 @@ fn render_completion_popup(
         .into_any_element()
 }
 
-/// 合并「模型 · effort」自定义弹出卡（内嵌搜索框 + 模型列表 + 自绘 effort 分档滑块）。
+/// 模型 · effort 弹层（orca `NativeChatSessionOptionPickers`：384px、向上右对齐、搜索框自动获焦、
+/// 多词搜索、↑↓ / Enter 选择、选完不关、行内只放名称与右侧固定的 ✓ 位；底部一行 effort 轨道）。
 fn render_model_effort_popover(
     view: &AgentSessionView,
     state: &AgentThreadState,
@@ -1480,84 +1646,314 @@ fn render_model_effort_popover(
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let query = view
-        .model_search_input
-        .read(cx)
-        .value()
-        .trim()
-        .to_ascii_lowercase();
+    let models = view.filtered_models(state, cx);
+    let highlight = view.model_highlight.min(models.len().saturating_sub(1));
     let current_model_id = state
         .active_model_option()
         .map(|m| m.id.clone())
         .or_else(|| state.model.clone());
-    let filtered_models: Vec<_> = state
-        .available_models
-        .iter()
-        .filter(|m| {
-            query.is_empty()
-                || m.label.to_ascii_lowercase().contains(&query)
-                || m.id.to_ascii_lowercase().contains(&query)
-                || m.description
+    let max_w = (view.panel_width_px - 2.0 * composer_gutter_x(view.panel_width_px)).max(200.0);
+
+    let list: AnyElement = if state.available_models.is_empty() || models.is_empty() {
+        div()
+            .px(px(8.0))
+            .py(px(10.0))
+            .text_size(typo.xs_size())
+            .text_color(tokens.text_muted)
+            .child(if state.available_models.is_empty() {
+                t("agentSession", "noModelsYet")
+            } else {
+                t("agentSession", "noMatchingModels")
+            })
+            .into_any_element()
+    } else {
+        div()
+            .id("agent-model-list-scroll")
+            .track_scroll(&view.model_list_scroll)
+            .max_h(px(233.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .children(models.into_iter().enumerate().map(|(midx, m)| {
+                let selected = current_model_id
                     .as_deref()
-                    .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&m.id));
+                let mid = m.id.clone();
+                div()
+                    .id(SharedString::from(format!("model-opt-{midx}")))
+                    .h(px(28.0))
+                    .flex_none()
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .when(midx == highlight, |row| row.bg(tokens.hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _window, cx| {
+                        if this.model_highlight != midx {
+                            this.model_highlight = midx;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(typo.xs_size())
+                            .text_color(tokens.text_body)
+                            .child(m.label),
+                    )
+                    .child(
+                        div()
+                            .size(px(14.0))
+                            .flex_none()
+                            .when(selected, |d| d.child(icon(ICON_CHECK, 14.0, tokens.text_muted))),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_model(mid.clone(), window, cx);
+                    }))
+            }))
+            .into_any_element()
+    };
+
+    div()
+        .id("agent-model-effort-popover")
+        .occlude()
+        .w(px(384.0_f32.min(max_w)))
+        .p(px(4.0))
+        .rounded(px(8.0))
+        .bg(tokens.popover_bg)
+        .border_1()
+        .border_color(tokens.border_card)
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
         })
-        .cloned()
-        .collect();
+        // 搜索框里的 ↑ / ↓ / Enter 归列表（单行输入框自己吞了这几个 action，捕获阶段先拿）
+        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+            if this.model_search_focused(window, cx) {
+                this.move_model_highlight(-1, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+            if this.model_search_focused(window, cx) {
+                this.move_model_highlight(1, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+            if this.model_search_focused(window, cx) {
+                this.confirm_model_highlight(window, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(
+            div()
+                .pb(px(4.0))
+                .border_b_1()
+                .border_color(tokens.border_soft)
+                .child(Input::new(&view.model_search_input).small().appearance(false)),
+        )
+        .child(list)
+        .child(render_effort_row(view, state, tokens, typo, cx))
+        .into_any_element()
+}
 
-    let is_working = matches!(
-        state.status,
-        AgentRunStatus::Working | AgentRunStatus::Stopping
-    );
-    let show_next_hint = is_working || state.driver == AgentDriverKind::CodexAppServer;
+/// 一个按比例分剩余宽的占位块（flex-grow = `grow`、basis 0）。
+fn grow_div(grow: f32) -> gpui::Div {
+    let mut d = div().flex_basis(px(0.0));
+    d.style().flex_grow = Some(grow.max(0.0));
+    d
+}
 
-    let can_effort =
-        state.capabilities.can_switch_effort && !state.available_efforts.is_empty();
+/// effort 轨道（orca `NativeChatEffortSlider`）：左侧固定宽的级别名，右侧 h-7 轨道——16px 圆角条
+/// `primary/20` 底、`primary` 填充到拇指、4px 档位点、22px 白色拇指；点击 / 拖动 / 聚焦后键盘
+/// ←→↑↓ / PgUp / PgDn / Home / End 换档；值未知时不画拇指；没有档位时显示禁用轨道。
+fn render_effort_row(
+    view: &AgentSessionView,
+    state: &AgentThreadState,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> AnyElement {
     let efforts = state.available_efforts.clone();
-    // 当前值落在哪一档；不是任何一档（未设置 / 别处改成了列表外的值）时为 `None`，
-    // 键盘步进从「第 -1 档」算起（orca `restIndex = -1`），画面上仍高亮首档。
-    let current_effort_pos = efforts.iter().position(|ef| {
+    let can_effort = state.capabilities.can_switch_effort && !efforts.is_empty();
+    let current_pos = efforts.iter().position(|ef| {
         state
             .reasoning_effort
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case(&ef.id))
     });
-    let current_effort_idx = current_effort_pos.unwrap_or(0);
-    let current_effort_label = efforts
-        .get(current_effort_idx)
-        .map(|e| e.label.clone())
-        .unwrap_or_else(|| t("agentSession", "defaultEffort").to_string());
-
-    let mut wrapper = div().w_full().flex().justify_start();
-    if let Some(w) = typo.max_width_px {
-        wrapper = wrapper.max_w(px(w));
+    let label: SharedString = match state.reasoning_effort.as_deref().map(str::trim) {
+        _ if !can_effort => "—".into(),
+        Some(cur) if !cur.is_empty() => effort_short_label(cur).into(),
+        _ => t("agentSession", "effortDefault").into(),
+    };
+    let label_col = div()
+        .w(px(52.0))
+        .flex_none()
+        .text_size(typo.xs_size())
+        .text_color(if can_effort {
+            tokens.text_body
+        } else {
+            tokens.text_subtle
+        })
+        .child(label);
+    let row = div()
+        .pt(px(4.0))
+        .px(px(8.0))
+        .border_t_1()
+        .border_color(tokens.border_soft)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(label_col);
+    if !can_effort {
+        return row
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(16.0))
+                            .rounded_full()
+                            .bg(ui::with_alpha(tokens.text_strong, 0.08))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(typo.xxs_size())
+                            .text_color(tokens.text_subtle)
+                            .child(t("agentSession", "effortUnavailableHint")),
+                    ),
+            )
+            .into_any_element();
     }
 
+    let n = efforts.len();
+    let frac = match current_pos {
+        Some(pos) if n > 1 => pos as f32 / (n - 1) as f32,
+        Some(_) => 1.0,
+        None => 0.0,
+    };
+    let known = current_pos.is_some();
     let efforts_for_key = efforts.clone();
-    let effort_section = if can_effort {
-        let total = efforts.len();
-        let slider_focus = view.effort_slider_focus.clone();
+    let bar = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(6.0))
+        .h(px(16.0))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(ui::with_alpha(tokens.accent, 0.2))
+        .when(known, |bar| {
+            bar.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .child(div().w(px(11.0)).flex_none().h_full().bg(tokens.accent))
+                    .child(grow_div(frac).h_full().bg(tokens.accent))
+                    .child(grow_div(1.0 - frac).h_full())
+                    .child(div().w(px(11.0)).flex_none().h_full()),
+            )
+        });
+    let ticks = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(12.0))
+        .h(px(4.0))
+        .px(px(9.0))
+        .flex()
+        .justify_between()
+        .children((0..n).map(|i| {
+            let passed = known && current_pos.is_some_and(|p| i <= p);
+            div().size(px(4.0)).rounded_full().bg(if passed {
+                ui::with_alpha(tokens.primary_fg, 0.7)
+            } else {
+                ui::with_alpha(tokens.accent, 0.55)
+            })
+        }));
+    let thumb = known.then(|| {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(3.0))
+            .h(px(22.0))
+            .flex()
+            .child(grow_div(frac))
+            .child(
+                div()
+                    .size(px(22.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(gpui::white())
+                    .border_1()
+                    .border_color(ui::with_alpha(tokens.accent, 0.6))
+                    .shadow_sm(),
+            )
+            .child(grow_div(1.0 - frac))
+    });
+    let hit_cells = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top_0()
+        .bottom_0()
+        .flex()
+        .children(efforts.iter().enumerate().map(|(eidx, ef)| {
+            let eid_click = ef.id.clone();
+            let eid_drag = ef.id.clone();
+            let focus_on_press = view.effort_slider_focus.clone();
+            div()
+                .id(SharedString::from(format!("effort-step-{eidx}")))
+                .flex_1()
+                .h_full()
+                .cursor_pointer()
+                .tip(ef.label.clone())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        // orca 在 pointerdown 时 focus 滑块
+                        window.focus(&focus_on_press, cx);
+                        this.select_effort(eid_click.clone(), cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.select_effort(eid_drag.clone(), cx);
+                    }
+                }))
+        }));
+    row.child(
         div()
             .id("agent-effort-slider-section")
-            // 可聚焦：点一下即聚焦（见下方各档的 mouse_down），聚焦后键盘可用
             .track_focus(&view.effort_slider_focus)
             .key_context(EFFORT_SLIDER_CONTEXT)
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(tokens.border_soft)
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
+            .relative()
+            .flex_1()
+            .h(px(28.0))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| {
                 let ks = &ev.keystroke;
                 if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
                     return;
                 }
                 // 对齐 orca `NativeChatEffortSlider`：→↑PageUp 进一档、←↓PageDown 退一档、Home/End
-                let Some(ni) = effort_slider_key_target(
-                    ks.key.as_str(),
-                    current_effort_pos,
-                    efforts_for_key.len(),
-                ) else {
+                let Some(ni) =
+                    effort_slider_key_target(ks.key.as_str(), current_pos, efforts_for_key.len())
+                else {
                     // 认得的键但已在端点：照样吞掉，别让方向键滚动外层
                     if matches!(
                         ks.key.as_str(),
@@ -1570,517 +1966,206 @@ fn render_model_effort_popover(
                 this.select_effort(efforts_for_key[ni].id.clone(), cx);
                 cx.stop_propagation();
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(t("agentSession", "defaultEffort")),
-                    )
-                    .child(
-                        div()
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_strong)
-                            .child(current_effort_label),
-                    ),
-            )
-            // 自绘分档滑块（支持点击、按住左键左右滑动；聚焦后键盘 ←→↑↓/PageUp/PageDown/Home/End）
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .py(px(4.0))
-                    .flex()
-                    .items_center()
-                    // 底部贯穿轨道
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(8.0))
-                            .right(px(8.0))
-                            .h(px(3.0))
-                            .rounded_full()
-                            .bg(tokens.border_soft),
-                    )
-                    .children(efforts.iter().enumerate().map(|(eidx, ef)| {
-                        let active = eidx == current_effort_idx;
-                        let passed = eidx <= current_effort_idx;
-                        let eid_click = ef.id.clone();
-                        let eid_drag = ef.id.clone();
-                        let lbl = ef.label.clone();
-                        let focus_on_press = slider_focus.clone();
-                        div()
-                            .id(SharedString::from(format!("effort-step-{eidx}")))
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    // orca 在 pointerdown 时 focus 滑块
-                                    window.focus(&focus_on_press, cx);
-                                    this.select_effort(eid_click.clone(), cx);
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(
-                                move |this, ev: &MouseMoveEvent, _window, cx| {
-                                    if ev.pressed_button == Some(MouseButton::Left) {
-                                        this.select_effort(eid_drag.clone(), cx);
-                                    }
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .w(px(if active { 12.0 } else { 8.0 }))
-                                    .h(px(if active { 12.0 } else { 8.0 }))
-                                    .rounded_full()
-                                    .bg(if passed {
-                                        tokens.accent
-                                    } else {
-                                        tokens.border_card
-                                    })
-                                    .border_1()
-                                    .border_color(if active {
-                                        gpui::white()
-                                    } else {
-                                        tokens.border_soft
-                                    }),
-                            )
-                            .when(total <= 5, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(if active {
-                                            tokens.text_strong
-                                        } else {
-                                            tokens.text_subtle
-                                        })
-                                        .child(lbl),
-                                )
-                            })
-                    })),
-            )
-            .when(show_next_hint, |el| {
-                el.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(tokens.text_subtle)
-                        .child(t("agentSession", "effortAppliesNext")),
-                )
-            })
-            .into_any_element()
-    } else {
-        div()
-            .pt(px(6.0))
-            .border_t_1()
-            .border_color(tokens.border_soft)
-            .text_size(typo.xxs_size())
-            .text_color(tokens.text_subtle)
-            .child(t("agentSession", "effortUnavailableHint"))
-            .into_any_element()
-    };
-
-    div()
-        .w_full()
-        .flex()
-        .justify_center()
-        .px(px(24.0))
-        .pb(px(6.0))
-        .child(
-            wrapper.child(
-                div()
-                    .id("agent-model-effort-popover")
-                    .occlude()
-                    .w(px(300.0))
-                    .p(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(tokens.card_bg)
-                    .border_1()
-                    .border_color(tokens.border_card)
-                    .shadow_md()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    // 搜索框 + 关闭
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&view.model_search_input).small()),
-                            )
-                            .child(
-                                div()
-                                    .id("close-model-popover")
-                                    .p(px(3.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                    .child(icon(ICON_CLOSE, 11.0, tokens.text_muted))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.model_popover_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(show_next_hint, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(tokens.text_subtle)
-                                .child(t("agentSession", "modelAppliesNext")),
-                        )
-                    })
-                    // 模型列表
-                    .child(
-                        div()
-                            .id("agent-model-list-scroll")
-                            .max_h(px(184.0))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .when(state.available_models.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(8.0))
-                                        .text_size(typo.xs_size())
-                                        .text_color(tokens.text_muted)
-                                        .child(t("agentSession", "noModelsYet")),
-                                )
-                            })
-                            .when(
-                                !state.available_models.is_empty() && filtered_models.is_empty(),
-                                |el| {
-                                    el.child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(8.0))
-                                            .text_size(typo.xs_size())
-                                            .text_color(tokens.text_muted)
-                                            .child(t("agentSession", "noMatchingModels")),
-                                    )
-                                },
-                            )
-                            .children(filtered_models.into_iter().enumerate().map(|(midx, m)| {
-                                let selected = current_model_id
-                                    .as_deref()
-                                    .is_some_and(|c| c.eq_ignore_ascii_case(&m.id));
-                                let mid = m.id.clone();
-                                let desc = m.description.clone();
-                                div()
-                                    .id(SharedString::from(format!("model-opt-{midx}")))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .when(selected, |row| row.bg(tokens.accent_subtle))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(typo.xs_size())
-                                                    .text_color(if selected {
-                                                        tokens.accent
-                                                    } else {
-                                                        tokens.text_strong
-                                                    })
-                                                    .child(m.label),
-                                            )
-                                            .when_some(
-                                                desc.filter(|d| !d.is_empty()),
-                                                |col, desc_text| {
-                                                    col.child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(px(10.5))
-                                                            .text_color(tokens.text_subtle)
-                                                            .child(desc_text),
-                                                    )
-                                                },
-                                            ),
-                                    )
-                                    .when(selected, |row| {
-                                        row.child(icon(ICON_CHECK, 12.0, tokens.accent))
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_model(mid.clone(), cx);
-                                        this.model_popover_open = false;
-                                        // 选完焦点回输入框（orca `native-chat-picker-focus-return`）
-                                        this.focus_composer(window, cx);
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                    // Effort 滑块段
-                    .child(effort_section),
-            ),
-        )
-        .into_any_element()
+            .child(bar)
+            .child(ticks)
+            .children(thumb)
+            .child(hit_cells),
+    )
+    .into_any_element()
 }
 
-/// 权限模式自定义弹出卡（四项带图标与说明，`Auto` 使用琥珀警告色）。
+/// 权限下拉（orca `NativeChatComposerPermissionPicker` 的 DropdownMenu：288px、向上左对齐、
+/// 「图标 + 名称」单选，描述放 tooltip，窄面板改为行内；↑↓ / 首字母 / Enter / Esc）。
 fn render_mode_popover(
+    view: &AgentSessionView,
     state: &AgentThreadState,
     tokens: ChatTokens,
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let current = state.permission_mode;
-    let mut wrapper = div().w_full().flex().justify_start();
-    if let Some(w) = typo.max_width_px {
-        wrapper = wrapper.max_w(px(w));
-    }
-
+    let modes = PermissionMode::modes_for(state.driver);
+    let shown = shown_permission_mode(state);
+    let highlight = view.mode_highlight.min(modes.len().saturating_sub(1));
+    let inline_desc = view.panel_width_px < 480.0;
+    let driver = state.driver;
     div()
-        .w_full()
+        .id("agent-mode-popover")
+        .track_focus(&view.mode_menu_focus)
+        .occlude()
+        .w(px(288.0))
+        .p(px(4.0))
+        .rounded(px(8.0))
+        .bg(tokens.popover_bg)
+        .border_1()
+        .border_color(tokens.border_card)
+        .shadow_md()
         .flex()
-        .justify_center()
-        .px(px(24.0))
-        .pb(px(6.0))
-        .child(
-            wrapper.child(
-                div()
-                    .id("agent-mode-popover")
-                    .occlude()
-                    .w(px(292.0))
-                    .p(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(tokens.card_bg)
-                    .border_1()
-                    .border_color(tokens.border_card)
-                    .shadow_md()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
+        .flex_col()
+        .gap(px(1.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            this.mode_menu_key_down(ev, window, cx);
+        }))
+        .children(modes.iter().enumerate().map(|(i, &mode)| {
+            let selected = mode == shown;
+            let full = mode == PermissionMode::FullAccess;
+            let fg = if full { tokens.warning } else { tokens.text_body };
+            let desc = permission_mode_desc(mode, driver);
+            div()
+                .id(SharedString::from(format!("mode-opt-{mode:?}")))
+                .min_h(px(30.0))
+                .px(px(8.0))
+                .py(px(if inline_desc { 4.0 } else { 0.0 }))
+                .rounded(px(6.0))
+                .when(i == highlight, |row| row.bg(tokens.hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _window, cx| {
+                    if this.mode_highlight != i {
+                        this.mode_highlight = i;
+                        cx.notify();
+                    }
+                }))
+                .when(!inline_desc, |row| row.tip(desc))
+                .child(icon(
+                    permission_mode_icon(mode),
+                    14.0,
+                    if full { tokens.warning } else { tokens.text_muted },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(typo.xs_size())
+                                .text_color(fg)
+                                .child(permission_mode_label(mode)),
+                        )
+                        .when(inline_desc, |col| {
+                            col.child(
                                 div()
                                     .text_size(typo.xxs_size())
-                                    .text_color(tokens.text_muted)
-                                    .child(t("agentSession", "permissionMode")),
+                                    .text_color(tokens.text_subtle)
+                                    .child(desc),
                             )
-                            .child(
-                                div()
-                                    .id("close-mode-popover")
-                                    .p(px(2.0))
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(tokens.hover_bg))
-                                    .child(icon(ICON_CLOSE, 10.5, tokens.text_muted))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.mode_popover_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .children(PermissionMode::all().iter().map(|&mode| {
-                        let selected = mode == current;
-                        let is_auto = mode == PermissionMode::Auto;
-                        let accent_c = if is_auto {
-                            tokens.warning
-                        } else {
-                            tokens.accent
-                        };
-                        div()
-                            .id(SharedString::from(format!("mode-opt-{mode:?}")))
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .when(selected, |row| {
-                                row.bg(if is_auto {
-                                    ui::with_alpha(tokens.warning, 0.14)
-                                } else {
-                                    tokens.accent_subtle
-                                })
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(tokens.hover_bg))
-                            .flex()
-                            .items_start()
-                            .gap(px(8.0))
-                            .child(div().pt(px(2.0)).child(icon(
-                                permission_mode_icon(mode),
-                                13.0,
-                                if selected || is_auto {
-                                    accent_c
-                                } else {
-                                    tokens.text_muted
-                                },
-                            )))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.5))
-                                    .child(
-                                        div()
-                                            .text_size(typo.xs_size())
-                                            .text_color(if is_auto {
-                                                tokens.warning
-                                            } else if selected {
-                                                tokens.text_strong
-                                            } else {
-                                                tokens.text_body
-                                            })
-                                            .child(permission_mode_label(mode)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(tokens.text_subtle)
-                                            .child(permission_mode_desc(mode)),
-                                    ),
-                            )
-                            .when(selected, |row| {
-                                row.child(div().pt(px(2.0)).child(icon(
-                                    ICON_CHECK,
-                                    12.0,
-                                    accent_c,
-                                )))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_permission_mode(mode, cx);
-                                this.mode_popover_open = false;
-                                // 选完焦点回输入框（orca `native-chat-picker-focus-return`）
-                                this.focus_composer(window, cx);
-                                cx.notify();
-                            }))
-                    })),
-            ),
-        )
+                        }),
+                )
+                .child(
+                    div()
+                        .size(px(14.0))
+                        .flex_none()
+                        .when(selected, |d| d.child(icon(ICON_CHECK, 14.0, tokens.text_muted))),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.choose_permission_mode(mode, window, cx);
+                }))
+        }))
         .into_any_element()
 }
 
-/// 极窄面板（`< 420px`）溢出 `…` 控件菜单（图片附件 + 权限模式 + 上下文环详情）。
+/// 「…」更多控件弹层（orca `NativeChatComposerToolbar` 的 overflow：w-72、向上左对齐），
+/// 只列这一帧被收起来的控件。
 fn render_more_controls_popover(
     state: &AgentThreadState,
-    current_mode: PermissionMode,
+    fit: &ToolbarFit,
     tokens: ChatTokens,
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let context_summary = render_context_popover(state, tokens, typo, cx);
+    let row = |id: &'static str| {
+        div()
+            .id(id)
+            .h(px(30.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(tokens.hover_bg))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(typo.xs_size())
+            .text_color(tokens.text_body)
+    };
+    let shown = shown_permission_mode(state);
+    let context_summary = fit
+        .hides("context")
+        .then(|| render_context_popover(state, tokens, typo, cx))
+        .flatten();
     div()
-        .w_full()
+        .id("agent-more-controls-popover")
+        .occlude()
+        .w(px(288.0))
+        .p(px(4.0))
+        .rounded(px(8.0))
+        .bg(tokens.popover_bg)
+        .border_1()
+        .border_color(tokens.border_card)
+        .shadow_md()
         .flex()
-        .justify_center()
-        .px(px(24.0))
-        .pb(px(6.0))
-        .child(
-            div()
-                .id("agent-more-controls-popover")
-                .occlude()
-                .w(px(260.0))
-                .p(px(8.0))
-                .rounded(px(10.0))
-                .bg(tokens.card_bg)
-                .border_1()
-                .border_color(tokens.border_card)
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(
-                    div()
-                        .id("more-attach-img")
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(typo.xs_size())
-                        .text_color(tokens.text_body)
-                        .child(icon(ICON_IMAGE, 13.0, tokens.text_muted))
-                        .child(t("agentSession", "attachImage"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.more_controls_open = false;
-                            this.pick_image_files(window, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("more-switch-mode")
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .text_size(typo.xs_size())
-                        .text_color(tokens.text_body)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(icon(
-                                    permission_mode_icon(current_mode),
-                                    13.0,
-                                    tokens.text_muted,
-                                ))
-                                .child(t("agentSession", "permissionMode")),
-                        )
-                        .child(
-                            div()
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_muted)
-                                .child(permission_mode_label(current_mode)),
-                        )
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.more_controls_open = false;
-                            this.mode_popover_open = true;
-                            cx.notify();
-                        })),
-                )
-                .children(context_summary),
-        )
+        .flex_col()
+        .gap(px(1.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .when(fit.hides("attach"), |el| {
+            el.child(
+                row("more-attach-file")
+                    .child(icon(ICON_PLUS, 14.0, tokens.text_muted))
+                    .child(t("agentSession", "attachFile"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.more_controls_open = false;
+                        this.pick_attachment_files(window, cx);
+                    })),
+            )
+        })
+        .when(fit.hides("permissions"), |el| {
+            el.child(
+                row("more-switch-mode")
+                    .child(icon(
+                        permission_mode_icon(shown),
+                        14.0,
+                        if shown == PermissionMode::FullAccess {
+                            tokens.warning
+                        } else {
+                            tokens.text_muted
+                        },
+                    ))
+                    .child(div().flex_1().child(t("agentSession", "permissionMode")))
+                    .child(
+                        div()
+                            .text_color(tokens.text_muted)
+                            .child(permission_mode_label(shown)),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.more_controls_open = false;
+                        this.toggle_mode_popover(window, cx);
+                    })),
+            )
+        })
+        .when(fit.hides("plan"), |el| {
+            el.child(
+                row("more-exit-plan")
+                    .child(icon(ICON_PENCIL_RULER, 14.0, tokens.text_muted))
+                    .child(div().flex_1().child(t("agentSession", "modePlan")))
+                    .child(icon(ICON_X, 12.0, tokens.text_muted))
+                    .tip(t("agentSession", "exitPlanMode"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.more_controls_open = false;
+                        this.exit_plan_mode(cx);
+                        this.focus_composer(window, cx);
+                        cx.notify();
+                    })),
+            )
+        })
+        .children(context_summary)
         .into_any_element()
 }
 
@@ -2090,23 +2175,41 @@ pub(super) fn permission_mode_label(mode: PermissionMode) -> &'static str {
         PermissionMode::AcceptEdits => t("agentSession", "modeAcceptEdits"),
         PermissionMode::Plan => t("agentSession", "modePlan"),
         PermissionMode::Auto => t("agentSession", "modeAuto"),
+        PermissionMode::FullAccess => t("agentSession", "modeFullAccess"),
     }
 }
 
-fn permission_mode_desc(mode: PermissionMode) -> &'static str {
+/// 每档的说明按 agent 区分（orca `nativeChatPermissionModeDescription`）。Codex 的「代我审批」
+/// 沿用 `approval=never` + 工作区沙箱（orca 用的是 `approvalsReviewer=auto_review`），说明照实写。
+pub(super) fn permission_mode_desc(mode: PermissionMode, driver: AgentDriverKind) -> &'static str {
     match mode {
-        PermissionMode::Manual => t("agentSession", "modeManualDesc"),
+        PermissionMode::Manual if driver == AgentDriverKind::ClaudeStream => {
+            t("agentSession", "modeManualDesc")
+        }
+        PermissionMode::Manual => t("agentSession", "modeManualDescShared"),
+        PermissionMode::AcceptEdits if driver == AgentDriverKind::AgyAcp => {
+            t("agentSession", "modeAcceptEditsDescAgy")
+        }
         PermissionMode::AcceptEdits => t("agentSession", "modeAcceptEditsDesc"),
         PermissionMode::Plan => t("agentSession", "modePlanDesc"),
+        PermissionMode::Auto if driver == AgentDriverKind::CodexAppServer => {
+            t("agentSession", "modeAutoDescCodex")
+        }
         PermissionMode::Auto => t("agentSession", "modeAutoDesc"),
+        PermissionMode::FullAccess if driver == AgentDriverKind::CodexAppServer => {
+            t("agentSession", "modeFullAccessDescCodex")
+        }
+        PermissionMode::FullAccess => t("agentSession", "modeFullAccessDesc"),
     }
 }
 
-fn permission_mode_icon(mode: PermissionMode) -> &'static [mt_ui::icons::Shape] {
+/// 各档图标（orca：Hand / FilePenLine / ShieldCheck / ShieldAlert；Plan 用 PencilRuler）。
+pub(super) fn permission_mode_icon(mode: PermissionMode) -> &'static [mt_ui::icons::Shape] {
     match mode {
-        PermissionMode::Manual => ICON_SHIELD,
-        PermissionMode::AcceptEdits => ICON_EDIT,
-        PermissionMode::Plan => ICON_PLAN,
-        PermissionMode::Auto => ICON_MCP,
+        PermissionMode::Manual => ICON_HAND,
+        PermissionMode::AcceptEdits => ICON_FILE_PEN_LINE,
+        PermissionMode::Plan => ICON_PENCIL_RULER,
+        PermissionMode::Auto => ICON_SHIELD_CHECK,
+        PermissionMode::FullAccess => ICON_SHIELD_ALERT,
     }
 }

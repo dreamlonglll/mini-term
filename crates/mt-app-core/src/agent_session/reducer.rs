@@ -878,6 +878,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             effects.content_changed = true;
             effects.persist_delta.thread_meta = true;
         }
+        DriverEvent::PlanBaseModeChanged(mode) => {
+            if state.permission_mode == PermissionMode::Plan && mode != PermissionMode::Plan {
+                state.pre_plan_mode = Some(mode);
+                effects.structural_changed = true;
+                effects.content_changed = true;
+                effects.persist_delta.thread_meta = true;
+            }
+        }
         DriverEvent::ModelChanged(model) => {
             state.model = Some(model);
             sync_efforts_from_active_model(state);
@@ -1175,6 +1183,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     state.status = AgentRunStatus::Idle;
                     state.last_error = None;
                     explicit_cause = Some("Stop");
+                    state.settle_send_after_interrupt(false);
                     if !state.queue_paused && !state.queued_prompts.is_empty() {
                         effects.flush_queue = true;
                     }
@@ -1182,8 +1191,13 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 TurnOutcome::Interrupted => {
                     state.status = AgentRunStatus::Idle;
                     explicit_cause = Some("Interrupt");
+                    // 「打断并发送」：被打断后立刻发出那条（已挪到队首）
+                    if state.settle_send_after_interrupt(true) {
+                        effects.flush_queue = true;
+                    }
                 }
                 TurnOutcome::Failed => {
+                    state.settle_send_after_interrupt(false);
                     state.status = if error.as_ref().is_some_and(|e| e.auth_required) {
                         AgentRunStatus::Error
                     } else {
@@ -1882,6 +1896,28 @@ mod tests {
             cli_session_id: "thr-1".into(),
             turns,
         }
+    }
+
+    /// Plan 独立于权限档（orca interactionMode）：Plan 期间在权限选择器里改档只改退出后回到的
+    /// 那一档，Plan 本身不动；不在 Plan 时这条事件不生效。
+    #[test]
+    fn plan_base_mode_changes_only_the_mode_restored_after_plan() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        reduce_event(&mut st, DriverEvent::ModeChanged(PermissionMode::AcceptEdits));
+        reduce_event(&mut st, DriverEvent::ModeChanged(PermissionMode::Plan));
+        assert_eq!(st.pre_plan_mode, Some(PermissionMode::AcceptEdits));
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::PlanBaseModeChanged(PermissionMode::FullAccess),
+        );
+        assert!(fx.persist_delta.thread_meta);
+        assert_eq!(st.permission_mode, PermissionMode::Plan);
+        assert_eq!(st.pre_plan_mode, Some(PermissionMode::FullAccess));
+        reduce_event(&mut st, DriverEvent::ModeChanged(PermissionMode::FullAccess));
+        assert_eq!(st.pre_plan_mode, None);
+        reduce_event(&mut st, DriverEvent::PlanBaseModeChanged(PermissionMode::Manual));
+        assert_eq!(st.permission_mode, PermissionMode::FullAccess);
+        assert_eq!(st.pre_plan_mode, None);
     }
 
     /// 本地库里还有没载入内存的更早历史时，驱动回推的（有损）历史一律不顶替本地回合，

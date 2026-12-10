@@ -1,0 +1,77 @@
+# B4 进度（输入框对齐 orca）
+
+分支 `feat/gui-session-b4`，工作树 `D:\Git\mini-term-feat-gui-par`。未做 E2E（按批次纪律不起 GUI）。
+
+## 已完成
+
+### 阶段 1–2：发送 / 停止合一、控件行、模型弹层、权限四档与 Plan 独立
+
+- 纯规则 `mt-app-core::agent_session::composer_controls`：主圆钮身份（运行中空输入 = Stop、有输入只放 Send）、
+  运行中 Enter / Ctrl+Enter 的排队 ↔ 插话、按住 Ctrl/Cmd ≥150ms 改形（Queue / Steer / Steer queued /
+  Interrupt & send）、Send 的快捷键提示、占位文案、控件行分级收缩（compact → 按优先级收进「…」→ 换行）、
+  模型 pill 文字（effort 短名，目录缺席也显示）、模型多词搜索（忽略 `-_/.:`，数字间保留）。
+- 输入卡：外围留白上 8 下 16、左右 12（≥640px 16）；恒定边框、`p-1.5`、圆角 14、`shadow-xs`；编辑区
+  `px-2 py-1`、最小 48px、2–8 行自增高。
+- 控件行：左 [+ 附件（任意文件）][权限（只有图标）][Plan 芯片]，右 [模型 · 选项 pill][上下文环][32px 主圆钮]；
+  去掉旧的「排队 / 插话」侧钮与旁置红色停止钮；Stop 改 secondary 底 + 14px 实心方块；Send 禁用底色 fg/12；
+  连击只认第一下；Send tooltip 写「{Ctrl+Enter} to steer / queue / interrupt & send」或挡发原因（缺图）。
+- 按住 Ctrl/Cmd：`on_modifiers_changed` 挂在输入区（焦点路径上才收得到），150ms 计时；按别的键、松键、
+  失焦、补全菜单打开时还原；点改形钮执行对应动作。
+- Interrupt & send（R1#52）：`AgentThreadState.send_after_interrupt`（前向兼容字段）、队列
+  `mark_send_after_interrupt` / `settle_send_after_interrupt`、回合 Interrupted 收尾时冲刷；
+  `send_submission` / `send_queued_now` 对不支持插话的 agent 走「挪到队首 → 打断 → 停下后发出」。
+  视图里 Enter / Ctrl+Enter / Ctrl+Shift+Enter 的「可插话」改为「运行中即可」。
+- 模型弹层：384px、向上右对齐、搜索框自动获焦、多词搜索、↑↓ / Enter（捕获阶段拦单行输入框的
+  `MoveUp` / `MoveDown` / `Enter`）、悬停跟随高亮、键盘移动滚进视野、选中不关、行内只放名称 + 右侧固定 ✓ 位；
+  effort 一行：左侧级别短名（未设为「Default」），右侧 h-28 轨道（16px 条 primary/20 底 + primary 填充 +
+  4px 档位点 + 22px 白拇指），点击 / 拖动 / 聚焦后键盘换档；值未知不画拇指；没有档位显示禁用轨道「No effort levels」。
+- 权限：新增 `PermissionMode::FullAccess`（落库 `fullAccess`，旧版本读成手动审批 = 最保守）；
+  `modes_for(driver)`：Claude 四档、Codex [Ask, Auto, Full]、agy [Ask, Accept edits, Auto]；
+  Claude 完全访问 = `bypassPermissions`（启动参数加 `--allow-dangerously-skip-permissions`），Codex 完全访问 =
+  `approval=never` + `danger-full-access` 沙箱；文案按 orca 四档名与按 agent 区分的说明。
+  按钮只有图标（Hand / FilePenLine / ShieldCheck / ShieldAlert，完全访问用警告色），tooltip 写档名或
+  「{next} applies to your next message; currently using {current}」；下拉 288px 左对齐，描述放 tooltip
+  （面板 <480px 时行内），↑↓ / Home / End / 首字母跳转 / Enter / 空格 / Esc。
+- Plan 独立：新 `DriverEvent::PlanBaseModeChanged` + `AgentSessionManager::set_plan_base_mode`：Plan 期间在权限
+  选择器里改档只改退出后回到的那档；Plan 芯片（secondary xs、PencilRuler 悬停换 X、「Exit plan mode」）退回该档。
+- 「…」更多控件：288px 左对齐，只列被收起的控件（附件 / 权限 / Plan / 上下文用量）；打开期间成员不变。
+- 弹层选完焦点回输入框（权限下拉选中、模型弹层关闭、Plan 芯片、Send / 改形钮点击后）。
+- 新建会话对话框的权限档按所选 agent 列，换 agent 时没有的档回落「请求审批」。
+- 持久化（schema v6）：`agent_threads.extras_json`（`prePlanMode` / 模型与 effort 目录 / 排队消息 / 队列暂停），
+  逐字段宽容解析；重启后模型 pill 立刻显示友好名与 effort（B0 E2E 第 1 行），排队消息跨重启保留且恢复为暂停
+  （R2#34）；排队增删改都会写一次 meta。
+- IME（R1#57）：发送入口先问 `marked_text_range`，组字中的 Enter 不发送也不选补全。
+
+## 进行中
+
+（无）
+
+## 未做
+
+（随阶段推进更新）
+
+## 调研结论
+
+- 重启后模型 pill 显示原始 id、effort 不显示：`map_thread_row` 恢复的 `available_models / available_efforts`
+  为空，`display_model_label` 回落 id、effort 显示又要求目录非空。目录随 `extras_json` 落库后解决；pill 的
+  effort 不再要求目录非空。
+- Codex「代我审批」沿用 `approval=never` + 工作区沙箱（orca 是 `on-request` + `approvalsReviewer=auto_review`），
+  说明文案照实写「不再询问，仍限制在工作区沙箱内」。agy 的 ACP `mode` 没有完全放行，不列完全访问。
+- Windows 输入法：组字期间的 Enter 由 IME 吃掉，系统给的是 `VK_PROCESSKEY`，gpui-fast-windows
+  `events.rs:1525 handle_key_event` 不映射成 `enter`，所以根本不会派发到输入框；`marked_text_range` 闸防其他平台。
+
+## GPUI 限制
+
+- 弹层定位：gpui 没有 portal / 碰撞检测，弹层是输入列里的绝对定位块，按控件行估算的内缩对齐到按钮
+  （`composer.rs` `anchor_popover`），不随窗口边缘翻转。
+- 控件宽度按 `window.text_style().font()` 量字（与实际渲染同族），compact / 收起判定用的是上一帧的面板宽。
+- 按钮不可聚焦：模型 pill「焦点在按钮上按 ↓ 打开」做不了（gpui-component 没有可聚焦的 ghost 按钮原语，
+  `div` 没有 tab 焦点环）。
+
+## 提交
+
+| 提交 | 内容 |
+|---|---|
+
+## 验证
+

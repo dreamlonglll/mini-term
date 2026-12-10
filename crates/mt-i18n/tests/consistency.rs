@@ -388,8 +388,16 @@ use mt_i18n::{
 /// token 数、限流重试活动行 6 种句式、消息时间分档、发送失败、粘贴文本附件名、推理块进行中、操作行「滚到开头」、
 /// 「回退对话和文件」与「会话空闲时可用」、发送中活动行（+27）；`rewindHereDesc` / `rewindHereOk` /
 /// `rewindRestoreFilesLabel` / `statusWorking` 改文案不改键。两边增删的键互不重叠，原样叠加。
+///
+/// 2550 → 2558：B4 输入框对齐 orca —— 主圆钮改形与快捷键提示（`alternate{Steer,Queue,Interrupt}Hint`、
+/// `previewSteerQueued`、`interruptAndSend`、`stopAgent`）、`+` 附件「Attach file」、占位文案
+/// （`composerPlaceholder{QueueAfterStop,Edit}`）、权限四档按 agent 区分的名称与说明（`modeFullAccess` /
+/// `mode*Desc*` 共 6 条新键）、Plan 芯片「Exit plan mode」、effort「Default」+17；运行中 / 连接中 / 停止中
+/// 三种旧占位与插话占位 −4，下线的「切换权限模式 / 模型与推理强度」提示、「下一条消息生效」两条、
+/// 旧 effort 标题 −5（`sentNotConfirmed` 本批加了又撤回，不计）；`modeManual` / `modeAcceptEdits` /
+/// `modeAuto` / `modePlan` / `moreControlsTip` / `noMatchingModels` / `effortUnavailableHint` 等改文案不改键（+8）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2550;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2558;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

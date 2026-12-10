@@ -14,7 +14,7 @@
 //! 骨架、字号阶梯、配色混比、贴底跟随与键位路由对标 orca native chat（B1，纯逻辑在
 //! `mt_app_core::agent_session::chat_layout`）。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels,
-    Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    EntityInputHandler as _, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
+    MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled,
     StyledImage as _, Subscription, Task, Window, actions, canvas, div, img,
     prelude::FluentBuilder as _, px, relative,
 };
@@ -36,7 +37,9 @@ use gpui_component::input::{
 };
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
-    AgentThreadState,
+    AgentThreadState, FollowUpBehavior, ModelOption, STEER_CHORD_HOLD_MS, SteerPreview,
+    ComposerPlaceholder, ToolbarFit, composer_placeholder, model_search_matches,
+    running_send_behavior,
     BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
     ComposerTriggerKind, DraftInlineToken, InlinePillKind, KeyedRow,
     LARGE_PASTE_THRESHOLD_BYTES, MessageAttachment, NoticeAction, PendingInteraction,
@@ -269,6 +272,17 @@ pub struct AgentSessionView {
     pub(super) effort_slider_focus: FocusHandle,
     pub(super) mode_popover_open: bool,
     pub(super) more_controls_open: bool,
+    /// 模型弹层里键盘 / 悬停高亮的那一行（过滤后列表的下标）与列表滚动句柄。
+    pub(super) model_highlight: usize,
+    pub(super) model_list_scroll: ScrollHandle,
+    /// 权限下拉的焦点（打开即聚焦，↑↓ / 首字母 / Enter / Esc）与高亮行。
+    pub(super) mode_menu_focus: FocusHandle,
+    pub(super) mode_highlight: usize,
+    /// 单独按住 Ctrl/Cmd 已满 150ms（主圆钮改形，orca `useNativeChatSteerChordPreview`）。
+    pub(super) steer_chord_held: bool,
+    steer_chord_task: Option<Task<()>>,
+    /// 上一帧控件行的分档（「…」弹层开着时沿用，成员不变）。
+    pub(super) last_toolbar_fit: RefCell<ToolbarFit>,
     context_ring_hovered: bool,
     context_popover_hovered: bool,
     pub(super) context_popover_open: bool,
@@ -319,7 +333,7 @@ impl AgentSessionView {
         let saved_draft = manager.load_draft(&id);
         let composer_input = cx.new(|cx| {
             let mut st = TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(2, 8)
                 .placeholder(initial_placeholder.clone());
             if let Some(draft) = saved_draft.as_ref()
                 && !draft.text.is_empty()
@@ -500,6 +514,13 @@ impl AgentSessionView {
             effort_slider_focus: cx.focus_handle().tab_stop(true),
             mode_popover_open: false,
             more_controls_open: false,
+            model_highlight: 0,
+            model_list_scroll: ScrollHandle::new(),
+            mode_menu_focus: cx.focus_handle(),
+            mode_highlight: 0,
+            steer_chord_held: false,
+            steer_chord_task: None,
+            last_toolbar_fit: RefCell::new(ToolbarFit::default()),
             context_ring_hovered: false,
             context_popover_hovered: false,
             context_popover_open: false,
@@ -1457,15 +1478,258 @@ impl AgentSessionView {
                 inp.set_value(String::new(), window, cx);
                 inp.focus_handle(cx).focus(window, cx);
             });
+            // 高亮落在当前模型上（cmdk 打开时选中当前值）
+            self.model_highlight = self
+                .snapshot(cx)
+                .and_then(|st| {
+                    let current = st
+                        .active_model_option()
+                        .map(|m| m.id.clone())
+                        .or_else(|| st.model.clone())?;
+                    st.available_models
+                        .iter()
+                        .position(|m| m.id.eq_ignore_ascii_case(&current))
+                })
+                .unwrap_or(0);
+        } else {
+            // 关掉弹层且焦点没被点到别处：还给输入框（orca `use-native-chat-picker-focus-return`）
+            self.focus_composer(window, cx);
         }
         cx.notify();
     }
 
-    pub(super) fn toggle_mode_popover(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_mode_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.mode_popover_open;
         self.close_all_popovers();
         self.mode_popover_open = next;
+        if next {
+            self.mode_highlight = self
+                .snapshot(cx)
+                .and_then(|st| {
+                    let shown = composer::shown_permission_mode(&st);
+                    PermissionMode::modes_for(st.driver)
+                        .iter()
+                        .position(|m| *m == shown)
+                })
+                .unwrap_or(0);
+            self.mode_menu_focus.focus(window, cx);
+        } else {
+            self.focus_composer(window, cx);
+        }
         cx.notify();
+    }
+
+    /// 模型弹层按当前搜索词过滤后的列表（渲染与键盘选择共用同一份）。
+    pub(super) fn filtered_models(&self, state: &AgentThreadState, cx: &App) -> Vec<ModelOption> {
+        let query = self.model_search_input.read(cx).value().to_string();
+        state
+            .available_models
+            .iter()
+            .filter(|m| model_search_matches(&query, &m.label, &m.id))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn model_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.model_search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// 模型列表里键盘上下移动高亮（首尾循环），并把高亮行滚进视野。
+    pub(super) fn move_model_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        let len = self.filtered_models(&state, cx).len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.model_highlight.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.model_highlight = next;
+        self.model_list_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    /// 搜索框里按 Enter：选中高亮的模型（弹层不关）。
+    pub(super) fn confirm_model_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        let models = self.filtered_models(&state, cx);
+        if let Some(m) = models.get(self.model_highlight.min(models.len().saturating_sub(1))) {
+            let id = m.id.clone();
+            self.choose_model(id, window, cx);
+        }
+    }
+
+    /// 选模型：立刻写入，弹层保持打开、焦点留在搜索框（orca 选中后不关）。
+    pub(super) fn choose_model(&mut self, model: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_model(model, cx);
+        self.model_search_input.update(cx, |inp, cx| {
+            inp.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 选权限档：Plan 期间只改退出后回到的那一档；选完关下拉、焦点回输入框。
+    pub(super) fn choose_permission_mode(
+        &mut self,
+        mode: PermissionMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_permission_mode(mode, cx);
+        self.mode_popover_open = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// 权限下拉的键盘：↑↓ 移动（循环）、首字母跳转、Enter / 空格选中、Esc 关闭。
+    pub(super) fn mode_menu_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        let modes = PermissionMode::modes_for(state.driver);
+        if modes.is_empty() {
+            return;
+        }
+        let ks = &event.keystroke;
+        let len = modes.len();
+        let cur = self.mode_highlight.min(len - 1);
+        match ks.key.as_str() {
+            "up" => self.mode_highlight = (cur + len - 1) % len,
+            "down" => self.mode_highlight = (cur + 1) % len,
+            "home" => self.mode_highlight = 0,
+            "end" => self.mode_highlight = len - 1,
+            "enter" | "space" => {
+                self.choose_permission_mode(modes[cur], window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "escape" => {
+                self.mode_popover_open = false;
+                self.focus_composer(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            key if key.chars().count() == 1 && !ks.modifiers.modified() => {
+                // 首字母跳转：从当前项之后找第一个以该字母开头的
+                let needle = key.to_lowercase();
+                let hit = (1..=len).map(|step| (cur + step) % len).find(|&i| {
+                    composer::permission_mode_label(modes[i])
+                        .to_lowercase()
+                        .starts_with(&needle)
+                });
+                match hit {
+                    Some(i) => self.mode_highlight = i,
+                    None => return,
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// 退出 Plan：回到进入 Plan 前的那一档（Plan 期间在选择器里改过就是改后的那档）。
+    pub(super) fn exit_plan_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        if state.permission_mode != PermissionMode::Plan {
+            return;
+        }
+        let back = state.pre_plan_mode.unwrap_or(PermissionMode::Manual);
+        let mgr = self.store.read(cx).agent_manager();
+        mgr.set_permission_mode(&self.id, back);
+    }
+
+    /// 输入框里有可发的内容（文字或附件）。
+    pub(super) fn composer_has_draft(&self, cx: &App) -> bool {
+        !self.composer_input.read(cx).value().trim().is_empty() || !self.attachments.is_empty()
+    }
+
+    /// 挡住发送的原因（Send 禁用并把原因写进 tooltip，orca `sendBlockedReason`）。
+    pub(super) fn send_blocked_reason(&self) -> Option<&'static str> {
+        match count_missing_images(&self.attachments, |p| Path::new(p).is_file()) {
+            0 => None,
+            1 => Some(t("agentSession", "removeImageToSend")),
+            _ => Some(t("agentSession", "removeImagesToSend")),
+        }
+    }
+
+    /// 单独按住 Ctrl/Cmd（不带别的修饰键）满 150ms 才改形，松开 / 加按别的修饰键立刻还原
+    /// （orca `NATIVE_CHAT_STEER_CHORD_HOLD_MS`：Ctrl+C / Ctrl+V 这类快和弦不闪）。
+    pub(super) fn on_composer_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let m = event.modifiers;
+        let secondary_only = if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        } && !m.shift
+            && !m.alt
+            && !m.function;
+        if !secondary_only {
+            self.cancel_steer_chord(cx);
+            return;
+        }
+        if self.steer_chord_held || self.steer_chord_task.is_some() {
+            return;
+        }
+        self.steer_chord_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(STEER_CHORD_HOLD_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.steer_chord_task = None;
+                this.steer_chord_held = true;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn cancel_steer_chord(&mut self, cx: &mut Context<Self>) {
+        self.steer_chord_task = None;
+        if self.steer_chord_held {
+            self.steer_chord_held = false;
+            cx.notify();
+        }
+    }
+
+    /// 点改形后的主圆钮：执行它显示的那个动作。
+    pub(super) fn perform_steer_preview(
+        &mut self,
+        preview: SteerPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_steer_chord(cx);
+        match preview {
+            SteerPreview::Queue => self.submit_composer(false, window, cx),
+            SteerPreview::Steer => self.submit_composer(true, window, cx),
+            SteerPreview::SteerQueued => {
+                if let Some(head) = self
+                    .snapshot(cx)
+                    .and_then(|st| st.queued_prompts.first().map(|q| q.id))
+                {
+                    self.send_queued_now(head, window, cx);
+                }
+            }
+        }
+        self.focus_composer(window, cx);
     }
 
     pub(super) fn toggle_more_controls(&mut self, cx: &mut Context<Self>) {
@@ -1533,6 +1797,16 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_steer_chord(cx);
+        // 输入法组字中的 Enter 只提交组字，不选补全也不发送（orca R1#57）。Windows 上 IME 吃掉的
+        // Enter 是 VK_PROCESSKEY，根本到不了这里；这道闸防的是别的平台 / 输入法把 Enter 照常派发
+        if self
+            .composer_input
+            .update(cx, |inp, cx| inp.marked_text_range(window, cx))
+            .is_some()
+        {
+            return;
+        }
         // 补全菜单开着且普通 Enter：加载中吞掉防误发，否则确认选中补全项
         if !ctrl_or_cmd
             && !shift
@@ -1559,9 +1833,10 @@ impl AgentSessionView {
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Stopping
         );
-        let can_steer = state.capabilities.can_steer && state.status != AgentRunStatus::Stopping;
-        let has_input = !self.composer_input.read(cx).value().trim().is_empty()
-            || !self.attachments.is_empty();
+        // 运行中都能「插话」：agent 不支持回合中插话时插话 = 打断并发送（R1#52，管理器
+        // `send_submission` / `send_queued_now` 按 `can_steer` 分流）；停止中一律排队
+        let can_steer = state.status == AgentRunStatus::Working;
+        let has_input = self.composer_has_draft(cx);
         let has_queued = !state.queued_prompts.is_empty();
         let enter_to_queue = self.store.read(cx).chat_enter_to_queue();
 
@@ -1598,14 +1873,14 @@ impl AgentSessionView {
         let Some(state) = self.snapshot(cx) else {
             return;
         };
-        let is_running = matches!(
-            state.status,
-            AgentRunStatus::Working | AgentRunStatus::Stopping
-        );
-        let can_steer = state.capabilities.can_steer && state.status != AgentRunStatus::Stopping;
+        // 点 Send 等同按 Enter：运行中按「运行中 Enter 排队」配置排队或插话（不支持插话的
+        // agent 插话 = 打断并发送）
         let enter_to_queue = self.store.read(cx).chat_enter_to_queue();
-        let steer = is_running && !enter_to_queue && can_steer;
+        let steer = state.status == AgentRunStatus::Working
+            && running_send_behavior(state.status, enter_to_queue, false)
+                == FollowUpBehavior::Steer;
         self.submit_composer(steer, window, cx);
+        self.focus_composer(window, cx);
     }
 
     pub(super) fn submit_composer(
@@ -1719,9 +1994,10 @@ impl AgentSessionView {
         mgr.set_effort(&self.id, effort);
     }
 
+    /// 权限选择器选档：Plan 期间只改退出 Plan 后回到的那一档（Plan 独立于权限，orca interactionMode）。
     pub(super) fn select_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
         let mgr = self.store.read(cx).agent_manager();
-        mgr.set_permission_mode(&self.id, mode);
+        mgr.set_plan_base_mode(&self.id, mode);
     }
 
     pub(super) fn toggle_queued_collapsed(&mut self, cx: &mut Context<Self>) {
@@ -2162,12 +2438,13 @@ impl AgentSessionView {
     }
 
     /// 打开系统原生文件选择器以附加本地图片（支持多选），选完后将焦点还给 Composer。
-    pub(super) fn pick_image_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `+` 附件：选任意文件（图片进缩略图行，其他文件变成文件引用，orca `NativeChatAttachButton`）。
+    pub(super) fn pick_attachment_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(t("agentSession", "attachImage").into()),
+            prompt: Some(t("agentSession", "attachFile").into()),
         });
         self.pick_task = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = prompt.await else {
@@ -2244,6 +2521,8 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        // 按了别的键：Ctrl 改形还原（orca：松键、按其他键、失焦都还原）
+        self.cancel_steer_chord(cx);
         // 面板内 Ctrl/Cmd+F 打开会话查找条（不占用全局快捷键）
         let is_find = ks.key.eq_ignore_ascii_case("f")
             && ((cfg!(target_os = "macos") && ks.modifiers.platform)
@@ -4505,18 +4784,17 @@ impl Render for AgentSessionView {
                 .into_any_element();
         };
 
-        // 按会话运行态与配置同步动态占位文案（§5.6）
-        let desired_placeholder = match state.status {
-            AgentRunStatus::Connecting => t("agentSession", "composerPlaceholderConnecting"),
-            AgentRunStatus::Stopping => t("agentSession", "composerPlaceholderStopping"),
-            AgentRunStatus::Working => {
-                if enter_to_queue || !state.capabilities.can_steer {
-                    t("agentSession", "composerPlaceholderRunning")
-                } else {
-                    t("agentSession", "composerPlaceholderRunningSteer")
+        // 占位文案（orca `nativeChatComposerPlaceholder`）：运行中不变；停止中发出的消息排进
+        // 队列，写「停止后排队」；在输入框里编辑排队消息时写「Edit message」
+        let desired_placeholder = if self.editing_queued.is_some() {
+            t("agentSession", "composerPlaceholderEdit")
+        } else {
+            match composer_placeholder(state.status) {
+                ComposerPlaceholder::QueueAfterStop => {
+                    t("agentSession", "composerPlaceholderQueueAfterStop")
                 }
+                ComposerPlaceholder::Default => t("agentSession", "composerPlaceholder"),
             }
-            _ => t("agentSession", "composerPlaceholder"),
         };
         if self.last_placeholder_text != desired_placeholder {
             self.last_placeholder_text = desired_placeholder.to_string();
@@ -4805,6 +5083,11 @@ impl Render for AgentSessionView {
         } else {
             self.render_reply_quote_bar(tokens, typo, cx)
         };
+        // 输入框失焦时 Ctrl 改形还原（松键事件会派发到别处，这里补一刀）
+        if (self.steer_chord_held || self.steer_chord_task.is_some()) && !composer_focused {
+            self.steer_chord_held = false;
+            self.steer_chord_task = None;
+        }
         let composer_el = composer::render_composer(
             self,
             &state,
@@ -4812,6 +5095,7 @@ impl Render for AgentSessionView {
             !card_shown,
             tokens,
             typo,
+            window,
             cx,
         );
         let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
@@ -7321,7 +7605,7 @@ mod tests {
             let _ = window.draw(cx);
             view.update(cx, |v, cx| v.toggle_model_popover(window, cx));
             let _ = window.draw(cx);
-            view.update(cx, |v, cx| v.toggle_mode_popover(cx));
+            view.update(cx, |v, cx| v.toggle_mode_popover(window, cx));
             let _ = window.draw(cx);
             view.update(cx, |v, cx| {
                 v.panel_width_px = 380.0;
