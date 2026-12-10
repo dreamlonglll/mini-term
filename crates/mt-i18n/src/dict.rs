@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 39;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2121;
+pub const ZH_ENTRY_COUNT: usize = 2124;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2121;
+pub const EN_ENTRY_COUNT: usize = 2124;
 
 #[rustfmt::skip]
 static APP_ZH: &[(&str, &str)] = &[
@@ -4082,14 +4082,17 @@ static TERMINAL_ZH: &[(&str, &str)] = &[
     ("copy", "复制"),
     ("copyFilePath", "复制文件路径"),
     ("copyLink", "复制链接"),
+    ("copyPath", "复制路径"),
     ("dropToInsertPath", "释放以插入路径"),
     ("find", "查找…"),
     ("linkHoverHint", "{modifier}+单击打开"),
+    ("linkHoverHintReveal", "{modifier}+单击打开所在位置"),
     ("openFileLink", "打开文件"),
     ("openLink", "打开链接"),
     ("paste", "粘贴"),
     ("pasteImageNoRemote", "远程连接不可用，剪贴板图片未粘贴"),
     ("pasteUploadFailed", "粘贴内容上传到远程失败：{detail}"),
+    ("revealFileLink", "打开所在位置"),
     ("saveBuffer", "将缓冲保存为文件…"),
     ("saveBufferFailed", "保存终端缓冲失败：{detail}"),
     ("scrollToBottom", "回到底部（{shortcut}）"),
@@ -4125,14 +4128,17 @@ static TERMINAL_EN: &[(&str, &str)] = &[
     ("copy", "Copy"),
     ("copyFilePath", "Copy file path"),
     ("copyLink", "Copy link"),
+    ("copyPath", "Copy path"),
     ("dropToInsertPath", "Drop to insert path"),
     ("find", "Find…"),
     ("linkHoverHint", "{modifier}+Click to open"),
+    ("linkHoverHintReveal", "{modifier}+Click to open containing folder"),
     ("openFileLink", "Open file"),
     ("openLink", "Open link"),
     ("paste", "Paste"),
     ("pasteImageNoRemote", "Remote connection unavailable; the clipboard image was not pasted"),
     ("pasteUploadFailed", "Failed to upload pasted content to the remote host: {detail}"),
+    ("revealFileLink", "Open containing folder"),
     ("saveBuffer", "Save buffer to file…"),
     ("saveBufferFailed", "Failed to save the terminal buffer: {detail}"),
     ("scrollToBottom", "Scroll to bottom ({shortcut})"),

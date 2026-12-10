@@ -214,7 +214,9 @@ use super::input::{
     ScrollbackKey, is_text_input_key, keystroke_to_bytes, paste_to_bytes, scrollback_key,
     win32_input_bytes,
 };
-use super::links::{self, FileLink, FileLinks, LinkCache, LinkHintLabel, TerminalLink};
+use super::links::{
+    self, FileLink, FileLinkKind, FileLinks, FileTarget, LinkCache, LinkHintLabel, TerminalLink,
+};
 use super::scrollbar::ScrollbarStyle;
 use super::search::TerminalSearch;
 use super::selection_dwell::{DwellConfig, OnSelectionCopied};
@@ -400,18 +402,19 @@ impl TerminalView {
     /// 接上「文件链接」:按住 Ctrl(macOS 上 ⌘)悬停在输出里的文件路径上出下划线与
     /// 手形光标,单击交给 `open`。
     ///
-    /// `resolve` 回答「这段文字指向哪个能打开的文件」(相对路径对着哪个目录解析、
+    /// `resolve` 回答「这段文字指向哪个能打开的文件、怎么开」(相对路径对着哪个目录解析、
     /// 在不在项目里、盘上有没有),`None` = 不是链接、不画下划线。它在 paint 期被调用,
     /// 结果按片段缓存,松开 Ctrl 才作废。识别口径见 [`mt_terminal::links`]。
     ///
     /// `open` 在元素的鼠标监听里调用,**没有**借着这个视图 —— 宿主可以放心去
-    /// update 别的实体(开文件页签)。
+    /// update 别的实体(开文件页签)。`resolve` 给的 [`FileLinkKind`] 原样带在
+    /// [`FileLink::kind`] 上。
     ///
     /// 网址(http / https 文本、OSC 8 超链接)走同一套交互,不用问 `resolve`,单击交给
     /// `open_url`。
     pub fn file_links(
         mut self,
-        resolve: impl Fn(&PathCandidate, &App) -> Option<std::path::PathBuf> + 'static,
+        resolve: impl Fn(&PathCandidate, &App) -> Option<FileTarget> + 'static,
         open: impl Fn(&FileLink, &mut Window, &mut App) + 'static,
         open_url: impl Fn(&str, &mut App) + 'static,
     ) -> Self {
@@ -420,9 +423,13 @@ impl TerminalView {
     }
 
     /// 不按修饰键悬停在链接上停一会儿([`links::LINK_HINT_DELAY`]),给它画一条弱化的
-    /// 下划线、旁边出一行提示(「Ctrl+单击打开」)。`label` 每次画都现取,切语言立刻生效。
-    /// 要先接 [`Self::file_links`];不接这一条 = 不出提示。口径见 [`super::links`] 模块注释。
-    pub fn link_hover_hint(mut self, label: impl Fn() -> SharedString + 'static) -> Self {
+    /// 下划线、旁边出一行提示(「Ctrl+单击打开」)。`label` 按单击会怎么开挑文案,每次画都
+    /// 现取,切语言立刻生效。要先接 [`Self::file_links`];不接这一条 = 不出提示。口径见
+    /// [`super::links`] 模块注释。
+    pub fn link_hover_hint(
+        mut self,
+        label: impl Fn(FileLinkKind) -> SharedString + 'static,
+    ) -> Self {
         self.link_hint = Some(Rc::new(label));
         self
     }

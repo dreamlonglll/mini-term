@@ -1,9 +1,9 @@
 //! 终端里的链接:按住 Ctrl(macOS 上 ⌘)悬停出下划线与手形光标,单击交给宿主打开。
 //! 两种目标 —— 文件(输出里的路径)与网址(http / https 文本、OSC 8 超链接)。
 //!
-//! 识别在 [`mt_terminal::links`];「是不是真文件、指向哪」由宿主回答
-//! ([`FileLinks::new`] 的 `resolve`)。这里管渲染层那一截:鼠标对着哪一格、
-//! 下划线画在哪几段、宿主的裁决缓存多久。
+//! 识别在 [`mt_terminal::links`];「是不是真文件、指向哪、单击怎么开」由宿主回答
+//! ([`FileLinks::new`] 的 `resolve`,打开方式见 [`FileLinkKind`])。这里管渲染层那一截:
+//! 鼠标对着哪一格、下划线画在哪几段、宿主的裁决缓存多久。
 //!
 //! # OSC 8 要亮出真实目标
 //!
@@ -53,11 +53,31 @@ use gpui::{App, Bounds, Pixels, Point, SharedString, Size, Window, point};
 use mt_terminal::TerminalEmulator;
 use mt_terminal::links::{LineCell, LogicalLine, PathCandidate};
 
+/// 宿主打算怎么打开一个文件链接。渲染层不解释它,原样带回给宿主的 `open`,
+/// 悬停提示的文案也按它挑([`LinkHintLabel`])。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileLinkKind {
+    /// 在应用里打开(文件页签)。
+    #[default]
+    Open,
+    /// 在系统文件管理器里显示它所在的位置(文件或文件夹)。
+    Reveal,
+}
+
+/// 宿主对一个路径候选的裁决:指向哪、Ctrl+单击时怎么开。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTarget {
+    /// 宿主解析好的路径(绝对路径,或宿主自己认得的远程路径)。
+    pub path: PathBuf,
+    pub kind: FileLinkKind,
+}
+
 /// 一个确定能打开的文件链接。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLink {
     /// 宿主解析好的路径(绝对路径,或宿主自己认得的远程路径)。
     pub path: PathBuf,
+    pub kind: FileLinkKind,
     /// 1 起算的行号 / 列号。
     pub line: Option<u32>,
     /// 范围写法的终点行(见 [`PathCandidate::end_line`])。
@@ -65,9 +85,9 @@ pub struct FileLink {
     pub column: Option<u32>,
 }
 
-/// 宿主对一个候选的裁决:能打开就给出路径。在 paint 期调用,只该做几次 stat 这种
-/// 量级的事;同一段文字的结果有缓存([`LinkCache`]),不会每帧都问。
-pub type ResolveFileLink = Rc<dyn Fn(&PathCandidate, &App) -> Option<PathBuf>>;
+/// 宿主对一个候选的裁决:能打开就给出路径与打开方式。在 paint 期调用,只该做几次 stat
+/// 这种量级的事;同一段文字的结果有缓存([`LinkCache`]),不会每帧都问。
+pub type ResolveFileLink = Rc<dyn Fn(&PathCandidate, &App) -> Option<FileTarget>>;
 /// Ctrl+单击链接时的出口。
 pub type OpenFileLink = Rc<dyn Fn(&FileLink, &mut Window, &mut App)>;
 /// Ctrl+单击网址时的出口。给到这里的只会是 http / https(见 `mt_terminal::links::is_web_url`)。
@@ -83,7 +103,7 @@ pub struct FileLinks {
 
 impl FileLinks {
     pub fn new(
-        resolve: impl Fn(&PathCandidate, &App) -> Option<PathBuf> + 'static,
+        resolve: impl Fn(&PathCandidate, &App) -> Option<FileTarget> + 'static,
         open: impl Fn(&FileLink, &mut Window, &mut App) + 'static,
         open_url: impl Fn(&str, &mut App) + 'static,
     ) -> Self {
@@ -129,6 +149,14 @@ impl HoveredLink {
             _ => None,
         }
     }
+
+    /// 单击会怎么开(挑悬停提示的文案用)。网址算「打开」。
+    pub fn kind(&self) -> FileLinkKind {
+        match &self.target {
+            LinkTarget::File(link) => link.kind,
+            LinkTarget::Url { .. } => FileLinkKind::Open,
+        }
+    }
 }
 
 /// 宿主问「这一格底下是什么链接」时拿到的答案(右键菜单的「打开链接 / 复制链接」)。
@@ -155,9 +183,9 @@ impl From<LinkTarget> for TerminalLink {
 /// 的提示,鼠标划过去时不该出,停下来看的时候要来得及。
 pub const LINK_HINT_DELAY: Duration = Duration::from_millis(500);
 
-/// 悬停提示气泡里那行字(「Ctrl+单击打开」)。宿主注入(mt-ui 不依赖 mt-i18n),
-/// 每次画都现取一次,切语言立刻生效。
-pub type LinkHintLabel = Rc<dyn Fn() -> SharedString>;
+/// 悬停提示气泡里那行字(「Ctrl+单击打开」/「Ctrl+单击打开所在位置」),按单击会怎么开
+/// 挑。宿主注入(mt-ui 不依赖 mt-i18n),每次画都现取一次,切语言立刻生效。
+pub type LinkHintLabel = Rc<dyn Fn(FileLinkKind) -> SharedString>;
 
 /// 提示挂着时探到的链接,连同探的那一刻的回看位置与内容代数。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,14 +305,14 @@ impl LinkHint {
 /// 盘上校验。松开 Ctrl 就整表清空 —— 下次按下时刚生成的文件也认得出来。
 #[derive(Default)]
 pub(crate) struct LinkCache {
-    entries: Vec<(String, Option<PathBuf>)>,
+    entries: Vec<(String, Option<FileTarget>)>,
 }
 
 /// 一次按住 Ctrl 期间最多记多少个片段的裁决。鼠标扫过一屏也就几十个。
 const LINK_CACHE_CAP: usize = 64;
 
 impl LinkCache {
-    fn resolve(&mut self, cand: &PathCandidate, links: &FileLinks, cx: &App) -> Option<PathBuf> {
+    fn resolve(&mut self, cand: &PathCandidate, links: &FileLinks, cx: &App) -> Option<FileTarget> {
         if let Some((_, hit)) = self.entries.iter().find(|(key, _)| *key == cand.path) {
             return hit.clone();
         }
@@ -323,10 +351,11 @@ pub(crate) fn probe(
     // 连 TUI 自己折开的上下行一起认(硬换行),见 `mt_terminal::links` 模块注释
     let (logical, candidates) = emulator.path_candidates_at(line, column)?;
     candidates.into_iter().find_map(|cand| {
-        let path = cache.resolve(&cand, links, cx)?;
+        let FileTarget { path, kind } = cache.resolve(&cand, links, cx)?;
         Some(HoveredLink {
             target: LinkTarget::File(FileLink {
                 path,
+                kind,
                 line: cand.line,
                 end_line: cand.end_line,
                 column: cand.column,
@@ -530,6 +559,7 @@ mod tests {
         let file = HoveredLink {
             target: LinkTarget::File(FileLink {
                 path: PathBuf::from("a.ts"),
+                kind: FileLinkKind::Reveal,
                 line: None,
                 end_line: None,
                 column: None,
@@ -537,6 +567,8 @@ mod tests {
             spans: Vec::new(),
         };
         assert_eq!(file.revealed_target(), None);
+        assert_eq!(file.kind(), FileLinkKind::Reveal, "提示文案跟着宿主的打开方式走");
+        assert_eq!(url(true).kind(), FileLinkKind::Open, "网址算打开");
     }
 
     #[test]
@@ -676,6 +708,7 @@ mod tests {
         );
         let file = FileLink {
             path: PathBuf::from("a.rs"),
+            kind: FileLinkKind::Open,
             line: Some(3),
             end_line: None,
             column: None,

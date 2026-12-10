@@ -36,8 +36,8 @@ pub use input::{
     scrollback_key,
 };
 pub use links::{
-    FileLink, FileLinks, LINK_HINT_DELAY, LinkHintLabel, OpenFileLink, OpenUrlLink,
-    ResolveFileLink, TerminalLink,
+    FileLink, FileLinkKind, FileLinks, FileTarget, LINK_HINT_DELAY, LinkHintLabel, OpenFileLink,
+    OpenUrlLink, ResolveFileLink, TerminalLink,
 };
 pub use mini::{
     MINI_REFRESH_MS, MiniCell, MiniGeometry, MiniRun, MiniTerminalElement, build_row_runs,
