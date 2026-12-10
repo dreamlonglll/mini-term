@@ -383,8 +383,13 @@ use mt_i18n::{
 ///
 /// 2520 → 2523：B3 隐藏桌面 E2E 修复，审批记录里 Codex / agy 的内部工具名换成说人话的名字
 /// （`agentSession.promptRecordTool{Command,FileChanges,Action}`，+3）。
+///
+/// 2523 → 2550：B2 消息与正文渲染对齐 orca —— `agentSession` 补代码块换行提示、压缩 / 清空分隔行与压缩前后
+/// token 数、限流重试活动行 6 种句式、消息时间分档、发送失败、粘贴文本附件名、推理块进行中、操作行「滚到开头」、
+/// 「回退对话和文件」与「会话空闲时可用」、发送中活动行（+27）；`rewindHereDesc` / `rewindHereOk` /
+/// `rewindRestoreFilesLabel` / `statusWorking` 改文案不改键。两边增删的键互不重叠，原样叠加。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2523;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2550;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

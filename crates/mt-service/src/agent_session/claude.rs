@@ -19,12 +19,13 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
-    AgentErrorInfo, ApprovalDecision, ApprovalDetail, ComposerSubmission,
+    AgentErrorInfo, ApprovalDecision, ApprovalDetail, CompactionSizes, ComposerSubmission,
     DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
     InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction,
     NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
     SkillOption, SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome,
-    WebSearchResult, build_unified_file_patch, format_effort_label, plan_claude_skill_dispatch,
+    WebSearchResult, build_unified_file_patch, compaction_details_json, format_effort_label,
+    plan_claude_skill_dispatch, retry_fallback_message, retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -510,6 +511,12 @@ impl ClaudeSessionProcess {
                                 PermissionMode::from_claude_wire(mode_raw),
                             ));
                         }
+                        // `status: "compacting"` 开始压缩，`status: null` / 其它值收尾
+                        if let Some(status) = msg.get("status") {
+                            let _ = tx.send(DriverEvent::Compacting {
+                                active: status.as_str() == Some("compacting"),
+                            });
+                        }
                     }
                     "thinking_tokens" => {
                         if let Some(tokens) = msg.get("estimated_tokens").and_then(Value::as_u64) {
@@ -520,43 +527,25 @@ impl ClaudeSessionProcess {
                             });
                         }
                     }
-                    "compact_boundary" | "compacting" => {
-                        let summary = msg
-                            .get("message")
-                            .or_else(|| msg.get("summary"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("Context compacted");
+                    "compacting" => {
+                        let _ = tx.send(DriverEvent::Compacting { active: true });
+                    }
+                    "compact_boundary" | "context_compacted" => {
+                        // 压缩收尾：活动行退出「Compacting context…」，时间线留一条居中分隔行
+                        let _ = tx.send(DriverEvent::Compacting { active: false });
+                        let _ = tx.send(claude_compaction_notice(&msg));
+                    }
+                    "clear" | "context_cleared" | "session_cleared" => {
                         let _ = tx.send(DriverEvent::StructuredNotice {
                             level: NoticeLevel::Info,
-                            kind: NoticeKind::Generic,
-                            text: summary.to_string(),
+                            kind: NoticeKind::ContextCleared,
+                            text: "Context cleared".to_string(),
                             details: None,
                             action: None,
                         });
                     }
                     "retry" | "rate_limit" | "api_retry" => {
-                        let message = msg
-                            .get("message")
-                            .or_else(|| msg.get("error"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("Rate limited, retrying…")
-                            .to_string();
-                        let attempt = msg
-                            .get("attempt")
-                            .or_else(|| msg.get("retry_attempt"))
-                            .and_then(Value::as_u64)
-                            .map(|v| v as u32);
-                        let max = msg
-                            .get("max_attempts")
-                            .or_else(|| msg.get("max_retries"))
-                            .and_then(Value::as_u64)
-                            .map(|v| v as u32);
-                        let _ = tx.send(DriverEvent::RateLimited {
-                            message,
-                            retry_attempt: attempt,
-                            max_attempts: max,
-                            details: serde_json::to_string_pretty(&msg).ok(),
-                        });
+                        let _ = tx.send(claude_retry_event(&msg, chrono::Utc::now().timestamp_millis()));
                     }
                     other => {
                         // D6：核查非 result 的 system 分支，避免丢弃告警/错误提示
@@ -1617,6 +1606,70 @@ fn parse_claude_models(init: &Value) -> Vec<ModelOption> {
         .collect()
 }
 
+/// `system/api_retry`（及旧名 `retry` / `rate_limit`）→ 限流重试事件。字段（Agent SDK
+/// `SDKAPIRetryMessage`）：`attempt` / `max_retries` / `retry_delay_ms` / `error_status`（HTTP 码，
+/// 连不上时为 null）/ `error`（错误分类，如 `rate_limit` / `server_error`）。下一次重试的时刻
+/// 按 `now_ms + retry_delay_ms` 算，活动行据此倒计时；429 / 限流分类算限流，其余算服务端繁忙。
+fn claude_retry_event(msg: &Value, now_ms: i64) -> DriverEvent {
+    let status = msg
+        .get("error_status")
+        .or_else(|| msg.get("status"))
+        .and_then(Value::as_u64)
+        .and_then(|s| u16::try_from(s).ok());
+    let error_code = msg.get("error").and_then(Value::as_str);
+    let message = msg
+        .get("error_message")
+        .or_else(|| msg.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| retry_fallback_message(status))
+        .or_else(|| error_code.map(String::from))
+        .unwrap_or_default();
+    let attempt = msg
+        .get("attempt")
+        .or_else(|| msg.get("retry_attempt"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let max = msg
+        .get("max_retries")
+        .or_else(|| msg.get("max_attempts"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let retry_at_ms = msg
+        .get("retry_delay_ms")
+        .and_then(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| now_ms.saturating_add(ms.round() as i64));
+    DriverEvent::RateLimited {
+        server_busy: retry_is_server_busy(status, error_code, &message),
+        message,
+        retry_attempt: attempt,
+        max_attempts: max,
+        details: serde_json::to_string_pretty(msg).ok(),
+        retry_at_ms,
+    }
+}
+
+/// `system/compact_boundary` → 「Context compacted」分隔行。`compact_metadata.pre_tokens` 是压缩前
+/// 的上下文大小，有的版本还带 `post_tokens`；都没有就只画文字。
+fn claude_compaction_notice(msg: &Value) -> DriverEvent {
+    let meta = msg.get("compact_metadata").unwrap_or(msg);
+    let read = |key: &str| meta.get(key).and_then(Value::as_u64);
+    let sizes = CompactionSizes {
+        before: read("pre_tokens").or_else(|| read("preTokens")),
+        after: read("post_tokens").or_else(|| read("postTokens")),
+    };
+    DriverEvent::StructuredNotice {
+        level: NoticeLevel::Info,
+        kind: NoticeKind::ContextCompacted,
+        text: "Context compacted".to_string(),
+        details: compaction_details_json(sizes),
+        action: None,
+    }
+}
+
 /// `rate_limit_event` → 时间线提示。实测 2.1.340：CLI 每回合都发一条额度快照，
 /// `rate_limit_info.status` 为 `allowed` / `allowed_warning` / `rejected`：
 /// - `allowed`：额度正常，什么都不出（以前当成限流，每回合冒一张「allowed」警告卡）；
@@ -2484,6 +2537,82 @@ mod tests {
                 assert_eq!(action, Some(NoticeAction::Continue));
             }
             other => panic!("expected usage-limit notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_retry_computes_retry_time_and_server_busy() {
+        // Agent SDK `SDKAPIRetryMessage` 形状
+        let overloaded = json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": 2,
+            "max_retries": 10,
+            "retry_delay_ms": 1500,
+            "error_status": 529,
+            "error": "server_error"
+        });
+        match claude_retry_event(&overloaded, 10_000) {
+            DriverEvent::RateLimited {
+                message,
+                retry_attempt,
+                max_attempts,
+                retry_at_ms,
+                server_busy,
+                ..
+            } => {
+                assert_eq!(message, "529 Overloaded");
+                assert_eq!((retry_attempt, max_attempts), (Some(2), Some(10)));
+                assert_eq!(retry_at_ms, Some(11_500));
+                assert!(server_busy);
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        let limited = json!({
+            "subtype": "api_retry",
+            "attempt": 1,
+            "max_retries": 10,
+            "error_status": 429,
+            "error": "rate_limit"
+        });
+        match claude_retry_event(&limited, 0) {
+            DriverEvent::RateLimited {
+                message,
+                retry_at_ms,
+                server_busy,
+                ..
+            } => {
+                assert_eq!(message, "429 Too Many Requests");
+                assert_eq!(retry_at_ms, None);
+                assert!(!server_busy);
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compact_boundary_becomes_compaction_divider_with_sizes() {
+        let msg = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": { "trigger": "manual", "pre_tokens": 152000 }
+        });
+        match claude_compaction_notice(&msg) {
+            DriverEvent::StructuredNotice {
+                level,
+                kind,
+                details,
+                action,
+                ..
+            } => {
+                assert_eq!(level, NoticeLevel::Info);
+                assert_eq!(kind, NoticeKind::ContextCompacted);
+                assert!(action.is_none());
+                let sizes = mt_app_core::agent_session::parse_compaction_sizes(details.as_deref());
+                assert_eq!(sizes.before, Some(152_000));
+                assert_eq!(sizes.after, None);
+            }
+            other => panic!("expected compaction notice, got {other:?}"),
         }
     }
 

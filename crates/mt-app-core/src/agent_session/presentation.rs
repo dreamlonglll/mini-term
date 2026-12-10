@@ -67,27 +67,19 @@ pub fn should_collapse_user_message(text: &str) -> bool {
     text.lines().count() > USER_MESSAGE_COLLAPSE_LINES
 }
 
-/// 将回合持续毫秒数格式化为 orca 风格的等宽耗时字符串（如 `12s`、`1m 3s`、`1h 2m`）。
+/// 将回合持续毫秒数格式化为 orca 风格的等宽耗时字符串（orca `formatNativeChatDuration`：
+/// `12s`、`1m 0s`、`1m 3s`、`1h 2m 0s` —— 秒位始终保留，计时跳动时宽度不抖）。
 pub fn format_turn_elapsed(ms: u64) -> String {
     let total_secs = ms / 1000;
     if total_secs < 60 {
-        format!("{total_secs}s")
-    } else if total_secs < 3600 {
-        let mins = total_secs / 60;
-        let secs = total_secs % 60;
-        if secs == 0 {
-            format!("{mins}m")
-        } else {
-            format!("{mins}m {secs}s")
-        }
+        return format!("{total_secs}s");
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins < 60 {
+        format!("{mins}m {secs}s")
     } else {
-        let hours = total_secs / 3600;
-        let mins = (total_secs % 3600) / 60;
-        if mins == 0 {
-            format!("{hours}h")
-        } else {
-            format!("{hours}h {mins}m")
-        }
+        format!("{}h {}m {secs}s", mins / 60, mins % 60)
     }
 }
 
@@ -545,9 +537,10 @@ mod tests {
     fn turn_elapsed_formats_seconds_minutes_hours() {
         assert_eq!(format_turn_elapsed(0), "0s");
         assert_eq!(format_turn_elapsed(12_400), "12s");
-        assert_eq!(format_turn_elapsed(60_000), "1m");
+        assert_eq!(format_turn_elapsed(60_000), "1m 0s");
         assert_eq!(format_turn_elapsed(63_000), "1m 3s");
-        assert_eq!(format_turn_elapsed(3_720_000), "1h 2m");
+        assert_eq!(format_turn_elapsed(3_720_000), "1h 2m 0s");
+        assert_eq!(format_turn_elapsed(3_725_900), "1h 2m 5s");
     }
 
     #[test]

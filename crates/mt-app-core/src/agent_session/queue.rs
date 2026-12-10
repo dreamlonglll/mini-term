@@ -261,6 +261,7 @@ mod tests {
         let quote = crate::agent_session::ReplyQuote {
             author: "assistant".into(),
             excerpt: "quoted".into(),
+            message_id: Some("3-a1".into()),
         };
         let a = st.enqueue_prompt(ComposerSubmission {
             text: "A".into(),

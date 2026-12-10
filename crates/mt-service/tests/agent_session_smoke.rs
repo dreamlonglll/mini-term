@@ -742,7 +742,8 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
         .await
         .unwrap();
 
-        // 2. 收到 Write 工具权限审批（含 permission_suggestions）
+        // 2. 收到 Write 工具权限审批（请求带 permission_suggestions）。建议不单独成按钮
+        // （orca 只给 Allow / Allow for this session / Deny），由驱动留着，「本会话允许」时按 session 范围回传
         let write_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(snap) = mgr.snapshot(&s1.id) {
@@ -752,7 +753,7 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
                         ..
                     }) = snap.pending_interactions.first()
                     {
-                        assert!(!suggestions.is_empty(), "应解析出 permission_suggestions");
+                        assert!(suggestions.is_empty(), "建议不该挂到卡片上成为单独按钮");
                         return request_id.clone();
                     }
                 }
@@ -766,7 +767,7 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
             &s1.id,
             InteractionReply::Approval {
                 request_id: write_id,
-                decision: ApprovalDecision::AllowOnce,
+                decision: ApprovalDecision::AllowForSession,
             },
         )
         .await
@@ -1197,6 +1198,20 @@ rl.on('line', (line) => {
         ));
         assert_ne!(failed_snap.status, AgentRunStatus::Connecting);
         assert_ne!(failed_snap.status, AgentRunStatus::Working);
+        // B2：没发出去的回合记投递失败通知（画在气泡下），不是通用错误卡
+        assert!(failed_snap.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice {
+                notice_kind: mt_app_core::agent_session::NoticeKind::SendFailed,
+                ..
+            }
+        )));
+        // 「重试 / 编辑」先把这一回合拿掉、拿回原消息；序号不对或不是投递失败的回合不动
+        assert!(broken_mgr.discard_unsent_turn(&broken.id, 2).is_none());
+        let restored = broken_mgr.discard_unsent_turn(&broken.id, 1).expect("应拿回原消息");
+        assert_eq!(restored.text, "保留我以便重发");
+        assert!(broken_mgr.snapshot(&broken.id).unwrap().turns.is_empty());
+        assert!(broken_mgr.discard_unsent_turn(&broken.id, 1).is_none());
 
         (mgr, broken_mgr)
     });

@@ -7,6 +7,7 @@ pub mod chat_layout;
 pub mod composer_logic;
 pub mod composer_menu;
 pub mod diff_rows;
+pub mod message_format;
 pub mod model;
 pub mod presentation;
 mod prompts;
@@ -14,23 +15,22 @@ pub mod queue;
 pub mod reducer;
 pub mod row_diff;
 pub mod session_context;
-pub mod stream_md;
 pub mod tools;
 
 pub use chat_layout::*;
 pub use composer_logic::*;
 pub use composer_menu::*;
 pub use diff_rows::*;
+pub use message_format::*;
 pub use model::*;
 pub use presentation::*;
 pub use prompts::*;
 pub use queue::QueuedEditOutcome;
 pub use reducer::{
-    PersistDelta, ReduceEffects, StatusChangeNotice, classify_error_notice, classify_tool_category,
-    coalesce_driver_events, effective_notice_action, reconcile_interrupted_on_load, reduce_event,
-    reduce_events_batch,
+    PersistDelta, ReduceEffects, SEND_FAILED_CODE, StatusChangeNotice, classify_error_notice,
+    classify_tool_category, coalesce_driver_events, effective_notice_action,
+    reconcile_interrupted_on_load, reduce_event, reduce_events_batch,
 };
 pub use row_diff::{KeyedRow, RowDiff, diff_keyed_rows};
 pub use session_context::{build_handoff_context, session_context_for_copy};
-pub use stream_md::{StreamingMarkdownSplit, split_streaming_markdown};
 pub use tools::*;

@@ -465,6 +465,27 @@ pub struct ReplyQuote {
     pub author: String,
     /// 单行或多行引用摘录（UI 气泡头做单行截断）。
     pub excerpt: String,
+    /// 被引用消息在时间线上的定位键（`{回合序号}-{条目 id}`），点引用条时跳回原消息；
+    /// 旧数据没有这个字段，引用条照常显示、只是不可跳转。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// 限流重试的结构化状态（orca `NativeChatRetryStatus`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RateLimitRetry {
+    /// 第几次重试。
+    pub attempt: Option<u32>,
+    /// 共几次。
+    pub max_attempts: Option<u32>,
+    /// 下一次重试的时刻（Unix 毫秒）；驱动没报延迟时为 `None`（不显示倒计时）。
+    pub retry_at_ms: Option<i64>,
+    /// 服务端繁忙（529 / overloaded），文案用「Server busy」而不是「Rate limited」。
+    pub server_busy: bool,
+    /// 驱动给的原始重试消息（活动行悬停提示用）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_message: Option<String>,
 }
 
 /// Composer 提交负载。
@@ -793,7 +814,10 @@ pub enum NoticeLevel {
 }
 
 /// 通知语义分类（§5.5 / D6），驱动通知条图标、折叠详情与默认动作。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// 反序列化宽容：不认识的分类（更新版本写进库里的新值）一律读成 `Generic`，
+/// 免得旧版本读到新分类时整条会话加载失败（同 `ToolStatus`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NoticeKind {
     #[default]
@@ -810,6 +834,35 @@ pub enum NoticeKind {
     InterruptedOnRestart,
     /// §5.4：审批卡答完后在时间线留下的简洁一行决策记录。
     ApprovalDecision,
+    /// 上下文已压缩（Claude `compact_boundary` / Codex `contextCompaction`）：画成居中分隔行，
+    /// `details` 存压缩前后 token 数（见 `message_format::parse_compaction_sizes`）。
+    ContextCompacted,
+    /// 上下文已清空（`/clear`）：画成整宽分隔线。
+    ContextCleared,
+    /// 消息没发出去（连接 / 握手失败）：画在用户气泡下方的投递失败行，带重试 / 编辑 / 忽略。
+    SendFailed,
+}
+
+impl<'de> Deserialize<'de> for NoticeKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "authRequired" => Self::AuthRequired,
+            "processExited" => Self::ProcessExited,
+            "rateLimited" => Self::RateLimited,
+            "quotaExceeded" => Self::QuotaExceeded,
+            "contextFull" => Self::ContextFull,
+            "modelUnavailable" => Self::ModelUnavailable,
+            "sessionNotRestored" => Self::SessionNotRestored,
+            "compactFailed" => Self::CompactFailed,
+            "interruptedOnRestart" => Self::InterruptedOnRestart,
+            "approvalDecision" => Self::ApprovalDecision,
+            "contextCompacted" => Self::ContextCompacted,
+            "contextCleared" => Self::ContextCleared,
+            "sendFailed" => Self::SendFailed,
+            _ => Self::Generic,
+        })
+    }
 }
 
 /// 通知条右侧一键动作（§5.5）。
@@ -1318,6 +1371,13 @@ pub struct AgentThreadState {
     /// 运行中限流/重试横幅文案（显示在活动行，回合结束自动清空）。
     #[serde(default)]
     pub rate_limit_banner: Option<String>,
+    /// 运行中限流重试的结构化状态（活动行倒计时 / 次数 / Server busy 用），清空时机同
+    /// `rate_limit_banner`，另外流式内容恢复（正文 / 思考 / 工具开始）时也清空（orca 口径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_retry: Option<RateLimitRetry>,
+    /// CLI 正在压缩上下文（活动行画「Compacting context…」压缩行）。回合结束 / 进程退出清空。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacting: bool,
     #[serde(default)]
     pub capabilities: DriverCapabilities,
     #[serde(default)]
@@ -1389,6 +1449,8 @@ impl AgentThreadState {
             pre_plan_mode: None,
             status: AgentRunStatus::Detached,
             rate_limit_banner: None,
+            rate_limit_retry: None,
+            compacting: false,
             capabilities: driver.default_capabilities(),
             available_models: Vec::new(),
             available_efforts: Vec::new(),
@@ -1630,6 +1692,15 @@ pub enum DriverEvent {
         retry_attempt: Option<u32>,
         max_attempts: Option<u32>,
         details: Option<String>,
+        /// 下一次重试的时刻（Unix 毫秒；驱动按 `retry_delay_ms` 算），活动行倒计时用。
+        retry_at_ms: Option<i64>,
+        /// 服务端繁忙（5xx / overloaded）而不是限流（429）：活动行文案用「Server busy」。
+        server_busy: bool,
+    },
+    /// CLI 开始 / 结束压缩上下文（Claude `system/status=compacting`、Codex `contextCompaction`）。
+    /// 压缩完成后的「Context compacted」分隔行由 `StructuredNotice{kind: ContextCompacted}` 另报。
+    Compacting {
+        active: bool,
     },
     TurnCompleted {
         outcome: TurnOutcome,

@@ -3,45 +3,41 @@
 //! 视觉与结构规范（§4 / §5.2）：
 //! - 居中内容列：默认 46rem（736px），外观设置支持 Wide（960px）与 Full；
 //! - 列内间距：普通行间 16px，同一回合连续 agent 行收成 8px；
-//! - 用户气泡：`Bubble` 右对齐、最大宽 80%、14/10 内边距；超 8 行或 600 字折叠到 176px + 底部渐隐；
-//!   下方 20px 悬停 meta（复制 ✓ 1.5s / 回复 / 时间）；
-//! - 助手正文：无气泡整宽散文；单 `~` 不当删除线；代码块 30px 头部（语言名 + 换行 + 复制）；
-//!   每条完成回复下带 20px 操作行（最新常显，旧的悬停显示）；
-//! - 回合状态条：`Working for Xs` → `Worked for Xs` / `Interrupted after Xs` / `Failed after Xs`（等宽数字）；
-//!   回合结束后工作过程默认折叠在状态条下（点击 `›` 展开），最后一段正文作为答案始终显示；
-//! - 活动行：使用 `ShimmerText` 渲染运行态提示。
+//! - 用户气泡：右对齐、最大宽 80%、14/10 内边距、Markdown 正文；超 8 行或 600 字折叠到 176px +
+//!   底部渐隐；下方 16px 槽里悬停出 meta（复制 ✓ 1.5s / 回复 / 时间 / 回到此处）；
+//! - 助手正文：每条一行、整段 Markdown、流式逐词淡入；单 `~` 不当删除线；每回合一个操作行
+//!   （最新常显，旧的悬停显示），见 [`super::message_rows`]；
+//! - 回合状态条紧跟用户气泡：`Working for Xs` → `Worked for Xs` / `Interrupted after Xs` / `Failed after Xs`；
+//!   回合结束后工作过程默认折叠（点击状态条展开，`›` 转 90°），最后一段正文作为答案始终显示；
+//! - 活动行：16px 转圈 + Thinking / Working… / Stopping… / 限流倒计时 / 压缩中。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Entity, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px, relative,
+    IntoElement, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::ActiveTheme as _;
-use gpui_component::bubble::{Bubble, BubbleContent, BubbleVariant};
 use gpui_component::diff::DiffState;
-use gpui_component::message::MessageAlignment;
 use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_app_core::agent_session::{
-    AgentRunStatus, AgentThreadState, InlineFileDiff, InteractionRecord, InteractiveQuestion,
-    KeyedRow, McpIdentity, MessageAttachment, NoticeAction, NoticeKind, NoticeLevel,
-    PendingInteraction, PlanStep, PlanStepStatus, ReplyQuote, RunCall, RunCategory,
-    SubagentCallSummary, TOOL_OUTPUT_PREVIEW_CHARS, TimelineItem, ToolCategory, ToolLineInput,
-    ToolLineLabel, ToolStatus, TurnDiffAggregate, TurnDiffRef, TurnStatus,
-    USER_MESSAGE_COLLAPSED_HEIGHT_PX, WebSearchResult, aggregate_turn_diffs,
-    collect_subagent_summaries, completed_plan_steps, decode_mt_file_link, diff_plan_steps,
-    escape_single_tildes, extract_candidate_file_paths, format_run_duration_secs,
-    format_tool_duration, format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths,
-    run_category, run_shared_category, should_collapse_user_message, split_streaming_markdown,
-    split_turn_work_and_answer, subagent_group_header, tool_line_label, tool_run_headline,
+    AgentRunStatus, AgentThreadState, CompactionSizes, InlineFileDiff, InteractionRecord,
+    InteractiveQuestion, KeyedRow, McpIdentity, MessageAttachment, NoticeAction, NoticeKind,
+    NoticeLevel, PendingInteraction, PlanStep, PlanStepStatus, RateLimitRetry, ReplyQuote,
+    RunCall, RunCategory, SubagentCallSummary, TOOL_OUTPUT_PREVIEW_CHARS, TimelineItem,
+    ToolCategory, ToolLineInput, ToolLineLabel, ToolStatus, TurnDiffAggregate, TurnDiffRef,
+    TurnStatus, WebSearchResult, aggregate_turn_diffs, clipboard_line_endings,
+    collect_subagent_summaries, completed_plan_steps, diff_plan_steps, escape_single_tildes,
+    extract_candidate_file_paths, format_run_duration_secs, format_tool_duration,
+    format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, parse_compaction_sizes,
+    retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
+    subagent_group_header, tool_line_label, tool_run_headline,
 };
 use mt_app_core::agent_session::chat_layout::TRANSCRIPT_COLUMN_PAD_PX;
-use mt_ui::icons::{StatusDot, StatusKind};
 
 use crate::file_viewer::sanitize_session_markdown;
 use crate::i18n::{t, tr};
@@ -49,12 +45,16 @@ use crate::menu::{self, MenuEntry, MenuItem};
 use crate::ui;
 
 use super::{AgentSessionView, menu_icon, pane_menu_options};
-use super::code_block::{CODE_HEADER_HEIGHT, SessionCodeFeedback, session_code_block_actions};
+use super::code_block::{CODE_HEADER_HEIGHT, SessionCodeFeedback};
+use super::message_rows::{
+    CompactionState, MessageStyles, compaction_sizes_text, render_activity_line,
+    render_assistant_message, render_compaction_row, render_divider_row, render_info_event_notice,
+    render_notice_row, render_reasoning_entry, render_turn_status_bar, render_user_bubble,
+};
 use super::diff_view::{render_edit_diff_row, render_turn_diff_summary_card};
 use super::icons::{
-    ICON_ALERT, ICON_BOT, ICON_BRAIN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CLOSE, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_IMAGE, ICON_LIST_CHECKS, ICON_LOADER,
-    ICON_PLAY, ICON_PLUG, ICON_QUOTE, ICON_REPLY, ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE,
+    ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_LIST_CHECKS,
+    ICON_LOADER, ICON_PLUG, ICON_QUOTE, ICON_REPLY, ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE,
     ICON_TASK_FAILED, ICON_TASK_PENDING, ICON_TASK_SKIPPED, icon, run_category_icon,
     tool_category_icon,
 };
@@ -82,24 +82,32 @@ pub(super) enum TimelineRow {
     UserBubble {
         key: String,
         id: String,
+        /// 回复跳转的定位键 `{回合序号}-{条目 id}`（与 `ReplyQuote::message_id` 对得上）。
+        message_id: String,
         turn_seq: u64,
         can_rewind: bool,
         text: String,
+        /// 气泡 Markdown（单 `~` 转义 + 不可信内容清洗后的正文，投影时算好，渲染不再解析）。
+        content: SharedString,
         attachments: Vec<MessageAttachment>,
         reply_to: Option<ReplyQuote>,
         timestamp_ms: i64,
+        /// 消息没发出去（连接 / 握手失败）：气泡下画投递失败行，值是错误原文。
+        send_failed: Option<String>,
         compact_top: bool,
     },
-    /// 回合状态条（已完成/中断/失败时折叠或展开该回合工作过程，附带本轮 diff / 回滚入口）。
+    /// 回合状态条（orca `NativeChatWorkingStatus`）：紧跟在用户气泡后，运行中实时计时，
+    /// 结束后点它折叠 / 展开该回合工作过程。
     TurnStatusBar {
         key: String,
         seq: u64,
         status: TurnStatus,
+        /// 已结束回合的总耗时（不知道时为 `None`）。
         duration_ms: Option<u64>,
-        cost_usd: Option<f64>,
+        /// 进行中回合的实时耗时（每秒随投影刷新）。
+        live_elapsed_ms: Option<u64>,
         has_collapsible_work: bool,
         work_expanded: bool,
-        work_step_count: usize,
         has_diff: bool,
         can_rewind: bool,
         /// 最近一次被用户停下的回合：状态条带「▶ Continue」（orca `NativeChatInterruptedContinue`）。
@@ -147,26 +155,34 @@ pub(super) enum TimelineRow {
         aggregate: TurnDiffAggregate,
         compact_top: bool,
     },
-    MarkdownBlock {
+    /// 一条助手正文（orca `NativeChatAssistantMessageRow`）：整段 Markdown 一行、key 稳定
+    /// （`md-{回合序号}-{条目 id}`），流式时同一行原地增长、逐词淡入。
+    AssistantMessage {
         key: String,
+        /// `{回合序号}-{条目 id}`：复制反馈 / 回复引用 / 代码块作用域都按它认。
+        message_id: String,
+        turn_seq: u64,
+        /// 渲染用正文（单 `~` 转义 + 清洗；结束后再把已验证存在的文件路径变成链接）。
         content: SharedString,
         raw_markdown: String,
-        copy_ix: usize,
+        finished: bool,
+        /// 回合的操作行挂在这一条下面（每回合只有最后一段正文有，进行中的回合没有）。
+        actions: Option<AssistantActions>,
         compact_top: bool,
     },
-    StreamingTail {
+    /// 上下文压缩分隔行（orca `NativeChatCompactionRow`）：压缩完成 / 压缩失败。
+    CompactionDivider {
         key: String,
-        content: SharedString,
-        in_code_fence: bool,
+        failed: bool,
+        sizes: CompactionSizes,
+        /// 失败时的完整原因（悬停提示）。
+        detail: Option<String>,
         compact_top: bool,
     },
-    /// 每条已完成 `AssistantText` 下方的 20px 操作行（最新常显，历史悬停显示）。
-    AssistantActions {
+    /// 「Context cleared」整宽分隔线（orca `NativeChatDividerRow`）。
+    ContextCleared {
         key: String,
-        message_id: String,
-        copy_text: String,
-        timestamp_ms: i64,
-        is_latest: bool,
+        compact_top: bool,
     },
     SystemNotice {
         key: String,
@@ -181,13 +197,24 @@ pub(super) enum TimelineRow {
         is_stale: bool,
         compact_top: bool,
     },
-    /// 运行中回合底部活动行（ShimmerText + 等宽实时耗时 `Working for 12s`）。
+    /// 运行中回合底部活动行（orca `NativeChatTurnActivityLine`）：16px 转圈 + 文案；
+    /// 压缩中画成运行中的压缩分隔行。
     ActivityLine {
         key: String,
         label: String,
-        started_at_ms: i64,
-        elapsed_secs: u64,
+        /// 限流重试的原始消息（悬停提示）。
+        tooltip: Option<String>,
+        compacting: bool,
     },
+}
+
+/// 回合操作行的数据（orca `NativeChatAgentControls`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AssistantActions {
+    /// 回合结束时刻（操作行末尾的时间戳）。
+    pub timestamp_ms: Option<i64>,
+    /// 全会话最新一条回复：操作行常显；其余悬停才显。
+    pub is_latest: bool,
 }
 
 impl KeyedRow for TimelineRow {
@@ -201,11 +228,23 @@ impl KeyedRow for TimelineRow {
             | Self::SubagentSummary { key, .. }
             | Self::AwaitingInput { key, .. }
             | Self::TurnDiffSummary { key, .. }
-            | Self::MarkdownBlock { key, .. }
-            | Self::StreamingTail { key, .. }
-            | Self::AssistantActions { key, .. }
+            | Self::AssistantMessage { key, .. }
+            | Self::CompactionDivider { key, .. }
+            | Self::ContextCleared { key, .. }
             | Self::SystemNotice { key, .. }
             | Self::ActivityLine { key, .. } => key,
+        }
+    }
+}
+
+impl TimelineRow {
+    /// 回复跳转用：这一行承载的消息定位键（用户气泡 / 助手正文）。
+    pub(super) fn message_id(&self) -> Option<&str> {
+        match self {
+            Self::UserBubble { message_id, .. } | Self::AssistantMessage { message_id, .. } => {
+                Some(message_id)
+            }
+            _ => None,
         }
     }
 }
@@ -241,6 +280,8 @@ impl TimelineRow {
                 expand_key == id
                     || expand_key == key
                     || expand_key == format!("notice-details:{id}")
+                    || expand_key == format!("event:{key}")
+                    || expand_key == format!("event-more:{key}")
                     || expand_key.starts_with(&format!("record:{key}"))
             }
             _ => expand_key == self.row_key(),
@@ -337,21 +378,17 @@ pub(super) fn project_rows_with_options(
             error: error.clone(),
         });
     }
-    let mut copy_ix = 0usize;
     let total_turns = state.turns.len();
 
-    // 定位全会话最新一条已完成的非空 AssistantText，其操作行常显，其余悬停显示
-    let latest_assistant_key: Option<(u64, String)> = state.turns.iter().rev().find_map(|turn| {
-        turn.items.iter().rev().find_map(|item| match item {
-            TimelineItem::AssistantText {
-                id,
-                markdown,
-                finished: true,
-                parent_tool_use_id: None,
-            } if !markdown.trim().is_empty() => Some((turn.seq, id.clone())),
-            _ => None,
-        })
-    });
+    // 每回合一个操作行（orca `NativeChatAgentControls`）：挂在回合最后一段主线正文下，
+    // 回合进行中不出；全会话最新的那条常显，其余悬停才显。
+    let holders: Vec<Option<String>> = state.turns.iter().map(actions_holder_id).collect();
+    let latest_holder: Option<(u64, &str)> = state
+        .turns
+        .iter()
+        .zip(&holders)
+        .rev()
+        .find_map(|(turn, holder)| holder.as_deref().map(|id| (turn.seq, id)));
 
     for (turn_idx, turn) in state.turns.iter().enumerate() {
         let is_last_turn = turn_idx + 1 == total_turns;
@@ -370,17 +407,19 @@ pub(super) fn project_rows_with_options(
             .map(|d| d as u64);
         let has_diff = turn.turn_diff.is_some();
         let can_rewind = matches!(turn.turn_diff, Some(TurnDiffRef::GitCheckpoint { .. }));
-        let work_step_count = items
-            .iter()
-            .filter(|it| {
-                matches!(it, TimelineItem::Thinking { .. } | TimelineItem::ToolCall { .. })
-                    && !it.is_subagent_prose()
-            })
-            .count();
+        let holder_id = holders[turn_idx].as_deref();
+        // 没发出去的回合：投递失败画在气泡下，不再单独出一张错误卡
+        let send_failed: Option<String> = items.iter().find_map(|it| match it {
+            TimelineItem::SystemNotice {
+                notice_kind: NoticeKind::SendFailed,
+                text,
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        });
 
         let mut seg_idx = 0usize;
         let mut emitted_agent_in_turn = false;
-        let mut status_bar_emitted = false;
         // 最近一次被停下的回合（且重启续跑通知没有自带 Continue）：状态条给「▶ Continue」
         let can_continue = is_last_turn
             && turn.status == TurnStatus::Interrupted
@@ -398,37 +437,6 @@ pub(super) fn project_rows_with_options(
                 )
             });
 
-        let push_status_bar = |rows: &mut Vec<TimelineRow>,
-                               emitted_agent: &mut bool,
-                               status_bar_emitted: &mut bool| {
-            if *status_bar_emitted || turn_in_progress {
-                return;
-            }
-            let show = has_collapsible_work
-                || has_diff
-                || turn.cost_usd.is_some()
-                || matches!(turn.status, TurnStatus::Interrupted | TurnStatus::Failed);
-            if !show {
-                return;
-            }
-            rows.push(TimelineRow::TurnStatusBar {
-                can_continue,
-                key: format!("turn-status-{}", turn.seq),
-                seq: turn.seq,
-                status: turn.status,
-                duration_ms,
-                cost_usd: turn.cost_usd,
-                has_collapsible_work,
-                work_expanded,
-                work_step_count,
-                has_diff,
-                can_rewind,
-                compact_top: *emitted_agent,
-            });
-            *emitted_agent = true;
-            *status_bar_emitted = true;
-        };
-
         // 1. 先输出本回合的用户消息（永远可见）
         let mut first_non_user = 0usize;
         while first_non_user < items.len() {
@@ -439,26 +447,41 @@ pub(super) fn project_rows_with_options(
                 reply_to,
             } = &items[first_non_user]
             {
-                rows.push(TimelineRow::UserBubble {
-                    key: format!("user-{}-{id}", turn.seq),
-                    id: id.clone(),
-                    turn_seq: turn.seq,
+                rows.push(user_bubble_row(
+                    turn,
+                    id,
+                    text,
+                    attachments,
+                    reply_to.as_ref(),
                     can_rewind,
-                    text: text.clone(),
-                    attachments: attachments.clone(),
-                    reply_to: reply_to.clone(),
-                    timestamp_ms: turn.started_at_ms,
-                    compact_top: false,
-                });
+                    send_failed.clone(),
+                ));
                 first_non_user += 1;
             } else {
                 break;
             }
         }
 
-        // 2. 已完成回合且包含可折叠过程时，在最终答案前先展示可点击展开/收起的回合状态条
-        if !turn_in_progress && has_collapsible_work {
-            push_status_bar(&mut rows, &mut emitted_agent_in_turn, &mut status_bar_emitted);
+        // 2. 回合状态条紧跟在用户气泡后（orca：零步骤回合也一样；没有气泡的回合放在最前）。
+        //    结束后不知道耗时、也没东西可折叠的回合不出（orca：settled 且无计时不画）
+        let show_status_bar = send_failed.is_none()
+            && (turn_in_progress || duration_ms.is_some() || has_collapsible_work || can_continue);
+        if show_status_bar {
+            rows.push(TimelineRow::TurnStatusBar {
+                key: format!("turn-status-{}", turn.seq),
+                seq: turn.seq,
+                status: turn.status,
+                duration_ms: if turn_in_progress { None } else { duration_ms },
+                live_elapsed_ms: turn_in_progress
+                    .then(|| now_ms.saturating_sub(turn.started_at_ms).max(0) as u64),
+                has_collapsible_work,
+                work_expanded,
+                has_diff,
+                can_rewind,
+                can_continue,
+                compact_top: false,
+            });
+            emitted_agent_in_turn = true;
         }
 
         // 3. 遍历本回合非用户条目
@@ -546,17 +569,15 @@ pub(super) fn project_rows_with_options(
                     attachments,
                     reply_to,
                 } => {
-                    rows.push(TimelineRow::UserBubble {
-                        key: format!("user-{}-{id}", turn.seq),
-                        id: id.clone(),
-                        turn_seq: turn.seq,
+                    rows.push(user_bubble_row(
+                        turn,
+                        id,
+                        text,
+                        attachments,
+                        reply_to.as_ref(),
                         can_rewind,
-                        text: text.clone(),
-                        attachments: attachments.clone(),
-                        reply_to: reply_to.clone(),
-                        timestamp_ms: turn.started_at_ms,
-                        compact_top: false,
-                    });
+                        None,
+                    ));
                     emitted_agent_in_turn = false;
                 }
                 TimelineItem::AssistantText {
@@ -564,56 +585,30 @@ pub(super) fn project_rows_with_options(
                     markdown,
                     finished,
                     ..
-                } => {
-                    let split = split_streaming_markdown(markdown, *finished);
-                    let mut pushed_any = false;
-                    for (bidx, blk) in split.frozen.into_iter().enumerate() {
-                        let safe_tilde = escape_single_tildes(&blk);
-                        let sanitized = sanitize_session_markdown(&safe_tilde);
-                        let linked =
-                            linkify_verified_file_paths(&sanitized, opts.verified_file_paths);
-                        rows.push(TimelineRow::MarkdownBlock {
-                            key: format!(
-                                "{}-{}-{}-{}-{}",
-                                state.id.as_str(),
-                                id,
-                                bidx,
-                                blk.len(),
-                                linked.len()
-                            ),
-                            content: SharedString::from(linked),
-                            raw_markdown: blk,
-                            copy_ix,
-                            compact_top: emitted_agent_in_turn || pushed_any,
-                        });
-                        copy_ix += 1;
-                        pushed_any = true;
-                    }
-                    if !split.tail.is_empty() {
-                        rows.push(TimelineRow::StreamingTail {
-                            key: format!("tail-{}-{id}", turn.seq),
-                            content: SharedString::from(split.tail),
-                            in_code_fence: split.tail_in_code_fence,
-                            compact_top: emitted_agent_in_turn || pushed_any,
-                        });
-                        pushed_any = true;
-                    }
-                    if pushed_any {
-                        emitted_agent_in_turn = true;
-                    }
-                    // 每条已完成的非空助手正文下带独立 20px 操作行
-                    if *finished && !markdown.trim().is_empty() {
-                        let is_latest = latest_assistant_key
-                            .as_ref()
-                            .is_some_and(|(s, mid)| *s == turn.seq && mid == id);
-                        rows.push(TimelineRow::AssistantActions {
-                            key: format!("asst-act-{}-{id}", turn.seq),
-                            message_id: format!("{}-{id}", turn.seq),
-                            copy_text: markdown.clone(),
-                            timestamp_ms: turn.completed_at_ms.unwrap_or(turn.started_at_ms),
-                            is_latest,
-                        });
-                    }
+                } if !markdown.trim().is_empty() => {
+                    // 整段一行：跨段的引用式链接定义、松散列表不再被拆块切断（R3#47 / #14）
+                    let sanitized = sanitize_session_markdown(&escape_single_tildes(markdown));
+                    // 文件路径链接只在定稿后加：流式期间改写前文会让淡入退化成整段直出
+                    let content = if *finished {
+                        linkify_verified_file_paths(&sanitized, opts.verified_file_paths)
+                    } else {
+                        sanitized
+                    };
+                    let actions = (holder_id == Some(id.as_str())).then(|| AssistantActions {
+                        timestamp_ms: turn.completed_at_ms,
+                        is_latest: latest_holder == Some((turn.seq, id.as_str())),
+                    });
+                    rows.push(TimelineRow::AssistantMessage {
+                        key: format!("md-{}-{id}", turn.seq),
+                        message_id: format!("{}-{id}", turn.seq),
+                        turn_seq: turn.seq,
+                        content: SharedString::from(content),
+                        raw_markdown: markdown.clone(),
+                        finished: *finished,
+                        actions,
+                        compact_top: emitted_agent_in_turn,
+                    });
+                    emitted_agent_in_turn = true;
                 }
                 TimelineItem::SystemNotice {
                     id,
@@ -624,36 +619,69 @@ pub(super) fn project_rows_with_options(
                     action,
                     record,
                 } => {
-                    let is_stale = has_later_completed_turn
-                        && *notice_kind != NoticeKind::ApprovalDecision
-                        && !matches!(level, NoticeLevel::Info);
-                    rows.push(TimelineRow::SystemNotice {
-                        key: format!("notice-{}-{id}", turn.seq),
-                        id: id.clone(),
-                        level: *level,
-                        notice_kind: *notice_kind,
-                        text: text.clone(),
-                        details: details.clone(),
-                        action: *action,
-                        record: record.clone(),
-                        is_stale,
-                        compact_top: emitted_agent_in_turn,
-                    });
-                    emitted_agent_in_turn = true;
+                    let key = format!("notice-{}-{id}", turn.seq);
+                    match notice_kind {
+                        // 投递失败已画在气泡下
+                        NoticeKind::SendFailed => {}
+                        // 回合还在跑时限流 / 重试由活动行说（orca：重试是瞬时活动态，不出卡片）；
+                        // 回合结束后这条记录才作为历史留在原位
+                        NoticeKind::RateLimited if turn_in_progress => {}
+                        NoticeKind::ContextCompacted => {
+                            rows.push(TimelineRow::CompactionDivider {
+                                key,
+                                failed: false,
+                                sizes: parse_compaction_sizes(details.as_deref()),
+                                detail: None,
+                                compact_top: emitted_agent_in_turn,
+                            });
+                            emitted_agent_in_turn = true;
+                        }
+                        NoticeKind::CompactFailed => {
+                            rows.push(TimelineRow::CompactionDivider {
+                                key,
+                                failed: true,
+                                sizes: CompactionSizes::default(),
+                                detail: Some(text.clone()),
+                                compact_top: emitted_agent_in_turn,
+                            });
+                            emitted_agent_in_turn = true;
+                        }
+                        NoticeKind::ContextCleared => {
+                            rows.push(TimelineRow::ContextCleared {
+                                key,
+                                compact_top: emitted_agent_in_turn,
+                            });
+                            emitted_agent_in_turn = true;
+                        }
+                        _ => {
+                            let is_stale = has_later_completed_turn
+                                && *notice_kind != NoticeKind::ApprovalDecision
+                                && !matches!(level, NoticeLevel::Info);
+                            rows.push(TimelineRow::SystemNotice {
+                                key,
+                                id: id.clone(),
+                                level: *level,
+                                notice_kind: *notice_kind,
+                                text: text.clone(),
+                                details: details.clone(),
+                                action: *action,
+                                record: record.clone(),
+                                is_stale,
+                                compact_top: emitted_agent_in_turn,
+                            });
+                            emitted_agent_in_turn = true;
+                        }
+                    }
                 }
-                TimelineItem::Thinking { .. }
+                TimelineItem::AssistantText { .. }
+                | TimelineItem::Thinking { .. }
                 | TimelineItem::ToolCall { .. }
                 | TimelineItem::Plan { .. } => {}
             }
             i += 1;
         }
 
-        // 4. 若无工作过程但有 diff/费用/非正常结束，在回合尾补一条状态条
-        if !turn_in_progress && !status_bar_emitted {
-            push_status_bar(&mut rows, &mut emitted_agent_in_turn, &mut status_bar_emitted);
-        }
-
-        // 4.5 回合尾多文件 diff 汇总卡（Codex 用原生 unified diff，其余由编辑类工具聚合）
+        // 4. 回合尾多文件 diff 汇总卡（Codex 用原生 unified diff，其余由编辑类工具聚合）
         if !turn_in_progress && let Some(aggregate) = aggregate_turn_diffs(turn) {
             rows.push(TimelineRow::TurnDiffSummary {
                 key: format!("turn-diff-summary-{}", turn.seq),
@@ -663,11 +691,8 @@ pub(super) fn project_rows_with_options(
             });
         }
 
-        // 5. 运行中回合在末尾放一条 ShimmerText 活动行 + 等宽计时。末尾已有进行中的工具摘要行
-        //    （自带脉冲点、「正在…」与最新调用）时，普通的「运行中 Xs」/「思考中」就是在重复
-        //    「正在跑」，省掉；等审批 / 提问 / 停止中 / 限流 / 连接中说的是别的事，照常显示
-        // 4.8 提问挂着时在时间线里占一行「Awaiting user input」（orca 时间线里的问答占位），
-        //     它已经说了「在等你」，底部的「等待回答」活动行就不再重复
+        // 5. 提问挂着时在时间线里占一行「Awaiting user input」（orca 时间线里的问答占位），
+        //    它已经说了「在等你」，底部的「等待回答」活动行就不再重复
         let mut awaiting_shown = false;
         if turn_in_progress
             && is_last_turn
@@ -685,16 +710,17 @@ pub(super) fn project_rows_with_options(
             awaiting_shown = true;
         }
 
+        // 6. 运行中回合在末尾放一条活动行。末尾已有进行中的工具摘要行（自带脉冲点、「正在…」与
+        //    最新调用）时，普通的「Thinking / Working…」就是在重复「正在跑」，省掉；等审批 / 停止中 /
+        //    限流 / 压缩 / 连接中说的是别的事，照常显示
         if turn_in_progress && !awaiting_shown {
-            let elapsed_ms = now_ms.saturating_sub(turn.started_at_ms).max(0) as u64;
-            let elapsed_secs = elapsed_ms / 1000;
-            let (label, distinct) = active_turn_activity_label(state, turn, elapsed_secs);
-            if distinct || !active_work_log_shown {
+            let activity = active_turn_activity(state, turn, now_ms);
+            if activity.distinct || !active_work_log_shown {
                 rows.push(TimelineRow::ActivityLine {
                     key: format!("activity-{}", turn.seq),
-                    label,
-                    started_at_ms: turn.started_at_ms,
-                    elapsed_secs,
+                    label: activity.label,
+                    tooltip: activity.tooltip,
+                    compacting: activity.compacting,
                 });
             }
         }
@@ -707,7 +733,7 @@ pub(super) fn project_rows_with_options(
         let insert_at = pos + 1;
         let has_new_content_after = rows[insert_at..]
             .iter()
-            .any(|r| !matches!(r, TimelineRow::ActivityLine { .. } | TimelineRow::AssistantActions { .. }));
+            .any(|r| !matches!(r, TimelineRow::ActivityLine { .. }));
         if has_new_content_after {
             rows.insert(
                 insert_at,
@@ -737,11 +763,8 @@ pub(super) fn find_matching_rows(rows: &[TimelineRow], query: &str) -> Vec<usize
                             .as_ref()
                             .is_some_and(|r| r.excerpt.to_ascii_lowercase().contains(&q))
                 }
-                TimelineRow::MarkdownBlock { raw_markdown, .. } => {
+                TimelineRow::AssistantMessage { raw_markdown, .. } => {
                     raw_markdown.to_ascii_lowercase().contains(&q)
-                }
-                TimelineRow::StreamingTail { content, .. } => {
-                    content.to_ascii_lowercase().contains(&q)
                 }
                 TimelineRow::WorkLog {
                     summary_sentence,
@@ -784,15 +807,91 @@ pub(super) fn find_matching_rows(rows: &[TimelineRow], query: &str) -> Vec<usize
         .collect()
 }
 
-/// 运行中回合活动行的文案；第二项为 `true` 表示它说的是「正在跑」之外的事
-/// （停止中 / 等审批 / 等回答 / 限流 / 连接中），末尾有进行中的工具摘要时也要显示。
-fn active_turn_activity_label(
+/// 运行中回合活动行的内容（orca `NativeChatTurnActivityLine` 的优先级：停止中 → 限流重试 →
+/// 压缩中 → 等审批 / 等回答 → 连接中 → 思考 → 工作中）。
+struct TurnActivity {
+    label: String,
+    /// 限流重试的原始消息（悬停提示）。
+    tooltip: Option<String>,
+    compacting: bool,
+    /// 说的是「正在跑」之外的事：末尾有进行中的工具摘要时也照常显示。
+    distinct: bool,
+}
+
+impl TurnActivity {
+    fn plain(label: impl Into<String>, distinct: bool) -> Self {
+        Self {
+            label: label.into(),
+            tooltip: None,
+            compacting: false,
+            distinct,
+        }
+    }
+}
+
+/// 限流活动行文案（orca `formatNativeChatRetryLabel` 的 8 种变体）：
+/// `Rate limited · retrying in 12s (2/10)`，倒计时走完只剩「retrying」，服务端繁忙换成「Server busy」。
+pub(super) fn retry_activity_label(retry: &RateLimitRetry, now_ms: i64) -> String {
+    let parts = retry_status_parts(retry, now_ms);
+    let kind = if parts.server_busy {
+        t("agentSession", "retryKindServerBusy")
+    } else {
+        t("agentSession", "retryKindRateLimited")
+    };
+    match (parts.remaining_secs, parts.attempt) {
+        (Some(secs), Some((attempt, max))) => tr!(
+            "agentSession",
+            "retryInCount",
+            kind = kind,
+            duration = format_turn_elapsed(secs * 1000),
+            attempt = attempt,
+            max = max
+        ),
+        (Some(secs), None) => tr!(
+            "agentSession",
+            "retryIn",
+            kind = kind,
+            duration = format_turn_elapsed(secs * 1000)
+        ),
+        (None, Some((attempt, max))) => tr!(
+            "agentSession",
+            "retryingCount",
+            kind = kind,
+            attempt = attempt,
+            max = max
+        ),
+        (None, None) => tr!("agentSession", "retrying", kind = kind),
+    }
+}
+
+fn active_turn_activity(
     state: &AgentThreadState,
     turn: &mt_app_core::agent_session::AgentTurn,
-    elapsed_secs: u64,
-) -> (String, bool) {
+    now_ms: i64,
+) -> TurnActivity {
     if state.status == AgentRunStatus::Stopping {
-        return (t("agentSession", "statusStopping").to_string(), true);
+        return TurnActivity::plain(t("agentSession", "statusStopping"), true);
+    }
+    if let Some(retry) = &state.rate_limit_retry {
+        return TurnActivity {
+            label: retry_activity_label(retry, now_ms),
+            tooltip: retry.raw_message.clone(),
+            compacting: false,
+            distinct: true,
+        };
+    }
+    if let Some(banner) = state.rate_limit_banner.as_deref()
+        && !banner.trim().is_empty()
+    {
+        return TurnActivity::plain(banner, true);
+    }
+    if state.compacting {
+        return TurnActivity {
+            label: t("agentSession", "compactingContext").to_string(),
+            tooltip: None,
+            compacting: true,
+            distinct: true,
+        };
     }
     if let Some(first) = state.pending_interactions.first() {
         let label = match first {
@@ -801,24 +900,61 @@ fn active_turn_activity_label(
             }
             PendingInteraction::UserQuestion { .. } => t("agentSession", "waitingQuestion"),
         };
-        return (label.to_string(), true);
-    }
-    if let Some(banner) = state.rate_limit_banner.as_deref()
-        && !banner.trim().is_empty()
-    {
-        return (banner.to_string(), true);
+        return TurnActivity::plain(label, true);
     }
     if state.status == AgentRunStatus::Connecting {
-        return (t("agentSession", "connectingSession").to_string(), true);
+        let agent = state.driver.label();
+        return TurnActivity::plain(tr!("agentSession", "sendingToAgent", agent = agent), true);
     }
     if matches!(
         turn.items.last(),
         Some(TimelineItem::Thinking { finished: false, .. })
     ) {
-        return (t("agentSession", "thinkingRunning").to_string(), false);
+        return TurnActivity::plain(t("agentSession", "thinkingRunning"), false);
     }
-    let dur = format_turn_elapsed(elapsed_secs * 1000);
-    (tr!("agentSession", "turnWorkingFor", duration = dur), false)
+    TurnActivity::plain(t("agentSession", "statusWorking"), false)
+}
+
+/// 用户气泡行（投影时把 Markdown 清洗好，渲染时不再解析）。
+fn user_bubble_row(
+    turn: &mt_app_core::agent_session::AgentTurn,
+    id: &str,
+    text: &str,
+    attachments: &[MessageAttachment],
+    reply_to: Option<&ReplyQuote>,
+    can_rewind: bool,
+    send_failed: Option<String>,
+) -> TimelineRow {
+    TimelineRow::UserBubble {
+        key: format!("user-{}-{id}", turn.seq),
+        id: id.to_string(),
+        message_id: format!("{}-{id}", turn.seq),
+        turn_seq: turn.seq,
+        can_rewind,
+        text: text.to_string(),
+        content: SharedString::from(sanitize_session_markdown(&escape_single_tildes(text))),
+        attachments: attachments.to_vec(),
+        reply_to: reply_to.cloned(),
+        timestamp_ms: turn.started_at_ms,
+        send_failed,
+        compact_top: false,
+    }
+}
+
+/// 回合操作行挂在哪条正文下：回合结束后最后一段非空主线正文（orca：每回合一个，进行中不出）。
+fn actions_holder_id(turn: &mt_app_core::agent_session::AgentTurn) -> Option<String> {
+    if turn.status == TurnStatus::InProgress {
+        return None;
+    }
+    turn.items.iter().rev().find_map(|item| match item {
+        TimelineItem::AssistantText {
+            id,
+            markdown,
+            parent_tool_use_id: None,
+            ..
+        } if !markdown.trim().is_empty() => Some(id.clone()),
+        _ => None,
+    })
 }
 
 /// 归入工作过程段的条目（任务清单是运行成员，orca `NativeChatToolRunMembers`）。子代理的正文 / 思考也算（被段吸收、不单独成行，挂在 Task 汇总下），
@@ -1059,7 +1195,7 @@ pub(super) fn session_markdown_style(
 /// 居中阅读列包装：外层左右留白 `typo.inset_x_px`（orca `nativeChatTranscriptOuterClass`：rail
 /// 显示时 `px-9`，否则 `px-3 sm:px-4`），内容列按 `typo.max_width_px` 限宽（736 / 960 / Full）
 /// 并自带 5px 内边距（`px-[5px]`）。
-fn centered(typo: ChatTypography, child: impl IntoElement) -> gpui::Div {
+pub(super) fn centered(typo: ChatTypography, child: impl IntoElement) -> gpui::Div {
     let mut inner = div().w_full().min_w_0().px(px(TRANSCRIPT_COLUMN_PAD_PX));
     if let Some(max_w) = typo.max_width_px {
         inner = inner.max_w(px(max_w));
@@ -1072,7 +1208,9 @@ fn centered(typo: ChatTypography, child: impl IntoElement) -> gpui::Div {
         .child(inner.child(child))
 }
 
-fn row_top_gap(ix: usize, compact_top: bool) -> gpui::Pixels {
+/// 行间距骑在无交互的外层包装上（不进任何 hitbox）：上一行绝对定位在它下方 16px 槽里的
+/// 操作行 / 悬停 meta 才不会被这一行盖住。
+pub(super) fn row_top_gap(ix: usize, compact_top: bool) -> gpui::Pixels {
     if ix == 0 {
         px(0.0)
     } else if compact_top {
@@ -1082,34 +1220,45 @@ fn row_top_gap(ix: usize, compact_top: bool) -> gpui::Pixels {
     }
 }
 
-fn format_local_hhmm(ts_ms: i64) -> Option<String> {
-    if ts_ms <= 0 {
-        return None;
-    }
-    use chrono::TimeZone as _;
-    let dt = chrono::Local.timestamp_millis_opt(ts_ms).single()?;
-    Some(dt.format("%H:%M").to_string())
+/// 渲染一行要用到的视图级上下文（一帧一份）。
+pub(super) struct RowEnv<'a> {
+    pub cwd: &'a Path,
+    pub tokens: ChatTokens,
+    pub typo: ChatTypography,
+    pub expanded: &'a HashSet<String>,
+    pub copied_msg_id: Option<&'a str>,
+    pub code_feedback: &'a Entity<SessionCodeFeedback>,
+    pub diff_cache: &'a HashMap<String, (Entity<DiffState>, usize)>,
+    /// 组件版 Markdown 样式：交互卡、提问回执、子代理结果等 B3 行仍用它。
+    pub text_style: &'a TextViewStyle,
+    /// 消息正文的 gpui-base 样式（链接色 / 选区色 / 行内代码描边等，见 `message_rows`）。
+    pub md: &'a MessageStyles,
+    /// 回复跳转的落点行（描 1.5s 的环）。
+    pub landing_key: Option<&'a str>,
+    /// 会话正忙（运行中 / 连接中 / 停止中）：「回到此处」不可用。
+    pub chat_busy: bool,
 }
 
 /// 渲染单行扁平时间线条目（适配 `MessageScroller` 回调签名）。
 /// `search_match`：`Some(true)` = 当前查找命中项（橙 60%），`Some(false)` = 其他匹配项（黄 50%）。
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_row(
     row: &TimelineRow,
     ix: usize,
-    cwd: &Path,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-    expanded: &HashSet<String>,
-    copied_msg_id: Option<&str>,
     search_match: Option<bool>,
-    code_feedback: &Entity<SessionCodeFeedback>,
-    diff_cache: &HashMap<String, (Entity<DiffState>, usize)>,
-    text_style: &TextViewStyle,
-    wrapped_text_style: &TextViewStyle,
+    env: &RowEnv<'_>,
     view: Entity<AgentSessionView>,
     cx: &App,
 ) -> AnyElement {
+    let RowEnv {
+        cwd,
+        tokens,
+        typo,
+        expanded,
+        copied_msg_id,
+        diff_cache,
+        text_style,
+        ..
+    } = *env;
     let rendered = match row {
         TimelineRow::HistoryLoader { loading, error, .. } => {
             let view_click = view.clone();
@@ -1201,433 +1350,64 @@ pub(super) fn render_row(
         }
 
         TimelineRow::UserBubble {
+            key,
             id,
+            message_id,
             turn_seq,
             can_rewind,
             text,
+            content,
             attachments,
             reply_to,
             timestamp_ms,
+            send_failed,
             compact_top,
-            ..
-        } => {
-            let expand_key = format!("user-full:{id}");
-            let collapsible = should_collapse_user_message(text);
-            let is_expanded = !collapsible || expanded.contains(&expand_key);
-            let copy_id = format!("user:{id}");
-            let is_copied = copied_msg_id == Some(copy_id.as_str());
-            let copy_text = text.clone();
-            let reply_text = text.clone();
-            let menu_text = text.clone();
-            let seq_val = *turn_seq;
-            let has_cp = *can_rewind;
-            let group_name = SharedString::from(format!("user-row-grp-{id}-{ix}"));
-            let time_str = format_local_hhmm(*timestamp_ms);
-
-            let quote_header = reply_to.as_ref().and_then(|q| {
-                let first_line: String = q
-                    .excerpt
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim()
-                    .chars()
-                    .take(96)
-                    .collect();
-                if first_line.is_empty() {
-                    return None;
-                }
-                Some(
-                    div()
-                        .w_full()
-                        .pl(px(8.0))
-                        .pr(px(6.0))
-                        .py(px(3.0))
-                        .rounded_r(px(5.0))
-                        .bg(tokens.pill_bg)
-                        .border_l_2()
-                        .border_color(tokens.accent)
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(typo.xxs_size())
-                        .text_color(tokens.text_muted)
-                        .child(icon(ICON_REPLY, 10.0, tokens.accent))
-                        .child(div().flex_1().min_w_0().truncate().child(first_line)),
-                )
-            });
-
-            let text_body = div()
-                .relative()
-                .w_full()
-                .when(!is_expanded, |el| {
-                    el.max_h(px(USER_MESSAGE_COLLAPSED_HEIGHT_PX))
-                        .overflow_hidden()
-                })
-                .child(
-                    div()
-                        .text_size(typo.body_size())
-                        .line_height(typo.body_line_height())
-                        .text_color(tokens.text_body)
-                        .child(text.clone()),
-                )
-                .when(!is_expanded, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(44.0))
-                            .bg(linear_gradient(
-                                180.0,
-                                linear_color_stop(tokens.user_bubble_fade.opacity(0.0), 0.0),
-                                linear_color_stop(tokens.user_bubble_fade, 1.0),
-                            )),
-                    )
-                });
-
-            let bubble = Bubble::new()
-                .alignment(MessageAlignment::End)
-                .with_variant(BubbleVariant::Outline)
-                .content(
-                    BubbleContent::new()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(tokens.user_bubble_bg)
-                        .border_1()
-                        .border_color(tokens.user_bubble_border)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .children(quote_header)
-                        .when(!attachments.is_empty(), |el| {
-                            el.child(render_user_attachments(attachments, tokens, typo))
-                        })
-                        .when(!text.is_empty(), |el| el.child(text_body))
-                        .when(collapsible, |el| {
-                            let toggle_k = expand_key.clone();
-                            let view = view.clone();
-                            el.child(
-                                div()
-                                    .id(SharedString::from(format!("user-toggle-{id}-{ix}")))
-                                    .self_start()
-                                    .pt(px(2.0))
-                                    .text_size(typo.xxs_size())
-                                    .text_color(tokens.link)
-                                    .cursor_pointer()
-                                    .hover(|s| s.underline())
-                                    .child(if is_expanded {
-                                        t("agentSession", "collapseMessage")
-                                    } else {
-                                        t("agentSession", "expandMessage")
-                                    })
-                                    .on_click(move |_, _window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.toggle_expanded(&toggle_k, cx);
-                                        });
-                                    }),
-                            )
-                        }),
-                );
-
-            // 悬停 meta 槽位（固定 20px 预留于气泡下，不引起布局抖动）
-            let meta_bar = div()
-                .h(px(20.0))
-                .pt(px(2.0))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .opacity(if is_copied { 1.0 } else { 0.0 })
-                .group_hover(group_name.clone(), |s| s.opacity(1.0))
-                .when(!copy_text.is_empty(), |el| {
-                    let view_copy = view.clone();
-                    let cid = copy_id.clone();
-                    let ctext = copy_text.clone();
-                    el.child(
-                        meta_icon_btn(
-                            format!("copy-user-{id}-{ix}"),
-                            if is_copied { ICON_CHECK } else { ICON_COPY },
-                            if is_copied {
-                                t("agentSession", "copied")
-                            } else {
-                                t("agentSession", "copyMessage")
-                            },
-                            if is_copied {
-                                tokens.success
-                            } else {
-                                tokens.text_muted
-                            },
-                            tokens,
-                            typo,
-                        )
-                        .on_click(move |_, _window, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(ctext.clone()));
-                            view_copy.update(cx, |this, cx| {
-                                this.mark_message_copied(cid.clone(), cx);
-                            });
-                        }),
-                    )
-                })
-                .when(!reply_text.is_empty(), |el| {
-                    let view_reply = view.clone();
-                    el.child(
-                        meta_icon_btn(
-                            format!("reply-user-{id}-{ix}"),
-                            ICON_REPLY,
-                            t("agentSession", "replyMessage"),
-                            tokens.text_muted,
-                            tokens,
-                            typo,
-                        )
-                        .on_click(move |_, window, cx| {
-                            view_reply.update(cx, |this, cx| {
-                                this.start_reply_quote("user".into(), reply_text.clone(), window, cx);
-                            });
-                        }),
-                    )
-                })
-                .child({
-                    let view_rw = view.clone();
-                    meta_icon_btn(
-                        format!("rewind-user-{id}-{ix}"),
-                        ICON_REWIND,
-                        t("agentSession", "rewindToHere"),
-                        tokens.text_muted,
-                        tokens,
-                        typo,
-                    )
-                    .on_click(move |_, _window, cx| {
-                        view_rw.update(cx, |this, cx| {
-                            this.open_rewind_here_dialog(seq_val, has_cp, cx);
-                        });
-                    })
-                })
-                .when_some(time_str, |el, ts| {
-                    el.child(
-                        ui::mono(div())
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_subtle)
-                            .child(ts),
-                    )
-                });
-
-            let view_menu = view.clone();
-            let cwd_menu = cwd.to_path_buf();
-            centered(
-                typo,
-                wrap_search_highlight(
-                    div()
-                        .id(SharedString::from(format!("user-row-{id}-{ix}")))
-                        .group(group_name)
-                        .w_full()
-                        .pt(row_top_gap(ix, *compact_top))
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            move |ev: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                show_message_context_menu(
-                                    ev.position,
-                                    "user",
-                                    &menu_text,
-                                    &cwd_menu,
-                                    Some((seq_val, has_cp)),
-                                    view_menu.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .child(bubble)
-                        .child(meta_bar),
-                    search_match,
-                    tokens,
-                ),
-            )
-            .into_any_element()
-        }
+        } => render_user_bubble(
+            key,
+            id,
+            message_id,
+            *turn_seq,
+            *can_rewind,
+            text,
+            content,
+            attachments,
+            reply_to.as_ref(),
+            *timestamp_ms,
+            send_failed.as_deref(),
+            *compact_top,
+            ix,
+            search_match,
+            env,
+            view,
+        ),
 
         TimelineRow::TurnStatusBar {
             seq,
             status,
             duration_ms,
-            cost_usd,
+            live_elapsed_ms,
             has_collapsible_work,
             work_expanded,
-            work_step_count,
             has_diff,
             can_rewind,
             can_continue,
             compact_top,
             ..
-        } => {
-            let seq_val = *seq;
-            let dur = duration_ms
-                .map(format_turn_elapsed)
-                .unwrap_or_else(|| "0s".to_string());
-            let (status_label, status_color) = match status {
-                TurnStatus::Completed => (
-                    tr!("agentSession", "turnWorkedFor", duration = dur),
-                    tokens.text_muted,
-                ),
-                TurnStatus::Interrupted => (
-                    tr!("agentSession", "turnInterruptedAfter", duration = dur),
-                    tokens.warning,
-                ),
-                TurnStatus::Failed => (
-                    tr!("agentSession", "turnFailedAfter", duration = dur),
-                    tokens.error,
-                ),
-                TurnStatus::InProgress => (
-                    tr!("agentSession", "turnWorkingFor", duration = dur),
-                    ui::color_ai_working(),
-                ),
-            };
-
-            let left_trigger = div()
-                .id(SharedString::from(format!("turn-status-btn-{seq_val}-{ix}")))
-                .px(px(6.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .when(*has_collapsible_work, |el| {
-                    let view = view.clone();
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .on_click(move |_, _window, cx| {
-                            view.update(cx, |this, cx| this.toggle_turn_work(seq_val, cx));
-                        })
-                })
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .when(*has_collapsible_work, |el| {
-                    el.child(icon(
-                        if *work_expanded {
-                            ICON_CHEVRON_DOWN
-                        } else {
-                            ICON_CHEVRON_RIGHT
-                        },
-                        11.5,
-                        tokens.text_muted,
-                    ))
-                })
-                .child(
-                    ui::mono(div())
-                        .text_size(typo.xs_size())
-                        .text_color(status_color)
-                        .child(status_label),
-                )
-                .when(*work_step_count > 0, |el| {
-                    el.child(
-                        div()
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_subtle)
-                            .child(format!(
-                                "· {}",
-                                tr!("agentSession", "workLogSteps", count = *work_step_count)
-                            )),
-                    )
-                })
-                .when_some(*cost_usd, |el, c| {
-                    el.child(
-                        ui::mono(div())
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_subtle)
-                            .child(format!("· ${c:.4}")),
-                    )
-                });
-            // orca `NativeChatInterruptedContinue`：被停下的回合带 xs「▶ Continue」，悬停解释
-            let continue_btn = can_continue.then(|| {
-                let view = view.clone();
-                div()
-                    .id(SharedString::from(format!("turn-continue-btn-{seq_val}-{ix}")))
-                    .flex_none()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .cursor_pointer()
-                    .text_size(typo.xs_size())
-                    .text_color(tokens.text_muted)
-                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_body))
-                    .tip(t("agentSession", "interruptedContinueTip"))
-                    .child(icon(ICON_PLAY, 12.0, tokens.text_muted))
-                    .child(t("agentSession", "interruptedContinue"))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        view.update(cx, |this, cx| {
-                            this.trigger_notice_action(NoticeAction::Continue, window, cx);
-                        });
-                    })
-            });
-
-            centered(
-                typo,
-                div()
-                    .w_full()
-                    .pt(row_top_gap(ix, *compact_top))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(left_trigger)
-                            .children(continue_btn),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(*has_diff, |el| {
-                                let view = view.clone();
-                                el.child(
-                                    footer_ghost_btn(
-                                        format!("turn-diff-btn-{seq_val}-{ix}"),
-                                        ICON_DIFF,
-                                        t("agentSession", "viewTurnDiff"),
-                                        tokens,
-                                        typo,
-                                    )
-                                    .on_click(move |_, _window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.toggle_turn_diff_preview(seq_val, cx);
-                                        });
-                                    }),
-                                )
-                            })
-                            .when(*can_rewind, |el| {
-                                let view = view.clone();
-                                el.child(
-                                    footer_ghost_btn(
-                                        format!("turn-rewind-btn-{seq_val}-{ix}"),
-                                        ICON_REWIND,
-                                        t("agentSession", "rewindTurn"),
-                                        tokens,
-                                        typo,
-                                    )
-                                    .on_click(move |_, window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.confirm_rewind_turn(seq_val, window, cx);
-                                        });
-                                    }),
-                                )
-                            }),
-                    ),
-            )
-            .into_any_element()
-        }
+        } => render_turn_status_bar(
+            *seq,
+            *status,
+            *duration_ms,
+            *live_elapsed_ms,
+            *has_collapsible_work,
+            *work_expanded,
+            *has_diff,
+            *can_rewind,
+            *can_continue,
+            *compact_top,
+            ix,
+            env,
+            view,
+        ),
 
         TimelineRow::WorkLog {
             key,
@@ -1727,206 +1507,54 @@ pub(super) fn render_row(
         )
         .into_any_element(),
 
-        TimelineRow::MarkdownBlock {
+        TimelineRow::AssistantMessage {
             key,
+            message_id,
             content,
             raw_markdown,
-            copy_ix,
+            actions,
             compact_top,
-        } => {
-            let wrap = code_feedback.read(cx).any_wrapped_in_scope(*copy_ix);
-            let style = if wrap {
-                wrapped_text_style.clone()
-            } else {
-                text_style.clone()
-            };
-            let menu_text = raw_markdown.clone();
-            let view_menu = view.clone();
-            let cwd_menu = cwd.to_path_buf();
-            centered(
-                typo,
-                wrap_search_highlight(
-                    div()
-                        .w_full()
-                        .pt(row_top_gap(ix, *compact_top))
-                        .text_size(typo.body_size())
-                        .line_height(typo.body_line_height())
-                        .text_color(tokens.text_body)
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            move |ev: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                show_message_context_menu(
-                                    ev.position,
-                                    "assistant",
-                                    &menu_text,
-                                    &cwd_menu,
-                                    None,
-                                    view_menu.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .child(
-                            TextView::markdown(SharedString::from(key.clone()), content.clone())
-                                .style(style)
-                                .selectable(true)
-                                .code_block_actions(session_code_block_actions(
-                                    code_feedback,
-                                    *copy_ix,
-                                    tokens,
-                                ))
-                                .on_link_click(|href, _ev, window, cx| {
-                                    if let Some(local_path) = decode_mt_file_link(href.as_ref()) {
-                                        let store = crate::store::AppStore::global(cx);
-                                        crate::workbench_area::open_active_file(
-                                            store,
-                                            PathBuf::from(local_path),
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    } else if href.starts_with("http://")
-                                        || href.starts_with("https://")
-                                    {
-                                        cx.open_url(href.as_ref());
-                                    }
-                                }),
-                        ),
-                    search_match,
-                    tokens,
-                ),
-            )
-            .into_any_element()
-        }
-
-        TimelineRow::StreamingTail {
-            key,
-            content,
-            in_code_fence,
-            compact_top,
-        } => {
-            // §5.2：仅流式尾段做 300ms 透明度淡入动画，已冻结块保持静态零抖动
-            let anim_id = SharedString::from(format!("stream-tail-fade-{key}-{}", content.len() / 24));
-            centered(
-                typo,
-                wrap_search_highlight(
-                    div()
-                        .w_full()
-                        .pt(row_top_gap(ix, *compact_top))
-                        .child(
-                            div()
-                                .w_full()
-                                .when(*in_code_fence, |el| {
-                                    ui::mono(el)
-                                        .p(px(10.0))
-                                        .rounded(px(8.0))
-                                        .bg(tokens.code_bg)
-                                        .border_1()
-                                        .border_color(tokens.code_border)
-                                        .text_size(typo.code_size())
-                                        .line_height(relative(1.54))
-                                })
-                                .when(!*in_code_fence, |el| {
-                                    el.text_size(typo.body_size())
-                                        .line_height(typo.body_line_height())
-                                })
-                                .text_color(tokens.text_body)
-                                .child(content.clone())
-                                .with_animation(
-                                    anim_id,
-                                    Animation::new(Duration::from_millis(300)),
-                                    |el, delta| el.opacity(0.45 + 0.55 * delta),
-                                ),
-                        ),
-                    search_match,
-                    tokens,
-                ),
-            )
-            .into_any_element()
-        }
-
-        TimelineRow::AssistantActions {
-            message_id,
-            copy_text,
-            timestamp_ms,
-            is_latest,
             ..
-        } => {
-            let copy_id = format!("asst:{message_id}");
-            let is_copied = copied_msg_id == Some(copy_id.as_str());
-            let ctext = copy_text.clone();
-            let rtext = copy_text.clone();
-            let time_str = format_local_hhmm(*timestamp_ms);
-            let group_name = SharedString::from(format!("asst-act-grp-{message_id}-{ix}"));
-            let base_opacity = if *is_latest || is_copied { 0.88 } else { 0.32 };
+        } => render_assistant_message(
+            key,
+            message_id,
+            content,
+            raw_markdown,
+            actions.as_ref(),
+            *compact_top,
+            ix,
+            search_match,
+            env,
+            view,
+            cx,
+        ),
 
-            centered(
-                typo,
-                div()
-                    .id(SharedString::from(format!("asst-act-row-{message_id}-{ix}")))
-                    .group(group_name.clone())
-                    .w_full()
-                    .h(px(22.0))
-                    .pt(px(2.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .opacity(base_opacity)
-                    .group_hover(group_name, |s| s.opacity(1.0))
-                    .child({
-                        let view_copy = view.clone();
-                        let cid = copy_id.clone();
-                        meta_icon_btn(
-                            format!("copy-asst-{message_id}-{ix}"),
-                            if is_copied { ICON_CHECK } else { ICON_COPY },
-                            if is_copied {
-                                t("agentSession", "copied")
-                            } else {
-                                t("agentSession", "copyMessage")
-                            },
-                            if is_copied {
-                                tokens.success
-                            } else {
-                                tokens.text_muted
-                            },
-                            tokens,
-                            typo,
-                        )
-                        .on_click(move |_, _window, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(ctext.clone()));
-                            view_copy.update(cx, |this, cx| {
-                                this.mark_message_copied(cid.clone(), cx);
-                            });
-                        })
-                    })
-                    .child({
-                        let view_reply = view.clone();
-                        meta_icon_btn(
-                            format!("reply-asst-{message_id}-{ix}"),
-                            ICON_REPLY,
-                            t("agentSession", "replyMessage"),
-                            tokens.text_muted,
-                            tokens,
-                            typo,
-                        )
-                        .on_click(move |_, window, cx| {
-                            view_reply.update(cx, |this, cx| {
-                                this.start_reply_quote("assistant".into(), rtext.clone(), window, cx);
-                            });
-                        })
-                    })
-                    .when_some(time_str, |el, ts| {
-                        el.child(
-                            ui::mono(div())
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_subtle)
-                                .child(ts),
-                        )
-                    }),
+        TimelineRow::CompactionDivider {
+            key,
+            failed,
+            sizes,
+            detail,
+            compact_top,
+        } => {
+            let (label, state) = if *failed {
+                (t("agentSession", "compactionFailed"), CompactionState::Failed)
+            } else {
+                (t("agentSession", "contextCompacted"), CompactionState::Compacted)
+            };
+            render_compaction_row(
+                key,
+                label,
+                compaction_sizes_text(*sizes),
+                state,
+                detail.as_deref(),
+                *compact_top,
+                ix,
+                env,
             )
-            .into_any_element()
+        }
+
+        TimelineRow::ContextCleared { compact_top, .. } => {
+            render_divider_row(t("agentSession", "contextCleared"), *compact_top, ix, env)
         }
 
         TimelineRow::SystemNotice {
@@ -1986,194 +1614,45 @@ pub(super) fn render_row(
                 .into_any_element();
             }
 
-            let (stripe, fg) = match level {
-                NoticeLevel::Info => (tokens.border_card, tokens.text_muted),
-                NoticeLevel::Warning => (tokens.warning, tokens.warning),
-                NoticeLevel::Error => (tokens.error, tokens.error),
-                NoticeLevel::AuthRequired => (tokens.attention, tokens.attention),
-            };
-            // 额度用尽不挂「重新登录」（旧库里存过这种错配，按 orca 口径纠正为「继续」）
-            let effective_action = if *is_stale {
-                None
-            } else {
-                mt_app_core::agent_session::effective_notice_action(*notice_kind, *level, *action)
-            };
-            let details_key = format!("notice-details:{id}");
-            let details_open = expanded.contains(&details_key);
-            let has_details = details.as_deref().is_some_and(|d| !d.trim().is_empty());
-
-            centered(
-                typo,
-                div()
-                    .w_full()
-                    .pt(row_top_gap(ix, *compact_top))
-                    .when(*is_stale, |el| el.opacity(0.55))
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.card_bg)
-                            .border_1()
-                            .border_color(tokens.border_soft)
-                            .border_l_2()
-                            .border_color(stripe)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_start()
-                                            .gap(px(7.0))
-                                            .text_size(typo.xs_size())
-                                            .text_color(fg)
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .pt(px(2.0))
-                                                    .child(icon(ICON_ALERT, 13.0, fg)),
-                                            )
-                                            .child(div().flex_1().min_w_0().child(text.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .when(has_details, |el| {
-                                                let dkey = details_key.clone();
-                                                let view_d = view.clone();
-                                                el.child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "notice-det-btn-{id}-{ix}"
-                                                        )))
-                                                        .px(px(6.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(5.0))
-                                                        .cursor_pointer()
-                                                        .hover(move |s| s.bg(tokens.hover_bg))
-                                                        .text_size(typo.xxs_size())
-                                                        .text_color(tokens.text_muted)
-                                                        .child(if details_open {
-                                                            t("agentSession", "approvalHideDetails")
-                                                        } else {
-                                                            t("agentSession", "noticeDetails")
-                                                        })
-                                                        .on_click(move |_, _window, cx| {
-                                                            view_d.update(cx, |this, cx| {
-                                                                this.toggle_expanded(&dkey, cx);
-                                                            });
-                                                        }),
-                                                )
-                                            })
-                                            .when_some(effective_action, |el, act| {
-                                                let label = match act {
-                                                    NoticeAction::SignIn => {
-                                                        t("agentSession", "relogin")
-                                                    }
-                                                    NoticeAction::Retry => {
-                                                        t("agentSession", "retryTurn")
-                                                    }
-                                                    NoticeAction::UpdateCli => {
-                                                        t("agentSession", "updateCli")
-                                                    }
-                                                    NoticeAction::Continue => {
-                                                        t("agentSession", "continueRun")
-                                                    }
-                                                };
-                                                let view_a = view.clone();
-                                                el.child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "notice-act-{id}-{ix}"
-                                                        )))
-                                                        .px(px(10.0))
-                                                        .py(px(4.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(tokens.accent)
-                                                        .text_size(typo.xxs_size())
-                                                        .text_color(tokens.primary_fg)
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .child(label)
-                                                        .on_click(move |_, window, cx| {
-                                                            view_a.update(cx, |this, cx| {
-                                                                this.trigger_notice_action(
-                                                                    act, window, cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .when(details_open && has_details, |el| {
-                                let raw = details.as_deref().unwrap_or_default();
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "notice-det-box-{id}-{ix}"
-                                        )))
-                                        .max_h(px(200.0))
-                                        .overflow_y_scroll()
-                                        .p(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(tokens.code_bg)
-                                        .border_1()
-                                        .border_color(tokens.code_border)
-                                        .child(
-                                            ui::mono(div())
-                                                .text_size(typo.xxs_size())
-                                                .line_height(relative(1.45))
-                                                .text_color(tokens.text_muted)
-                                                .child(truncate_display(raw, 4000)),
-                                        ),
-                                )
-                            }),
-                    ),
+            // 普通 Info 通知（CLI 的状态提示、登录链接等）走通用事件行（orca `NativeChatEventRow`）
+            if *level == NoticeLevel::Info && *notice_kind == NoticeKind::Generic && action.is_none() {
+                return render_info_event_notice(
+                    key,
+                    text,
+                    details.as_deref(),
+                    *compact_top,
+                    ix,
+                    env,
+                    view,
+                );
+            }
+            render_notice_row(
+                id,
+                *level,
+                *notice_kind,
+                text,
+                details.as_deref(),
+                *action,
+                *is_stale,
+                *compact_top,
+                ix,
+                env,
+                view,
             )
-            .into_any_element()
         }
 
         TimelineRow::ActivityLine {
             key,
             label,
-            ..
-        } => centered(
-            typo,
-            div()
-                .w_full()
-                .pt(row_top_gap(ix, true))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(StatusDot::new(StatusKind::AiWorking).size(px(7.5)))
-                .child(
-                    ShimmerText::new(label.clone())
-                        .id(SharedString::from(format!("shimmer-{key}")))
-                        .text_size(typo.xs_size())
-                        .text_color(tokens.text_muted),
-                ),
-        )
-        .into_any_element(),
+            tooltip,
+            compacting,
+        } => render_activity_line(key, label, tooltip.as_deref(), *compacting, ix, env),
     };
     rendered
 }
 
 /// 为命中会话内查找的行包一层柔和的高亮底色与左指示边（§4.1：当前项橙 60%，其他黄 50%）。
-fn wrap_search_highlight(
+pub(super) fn wrap_search_highlight(
     child: impl IntoElement,
     search_match: Option<bool>,
     tokens: ChatTokens,
@@ -2221,21 +1700,31 @@ fn extract_first_fenced_code(markdown: &str) -> Option<String> {
     None
 }
 
+/// 右键菜单针对的那条消息。
+pub(super) struct MessageMenuTarget {
+    pub author: &'static str,
+    pub raw_text: String,
+    /// 回复跳转的定位键（`{回合序号}-{条目 id}`）。
+    pub message_id: Option<String>,
+    /// 用户气泡：`(回合序号, 该回合有没有文件 checkpoint)`，给「回到此处」用。
+    pub rewind: Option<(u64, bool)>,
+    /// 会话正忙：「回到此处」置灰并在下面说明原因（orca `Available when chat is idle`）。
+    pub chat_busy: bool,
+}
+
 /// §5.2 时间线右键菜单（orca `NativeChatContextMenuTargetItems` + 面板段）：
 /// Add to chat / 复制路径 / 复制代码 / 复制消息 / 回复 / 回到此处，分隔线后接面板级菜单项
 /// （在聊天中查找 / 复制上下文 / 复制会话 ID / 关闭标签页，见 `AgentSessionView::pane_menu_entries`）。
-#[allow(clippy::too_many_arguments)]
-fn show_message_context_menu(
+pub(super) fn show_message_context_menu(
     pos: gpui::Point<gpui::Pixels>,
-    author: &'static str,
-    raw_text: &str,
+    target: &MessageMenuTarget,
     cwd: &Path,
-    rewind_info: Option<(u64, bool)>,
     view: Entity<AgentSessionView>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let mut entries: Vec<MenuEntry> = Vec::new();
+    let raw_text = target.raw_text.as_str();
     let trimmed = raw_text.trim().to_string();
 
     // 1. Add to chat（优先采纳剪贴板中用户刚复制的非空文本若包含于本消息，否则引用本消息摘录追加 `> `）
@@ -2274,20 +1763,21 @@ fn show_message_context_menu(
         };
         entries.push(MenuEntry::Item(
             MenuItem::new(t("agentSession", "copyLinkPath"))
-                .icon(|_, _| menu_icon(ICON_COPY))
+                .icon(|_, _| menu_icon(ICON_FILE))
                 .on_click(move |_window, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
                 }),
         ));
     }
 
-    // 3. 复制代码（若消息内含围栏代码块）
+    // 3. 复制代码（若消息内含围栏代码块；Windows 上按 CRLF 写剪贴板）
     if let Some(code_body) = extract_first_fenced_code(raw_text) {
         entries.push(MenuEntry::Item(
             MenuItem::new(t("agentSession", "copyCode"))
                 .icon(|_, _| menu_icon(ICON_COPY))
                 .on_click(move |_window, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(code_body.clone()));
+                    let text = clipboard_line_endings(&code_body, cfg!(windows)).into_owned();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }),
         ));
     }
@@ -2296,39 +1786,52 @@ fn show_message_context_menu(
     if !trimmed.is_empty() {
         let copy_all = trimmed.clone();
         entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "copyMessage"))
+            MenuItem::new(t("agentSession", "copyMessageFull"))
                 .icon(|_, _| menu_icon(ICON_COPY))
                 .on_click(move |_window, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_all.clone()));
+                    let text = clipboard_line_endings(&copy_all, cfg!(windows)).into_owned();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }),
         ));
 
-        // 5. 回复（带结构化 ReplyQuote 写入回复条）
+        // 5. 回复（带结构化 ReplyQuote 写入回复条，记下原消息位置供跳回）
         let view_reply = view.clone();
-        let reply_excerpt = trimmed.clone();
+        let reply_text = trimmed.clone();
+        let author = target.author;
+        let reply_mid = target.message_id.clone();
         entries.push(MenuEntry::Item(
             MenuItem::new(t("agentSession", "replyMessage"))
                 .icon(|_, _| menu_icon(ICON_REPLY))
                 .on_click(move |window, cx| {
                     view_reply.update(cx, |this, cx| {
-                        this.start_reply_quote(author.into(), reply_excerpt.clone(), window, cx);
+                        this.start_reply_quote(
+                            author.into(),
+                            reply_text.clone(),
+                            reply_mid.clone(),
+                            window,
+                            cx,
+                        );
                     });
                 }),
         ));
     }
 
-    // 6. 回到此处（用户气泡专属，弹出 Rewind to here? 确认浮层）
-    if let Some((turn_seq, has_checkpoint)) = rewind_info {
+    // 6. 回到此处（用户气泡专属，弹出 Rewind to here? 确认框；会话忙时置灰并说明）
+    if let Some((turn_seq, has_checkpoint)) = target.rewind {
         let view_rw = view.clone();
-        entries.push(MenuEntry::Item(
-            MenuItem::new(t("agentSession", "rewindToHere"))
-                .icon(|_, _| menu_icon(ICON_REWIND))
-                .on_click(move |_window, cx| {
-                    view_rw.update(cx, |this, cx| {
-                        this.open_rewind_here_dialog(turn_seq, has_checkpoint, cx);
-                    });
-                }),
-        ));
+        let mut item = MenuItem::new(t("agentSession", "rewindToHere"))
+            .icon(|_, _| menu_icon(ICON_REWIND))
+            .on_click(move |_window, cx| {
+                view_rw.update(cx, |this, cx| {
+                    this.open_rewind_here_dialog(turn_seq, has_checkpoint, cx);
+                });
+            });
+        if target.chat_busy {
+            item = item
+                .disabled(true)
+                .detail(t("agentSession", "rewindAvailableWhenIdle"));
+        }
+        entries.push(MenuEntry::Item(item));
     }
 
     // 7. 面板段（查找 / 复制上下文 / 复制会话 ID / 关闭标签页）
@@ -2340,101 +1843,8 @@ fn show_message_context_menu(
     menu::show_with(pos, entries, pane_menu_options(), window, cx);
 }
 
-fn render_user_attachments(
-    attachments: &[MessageAttachment],
-    tokens: ChatTokens,
-    typo: ChatTypography,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_wrap()
-        .gap(px(5.0))
-        .children(attachments.iter().map(|att| match att {
-            MessageAttachment::LocalImage { name, path } => {
-                let label = if name.is_empty() { path } else { name };
-                let path_buf = PathBuf::from(path);
-                if path_buf.is_file() {
-                    div()
-                        .rounded(px(8.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(tokens.border_soft)
-                        .bg(tokens.pill_bg)
-                        .flex()
-                        .flex_col()
-                        .child(
-                            img(path_buf)
-                                .h(px(84.0))
-                                .max_w(px(160.0))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(tokens.pill_bg)
-                        .border_1()
-                        .border_color(tokens.border_soft)
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(typo.xxs_size())
-                        .text_color(tokens.text_muted)
-                        .child(icon(ICON_IMAGE, 12.0, tokens.text_muted))
-                        .child(label.to_string())
-                        .into_any_element()
-                }
-            }
-            MessageAttachment::FileMention { display, path } => {
-                let label = if display.is_empty() { path } else { display };
-                div()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(tokens.pill_bg)
-                    .border_1()
-                    .border_color(tokens.border_soft)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(typo.xxs_size())
-                    .text_color(tokens.text_muted)
-                    .child(icon(ICON_FILE, 12.0, tokens.accent))
-                    .child(format!("@{label}"))
-                    .into_any_element()
-            }
-        }))
-        .into_any_element()
-}
-
-fn meta_icon_btn(
-    id: String,
-    shapes: &'static [mt_ui::icons::Shape],
-    label: &'static str,
-    fg: gpui::Hsla,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(id))
-        .px(px(5.0))
-        .py(px(1.5))
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .gap(px(3.5))
-        .text_size(typo.xxs_size())
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
-        .child(icon(shapes, 11.5, fg))
-        .child(label)
-}
-
 /// 展开 / 收起的 `›`：展开时 150ms 转到朝下（orca `transition-transform rotate-90`），收起直接复位。
-fn disclosure_chevron(anim_key: &str, open: bool, size: f32, color: gpui::Hsla) -> AnyElement {
+pub(super) fn disclosure_chevron(anim_key: &str, open: bool, size: f32, color: gpui::Hsla) -> AnyElement {
     if !open {
         return icon(ICON_CHEVRON_RIGHT, size, color).into_any_element();
     }
@@ -3229,77 +2639,24 @@ fn render_work_log_entry(
     let faint = tokens.text_subtle;
 
     match entry {
+        // orca `NativeChatReasoningRow`：不显示 token 估算，`›` 悬停 / 展开时才出，正文是弱色 Markdown
         WorkLogEntry::Thinking {
             text,
-            estimated_tokens,
             duration_ms,
             finished,
             ..
-        } => {
-            let toggle_id = entry_id.clone();
-            let has_text = !text.trim().is_empty();
-            let title_el: AnyElement = if !*finished {
-                ShimmerText::new(t("agentSession", "thinkingRunning"))
-                    .id(SharedString::from(format!("think-shimmer-{entry_id}-{row_ix}")))
-                    .text_size(typo.body_size())
-                    .text_color(faint)
-                    .into_any_element()
-            } else {
-                let mut label = if let Some(ms) = duration_ms.filter(|&d| d > 0) {
-                    let dur = format_turn_elapsed(ms);
-                    tr!("agentSession", "thinkingFor", duration = dur)
-                } else {
-                    t("agentSession", "thinkingDone").to_string()
-                };
-                if let Some(tok) = estimated_tokens.filter(|&n| n > 0) {
-                    label.push_str(&format!(" · ~{tok} tok"));
-                }
-                div().truncate().child(label).into_any_element()
-            };
-
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "wl-think-{entry_id}-{row_ix}-{entry_ix}"
-                        )))
-                        .w_full()
-                        .min_h(px(26.0))
-                        .rounded(px(6.0))
-                        .when(has_text, |el| el.cursor_pointer())
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(typo.body_size())
-                        .text_color(faint)
-                        .hover(move |s| s.text_color(tokens.text_body))
-                        .child(icon(ICON_BRAIN, 14.0, faint))
-                        .child(div().flex_1().min_w_0().child(title_el))
-                        .when(has_text, |el| {
-                            el.child(disclosure_chevron(&entry_id, is_detail_open, 14.0, faint))
-                                .on_click(move |_, _window, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.toggle_expanded(&toggle_id, cx);
-                                    });
-                                })
-                        }),
-                )
-                .when(is_detail_open && has_text, |el| {
-                    el.child(
-                        div()
-                            .ml(px(20.0))
-                            .mb(px(4.0))
-                            .text_size(typo.xs_size())
-                            .line_height(relative(1.5))
-                            .text_color(faint)
-                            .child(truncate_display(text, 4000)),
-                    )
-                })
-                .into_any_element()
-        }
+        } => render_reasoning_entry(
+            &entry_id,
+            text,
+            *duration_ms,
+            *finished,
+            row_ix,
+            entry_ix,
+            tokens,
+            typo,
+            is_detail_open,
+            view,
+        ),
 
         WorkLogEntry::TaskList {
             id,
@@ -3642,29 +2999,6 @@ fn render_web_results(
         .into_any_element()
 }
 
-fn footer_ghost_btn(
-    id: String,
-    shapes: &'static [mt_ui::icons::Shape],
-    label: &'static str,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(id))
-        .px(px(6.0))
-        .py(px(2.5))
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .text_size(typo.xxs_size())
-        .text_color(tokens.text_muted)
-        .cursor_pointer()
-        .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
-        .child(icon(shapes, 11.5, tokens.text_muted))
-        .child(label)
-}
-
 fn resolve_file_in_cwd(cwd: &Path, raw: &str) -> std::path::PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -3674,7 +3008,7 @@ fn resolve_file_in_cwd(cwd: &Path, raw: &str) -> std::path::PathBuf {
     }
 }
 
-fn truncate_display(s: &str, max_chars: usize) -> String {
+pub(super) fn truncate_display(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {
@@ -3778,24 +3112,24 @@ mod tests {
             cli_anchor: None,
         });
 
-        // 1. 默认态（expanded_turns 空）：工作过程折叠在 TurnStatusBar 下，只露最终答案与操作行
+        // 1. 默认态（expanded_turns 空）：工作过程折叠在紧跟气泡的 TurnStatusBar 下，只露最终答案；
+        //    操作行并进答案那一行（不再单独成行）
         let collapsed = project_rows(&st, &HashSet::new(), 16_000);
-        assert_eq!(collapsed.len(), 4);
+        assert_eq!(collapsed.len(), 3);
         assert!(matches!(collapsed[0], TimelineRow::UserBubble { .. }));
         assert!(matches!(
             collapsed[1],
             TimelineRow::TurnStatusBar {
                 has_collapsible_work: true,
                 work_expanded: false,
-                work_step_count: 4,
                 ..
             }
         ));
-        assert!(matches!(collapsed[2], TimelineRow::MarkdownBlock { .. }));
         assert!(matches!(
-            collapsed[3],
-            TimelineRow::AssistantActions {
-                is_latest: true,
+            &collapsed[2],
+            TimelineRow::AssistantMessage {
+                finished: true,
+                actions: Some(AssistantActions { is_latest: true, .. }),
                 ..
             }
         ));
@@ -3804,7 +3138,7 @@ mod tests {
         let mut expanded_turns = HashSet::new();
         expanded_turns.insert(1);
         let expanded = project_rows(&st, &expanded_turns, 16_000);
-        assert_eq!(expanded.len(), 5);
+        assert_eq!(expanded.len(), 4);
         match &expanded[2] {
             TimelineRow::WorkLog {
                 is_active,
@@ -3910,7 +3244,7 @@ mod tests {
         let markdown: Vec<&str> = rows
             .iter()
             .filter_map(|r| match r {
-                TimelineRow::MarkdownBlock { raw_markdown, .. } => Some(raw_markdown.as_str()),
+                TimelineRow::AssistantMessage { raw_markdown, .. } => Some(raw_markdown.as_str()),
                 _ => None,
             })
             .collect();
@@ -3934,13 +3268,17 @@ mod tests {
         ));
         let main_ix = rows
             .iter()
-            .position(|r| matches!(r, TimelineRow::MarkdownBlock { .. }))
+            .position(|r| matches!(r, TimelineRow::AssistantMessage { .. }))
             .unwrap();
         assert!(sub_rows[0] < main_ix, "子代理行排在所属运行的位置，在最终回复之前");
         // 最新一条助手消息的操作行属于主线正文
         assert!(rows.iter().any(|r| matches!(
             r,
-            TimelineRow::AssistantActions { message_id, is_latest: true, .. } if message_id == "1-main"
+            TimelineRow::AssistantMessage {
+                message_id,
+                actions: Some(AssistantActions { is_latest: true, .. }),
+                ..
+            } if message_id == "1-main"
         )));
     }
 
@@ -4207,6 +3545,282 @@ mod tests {
                 .any(|r| matches!(r, TimelineRow::WorkLog { is_active: true, .. })),
             "工具还在跑，摘要应保持进行中"
         );
+    }
+
+    fn b2_user(id: &str, text: &str) -> TimelineItem {
+        TimelineItem::UserMessage {
+            id: id.into(),
+            text: text.into(),
+            attachments: vec![],
+            reply_to: None,
+        }
+    }
+
+    fn b2_notice(id: &str, kind: NoticeKind, text: &str, details: Option<&str>) -> TimelineItem {
+        TimelineItem::SystemNotice {
+            id: id.into(),
+            level: NoticeLevel::Info,
+            text: text.into(),
+            notice_kind: kind,
+            details: details.map(String::from),
+            action: None,
+            record: None,
+        }
+    }
+
+    /// B2 #4：状态条紧跟用户气泡，零步骤的进行中回合也有（之后才是活动行）。
+    #[test]
+    fn b2_status_bar_follows_user_bubble_even_without_steps() {
+        let mut st = b3_state(TurnStatus::InProgress, vec![b2_user("u1", "你好")]);
+        st.status = AgentRunStatus::Working;
+        let rows = project_rows(&st, &HashSet::new(), 4000);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(matches!(rows[0], TimelineRow::UserBubble { .. }));
+        assert!(matches!(
+            rows[1],
+            TimelineRow::TurnStatusBar {
+                status: TurnStatus::InProgress,
+                has_collapsible_work: false,
+                live_elapsed_ms: Some(3000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[2],
+            TimelineRow::ActivityLine { compacting: false, tooltip: None, .. }
+        ));
+    }
+
+    /// B2 #1 / #2：每条正文一行（键稳定，流式期间不加文件链接）；每回合只有最后一段主线正文挂操作行，
+    /// 全会话最新那个常显；进行中的回合不出操作行。
+    #[test]
+    fn b2_one_row_per_message_and_one_action_row_per_turn() {
+        let mut st = b3_state(
+            TurnStatus::Completed,
+            vec![
+                b2_user("u1", "q1"),
+                text("a1", "first part", None),
+                tool("tc1", ToolStatus::Completed, None),
+                text("a2", "second part", None),
+            ],
+        );
+        st.turns.push(AgentTurn {
+            id: "t2".into(),
+            seq: 2,
+            status: TurnStatus::InProgress,
+            started_at_ms: 10_000,
+            completed_at_ms: None,
+            items: vec![
+                b2_user("u2", "q2"),
+                TimelineItem::AssistantText {
+                    id: "a3".into(),
+                    markdown: "streaming ~half".into(),
+                    finished: false,
+                    parent_tool_use_id: None,
+                },
+            ],
+            turn_diff: None,
+            cost_usd: None,
+            cli_anchor: None,
+        });
+        st.status = AgentRunStatus::Working;
+        let mut expanded = HashSet::new();
+        expanded.insert(1);
+        let rows = project_rows(&st, &expanded, 12_000);
+        let messages: Vec<(&str, Option<bool>, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::AssistantMessage {
+                    key,
+                    actions,
+                    finished,
+                    ..
+                } => Some((key.as_str(), actions.as_ref().map(|a| a.is_latest), *finished)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                ("md-1-a1", None, true),
+                ("md-1-a2", Some(true), true),
+                ("md-2-a3", None, false),
+            ],
+            "旧回合最后一段挂操作行；进行中回合没有；最新的就是回合 1 那个"
+        );
+        // 流式正文单 `~` 也转义，内容不随定稿与否换键
+        let streaming = rows
+            .iter()
+            .find_map(|r| match r {
+                TimelineRow::AssistantMessage { key, content, .. } if key == "md-2-a3" => {
+                    Some(content.to_string())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(streaming.contains("\\~half"), "{streaming}");
+    }
+
+    /// B2 #14：整段正文不再按块拆行 —— 跨段的引用式链接定义、松散列表、围栏代码块都留在同一行里
+    /// （拆开后 `[docs][1]` 找不到定义、松散列表被切成两张表）。
+    #[test]
+    fn b2_long_markdown_stays_in_one_row() {
+        let md = "See [docs][1].\n\n- one\n\n- two\n\n```rust\nfn main() {}\n```\n\n[1]: https://example.com\n";
+        for finished in [false, true] {
+            let mut st = b3_state(
+                if finished { TurnStatus::Completed } else { TurnStatus::InProgress },
+                vec![
+                    b2_user("u1", "q"),
+                    TimelineItem::AssistantText {
+                        id: "a1".into(),
+                        markdown: md.into(),
+                        finished,
+                        parent_tool_use_id: None,
+                    },
+                ],
+            );
+            st.status = if finished { AgentRunStatus::Idle } else { AgentRunStatus::Working };
+            let rows = project_rows(&st, &HashSet::new(), 12_000);
+            let bodies: Vec<String> = rows
+                .iter()
+                .filter_map(|r| match r {
+                    TimelineRow::AssistantMessage { content, .. } => Some(content.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bodies.len(), 1, "finished={finished}: {rows:?}");
+            assert!(bodies[0].contains("[1]: https://example.com"));
+            assert!(bodies[0].contains("- two"));
+        }
+    }
+
+    /// B2 #9：压缩完成 / 失败 / 清空上下文画成分隔行，压缩前后 token 数从详情里解析。
+    #[test]
+    fn b2_compaction_and_clear_notices_become_divider_rows() {
+        let st = b3_state(
+            TurnStatus::Completed,
+            vec![
+                b2_user("u1", "q"),
+                b2_notice(
+                    "c1",
+                    NoticeKind::ContextCompacted,
+                    "Context compacted",
+                    Some(r#"{"preTokens":152000,"postTokens":9800}"#),
+                ),
+                b2_notice("c2", NoticeKind::CompactFailed, "boom", None),
+                b2_notice("c3", NoticeKind::ContextCleared, "cleared", None),
+                text("a1", "done", None),
+            ],
+        );
+        let rows = project_rows(&st, &HashSet::new(), 12_000);
+        let dividers: Vec<&TimelineRow> = rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    TimelineRow::CompactionDivider { .. } | TimelineRow::ContextCleared { .. }
+                )
+            })
+            .collect();
+        assert_eq!(dividers.len(), 3, "{rows:?}");
+        assert!(matches!(
+            dividers[0],
+            TimelineRow::CompactionDivider {
+                failed: false,
+                sizes: CompactionSizes {
+                    before: Some(152_000),
+                    after: Some(9_800)
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            dividers[1],
+            TimelineRow::CompactionDivider { failed: true, detail: Some(d), .. } if d == "boom"
+        ));
+        assert!(matches!(dividers[2], TimelineRow::ContextCleared { .. }));
+        assert!(
+            !rows.iter().any(|r| matches!(r, TimelineRow::SystemNotice { .. })),
+            "这三类不再出通知卡"
+        );
+    }
+
+    /// B2 #10：没发出去的回合把错误挂在气泡上，不出状态条、不出错误卡。
+    #[test]
+    fn b2_send_failure_attaches_to_user_bubble() {
+        let mut st = b3_state(
+            TurnStatus::Failed,
+            vec![
+                b2_user("u1", "hello"),
+                TimelineItem::SystemNotice {
+                    id: "err".into(),
+                    level: NoticeLevel::Error,
+                    text: "pipe closed".into(),
+                    notice_kind: NoticeKind::SendFailed,
+                    details: None,
+                    action: None,
+                    record: None,
+                },
+            ],
+        );
+        st.turns[0].completed_at_ms = None;
+        let rows = project_rows(&st, &HashSet::new(), 12_000);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(matches!(
+            &rows[0],
+            TimelineRow::UserBubble { send_failed: Some(e), message_id, .. }
+                if e == "pipe closed" && message_id == "1-u1"
+        ));
+    }
+
+    /// B2 #4：活动行优先级 —— 限流重试（原文进悬停提示，回合内的限流通知卡收起）> 压缩中 > 思考 / 工作中。
+    #[test]
+    fn b2_activity_line_shows_retry_then_compacting() {
+        let mut st = b3_state(
+            TurnStatus::InProgress,
+            vec![
+                b2_user("u1", "q"),
+                TimelineItem::SystemNotice {
+                    id: "rl".into(),
+                    level: NoticeLevel::Warning,
+                    text: "Retry 2 of 10. overloaded".into(),
+                    notice_kind: NoticeKind::RateLimited,
+                    details: None,
+                    action: Some(NoticeAction::Retry),
+                    record: None,
+                },
+            ],
+        );
+        st.status = AgentRunStatus::Working;
+        st.compacting = true;
+        let retry = RateLimitRetry {
+            attempt: Some(2),
+            max_attempts: Some(10),
+            retry_at_ms: Some(17_000),
+            server_busy: true,
+            raw_message: Some("529 overloaded".into()),
+        };
+        st.rate_limit_retry = Some(retry.clone());
+        let rows = project_rows(&st, &HashSet::new(), 5_000);
+        let expected = retry_activity_label(&retry, 5_000);
+        assert!(expected.contains("2/10"), "{expected}");
+        assert!(matches!(
+            rows.last(),
+            Some(TimelineRow::ActivityLine { label, tooltip: Some(t), compacting: false, .. })
+                if *label == expected && t == "529 overloaded"
+        ));
+        assert!(
+            !rows.iter().any(|r| matches!(r, TimelineRow::SystemNotice { .. })),
+            "回合进行中的限流由活动行说，不再出卡"
+        );
+
+        // 重试结束（流恢复）后压缩中接管活动行
+        st.rate_limit_retry = None;
+        let rows = project_rows(&st, &HashSet::new(), 5_000);
+        assert!(matches!(
+            rows.last(),
+            Some(TimelineRow::ActivityLine { compacting: true, .. })
+        ));
     }
 
     #[test]

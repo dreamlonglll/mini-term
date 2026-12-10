@@ -26,7 +26,7 @@ use gpui::{
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels,
     Point, Render, SharedString, StatefulInteractiveElement, Styled,
     StyledImage as _, Subscription, Task, Window, actions, canvas, div, img,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::scroll::ScrollableElement as _;
@@ -45,7 +45,7 @@ use mt_app_core::agent_session::{
     count_missing_images, decode_pill_token_id, detect_composer_trigger, diff_keyed_rows,
     encode_pill_token_id, extend_replacement_range_for_trailing_space,
     extract_candidate_file_paths, normalize_patch_for_diff_viewer, rank_file_completions,
-    replace_text_range, resolve_composer_enter_action, resolve_skill_source_kind,
+    replace_text_range, reply_excerpt, resolve_composer_enter_action, resolve_skill_source_kind,
     search_skill_items, search_slash_menu_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
 };
@@ -75,6 +75,7 @@ mod context_ring;
 mod diff_view;
 mod icons;
 mod interaction;
+mod message_rows;
 mod new_dialog;
 mod scroller;
 mod theme;
@@ -241,6 +242,9 @@ pub struct AgentSessionView {
     code_feedback: Entity<SessionCodeFeedback>,
     copied_msg_id: Option<String>,
     copy_reset_task: Option<Task<()>>,
+    /// 回复跳转的落点行 key（描 1.5s 的环）。
+    landing_row_key: Option<String>,
+    landing_reset_task: Option<Task<()>>,
     reply_quote: Option<ReplyQuote>,
     /// ⚙ 按钮上一帧的窗口坐标（下拉菜单按它右对齐，orca `align="end"`）。
     settings_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -341,6 +345,7 @@ impl AgentSessionView {
                 .map(|excerpt| ReplyQuote {
                     author: String::new(),
                     excerpt,
+                    message_id: None,
                 })
         });
         let interaction_card = InteractionCardState::new(window, cx);
@@ -477,6 +482,8 @@ impl AgentSessionView {
             plan_dock_expanded: false,
             code_feedback,
             copied_msg_id: None,
+            landing_row_key: None,
+            landing_reset_task: None,
             copy_reset_task: None,
             reply_quote: initial_reply_quote,
             settings_btn_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -567,9 +574,7 @@ impl AgentSessionView {
                     .find(|r| {
                         !matches!(
                             r,
-                            TimelineRow::ActivityLine { .. }
-                                | TimelineRow::AssistantActions { .. }
-                                | TimelineRow::NewDivider { .. }
+                            TimelineRow::ActivityLine { .. } | TimelineRow::NewDivider { .. }
                         )
                     })
                     .map(|r| r.row_key().to_string());
@@ -1022,6 +1027,127 @@ impl AgentSessionView {
         cx.notify();
     }
 
+    /// 操作行「Scroll this message to top」：把这一行滚到视口顶部。
+    pub(super) fn scroll_row_to_top(&mut self, row_key: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.cached_rows.iter().position(|r| r.row_key() == row_key) else {
+            return;
+        };
+        self.scroller_state.update(cx, |sc, cx| {
+            sc.scroll_to_item(ix, cx);
+        });
+        cx.notify();
+    }
+
+    /// 气泡引用条点击：跳回被引用的原消息并描 1.5s 的落点环。原消息在收起的工作过程里时
+    /// 先展开那一回合；已被分页卸载 / 回退掉的消息找不到就什么都不做。
+    pub(super) fn jump_to_message(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let find = |rows: &[TimelineRow]| {
+            rows.iter()
+                .position(|r| r.message_id() == Some(message_id))
+                .map(|ix| (ix, rows[ix].row_key().to_string()))
+        };
+        let mut found = find(&self.cached_rows);
+        if found.is_none()
+            && let Some(seq) = message_id
+                .split_once('-')
+                .and_then(|(seq, _)| seq.parse::<u64>().ok())
+            && self.expanded_turns.insert(seq)
+        {
+            self.refresh_rows_now(cx);
+            found = find(&self.cached_rows);
+        }
+        let Some((ix, key)) = found else {
+            return;
+        };
+        self.scroller_state.update(cx, |sc, cx| {
+            sc.scroll_to_item(ix, cx);
+        });
+        self.landing_row_key = Some(key.clone());
+        self.landing_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MESSAGE_COPIED_DURATION).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.landing_row_key.as_deref() == Some(key.as_str()) {
+                    this.landing_row_key = None;
+                    this.landing_reset_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// 投递失败行「重试」：拿掉没发出去的那一回合，原样重发。
+    pub(super) fn retry_unsent_turn(
+        &mut self,
+        turn_seq: u64,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mgr = self.store.read(cx).agent_manager();
+        let Some(submission) = mgr.discard_unsent_turn(&self.id, turn_seq) else {
+            return;
+        };
+        let route = mgr.send_submission(&self.id, submission);
+        self.refresh_rows_now(cx);
+        self.follow_own_send(route, cx);
+    }
+
+    /// 投递失败行「编辑」：拿掉没发出去的那一回合，把原文 / 附件 / 引用放回输入框。
+    pub(super) fn edit_unsent_turn(
+        &mut self,
+        turn_seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mgr = self.store.read(cx).agent_manager();
+        let Some(submission) = mgr.discard_unsent_turn(&self.id, turn_seq) else {
+            return;
+        };
+        self.attachments = submission.attachments;
+        self.reply_quote = submission.reply_to;
+        self.suppress_history_exit = true;
+        self.composer_input.update(cx, |inp, cx| {
+            let end = submission.text.len();
+            inp.set_value(submission.text, window, cx);
+            inp.set_selected_range(end..end, cx);
+        });
+        self.suppress_history_exit = false;
+        self.schedule_draft_save(cx);
+        self.refresh_rows_now(cx);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// 点已发送的文件卡：粘贴落盘的长文本开全文预览，其余在编辑器里打开。
+    pub(super) fn open_sent_file_attachment(
+        &mut self,
+        path: &str,
+        cwd: &Path,
+        pasted_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = Path::new(path);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        if pasted_text {
+            // 粘贴落盘的文本很小（composer 只把长粘贴写成文件），同步读一次即可
+            let content = std::fs::read_to_string(&abs).unwrap_or_default();
+            let line_count = content.lines().count().max(1);
+            self.close_all_popovers();
+            self.pasted_preview = Some((path.to_string(), line_count, content));
+            cx.notify();
+            return;
+        }
+        if abs.is_file() {
+            let store = self.store.clone();
+            crate::workbench_area::open_active_file(store, abs, None, window, cx);
+        }
+    }
+
     fn dismiss_new_divider(&mut self, cx: &mut Context<Self>) {
         if self.new_divider_after_key.take().is_some() {
             if let Some(st) = self.snapshot(cx) {
@@ -1032,21 +1158,25 @@ impl AgentSessionView {
         }
     }
 
+    /// 「回复」：把被回复的消息摘成引用头挂到输入框上方。`message_id` 是那条消息在时间线上的
+    /// 定位键（`{回合序号}-{条目 id}`），发出去后气泡里的引用条点一下能跳回原消息。
     pub(super) fn start_reply_quote(
         &mut self,
         author: String,
         text: String,
+        message_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let excerpt = reply_excerpt(&text);
+        if excerpt.is_empty() {
             return;
         }
         self.dismiss_new_divider(cx);
         self.reply_quote = Some(ReplyQuote {
             author,
-            excerpt: trimmed.to_string(),
+            excerpt,
+            message_id,
         });
         self.schedule_draft_save(cx);
         self.focus_composer(window, cx);
@@ -1104,10 +1234,11 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         self.close_all_popovers();
+        // orca：有文件快照时「同时回滚工作区文件」默认勾上
         self.rewind_dialog = Some(RewindHereDialog {
             turn_seq,
             has_checkpoint,
-            restore_files: false,
+            restore_files: has_checkpoint,
         });
         cx.notify();
     }
@@ -1117,6 +1248,10 @@ impl AgentSessionView {
     /// 回滚文件要跑 git（快照差异 + 检出，大仓库可能好几秒），整段丢到后台线程，不卡 GUI 主线程
     /// （`docs/gpui-migration-progress.md`：mt-project 的阻塞调用由 mt-app 自己丢 background executor）。
     pub(super) fn execute_rewind_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 会话忙时确认按钮置灰；对话框开着期间又跑起来的回合同样不许截断
+        if self.chat_busy(cx) {
+            return;
+        }
         let Some(dlg) = self.rewind_dialog.take() else {
             return;
         };
@@ -1174,6 +1309,16 @@ impl AgentSessionView {
             });
         })
         .detach();
+    }
+
+    /// 会话正忙（工作中 / 连接中 / 停止中）：「回到此处」不可用（orca `Available when chat is idle`）。
+    fn chat_busy(&self, cx: &App) -> bool {
+        self.snapshot(cx).is_some_and(|s| {
+            matches!(
+                s.status,
+                AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+            )
+        })
     }
 
     /// 打开面板内会话查找条（Ctrl+F / Cmd+F 或右键菜单「在聊天中查找」）。
@@ -3171,11 +3316,12 @@ impl AgentSessionView {
                     }),
                 )
                 .child(
+                    // orca 文本附件预览：最宽 768px（max-w-3xl）、最高八成视口，等宽小字全文
                     div()
                         .id("agent-pasted-preview-card")
                         .w_full()
-                        .max_w(px(640.0))
-                        .max_h(px(460.0))
+                        .max_w(px(768.0))
+                        .max_h(relative(0.8))
                         .rounded(px(12.0))
                         .bg(tokens.card_bg)
                         .border_1()
@@ -3232,6 +3378,7 @@ impl AgentSessionView {
                                 .overflow_y_scroll()
                                 .p(px(12.0))
                                 .text_size(typo.xs_size())
+                                .line_height(relative(1.6))
                                 .text_color(tokens.text_body)
                                 .child(preview_text),
                         ),
@@ -3587,15 +3734,28 @@ impl AgentSessionView {
     }
 
     /// §5.2「回到此处（Rewind to here?）」模态确认框（含可选「同时回滚工作区文件」勾选框）。
+    ///
+    /// orca `NativeChatRewindDialog`：标题 + 说明；有快照时多一个默认勾上的「同时回滚工作区文件」；
+    /// 勾上时确认键是红色的「回退对话和文件」，否则是普通的「回退」；会话忙时确认键置灰并提示
+    /// 「会话空闲时可用」。勾选框下的说明沿用 mini-term 的真实口径（只恢复编辑工具改过的文件），
+    /// 不照抄 orca 的「连手动修改一起撤销」。
     fn render_rewind_here_overlay(
         &self,
         tokens: ChatTokens,
         typo: ChatTypography,
+        chat_busy: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
         let dlg = self.rewind_dialog.as_ref()?;
         let has_cp = dlg.has_checkpoint;
         let restore_files = dlg.restore_files;
+        let destructive = has_cp && restore_files;
+        let confirm_label = if destructive {
+            t("agentSession", "rewindChatAndFiles")
+        } else {
+            t("agentSession", "rewindHereOk")
+        };
+        let confirm_bg = if destructive { tokens.error } else { tokens.accent };
         Some(
             div()
                 .id("agent-rewind-here-backdrop")
@@ -3749,15 +3909,22 @@ impl AgentSessionView {
                                         .px(px(12.0))
                                         .py(px(5.0))
                                         .rounded(px(7.0))
-                                        .bg(tokens.error)
+                                        .bg(confirm_bg)
                                         .text_size(typo.xs_size())
                                         .text_color(gpui::white())
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
-                                        .child(t("agentSession", "rewindHereOk"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.execute_rewind_here(window, cx);
-                                        })),
+                                        .child(confirm_label)
+                                        .when(chat_busy, |el| {
+                                            el.opacity(0.5)
+                                                .cursor_not_allowed()
+                                                .tip(t("agentSession", "rewindAvailableWhenIdle"))
+                                        })
+                                        .when(!chat_busy, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.opacity(0.9))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.execute_rewind_here(window, cx);
+                                                }))
+                                        }),
                                 ),
                         ),
                 ),
@@ -4414,7 +4581,12 @@ impl Render for AgentSessionView {
         let code_feedback = self.code_feedback.clone();
         let diff_cache = self.prepare_diff_states(cx);
         let text_style = session_markdown_style(tokens, typo, false, cx);
-        let wrapped_text_style = session_markdown_style(tokens, typo, true, cx);
+        let message_styles = message_rows::MessageStyles::new(tokens, typo);
+        let landing_key = self.landing_row_key.clone();
+        let chat_busy = matches!(
+            state.status,
+            AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+        );
         let find_match_set: HashSet<usize> = if self.find_bar_open {
             self.find_matches.iter().copied().collect()
         } else {
@@ -4483,26 +4655,24 @@ impl Render for AgentSessionView {
                 } else {
                     None
                 };
+                let env = timeline::RowEnv {
+                    cwd: &cwd,
+                    tokens,
+                    typo,
+                    expanded: &expanded,
+                    copied_msg_id: copied_msg_id.as_deref(),
+                    code_feedback: &code_feedback,
+                    diff_cache: &diff_cache,
+                    text_style: &text_style,
+                    md: &message_styles,
+                    landing_key: landing_key.as_deref(),
+                    chat_busy,
+                };
                 div()
                     .w_full()
                     .when(ix == 0, |el| el.pt(top_pad))
                     .when(ix + 1 == item_count, |el| el.pb(bottom_pad))
-                    .child(render_row(
-                        row,
-                        ix,
-                        &cwd,
-                        tokens,
-                        typo,
-                        &expanded,
-                        copied_msg_id.as_deref(),
-                        search_match,
-                        &code_feedback,
-                        &diff_cache,
-                        &text_style,
-                        &wrapped_text_style,
-                        view_entity.clone(),
-                        cx,
-                    ))
+                    .child(render_row(row, ix, search_match, &env, view_entity.clone(), cx))
                     .into_any_element()
             })
             .size_full()
@@ -4648,7 +4818,7 @@ impl Render for AgentSessionView {
         let image_preview_overlay = self.render_image_preview_overlay(tokens, typo, cx);
         let drop_overlay = self.render_drop_overlay(tokens, typo);
         let find_bar = self.render_find_bar(tokens, typo, cx);
-        let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, cx);
+        let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, chat_busy, cx);
         let header = self.render_header(self.contains_focus(window, cx), tokens, cx);
 
         // dock 探针：dock 实际分到的框 + 内容排到哪（末尾 0 高探针的顶边）
@@ -5936,9 +6106,10 @@ mod tests {
         });
         assert!(view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).is_following_tail()));
         let count_before = view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).item_count());
-        assert_eq!(count_before, 4); // UserBubble + WorkLog + StreamingTail + ActivityLine
+        // UserBubble + TurnStatusBar（紧跟气泡）+ WorkLog + AssistantMessage + ActivityLine
+        assert_eq!(count_before, 5);
 
-        // 更新位于中间（index 1）的工具行状态为 Completed，行数不变仍能精准重测并保持 tail 跟随
+        // 更新位于中间（index 2）的工具行状态为 Completed，行数不变仍能精准重测并保持 tail 跟随
         mgr.apply_driver_events_batch(
             &created.id,
             vec![DriverEvent::ToolCompleted {
@@ -5955,10 +6126,10 @@ mod tests {
             let _ = window.draw(cx);
         });
         let count_after = view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).item_count());
-        assert_eq!(count_after, 4);
+        assert_eq!(count_after, 5);
         assert!(view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).is_following_tail()));
         assert!(matches!(
-            &view.read_with(&*vcx, |v, _| v.cached_rows[1].clone()),
+            &view.read_with(&*vcx, |v, _| v.cached_rows[2].clone()),
             TimelineRow::WorkLog { entries, .. }
                 if matches!(&entries[0], timeline::WorkLogEntry::Tool { status: ToolStatus::Completed, .. })
         ));
@@ -5968,7 +6139,7 @@ mod tests {
     /// 1. 已完成回合有思考/工具过程时，默认折叠在 `TurnStatusBar` 下且保留最终答案可见；
     /// 2. 点击 `toggle_turn_work` 后展开 `WorkLog`，再次切换重新折叠；
     /// 3. 面板内外观设置（字号 / 列宽）经 `AppStore` 实时生效且触发渲染无 panic；
-    /// 4. 仅全会话最新已完成助手回复 `AssistantActions.is_latest = true`。
+    /// 4. 仅全会话最新已完成助手回复的操作行 `AssistantActions.is_latest = true`。
     #[gpui::test]
     fn m1_回合折叠与外观设置及消息操作行验收(cx: &mut gpui::TestAppContext) {
         use mt_app_core::agent_session::{AgentDriverKind, DriverEvent, ToolStatus, TurnOutcome};
@@ -6049,7 +6220,7 @@ mod tests {
             let _ = window.draw(cx);
         });
 
-        // 1. 回合完成后默认折叠 WorkLog，但保留 UserBubble + TurnStatusBar + MarkdownBlock + AssistantActions
+        // 1. 回合完成后默认折叠 WorkLog，但保留 UserBubble + TurnStatusBar + 带操作行的 AssistantMessage
         let rows_collapsed = view.read_with(&*vcx, |v, _| (*v.cached_rows).clone());
         assert!(
             rows_collapsed
@@ -6064,13 +6235,16 @@ mod tests {
         assert!(
             rows_collapsed.iter().any(|r| matches!(
                 r,
-                TimelineRow::AssistantActions { is_latest: true, .. }
+                TimelineRow::AssistantMessage {
+                    actions: Some(timeline::AssistantActions { is_latest: true, .. }),
+                    ..
+                }
             )),
             "最新已完成助手回复操作行应常显"
         );
         // 确认单波浪号被安全转义，避免 GFM 误当删除线
         let md_block = rows_collapsed.iter().find_map(|r| match r {
-            TimelineRow::MarkdownBlock { content, .. } => Some(content.to_string()),
+            TimelineRow::AssistantMessage { content, .. } => Some(content.to_string()),
             _ => None,
         });
         assert!(
@@ -6641,6 +6815,8 @@ mod tests {
                     retry_attempt: Some(1),
                     max_attempts: Some(3),
                     details: None,
+                    retry_at_ms: None,
+                    server_busy: false,
                 },
             ],
         );
@@ -6648,9 +6824,14 @@ mod tests {
             view.update(cx, |v, cx| v.refresh_rows_now(cx));
             let _ = window.draw(cx);
         });
+        // orca：限流走活动行（种类 · 重试中（第几次 / 共几次）），原始消息放悬停提示
+        let rate_kind = crate::i18n::t("agentSession", "retryKindRateLimited");
         assert!(view.read_with(&*vcx, |v, _| v.cached_rows.iter().any(|r| matches!(
             r,
-            TimelineRow::ActivityLine { label, .. } if label.contains("Rate limited")
+            TimelineRow::ActivityLine { label, tooltip, .. }
+                if label.contains(rate_kind)
+                    && label.contains("1/3")
+                    && tooltip.as_deref() == Some("Rate limited, retrying in 5s")
         ))));
 
         // 回合 1 失败并记录错误，随后回合 2 成功完成 → 回合 1 的错误通知应变为 is_stale = true
@@ -7050,6 +7231,7 @@ mod tests {
                 v.reply_quote = Some(ReplyQuote {
                     author: "assistant".into(),
                     excerpt: "我的引用".into(),
+                    message_id: None,
                 });
                 v.composer_input.update(cx, |inp, cx| inp.set_value("我的草稿", window, cx));
                 v.begin_edit_queued(ids[1], window, cx);
@@ -7540,6 +7722,7 @@ mod tests {
                         reply_to: Some(ReplyQuote {
                             author: "assistant".into(),
                             excerpt: "已检查 Cargo.toml".into(),
+                            message_id: Some("1-a1".into()),
                         }),
                     }),
                     now_ms: 3000,

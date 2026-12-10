@@ -13,7 +13,7 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
-    DriverEvent, InteractionRecord, InteractionReply, MessageAttachment, NoticeLevel,
+    DriverEvent, InteractionRecord, InteractionReply, MessageAttachment, NoticeKind, NoticeLevel,
     PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
     QueuedEditOutcome, ReplyQuote, SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef,
     TurnOutcome, TurnStatus,
@@ -802,7 +802,7 @@ impl AgentSessionManager {
             DriverEvent::TurnCompleted {
                 outcome: TurnOutcome::Failed,
                 error: Some(AgentErrorInfo {
-                    code: "send_failed".into(),
+                    code: mt_app_core::agent_session::SEND_FAILED_CODE.into(),
                     message: format!("发送失败: {err:#}"),
                     auth_required: false,
                 }),
@@ -991,6 +991,68 @@ impl AgentSessionManager {
             Some(sub) => self.send_submission(id, sub),
             None => SubmissionRoute::Dropped,
         }
+    }
+
+    /// 投递失败（连接 / 握手没成，消息没到 CLI）的末回合：从时间线拿掉，返回原消息，供
+    /// 「重试」原样重发、或「编辑」放回输入框。只认最后一个回合、状态为失败且带
+    /// `NoticeKind::SendFailed` 通知；会话正忙时不动（返回 `None`）。
+    pub fn discard_unsent_turn(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+        turn_seq: u64,
+    ) -> Option<ComposerSubmission> {
+        let slot = self.sessions.read().get(id).cloned()?;
+        let (project_id, patch, submission) = {
+            let mut st = slot.state.write();
+            if matches!(
+                st.status,
+                AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+            ) {
+                return None;
+            }
+            let last = st.turns.last()?;
+            let unsent = last.seq == turn_seq
+                && last.status == TurnStatus::Failed
+                && last.items.iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItem::SystemNotice {
+                            notice_kind: NoticeKind::SendFailed,
+                            ..
+                        }
+                    )
+                });
+            if !unsent {
+                return None;
+            }
+            let submission = last.items.iter().find_map(|it| match it {
+                TimelineItem::UserMessage {
+                    text,
+                    attachments,
+                    reply_to,
+                    ..
+                } => Some(ComposerSubmission {
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                    steer: false,
+                    reply_to: reply_to.clone(),
+                }),
+                _ => None,
+            })?;
+            st.turns.pop();
+            st.last_error = None;
+            st.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            slot.bump_revision();
+            let patch = (!slot.ephemeral)
+                .then(|| ThreadWritePatch::truncate_from(&st, turn_seq, true, slot.tab_order));
+            (st.project_id.clone(), patch, submission)
+        };
+        *slot.active_checkpoint.write() = None;
+        if let Some(patch) = patch {
+            self.persist.enqueue(patch, true);
+        }
+        self.emit_structural(id, &project_id, None);
+        Some(submission)
     }
 
     /// 续上上次被中断的任务（供通知条 `Continue` 一键动作调用）。
@@ -1610,6 +1672,8 @@ impl AgentSessionManager {
             st.queue_edit_hold = None;
             st.queue_drain_blocked = false;
             st.rate_limit_banner = None;
+            st.rate_limit_retry = None;
+            st.compacting = false;
             st.last_error = None;
             st.status = AgentRunStatus::Detached;
             st.pending_rewind = Some(pending);
