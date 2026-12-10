@@ -47,7 +47,10 @@ pub fn split_line_col_suffix(s: &str) -> (&str, Option<u32>, Option<u32>) {
 fn parse_fragment(fragment: &str) -> (Option<u32>, Option<u32>) {
     let f = fragment.trim();
     let f = f.split('-').next().unwrap_or(f);
-    let f = f.strip_prefix('L').or_else(|| f.strip_prefix('l')).unwrap_or(f);
+    let f = f
+        .strip_prefix('L')
+        .or_else(|| f.strip_prefix('l'))
+        .unwrap_or(f);
     let (line_part, col_part) = match f.find(['C', 'c', ':']) {
         Some(ix) => (&f[..ix], Some(&f[ix + 1..])),
         None => (f, None),
@@ -102,7 +105,10 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 fn has_scheme(href: &str) -> bool {
     href.split_once(':').is_some_and(|(scheme, _)| {
         scheme.len() > 1
-            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
@@ -198,11 +204,20 @@ mod tests {
 
     #[test]
     fn line_col_suffix() {
-        assert_eq!(split_line_col_suffix("src/a.rs:12:3"), ("src/a.rs", Some(12), Some(3)));
-        assert_eq!(split_line_col_suffix("src/a.rs:12"), ("src/a.rs", Some(12), None));
+        assert_eq!(
+            split_line_col_suffix("src/a.rs:12:3"),
+            ("src/a.rs", Some(12), Some(3))
+        );
+        assert_eq!(
+            split_line_col_suffix("src/a.rs:12"),
+            ("src/a.rs", Some(12), None)
+        );
         assert_eq!(split_line_col_suffix("src/a.rs"), ("src/a.rs", None, None));
         // 盘符那一段不是行号
-        assert_eq!(split_line_col_suffix("D:/x/a.rs:7"), ("D:/x/a.rs", Some(7), None));
+        assert_eq!(
+            split_line_col_suffix("D:/x/a.rs:7"),
+            ("D:/x/a.rs", Some(7), None)
+        );
     }
 
     #[test]
@@ -210,20 +225,44 @@ mod tests {
         let cwd = Path::new("/proj");
         let href = encode_mt_file_link_at("/proj/src/a b.rs", Some(12), Some(3));
         assert_eq!(href, "mt-file:///proj/src/a%20b.rs#12:3");
-        assert_eq!(classify_message_link(&href, cwd), file("/proj/src/a b.rs", Some(12), Some(3)));
+        assert_eq!(
+            classify_message_link(&href, cwd),
+            file("/proj/src/a b.rs", Some(12), Some(3))
+        );
         let plain = encode_mt_file_link_at("/proj/src/a.rs", None, Some(3));
-        assert_eq!(classify_message_link(&plain, cwd), file("/proj/src/a.rs", None, None));
+        assert_eq!(
+            classify_message_link(&plain, cwd),
+            file("/proj/src/a.rs", None, None)
+        );
     }
 
     #[test]
     fn markdown_relative_and_file_targets_resolve_against_cwd() {
         let cwd = Path::new("/proj/sub");
-        assert_eq!(classify_message_link("src/a.rs#L12", cwd), file("/proj/sub/src/a.rs", Some(12), None));
-        assert_eq!(classify_message_link("./src/a.rs#L12-L20", cwd), file("/proj/sub/src/a.rs", Some(12), None));
-        assert_eq!(classify_message_link("../b.md", cwd), file("/proj/b.md", None, None));
-        assert_eq!(classify_message_link("src/a.rs:4:2", cwd), file("/proj/sub/src/a.rs", Some(4), Some(2)));
-        assert_eq!(classify_message_link("file:///tmp/x%20y.txt", cwd), file("/tmp/x y.txt", None, None));
-        assert_eq!(classify_message_link("/abs/c.rs#L3C9", cwd), file("/abs/c.rs", Some(3), Some(9)));
+        assert_eq!(
+            classify_message_link("src/a.rs#L12", cwd),
+            file("/proj/sub/src/a.rs", Some(12), None)
+        );
+        assert_eq!(
+            classify_message_link("./src/a.rs#L12-L20", cwd),
+            file("/proj/sub/src/a.rs", Some(12), None)
+        );
+        assert_eq!(
+            classify_message_link("../b.md", cwd),
+            file("/proj/b.md", None, None)
+        );
+        assert_eq!(
+            classify_message_link("src/a.rs:4:2", cwd),
+            file("/proj/sub/src/a.rs", Some(4), Some(2))
+        );
+        assert_eq!(
+            classify_message_link("file:///tmp/x%20y.txt", cwd),
+            file("/tmp/x y.txt", None, None)
+        );
+        assert_eq!(
+            classify_message_link("/abs/c.rs#L3C9", cwd),
+            file("/abs/c.rs", Some(3), Some(9))
+        );
     }
 
     #[test]
@@ -233,8 +272,14 @@ mod tests {
             classify_message_link("https://example.com/a#b", cwd),
             MessageLinkTarget::Web("https://example.com/a#b".into())
         );
-        assert_eq!(classify_message_link("mailto:a@b.c", cwd), MessageLinkTarget::Ignore);
-        assert_eq!(classify_message_link("#section", cwd), MessageLinkTarget::Ignore);
+        assert_eq!(
+            classify_message_link("mailto:a@b.c", cwd),
+            MessageLinkTarget::Ignore
+        );
+        assert_eq!(
+            classify_message_link("#section", cwd),
+            MessageLinkTarget::Ignore
+        );
         assert_eq!(classify_message_link("", cwd), MessageLinkTarget::Ignore);
     }
 
@@ -242,11 +287,21 @@ mod tests {
     #[test]
     fn windows_drive_paths() {
         let cwd = Path::new("D:\\proj");
-        assert_eq!(classify_message_link("file:///D:/x/a.rs", cwd), file("D:/x/a.rs", None, None));
-        assert_eq!(classify_message_link("C:/y/b.rs:5", cwd), file("C:/y/b.rs", Some(5), None));
+        assert_eq!(
+            classify_message_link("file:///D:/x/a.rs", cwd),
+            file("D:/x/a.rs", None, None)
+        );
+        assert_eq!(
+            classify_message_link("C:/y/b.rs:5", cwd),
+            file("C:/y/b.rs", Some(5), None)
+        );
         assert_eq!(
             classify_message_link("src/a.rs", cwd),
-            MessageLinkTarget::File { path: PathBuf::from("D:\\proj\\src\\a.rs"), line: None, column: None }
+            MessageLinkTarget::File {
+                path: PathBuf::from("D:\\proj\\src\\a.rs"),
+                line: None,
+                column: None
+            }
         );
     }
 }

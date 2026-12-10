@@ -62,7 +62,9 @@ enum SessionJob {
         transcript: PathBuf,
     },
     /// pi 一个会话 = 一份 JSONL（`{pi_agent_dir}/sessions/<绝对编码 cwd>/<ts>_<id>.jsonl`）
-    Pi { path: PathBuf },
+    Pi {
+        path: PathBuf,
+    },
 }
 
 impl SessionJob {
@@ -406,7 +408,11 @@ impl ProviderResolver {
             .and_then(|_| mt_ai::hook_registry::pi_agent_dir())
             .unwrap_or_else(|| home.join(".pi").join("agent"));
         let pi_hosts = load_pi_hosts(&pi_dir.join("models.json"));
-        Self { claude_host, codex_hosts, pi_hosts }
+        Self {
+            claude_host,
+            codex_hosts,
+            pi_hosts,
+        }
     }
 
     fn resolve(&self, s: &turns::ParsedSession) -> String {
@@ -415,7 +421,12 @@ impl ProviderResolver {
             Some(AgentKind::Grok) => return GROK_HOST.to_string(),
             Some(AgentKind::Agy) => return AGY_HOST.to_string(),
             Some(AgentKind::Pi) => {
-                return match s.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                return match s
+                    .provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
                     Some(id) => self
                         .pi_hosts
                         .get(id)
@@ -598,14 +609,23 @@ mod tests {
             turns: Vec::new(),
             tool_uses: Vec::new(),
         };
-        assert_eq!(resolver.resolve(&make(Some("deepseek"))), "relay.example.com:8443");
+        assert_eq!(
+            resolver.resolve(&make(Some("deepseek"))),
+            "relay.example.com:8443"
+        );
         assert_eq!(resolver.resolve(&make(Some("my-proxy"))), "127.0.0.1:9000");
         assert_eq!(
             resolver.resolve(&make(Some("google-ai-ultra"))),
             "generativelanguage.googleapis.com"
         );
-        assert_eq!(resolver.resolve(&make(Some("minimax-cn"))), "api.minimaxi.com");
-        assert_eq!(resolver.resolve(&make(Some("unknown-vendor"))), "unknown-vendor");
+        assert_eq!(
+            resolver.resolve(&make(Some("minimax-cn"))),
+            "api.minimaxi.com"
+        );
+        assert_eq!(
+            resolver.resolve(&make(Some("unknown-vendor"))),
+            "unknown-vendor"
+        );
         assert_eq!(resolver.resolve(&make(None)), "");
         fs::remove_dir_all(&root).ok();
     }

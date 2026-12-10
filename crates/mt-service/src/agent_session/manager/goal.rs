@@ -60,7 +60,11 @@ impl AgentSessionManager {
         rx
     }
 
-    async fn change_codex_goal(self: &Arc<Self>, id: &AgentSessionId, change: GoalChange) -> Result<()> {
+    async fn change_codex_goal(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+        change: GoalChange,
+    ) -> Result<()> {
         self.ensure_connected(id).await?;
         let slot = self
             .sessions

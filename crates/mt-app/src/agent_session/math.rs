@@ -102,7 +102,10 @@ impl gpui::Asset for MathAsset {
     type Output = Result<Arc<MathImage>, MathError>;
 
     #[allow(clippy::manual_async_fn)]
-    fn load(source: Self::Source, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move { render_math_image(&source, &renderer) }
     }
@@ -144,14 +147,21 @@ pub(super) fn render_math_svg(
         display,
     };
     let svg = render_svg(&tree, font, &options).map_err(err)?;
-    let (w, h, d) = (dim_f32(&tree.width), dim_f32(&tree.height), dim_f32(&tree.depth));
+    let (w, h, d) = (
+        dim_f32(&tree.width),
+        dim_f32(&tree.height),
+        dim_f32(&tree.depth),
+    );
     if w <= 0.0 || h + d <= 0.0 {
         return Err(MathError("empty formula".into()));
     }
     Ok((svg, w * font_px, (h + d) * font_px, h * font_px))
 }
 
-fn render_math_image(key: &MathKey, renderer: &gpui::SvgRenderer) -> Result<Arc<MathImage>, MathError> {
+fn render_math_image(
+    key: &MathKey,
+    renderer: &gpui::SvgRenderer,
+) -> Result<Arc<MathImage>, MathError> {
     let (svg, width, height, baseline) =
         render_math_svg(&key.latex, key.display, key.font_px(), key.color)?;
     let image = renderer
@@ -185,7 +195,11 @@ impl MarkdownPlugin for MathInlinePlugin {
         "mt-math-inline"
     }
 
-    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
         let markdown_ast::Node::InlineMath(_) = node else {
             return None;
         };
@@ -207,7 +221,12 @@ impl MarkdownPlugin for MathInlinePlugin {
     ) -> Option<InlineElement> {
         let data = node.data::<MathSource>()?;
         let font_px = f32::from(context.font_size());
-        let key = MathKey::new(&data.latex, data.display, font_px, context.text_style().color);
+        let key = MathKey::new(
+            &data.latex,
+            data.display,
+            font_px,
+            context.text_style().color,
+        );
         let math = match window.use_asset::<MathAsset>(&key, cx)? {
             Ok(math) => math,
             Err(err) => {
@@ -240,7 +259,11 @@ impl MarkdownPlugin for MathBlockPlugin {
         "mt-math-block"
     }
 
-    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
         let markdown_ast::Node::Math(math) = node else {
             return None;
         };
@@ -260,7 +283,10 @@ impl MarkdownPlugin for MathBlockPlugin {
         let key = MathKey::new(&data.latex, true, font_px, style.color);
         match window.use_asset::<MathAsset>(&key, cx) {
             Some(Ok(math)) => div()
-                .id(gpui::SharedString::from(format!("agent-math-block-{:x}", hash_key(&key))))
+                .id(gpui::SharedString::from(format!(
+                    "agent-math-block-{:x}",
+                    hash_key(&key)
+                )))
                 .debug_selector(|| "agent-math-block".into())
                 .w_full()
                 .py(px(4.0))
@@ -301,10 +327,17 @@ mod tests {
 
     #[test]
     fn 公式排成带尺寸与基线的_svg() {
-        let (svg, w, h, baseline) = render_math_svg(r"\frac{1}{2} + x^2", false, 16.0, 0x112233ff).unwrap();
-        assert!(svg.contains("<svg") && svg.contains("<path"), "字形是轮廓路径");
+        let (svg, w, h, baseline) =
+            render_math_svg(r"\frac{1}{2} + x^2", false, 16.0, 0x112233ff).unwrap();
+        assert!(
+            svg.contains("<svg") && svg.contains("<path"),
+            "字形是轮廓路径"
+        );
         assert!(w > 16.0 && h > 16.0, "{w}×{h}");
-        assert!(baseline > 0.0 && baseline < h, "基线在框里：{baseline} / {h}");
+        assert!(
+            baseline > 0.0 && baseline < h,
+            "基线在框里：{baseline} / {h}"
+        );
         assert!(svg.to_ascii_lowercase().contains("#112233"), "字色进 SVG");
         // 展示式比行内大
         let (_, dw, dh, _) = render_math_svg(r"\sum_{i=1}^n i", true, 16.0, 0).unwrap();

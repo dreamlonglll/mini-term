@@ -265,7 +265,10 @@ impl ImageLightbox {
 
     /// 当前这张编码成 PNG(第一帧;gpui 的位图是 BGRA)。
     fn encode_png(&self) -> Result<Vec<u8>, String> {
-        let bytes = self.image.as_bytes(0).ok_or_else(|| "no frame".to_string())?;
+        let bytes = self
+            .image
+            .as_bytes(0)
+            .ok_or_else(|| "no frame".to_string())?;
         let dims = self.image.size(0);
         let (w, h) = (dims.width.0.max(0) as u32, dims.height.0.max(0) as u32);
         let mut rgba = bytes.to_vec();
@@ -305,7 +308,10 @@ impl ImageLightbox {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| actions.name.clone()),
             None => {
-                let stem = actions.name.rsplit_once('.').map_or(actions.name.as_str(), |(s, _)| s);
+                let stem = actions
+                    .name
+                    .rsplit_once('.')
+                    .map_or(actions.name.as_str(), |(s, _)| s);
                 format!("{}.png", if stem.is_empty() { "image" } else { stem })
             }
         };
@@ -1307,7 +1313,10 @@ mod tests {
         assert_eq!(lightbox_key_action("1", &alt), None);
         // 画廊翻页(没开画廊时 `navigate` 什么都不做)
         assert_eq!(lightbox_key_action("left", &plain), Some(LightboxKey::Prev));
-        assert_eq!(lightbox_key_action("right", &plain), Some(LightboxKey::Next));
+        assert_eq!(
+            lightbox_key_action("right", &plain),
+            Some(LightboxKey::Next)
+        );
     }
 
     #[test]

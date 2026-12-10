@@ -923,7 +923,9 @@ fn 最大化裁剪窗矩形插值端点精确且越界钳住() {
 fn gui_agent_session_与终端同级页签挂载分屏重命名与关闭回归(
     cx: &mut gpui::TestAppContext,
 ) {
-    use gpui::{AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div};
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
+    };
     use mt_app_core::agent_session::{AgentDriverKind, PermissionMode};
     use mt_app_core::tree::{DropZone, PaneState};
     use mt_service::agent_session::CreateSessionRequest;
@@ -991,7 +993,13 @@ fn gui_agent_session_与终端同级页签挂载分屏重命名与关闭回归(
     let agent_pane_id = created.id.tracker_id();
     visual_cx.update(|window, cx| {
         store.update(cx, |s, cx| {
-            s.open_agent_pane("p1", created.id.clone(), Some(term_pane_id.clone()), window, cx);
+            s.open_agent_pane(
+                "p1",
+                created.id.clone(),
+                Some(term_pane_id.clone()),
+                window,
+                cx,
+            );
         });
     });
     visual_cx.run_until_parked();
@@ -1009,7 +1017,10 @@ fn gui_agent_session_与终端同级页签挂载分屏重命名与关闭回归(
         let eid = s.agent_view(&created.id).map(|e| e.entity_id());
         (ids, eid)
     });
-    assert_eq!(leaf_pane_ids, vec![term_pane_id.clone(), agent_pane_id.clone()]);
+    assert_eq!(
+        leaf_pane_ids,
+        vec![term_pane_id.clone(), agent_pane_id.clone()]
+    );
     let view_entity_id_before = view_entity_id_before.expect("打开后应物化 AgentSessionView");
 
     // 2. 重命名 tab 同步到 PaneState 与 AgentSessionManager
@@ -1030,7 +1041,14 @@ fn gui_agent_session_与终端同级页签挂载分屏重命名与关闭回归(
     // 3. 把 GUI 会话 tab 拖到右侧分屏：布局变 Split，视图实体零重建
     visual_cx.update(|window, cx| {
         store.update(cx, |s, cx| {
-            s.move_pane("p1", &agent_pane_id, &term_pane_id, DropZone::Right, window, cx);
+            s.move_pane(
+                "p1",
+                &agent_pane_id,
+                &term_pane_id,
+                DropZone::Right,
+                window,
+                cx,
+            );
         });
     });
     visual_cx.run_until_parked();
@@ -1063,7 +1081,10 @@ fn gui_agent_session_与终端同级页签挂载分屏重命名与关闭回归(
     });
     assert_eq!(remaining_panes, vec![term_pane_id]);
     assert!(view_gone, "关闭后应释放 AgentSessionView");
-    assert!(mgr_sessions.is_empty(), "关闭后应同步从 AgentSessionManager 摘除");
+    assert!(
+        mgr_sessions.is_empty(),
+        "关闭后应同步从 AgentSessionManager 摘除"
+    );
 
     let _ = std::fs::remove_dir_all(&root_dir);
 }

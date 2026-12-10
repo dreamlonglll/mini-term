@@ -81,7 +81,8 @@ impl ChatTypeScale {
         let code = code_font_size.clamp(CHAT_CODE_FONT_SIZE_MIN, CHAT_CODE_FONT_SIZE_MAX) as f32;
         let line_height_px = (body * 20.0 / CHAT_FONT_SIZE_DEFAULT as f32).round();
         let line_height = normalize_chat_line_height(line_height);
-        let prose_line_height_px = if (line_height - CHAT_LINE_HEIGHT_DEFAULT).abs() < f32::EPSILON {
+        let prose_line_height_px = if (line_height - CHAT_LINE_HEIGHT_DEFAULT).abs() < f32::EPSILON
+        {
             line_height_px
         } else {
             (body * line_height).round()
@@ -182,7 +183,11 @@ pub fn rail_fits(panel_width_px: f32) -> bool {
 
 /// 时间线外层左右内边距（px）：rail 显示时 9 单位（36px），否则视口 ≥640px 时 4 单位、
 /// 窄视口 3 单位（`px-9` / `px-3 sm:px-4`）。不含内容列自己的 5px。
-pub fn transcript_inset_x_px(scale: ChatTypeScale, viewport_width_px: f32, rail_visible: bool) -> f32 {
+pub fn transcript_inset_x_px(
+    scale: ChatTypeScale,
+    viewport_width_px: f32,
+    rail_visible: bool,
+) -> f32 {
     if rail_visible {
         scale.space(9.0)
     } else if viewport_width_px >= WIDE_VIEWPORT_PX {
@@ -486,12 +491,8 @@ pub fn root_key_route(key: RootKey<'_>, is_mac: bool, transcript_focused: bool) 
         && !key.alt
         && key.key.eq_ignore_ascii_case("v")
         && (if is_mac { !key.control } else { !key.platform });
-    let shift_insert = !is_mac
-        && key.shift
-        && !key.control
-        && !key.platform
-        && !key.alt
-        && key.key == "insert";
+    let shift_insert =
+        !is_mac && key.shift && !key.control && !key.platform && !key.alt && key.key == "insert";
     if paste_chord || shift_insert {
         return RootKeyRoute::FocusForPaste;
     }
@@ -633,12 +634,18 @@ mod tests {
     #[test]
     fn dock_回退档按顺序跳过不适用档() {
         let none = DockFitApplies::default();
-        assert_eq!(next_dock_fit_level(DockFitLevel::Fits, none), DockFitLevel::Transcript);
+        assert_eq!(
+            next_dock_fit_level(DockFitLevel::Fits, none),
+            DockFitLevel::Transcript
+        );
         let queue_only = DockFitApplies {
             queue: true,
             ..Default::default()
         };
-        assert_eq!(next_dock_fit_level(DockFitLevel::Fits, queue_only), DockFitLevel::Queue);
+        assert_eq!(
+            next_dock_fit_level(DockFitLevel::Fits, queue_only),
+            DockFitLevel::Queue
+        );
         assert_eq!(
             next_dock_fit_level(DockFitLevel::Queue, queue_only),
             DockFitLevel::Transcript
@@ -648,9 +655,18 @@ mod tests {
             card: true,
             ..Default::default()
         };
-        assert_eq!(next_dock_fit_level(DockFitLevel::Queue, card), DockFitLevel::Card);
-        assert_eq!(next_dock_fit_level(DockFitLevel::Transcript, card), DockFitLevel::Dock);
-        assert_eq!(next_dock_fit_level(DockFitLevel::Dock, card), DockFitLevel::Dock);
+        assert_eq!(
+            next_dock_fit_level(DockFitLevel::Queue, card),
+            DockFitLevel::Card
+        );
+        assert_eq!(
+            next_dock_fit_level(DockFitLevel::Transcript, card),
+            DockFitLevel::Dock
+        );
+        assert_eq!(
+            next_dock_fit_level(DockFitLevel::Dock, card),
+            DockFitLevel::Dock
+        );
         assert!(DockFitLevel::Card.folds_queue() && DockFitLevel::Card.card_scrolls());
         assert!(!DockFitLevel::Card.drops_transcript_floor());
         assert!(DockFitLevel::Dock.dock_scrolls());
@@ -710,18 +726,62 @@ mod tests {
     /// 钉住部件被裁也算放不下，继续升档直到 dock 整体滚动。
     #[test]
     fn 交互卡页脚被裁也算放不下_继续升档() {
-        let dock = DockSpan { top: 100.0, bottom: 300.0 };
-        let card = DockSpan { top: 120.0, bottom: 290.0 };
+        let dock = DockSpan {
+            top: 100.0,
+            bottom: 300.0,
+        };
+        let card = DockSpan {
+            top: 120.0,
+            bottom: 290.0,
+        };
         // 标题行到页脚整段在卡里、在 dock 里
-        assert!(!dock_pinned_clipped(dock, card, DockSpan { top: 130.0, bottom: 285.0 }));
+        assert!(!dock_pinned_clipped(
+            dock,
+            card,
+            DockSpan {
+                top: 130.0,
+                bottom: 285.0
+            }
+        ));
         // 页脚溢出卡体（被 overflow_hidden 裁掉）
-        assert!(dock_pinned_clipped(dock, card, DockSpan { top: 130.0, bottom: 330.0 }));
+        assert!(dock_pinned_clipped(
+            dock,
+            card,
+            DockSpan {
+                top: 130.0,
+                bottom: 330.0
+            }
+        ));
         // 标题行被顶出 dock 顶边
-        let tall_card = DockSpan { top: 60.0, bottom: 290.0 };
-        assert!(dock_pinned_clipped(dock, tall_card, DockSpan { top: 70.0, bottom: 280.0 }));
+        let tall_card = DockSpan {
+            top: 60.0,
+            bottom: 290.0,
+        };
+        assert!(dock_pinned_clipped(
+            dock,
+            tall_card,
+            DockSpan {
+                top: 70.0,
+                bottom: 280.0
+            }
+        ));
         // 没有卡片 / 没量到钉住部件：不判
-        assert!(!dock_pinned_clipped(dock, DockSpan::default(), DockSpan { top: 0.0, bottom: 999.0 }));
-        assert!(!dock_pinned_clipped(dock, card, DockSpan { top: f32::INFINITY, bottom: f32::NEG_INFINITY }));
+        assert!(!dock_pinned_clipped(
+            dock,
+            DockSpan::default(),
+            DockSpan {
+                top: 0.0,
+                bottom: 999.0
+            }
+        ));
+        assert!(!dock_pinned_clipped(
+            dock,
+            card,
+            DockSpan {
+                top: f32::INFINITY,
+                bottom: f32::NEG_INFINITY
+            }
+        ));
 
         let applies = DockFitApplies {
             card: true,
@@ -743,7 +803,14 @@ mod tests {
         // 钉住部件都露出来了 → 停在当前档
         let mut fit = DockFitState::default();
         assert!(fit.observe(clipped, applies, 1));
-        assert!(!fit.observe(DockFitMeasure { pinned_clipped: false, ..clipped }, applies, 1));
+        assert!(!fit.observe(
+            DockFitMeasure {
+                pinned_clipped: false,
+                ..clipped
+            },
+            applies,
+            1
+        ));
         assert_eq!(fit.level(), DockFitLevel::Card);
     }
 
@@ -761,17 +828,38 @@ mod tests {
 
     #[test]
     fn 键盘滚动键位() {
-        assert_eq!(reader_scroll_for_key("pagedown", false, false, 400.0), Some(ReaderScroll::By(350.0)));
-        assert_eq!(reader_scroll_for_key("pageup", false, false, 400.0), Some(ReaderScroll::By(-350.0)));
-        assert_eq!(reader_scroll_for_key("home", false, false, 400.0), Some(ReaderScroll::ToTop));
-        assert_eq!(reader_scroll_for_key("end", false, false, 400.0), Some(ReaderScroll::ToEnd));
-        assert_eq!(reader_scroll_for_key("up", false, false, 400.0), Some(ReaderScroll::By(-40.0)));
-        assert_eq!(reader_scroll_for_key("space", true, false, 400.0), Some(ReaderScroll::By(-350.0)));
+        assert_eq!(
+            reader_scroll_for_key("pagedown", false, false, 400.0),
+            Some(ReaderScroll::By(350.0))
+        );
+        assert_eq!(
+            reader_scroll_for_key("pageup", false, false, 400.0),
+            Some(ReaderScroll::By(-350.0))
+        );
+        assert_eq!(
+            reader_scroll_for_key("home", false, false, 400.0),
+            Some(ReaderScroll::ToTop)
+        );
+        assert_eq!(
+            reader_scroll_for_key("end", false, false, 400.0),
+            Some(ReaderScroll::ToEnd)
+        );
+        assert_eq!(
+            reader_scroll_for_key("up", false, false, 400.0),
+            Some(ReaderScroll::By(-40.0))
+        );
+        assert_eq!(
+            reader_scroll_for_key("space", true, false, 400.0),
+            Some(ReaderScroll::By(-350.0))
+        );
         assert_eq!(reader_scroll_for_key("end", true, false, 400.0), None);
         assert_eq!(reader_scroll_for_key("home", false, true, 400.0), None);
         assert_eq!(reader_scroll_for_key("a", false, false, 400.0), None);
         // 极矮视口一页至少一行
-        assert_eq!(reader_scroll_for_key("pagedown", false, false, 10.0), Some(ReaderScroll::By(40.0)));
+        assert_eq!(
+            reader_scroll_for_key("pagedown", false, false, 10.0),
+            Some(ReaderScroll::By(40.0))
+        );
     }
 
     #[test]
@@ -781,48 +869,125 @@ mod tests {
             key_char,
             ..Default::default()
         };
-        assert_eq!(root_key_route(k("a", Some("a")), false, false), RootKeyRoute::Insert("a".into()));
         assert_eq!(
-            root_key_route(RootKey { shift: true, ..k("a", Some("A")) }, false, false),
+            root_key_route(k("a", Some("a")), false, false),
+            RootKeyRoute::Insert("a".into())
+        );
+        assert_eq!(
+            root_key_route(
+                RootKey {
+                    shift: true,
+                    ..k("a", Some("A"))
+                },
+                false,
+                false
+            ),
             RootKeyRoute::Insert("A".into())
         );
-        assert_eq!(root_key_route(k("space", Some(" ")), false, false), RootKeyRoute::Insert(" ".into()));
+        assert_eq!(
+            root_key_route(k("space", Some(" ")), false, false),
+            RootKeyRoute::Insert(" ".into())
+        );
         // 时间线获焦时空格归它翻页
-        assert_eq!(root_key_route(k("space", Some(" ")), false, true), RootKeyRoute::None);
+        assert_eq!(
+            root_key_route(k("space", Some(" ")), false, true),
+            RootKeyRoute::None
+        );
         // 选中文字后的 Ctrl+C 不抢
         assert_eq!(
-            root_key_route(RootKey { control: true, ..k("c", Some("c")) }, false, false),
+            root_key_route(
+                RootKey {
+                    control: true,
+                    ..k("c", Some("c"))
+                },
+                false,
+                false
+            ),
             RootKeyRoute::None
         );
         // Alt+键在非 mac 是快捷键；mac 上 Option 输入字符
         assert_eq!(
-            root_key_route(RootKey { alt: true, ..k("x", Some("x")) }, false, false),
+            root_key_route(
+                RootKey {
+                    alt: true,
+                    ..k("x", Some("x"))
+                },
+                false,
+                false
+            ),
             RootKeyRoute::None
         );
         assert_eq!(
-            root_key_route(RootKey { alt: true, ..k("x", Some("≈")) }, true, false),
+            root_key_route(
+                RootKey {
+                    alt: true,
+                    ..k("x", Some("≈"))
+                },
+                true,
+                false
+            ),
             RootKeyRoute::Insert("≈".into())
         );
-        assert_eq!(root_key_route(k("backspace", None), false, false), RootKeyRoute::FocusComposer);
         assert_eq!(
-            root_key_route(RootKey { control: true, ..k("backspace", None) }, false, false),
+            root_key_route(k("backspace", None), false, false),
+            RootKeyRoute::FocusComposer
+        );
+        assert_eq!(
+            root_key_route(
+                RootKey {
+                    control: true,
+                    ..k("backspace", None)
+                },
+                false,
+                false
+            ),
             RootKeyRoute::None
         );
         assert_eq!(
-            root_key_route(RootKey { control: true, ..k("v", Some("v")) }, false, false),
+            root_key_route(
+                RootKey {
+                    control: true,
+                    ..k("v", Some("v"))
+                },
+                false,
+                false
+            ),
             RootKeyRoute::FocusForPaste
         );
         assert_eq!(
-            root_key_route(RootKey { shift: true, ..k("insert", None) }, false, false),
+            root_key_route(
+                RootKey {
+                    shift: true,
+                    ..k("insert", None)
+                },
+                false,
+                false
+            ),
             RootKeyRoute::FocusForPaste
         );
         assert_eq!(
-            root_key_route(RootKey { platform: true, ..k("v", Some("v")) }, true, false),
+            root_key_route(
+                RootKey {
+                    platform: true,
+                    ..k("v", Some("v"))
+                },
+                true,
+                false
+            ),
             RootKeyRoute::FocusForPaste
         );
         // 功能键 / 方向键不转
-        assert_eq!(root_key_route(k("f5", None), false, false), RootKeyRoute::None);
-        assert_eq!(root_key_route(k("enter", None), false, false), RootKeyRoute::None);
-        assert_eq!(root_key_route(k("escape", None), false, false), RootKeyRoute::None);
+        assert_eq!(
+            root_key_route(k("f5", None), false, false),
+            RootKeyRoute::None
+        );
+        assert_eq!(
+            root_key_route(k("enter", None), false, false),
+            RootKeyRoute::None
+        );
+        assert_eq!(
+            root_key_route(k("escape", None), false, false),
+            RootKeyRoute::None
+        );
     }
 }

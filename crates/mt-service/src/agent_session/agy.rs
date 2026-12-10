@@ -146,10 +146,7 @@ struct AgyAcpProcess {
 }
 
 impl AgyAcpProcess {
-    async fn spawn_and_initialize(
-        binary_override: Option<&Path>,
-        cwd: &Path,
-    ) -> Result<Arc<Self>> {
+    async fn spawn_and_initialize(binary_override: Option<&Path>, cwd: &Path) -> Result<Arc<Self>> {
         let args = vec!["acp".to_string()];
         let transport = spawn_stdio_process("agy", &args, cwd, binary_override, &[])?;
 
@@ -404,10 +401,9 @@ impl AgyAcpProcess {
                 && let Some((session_id, options, interaction)) =
                     parse_acp_permission_request(&req_id_str, &params)
             {
-                self.pending_permissions.lock().insert(
-                    req_id_str,
-                    PendingAcpPermission { raw_id, options },
-                );
+                self.pending_permissions
+                    .lock()
+                    .insert(req_id_str, PendingAcpPermission { raw_id, options });
                 self.emit_to(&session_id, DriverEvent::InteractionRequested(interaction));
                 return;
             }
@@ -514,7 +510,11 @@ impl AgyAcpPool {
         let cwd_str = cwd.to_string_lossy().into_owned();
 
         let res = if let Some(existing_id) = resume_session_id.filter(|s| !s.is_empty()) {
-            let method = if fork { "session/fork" } else { "session/resume" };
+            let method = if fork {
+                "session/fork"
+            } else {
+                "session/resume"
+            };
             match proc_arc
                 .request(
                     method,
@@ -1753,7 +1753,13 @@ mod tests {
         // 思考段到下一个正文块开始时收尾，带上推理时长（12-10 E2E：标题一直是「思考过程」）
         assert!(matches!(
             e2.as_slice(),
-            [DriverEvent::ThinkingFinished { duration_ms: Some(_), .. }, DriverEvent::TextDelta { .. }]
+            [
+                DriverEvent::ThinkingFinished {
+                    duration_ms: Some(_),
+                    ..
+                },
+                DriverEvent::TextDelta { .. }
+            ]
         ));
 
         let e3 = parse_acp_session_update(

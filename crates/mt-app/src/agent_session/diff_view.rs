@@ -22,8 +22,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Entity, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    AnyElement, App, AppContext as _, ClipboardItem, Entity, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::diff::{
@@ -58,7 +58,12 @@ pub(super) struct DiffStateCache {
 
 impl DiffStateCache {
     /// 确保指定 key 对应的 unified patch 已经缓存好 `DiffState`（解析失败时静默返回 `None`）。
-    pub fn ensure(&mut self, key: &str, patch: &str, cx: &mut App) -> Option<(Entity<DiffState>, usize)> {
+    pub fn ensure(
+        &mut self,
+        key: &str,
+        patch: &str,
+        cx: &mut App,
+    ) -> Option<(Entity<DiffState>, usize)> {
         if patch.trim().is_empty() {
             return None;
         }
@@ -74,7 +79,8 @@ impl DiffStateCache {
         }
         let line_count = diff_body_row_count(patch).max(1);
         let state = cx.new(|cx| DiffState::new(files, cx));
-        self.entries.insert(key.to_string(), (hash, state.clone(), line_count));
+        self.entries
+            .insert(key.to_string(), (hash, state.clone(), line_count));
         Some((state, line_count))
     }
 
@@ -768,9 +774,17 @@ fn render_diff_body(
             } else if line.starts_with('-') {
                 (ui::diff_del_bg(), ui::diff_del_text(), line.to_string())
             } else if line.starts_with("@@") {
-                (gpui::transparent_black(), tokens.text_subtle, "⋯".to_string())
+                (
+                    gpui::transparent_black(),
+                    tokens.text_subtle,
+                    "⋯".to_string(),
+                )
             } else {
-                (gpui::transparent_black(), tokens.text_body, line.to_string())
+                (
+                    gpui::transparent_black(),
+                    tokens.text_body,
+                    line.to_string(),
+                )
             };
             ui::mono(div())
                 .w_full()

@@ -21,14 +21,13 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, BackgroundTask, BackgroundTaskKind,
     BackgroundTaskState, ClaudeGoalReport, CompactionSizes, ComposerSubmission, DiffChangeKind,
-    DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
-    InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction,
-    NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus,
-    SkillOption, SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome,
-    WebSearchResult, build_unified_file_patch, compaction_details_json, format_effort_label,
+    DriverEvent, EffortOption, InlineFileDiff, InteractionReply, InteractiveQuestion,
+    InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction, NoticeKind,
+    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
+    SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome, WebSearchResult,
+    build_unified_file_patch, compaction_details_json, format_effort_label,
     parse_claude_goal_report, parse_claude_prompt_suggestion, plan_claude_skill_dispatch,
-    retry_fallback_message,
-    retry_is_server_busy,
+    retry_fallback_message, retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -150,7 +149,11 @@ impl ClaudeSessionProcess {
             "stdio".to_string(),
             "--forward-subagent-text".to_string(),
         ]);
-        args.extend(claude_resume_args(resume_session_id, fork_session, resume_at));
+        args.extend(claude_resume_args(
+            resume_session_id,
+            fork_session,
+            resume_at,
+        ));
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             args.push("--model".to_string());
             args.push(m.to_string());
@@ -435,9 +438,7 @@ impl ClaudeSessionProcess {
 
     pub async fn interrupt(&self) -> Result<()> {
         self.interrupt_requested.store(true, Ordering::SeqCst);
-        let _ = self
-            .send_control(json!({ "subtype": "interrupt" }))
-            .await?;
+        let _ = self.send_control(json!({ "subtype": "interrupt" })).await?;
         Ok(())
     }
 
@@ -572,10 +573,8 @@ impl ClaudeSessionProcess {
                                 .unwrap_or("control_request error");
                             let _ = waiter.send(Err(anyhow!("{err_msg}")));
                         } else {
-                            let _ = waiter.send(Ok(resp
-                                .get("response")
-                                .cloned()
-                                .unwrap_or(Value::Null)));
+                            let _ = waiter
+                                .send(Ok(resp.get("response").cloned().unwrap_or(Value::Null)));
                         }
                     }
                 }
@@ -689,7 +688,10 @@ impl ClaudeSessionProcess {
                         });
                     }
                     "retry" | "rate_limit" | "api_retry" => {
-                        let _ = tx.send(claude_retry_event(&msg, chrono::Utc::now().timestamp_millis()));
+                        let _ = tx.send(claude_retry_event(
+                            &msg,
+                            chrono::Utc::now().timestamp_millis(),
+                        ));
                     }
                     other => {
                         // D6：核查非 result 的 system 分支，避免丢弃告警/错误提示
@@ -716,7 +718,8 @@ impl ClaudeSessionProcess {
                                 kind,
                                 text: text.to_string(),
                                 details: serde_json::to_string_pretty(&msg).ok(),
-                                action: (level == NoticeLevel::Error).then_some(NoticeAction::Retry),
+                                action: (level == NoticeLevel::Error)
+                                    .then_some(NoticeAction::Retry),
                             });
                         }
                     }
@@ -731,7 +734,11 @@ impl ClaudeSessionProcess {
             "error" => {
                 let err_text = msg
                     .get("error")
-                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .and_then(|e| {
+                        e.get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| e.as_str())
+                    })
                     .or_else(|| msg.get("message").and_then(Value::as_str))
                     .unwrap_or("Claude Code error")
                     .to_string();
@@ -782,7 +789,10 @@ impl ClaudeSessionProcess {
                     return;
                 }
                 if parent_id.is_none()
-                    && let Some(uuid) = msg.get("uuid").and_then(Value::as_str).filter(|u| !u.is_empty())
+                    && let Some(uuid) = msg
+                        .get("uuid")
+                        .and_then(Value::as_str)
+                        .filter(|u| !u.is_empty())
                 {
                     stream_state.last_main_assistant_uuid = Some(uuid.to_string());
                 }
@@ -802,9 +812,7 @@ impl ClaudeSessionProcess {
                 {
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-                    let cache_read = usage
-                        .get("cache_read_input_tokens")
-                        .and_then(Value::as_u64);
+                    let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
                     let cache_create = usage
                         .get("cache_creation_input_tokens")
                         .and_then(Value::as_u64);
@@ -845,7 +853,9 @@ impl ClaudeSessionProcess {
                         // 顶层 `tool_use_result` 是整条消息一份：只有一个 tool_result 时才能确定归属
                         let result_count = blocks
                             .iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                            .filter(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            })
                             .count();
                         let tool_use_result =
                             msg.get("tool_use_result").filter(|_| result_count == 1);
@@ -877,7 +887,10 @@ impl ClaudeSessionProcess {
             }
             "result" => {
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                let is_err = msg.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                let is_err = msg
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let result_text = msg
                     .get("result")
                     .and_then(Value::as_str)
@@ -934,8 +947,10 @@ impl ClaudeSessionProcess {
                 if model_context_window.is_some() {
                     stream_state.autocompact.model_window = model_context_window;
                 }
-                let context_window_tokens =
-                    stream_state.autocompact.effective().or(model_context_window);
+                let context_window_tokens = stream_state
+                    .autocompact
+                    .effective()
+                    .or(model_context_window);
 
                 if let Some(usage) = msg.get("usage") {
                     // `result.usage` 是整个回合所有 API 调用的累计（实测：多轮工具调用后缓存读取
@@ -943,9 +958,8 @@ impl ClaudeSessionProcess {
                     // 最后一次调用的 usage 为准
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-                    let cache_read_tokens = usage
-                        .get("cache_read_input_tokens")
-                        .and_then(Value::as_u64);
+                    let cache_read_tokens =
+                        usage.get("cache_read_input_tokens").and_then(Value::as_u64);
                     let _ = tx.send(DriverEvent::UsageUpdated {
                         input_tokens,
                         output_tokens,
@@ -1019,7 +1033,8 @@ fn claude_stop_hook_feedback(msg: &Value) -> Option<String> {
         }
         _ => return None,
     };
-    text.starts_with("Stop hook feedback:").then(|| text.to_string())
+    text.starts_with("Stop hook feedback:")
+        .then(|| text.to_string())
 }
 
 /// 一条挂起的 `can_use_tool`：回包要用到的原始请求部分。
@@ -1348,7 +1363,10 @@ impl ClaudeStreamParser {
         now_ms: i64,
     ) -> Vec<DriverEvent> {
         let mut out = Vec::new();
-        let is_err = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        let is_err = block
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let text = extract_tool_result_text(block.get("content"));
         let duration_ms = self.finish_tool_duration(tool_use_id, now_ms);
         let tool_name = self.tool_info.get(tool_use_id).map(|i| i.name.clone());
@@ -2271,7 +2289,15 @@ fn build_claude_interaction(
 }
 
 fn summarize_claude_tool(name: &str, input: &Value) -> String {
-    for key in ["file_path", "command", "pattern", "path", "query", "url", "description"] {
+    for key in [
+        "file_path",
+        "command",
+        "pattern",
+        "path",
+        "query",
+        "url",
+        "description",
+    ] {
         if let Some(s) = input.get(key).and_then(Value::as_str) {
             let first = s.lines().next().unwrap_or(s).trim();
             if !first.is_empty() {
@@ -2317,7 +2343,9 @@ fn claude_plan_status(raw: Option<&str>) -> PlanStepStatus {
 /// 任务号：CLI 给的是字符串（`"1"`），模型偶尔写成数字。
 fn claude_task_id(v: Option<&Value>) -> Option<String> {
     match v? {
-        Value::String(s) => Some(s.trim().trim_start_matches('#').to_string()).filter(|s| !s.is_empty()),
+        Value::String(s) => {
+            Some(s.trim().trim_start_matches('#').to_string()).filter(|s| !s.is_empty())
+        }
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
@@ -2491,7 +2519,12 @@ fn extract_claude_exit_code(block: &Value, text: &str, is_err: bool) -> Option<i
     // Claude Bash tool_result 常以 "Exit code 127\n..." 或 "... exit code: 1" 形式回传
     for line in text.lines().take(6) {
         let lower = line.trim().to_ascii_lowercase();
-        for prefix in ["exit code ", "exit code: ", "exit status ", "exited with code "] {
+        for prefix in [
+            "exit code ",
+            "exit code: ",
+            "exit status ",
+            "exited with code ",
+        ] {
             if let Some(rest) = lower.strip_prefix(prefix) {
                 let digits: String = rest
                     .chars()
@@ -2510,16 +2543,16 @@ fn extract_claude_tool_diff(name: &str, input: &Value) -> Option<InlineFileDiff>
     let path = input.get("file_path").and_then(Value::as_str)?.to_string();
     match name {
         "Edit" => {
-            let old = input.get("old_string").and_then(Value::as_str).unwrap_or("");
-            let new = input.get("new_string").and_then(Value::as_str).unwrap_or("");
-            let (patch, added, removed, truncated) = build_unified_file_patch(
-                &path,
-                None,
-                DiffChangeKind::Modified,
-                old,
-                new,
-                160,
-            );
+            let old = input
+                .get("old_string")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let new = input
+                .get("new_string")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (patch, added, removed, truncated) =
+                build_unified_file_patch(&path, None, DiffChangeKind::Modified, old, new, 160);
             Some(InlineFileDiff {
                 file_path: path,
                 old_path: None,
@@ -2532,14 +2565,8 @@ fn extract_claude_tool_diff(name: &str, input: &Value) -> Option<InlineFileDiff>
         }
         "Write" => {
             let content = input.get("content").and_then(Value::as_str).unwrap_or("");
-            let (patch, added, removed, truncated) = build_unified_file_patch(
-                &path,
-                None,
-                DiffChangeKind::Added,
-                "",
-                content,
-                160,
-            );
+            let (patch, added, removed, truncated) =
+                build_unified_file_patch(&path, None, DiffChangeKind::Added, "", content, 160);
             Some(InlineFileDiff {
                 file_path: path,
                 old_path: None,
@@ -2674,8 +2701,18 @@ fn push_web_result(out: &mut Vec<WebSearchResult>, hit: WebSearchResult) {
 /// `tool_use_result.results[]`：对象项的 `content[]` 是 `{title, url}`，字符串项是模型写的摘要。
 fn web_results_from_tool_use_result(r: &Value) -> Vec<WebSearchResult> {
     let mut out = Vec::new();
-    for item in r.get("results").and_then(Value::as_array).into_iter().flatten() {
-        for hit in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+    for item in r
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for hit in item
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             if let Some(hit) = web_result_from_value(hit) {
                 push_web_result(&mut out, hit);
             }
@@ -2736,9 +2773,15 @@ fn claude_task_frame_meta(msg: &Value) -> Option<(String, ToolCallMeta)> {
         role: non_blank_str(msg.get("subagent_type"))
             .or_else(|| non_blank_str(msg.get("agent_type"))),
         model: None,
-        total_tokens: usage.and_then(|u| u.get("total_tokens")).and_then(Value::as_u64),
-        total_duration_ms: usage.and_then(|u| u.get("duration_ms")).and_then(Value::as_u64),
-        tool_use_count: usage.and_then(|u| u.get("tool_uses")).and_then(Value::as_u64),
+        total_tokens: usage
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(Value::as_u64),
+        total_duration_ms: usage
+            .and_then(|u| u.get("duration_ms"))
+            .and_then(Value::as_u64),
+        tool_use_count: usage
+            .and_then(|u| u.get("tool_uses"))
+            .and_then(Value::as_u64),
         // 只有 task_started 带 `is_backgrounded`
         background: msg.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
         // 停掉子代理（`stop_task`）要用
@@ -2766,7 +2809,10 @@ mod tests {
             claude_initialize_request(true),
             json!({ "subtype": "initialize", "promptSuggestions": true })
         );
-        assert_eq!(claude_initialize_request(false), json!({ "subtype": "initialize" }));
+        assert_eq!(
+            claude_initialize_request(false),
+            json!({ "subtype": "initialize" })
+        );
     }
 
     /// R5#7：`/goal` 的合成回复认成目标报告；模型的正常回复、子代理的、别的合成消息都不算。
@@ -2836,7 +2882,11 @@ mod tests {
             PermissionMode::Auto,
         ] {
             let args = claude_permission_args(mode);
-            assert_eq!(args, ["--permission-mode", mode.as_claude_cli_arg()], "{mode:?}");
+            assert_eq!(
+                args,
+                ["--permission-mode", mode.as_claude_cli_arg()],
+                "{mode:?}"
+            );
             assert!(
                 args.iter().all(|a| !a.contains("dangerously")),
                 "{mode:?} 不开跳过权限的口子：{args:?}"
@@ -2862,7 +2912,11 @@ mod tests {
             claude_permission_ladder(PermissionMode::FullAccess, true),
             [PermissionMode::FullAccess]
         );
-        for mode in [PermissionMode::Manual, PermissionMode::Auto, PermissionMode::Plan] {
+        for mode in [
+            PermissionMode::Manual,
+            PermissionMode::Auto,
+            PermissionMode::Plan,
+        ] {
             assert_eq!(claude_permission_ladder(mode, false), [mode]);
             assert_eq!(claude_permission_ladder(mode, true), [mode]);
         }
@@ -2878,7 +2932,10 @@ mod tests {
         let rules = session_scoped_permissions("Bash", &suggestions).unwrap();
         let rules = rules.as_array().unwrap();
         assert_eq!(rules.len(), 2);
-        assert!(rules.iter().all(|r| r["destination"] == "session"), "绝不写 settings 文件");
+        assert!(
+            rules.iter().all(|r| r["destination"] == "session"),
+            "绝不写 settings 文件"
+        );
         assert_eq!(rules[0]["rules"][0]["ruleContent"], "ls:*", "其余字段原样");
         assert_eq!(rules[1]["mode"], "acceptEdits");
         assert!(session_scoped_permissions("ExitPlanMode", &suggestions).is_none());
@@ -2941,16 +2998,27 @@ mod tests {
         assert!(rate_limit_notice(&json!({ "type": "rate_limit_event" })).is_none());
 
         match rate_limit_notice(&event("allowed_warning", 0.92)) {
-            Some(DriverEvent::StructuredNotice { level, kind, text, action, .. }) => {
+            Some(DriverEvent::StructuredNotice {
+                level,
+                kind,
+                text,
+                action,
+                ..
+            }) => {
                 assert_eq!(level, NoticeLevel::Warning);
                 assert_eq!(kind, NoticeKind::Generic);
-                assert!(text.starts_with("Approaching 5-hour limit (92% used) · resets "), "{text}");
+                assert!(
+                    text.starts_with("Approaching 5-hour limit (92% used) · resets "),
+                    "{text}"
+                );
                 assert!(action.is_none());
             }
             other => panic!("expected warning notice, got {other:?}"),
         }
         match rate_limit_notice(&event("rejected", 1.0)) {
-            Some(DriverEvent::StructuredNotice { kind, text, action, .. }) => {
+            Some(DriverEvent::StructuredNotice {
+                kind, text, action, ..
+            }) => {
                 // 额度用尽：不是登录问题，也不是立刻重试，额度重置后继续
                 assert_eq!(kind, NoticeKind::QuotaExceeded);
                 assert!(text.starts_with("5-hour limit reached · resets "), "{text}");
@@ -3042,8 +3110,14 @@ mod tests {
             claude_deny_message("Bash", Some("  用 cargo check 就行 ")),
             "The user denied this action and said:\n用 cargo check 就行"
         );
-        assert_eq!(claude_deny_message("Bash", Some("   ")), "User denied this action.");
-        assert_eq!(claude_deny_message("Write", None), "User denied this action.");
+        assert_eq!(
+            claude_deny_message("Bash", Some("   ")),
+            "User denied this action."
+        );
+        assert_eq!(
+            claude_deny_message("Write", None),
+            "User denied this action."
+        );
         assert_eq!(
             claude_deny_message("ExitPlanMode", Some("先补测试")),
             "The user asked you to keep planning and said:\n先补测试"
@@ -3053,10 +3127,19 @@ mod tests {
 
     #[test]
     fn stopped_tool_results_count_as_interrupted_not_failed() {
-        assert_eq!(claude_tool_result_status(false, false), ToolStatus::Completed);
-        assert_eq!(claude_tool_result_status(false, true), ToolStatus::Completed);
+        assert_eq!(
+            claude_tool_result_status(false, false),
+            ToolStatus::Completed
+        );
+        assert_eq!(
+            claude_tool_result_status(false, true),
+            ToolStatus::Completed
+        );
         assert_eq!(claude_tool_result_status(true, false), ToolStatus::Failed);
-        assert_eq!(claude_tool_result_status(true, true), ToolStatus::Interrupted);
+        assert_eq!(
+            claude_tool_result_status(true, true),
+            ToolStatus::Interrupted
+        );
     }
 
     #[test]
@@ -3082,16 +3165,28 @@ mod tests {
     #[test]
     fn resume_args_truncating_resume_always_forks() {
         assert!(claude_resume_args(None, true, Some("u-1")).is_empty());
-        assert_eq!(claude_resume_args(Some("s-1"), false, None), ["--resume", "s-1"]);
+        assert_eq!(
+            claude_resume_args(Some("s-1"), false, None),
+            ["--resume", "s-1"]
+        );
         assert_eq!(
             claude_resume_args(Some("s-1"), true, None),
             ["--resume", "s-1", "--fork-session"]
         );
         assert_eq!(
             claude_resume_args(Some("s-1"), false, Some("u-9")),
-            ["--resume", "s-1", "--fork-session", "--resume-session-at", "u-9"]
+            [
+                "--resume",
+                "s-1",
+                "--fork-session",
+                "--resume-session-at",
+                "u-9"
+            ]
         );
-        assert_eq!(claude_resume_args(Some("s-1"), false, Some("")), ["--resume", "s-1"]);
+        assert_eq!(
+            claude_resume_args(Some("s-1"), false, Some("")),
+            ["--resume", "s-1"]
+        );
     }
 
     #[test]
@@ -3182,7 +3277,11 @@ mod tests {
         assert_eq!(finished(&stop), Some(Some(3_500)), "块开头到块结束");
         p.clock_ms = Some(4_700);
         let fin = p.on_assistant_blocks(&[json!({ "type": "thinking", "thinking": "hmm" })], None);
-        assert_eq!(finished(&fin), Some(Some(3_500)), "整块帧沿用块结束时量的值");
+        assert_eq!(
+            finished(&fin),
+            Some(Some(3_500)),
+            "整块帧沿用块结束时量的值"
+        );
 
         // 子代理整块到达、没流式看到开头：不报时长
         let sub = p.on_assistant_blocks(
@@ -3198,8 +3297,13 @@ mod tests {
             None,
         );
         p.clock_ms = Some(10_800);
-        let fin = p.on_assistant_blocks(&[json!({ "type": "thinking", "thinking": "again" })], None);
-        assert_eq!(finished(&fin), Some(Some(800)), "没有块结束事件时按定稿帧算");
+        let fin =
+            p.on_assistant_blocks(&[json!({ "type": "thinking", "thinking": "again" })], None);
+        assert_eq!(
+            finished(&fin),
+            Some(Some(800)),
+            "没有块结束事件时按定稿帧算"
+        );
     }
 
     /// 主线与子代理的流式块交错到达、块序号相同：各记各的 id，子代理的正文 / 思考带归属，
@@ -3231,9 +3335,10 @@ mod tests {
         let sub_ev = evs
             .iter()
             .find_map(|e| match e {
-                DriverEvent::SubagentContent { parent_tool_use_id, event } => {
-                    Some((parent_tool_use_id.clone(), event.as_ref().clone()))
-                }
+                DriverEvent::SubagentContent {
+                    parent_tool_use_id,
+                    event,
+                } => Some((parent_tool_use_id.clone(), event.as_ref().clone())),
                 _ => None,
             })
             .expect("子代理正文带归属");
@@ -3262,10 +3367,15 @@ mod tests {
             DriverEvent::SubagentContent { event, .. }
                 if matches!(event.as_ref(), DriverEvent::TextReplaced { markdown, .. } if markdown == "sub final")
         )));
-        assert!(!blocks.iter().any(|e| matches!(e, DriverEvent::PlanUpdated { .. })));
+        assert!(
+            !blocks
+                .iter()
+                .any(|e| matches!(e, DriverEvent::PlanUpdated { .. }))
+        );
 
         // 主线定稿落在流式那条上
-        let main_final = p.on_assistant_blocks(&[json!({ "type": "text", "text": "Main reply" })], None);
+        let main_final =
+            p.on_assistant_blocks(&[json!({ "type": "text", "text": "Main reply" })], None);
         assert!(matches!(
             main_final.as_slice(),
             [DriverEvent::TextReplaced { item_id, .. }] if item_id == &main_ids[0]
@@ -3350,7 +3460,9 @@ mod tests {
         );
     }
 
-    fn completed_events(events: &[DriverEvent]) -> Vec<(&str, ToolStatus, Option<&str>, Option<u64>)> {
+    fn completed_events(
+        events: &[DriverEvent],
+    ) -> Vec<(&str, ToolStatus, Option<&str>, Option<u64>)> {
         events
             .iter()
             .filter_map(|e| match e {
@@ -3360,7 +3472,12 @@ mod tests {
                     status,
                     duration_ms,
                     ..
-                } => Some((item_id.as_str(), *status, output_text.as_deref(), *duration_ms)),
+                } => Some((
+                    item_id.as_str(),
+                    *status,
+                    output_text.as_deref(),
+                    *duration_ms,
+                )),
                 _ => None,
             })
             .collect()
@@ -3403,7 +3520,8 @@ mod tests {
             "description": "Touch probe file", "resolvedModel": "claude-opus-5-5[1m]",
             "outputFile": "/private/tmp/tasks/abf3e75543ca0d2a2.output", "canReadOutputFile": true
         });
-        let launched = parser.on_tool_result(tid, &receipt, Some(&tool_use_result), false, i64::MAX);
+        let launched =
+            parser.on_tool_result(tid, &receipt, Some(&tool_use_result), false, i64::MAX);
         // 回执不进行、不记发起耗时，行保持运行中
         assert_eq!(
             completed_events(&launched),
@@ -3430,12 +3548,14 @@ mod tests {
         }));
         assert!(completed_events(&progress).is_empty());
         // task_updated 只有 task_id，没有 tool_use_id：不归任何一行
-        assert!(parser
-            .on_task_frame(&json!({
-                "type": "system", "subtype": "task_updated", "task_id": "abf3e75543ca0d2a2",
-                "patch": { "status": "completed", "end_time": 1790237089606u64 }
-            }))
-            .is_empty());
+        assert!(
+            parser
+                .on_task_frame(&json!({
+                    "type": "system", "subtype": "task_updated", "task_id": "abf3e75543ca0d2a2",
+                    "patch": { "status": "completed", "end_time": 1790237089606u64 }
+                }))
+                .is_empty()
+        );
 
         let summary = "Created `c9-probe-bg.txt` in `/Users/user/orca-qa/c9/capture/work`.";
         let notification = json!({
@@ -3496,12 +3616,14 @@ mod tests {
                 if item_id == "toolu_task" && meta.subagent.task_id.as_deref() == Some("a1")
         ));
         // 不认识的 task_id 的通知不进名册
-        assert!(parser
-            .on_task_frame(&json!({
-                "type": "system", "subtype": "task_updated", "task_id": "zzz",
-                "patch": { "status": "completed" }
-            }))
-            .is_empty());
+        assert!(
+            parser
+                .on_task_frame(&json!({
+                    "type": "system", "subtype": "task_updated", "task_id": "zzz",
+                    "patch": { "status": "completed" }
+                }))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3525,7 +3647,10 @@ mod tests {
             false,
             0,
         );
-        assert_eq!(completed_events(&launched), vec![("bg", ToolStatus::Running, None, None)]);
+        assert_eq!(
+            completed_events(&launched),
+            vec![("bg", ToolStatus::Running, None, None)]
+        );
         let report = "[Subagent hand-back] The subagent finished. The report follows:\n  all good\nagentId: a2";
         let fg = parser.on_tool_result(
             "fg",
@@ -3535,13 +3660,19 @@ mod tests {
             0,
         );
         assert_eq!(completed_events(&fg)[0].1, ToolStatus::Completed);
-        assert_eq!(completed_events(&fg)[0].2, Some(report), "包装由时间线剥，驱动原样交");
+        assert_eq!(
+            completed_events(&fg)[0].2,
+            Some(report),
+            "包装由时间线剥，驱动原样交"
+        );
         // 前台子代理的通知不归这里结算
-        assert!(completed_events(&parser.on_task_frame(&json!({
-            "type": "system", "subtype": "task_notification", "tool_use_id": "fg",
-            "status": "completed", "summary": "x"
-        })))
-        .is_empty());
+        assert!(
+            completed_events(&parser.on_task_frame(&json!({
+                "type": "system", "subtype": "task_notification", "tool_use_id": "fg",
+                "status": "completed", "summary": "x"
+            })))
+            .is_empty()
+        );
         let killed = parser.on_task_frame(&json!({
             "type": "system", "subtype": "task_notification", "tool_use_id": "bg",
             "status": "killed", "usage": { "total_tokens": 10, "tool_uses": 0, "duration_ms": 800 }
@@ -3571,7 +3702,11 @@ mod tests {
                                "activeForm": format!("Doing {subject}") } })
         };
         let events = parser.on_assistant_blocks(
-            &[create("tc1", "Step A"), create("tc2", "Step B"), create("tc3", "Step C")],
+            &[
+                create("tc1", "Step A"),
+                create("tc2", "Step B"),
+                create("tc3", "Step C"),
+            ],
             None,
         );
         let (_, steps) = last_plan(&events).expect("建一条报一次全量");
@@ -3607,11 +3742,12 @@ mod tests {
         );
         assert_eq!(last_plan(&r3).unwrap().1.len(), 2);
 
-        let update = |id: &str, input: Value| {
-            json!({ "type": "tool_use", "id": id, "name": "TaskUpdate", "input": input })
-        };
+        let update = |id: &str, input: Value| json!({ "type": "tool_use", "id": id, "name": "TaskUpdate", "input": input });
         let ev = parser.on_assistant_blocks(
-            &[update("tu1", json!({ "taskId": "1", "status": "in_progress" }))],
+            &[update(
+                "tu1",
+                json!({ "taskId": "1", "status": "in_progress" }),
+            )],
             None,
         );
         assert_eq!(
@@ -3632,7 +3768,10 @@ mod tests {
         );
         let (item_id, steps) = last_plan(&ev).unwrap();
         assert_eq!(item_id, "claude-plan-1");
-        assert_eq!(steps, vec![("Step A".to_string(), PlanStepStatus::Completed)]);
+        assert_eq!(
+            steps,
+            vec![("Step A".to_string(), PlanStepStatus::Completed)]
+        );
         // 状态没变、不认识又没标题的任务号、子代理的任务：都不报
         let ev = parser.on_assistant_blocks(
             &[
@@ -3646,18 +3785,26 @@ mod tests {
         assert!(last_plan(&ev).is_none());
         // 续接前建的任务：带标题的 TaskUpdate 补一条
         let ev = parser.on_assistant_blocks(
-            &[update("tu6", json!({ "taskId": "7", "subject": "Earlier", "status": "in_progress" }))],
+            &[update(
+                "tu6",
+                json!({ "taskId": "7", "subject": "Earlier", "status": "in_progress" }),
+            )],
             None,
         );
         assert_eq!(last_plan(&ev).unwrap().1.len(), 2);
 
         // 旧版 TodoWrite 照旧整份替换
         let ev = parser.on_assistant_blocks(
-            &[json!({ "type": "tool_use", "id": "todo", "name": "TodoWrite",
-                      "input": { "todos": [{ "content": "x", "status": "pending" }] } })],
+            &[
+                json!({ "type": "tool_use", "id": "todo", "name": "TodoWrite",
+                      "input": { "todos": [{ "content": "x", "status": "pending" }] } }),
+            ],
             None,
         );
-        assert_eq!(last_plan(&ev).unwrap().1, vec![("x".to_string(), PlanStepStatus::Pending)]);
+        assert_eq!(
+            last_plan(&ev).unwrap().1,
+            vec![("x".to_string(), PlanStepStatus::Pending)]
+        );
     }
 
     #[test]

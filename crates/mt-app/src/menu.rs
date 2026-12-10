@@ -576,9 +576,9 @@ pub fn activate_open_item(label: &str, window: &mut Window, cx: &mut App) -> boo
     let entity = layer(cx);
     entity.update(cx, |menu, cx| {
         let Some(index) = menu.open.as_ref().and_then(|open| {
-            open.entries.iter().position(|entry| {
-                matches!(entry, MenuEntry::Item(item) if item.label.as_ref() == label)
-            })
+            open.entries.iter().position(
+                |entry| matches!(entry, MenuEntry::Item(item) if item.label.as_ref() == label),
+            )
         }) else {
             return false;
         };
@@ -1264,11 +1264,7 @@ impl ContextMenu {
                             .px(px(12.0))
                             .py(px(6.0))
                             .text_size(ui::font_px(12.0))
-                            .child(
-                                div()
-                                    .text_color(ui::text_secondary())
-                                    .child(text.clone()),
-                            )
+                            .child(div().text_color(ui::text_secondary()).child(text.clone()))
                             .child(
                                 div()
                                     .flex_none()

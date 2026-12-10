@@ -18,14 +18,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
-    AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ComposerSubmission, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff,
-    InteractionReply, InteractiveQuestion, InteractiveQuestionOption, MessageAttachment,
-    ModelOption, NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep,
-    PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus,
-    TurnDiffRef, TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category,
-    format_effort_label, normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
-    parse_codex_async_questions, parse_codex_thread_goal, parse_retry_attempt_ratio,
-    retry_is_server_busy,
+    AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ComposerSubmission,
+    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
+    InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeKind,
+    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
+    SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus, TurnDiffRef, TurnOutcome,
+    TurnStatus, classify_error_notice, classify_tool_category, format_effort_label,
+    normalize_codex_skill_mentions, normalize_patch_for_diff_viewer, parse_codex_async_questions,
+    parse_codex_thread_goal, parse_retry_attempt_ratio, retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -63,8 +63,7 @@ impl CodexProcess {
         initial_cwd: &Path,
     ) -> Result<Arc<Self>> {
         let args = vec!["app-server".to_string(), "--stdio".to_string()];
-        let transport =
-            spawn_stdio_process("codex", &args, initial_cwd, binary_override, &[])?;
+        let transport = spawn_stdio_process("codex", &args, initial_cwd, binary_override, &[])?;
 
         let stdin = Arc::new(AsyncMutex::new(Some(transport.stdin)));
         let pending_rpc: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>> =
@@ -248,7 +247,8 @@ impl CodexProcess {
                     .map(Value::from)
                     .unwrap_or_else(|_| Value::String(request_id.to_string()))
             });
-        self.send_raw(&json!({ "id": raw_id, "result": result })).await
+        self.send_raw(&json!({ "id": raw_id, "result": result }))
+            .await
     }
 
     fn subscribe(&self, thread_id: &str, tx: mpsc::UnboundedSender<DriverEvent>) {
@@ -334,7 +334,9 @@ impl CodexProcess {
         }
 
         // 3. 服务端单向通知
-        if let Some((thread_id, events)) = parse_notification(method, &params, &self.tool_started_at) {
+        if let Some((thread_id, events)) =
+            parse_notification(method, &params, &self.tool_started_at)
+        {
             for ev in events {
                 self.emit_to(&thread_id, ev);
             }
@@ -404,83 +406,83 @@ impl CodexServerPool {
         let approval = mode.as_codex_approval_policy();
         let sandbox = mode.as_codex_sandbox();
 
-        let (thread_id, resolved_model, resolved_effort, resolved_mode, history_turns, thread_sandbox) =
-            if let Some(existing_id) = resume_thread_id {
-                let res = if fork {
-                    let mut params = json!({
-                        "threadId": existing_id,
-                        "cwd": cwd.to_string_lossy(),
-                        "approvalPolicy": approval,
-                        "sandbox": sandbox,
-                    });
-                    if let Some(last) = fork_last_turn_id.filter(|s| !s.is_empty()) {
-                        params["lastTurnId"] = Value::String(last.to_string());
-                    }
-                    proc_arc.request("thread/fork", params).await?
-                } else {
-                    proc_arc
-                        .request(
-                            "thread/resume",
-                            json!({
-                                "threadId": existing_id,
-                                "cwd": cwd.to_string_lossy(),
-                                "approvalPolicy": approval,
-                                "sandbox": sandbox,
-                            }),
-                        )
-                        .await?
-                };
-                let tid = extract_thread_id(&res).unwrap_or_else(|| existing_id.to_string());
-                let m = res.get("model").and_then(Value::as_str).map(String::from);
-                let ef = res
-                    .get("reasoningEffort")
-                    .and_then(Value::as_str)
-                    .map(String::from);
-                let pm = res
-                    .get("approvalPolicy")
-                    .and_then(Value::as_str)
-                    .map(|ap| {
-                        let sb = res
-                            .get("sandbox")
-                            .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
-                        PermissionMode::from_codex_wire(ap, sb)
-                    });
-                let turns = res
-                    .get("thread")
-                    .and_then(|t| t.get("turns"))
-                    .and_then(Value::as_array)
-                    .map(|arr| parse_codex_history_turns(arr))
-                    .unwrap_or_default();
-                (tid, m, ef, pm, turns, res.get("sandbox").cloned())
-            } else {
+        let (
+            thread_id,
+            resolved_model,
+            resolved_effort,
+            resolved_mode,
+            history_turns,
+            thread_sandbox,
+        ) = if let Some(existing_id) = resume_thread_id {
+            let res = if fork {
                 let mut params = json!({
+                    "threadId": existing_id,
                     "cwd": cwd.to_string_lossy(),
                     "approvalPolicy": approval,
                     "sandbox": sandbox,
-                    "ephemeral": ephemeral,
                 });
-                if let Some(m) = model.filter(|s| !s.is_empty()) {
-                    params["model"] = Value::String(m.to_string());
+                if let Some(last) = fork_last_turn_id.filter(|s| !s.is_empty()) {
+                    params["lastTurnId"] = Value::String(last.to_string());
                 }
-                let res = proc_arc.request("thread/start", params).await?;
-                let tid = extract_thread_id(&res)
-                    .ok_or_else(|| anyhow!("codex thread/start 未返回 threadId"))?;
-                let m = res.get("model").and_then(Value::as_str).map(String::from);
-                let ef = res
-                    .get("reasoningEffort")
-                    .and_then(Value::as_str)
-                    .map(String::from);
-                let pm = res
-                    .get("approvalPolicy")
-                    .and_then(Value::as_str)
-                    .map(|ap| {
-                        let sb = res
-                            .get("sandbox")
-                            .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
-                        PermissionMode::from_codex_wire(ap, sb)
-                    });
-                (tid, m, ef, pm, Vec::new(), res.get("sandbox").cloned())
+                proc_arc.request("thread/fork", params).await?
+            } else {
+                proc_arc
+                    .request(
+                        "thread/resume",
+                        json!({
+                            "threadId": existing_id,
+                            "cwd": cwd.to_string_lossy(),
+                            "approvalPolicy": approval,
+                            "sandbox": sandbox,
+                        }),
+                    )
+                    .await?
             };
+            let tid = extract_thread_id(&res).unwrap_or_else(|| existing_id.to_string());
+            let m = res.get("model").and_then(Value::as_str).map(String::from);
+            let ef = res
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let pm = res.get("approvalPolicy").and_then(Value::as_str).map(|ap| {
+                let sb = res
+                    .get("sandbox")
+                    .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
+                PermissionMode::from_codex_wire(ap, sb)
+            });
+            let turns = res
+                .get("thread")
+                .and_then(|t| t.get("turns"))
+                .and_then(Value::as_array)
+                .map(|arr| parse_codex_history_turns(arr))
+                .unwrap_or_default();
+            (tid, m, ef, pm, turns, res.get("sandbox").cloned())
+        } else {
+            let mut params = json!({
+                "cwd": cwd.to_string_lossy(),
+                "approvalPolicy": approval,
+                "sandbox": sandbox,
+                "ephemeral": ephemeral,
+            });
+            if let Some(m) = model.filter(|s| !s.is_empty()) {
+                params["model"] = Value::String(m.to_string());
+            }
+            let res = proc_arc.request("thread/start", params).await?;
+            let tid = extract_thread_id(&res)
+                .ok_or_else(|| anyhow!("codex thread/start 未返回 threadId"))?;
+            let m = res.get("model").and_then(Value::as_str).map(String::from);
+            let ef = res
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let pm = res.get("approvalPolicy").and_then(Value::as_str).map(|ap| {
+                let sb = res
+                    .get("sandbox")
+                    .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
+                PermissionMode::from_codex_wire(ap, sb)
+            });
+            (tid, m, ef, pm, Vec::new(), res.get("sandbox").cloned())
+        };
 
         if let Some(policy) = thread_sandbox.filter(Value::is_object) {
             self.thread_sandbox.lock().insert(thread_id.clone(), policy);
@@ -489,10 +491,7 @@ impl CodexServerPool {
 
         // 顺带拉取当前工作目录的 skills（优先走 Codex 原生 `skills/list`，空或失败时回落本地磁盘扫描）
         let mut skills = match proc_arc
-            .request(
-                "skills/list",
-                json!({ "cwds": [cwd.to_string_lossy()] }),
-            )
+            .request("skills/list", json!({ "cwds": [cwd.to_string_lossy()] }))
             .await
         {
             Ok(v) => {
@@ -816,7 +815,10 @@ fn parse_model_list(v: &Value) -> Vec<ModelOption> {
                 resolved_id: None,
                 supported_efforts,
                 default_effort,
-                is_default: item.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+                is_default: item
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             })
         })
         .collect()
@@ -863,10 +865,7 @@ fn parse_skills_list(v: &Value) -> Vec<SkillOption> {
                     .and_then(Value::as_str)
                     .unwrap_or("user")
                     .to_string();
-                let enabled = sk
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let enabled = sk.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let user_invocable = sk
                     .get("userInvocable")
                     .or_else(|| sk.get("user-invocable"))
@@ -1066,9 +1065,8 @@ fn parse_server_request(
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let flag = |name: &str| {
-                                q.get(name).and_then(Value::as_bool).unwrap_or(false)
-                            };
+                            let flag =
+                                |name: &str| q.get(name).and_then(Value::as_bool).unwrap_or(false);
                             InteractiveQuestion {
                                 key,
                                 header,
@@ -1602,15 +1600,12 @@ fn parse_codex_item_event(
                     parent_tool_use_id: None,
                 }]
             } else {
-                let duration_ms = item
-                    .get("durationMs")
-                    .and_then(Value::as_u64)
-                    .or_else(|| {
-                        tool_started_at
-                            .lock()
-                            .remove(&item_id)
-                            .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
-                    });
+                let duration_ms = item.get("durationMs").and_then(Value::as_u64).or_else(|| {
+                    tool_started_at
+                        .lock()
+                        .remove(&item_id)
+                        .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                });
                 let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
                 vec![DriverEvent::ToolCompleted {
                     item_id,
@@ -1657,15 +1652,12 @@ fn parse_codex_item_event(
                     parent_tool_use_id: None,
                 }]
             } else {
-                let duration_ms = item
-                    .get("durationMs")
-                    .and_then(Value::as_u64)
-                    .or_else(|| {
-                        tool_started_at
-                            .lock()
-                            .remove(&item_id)
-                            .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
-                    });
+                let duration_ms = item.get("durationMs").and_then(Value::as_u64).or_else(|| {
+                    tool_started_at
+                        .lock()
+                        .remove(&item_id)
+                        .and_then(|s| now_ms.checked_sub(s).map(|d| d.max(0) as u64))
+                });
                 let status = map_codex_tool_status(item.get("status").and_then(Value::as_str));
                 let output = item.get("result").map(|r| {
                     r.as_str()
@@ -1691,7 +1683,9 @@ fn parse_codex_item_event(
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(str::to_string);
-            let summary = path.clone().unwrap_or_else(|| CODEX_IMAGE_VIEW_TOOL.to_string());
+            let summary = path
+                .clone()
+                .unwrap_or_else(|| CODEX_IMAGE_VIEW_TOOL.to_string());
             let mut out = Vec::new();
             let was_started = tool_started_at.lock().contains_key(&item_id);
             if !completed || !was_started {
@@ -1779,20 +1773,25 @@ fn extract_codex_file_change(item: &Value) -> (String, Option<InlineFileDiff>) {
         .and_then(|k| k.as_str().or_else(|| k.get("type").and_then(Value::as_str)))
         .unwrap_or("");
     let change_kind = if old_path.is_some()
-        || matches!(kind_raw.to_ascii_lowercase().as_str(), "rename" | "renamed" | "move")
-    {
+        || matches!(
+            kind_raw.to_ascii_lowercase().as_str(),
+            "rename" | "renamed" | "move"
+        ) {
         DiffChangeKind::Renamed
-    } else if matches!(kind_raw.to_ascii_lowercase().as_str(), "add" | "added" | "create") {
+    } else if matches!(
+        kind_raw.to_ascii_lowercase().as_str(),
+        "add" | "added" | "create"
+    ) {
         DiffChangeKind::Added
-    } else if matches!(kind_raw.to_ascii_lowercase().as_str(), "delete" | "deleted" | "remove") {
+    } else if matches!(
+        kind_raw.to_ascii_lowercase().as_str(),
+        "delete" | "deleted" | "remove"
+    ) {
         DiffChangeKind::Deleted
     } else {
         DiffChangeKind::Modified
     };
-    let raw_patch = first
-        .get("diff")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let raw_patch = first.get("diff").and_then(Value::as_str).unwrap_or("");
     let patch = normalize_patch_for_diff_viewer(&path, old_path.as_deref(), change_kind, raw_patch);
     let (added, removed) = count_patch_lines(&patch);
     let summary = if changes.map(|c| c.len()).unwrap_or(1) > 1 {
@@ -1915,8 +1914,13 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                             input_json: String::new(),
                             output_text: output,
                             file_diff: None,
-                            status: map_codex_tool_status(raw.get("status").and_then(Value::as_str)),
-                            exit_code: raw.get("exitCode").and_then(Value::as_i64).map(|c| c as i32),
+                            status: map_codex_tool_status(
+                                raw.get("status").and_then(Value::as_str),
+                            ),
+                            exit_code: raw
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .map(|c| c as i32),
                             duration_ms: raw.get("durationMs").and_then(Value::as_u64),
                             started_at_ms: None,
                             parent_tool_use_id: None,
@@ -1933,7 +1937,9 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                             input_json: String::new(),
                             output_text: String::new(),
                             file_diff,
-                            status: map_codex_tool_status(raw.get("status").and_then(Value::as_str)),
+                            status: map_codex_tool_status(
+                                raw.get("status").and_then(Value::as_str),
+                            ),
                             exit_code: None,
                             duration_ms: raw.get("durationMs").and_then(Value::as_u64),
                             started_at_ms: None,
@@ -1960,7 +1966,9 @@ fn parse_codex_history_turns(arr: &[Value]) -> Vec<AgentTurn> {
                             input_json: String::new(),
                             output_text: String::new(),
                             file_diff: None,
-                            status: map_codex_tool_status(raw.get("status").and_then(Value::as_str)),
+                            status: map_codex_tool_status(
+                                raw.get("status").and_then(Value::as_str),
+                            ),
                             exit_code: None,
                             duration_ms: None,
                             started_at_ms: None,
@@ -2024,7 +2032,9 @@ mod sandbox_policy_tests {
             "questions": [{ "title": "用哪个？", "options": ["A", "B"] }]
         });
         let events = parse_codex_item_event(&item, true, 0, &started);
-        assert!(matches!(&events[0], DriverEvent::TextReplaced { markdown, .. } if markdown == "选一个"));
+        assert!(
+            matches!(&events[0], DriverEvent::TextReplaced { markdown, .. } if markdown == "选一个")
+        );
         let DriverEvent::AsyncQuestionsAsked { item_id, questions } = &events[1] else {
             panic!("{events:?}");
         };
@@ -2090,7 +2100,11 @@ mod sandbox_policy_tests {
             "networkAccess": true,
             "writableRoots": ["D:/extra"],
         });
-        for mode in [PermissionMode::Manual, PermissionMode::AcceptEdits, PermissionMode::Auto] {
+        for mode in [
+            PermissionMode::Manual,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+        ] {
             assert_eq!(codex_turn_sandbox_policy(mode, Some(&write)), write);
         }
     }
@@ -2104,7 +2118,10 @@ mod sandbox_policy_tests {
             codex_turn_sandbox_policy(PermissionMode::AcceptEdits, Some(&ro)),
             default_write
         );
-        assert_eq!(codex_turn_sandbox_policy(PermissionMode::Manual, None), default_write);
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::Manual, None),
+            default_write
+        );
     }
 
     /// 推理条目从 `item/started` 计时到 `item/completed`；只看到完成（历史回放）的不报时长。
@@ -2116,12 +2133,18 @@ mod sandbox_policy_tests {
         let done = parse_codex_item_event(&item, true, 7_250, &started_at);
         assert!(matches!(
             done.as_slice(),
-            [DriverEvent::ThinkingFinished { duration_ms: Some(6_250), .. }]
+            [DriverEvent::ThinkingFinished {
+                duration_ms: Some(6_250),
+                ..
+            }]
         ));
         let replayed = parse_codex_item_event(&item, true, 9_000, &started_at);
         assert!(matches!(
             replayed.as_slice(),
-            [DriverEvent::ThinkingFinished { duration_ms: None, .. }]
+            [DriverEvent::ThinkingFinished {
+                duration_ms: None,
+                ..
+            }]
         ));
     }
 

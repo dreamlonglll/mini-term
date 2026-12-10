@@ -182,13 +182,14 @@ pub fn is_currency_amount_query(query: &str) -> bool {
     if i >= bytes.len() || !bytes[i].is_ascii_digit() {
         return false;
     }
-    while i < bytes.len()
-        && (bytes[i].is_ascii_digit() || matches!(bytes[i], b',' | b'.' | b'_'))
-    {
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || matches!(bytes[i], b',' | b'.' | b'_')) {
         i += 1;
     }
     if i < bytes.len() {
-        if matches!(bytes[i], b'k' | b'K' | b'm' | b'M' | b'b' | b'B' | b't' | b'T') {
+        if matches!(
+            bytes[i],
+            b'k' | b'K' | b'm' | b'M' | b'b' | b'B' | b't' | b'T'
+        ) {
             i += 1;
         } else if matches!(bytes[i], b'e' | b'E') {
             let exp_start = i + 1;
@@ -589,7 +590,11 @@ fn description_match(descriptions: &[&str], query_lower: &str) -> Option<i64> {
 
 /// 单条 Skill 的查询打分（越低越好；名字档对齐 t3code `scoreProviderSkill`）。
 /// `match_descriptions`：`/` 菜单为 true（名字没命中时按描述子串兜底），`$` 菜单为 false。
-pub fn score_skill(skill: &SkillOption, query_lower: &str, match_descriptions: bool) -> Option<i64> {
+pub fn score_skill(
+    skill: &SkillOption,
+    query_lower: &str,
+    match_descriptions: bool,
+) -> Option<i64> {
     let name = skill.name.to_lowercase();
     let label = skill.display_label().to_lowercase();
 
@@ -652,19 +657,17 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
         SlashMenuItem::Builtin {
             command,
             description,
-        } => {
-            score_query_match(QueryScoreSpec {
-                value: command.name(),
-                query: query_lower,
-                exact_base: 0,
-                prefix_base: Some(2),
-                boundary_base: Some(4),
-                includes_base: Some(6),
-                fuzzy_base: Some(100),
-                boundary_markers: IDENT_BOUNDARIES,
-            })
-            .or_else(|| description_match(&[description], query_lower))
-        }
+        } => score_query_match(QueryScoreSpec {
+            value: command.name(),
+            query: query_lower,
+            exact_base: 0,
+            prefix_base: Some(2),
+            boundary_base: Some(4),
+            includes_base: Some(6),
+            fuzzy_base: Some(100),
+            boundary_markers: IDENT_BOUNDARIES,
+        })
+        .or_else(|| description_match(&[description], query_lower)),
         SlashMenuItem::ProviderCommand(cmd) => {
             let primary = cmd.name.to_lowercase();
             // 别名与主名同档，只差 1 分：`/new` 精确命中别名时 `/clear` 排第一，
@@ -709,7 +712,9 @@ fn score_slash_menu_item(item: &SlashMenuItem, query_lower: &str) -> Option<i64>
 fn slash_tie_breaker(item: &SlashMenuItem) -> (u8, String) {
     match item {
         SlashMenuItem::Builtin { command, .. } => (0, command.name().to_string()),
-        SlashMenuItem::ProviderCommand(cmd) => (if cmd.builtin { 1 } else { 2 }, cmd.name.to_lowercase()),
+        SlashMenuItem::ProviderCommand(cmd) => {
+            (if cmd.builtin { 1 } else { 2 }, cmd.name.to_lowercase())
+        }
         SlashMenuItem::Skill(skill) => (3, skill.name.to_lowercase()),
     }
 }
@@ -829,7 +834,10 @@ fn find_skill_mention_spans(text: &str) -> Vec<SkillMentionSpan> {
                 .chars()
                 .next()
                 .is_none_or(char::is_whitespace);
-            let starts_alnum = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+            let starts_alnum = name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
             let has_letter = name.chars().any(|c| c.is_ascii_alphabetic());
 
             if !name.is_empty()
@@ -905,7 +913,8 @@ pub fn plan_claude_skill_dispatch(
             && !annotated.contains(&key)
             && let Some(path) = skill.path.as_deref().filter(|p| !p.is_empty())
         {
-            prompt_with_slashes.push_str(" [The user invoked this skill. Follow the instructions at: ");
+            prompt_with_slashes
+                .push_str(" [The user invoked this skill. Follow the instructions at: ");
             prompt_with_slashes.push_str(path);
             prompt_with_slashes.push(']');
             annotated.insert(key);
@@ -993,14 +1002,20 @@ mod tests {
         assert_eq!(detect_composer_trigger("budget $9.99", 12, true), None);
         assert_eq!(detect_composer_trigger("about $10k", 10, true), None);
         // 只认 `$`：别的货币符号不触发
-        assert_eq!(detect_composer_trigger("price ¥abc", "price ¥abc".len(), true), None);
+        assert_eq!(
+            detect_composer_trigger("price ¥abc", "price ¥abc".len(), true),
+            None
+        );
         assert_eq!(detect_composer_trigger("run $(pwd)", 7, true), None);
         // 技能前缀不是 `$` 的 agent 不触发
         assert_eq!(detect_composer_trigger("use $tdd", 8, false), None);
 
         // `$HOME` / `$PATH` 等全大写环境变量不触发 skill 菜单（§5.6）
         assert_eq!(detect_composer_trigger("echo $HOME", 10, true), None);
-        assert_eq!(detect_composer_trigger("check $CARGO_TARGET_DIR", 23, true), None);
+        assert_eq!(
+            detect_composer_trigger("check $CARGO_TARGET_DIR", 23, true),
+            None
+        );
         assert_eq!(
             detect_composer_trigger("use $A", 6, true).map(|t| t.kind),
             Some(ComposerTriggerKind::Skill)
@@ -1139,8 +1154,11 @@ mod tests {
         assert!(search_skill_items(&skills, "compaction").is_empty());
         assert_eq!(search_skill_items(&skills, "hand").len(), 1);
         assert!(
-            search_slash_menu_items(vec![SlashMenuItem::Skill(skill("x", "", "project"))], "project")
-                .is_empty()
+            search_slash_menu_items(
+                vec![SlashMenuItem::Skill(skill("x", "", "project"))],
+                "project"
+            )
+            .is_empty()
         );
     }
 
@@ -1182,7 +1200,11 @@ mod tests {
     fn dismissal_key_ignores_the_query() {
         let a = detect_composer_trigger("/re", 3, false).unwrap();
         let b = detect_composer_trigger("/rev", 4, false).unwrap();
-        assert_eq!(a.cache_key(), b.cache_key(), "在关掉的 token 里接着打字仍算同一个");
+        assert_eq!(
+            a.cache_key(),
+            b.cache_key(),
+            "在关掉的 token 里接着打字仍算同一个"
+        );
         let c = detect_composer_trigger("x /rev", 6, false).unwrap();
         assert_ne!(a.cache_key(), c.cache_key());
     }
@@ -1203,7 +1225,10 @@ mod tests {
             .map(|c| c.name)
             .collect();
         // 自带命令按名字在前、`model` 让给客户端那一行，技能型命令保持 CLI 顺序在后
-        assert_eq!(names, ["clear", "compact", "simplify", "caveman:caveman", "tdd"]);
+        assert_eq!(
+            names,
+            ["clear", "compact", "simplify", "caveman:caveman", "tdd"]
+        );
 
         // agent 自带的 `/goal` 让给宿主那一行（进 Goal 模式）；同名的自定义命令照常列出
         let names = |cmds: Vec<SlashCommandOption>| -> Vec<String> {
@@ -1216,7 +1241,10 @@ mod tests {
         assert_eq!(names(vec![cmd("goal", false, &[])]), ["goal"]);
         // `/side`、`/btw` 换成宿主的侧聊（orca 的行替掉 agent 自己的）
         assert!(names(vec![cmd("btw", true, &[]), cmd("side", false, &[])]).is_empty());
-        assert!(BuiltinSlashCommand::Btw.completes_only() && !BuiltinSlashCommand::Fork.completes_only());
+        assert!(
+            BuiltinSlashCommand::Btw.completes_only()
+                && !BuiltinSlashCommand::Fork.completes_only()
+        );
     }
 
     #[test]
@@ -1256,11 +1284,9 @@ mod tests {
         assert_eq!(d1.command_text, "/code-review check auth.rs");
 
         // 2. 句中多 skill 且首个是 disable-model-invocation：前段附带路径提示，末尾 skill 独立成块
-        let d2 = plan_claude_skill_dispatch(
-            "先用 $deploy 发布然后用 $code-review 复查一下",
-            &skills,
-        )
-        .unwrap();
+        let d2 =
+            plan_claude_skill_dispatch("先用 $deploy 发布然后用 $code-review 复查一下", &skills)
+                .unwrap();
         assert_eq!(
             d2.leading_text.as_deref(),
             Some(

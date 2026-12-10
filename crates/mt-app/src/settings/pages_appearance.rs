@@ -286,7 +286,17 @@ impl SettingsView {
             CHAT_FONT_SIZE_DEFAULT, CHAT_FONT_SIZE_MAX, CHAT_FONT_SIZE_MIN, CHAT_LINE_HEIGHT_MAX,
             CHAT_LINE_HEIGHT_MIN, CHAT_LINE_HEIGHT_STEP, ChatTypeScale,
         };
-        let (font_size, code_size, line_height, contrast, width, enter_to_queue, scroll_on_send, mark_new, family) = {
+        let (
+            font_size,
+            code_size,
+            line_height,
+            contrast,
+            width,
+            enter_to_queue,
+            scroll_on_send,
+            mark_new,
+            family,
+        ) = {
             let store = self.store.read(cx);
             (
                 store.chat_font_size(),
@@ -368,12 +378,14 @@ impl SettingsView {
             code_size > CHAT_CODE_FONT_SIZE_MIN,
             code_size < CHAT_CODE_FONT_SIZE_MAX,
             move |this, cx| {
-                this.store
-                    .update(cx, |s, cx| s.set_chat_code_font_size(Some(code_size - 1), cx));
+                this.store.update(cx, |s, cx| {
+                    s.set_chat_code_font_size(Some(code_size - 1), cx)
+                });
             },
             move |this, cx| {
-                this.store
-                    .update(cx, |s, cx| s.set_chat_code_font_size(Some(code_size + 1), cx));
+                this.store.update(cx, |s, cx| {
+                    s.set_chat_code_font_size(Some(code_size + 1), cx)
+                });
             },
             cx,
         );
@@ -384,12 +396,14 @@ impl SettingsView {
             line_height > f64::from(CHAT_LINE_HEIGHT_MIN) + 1e-6,
             line_height < f64::from(CHAT_LINE_HEIGHT_MAX) - 1e-6,
             move |this, cx| {
-                this.store
-                    .update(cx, |s, cx| s.set_chat_line_height(Some(line_height - step), cx));
+                this.store.update(cx, |s, cx| {
+                    s.set_chat_line_height(Some(line_height - step), cx)
+                });
             },
             move |this, cx| {
-                this.store
-                    .update(cx, |s, cx| s.set_chat_line_height(Some(line_height + step), cx));
+                this.store.update(cx, |s, cx| {
+                    s.set_chat_line_height(Some(line_height + step), cx)
+                });
             },
             cx,
         );
@@ -404,12 +418,16 @@ impl SettingsView {
                 contrast > CHAT_CONTRAST_MIN,
                 contrast < CHAT_CONTRAST_MAX,
                 move |this, cx| {
-                    let next = contrast.saturating_sub(CHAT_CONTRAST_STEP).max(CHAT_CONTRAST_MIN);
-                    this.store.update(cx, |s, cx| s.set_chat_contrast(Some(next), cx));
+                    let next = contrast
+                        .saturating_sub(CHAT_CONTRAST_STEP)
+                        .max(CHAT_CONTRAST_MIN);
+                    this.store
+                        .update(cx, |s, cx| s.set_chat_contrast(Some(next), cx));
                 },
                 move |this, cx| {
                     let next = (contrast + CHAT_CONTRAST_STEP).min(CHAT_CONTRAST_MAX);
-                    this.store.update(cx, |s, cx| s.set_chat_contrast(Some(next), cx));
+                    this.store
+                        .update(cx, |s, cx| s.set_chat_contrast(Some(next), cx));
                 },
                 cx,
             ))
@@ -445,13 +463,18 @@ impl SettingsView {
         section("appearance.chatSection")
             .child(ui::setting_row(
                 t("settings", "appearance.chatContrast"),
-                Some(ui::desc_text(t("settings", "appearance.chatContrastDesc")).into_any_element()),
+                Some(
+                    ui::desc_text(t("settings", "appearance.chatContrastDesc")).into_any_element(),
+                ),
                 false,
                 contrast_control,
             ))
             .child(ui::setting_row(
                 t("settings", "appearance.chatFontFamily"),
-                Some(ui::desc_text(t("settings", "appearance.chatFontFamilyDesc")).into_any_element()),
+                Some(
+                    ui::desc_text(t("settings", "appearance.chatFontFamilyDesc"))
+                        .into_any_element(),
+                ),
                 false,
                 div().w(px(220.0)).child(Input::new(&self.txt_chat_font)),
             ))
@@ -464,13 +487,19 @@ impl SettingsView {
             ))
             .child(ui::setting_row(
                 t("settings", "appearance.chatCodeFontSize"),
-                Some(ui::desc_text(t("settings", "appearance.chatCodeFontSizeDesc")).into_any_element()),
+                Some(
+                    ui::desc_text(t("settings", "appearance.chatCodeFontSizeDesc"))
+                        .into_any_element(),
+                ),
                 false,
                 code_stepper,
             ))
             .child(ui::setting_row(
                 t("settings", "appearance.chatLineHeight"),
-                Some(ui::desc_text(t("settings", "appearance.chatLineHeightDesc")).into_any_element()),
+                Some(
+                    ui::desc_text(t("settings", "appearance.chatLineHeightDesc"))
+                        .into_any_element(),
+                ),
                 false,
                 line_stepper,
             ))
@@ -484,12 +513,16 @@ impl SettingsView {
                 t("settings", "appearance.chatResetAppearance"),
                 Some(ui::desc_text(t("settings", "appearance.chatResetDesc")).into_any_element()),
                 false,
-                ui::ghost_button("chat-appearance-reset", t("settings", "appearance.chatFontReset"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.store.update(cx, |store, cx| store.reset_chat_appearance(cx));
-                        this.txt_chat_font
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                    })),
+                ui::ghost_button(
+                    "chat-appearance-reset",
+                    t("settings", "appearance.chatFontReset"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.store
+                        .update(cx, |store, cx| store.reset_chat_appearance(cx));
+                    this.txt_chat_font
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                })),
             ))
             .child(toggle_row(
                 "chat-scroll-to-latest-on-send",
@@ -544,7 +577,10 @@ impl SettingsView {
             ))
             .child(ui::setting_row(
                 t("settings", "appearance.chatRunningEnter"),
-                Some(ui::desc_text(t("settings", "appearance.chatRunningEnterDesc")).into_any_element()),
+                Some(
+                    ui::desc_text(t("settings", "appearance.chatRunningEnterDesc"))
+                        .into_any_element(),
+                ),
                 false,
                 send_mode_group,
             ))
@@ -1171,7 +1207,6 @@ impl SettingsView {
             .into_any_element()
     }
 }
-
 
 /// 对比度步进器一格（orca 是 1 步长的滑块；这里用步进器，5 一格）。
 const CHAT_CONTRAST_STEP: u32 = 5;

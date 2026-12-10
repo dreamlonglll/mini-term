@@ -74,7 +74,10 @@ fn write_node_mock_bin(dir: &Path, name: &str, js_source: &str) -> PathBuf {
         let sh_path = dir.join(name);
         fs::write(
             &sh_path,
-            format!("#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n", js_path.display()),
+            format!(
+                "#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n",
+                js_path.display()
+            ),
         )
         .unwrap();
         let mut perms = fs::metadata(&sh_path).unwrap().permissions();
@@ -637,10 +640,7 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
             loop {
                 let snap = mgr.snapshot(&s1.id).unwrap();
                 if snap.status == AgentRunStatus::Idle
-                    && snap
-                        .turns
-                        .last()
-                        .is_some_and(|t| t.turn_diff.is_some())
+                    && snap.turns.last().is_some_and(|t| t.turn_diff.is_some())
                 {
                     return snap;
                 }
@@ -655,7 +655,12 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
         assert_eq!(final_snap.usage.context_window_tokens, Some(272000));
         assert_eq!(final_snap.available_efforts.len(), 3);
         assert!(final_snap.available_skills.iter().any(|s| s.name == "tdd"));
-        assert!(final_snap.available_commands.iter().any(|c| c.name == "compact"));
+        assert!(
+            final_snap
+                .available_commands
+                .iter()
+                .any(|c| c.name == "compact")
+        );
         let turn = final_snap.turns.last().unwrap();
         assert!(turn.items.iter().any(|it| matches!(
             it,
@@ -864,12 +869,14 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
             .iter()
             .flat_map(|t| t.items.iter())
             .filter_map(|it| match it {
-                TimelineItem::SystemNotice { text, notice_kind, .. } => {
-                    Some(format!("{notice_kind:?}: {text}"))
-                }
+                TimelineItem::SystemNotice {
+                    text, notice_kind, ..
+                } => Some(format!("{notice_kind:?}: {text}")),
                 _ => None,
             })
-            .filter(|n| n.starts_with("RateLimited") || n.contains("allowed") || n.contains("limit"))
+            .filter(|n| {
+                n.starts_with("RateLimited") || n.contains("allowed") || n.contains("limit")
+            })
             .collect();
         assert!(
             rate_notices.is_empty(),
@@ -1401,7 +1408,10 @@ fn p0_4_restart_reconciles_interrupted_turn_and_stopping_queues_messages() {
     assert_eq!(restored.turns[0].status, TurnStatus::Interrupted);
     assert!(matches!(
         &restored.turns[0].items[1],
-        TimelineItem::ToolCall { status: ToolStatus::Interrupted, .. }
+        TimelineItem::ToolCall {
+            status: ToolStatus::Interrupted,
+            ..
+        }
     ));
     assert!(restored.turns[0].items.iter().any(|it| matches!(
         it,
@@ -1508,7 +1518,11 @@ fn m4_queue_management_and_draft_persistence_roundtrip() {
     assert_eq!(outcome, QueuedEditOutcome::Saved);
     mgr.reorder_queued_prompt(&s.id, ids[2], 0);
     let snap = mgr.snapshot(&s.id).unwrap();
-    let texts: Vec<&str> = snap.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+    let texts: Vec<&str> = snap
+        .queued_prompts
+        .iter()
+        .map(|q| q.text.as_str())
+        .collect();
     assert_eq!(texts, vec!["third", "first", "second-edited"]);
     // 拿着旧内容去保存（期间被别处改过）→ 拒写，交给视图退回输入框
     let stale = mgr.save_edit_queued_prompt(
@@ -1568,7 +1582,10 @@ fn m4_queue_management_and_draft_persistence_roundtrip() {
         }],
     );
     let snap = mgr.snapshot(&s.id).unwrap();
-    assert!(snap.queue_paused, "回合失败后存在排队消息应自动进入 queue_paused");
+    assert!(
+        snap.queue_paused,
+        "回合失败后存在排队消息应自动进入 queue_paused"
+    );
     assert_eq!(snap.queued_prompts.len(), 3);
 
     mgr.clear_queued_prompts(&s.id);
@@ -1809,7 +1826,9 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
         "fn v1() {}"
     );
     assert_eq!(
-        fs::read_to_string(repo_dir.join("keep_me.txt")).unwrap().trim(),
+        fs::read_to_string(repo_dir.join("keep_me.txt"))
+            .unwrap()
+            .trim(),
         "user scratch"
     );
 
@@ -1849,7 +1868,10 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
     let initial = mgr2.snapshot(&sid).unwrap();
     // 「回到此处」的续接意图随会话落盘：重启后仍在，下次连接不会接回旧会话
     assert_eq!(initial.pending_rewind, Some(PendingRewind::Fresh));
-    assert!(initial.has_older_turns, "90 回合首屏 300 行预算应只载入尾部并标 has_older_turns");
+    assert!(
+        initial.has_older_turns,
+        "90 回合首屏 300 行预算应只载入尾部并标 has_older_turns"
+    );
     assert!(initial.turns.len() < 90);
     assert_eq!(initial.turns.last().unwrap().seq, 90);
 
@@ -1947,7 +1969,11 @@ fn paged_history_survives_restart_repair_and_rewind_into_unloaded_range() {
 
     let mgr3 = AgentSessionManager::open(&data_dir, DriverBinaryConfig::default());
     let full = load_all(&mgr3, &sid);
-    assert_eq!(full.turns.len() as u64, total, "重启收尾不能删掉没载入的更早历史");
+    assert_eq!(
+        full.turns.len() as u64,
+        total,
+        "重启收尾不能删掉没载入的更早历史"
+    );
     assert_eq!(full.turns.first().unwrap().seq, 1);
     assert_eq!(full.turns.last().unwrap().status, TurnStatus::Interrupted);
     mgr3.shutdown_all();
@@ -1996,7 +2022,11 @@ fn rewind_with_bash_only_turn_spares_files_changed_after_the_turn() {
             .current_dir(&repo_dir)
             .output()
             .expect("spawn git");
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     run_git(&["init"]);
     run_git(&["config", "user.name", "test"]);
@@ -2019,11 +2049,25 @@ fn rewind_with_bash_only_turn_spares_files_changed_after_the_turn() {
         ephemeral: false,
     });
     let ns = mgr.checkpoint_namespace().clone();
-    let before = mt_project::git::create_checkpoint_snapshot(&repo_dir, &ns, s.id.as_str(), 1, CheckpointPhase::Before).unwrap();
+    let before = mt_project::git::create_checkpoint_snapshot(
+        &repo_dir,
+        &ns,
+        s.id.as_str(),
+        1,
+        CheckpointPhase::Before,
+    )
+    .unwrap();
     // 回合里：AI 跑脚本改了 build.cfg、生成了 out.log
     fs::write(repo_dir.join("build.cfg"), "opt=2\n").unwrap();
     fs::write(repo_dir.join("out.log"), "log\n").unwrap();
-    let after = mt_project::git::create_checkpoint_snapshot(&repo_dir, &ns, s.id.as_str(), 1, CheckpointPhase::After).unwrap();
+    let after = mt_project::git::create_checkpoint_snapshot(
+        &repo_dir,
+        &ns,
+        s.id.as_str(),
+        1,
+        CheckpointPhase::After,
+    )
+    .unwrap();
     mgr.apply_driver_events_batch(
         &s.id,
         vec![
@@ -2077,9 +2121,17 @@ fn rewind_with_bash_only_turn_spares_files_changed_after_the_turn() {
 
     let restored = mgr.rewind_turn(&s.id, 1).unwrap();
     assert_eq!(restored, 2);
-    assert_eq!(fs::read_to_string(repo_dir.join("build.cfg")).unwrap().trim(), "opt=1");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("build.cfg"))
+            .unwrap()
+            .trim(),
+        "opt=1"
+    );
     assert!(!repo_dir.join("out.log").exists());
-    assert_eq!(fs::read_to_string(repo_dir.join("notes.md")).unwrap(), "user edited later\n");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("notes.md")).unwrap(),
+        "user edited later\n"
+    );
     assert!(repo_dir.join("mine.txt").exists());
 
     mgr.shutdown_all();
@@ -2191,7 +2243,12 @@ fn read_jsonl(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-async fn send_and_wait_idle(mgr: &std::sync::Arc<AgentSessionManager>, id: &mt_app_core::agent_session::AgentSessionId, text: &str, turns: usize) {
+async fn send_and_wait_idle(
+    mgr: &std::sync::Arc<AgentSessionManager>,
+    id: &mt_app_core::agent_session::AgentSessionId,
+    text: &str,
+    turns: usize,
+) {
     mgr.send_submission_async(
         id,
         ComposerSubmission {
@@ -2208,7 +2265,10 @@ async fn send_and_wait_idle(mgr: &std::sync::Arc<AgentSessionManager>, id: &mt_a
             let snap = mgr.snapshot(id).unwrap();
             if snap.status == AgentRunStatus::Idle
                 && snap.turns.len() == turns
-                && snap.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                && snap
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.completed_at_ms.is_some())
             {
                 return;
             }
@@ -2216,7 +2276,12 @@ async fn send_and_wait_idle(mgr: &std::sync::Arc<AgentSessionManager>, id: &mt_a
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("等待回合「{text}」完成超时: {:?}", mgr.snapshot(id).map(|s| (s.status, s.turns.len()))));
+    .unwrap_or_else(|_| {
+        panic!(
+            "等待回合「{text}」完成超时: {:?}",
+            mgr.snapshot(id).map(|s| (s.status, s.turns.len()))
+        )
+    });
 }
 
 /// Claude：每回合记下主线 assistant 的 transcript uuid 作为锚点（子代理的不算）；「回到此处」后
@@ -2256,8 +2321,14 @@ fn claude_rewind_forks_at_kept_turn_anchor() {
         send_and_wait_idle(&mgr, &s.id, "q2", 2).await;
         let snap = mgr.snapshot(&s.id).unwrap();
         assert_eq!(snap.cli_session_id.as_deref(), Some("claude-orig"));
-        assert_eq!(snap.turns[0].cli_anchor.as_deref(), Some("claude-orig-asst-1"));
-        assert_eq!(snap.turns[1].cli_anchor.as_deref(), Some("claude-orig-asst-2"));
+        assert_eq!(
+            snap.turns[0].cli_anchor.as_deref(),
+            Some("claude-orig-asst-1")
+        );
+        assert_eq!(
+            snap.turns[1].cli_anchor.as_deref(),
+            Some("claude-orig-asst-2")
+        );
 
         let res = mgr.rewind_to_turn(&s.id, 2, false).unwrap();
         assert_eq!(res.restored_text, "q2");
@@ -2282,7 +2353,10 @@ fn claude_rewind_forks_at_kept_turn_anchor() {
 
         let snap = mgr.snapshot(&s.id).unwrap();
         assert_eq!(snap.cli_session_id.as_deref(), Some("claude-forked"));
-        assert_eq!(snap.pending_rewind, None, "拿到 fork 出的新会话 id 后续接意图应清空");
+        assert_eq!(
+            snap.pending_rewind, None,
+            "拿到 fork 出的新会话 id 后续接意图应清空"
+        );
         mgr.close_tab(&s.id);
     });
     let _ = fs::remove_dir_all(&dir);
@@ -2570,7 +2644,10 @@ fn claude_fork_copies_through_the_turn_native_or_portable() {
         assert!(last_user.contains("The saved chat history below provides context"));
         assert!(last_user.contains("q1") && last_user.contains("f2"));
         let snap = mgr.snapshot(&portable.id).unwrap();
-        assert!(!snap.forked_from.clone().unwrap().owes_history, "交出去后清标记");
+        assert!(
+            !snap.forked_from.clone().unwrap().owes_history,
+            "交出去后清标记"
+        );
         // 气泡只显示用户原文
         let shown = snap.turns[2]
             .items
@@ -2830,8 +2907,9 @@ fn codex_decline_with_reason_sends_the_reason_as_the_next_message() {
         .unwrap();
         let req_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(PendingInteraction::ToolApproval { request_id, .. }) =
-                    mgr.snapshot(&s.id).and_then(|st| st.pending_interactions.first().cloned())
+                if let Some(PendingInteraction::ToolApproval { request_id, .. }) = mgr
+                    .snapshot(&s.id)
+                    .and_then(|st| st.pending_interactions.first().cloned())
                 {
                     return request_id;
                 }
@@ -2868,12 +2946,21 @@ fn codex_decline_with_reason_sends_the_reason_as_the_next_message() {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("理由应作为第二回合发出: {:?}", mgr.snapshot(&s.id).map(|s| (s.status, s.turns.len(), s.queued_prompts.len()))));
+        .unwrap_or_else(|_| {
+            panic!(
+                "理由应作为第二回合发出: {:?}",
+                mgr.snapshot(&s.id)
+                    .map(|s| (s.status, s.turns.len(), s.queued_prompts.len()))
+            )
+        });
 
         // 协议层：先回 decline（不带理由），理由走第二次 turn/start
         let calls = read_jsonl(&dir.join("calls.log"));
         let methods: Vec<&str> = calls.iter().filter_map(|c| c["method"].as_str()).collect();
-        assert_eq!(methods, vec!["turn/start", "approval/response", "turn/start"]);
+        assert_eq!(
+            methods,
+            vec!["turn/start", "approval/response", "turn/start"]
+        );
         assert_eq!(calls[1]["result"]["decision"], "decline");
         assert!(
             calls[2]["params"]["input"].to_string().contains(reason),
@@ -2902,8 +2989,9 @@ fn codex_decline_with_reason_sends_the_reason_as_the_next_message() {
         .unwrap();
         let req_id = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(PendingInteraction::ToolApproval { request_id, .. }) =
-                    mgr.snapshot(&s.id).and_then(|st| st.pending_interactions.first().cloned())
+                if let Some(PendingInteraction::ToolApproval { request_id, .. }) = mgr
+                    .snapshot(&s.id)
+                    .and_then(|st| st.pending_interactions.first().cloned())
                 {
                     return request_id;
                 }
@@ -3228,7 +3316,10 @@ fn agy_real_binary_handshake_and_switch_smoke() {
 
         mgr.ensure_connected(&s.id).await.unwrap();
         let snap = mgr.snapshot(&s.id).unwrap();
-        assert!(!snap.available_models.is_empty(), "应从真实 agy acp 拉到模型表");
+        assert!(
+            !snap.available_models.is_empty(),
+            "应从真实 agy acp 拉到模型表"
+        );
         assert!(
             snap.available_models
                 .iter()
@@ -3246,7 +3337,10 @@ fn agy_real_binary_handshake_and_switch_smoke() {
 
         let after = mgr.snapshot(&s.id).unwrap();
         assert_eq!(after.model.as_deref(), Some("gemini-4-hydrogen"));
-        assert_eq!(after.display_model_label().as_deref(), Some("Gemini 4 Hydrogen"));
+        assert_eq!(
+            after.display_model_label().as_deref(),
+            Some("Gemini 4 Hydrogen")
+        );
         assert_eq!(after.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(after.display_effort_label().as_deref(), Some("High"));
 
@@ -3363,8 +3457,7 @@ rl.on('close', () => process.exit(0));
 #[test]
 fn claude_b3_question_preview_tool_meta_and_interaction_records() {
     use mt_app_core::agent_session::{
-        ApprovalRecordTone, InteractionRecord, QuestionRecordAnswer, ToolCallMeta,
-        WebSearchResult,
+        ApprovalRecordTone, InteractionRecord, QuestionRecordAnswer, ToolCallMeta, WebSearchResult,
     };
 
     let dir = make_temp_dir("claude-b3");
@@ -3746,7 +3839,11 @@ fn questions_request_id(
     id: &mt_app_core::agent_session::AgentSessionId,
 ) -> String {
     mgr.snapshot(id)
-        .and_then(|snap| snap.pending_interactions.first().map(|p| p.request_id().to_string()))
+        .and_then(|snap| {
+            snap.pending_interactions
+                .first()
+                .map(|p| p.request_id().to_string())
+        })
         .expect("应有挂着的提问")
 }
 

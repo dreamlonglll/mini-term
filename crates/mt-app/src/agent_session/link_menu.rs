@@ -20,8 +20,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 use mt_app_core::agent_session::{
-    LinkAction, LinkActionPlan, LinkClickGesture, LinkKind, MessageLinkTarget, classify_message_link,
-    file_link_kind, link_action_plan, link_click_gesture,
+    LinkAction, LinkActionPlan, LinkClickGesture, LinkKind, MessageLinkTarget,
+    classify_message_link, file_link_kind, link_action_plan, link_click_gesture,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -61,7 +61,13 @@ impl ResolvedLink {
     }
 
     fn in_project(&self) -> bool {
-        matches!(self, ResolvedLink::File { in_project: true, .. })
+        matches!(
+            self,
+            ResolvedLink::File {
+                in_project: true,
+                ..
+            }
+        )
     }
 
     /// 菜单头上显示 / 复制的那串（文件是绝对路径，网址原样）。
@@ -89,7 +95,11 @@ fn toast(ctx: &MessageLinkCtx, msg: String, cx: &mut App) {
 
 /// 解析链接并核存在性；解析不了 / 文件不在时 toast 并返回 `None`（orca
 /// `showFileLinkUnresolvedToast` / 打开失败 toast）。
-pub(super) fn resolve_message_link(href: &str, ctx: &MessageLinkCtx, cx: &mut App) -> Option<ResolvedLink> {
+pub(super) fn resolve_message_link(
+    href: &str,
+    ctx: &MessageLinkCtx,
+    cx: &mut App,
+) -> Option<ResolvedLink> {
     match classify_message_link(href, &ctx.cwd) {
         MessageLinkTarget::Web(url) => Some(ResolvedLink::Web(url)),
         MessageLinkTarget::Ignore => None,
@@ -98,13 +108,21 @@ pub(super) fn resolve_message_link(href: &str, ctx: &MessageLinkCtx, cx: &mut Ap
             let raw = path.to_string_lossy();
             let network = raw.starts_with("\\\\") || raw.starts_with("//");
             if path.as_os_str().is_empty() || (network && !path.starts_with(&ctx.cwd)) {
-                toast(ctx, tr!("agentSession", "linkUnresolved", path = href.to_string()), cx);
+                toast(
+                    ctx,
+                    tr!("agentSession", "linkUnresolved", path = href.to_string()),
+                    cx,
+                );
                 return None;
             }
             if !path.exists() {
                 toast(
                     ctx,
-                    tr!("agentSession", "linkFileNotFound", path = path.display().to_string()),
+                    tr!(
+                        "agentSession",
+                        "linkFileNotFound",
+                        path = path.display().to_string()
+                    ),
                     cx,
                 );
                 return None;
@@ -301,7 +319,11 @@ fn link_menu_header(link: &ResolvedLink, ctx: MessageLinkCtx) -> MenuEntry {
                     .child(icon(
                         if done { ICON_CHECK } else { ICON_COPY },
                         14.0,
-                        if done { ui::color_success() } else { ui::text_muted() },
+                        if done {
+                            ui::color_success()
+                        } else {
+                            ui::text_muted()
+                        },
                     )),
             )
             .into_any_element()
@@ -317,7 +339,8 @@ pub(super) fn link_menu_entries(link: &ResolvedLink, ctx: &MessageLinkCtx) -> Ve
         let mut item = MenuItem::new(link_action_label(action))
             .on_click(move |window, cx| run_link_action(action, &link, &ctx, window, cx));
         if action.is_external() {
-            item = item.icon(|_, _| icon(ICON_EXTERNAL_LINK, 14.0, ui::text_muted()).into_any_element());
+            item = item
+                .icon(|_, _| icon(ICON_EXTERNAL_LINK, 14.0, ui::text_muted()).into_any_element());
         } else if action.is_in_app_web() {
             item = item.icon(|_, _| icon(ICON_GLOBE, 14.0, ui::text_muted()).into_any_element());
         }
@@ -326,9 +349,15 @@ pub(super) fn link_menu_entries(link: &ResolvedLink, ctx: &MessageLinkCtx) -> Ve
         }
         MenuEntry::Item(item)
     };
-    entries.push(row(plan.primary, Some(menu::hotkey_label(true, false, false, "Click"))));
+    entries.push(row(
+        plan.primary,
+        Some(menu::hotkey_label(true, false, false, "Click")),
+    ));
     if let Some(alternate) = plan.alternate {
-        entries.push(row(alternate, Some(menu::hotkey_label(true, true, false, "Click"))));
+        entries.push(row(
+            alternate,
+            Some(menu::hotkey_label(true, true, false, "Click")),
+        ));
     }
     for action in plan.secondary {
         entries.push(row(action, None));
@@ -382,11 +411,12 @@ mod tests {
         cx.update(gpui_component::init);
         cx.update(crate::toast::init);
         cx.update(menu::init);
-        let store = cx.new(|cx| {
-            crate::store::AppStore::git_test_store(mt_config::AppConfig::default(), cx)
-        });
+        let store = cx
+            .new(|cx| crate::store::AppStore::git_test_store(mt_config::AppConfig::default(), cx));
         cx.update(|cx| crate::store::AppStore::set_global(store, cx));
-        let (_host, vcx) = cx.add_window_view(|_, cx| Host { menu: menu::layer(cx) });
+        let (_host, vcx) = cx.add_window_view(|_, cx| Host {
+            menu: menu::layer(cx),
+        });
         vcx
     }
 
@@ -419,7 +449,8 @@ mod tests {
 
     /// 每个测试一个独立目录（mt-app 没有 tempfile 依赖）。
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("mini-term-link-menu-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mini-term-link-menu-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -436,7 +467,9 @@ mod tests {
     /// R3#37：单击文件链接弹菜单（头 + 打开 / 默认程序 / 文件管理器），`.html` 主行是系统浏览器、
     /// 备选应用内预览，目录没有默认程序行，网址只有系统浏览器；菜单长在点击处上方。
     #[gpui::test]
-    fn r3_37_单击链接弹动作菜单_按种类给行_菜单长在点击处上方(cx: &mut TestAppContext) {
+    fn r3_37_单击链接弹动作菜单_按种类给行_菜单长在点击处上方(
+        cx: &mut TestAppContext,
+    ) {
         let dir = scratch_dir("kinds");
         std::fs::write(dir.join("README.md"), "# hi").unwrap();
         std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
@@ -448,7 +481,13 @@ mod tests {
             let href = SharedString::from(href.to_string());
             vcx.update(|window, cx| {
                 menu::close(window, cx);
-                handle_message_link_click(&href, &click(MouseButton::Left, Modifiers::none()), &link_ctx, window, cx);
+                handle_message_link_click(
+                    &href,
+                    &click(MouseButton::Left, Modifiers::none()),
+                    &link_ctx,
+                    window,
+                    cx,
+                );
                 menu::open_entries_snapshot(cx)
             })
         };
@@ -465,12 +504,17 @@ mod tests {
         );
         // 菜单长在点击处上方 6px（orca side=top、sideOffset 6），头在面板顶上
         vcx.run_until_parked();
-        let header = vcx.debug_bounds("chat-link-menu-header").expect("头画出来了");
+        let header = vcx
+            .debug_bounds("chat-link-menu-header")
+            .expect("头画出来了");
         assert!(
             header.bottom() < px(300.0 - LINK_MENU_SIDE_OFFSET),
             "菜单在点击处上方：{header:?}"
         );
-        assert!((header.left() - px(200.0)).abs() < px(8.0), "左缘对齐点击处：{header:?}");
+        assert!(
+            (header.left() - px(200.0)).abs() < px(8.0),
+            "左缘对齐点击处：{header:?}"
+        );
 
         assert_eq!(
             open_menu(vcx, "index.html"),
@@ -483,7 +527,11 @@ mod tests {
         );
         assert_eq!(
             open_menu(vcx, "sub"),
-            Some(vec!["[custom]".to_string(), label("linkOpenFolder"), reveal_label()])
+            Some(vec![
+                "[custom]".to_string(),
+                label("linkOpenFolder"),
+                reveal_label()
+            ])
         );
         assert_eq!(
             open_menu(vcx, "https://example.com/a"),
@@ -505,19 +553,33 @@ mod tests {
 
         let link = vcx.update(|_, cx| resolve_message_link("a.rs#L3C5", &link_ctx, cx));
         match link {
-            Some(ResolvedLink::File { line, column, kind, .. }) => {
+            Some(ResolvedLink::File {
+                line, column, kind, ..
+            }) => {
                 assert_eq!((line, column), (Some(3), Some(5)));
-                assert_eq!(kind, file_link_kind(&dir.join("a.rs").to_string_lossy(), false));
+                assert_eq!(
+                    kind,
+                    file_link_kind(&dir.join("a.rs").to_string_lossy(), false)
+                );
             }
             other => panic!("应解析成文件：{other:?}"),
         }
 
-        for href in ["//mt-no-such-host/share/x.rs", "file:////mt-no-such-host/share/x.rs"] {
+        for href in [
+            "//mt-no-such-host/share/x.rs",
+            "file:////mt-no-such-host/share/x.rs",
+        ] {
             let link = vcx.update(|_, cx| resolve_message_link(href, &link_ctx, cx));
             assert!(link.is_none(), "{href} 不该 stat / 打开：{link:?}");
             let href = SharedString::from(href);
             vcx.update(|window, cx| {
-                handle_message_link_click(&href, &click(MouseButton::Left, Modifiers::none()), &link_ctx, window, cx);
+                handle_message_link_click(
+                    &href,
+                    &click(MouseButton::Left, Modifiers::none()),
+                    &link_ctx,
+                    window,
+                    cx,
+                );
             });
             assert!(!vcx.update(|_, cx| menu::is_open(cx)), "{href} 不弹菜单");
         }
@@ -525,7 +587,9 @@ mod tests {
 
     /// 头上的复制钮写剪贴板、菜单不关；修饰键单击直接打开（网址 → 系统浏览器），右键不当链接点击。
     #[gpui::test]
-    fn r3_37_复制钮写路径不关菜单_修饰键直接打开_右键不处理(cx: &mut TestAppContext) {
+    fn r3_37_复制钮写路径不关菜单_修饰键直接打开_右键不处理(
+        cx: &mut TestAppContext,
+    ) {
         let dir = scratch_dir("copy");
         let file = dir.join("a.rs");
         std::fs::write(&file, "fn main() {}").unwrap();
@@ -534,7 +598,13 @@ mod tests {
 
         let href = SharedString::from("a.rs");
         vcx.update(|window, cx| {
-            handle_message_link_click(&href, &click(MouseButton::Left, Modifiers::none()), &link_ctx, window, cx);
+            handle_message_link_click(
+                &href,
+                &click(MouseButton::Left, Modifiers::none()),
+                &link_ctx,
+                window,
+                cx,
+            );
         });
         // 根面板进场动画（`MENU_IN` 160ms，按真实时钟）播完前命中区被裁在起始小框里
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -547,12 +617,18 @@ mod tests {
             vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
             Some(file.display().to_string())
         );
-        assert!(vcx.update(|_, cx| menu::is_open(cx)), "复制后菜单还开着（orca 头上的钮）");
+        assert!(
+            vcx.update(|_, cx| menu::is_open(cx)),
+            "复制后菜单还开着（orca 头上的钮）"
+        );
 
         // Ctrl+单击网址：直接交给系统浏览器、不弹菜单
         vcx.update(menu::close);
         let web = SharedString::from("https://example.com/x");
-        let ctrl = Modifiers { control: true, ..Default::default() };
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
         vcx.update(|window, cx| {
             handle_message_link_click(&web, &click(MouseButton::Left, ctrl), &link_ctx, window, cx);
         });
@@ -561,7 +637,13 @@ mod tests {
 
         // 右键：不当链接点击（消息自己的右键菜单另管）
         vcx.update(|window, cx| {
-            handle_message_link_click(&href, &click(MouseButton::Right, Modifiers::none()), &link_ctx, window, cx);
+            handle_message_link_click(
+                &href,
+                &click(MouseButton::Right, Modifiers::none()),
+                &link_ctx,
+                window,
+                cx,
+            );
         });
         assert!(!vcx.update(|_, cx| menu::is_open(cx)));
     }

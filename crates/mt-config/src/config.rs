@@ -645,7 +645,11 @@ pub enum SavedSplitNode {
         panes: Vec<SavedPane>,
         /// 叶子里退出前激活的那个 pane 的下标（重启后还原最后用的页签）。缺省 / 越界 = 第一个；
         /// 旧版不认识这个键，读时忽略。
-        #[serde(default, rename = "activePaneIndex", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "activePaneIndex",
+            skip_serializing_if = "Option::is_none"
+        )]
         active_pane_index: Option<usize>,
     },
     Split {
@@ -2522,12 +2526,18 @@ mod tests {
         assert!(json.contains(r#""chatCodeFontSize":14"#), "{json}");
         assert!(json.contains(r#""chatLineHeight":1.8"#), "{json}");
         assert!(json.contains(r#""chatContrast":120"#), "{json}");
-        assert!(json.contains(r#""chatScrollToLatestOnSend":false"#), "{json}");
+        assert!(
+            json.contains(r#""chatScrollToLatestOnSend":false"#),
+            "{json}"
+        );
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.resolved_chat_code_font_size(), 14);
         assert_eq!(parsed.resolved_chat_line_height(), 1.8);
         assert_eq!(parsed.resolved_chat_contrast(), 120);
-        assert_eq!(parsed.chat_font_family.as_deref(), Some("'Inter', sans-serif"));
+        assert_eq!(
+            parsed.chat_font_family.as_deref(),
+            Some("'Inter', sans-serif")
+        );
         assert!(!parsed.resolved_chat_scroll_to_latest_on_send());
         assert!(!parsed.resolved_chat_mark_new_messages());
 
@@ -4397,7 +4407,10 @@ mod tests {
     #[test]
     fn 回合diff汇总开关_缺省显示且键名为驼峰() {
         let cfg = AppConfig::default();
-        assert!(cfg.resolved_chat_show_turn_diffs(), "缺省显示回合 diff 汇总卡");
+        assert!(
+            cfg.resolved_chat_show_turn_diffs(),
+            "缺省显示回合 diff 汇总卡"
+        );
         // 没写过这个键：序列化里不出现，旧版本读回也不受影响
         let json = serde_json::to_value(&cfg).unwrap();
         assert!(json.get("chatShowTurnDiffs").is_none());
@@ -4408,7 +4421,10 @@ mod tests {
         };
         assert!(!hidden.resolved_chat_show_turn_diffs());
         let json = serde_json::to_value(&hidden).unwrap();
-        assert_eq!(json.get("chatShowTurnDiffs"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            json.get("chatShowTurnDiffs"),
+            Some(&serde_json::json!(false))
+        );
         let back: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(back.chat_show_turn_diffs, Some(false));
     }
@@ -4417,14 +4433,22 @@ mod tests {
     fn 提示建议开关_缺省开且键名为驼峰() {
         let cfg = AppConfig::default();
         assert!(cfg.resolved_chat_prompt_suggestions());
-        assert!(serde_json::to_value(&cfg).unwrap().get("chatPromptSuggestions").is_none());
+        assert!(
+            serde_json::to_value(&cfg)
+                .unwrap()
+                .get("chatPromptSuggestions")
+                .is_none()
+        );
         let off = AppConfig {
             chat_prompt_suggestions: Some(false),
             ..AppConfig::default()
         };
         assert!(!off.resolved_chat_prompt_suggestions());
         let json = serde_json::to_value(&off).unwrap();
-        assert_eq!(json.get("chatPromptSuggestions"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            json.get("chatPromptSuggestions"),
+            Some(&serde_json::json!(false))
+        );
         let back: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(back.chat_prompt_suggestions, Some(false));
     }

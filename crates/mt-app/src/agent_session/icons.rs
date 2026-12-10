@@ -317,7 +317,12 @@ pub(super) const ICON_REPLY: &[Shape] = &[
     Shape::line(
         Ink::Current,
         STROKE_THIN,
-        Geom::Polyline(&[(u(3.2), u(7.4)), (u(10.2), u(7.4)), (u(12.6), u(9.8)), (u(12.6), u(12.4))]),
+        Geom::Polyline(&[
+            (u(3.2), u(7.4)),
+            (u(10.2), u(7.4)),
+            (u(12.6), u(9.8)),
+            (u(12.6), u(12.4)),
+        ]),
     ),
 ];
 
@@ -785,10 +790,8 @@ pub(super) const ICON_TASK_ACTIVE: &[Shape] = &[
 ];
 
 /// Lucide `circle-minus`（任务：跳过）。
-pub(super) const ICON_TASK_SKIPPED: &[Shape] = &[
-    tool_lucide_path(LUCIDE_CIRCLE),
-    tool_lucide_path("M8 12h8"),
-];
+pub(super) const ICON_TASK_SKIPPED: &[Shape] =
+    &[tool_lucide_path(LUCIDE_CIRCLE), tool_lucide_path("M8 12h8")];
 
 /// Lucide `circle-x`（任务：失败）。
 pub(super) const ICON_TASK_FAILED: &[Shape] = &[
@@ -919,7 +922,10 @@ pub(super) const ICON_PENCIL_RULER: &[Shape] = &[
 ];
 
 /// Lucide `x`（芯片悬停时的退出、提示条关闭）。
-pub(super) const ICON_X: &[Shape] = &[tool_lucide_path("M18 6 6 18"), tool_lucide_path("m6 6 12 12")];
+pub(super) const ICON_X: &[Shape] = &[
+    tool_lucide_path("M18 6 6 18"),
+    tool_lucide_path("m6 6 12 12"),
+];
 
 /// Lucide `sliders-horizontal`（compact 档的模型 pill）。
 pub(super) const ICON_SLIDERS: &[Shape] = &[
@@ -1003,14 +1009,14 @@ pub(super) const ICON_IMAGE_OFF: &[Shape] = &[
     tool_lucide_path("M10.41 10.41a2 2 0 1 1-2.83-2.83"),
     tool_lucide_path("M13.5 13.5 6 21"),
     tool_lucide_path("M18 12l3 3"),
-    tool_lucide_path(
-        "M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59",
-    ),
+    tool_lucide_path("M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59"),
     tool_lucide_path("M21 15V5a2 2 0 0 0-2-2H9"),
 ];
 
 /// 运行头 / 工具行图标（orca `NATIVE_CHAT_TOOL_ICON_NAMES`）。
-pub(super) fn run_category_icon(category: mt_app_core::agent_session::RunCategory) -> &'static [Shape] {
+pub(super) fn run_category_icon(
+    category: mt_app_core::agent_session::RunCategory,
+) -> &'static [Shape] {
     use mt_app_core::agent_session::RunCategory;
     match category {
         RunCategory::Read => ICON_EYE,

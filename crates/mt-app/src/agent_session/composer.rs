@@ -13,9 +13,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Axis, ClickEvent, Context, Focusable as _, InteractiveElement, IntoElement, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, TextRun, Window, div,
+    AnyElement, Axis, ClickEvent, Context, Focusable as _, InteractiveElement, IntoElement,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, TextRun, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::Sizable as _;
@@ -26,13 +26,11 @@ use gpui_component::input::{
 };
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerNoticeKind,
-    ComposerSendInput,
-    ComposerSendState, InlinePillKind, MarkdownKey, MessageAttachment, ModelPillLabel,
-    PermissionMode,
-    PrimaryButton, SendAllBlock, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
-    composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
-    fit_composer_toolbar, is_pasted_image_path, model_pill_label, steer_chord_preview,
-    steer_preview_interrupts, ModelPickerRow,
+    ComposerSendInput, ComposerSendState, InlinePillKind, MarkdownKey, MessageAttachment,
+    ModelPickerRow, ModelPillLabel, PermissionMode, PrimaryButton, SendAllBlock, SteerPreview,
+    ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint, composer_send_state,
+    decode_pill_token_id, effort_short_label, effort_slider_key_target, fit_composer_toolbar,
+    is_pasted_image_path, model_pill_label, steer_chord_preview, steer_preview_interrupts,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -41,13 +39,12 @@ use crate::ui;
 
 use super::context_ring::{render_context_popover, render_context_ring_button};
 use super::icons::{
-    ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_STOP,
-    ICON_ARROW_UP_RIGHT, ICON_CIRCLE_ALERT, ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT,
+    ICON_ARROW_UP, ICON_ARROW_UP_RIGHT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    ICON_CIRCLE_ALERT, ICON_CIRCLE_STOP, ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT,
     ICON_ELLIPSIS, ICON_EYE_OFF, ICON_FILE, ICON_FILE_PEN_LINE, ICON_FILE_X, ICON_GRIP_VERTICAL,
-    ICON_HAND, ICON_IMAGE, ICON_IMAGE_OFF, ICON_LIST_END, ICON_PACKAGE, ICON_PAPERCLIP,
-    ICON_PAPER_PLANE, ICON_PENCIL, ICON_PENCIL_RULER, ICON_REPLY,
-    ICON_PLAY, ICON_PLUS, ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS,
-    ICON_STOP, ICON_TRASH, ICON_X, icon,
+    ICON_HAND, ICON_IMAGE, ICON_IMAGE_OFF, ICON_LIST_END, ICON_PACKAGE, ICON_PAPER_PLANE,
+    ICON_PAPERCLIP, ICON_PENCIL, ICON_PENCIL_RULER, ICON_PLAY, ICON_PLUS, ICON_REPLY,
+    ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS, ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup, ComposerNavKey};
@@ -100,9 +97,10 @@ fn measure_text(window: &Window, text: &str, size: gpui::Pixels) -> f32 {
         underline: None,
         strikethrough: None,
     };
-    let shaped = window
-        .text_system()
-        .shape_line(SharedString::from(text.to_string()), size, &[run], None);
+    let shaped =
+        window
+            .text_system()
+            .shape_line(SharedString::from(text.to_string()), size, &[run], None);
     shaped.width / px(1.0)
 }
 
@@ -383,9 +381,7 @@ pub(super) fn render_composer(
     let view_weak_click = cx.entity().downgrade();
     let textarea_el = Textarea::new(&view.composer_input)
         .appearance(false)
-        .token(move |ctx: &InlineTokenContext, _window, _cx| {
-            render_inline_pill(ctx, tokens, typo)
-        })
+        .token(move |ctx: &InlineTokenContext, _window, _cx| render_inline_pill(ctx, tokens, typo))
         .on_token_click(move |ev, window, cx| {
             let _ = view_weak_click.update(cx, |this, cx| {
                 this.on_inline_token_clicked(ev, window, cx);
@@ -445,7 +441,14 @@ pub(super) fn render_composer(
         .when(draft_unsaved && !fit.hides("draft-unsaved"), |el| {
             el.child(render_draft_unsaved_icon(tokens))
         })
-        .child(render_model_pill(view, &pill, fit.compact, tokens, typo, cx))
+        .child(render_model_pill(
+            view,
+            &pill,
+            fit.compact,
+            tokens,
+            typo,
+            cx,
+        ))
         .when(!fit.hides("context"), |el| el.children(context_ring_el))
         .child(primary);
     let toolbar = div()
@@ -531,53 +534,59 @@ pub(super) fn render_composer(
             this.handle_composer_key_down(event, window, cx);
         }))
         // 单独按住 Ctrl/Cmd ≥150ms：主圆钮改形（松键、按别的键、失焦时还原）
-        .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _window, cx| {
-            this.on_composer_modifiers_changed(event, cx);
-        }))
+        .on_modifiers_changed(
+            cx.listener(|this, event: &ModifiersChangedEvent, _window, cx| {
+                this.on_composer_modifiers_changed(event, cx);
+            }),
+        )
         .child(
             apply_max_w(div().w_full())
                 .flex()
                 .flex_col()
                 .children(notices)
                 .child(
-            div()
-                .w_full()
-                .id("agent-composer-card")
-                .debug_selector(|| "agent-composer-card".into())
-                .p(px(6.0))
-                .rounded(px(14.0))
-                .bg(tokens.composer_bg)
-                .border_1()
-                .border_color(tokens.composer_border)
-                .shadow_xs()
-                .when_some(composer_glow_shadow(view, tokens, window), |el, shadow| el.shadow(shadow))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .children(reply_strip)
-                .children(attachments_bar)
-                // 编辑区最小 48px（`min-h-12`），点到单行下面的空白也聚焦输入框
-                .child(
                     div()
-                        .relative()
-                        .px(px(8.0))
-                        .when(suggestion_badge.is_some(), |el| {
-                            el.pr(px(8.0 + super::prompt_suggestion::SUGGESTION_BADGE_RESERVE_PX))
+                        .w_full()
+                        .id("agent-composer-card")
+                        .debug_selector(|| "agent-composer-card".into())
+                        .p(px(6.0))
+                        .rounded(px(14.0))
+                        .bg(tokens.composer_bg)
+                        .border_1()
+                        .border_color(tokens.composer_border)
+                        .shadow_xs()
+                        .when_some(composer_glow_shadow(view, tokens, window), |el, shadow| {
+                            el.shadow(shadow)
                         })
-                        .py(px(4.0))
-                        .min_h(px(48.0))
-                        .text_color(tokens.text_strong)
-                        .cursor_text()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                this.focus_composer(window, cx);
-                            }),
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(reply_strip)
+                        .children(attachments_bar)
+                        // 编辑区最小 48px（`min-h-12`），点到单行下面的空白也聚焦输入框
+                        .child(
+                            div()
+                                .relative()
+                                .px(px(8.0))
+                                .when(suggestion_badge.is_some(), |el| {
+                                    el.pr(px(
+                                        8.0 + super::prompt_suggestion::SUGGESTION_BADGE_RESERVE_PX
+                                    ))
+                                })
+                                .py(px(4.0))
+                                .min_h(px(48.0))
+                                .text_color(tokens.text_strong)
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                        this.focus_composer(window, cx);
+                                    }),
+                                )
+                                .child(textarea_el)
+                                .children(suggestion_badge),
                         )
-                        .child(textarea_el)
-                        .children(suggestion_badge),
-                )
-                .child(toolbar),
+                        .child(toolbar),
                 ),
         );
 
@@ -656,9 +665,10 @@ fn render_primary_button(
             SteerPreview::Queue => (ICON_LIST_END, t("agentSession", "queue")),
             _ if interrupts => (ICON_CIRCLE_STOP, t("agentSession", "interruptAndSend")),
             SteerPreview::Steer => (ICON_CORNER_DOWN_RIGHT, t("agentSession", "steer")),
-            SteerPreview::SteerQueued => {
-                (ICON_CORNER_DOWN_RIGHT, t("agentSession", "previewSteerQueued"))
-            }
+            SteerPreview::SteerQueued => (
+                ICON_CORNER_DOWN_RIGHT,
+                t("agentSession", "previewSteerQueued"),
+            ),
         };
         return round("agent-steer-preview-btn")
             .debug_selector(|| "agent-steer-preview-btn".into())
@@ -706,9 +716,12 @@ fn render_primary_button(
                 (None, Some(AlternateSendHint::Queue)) => {
                     tr!("agentSession", "alternateQueueHint", shortcut = shortcut).into()
                 }
-                (None, Some(AlternateSendHint::InterruptAndSend)) => {
-                    tr!("agentSession", "alternateInterruptHint", shortcut = shortcut).into()
-                }
+                (None, Some(AlternateSendHint::InterruptAndSend)) => tr!(
+                    "agentSession",
+                    "alternateInterruptHint",
+                    shortcut = shortcut
+                )
+                .into(),
                 (None, None) => t("agentSession", "send").into(),
             };
             round("agent-send-btn")
@@ -1048,7 +1061,9 @@ fn render_inline_pill(
                 .to_string();
             tip = Some(rel_path.clone().into());
             let el = if is_dir {
-                mt_ui::icons::FileIcon::folder(false).size(px(12.0)).into_any_element()
+                mt_ui::icons::FileIcon::folder(false)
+                    .size(px(12.0))
+                    .into_any_element()
             } else {
                 mt_ui::icons::FileIcon::new(&name, false, false)
                     .size(px(12.0))
@@ -1198,7 +1213,8 @@ fn render_attachments_bar(
                             let preview_name = label.clone();
                             card = card.on_click(move |_, window, cx| {
                                 let _ = weak_click.update(cx, |this, cx| {
-                                    let (gallery, index) = this.composer_image_gallery(&preview_path);
+                                    let (gallery, index) =
+                                        this.composer_image_gallery(&preview_path);
                                     let (gallery, index) = if gallery.is_empty() {
                                         (vec![(preview_path.clone(), preview_name.clone())], 0)
                                     } else {
@@ -1728,29 +1744,29 @@ fn render_queued_row(
         // 行按条件渲染，不在 `group_hover` 里切 display（见 `hover_swap_icons`）
         .when(hovered, |row| {
             row.child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .child(queue_icon_btn(
-                    format!("q-edit-{qid}"),
-                    ICON_PENCIL,
-                    t("agentSession", "queueEdit"),
-                    tokens,
-                    cx.listener(move |this, _, window, cx| {
-                        this.begin_edit_queued(qid, window, cx);
-                    }),
-                ))
-                .child(queue_icon_btn(
-                    format!("rm-queue-{qid}"),
-                    ICON_TRASH,
-                    t("agentSession", "queueDelete"),
-                    tokens,
-                    cx.listener(move |this, _, window, cx| {
-                        this.remove_queued(qid, window, cx);
-                    }),
-                )),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(queue_icon_btn(
+                        format!("q-edit-{qid}"),
+                        ICON_PENCIL,
+                        t("agentSession", "queueEdit"),
+                        tokens,
+                        cx.listener(move |this, _, window, cx| {
+                            this.begin_edit_queued(qid, window, cx);
+                        }),
+                    ))
+                    .child(queue_icon_btn(
+                        format!("rm-queue-{qid}"),
+                        ICON_TRASH,
+                        t("agentSession", "queueDelete"),
+                        tokens,
+                        cx.listener(move |this, _, window, cx| {
+                            this.remove_queued(qid, window, cx);
+                        }),
+                    )),
             )
         })
         // 「立即发送」三态：Steer / Interrupt & send / Send
@@ -1958,7 +1974,10 @@ fn render_completion_popup(
     let mut rows: Vec<AnyElement> = Vec::new();
     if popup.items.is_empty() {
         if popup.loading {
-            rows.push(status_row(t("agentSession", "loadingFiles").into(), tokens.text_muted));
+            rows.push(status_row(
+                t("agentSession", "loadingFiles").into(),
+                tokens.text_muted,
+            ));
         } else if let Some(err) = popup.error.as_ref() {
             rows.push(status_row(
                 tr!("agentSession", "filesLoadFailed", err = err.clone()).into(),
@@ -2008,7 +2027,9 @@ fn render_completion_popup(
             CompletionKind::File => {
                 // 32px：文件类型图标 + 文件名 + 灰色目录；悬停提示完整路径；选中底 fg/10
                 let icon_el = if item.is_dir {
-                    mt_ui::icons::FileIcon::folder(false).size(px(14.0)).into_any_element()
+                    mt_ui::icons::FileIcon::folder(false)
+                        .size(px(14.0))
+                        .into_any_element()
                 } else {
                     mt_ui::icons::FileIcon::new(&item.label, false, false)
                         .size(px(14.0))
@@ -2197,7 +2218,12 @@ fn render_composer_notices(
                 .flex()
                 .items_start()
                 .gap(px(8.0))
-                .child(div().pt(px(3.0)).flex_none().child(icon(shapes, 13.0, color)))
+                .child(
+                    div()
+                        .pt(px(3.0))
+                        .flex_none()
+                        .child(icon(shapes, 13.0, color)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -2326,12 +2352,11 @@ fn render_reply_strip(
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(tokens.text_body)
-                            .child(tr!("agentSession", "replyingTo", target = target)),
-                    )
+                    .child(div().flex_none().text_color(tokens.text_body).child(tr!(
+                        "agentSession",
+                        "replyingTo",
+                        target = target
+                    )))
                     .child(snippet),
             )
             .child(
@@ -2397,7 +2422,12 @@ fn render_legacy_models_toggle(
                 .text_color(tokens.text_body)
                 .child(label),
         )
-        .child(super::timeline::disclosure_chevron("model-legacy", expanded, 14.0, tokens.text_muted))
+        .child(super::timeline::disclosure_chevron(
+            "model-legacy",
+            expanded,
+            14.0,
+            tokens.text_muted,
+        ))
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.toggle_legacy_models(expanded, cx);
         }))
@@ -2444,7 +2474,9 @@ fn render_model_effort_popover(
                 let m = match row {
                     ModelPickerRow::Model(m) => m,
                     ModelPickerRow::LegacyToggle { total, expanded } => {
-                        return render_legacy_models_toggle(midx, highlight, total, expanded, tokens, typo, cx);
+                        return render_legacy_models_toggle(
+                            midx, highlight, total, expanded, tokens, typo, cx,
+                        );
                     }
                 };
                 let selected = current_model_id
@@ -2477,12 +2509,9 @@ fn render_model_effort_popover(
                             .text_color(tokens.text_body)
                             .child(m.label),
                     )
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .flex_none()
-                            .when(selected, |d| d.child(icon(ICON_CHECK, 14.0, tokens.text_muted))),
-                    )
+                    .child(div().size(px(14.0)).flex_none().when(selected, |d| {
+                        d.child(icon(ICON_CHECK, 14.0, tokens.text_muted))
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_model(mid.clone(), window, cx);
                     }))
@@ -2535,7 +2564,11 @@ fn render_model_effort_popover(
                 .pb(px(4.0))
                 .border_b_1()
                 .border_color(tokens.border_soft)
-                .child(Input::new(&view.model_search_input).small().appearance(false)),
+                .child(
+                    Input::new(&view.model_search_input)
+                        .small()
+                        .appearance(false),
+                ),
         )
         .child(list)
         .child(render_effort_row(view, state, tokens, typo, cx))
@@ -2594,24 +2627,19 @@ fn render_effort_row(
     if !can_effort {
         return row
             .child(
-                div()
-                    .flex_1()
-                    .h(px(28.0))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(16.0))
-                            .rounded_full()
-                            .bg(ui::with_alpha(tokens.text_strong, 0.08))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_subtle)
-                            .child(t("agentSession", "effortUnavailableHint")),
-                    ),
+                div().flex_1().h(px(28.0)).flex().items_center().child(
+                    div()
+                        .w_full()
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(ui::with_alpha(tokens.text_strong, 0.08))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(typo.xxs_size())
+                        .text_color(tokens.text_subtle)
+                        .child(t("agentSession", "effortUnavailableHint")),
+                ),
             )
             .into_any_element();
     }
@@ -2791,7 +2819,11 @@ fn render_mode_popover(
         .children(modes.iter().enumerate().map(|(i, &mode)| {
             let selected = mode == shown;
             let full = mode == PermissionMode::FullAccess;
-            let fg = if full { tokens.warning } else { tokens.text_body };
+            let fg = if full {
+                tokens.warning
+            } else {
+                tokens.text_body
+            };
             let desc = permission_mode_desc(mode, driver);
             div()
                 .id(SharedString::from(format!("mode-opt-{mode:?}")))
@@ -2814,7 +2846,11 @@ fn render_mode_popover(
                 .child(icon(
                     permission_mode_icon(mode),
                     14.0,
-                    if full { tokens.warning } else { tokens.text_muted },
+                    if full {
+                        tokens.warning
+                    } else {
+                        tokens.text_muted
+                    },
                 ))
                 .child(
                     div()
@@ -2838,12 +2874,9 @@ fn render_mode_popover(
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .size(px(14.0))
-                        .flex_none()
-                        .when(selected, |d| d.child(icon(ICON_CHECK, 14.0, tokens.text_muted))),
-                )
+                .child(div().size(px(14.0)).flex_none().when(selected, |d| {
+                    d.child(icon(ICON_CHECK, 14.0, tokens.text_muted))
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.choose_permission_mode(mode, window, cx);
                 }))
@@ -2989,7 +3022,10 @@ pub(super) fn permission_mode_label(mode: PermissionMode) -> &'static str {
 }
 
 /// 指定语言的档名（权限下拉首字母跳转另认英文档名）。
-pub(super) fn permission_mode_label_in(locale: mt_i18n::Locale, mode: PermissionMode) -> &'static str {
+pub(super) fn permission_mode_label_in(
+    locale: mt_i18n::Locale,
+    mode: PermissionMode,
+) -> &'static str {
     let key = match mode {
         PermissionMode::Manual => "modeManual",
         PermissionMode::AcceptEdits => "modeAcceptEdits",

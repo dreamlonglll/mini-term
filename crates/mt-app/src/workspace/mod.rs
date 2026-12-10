@@ -947,7 +947,11 @@ impl Workspace {
     /// 终端页内让路判定：覆盖物照旧让路；若焦点在 GUI Agent Session 自己的 Composer
     /// 输入框内，**不让路**给 tab/分屏/抽屉类全局快捷键（只在焦点落在**别处**的输入框如
     /// 弹窗、Git 提交框、文件树改名框时让路）。与文档页 `active_tab_contains_focus` 同口径。
-    pub(super) fn yields_to_overlay_outside_agent(&self, window: &mut Window, cx: &mut App) -> bool {
+    pub(super) fn yields_to_overlay_outside_agent(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if !overlay::allows(overlay::Yield::ToOverlay) {
             return true;
         }

@@ -504,7 +504,10 @@ mod tests {
                 StoreEvent::AgentSessionsChanged,
             ]
         );
-        assert!(!StoreEvent::AgentSessionContentChanged.touches_agent_readers(), "热路径不重算");
+        assert!(
+            !StoreEvent::AgentSessionContentChanged.touches_agent_readers(),
+            "热路径不重算"
+        );
         assert!(!StoreEvent::PaneTitleChanged.touches_agent_readers());
     }
 

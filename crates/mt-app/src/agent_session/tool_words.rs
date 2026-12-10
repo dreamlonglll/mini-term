@@ -68,7 +68,11 @@ pub(super) fn run_call_counts_text(failed: usize, interrupted: usize) -> Option<
         parts.push(tr!("agentSession", "runFailedCount", count = failed));
     }
     if interrupted > 0 {
-        parts.push(tr!("agentSession", "runInterruptedCount", count = interrupted));
+        parts.push(tr!(
+            "agentSession",
+            "runInterruptedCount",
+            count = interrupted
+        ));
     }
     (!parts.is_empty()).then(|| parts.join(if is_zh() { "，" } else { ", " }))
 }
@@ -146,13 +150,21 @@ pub(super) fn subagent_state_text(state: SubagentGroupState, count: usize, total
         .to_string();
     }
     match state {
-        SubagentGroupState::Working => tr!("agentSession", "subagentStateWorkingCount", count = count),
-        SubagentGroupState::Failed => tr!("agentSession", "subagentStateFailedCount", count = count),
+        SubagentGroupState::Working => {
+            tr!("agentSession", "subagentStateWorkingCount", count = count)
+        }
+        SubagentGroupState::Failed => {
+            tr!("agentSession", "subagentStateFailedCount", count = count)
+        }
         _ => tr!("agentSession", "subagentStateStoppedCount", count = count),
     }
 }
 
 /// 「12k tokens」。
 pub(super) fn subagent_tokens_text(tokens: u64) -> String {
-    tr!("agentSession", "subagentTokens", amount = format_compact_tokens(tokens))
+    tr!(
+        "agentSession",
+        "subagentTokens",
+        amount = format_compact_tokens(tokens)
+    )
 }

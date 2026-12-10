@@ -379,7 +379,8 @@ impl TerminalArea {
                         if let Some(sid) = p.agent_session_id.as_ref() {
                             store.agent_view(sid).is_some()
                         } else {
-                            p.pty_id.is_some_and(|pty_id| store.terminal(pty_id).is_some())
+                            p.pty_id
+                                .is_some_and(|pty_id| store.terminal(pty_id).is_some())
                         }
                     });
                 Some((pane_id, has_view))
@@ -663,56 +664,58 @@ impl Render for TerminalArea {
                                 // `config.availableShells` 数据源、同一道 `<= 1` 闸)。
                                 // 唯一差别是 anchor:空态没有「当前 pane」可挨着放,传 None
                                 // (原版那边也是 `newTerminal(projectId)` 不带 targetPaneId)。
-                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                    let (shells, launchers) = pane_actions::new_terminal_menu_data(
-                                        this.store.read(cx),
-                                        &pid,
-                                    );
-                                    if !pane_actions::should_show_new_terminal_menu(
-                                        shells.len(),
-                                        launchers.len(),
-                                    ) {
-                                        this.store.update(cx, |store, cx| {
-                                            store.new_terminal(&pid, None, None, window, cx);
-                                        });
-                                        return;
-                                    }
-                                    let mut entries = pane_actions::new_terminal_menu_entries(
-                                        shells,
-                                        launchers,
-                                        {
-                                            let store = this.store.clone();
-                                            let pid = pid.clone();
-                                            move |shell, window, cx| {
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        let (shells, launchers) =
+                                            pane_actions::new_terminal_menu_data(
+                                                this.store.read(cx),
+                                                &pid,
+                                            );
+                                        if !pane_actions::should_show_new_terminal_menu(
+                                            shells.len(),
+                                            launchers.len(),
+                                        ) {
+                                            this.store.update(cx, |store, cx| {
+                                                store.new_terminal(&pid, None, None, window, cx);
+                                            });
+                                            return;
+                                        }
+                                        let mut entries = pane_actions::new_terminal_menu_entries(
+                                            shells,
+                                            launchers,
+                                            {
+                                                let store = this.store.clone();
                                                 let pid = pid.clone();
-                                                store.update(cx, |store, cx| {
-                                                    store.new_terminal(
-                                                        &pid,
-                                                        Some(shell),
-                                                        None,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        },
-                                        {
-                                            let store = this.store.clone();
-                                            let pid = pid.clone();
-                                            move |launcher, window, cx| {
+                                                move |shell, window, cx| {
+                                                    let pid = pid.clone();
+                                                    store.update(cx, |store, cx| {
+                                                        store.new_terminal(
+                                                            &pid,
+                                                            Some(shell),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                            {
+                                                let store = this.store.clone();
                                                 let pid = pid.clone();
-                                                store.update(cx, |store, cx| {
-                                                    store.new_terminal_from_launcher(
-                                                        &pid, &launcher, None, window, cx,
-                                                    );
-                                                });
-                                            }
-                                        },
-                                    );
-                                    if !this.store.read(cx).is_remote_project(&pid) {
-                                        let pid_gui = pid.clone();
-                                        entries.push(menu::separator());
-                                        entries.push(
+                                                move |launcher, window, cx| {
+                                                    let pid = pid.clone();
+                                                    store.update(cx, |store, cx| {
+                                                        store.new_terminal_from_launcher(
+                                                            &pid, &launcher, None, window, cx,
+                                                        );
+                                                    });
+                                                }
+                                            },
+                                        );
+                                        if !this.store.read(cx).is_remote_project(&pid) {
+                                            let pid_gui = pid.clone();
+                                            entries.push(menu::separator());
+                                            entries.push(
                                             MenuItem::new(t(
                                                 "projectList",
                                                 "menu.newAgentSession",
@@ -731,12 +734,22 @@ impl Render for TerminalArea {
                                             })
                                             .into(),
                                         );
-                                    }
-                                    // 关光了终端才会停在这一页 —— 「误关了最后一个」正好在这里找回
-                                    entries.push(menu::separator());
-                                    entries.push(reopen_closed_menu_item(&this.store, &pid, cx));
-                                    menu::show(click_position(event, window), entries, window, cx);
-                                }))
+                                        }
+                                        // 关光了终端才会停在这一页 —— 「误关了最后一个」正好在这里找回
+                                        entries.push(menu::separator());
+                                        entries.push(reopen_closed_menu_item(
+                                            &this.store,
+                                            &pid,
+                                            cx,
+                                        ));
+                                        menu::show(
+                                            click_position(event, window),
+                                            entries,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
                                 .child(format!("+ {}", t("terminalArea", "newTerminal"))),
                         )
                         .when(!is_remote, |el| {

@@ -89,7 +89,11 @@ pub fn new_rows_insert_index(anchor: &NewRowsAnchor, rows: &[NewRowsRow<'_>]) ->
     let first_new = from + rows[from..].iter().position(|r| r.counts)?;
     // 锚在最前时插在第一条正文行之前（越过加载条、分叉分隔线这些非正文行）；
     // 锚在某行之后时紧贴那行（中间的活动行也算新到的那一段）
-    Some(if anchor.after.is_none() { first_new } else { from })
+    Some(if anchor.after.is_none() {
+        first_new
+    } else {
+        from
+    })
 }
 
 #[cfg(test)]
@@ -97,11 +101,19 @@ mod tests {
     use super::*;
 
     fn row(key: &str, size: usize) -> NewRowsRow<'_> {
-        NewRowsRow { key, counts: true, size }
+        NewRowsRow {
+            key,
+            counts: true,
+            size,
+        }
     }
 
     fn chrome(key: &str) -> NewRowsRow<'_> {
-        NewRowsRow { key, counts: false, size: 0 }
+        NewRowsRow {
+            key,
+            counts: false,
+            size: 0,
+        }
     }
 
     #[test]
@@ -112,7 +124,12 @@ mod tests {
         // 没有新行：不画
         assert_eq!(new_rows_anchor(&left, &before), None);
         // 只多了活动行：不画
-        let only_activity = [chrome("loader"), row("u1", 5), row("a1", 10), chrome("activity")];
+        let only_activity = [
+            chrome("loader"),
+            row("u1", 5),
+            row("a1", 10),
+            chrome("activity"),
+        ];
         assert_eq!(new_rows_anchor(&left, &only_activity), None);
         let after = [row("u1", 5), row("a1", 10), row("u2", 3), row("a2", 7)];
         let anchor = new_rows_anchor(&left, &after).expect("有新行");
@@ -124,7 +141,13 @@ mod tests {
     fn a_reply_that_kept_growing_counts_as_missed() {
         let before = [row("u1", 5), row("a1", 10)];
         let left = new_rows_left_at(&before, Some("a1"));
-        assert_eq!(left.writing, Some(WritingRow { key: "a1".into(), size: 10 }));
+        assert_eq!(
+            left.writing,
+            Some(WritingRow {
+                key: "a1".into(),
+                size: 10
+            })
+        );
         // 没长：照旧画在它之后（这里没有新行，不画）
         assert_eq!(new_rows_anchor(&left, &before), None);
         // 长了：画在它之前
@@ -169,7 +192,9 @@ mod tests {
 
     #[test]
     fn anchor_row_gone_leaves_no_marker() {
-        let anchor = NewRowsAnchor { after: Some("gone".into()) };
+        let anchor = NewRowsAnchor {
+            after: Some("gone".into()),
+        };
         assert_eq!(new_rows_insert_index(&anchor, &[row("u1", 5)]), None);
     }
 }

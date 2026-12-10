@@ -41,7 +41,11 @@ pub(super) fn resolve_context_metrics(state: &AgentThreadState) -> Option<Contex
         return None;
     }
     let ratio = (used as f64 / window as f64).clamp(0.0, 1.0) as f32;
-    Some(ContextRingMetrics { used, window, ratio })
+    Some(ContextRingMetrics {
+        used,
+        window,
+        ratio,
+    })
 }
 
 /// 按占用比例返回语义色：`>= 90%` 红、`>= 75%` 琥珀、其余强调色。
@@ -99,8 +103,8 @@ fn render_ring_canvas(ratio: f32, track_color: Hsla, active_color: Hsla) -> impl
         move |bounds: Bounds<Pixels>, _state: (), window: &mut Window, _cx: &mut App| {
             let cx_f = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
             let cy_f = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
-            let r = (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) * 0.5 - 2.0)
-                .max(2.0);
+            let r =
+                (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) * 0.5 - 2.0).max(2.0);
             let stroke_w = px(2.0);
 
             // 底环：360° 完整圆周
@@ -108,11 +112,7 @@ fn render_ring_canvas(ratio: f32, track_color: Hsla, active_color: Hsla) -> impl
                 window.paint_path(track, track_color);
             }
             // 进度弧：至少给一点可见弧段（只要 used > 0）
-            let draw_ratio = if ratio > 0.0 {
-                ratio.max(0.03)
-            } else {
-                0.0
-            };
+            let draw_ratio = if ratio > 0.0 { ratio.max(0.03) } else { 0.0 };
             if draw_ratio > 0.0
                 && let Some(arc) = build_arc_path(cx_f, cy_f, r, draw_ratio, stroke_w)
             {
@@ -281,12 +281,7 @@ pub(super) fn render_context_popover(
     )
 }
 
-fn metric_row(
-    label: &str,
-    value: String,
-    tokens: ChatTokens,
-    typo: ChatTypography,
-) -> gpui::Div {
+fn metric_row(label: &str, value: String, tokens: ChatTokens, typo: ChatTypography) -> gpui::Div {
     div()
         .flex()
         .items_center()

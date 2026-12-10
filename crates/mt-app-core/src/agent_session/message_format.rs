@@ -256,11 +256,7 @@ pub fn code_fence_language_label(tag: Option<&str>) -> Option<String> {
         return Some(label.to_string());
     }
     if let Some(alias) = lookup(LANGUAGE_ALIASES, &key) {
-        return Some(
-            lookup(KNOWN_LANGUAGES, alias)
-                .unwrap_or(alias)
-                .to_string(),
-        );
+        return Some(lookup(KNOWN_LANGUAGES, alias).unwrap_or(alias).to_string());
     }
     Some(
         lookup(EXTRA_LANGUAGE_LABELS, &key)
@@ -410,7 +406,12 @@ pub fn parse_compaction_sizes(details: Option<&str>) -> CompactionSizes {
     else {
         return CompactionSizes::default();
     };
-    let read = |key: &str| value.get(key).and_then(serde_json::Value::as_u64).filter(|&n| n > 0);
+    let read = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)
+    };
     CompactionSizes {
         before: read("preTokens"),
         after: read("postTokens"),
@@ -505,7 +506,10 @@ mod tests {
                 time: "22:00".into()
             }
         );
-        assert_eq!(format_message_time_full(at(2026, 3, 3, 15, 4)), "2026-03-03 15:04:00");
+        assert_eq!(
+            format_message_time_full(at(2026, 3, 3, 15, 4)),
+            "2026-03-03 15:04:00"
+        );
         assert_eq!(month_short_en(3), "Mar");
         assert_eq!(month_short_en(0), "");
     }
@@ -514,16 +518,43 @@ mod tests {
     fn 代码块语言名按orca归一() {
         assert_eq!(code_fence_language_label(None), None);
         assert_eq!(code_fence_language_label(Some("  ")), None);
-        assert_eq!(code_fence_language_label(Some("ts")).as_deref(), Some("TypeScript"));
-        assert_eq!(code_fence_language_label(Some("RS")).as_deref(), Some("Rust"));
-        assert_eq!(code_fence_language_label(Some("sh")).as_deref(), Some("Shell"));
-        assert_eq!(code_fence_language_label(Some("bash")).as_deref(), Some("Bash"));
-        assert_eq!(code_fence_language_label(Some("text")).as_deref(), Some("Plain text"));
-        assert_eq!(code_fence_language_label(Some("csharp")).as_deref(), Some("C#"));
-        assert_eq!(code_fence_language_label(Some("tsx")).as_deref(), Some("TSX"));
-        assert_eq!(code_fence_language_label(Some("c++")).as_deref(), Some("C++"));
+        assert_eq!(
+            code_fence_language_label(Some("ts")).as_deref(),
+            Some("TypeScript")
+        );
+        assert_eq!(
+            code_fence_language_label(Some("RS")).as_deref(),
+            Some("Rust")
+        );
+        assert_eq!(
+            code_fence_language_label(Some("sh")).as_deref(),
+            Some("Shell")
+        );
+        assert_eq!(
+            code_fence_language_label(Some("bash")).as_deref(),
+            Some("Bash")
+        );
+        assert_eq!(
+            code_fence_language_label(Some("text")).as_deref(),
+            Some("Plain text")
+        );
+        assert_eq!(
+            code_fence_language_label(Some("csharp")).as_deref(),
+            Some("C#")
+        );
+        assert_eq!(
+            code_fence_language_label(Some("tsx")).as_deref(),
+            Some("TSX")
+        );
+        assert_eq!(
+            code_fence_language_label(Some("c++")).as_deref(),
+            Some("C++")
+        );
         // 不认识的标签原样显示
-        assert_eq!(code_fence_language_label(Some("MyDSL")).as_deref(), Some("MyDSL"));
+        assert_eq!(
+            code_fence_language_label(Some("MyDSL")).as_deref(),
+            Some("MyDSL")
+        );
     }
 
     #[test]
@@ -532,9 +563,15 @@ mod tests {
         assert_eq!(clipboard_line_endings("a\nb\n", true), "a\r\nb\r\n");
         // 已是 CRLF 的不重复加
         assert_eq!(clipboard_line_endings("a\r\nb", true), "a\r\nb");
-        assert!(matches!(clipboard_line_endings("single", true), Cow::Borrowed(_)));
+        assert!(matches!(
+            clipboard_line_endings("single", true),
+            Cow::Borrowed(_)
+        ));
         let big = "x\n".repeat(CLIPBOARD_CRLF_MAX_BYTES);
-        assert!(matches!(clipboard_line_endings(&big, true), Cow::Borrowed(_)));
+        assert!(matches!(
+            clipboard_line_endings(&big, true),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -569,22 +606,46 @@ mod tests {
         assert!(!retry_is_server_busy(None, Some("Rate-Limit"), ""));
         assert!(!retry_is_server_busy(None, None, "HTTP 429 from upstream"));
         // 有状态码时以状态码为准（orca 只在没有状态码时看原文里的 429）
-        assert!(retry_is_server_busy(Some(500), None, "HTTP 429 from upstream"));
-        assert!(retry_is_server_busy(None, None, "error 4290"), "4290 不是 429");
-        assert!(retry_is_server_busy(Some(529), Some("overloaded_error"), "Overloaded"));
+        assert!(retry_is_server_busy(
+            Some(500),
+            None,
+            "HTTP 429 from upstream"
+        ));
+        assert!(
+            retry_is_server_busy(None, None, "error 4290"),
+            "4290 不是 429"
+        );
+        assert!(retry_is_server_busy(
+            Some(529),
+            Some("overloaded_error"),
+            "Overloaded"
+        ));
         assert!(retry_is_server_busy(Some(503), None, ""));
-        assert!(!retry_is_server_busy(None, None, "Rate limit reached, retrying"));
+        assert!(!retry_is_server_busy(
+            None,
+            None,
+            "Rate limit reached, retrying"
+        ));
         assert!(retry_is_server_busy(None, None, "server is overloaded"));
         assert!(retry_is_server_busy(None, None, "Reconnecting... 2/5"));
-        assert_eq!(retry_fallback_message(Some(529)).as_deref(), Some("529 Overloaded"));
+        assert_eq!(
+            retry_fallback_message(Some(529)).as_deref(),
+            Some("529 Overloaded")
+        );
         assert_eq!(
             retry_fallback_message(Some(429)).as_deref(),
             Some("429 Too Many Requests")
         );
         assert_eq!(retry_fallback_message(Some(418)).as_deref(), Some("418"));
         assert_eq!(retry_fallback_message(None), None);
-        assert_eq!(parse_retry_attempt_ratio("Reconnecting... 2/5"), Some((2, 5)));
-        assert_eq!(parse_retry_attempt_ratio("  reconnecting… 1 / 3 "), Some((1, 3)));
+        assert_eq!(
+            parse_retry_attempt_ratio("Reconnecting... 2/5"),
+            Some((2, 5))
+        );
+        assert_eq!(
+            parse_retry_attempt_ratio("  reconnecting… 1 / 3 "),
+            Some((1, 3))
+        );
         assert_eq!(parse_retry_attempt_ratio("Reconnecting... 6/5"), None);
         assert_eq!(parse_retry_attempt_ratio("Reconnecting 2/5"), None);
         assert_eq!(parse_retry_attempt_ratio("stream error"), None);
@@ -599,7 +660,10 @@ mod tests {
         let json = compaction_details_json(sizes).unwrap();
         assert_eq!(parse_compaction_sizes(Some(&json)), sizes);
         assert_eq!(compaction_details_json(CompactionSizes::default()), None);
-        assert_eq!(parse_compaction_sizes(Some("not json")), CompactionSizes::default());
+        assert_eq!(
+            parse_compaction_sizes(Some("not json")),
+            CompactionSizes::default()
+        );
         assert_eq!(parse_compaction_sizes(None), CompactionSizes::default());
         assert_eq!(
             parse_compaction_sizes(Some(r#"{"preTokens":0,"postTokens":12}"#)),
@@ -623,7 +687,10 @@ mod tests {
         let ex = reply_excerpt(&long);
         assert_eq!(ex.chars().count(), 501);
         assert!(ex.ends_with('…'));
-        assert_eq!(reply_quote_first_line("\n\n  第一行 \n第二行"), Some("第一行"));
+        assert_eq!(
+            reply_quote_first_line("\n\n  第一行 \n第二行"),
+            Some("第一行")
+        );
         assert_eq!(reply_quote_first_line("  \n "), None);
     }
 }

@@ -72,7 +72,12 @@ impl ChatTypography {
         )
     }
 
-    pub fn with(font_size: u32, code_font_size: u32, line_height: f32, width: ChatContentWidth) -> Self {
+    pub fn with(
+        font_size: u32,
+        code_font_size: u32,
+        line_height: f32,
+        width: ChatContentWidth,
+    ) -> Self {
         Self::from_scale(
             ChatTypeScale::resolve(font_size, code_font_size, line_height),
             width,
@@ -260,7 +265,10 @@ impl ChatTokens {
     /// 从当前 mini-term 主题色盘推导整套聊天配色 token（缺省对比度，测试用）。
     #[cfg(test)]
     pub fn resolve(has_bg_art: bool) -> Self {
-        Self::resolve_with(has_bg_art, mt_app_core::agent_session::CHAT_CONTRAST_DEFAULT)
+        Self::resolve_with(
+            has_bg_art,
+            mt_app_core::agent_session::CHAT_CONTRAST_DEFAULT,
+        )
     }
 
     /// 从当前 mini-term 主题色盘推导整套聊天配色 token，带对比度设置（50–150）。
@@ -365,9 +373,21 @@ impl ChatTokens {
             chip_hover_bg: fg_at(0.08),
             quiet_hover_bg: fg_at(0.10),
             option_ring: fg_at(0.45),
-            success_soft_bg: ui::with_alpha(Hsla { a: 1.0, ..src.success }, 0.16),
+            success_soft_bg: ui::with_alpha(
+                Hsla {
+                    a: 1.0,
+                    ..src.success
+                },
+                0.16,
+            ),
             primary_hover: fg_at(strong_mix * 0.90),
-            error_icon: ui::with_alpha(Hsla { a: 1.0, ..src.error }, 0.70),
+            error_icon: ui::with_alpha(
+                Hsla {
+                    a: 1.0,
+                    ..src.error
+                },
+                0.70,
+            ),
             row_hover_bg: fg_at(0.09 * 0.20),
             task_dock_bg: fg_at(0.07 * 0.30),
             sheet_bg: surface(if is_dark { solid(0.03) } else { opaque_bg }, 0.92),
@@ -464,7 +484,10 @@ mod tests {
         assert!(close(dark.question_option_border.a, 0.12));
         // primary 是单色强调前景，primary-foreground 是画布
         assert!(close(dark.accent.a, 0.98));
-        assert_eq!(dark.accent.h, ui::with_alpha(mt_ui::rgb8(0xf0, 0xec, 0xe6), 1.0).h);
+        assert_eq!(
+            dark.accent.h,
+            ui::with_alpha(mt_ui::rgb8(0xf0, 0xec, 0xe6), 1.0).h
+        );
         assert_eq!(dark.primary_fg, dark.canvas_solid);
 
         let light = ChatTokens::from_theme(light_src(), false, false, 100);
@@ -473,7 +496,10 @@ mod tests {
         assert!(close(light.text_subtle.a, 0.62));
         assert!(close(light.text_hint.a, 0.62 * 0.72));
         // 亮色 composer 底就是画布
-        assert_eq!(light.composer_bg, ui::with_alpha(mt_ui::rgb8(0xff, 0xff, 0xff), 1.0));
+        assert_eq!(
+            light.composer_bg,
+            ui::with_alpha(mt_ui::rgb8(0xff, 0xff, 0xff), 1.0)
+        );
 
         // 透明背景图下保持 ≥80% 卡片与输入卡不透明度
         let glass = ChatTokens::from_theme(dark_src(), true, true, 100);
@@ -530,19 +556,61 @@ mod tests {
         };
         use mt_ui::theme_bridge::Appearance;
         const NAMES: &[&str] = &[
-            "attribute", "boolean", "comment", "comment.doc", "constant", "constructor",
-            "embedded", "emphasis", "emphasis.strong", "enum", "function", "hint", "keyword",
-            "label", "link_text", "link_uri", "number", "operator", "predictive", "preproc",
-            "primary", "property", "punctuation", "punctuation.bracket", "punctuation.delimiter",
-            "punctuation.list_marker", "punctuation.special", "string", "string.escape",
-            "string.regex", "string.special", "string.special.symbol", "tag", "tag.doctype",
-            "text.code.span", "text.literal", "title", "type", "variable", "variable.special",
+            "attribute",
+            "boolean",
+            "comment",
+            "comment.doc",
+            "constant",
+            "constructor",
+            "embedded",
+            "emphasis",
+            "emphasis.strong",
+            "enum",
+            "function",
+            "hint",
+            "keyword",
+            "label",
+            "link_text",
+            "link_uri",
+            "number",
+            "operator",
+            "predictive",
+            "preproc",
+            "primary",
+            "property",
+            "punctuation",
+            "punctuation.bracket",
+            "punctuation.delimiter",
+            "punctuation.list_marker",
+            "punctuation.special",
+            "string",
+            "string.escape",
+            "string.regex",
+            "string.special",
+            "string.special.symbol",
+            "tag",
+            "tag.doctype",
+            "text.code.span",
+            "text.literal",
+            "title",
+            "type",
+            "variable",
+            "variable.special",
             "variant",
             // tree-sitter 查询里常见、表里没有、靠前缀回落的名字（`pub fn add(a: i32, b: i32)`
             // 的参数名就是 `variable.parameter`，`i32` 是 `type.builtin`）
-            "variable.parameter", "variable.builtin", "variable.member", "type.builtin",
-            "function.method", "function.builtin", "function.macro", "keyword.function",
-            "keyword.modifier", "constant.builtin", "string.documentation", "comment.line",
+            "variable.parameter",
+            "variable.builtin",
+            "variable.member",
+            "type.builtin",
+            "function.method",
+            "function.builtin",
+            "function.macro",
+            "keyword.function",
+            "keyword.modifier",
+            "constant.builtin",
+            "string.documentation",
+            "comment.line",
         ];
         for (appearance, palette) in [
             (Appearance::Dark, crate::ui::Palette::dark()),

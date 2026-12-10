@@ -22,49 +22,47 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    EntityInputHandler as _, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
+    App, AppContext as _, Bounds, Context, Entity, EntityInputHandler as _, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
     MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, actions, canvas, div,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, canvas, div,
     prelude::FluentBuilder as _, px, relative,
 };
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::diff::DiffState;
 use gpui_component::input::{
     InlineToken, InlineTokenClickEvent, InputContent, InputEvent, InputState, TextareaState,
 };
-use mt_app_core::agent_session::{
-    AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
-    AgentThreadState, FollowUpBehavior, STEER_CHORD_HOLD_MS, SteerPreview,
-    ComposerPlaceholder, ToolbarFit, composer_placeholder, ModelPickerRow, model_picker_rows,
-    running_send_behavior,
-    BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft, ComposerHistoryCursor, ComposerSendAction, ComposerSubmission,
-    ComposerTriggerKind, DraftInlineToken, InlinePillKind, KeyedRow,
-    LARGE_PASTE_THRESHOLD_BYTES, MessageAttachment, NoticeAction, PendingInteraction,
-    PermissionMode, PlanStep, QueuedEditOutcome, ReplyQuote, RowDiff,
-    SkillSourceKind, SlashMenuItem, TimelineItem, TurnStatus, append_draft_text,
-    count_missing_images, decode_pill_token_id, detect_composer_trigger, diff_keyed_rows,
-    encode_pill_token_id, extend_replacement_range_for_trailing_space,
-    extract_candidate_file_paths, normalize_patch_for_diff_viewer, rank_file_completions,
-    replace_text_range, reply_excerpt, resolve_composer_enter_action, resolve_skill_source_kind,
-    search_skill_items, serialize_composer_submission,
-    skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
-    ComposerNoticeKind, ComposerNotices, ForkCommandTarget, HostSlashCommand, ModelArgMatch,
-    fork_command_target, parse_host_slash_command,
-    rank_slash_menu_items, resolve_effort_argument, resolve_model_argument, strip_hidden_characters,
-    HiddenCharKind, IntakeCandidate, MAX_ATTACHMENTS_PER_INTAKE, plan_attachment_intake,
-    quote_block_for_composer, NewRowsAnchor, NewRowsLeftAt, new_rows_anchor, new_rows_left_at,
-};
+use gpui_component::scroll::ScrollableElement as _;
 use mt_app_core::agent_session::chat_layout::{
     DockFitApplies, DockFitMeasure, DockFitState, DockSpan, JUMP_BUTTON_BOTTOM_UNITS,
     JUMP_BUTTON_HIDDEN_SHIFT_PX, JUMP_BUTTON_SIZE_PX, JUMP_BUTTON_TRANSITION_MS,
-    PANE_HEADER_BUTTON_WIDTH_PX, PANE_HEADER_HEIGHT_PX, PANE_HEADER_ICON_PX, ReaderScroll,
-    RootKey, RootKeyRoute, TRANSCRIPT_BOTTOM_UNITS, TRANSCRIPT_TOP_UNITS, WIDE_VIEWPORT_PX,
+    PANE_HEADER_BUTTON_WIDTH_PX, PANE_HEADER_HEIGHT_PX, PANE_HEADER_ICON_PX, ReaderScroll, RootKey,
+    RootKeyRoute, TRANSCRIPT_BOTTOM_UNITS, TRANSCRIPT_TOP_UNITS, WIDE_VIEWPORT_PX,
     chat_font_size_action_enabled, chat_font_size_for_action, empty_state_compact, rail_fits,
     reader_scroll_for_key, root_key_route, timeline_floor_px, transcript_inset_x_px,
 };
 use mt_app_core::agent_session::session_context_for_copy;
+use mt_app_core::agent_session::{
+    AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
+    AgentThreadState, BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft,
+    ComposerHistoryCursor, ComposerNoticeKind, ComposerNotices, ComposerPlaceholder,
+    ComposerSendAction, ComposerSubmission, ComposerTriggerKind, DraftInlineToken,
+    FollowUpBehavior, ForkCommandTarget, HiddenCharKind, HostSlashCommand, InlinePillKind,
+    IntakeCandidate, KeyedRow, LARGE_PASTE_THRESHOLD_BYTES, MAX_ATTACHMENTS_PER_INTAKE,
+    MessageAttachment, ModelArgMatch, ModelPickerRow, NewRowsAnchor, NewRowsLeftAt, NoticeAction,
+    PendingInteraction, PermissionMode, PlanStep, QueuedEditOutcome, ReplyQuote, RowDiff,
+    STEER_CHORD_HOLD_MS, SkillSourceKind, SlashMenuItem, SteerPreview, TimelineItem, ToolbarFit,
+    TurnStatus, append_draft_text, composer_placeholder, count_missing_images,
+    decode_pill_token_id, detect_composer_trigger, diff_keyed_rows, encode_pill_token_id,
+    extend_replacement_range_for_trailing_space, extract_candidate_file_paths, fork_command_target,
+    model_picker_rows, new_rows_anchor, new_rows_left_at, normalize_patch_for_diff_viewer,
+    parse_host_slash_command, plan_attachment_intake, quote_block_for_composer,
+    rank_file_completions, rank_slash_menu_items, replace_text_range, reply_excerpt,
+    resolve_composer_enter_action, resolve_effort_argument, resolve_model_argument,
+    resolve_skill_source_kind, running_send_behavior, search_skill_items,
+    serialize_composer_submission, skills_for_slash_menu, slash_commands_for_slash_menu,
+    slash_items_for_prompt_position, strip_hidden_characters,
+};
 use mt_service::agent_session::{AgentSessionManager, QueuedEditStart, SubmissionRoute};
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -114,9 +112,9 @@ mod tool_words;
 
 pub use composer::COMPOSER_CONTEXT;
 use goal::goal_mode_available;
-use mt_app_core::agent_session::{is_bare_goal_command, parse_side_chat_command};
 pub(crate) use icons::ICON_SPARKLE;
 pub use interaction::{APPROVAL_CARD_CONTEXT, QUESTION_LINE_CONTEXT};
+use mt_app_core::agent_session::{is_bare_goal_command, parse_side_chat_command};
 pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
 
 actions!(
@@ -138,12 +136,12 @@ impl EventEmitter<AgentViewEvent> for AgentSessionView {}
 use code_block::SessionCodeFeedback;
 use diff_view::DiffStateCache;
 use icons::{
-    ICON_ALERT, ICON_ARROW_DOWN, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
-    ICON_CLOSE, ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PLUS,
-    ICON_PAPERCLIP, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
+    ICON_ALERT, ICON_ARROW_DOWN, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD, ICON_CLOSE,
+    ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PAPERCLIP, ICON_PLUS,
+    ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
 };
-use scroller::ChatScrollerState;
 use interaction::InteractionCardState;
+use scroller::ChatScrollerState;
 use theme::{ChatTokens, ChatTypography};
 use timeline::{
     HistoryLoaderPhase, ProjectOptions, TimelineRow, WorkLogEntry, project_rows_with_options,
@@ -236,7 +234,10 @@ pub(super) enum CompletionAction {
     InsertFile(String),
     InsertSkill(String),
     /// agent 自己的斜杠命令：Tab 只补全成 `/name `；`dispatch`（位于句首）时 Enter / 点击直接发出。
-    ProviderCommand { name: String, dispatch: bool },
+    ProviderCommand {
+        name: String,
+        dispatch: bool,
+    },
     /// 宿主命令（`/model` `/effort` `/plan` `/default`）：Enter / 点击执行，Tab 只补全文本。
     Host(BuiltinSlashCommand),
 }
@@ -493,8 +494,11 @@ impl AgentSessionView {
         let initial_revision = manager.session_revision(&id);
         let initial_state = manager.snapshot(&id);
         let initial_applied_mode = initial_state.as_ref().and_then(|st| {
-            matches!(st.status, AgentRunStatus::Working | AgentRunStatus::Stopping)
-                .then_some(st.permission_mode)
+            matches!(
+                st.status,
+                AgentRunStatus::Working | AgentRunStatus::Stopping
+            )
+            .then_some(st.permission_mode)
         });
         let empty_verified = HashMap::new();
         let initial_rows = initial_state
@@ -518,26 +522,28 @@ impl AgentSessionView {
         let scroller_state = cx.new(|cx| ChatScrollerState::new(row_count, cx));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
-            match event {
-                StoreEvent::AgentSessionsChanged => {
-                    this.on_store_agent_event(false, window, cx);
+        subs.push(
+            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
+                match event {
+                    StoreEvent::AgentSessionsChanged => {
+                        this.on_store_agent_event(false, window, cx);
+                    }
+                    StoreEvent::AgentSessionContentChanged => {
+                        this.on_store_agent_event(true, window, cx);
+                    }
+                    StoreEvent::Config(_) => {
+                        // 字号 / 宽度变更会影响每行折行高度，触发重测
+                        this.scroller_state.update(cx, |scroller, cx| {
+                            if scroller.item_count() > 0 {
+                                scroller.remeasure(cx);
+                            }
+                        });
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                StoreEvent::AgentSessionContentChanged => {
-                    this.on_store_agent_event(true, window, cx);
-                }
-                StoreEvent::Config(_) => {
-                    // 字号 / 宽度变更会影响每行折行高度，触发重测
-                    this.scroller_state.update(cx, |scroller, cx| {
-                        if scroller.item_count() > 0 {
-                            scroller.remeasure(cx);
-                        }
-                    });
-                    cx.notify();
-                }
-                _ => {}
-            }
-        }));
+            }),
+        );
         // 跟随态 / 「回到最新」显隐变了才会通知（见 `ChatScrollerState::on_scrolled`）
         subs.push(cx.observe(&scroller_state, |_, _, cx| cx.notify()));
         // R5#8：窗口失去激活也算读者离开
@@ -552,8 +558,10 @@ impl AgentSessionView {
             });
             cx.notify();
         }));
-        subs.push(
-            cx.subscribe_in(&composer_input, window, |this, _, event: &InputEvent, window, cx| {
+        subs.push(cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
                         let recalled = this.history_recalled_text.as_deref()
@@ -584,8 +592,8 @@ impl AgentSessionView {
                     }
                     _ => {}
                 }
-            }),
-        );
+            },
+        ));
         subs.push(cx.subscribe_in(
             &queue_edit_input,
             window,
@@ -600,29 +608,25 @@ impl AgentSessionView {
                 _ => {}
             },
         ));
-        subs.push(
-            cx.subscribe_in(
-                &model_search_input,
-                window,
-                |_this, _, event: &InputEvent, _window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            ),
-        );
-        subs.push(
-            cx.subscribe_in(
-                &find_input,
-                window,
-                |this, _, event: &InputEvent, _window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.on_find_query_changed(cx);
-                        cx.notify();
-                    }
-                },
-            ),
-        );
+        subs.push(cx.subscribe_in(
+            &model_search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &find_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.on_find_query_changed(cx);
+                    cx.notify();
+                }
+            },
+        ));
 
         let mut view = Self {
             id,
@@ -791,7 +795,12 @@ impl AgentSessionView {
 
     /// 「Fork from this response」（orca `useNativeChatFork.request` + `launchNativeChatFork`）：后台把
     /// 本会话复制到 `turn_seq`（含）成新会话，开在本页签右侧并激活；失败只提示，本会话不变。
-    pub(super) fn fork_from_turn(&mut self, turn_seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn fork_from_turn(
+        &mut self,
+        turn_seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.fork_pending.is_some() {
             return;
         }
@@ -841,7 +850,11 @@ impl AgentSessionView {
 
     /// `/fork`（orca `nativeChatForkCommand`）：从最新一个可分叉的已结束回合分叉；分叉中、正在回复且
     /// 之前没有可分叉的回合、或还没有回复时，在提示条里说明。
-    fn run_fork_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+    fn run_fork_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.fork_pending.is_some() {
             return Err(t("agentSession", "forkPending").to_string());
         }
@@ -899,7 +912,12 @@ impl AgentSessionView {
 
     /// 收到无载荷 `StoreEvent` 时的零拷贝版本比对 + 隐藏视图标脏短路（P0-1），
     /// 并在首次进入隐藏脏态时记住当前尾行 key 以便切回时展示 NEW 分隔线（§5.1）。
-    fn on_store_agent_event(&mut self, throttled: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_store_agent_event(
+        &mut self,
+        throttled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let rev = self.manager.session_revision(&self.id);
         if rev == self.last_seen_revision {
             return;
@@ -1054,7 +1072,10 @@ impl AgentSessionView {
                 .read(cx)
                 .focus_handle(cx)
                 .contains_focused(window, cx)
-            || self.interaction_card.card_focus.contains_focused(window, cx)
+            || self
+                .interaction_card
+                .card_focus
+                .contains_focused(window, cx)
             || self
                 .interaction_card
                 .reason_input
@@ -1120,7 +1141,12 @@ impl AgentSessionView {
         self.sync_background_timers(state.as_ref(), is_visible, cx);
         // 同步运行中回合实际使用的权限模式，供「下一条生效」tooltip 判断
         match state.as_ref() {
-            Some(st) if matches!(st.status, AgentRunStatus::Working | AgentRunStatus::Stopping) => {
+            Some(st)
+                if matches!(
+                    st.status,
+                    AgentRunStatus::Working | AgentRunStatus::Stopping
+                ) =>
+            {
                 if self.applied_turn_mode.is_none() {
                     self.applied_turn_mode = Some(st.permission_mode);
                 }
@@ -1298,7 +1324,11 @@ impl AgentSessionView {
 
     /// §5.2 / R3#36：从助手正文与推理正文里提取没检查过的候选路径，在后台批量 stat，存在的
     /// 文件与目录记下来。每个回合结束时清掉「不存在」的记录重查一遍：本回合新建的文件也会变成链接。
-    fn schedule_file_path_verification(&mut self, state: &AgentThreadState, cx: &mut Context<Self>) {
+    fn schedule_file_path_verification(
+        &mut self,
+        state: &AgentThreadState,
+        cx: &mut Context<Self>,
+    ) {
         let settled_seq = state
             .turns
             .iter()
@@ -1419,13 +1449,14 @@ impl AgentSessionView {
         is_visible: bool,
         cx: &mut Context<Self>,
     ) {
-        let is_empty_connecting = state.is_some_and(|st| {
-            st.turns.is_empty() && st.status == AgentRunStatus::Connecting
-        });
+        let is_empty_connecting =
+            state.is_some_and(|st| st.turns.is_empty() && st.status == AgentRunStatus::Connecting);
         if is_empty_connecting {
             if !self.connecting_spinner_visible && self.connecting_delay_task.is_none() {
                 self.connecting_delay_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(CONNECTING_SPINNER_DELAY).await;
+                    cx.background_executor()
+                        .timer(CONNECTING_SPINNER_DELAY)
+                        .await;
                     let _ = this.update(cx, |this, cx| {
                         this.connecting_delay_task = None;
                         if this.snapshot(cx).is_some_and(|st| {
@@ -1442,9 +1473,8 @@ impl AgentSessionView {
             self.connecting_delay_task = None;
         }
 
-        let has_active_turn = state.is_some_and(|st| {
-            st.turns.iter().any(|t| t.status == TurnStatus::InProgress)
-        });
+        let has_active_turn =
+            state.is_some_and(|st| st.turns.iter().any(|t| t.status == TurnStatus::InProgress));
         if has_active_turn && is_visible {
             if self.elapsed_timer_task.is_none() {
                 self.elapsed_timer_task = Some(cx.spawn(async move |this, cx| {
@@ -1504,7 +1534,9 @@ impl AgentSessionView {
     pub(super) fn mark_message_copied(&mut self, id: String, cx: &mut Context<Self>) {
         self.copied_msg_id = Some(id.clone());
         self.copy_reset_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(MESSAGE_COPIED_DURATION).await;
+            cx.background_executor()
+                .timer(MESSAGE_COPIED_DURATION)
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.copied_msg_id.as_deref() == Some(id.as_str()) {
                     this.copied_msg_id = None;
@@ -1553,7 +1585,9 @@ impl AgentSessionView {
         });
         self.landing_row_key = Some(key.clone());
         self.landing_reset_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(MESSAGE_COPIED_DURATION).await;
+            cx.background_executor()
+                .timer(MESSAGE_COPIED_DURATION)
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.landing_row_key.as_deref() == Some(key.as_str()) {
                     this.landing_row_key = None;
@@ -1719,7 +1753,11 @@ impl AgentSessionView {
 
     /// 被回复的原消息是否还在时间线里（回退 / 分页卸载后不在，回复条写「Message unavailable」）。
     pub(super) fn reply_target_available(&self, state: &AgentThreadState) -> bool {
-        let Some(mid) = self.reply_quote.as_ref().and_then(|q| q.message_id.as_deref()) else {
+        let Some(mid) = self
+            .reply_quote
+            .as_ref()
+            .and_then(|q| q.message_id.as_deref())
+        else {
             return false;
         };
         if self.cached_rows.iter().any(|r| r.message_id() == Some(mid)) {
@@ -2050,7 +2088,12 @@ impl AgentSessionView {
     }
 
     /// 选模型：立刻写入，弹层保持打开、焦点留在搜索框（orca 选中后不关）。
-    pub(super) fn choose_model(&mut self, model: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_model(
+        &mut self,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_model(model, cx);
         self.model_search_input.update(cx, |inp, cx| {
             inp.focus_handle(cx).focus(window, cx);
@@ -2312,7 +2355,12 @@ impl AgentSessionView {
         // Markdown 行键（R1#41）：围栏代码块里 Enter 换行、不发送
         if !ctrl_or_cmd
             && !shift
-            && self.try_markdown_key(mt_app_core::agent_session::MarkdownKey::Enter, false, window, cx)
+            && self.try_markdown_key(
+                mt_app_core::agent_session::MarkdownKey::Enter,
+                false,
+                window,
+                cx,
+            )
         {
             return;
         }
@@ -2412,12 +2460,8 @@ impl AgentSessionView {
             return;
         }
         let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
-        let (body_text, attachments) = serialize_composer_submission(
-            &draft.text,
-            &draft.tokens,
-            &draft.attachments,
-            &cwd,
-        );
+        let (body_text, attachments) =
+            serialize_composer_submission(&draft.text, &draft.tokens, &draft.attachments, &cwd);
         if body_text.is_empty() && attachments.is_empty() && self.reply_quote.is_none() {
             return;
         }
@@ -2430,7 +2474,8 @@ impl AgentSessionView {
         self.draft_save_task = None;
         self.composer_notices.on_draft_cleared();
         // 发出去了：旧的发送 / 命令错误一并清掉（orca 同上 `run_host_command`）
-        self.composer_notices.clear_kind(ComposerNoticeKind::CommandError);
+        self.composer_notices
+            .clear_kind(ComposerNoticeKind::CommandError);
         self.history_cursor.exit_on_edit();
         self.suppress_history_exit = true;
         self.composer_input.update(cx, |input, cx| {
@@ -2697,7 +2742,11 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         // 立即发送正在编辑的那条：放下编辑，发的是队列里那份
-        if self.editing_queued.as_ref().is_some_and(|(id, _)| *id == queue_id) {
+        if self
+            .editing_queued
+            .as_ref()
+            .is_some_and(|(id, _)| *id == queue_id)
+        {
             self.editing_queued = None;
             self.queue_edit_error = None;
             self.clear_queue_edit_input(window, cx);
@@ -2740,8 +2789,17 @@ impl AgentSessionView {
 
     /// 删除一条排队消息。正在原地编辑的那一行没有删除钮（换成了 Save / Cancel），不会把
     /// 编辑内容悄悄丢掉（B0 E2E「编辑时点 × 静默丢编辑」）。
-    pub(super) fn remove_queued(&mut self, queue_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_queued.as_ref().is_some_and(|(id, _)| *id == queue_id) {
+    pub(super) fn remove_queued(
+        &mut self,
+        queue_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .editing_queued
+            .as_ref()
+            .is_some_and(|(id, _)| *id == queue_id)
+        {
             self.editing_queued = None;
             self.queue_edit_error = None;
             self.clear_queue_edit_input(window, cx);
@@ -3062,9 +3120,11 @@ impl AgentSessionView {
 
     fn push_image_attachment(&mut self, path: PathBuf, name: String) {
         let path_str = path.to_string_lossy().into_owned();
-        if self.attachments.iter().any(|a| {
-            matches!(a, MessageAttachment::LocalImage { path: p, .. } if p == &path_str)
-        }) {
+        if self
+            .attachments
+            .iter()
+            .any(|a| matches!(a, MessageAttachment::LocalImage { path: p, .. } if p == &path_str))
+        {
             return;
         }
         self.attachments.push(MessageAttachment::LocalImage {
@@ -3313,16 +3373,18 @@ impl AgentSessionView {
                     (inp.value().to_string(), inp.cursor_position().line == 0)
                 };
                 if let Some(st) = self.snapshot(cx)
-                    && let Some(hist) = self
-                        .history_cursor
-                        .navigate_up(&st.turns, &cur_text, on_first_line)
+                    && let Some(hist) =
+                        self.history_cursor
+                            .navigate_up(&st.turns, &cur_text, on_first_line)
                 {
                     self.show_recalled_history(hist, window, cx);
                     return true;
                 }
                 false
             }
-            ComposerNavKey::Down if self.history_cursor.is_active() && self.attachments.is_empty() => {
+            ComposerNavKey::Down
+                if self.history_cursor.is_active() && self.attachments.is_empty() =>
+            {
                 let on_last_line = {
                     let inp = self.composer_input.read(cx);
                     let last_line = inp.value().matches('\n').count();
@@ -3618,9 +3680,10 @@ impl AgentSessionView {
                         description: host_command_description(command).to_string(),
                     });
                 }
-                for cmd in
-                    slash_commands_for_slash_menu(&state.available_commands, &state.available_skills)
-                {
+                for cmd in slash_commands_for_slash_menu(
+                    &state.available_commands,
+                    &state.available_skills,
+                ) {
                     all_items.push(SlashMenuItem::ProviderCommand(cmd));
                 }
                 for sk in skills_for_slash_menu(&state.available_skills, true) {
@@ -3788,14 +3851,17 @@ impl AgentSessionView {
         let action = item.action.clone();
         let cur = self.composer_input.read(cx).value().to_string();
 
-        let insert_text = |this: &mut Self, replacement: &str, window: &mut Window, cx: &mut Context<Self>| {
-            let replace_end = extend_replacement_range_for_trailing_space(&cur, end, replacement);
-            let (next_text, next_cursor) = replace_text_range(&cur, start, replace_end, replacement);
-            this.composer_input.update(cx, |input, cx| {
-                input.set_value(next_text, window, cx);
-                input.set_selected_range(next_cursor..next_cursor, cx);
-            });
-        };
+        let insert_text =
+            |this: &mut Self, replacement: &str, window: &mut Window, cx: &mut Context<Self>| {
+                let replace_end =
+                    extend_replacement_range_for_trailing_space(&cur, end, replacement);
+                let (next_text, next_cursor) =
+                    replace_text_range(&cur, start, replace_end, replacement);
+                this.composer_input.update(cx, |input, cx| {
+                    input.set_value(next_text, window, cx);
+                    input.set_selected_range(next_cursor..next_cursor, cx);
+                });
+            };
 
         match action {
             CompletionAction::InsertFile(rel_path) => {
@@ -3891,7 +3957,11 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) -> bool {
         let ok = self.execute_host_command(command, window, cx);
-        if ok && self.composer_notices.clear_kind(ComposerNoticeKind::CommandError) {
+        if ok
+            && self
+                .composer_notices
+                .clear_kind(ComposerNoticeKind::CommandError)
+        {
             cx.notify();
         }
         ok
@@ -4052,7 +4122,9 @@ impl AgentSessionView {
         };
         self.files_loading = true;
         self.files_load_error = None;
-        let bg = cx.background_executor().spawn(async move { scan_project_files(&cwd, 2000) });
+        let bg = cx
+            .background_executor()
+            .spawn(async move { scan_project_files(&cwd, 2000) });
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -4144,7 +4216,10 @@ impl AgentSessionView {
                     let outcome = bg.await;
                     cx.update(|cx| {
                         let (kind, msg) = match outcome {
-                            Ok(_) => (ToastKind::Info, t("agentSession", "rewindSuccess").to_string()),
+                            Ok(_) => (
+                                ToastKind::Info,
+                                t("agentSession", "rewindSuccess").to_string(),
+                            ),
                             Err(err) => (
                                 ToastKind::Error,
                                 tr!("agentSession", "rewindFailed", err = format!("{err:#}")),
@@ -4310,7 +4385,9 @@ impl AgentSessionView {
         };
         let bounds_cell = Rc::clone(&self.settings_btn_bounds);
         let settings_probe = canvas(
-            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| bounds_cell.set(bounds),
+            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
+                bounds_cell.set(bounds)
+            },
             |_, _, _, _| {},
         )
         .absolute()
@@ -4471,10 +4548,18 @@ impl AgentSessionView {
         match text {
             Some(text) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                self.toast(ToastKind::Info, t("agentSession", "contextCopied").to_string(), cx);
+                self.toast(
+                    ToastKind::Info,
+                    t("agentSession", "contextCopied").to_string(),
+                    cx,
+                );
             }
             None => {
-                self.toast(ToastKind::Error, t("agentSession", "noChatContext").to_string(), cx);
+                self.toast(
+                    ToastKind::Error,
+                    t("agentSession", "noChatContext").to_string(),
+                    cx,
+                );
             }
         }
         self.focus_composer(window, cx);
@@ -4483,7 +4568,11 @@ impl AgentSessionView {
     /// 复制 CLI 会话 ID（orca `NativeChatProviderSessionIdMenuItem`）。
     pub(super) fn copy_cli_session_id(&mut self, id: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.to_string()));
-        self.toast(ToastKind::Info, t("agentSession", "sessionIdCopied").to_string(), cx);
+        self.toast(
+            ToastKind::Info,
+            t("agentSession", "sessionIdCopied").to_string(),
+            cx,
+        );
     }
 
     /// 关掉本面板所在的标签页（与页签上的 ×、`closeTab` 快捷键同一个确认入口）。
@@ -4672,7 +4761,11 @@ impl AgentSessionView {
         } else {
             t("agentSession", "rewindHereOk")
         };
-        let confirm_bg = if destructive { tokens.error } else { tokens.accent };
+        let confirm_bg = if destructive {
+            tokens.error
+        } else {
+            tokens.accent
+        };
         Some(
             div()
                 .id("agent-rewind-here-backdrop")
@@ -4783,7 +4876,10 @@ impl AgentSessionView {
                                             div()
                                                 .text_size(typo.xs_size())
                                                 .text_color(tokens.text_strong)
-                                                .child(t("agentSession", "rewindRestoreFilesLabel")),
+                                                .child(t(
+                                                    "agentSession",
+                                                    "rewindRestoreFilesLabel",
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -4845,11 +4941,11 @@ impl AgentSessionView {
                                                 .tip(t("agentSession", "rewindAvailableWhenIdle"))
                                         })
                                         .when(!chat_busy, |el| {
-                                            el.cursor_pointer()
-                                                .hover(|s| s.opacity(0.9))
-                                                .on_click(cx.listener(|this, _, window, cx| {
+                                            el.cursor_pointer().hover(|s| s.opacity(0.9)).on_click(
+                                                cx.listener(|this, _, window, cx| {
                                                     this.execute_rewind_here(window, cx);
-                                                }))
+                                                }),
+                                            )
                                         }),
                                 ),
                         ),
@@ -4990,10 +5086,11 @@ impl AgentSessionView {
                                     .child(t("agentSession", "taskListTitle")),
                             )
                             .child(div().flex_none().child(format!("{done}/{}", steps.len())))
-                            .child(
-                                icon(ICON_CHEVRON_RIGHT, 14.0, faint)
-                                    .rotation(if open { 0.25 } else { 0.0 }),
-                            ),
+                            .child(icon(ICON_CHEVRON_RIGHT, 14.0, faint).rotation(if open {
+                                0.25
+                            } else {
+                                0.0
+                            })),
                     )
                     .when(open, |el| {
                         el.child(
@@ -5094,8 +5191,7 @@ impl AgentSessionView {
                             .flex()
                             .flex_col()
                             .children(lines.into_iter().map(|line| {
-                                let (bg, fg) = if line.starts_with('+')
-                                    && !line.starts_with("+++")
+                                let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++")
                                 {
                                     (ui::diff_add_bg(), ui::diff_add_text())
                                 } else if line.starts_with('-') && !line.starts_with("---") {
@@ -5151,10 +5247,14 @@ impl AgentSessionView {
         let cramped = avail_h > 0.0 && avail_h < typo.sp(10.0).as_f32();
         let subtitle = subtitle.filter(|_| !tight);
         let (circle_bg, icon_color, shape) = match kind {
-            ChatPlaceholder::Error => (ui::with_alpha(tokens.error, 0.10), tokens.error, ICON_ALERT),
-            ChatPlaceholder::Empty | ChatPlaceholder::Loading => {
-                (tokens.accent_subtle, tokens.text_strong, ICON_MESSAGE_SQUARE)
+            ChatPlaceholder::Error => {
+                (ui::with_alpha(tokens.error, 0.10), tokens.error, ICON_ALERT)
             }
+            ChatPlaceholder::Empty | ChatPlaceholder::Loading => (
+                tokens.accent_subtle,
+                tokens.text_strong,
+                ICON_MESSAGE_SQUARE,
+            ),
         };
         let gap = typo.sp(if compact { 2.0 } else { 3.0 });
         // 贴顶档不留上下内边距：面板矮到时间线只剩顶栏那 24px（dock 收掉时间线下限）时，
@@ -5288,9 +5388,17 @@ impl AgentSessionView {
         self.queued_collapsed.hash(&mut h);
         self.queue_show_all.hash(&mut h);
         self.editing_queued.as_ref().map(|(id, _)| *id).hash(&mut h);
-        self.queue_edit_input.read(cx).value().lines().count().hash(&mut h);
+        self.queue_edit_input
+            .read(cx)
+            .value()
+            .lines()
+            .count()
+            .hash(&mut h);
         self.plan_dock_expanded.hash(&mut h);
-        self.turn_diff_preview.as_ref().map(|(seq, _)| *seq).hash(&mut h);
+        self.turn_diff_preview
+            .as_ref()
+            .map(|(seq, _)| *seq)
+            .hash(&mut h);
         self.reply_quote.is_some().hash(&mut h);
         self.attachments.len().hash(&mut h);
         self.interaction_card.collapsed.hash(&mut h);
@@ -5298,9 +5406,24 @@ impl AgentSessionView {
         self.interaction_card.question_step.hash(&mut h);
         // 交互卡页脚回复框 / 手填框是自增高的多行框：行数变了卡片高度跟着变
         let card = &self.interaction_card;
-        card.reason_input.read(cx).value().lines().count().hash(&mut h);
-        card.question_input.read(cx).value().lines().count().hash(&mut h);
-        self.composer_input.read(cx).value().lines().count().hash(&mut h);
+        card.reason_input
+            .read(cx)
+            .value()
+            .lines()
+            .count()
+            .hash(&mut h);
+        card.question_input
+            .read(cx)
+            .value()
+            .lines()
+            .count()
+            .hash(&mut h);
+        self.composer_input
+            .read(cx)
+            .value()
+            .lines()
+            .count()
+            .hash(&mut h);
         h.finish()
     }
 
@@ -5375,7 +5498,16 @@ impl Render for AgentSessionView {
             let _ = self.sync_rows_from_manager(cx);
         }
 
-        let (has_bg, font_size, width_pref, enter_to_queue, code_font_size, line_height, contrast, chat_font) = {
+        let (
+            has_bg,
+            font_size,
+            width_pref,
+            enter_to_queue,
+            code_font_size,
+            line_height,
+            contrast,
+            chat_font,
+        ) = {
             let store = self.store.read(cx);
             (
                 store.background_art().is_some(),
@@ -5477,10 +5609,9 @@ impl Render for AgentSessionView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let mid_draft =
-            composer_focused && !self.composer_input.read(cx).value().trim().is_empty();
-        let find_focused = self.find_bar_open
-            && self.find_input.read(cx).focus_handle(cx).is_focused(window);
+        let mid_draft = composer_focused && !self.composer_input.read(cx).value().trim().is_empty();
+        let find_focused =
+            self.find_bar_open && self.find_input.read(cx).focus_handle(cx).is_focused(window);
         let take_focus = !find_focused
             && self.editing_queued.is_none()
             && (self.contains_focus(window, cx) || window.focused(cx).is_none());
@@ -5548,13 +5679,23 @@ impl Render for AgentSessionView {
         } else {
             HashMap::new()
         });
-        let nav_rail =
-            self.render_message_rail(rail_visible && !is_empty, &root_eid, tokens, typo, window, cx);
+        let nav_rail = self.render_message_rail(
+            rail_visible && !is_empty,
+            &root_eid,
+            tokens,
+            typo,
+            window,
+            cx,
+        );
 
         // R4#42：子代理 sheet（滑入进度每帧都取：关上后再打开才有动画）
         let sheet_shown = gpui_base::motion::transition(
             (root_eid.clone(), "subagent-sheet"),
-            if self.subagent_sheet.is_open() { 1.0_f32 } else { 0.0 },
+            if self.subagent_sheet.is_open() {
+                1.0_f32
+            } else {
+                0.0
+            },
             subagent_sheet::sheet_transition(),
             window,
             cx,
@@ -5599,8 +5740,8 @@ impl Render for AgentSessionView {
             let loading = self.connecting_spinner_visible
                 && state.status == AgentRunStatus::Connecting
                 && state.cli_session_id.is_some();
-            let resuming = state.status == AgentRunStatus::Connecting
-                && state.cli_session_id.is_some();
+            let resuming =
+                state.status == AgentRunStatus::Connecting && state.cli_session_id.is_some();
             if loading {
                 Self::render_chat_placeholder(
                     ChatPlaceholder::Loading,
@@ -5628,10 +5769,11 @@ impl Render for AgentSessionView {
             }
         } else {
             let view_entity = cx.entity();
-            let (list_state, jump_shown, scroll_pending) = self.scroller_state.update(cx, |sc, _| {
-                let pending = sc.sync_on_render();
-                (sc.list_state().clone(), sc.shows_jump_button(), pending)
-            });
+            let (list_state, jump_shown, scroll_pending) =
+                self.scroller_state.update(cx, |sc, _| {
+                    let pending = sc.sync_on_render();
+                    (sc.list_state().clone(), sc.shows_jump_button(), pending)
+                });
             // R5#30：历史窗口开着时「回到最新」常显，点了回到实时
             let jump_shown = jump_shown || self.history_window_shown();
             if scroll_pending {
@@ -5667,7 +5809,14 @@ impl Render for AgentSessionView {
                     .w_full()
                     .when(ix == 0, |el| el.pt(top_pad))
                     .when(ix + 1 == item_count, |el| el.pb(bottom_pad))
-                    .child(render_row(row, ix, search_match, &env, view_entity.clone(), cx))
+                    .child(render_row(
+                        row,
+                        ix,
+                        search_match,
+                        &env,
+                        view_entity.clone(),
+                        cx,
+                    ))
                     .into_any_element()
             })
             .size_full()
@@ -5691,7 +5840,9 @@ impl Render for AgentSessionView {
             let jump_visibility = gpui_base::motion::transition(
                 (root_eid.clone(), "jump-to-latest"),
                 if jump_shown { 1.0_f32 } else { 0.0 },
-                gpui_base::motion::Transition::new(Duration::from_millis(JUMP_BUTTON_TRANSITION_MS)),
+                gpui_base::motion::Transition::new(Duration::from_millis(
+                    JUMP_BUTTON_TRANSITION_MS,
+                )),
                 window,
                 cx,
             );
@@ -5739,7 +5890,11 @@ impl Render for AgentSessionView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(jump_hover))
                             .tip(t("agentSession", "jumpToLatest"))
-                            .child(icon(ICON_ARROW_DOWN, typo.sp(4.0).as_f32(), tokens.text_strong))
+                            .child(icon(
+                                ICON_ARROW_DOWN,
+                                typo.sp(4.0).as_f32(),
+                                tokens.text_strong,
+                            ))
                             .when(jump_shown, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| {
                                     this.jump_to_latest(cx);
@@ -5911,7 +6066,11 @@ impl Render for AgentSessionView {
                     .then(|| self.render_async_question_card(&state, tokens, typo, cx))
                     .flatten(),
             )
-            .children((!card_shown).then(|| self.render_goal_banner(&state, tokens, typo, cx)).flatten())
+            .children(
+                (!card_shown)
+                    .then(|| self.render_goal_banner(&state, tokens, typo, cx))
+                    .flatten(),
+            )
             .child(composer_el)
             .child(dock_end_probe);
 
@@ -6039,7 +6198,10 @@ pub(super) fn pane_menu_options() -> crate::menu::MenuOptions {
 }
 
 /// ⚙ 聊天设置菜单的条目（每次 keep-open 项执行完由菜单重建，数值与禁用态随之刷新）。
-fn chat_settings_menu_entries(store: &Entity<AppStore>, cx: &mut App) -> Vec<crate::menu::MenuEntry> {
+fn chat_settings_menu_entries(
+    store: &Entity<AppStore>,
+    cx: &mut App,
+) -> Vec<crate::menu::MenuEntry> {
     use crate::menu::{MenuEntry, MenuItem};
     let (size, width) = {
         let s = store.read(cx);
@@ -6050,9 +6212,24 @@ fn chat_settings_menu_entries(store: &Entity<AppStore>, cx: &mut App) -> Vec<cra
         tr!("agentSession", "fontSizePx", size = size).into(),
     )];
     for (action, label_key, shape, hotkey_id) in [
-        (ChatFontSizeAction::Increase, "increaseFontSize", ICON_PLUS, "zoomIn"),
-        (ChatFontSizeAction::Decrease, "decreaseFontSize", ICON_MINUS, "zoomOut"),
-        (ChatFontSizeAction::Reset, "fontSizeReset", ICON_RESET, "zoomReset"),
+        (
+            ChatFontSizeAction::Increase,
+            "increaseFontSize",
+            ICON_PLUS,
+            "zoomIn",
+        ),
+        (
+            ChatFontSizeAction::Decrease,
+            "decreaseFontSize",
+            ICON_MINUS,
+            "zoomOut",
+        ),
+        (
+            ChatFontSizeAction::Reset,
+            "fontSizeReset",
+            ICON_RESET,
+            "zoomReset",
+        ),
     ] {
         let store = store.clone();
         entries.push(
@@ -6302,7 +6479,10 @@ fn normalize_image_for_agent(path: &Path) -> PathBuf {
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
-    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp")) {
+    if matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+    ) {
         return path.to_path_buf();
     }
     let Ok(img) = image::open(path) else {
@@ -6332,7 +6512,11 @@ fn parse_clipboard_image_file_path(raw: &str) -> Option<PathBuf> {
     let unquoted = trimmed
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
         .unwrap_or(trimmed);
     let path = PathBuf::from(unquoted);
     if is_image_extension(&path) && path.is_file() {
@@ -6398,7 +6582,10 @@ mod tests {
             parse_clipboard_image_file_path(&png.to_string_lossy()),
             Some(png.clone())
         );
-        assert_eq!(parse_clipboard_image_file_path(&txt.to_string_lossy()), None);
+        assert_eq!(
+            parse_clipboard_image_file_path(&txt.to_string_lossy()),
+            None
+        );
         assert_eq!(
             parse_clipboard_image_file_path(&format!("{}\n{}", png.display(), png.display())),
             None
@@ -6413,10 +6600,8 @@ mod tests {
 
     #[test]
     fn bmp图片附加时自动转码为png以便模型读取() {
-        let dir = std::env::temp_dir().join(format!(
-            "mini-term-agent-bmp-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mini-term-agent-bmp-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let bmp_path = dir.join("sample.bmp");
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
@@ -6506,14 +6691,20 @@ mod tests {
         visual_cx.run_until_parked();
 
         let (atts, text_after_img) = view.read_with(&*visual_cx, |v, cx| {
-            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+            (
+                v.attachments.clone(),
+                v.composer_input.read(cx).value().to_string(),
+            )
         });
         assert_eq!(atts.len(), 1, "应通过 Paste 捕获附加图片文件");
         assert!(matches!(
             &atts[0],
             MessageAttachment::LocalImage { name, .. } if name == "clip-check.png"
         ));
-        assert!(text_after_img.is_empty(), "拦截图片粘贴后不应向输入框插入文字");
+        assert!(
+            text_after_img.is_empty(),
+            "拦截图片粘贴后不应向输入框插入文字"
+        );
 
         // 2. 剪贴板写入普通文本并派发 Paste action → 放行给 Textarea 正常粘贴
         visual_cx.update(|window, cx| {
@@ -6523,7 +6714,10 @@ mod tests {
         visual_cx.run_until_parked();
 
         let (atts_after_text, text_after_text) = view.read_with(&*visual_cx, |v, cx| {
-            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+            (
+                v.attachments.clone(),
+                v.composer_input.read(cx).value().to_string(),
+            )
         });
         assert_eq!(atts_after_text.len(), 1, "普通文本不应误加附件");
         assert_eq!(text_after_text, "hello world", "普通文本粘贴应放行进输入框");
@@ -6669,7 +6863,9 @@ mod tests {
             });
             let _ = window.draw(cx);
         });
-        let popup = view.read_with(&*visual_cx, |v, _| v.completion.clone()).unwrap();
+        let popup = view
+            .read_with(&*visual_cx, |v, _| v.completion.clone())
+            .unwrap();
         assert_eq!(popup.kind, CompletionKind::Command);
         assert!(popup.items.iter().any(|it| {
             it.muted_prefix.as_deref() == Some("/skill:") && it.label == "demo-release"
@@ -6685,7 +6881,9 @@ mod tests {
         visual_cx.update(|window, cx| {
             view.update(cx, |v, cx| v.apply_completion(target_idx, window, cx));
         });
-        let val = view.read_with(&*visual_cx, |v, cx| v.composer_input.read(cx).value().to_string());
+        let val = view.read_with(&*visual_cx, |v, cx| {
+            v.composer_input.read(cx).value().to_string()
+        });
         assert_eq!(val, "$demo-release ");
 
         // 3. 句中 `/` 同样能带出 skill 并精准替换中间区间；路径与金额不误弹
@@ -6699,7 +6897,9 @@ mod tests {
                 v.refresh_completion(window, cx);
             });
         });
-        let mid_popup = view.read_with(&*visual_cx, |v, _| v.completion.clone()).unwrap();
+        let mid_popup = view
+            .read_with(&*visual_cx, |v, _| v.completion.clone())
+            .unwrap();
         let mid_idx = mid_popup
             .items
             .iter()
@@ -6708,7 +6908,9 @@ mod tests {
         visual_cx.update(|window, cx| {
             view.update(cx, |v, cx| v.apply_completion(mid_idx, window, cx));
         });
-        let mid_val = view.read_with(&*visual_cx, |v, cx| v.composer_input.read(cx).value().to_string());
+        let mid_val = view.read_with(&*visual_cx, |v, cx| {
+            v.composer_input.read(cx).value().to_string()
+        });
         assert_eq!(mid_val, "先检查代码 $demo-release ");
 
         visual_cx.update(|window, cx| {
@@ -7074,31 +7276,22 @@ mod tests {
                         .flex_col()
                         .gap(px(8.0))
                         .child(
-                            Message::new()
-                                .alignment(MessageAlignment::End)
-                                .content(
-                                    MessageContent::new().bubble(
-                                        Bubble::new()
-                                            .alignment(MessageAlignment::End)
-                                            .with_variant(BubbleVariant::Outline)
-                                            .content(BubbleContent::new().child("User message")),
-                                    ),
+                            Message::new().alignment(MessageAlignment::End).content(
+                                MessageContent::new().bubble(
+                                    Bubble::new()
+                                        .alignment(MessageAlignment::End)
+                                        .with_variant(BubbleVariant::Outline)
+                                        .content(BubbleContent::new().child("User message")),
                                 ),
+                            ),
                         )
-                        .child(
-                            Message::new()
-                                .alignment(MessageAlignment::Start)
-                                .content(
-                                    MessageContent::new().bubble(
-                                        Bubble::new()
-                                            .with_variant(BubbleVariant::Ghost)
-                                            .content(
-                                                BubbleContent::new()
-                                                    .child(ShimmerText::new("Thinking…")),
-                                            ),
-                                    ),
+                        .child(Message::new().alignment(MessageAlignment::Start).content(
+                            MessageContent::new().bubble(
+                                Bubble::new().with_variant(BubbleVariant::Ghost).content(
+                                    BubbleContent::new().child(ShimmerText::new("Thinking…")),
                                 ),
-                        )
+                            ),
+                        ))
                         .child(
                             Attachment::new()
                                 .id("att-proto")
@@ -7294,20 +7487,30 @@ mod tests {
         // 1. 回合完成后默认折叠 WorkLog，但保留 UserBubble + TurnStatusBar + 带操作行的 AssistantMessage
         let rows_collapsed = view.read_with(&*vcx, |v, _| (*v.cached_rows).clone());
         assert!(
-            rows_collapsed
-                .iter()
-                .any(|r| matches!(r, TimelineRow::TurnStatusBar { has_collapsible_work: true, work_expanded: false, .. })),
+            rows_collapsed.iter().any(|r| matches!(
+                r,
+                TimelineRow::TurnStatusBar {
+                    has_collapsible_work: true,
+                    work_expanded: false,
+                    ..
+                }
+            )),
             "已完成且带过程条目的回合应默认折叠在 TurnStatusBar 下"
         );
         assert!(
-            !rows_collapsed.iter().any(|r| matches!(r, TimelineRow::WorkLog { .. })),
+            !rows_collapsed
+                .iter()
+                .any(|r| matches!(r, TimelineRow::WorkLog { .. })),
             "折叠态不应渲染 WorkLog"
         );
         assert!(
             rows_collapsed.iter().any(|r| matches!(
                 r,
                 TimelineRow::AssistantMessage {
-                    actions: Some(timeline::AssistantActions { is_latest: true, .. }),
+                    actions: Some(timeline::AssistantActions {
+                        is_latest: true,
+                        ..
+                    }),
                     ..
                 }
             )),
@@ -7340,12 +7543,11 @@ mod tests {
             view.update(cx, |v, cx| v.toggle_turn_work(1, cx));
             let _ = window.draw(cx);
         });
-        assert!(
-            !view.read_with(&*vcx, |v, _| v
-                .cached_rows
+        assert!(!view.read_with(&*vcx, |v, _| {
+            v.cached_rows
                 .iter()
-                .any(|r| matches!(r, TimelineRow::WorkLog { .. })))
-        );
+                .any(|r| matches!(r, TimelineRow::WorkLog { .. }))
+        }));
 
         // 3. 切换字号与内容列宽（Wide / Full）+ 打开 ⚙ 聊天设置菜单绘制无 panic
         vcx.update(|window, cx| {
@@ -7358,13 +7560,18 @@ mod tests {
         });
         assert!(vcx.update(|_, cx| crate::menu::is_open(cx)));
         assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 16);
-        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_content_width()), "wide");
+        assert_eq!(
+            store.read_with(&*vcx, |s, _| s.chat_content_width()),
+            "wide"
+        );
     }
 
     /// M2 验收：一个包含「读 + 搜 + 改(diff) + 失败命令(exit N + 长输出) + 子代理(归属子工具) + 任务清单更新」
     /// 的完整回合，在展开工具列表、编辑 diff 卡、回合汇总卡、子代理汇总行与任务清单 dock 时全部渲染通过。
     #[gpui::test]
-    fn m2_工具摘要_diff卡_回合汇总_任务清单与子代理全链路验收(cx: &mut gpui::TestAppContext) {
+    fn m2_工具摘要_diff卡_回合汇总_任务清单与子代理全链路验收(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use mt_app_core::agent_session::{
             AgentDriverKind, DiffChangeKind, DriverEvent, InlineFileDiff, PlanStep, PlanStepStatus,
             ToolStatus, TurnOutcome, build_unified_file_patch,
@@ -7613,7 +7820,10 @@ mod tests {
                     .get(&diff_view::turn_diff_edit_cache_key(1, 0, 0))
                     .is_some()
         });
-        assert!(cache_hit, "已展开的工具 diff 卡与回合汇总文件行应命中 DiffState 缓存");
+        assert!(
+            cache_hit,
+            "已展开的工具 diff 卡与回合汇总文件行应命中 DiffState 缓存"
+        );
     }
 
     /// M3 验收：
@@ -7621,7 +7831,9 @@ mod tests {
     /// 2. 提问卡：数字键选中单选项后 200ms 自动推进到第 2 题，支持自由输入并提交；
     /// 3. 通知分类与状态：限流横幅在 ActivityLine 呈现、Stopping 状态映射、审批决策微行、后续回合完成后旧错误自动变灰（is_stale = true）。
     #[gpui::test]
-    fn m3_交互审批卡_分步提问与结构化通知全链路验收(cx: &mut gpui::TestAppContext) {
+    fn m3_交互审批卡_分步提问与结构化通知全链路验收(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use mt_app_core::agent_session::{
             ApprovalDecision, ApprovalDetail, DriverEvent, InteractionReply, InteractiveQuestion,
             InteractiveQuestionOption, NoticeKind, NoticeLevel, PendingInteraction, TurnOutcome,
@@ -7698,7 +7910,10 @@ mod tests {
                     prefer_character_input: false,
                 };
                 v.handle_interaction_key_down(&held_ev, window, cx);
-                assert_eq!(v.interaction_card.focused_btn_idx, 0, "is_held 重复键不应改变焦点按钮");
+                assert_eq!(
+                    v.interaction_card.focused_btn_idx, 0,
+                    "is_held 重复键不应改变焦点按钮"
+                );
 
                 let tap_ev = KeyDownEvent {
                     keystroke: gpui::Keystroke::parse("tab").unwrap(),
@@ -7706,7 +7921,10 @@ mod tests {
                     prefer_character_input: false,
                 };
                 v.handle_interaction_key_down(&tap_ev, window, cx);
-                assert_eq!(v.interaction_card.focused_btn_idx, 2, "Tab 从默认项 Allow 绕到最左的 Deny");
+                assert_eq!(
+                    v.interaction_card.focused_btn_idx, 2,
+                    "Tab 从默认项 Allow 绕到最左的 Deny"
+                );
                 assert!(v.interaction_card.focus_visible, "键盘导航后焦点环可见");
 
                 // ←→ 不再在按钮间循环（orca 只用 Tab）
@@ -7731,7 +7949,12 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert_eq!(
-            view.read_with(&*vcx, |v, cx| v.interaction_card.reason_input.read(cx).value().to_string()),
+            view.read_with(&*vcx, |v, cx| v
+                .interaction_card
+                .reason_input
+                .read(cx)
+                .value()
+                .to_string()),
             "x"
         );
 
@@ -7764,7 +7987,12 @@ mod tests {
             vcx.run_until_parked();
         }
         assert_eq!(
-            view.read_with(&*vcx, |v, cx| v.interaction_card.reason_input.read(cx).value().to_string()),
+            view.read_with(&*vcx, |v, cx| v
+                .interaction_card
+                .reason_input
+                .read(cx)
+                .value()
+                .to_string()),
             "改用干跑模式",
             "审批理由发送失败且卡还开着时，理由应回到卡上的回复框"
         );
@@ -7869,7 +8097,10 @@ mod tests {
         vcx.run_until_parked();
         let drafts = view.read_with(&*vcx, |v, _| v.question_drafts.get("q-m3-2").cloned());
         let drafts = drafts.expect("末题选中后应已提交答案");
-        assert_eq!(drafts.get("env").map(String::as_str), Some("Staging (Recommended)"));
+        assert_eq!(
+            drafts.get("env").map(String::as_str),
+            Some("Staging (Recommended)")
+        );
         assert_eq!(drafts.get("note").map(String::as_str), Some("Auto"));
 
         // 3. 限流横幅 + 失败回合 + 后续成功回合使旧错误自动标 is_stale = true
@@ -7898,13 +8129,15 @@ mod tests {
         });
         // orca：限流走活动行（种类 · 重试中（第几次 / 共几次）），原始消息放悬停提示
         let rate_kind = crate::i18n::t("agentSession", "retryKindRateLimited");
-        assert!(view.read_with(&*vcx, |v, _| v.cached_rows.iter().any(|r| matches!(
-            r,
-            TimelineRow::ActivityLine { label, tooltip, .. }
-                if label.contains(rate_kind)
-                    && label.contains("1/3")
-                    && tooltip.as_deref() == Some("Rate limited, retrying in 5s")
-        ))));
+        assert!(
+            view.read_with(&*vcx, |v, _| v.cached_rows.iter().any(|r| matches!(
+                r,
+                TimelineRow::ActivityLine { label, tooltip, .. }
+                    if label.contains(rate_kind)
+                        && label.contains("1/3")
+                        && tooltip.as_deref() == Some("Rate limited, retrying in 5s")
+            )))
+        );
 
         // 回合 1 失败并记录错误，随后回合 2 成功完成 → 回合 1 的错误通知应变为 is_stale = true
         mgr.apply_driver_events_batch(
@@ -7979,7 +8212,9 @@ mod tests {
     /// 3. 250ms 防抖自动落盘草稿，重建 `AgentSessionView` 时文本与所有行内 pill 完整还原；
     /// 4. 提交发送时把 `paste:` 展开回原文、把 `file:` 写入 `FileMention` 附件，并清空草稿。
     #[gpui::test]
-    fn m4_行内pill_长粘贴转文件与草稿持久化还原验收(cx: &mut gpui::TestAppContext) {
+    fn m4_行内pill_长粘贴转文件与草稿持久化还原验收(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use gpui::ClipboardItem;
         use mt_app_core::agent_session::{AgentDriverKind, DriverEvent};
         use mt_service::agent_session::CreateSessionRequest;
@@ -8065,19 +8300,20 @@ mod tests {
             cx.write_to_clipboard(ClipboardItem::new_string(huge_text.clone()));
             view.update(cx, |v, cx| {
                 let consumed = v.try_paste_clipboard_attachment(window, cx);
-                assert!(consumed, "超过 32KiB 的纯文本粘贴应被拦截转为 PastedText pill");
+                assert!(
+                    consumed,
+                    "超过 32KiB 的纯文本粘贴应被拦截转为 PastedText pill"
+                );
             });
             let _ = window.draw(cx);
         });
         let paste_token_path = view.read_with(&*vcx, |v, cx| {
-            v.composer_input
-                .read(cx)
-                .tokens()
-                .iter()
-                .find_map(|sp| match decode_pill_token_id(sp.token().id().as_ref()) {
+            v.composer_input.read(cx).tokens().iter().find_map(|sp| {
+                match decode_pill_token_id(sp.token().id().as_ref()) {
                     Some(InlinePillKind::PastedText { path, .. }) => Some(path),
                     _ => None,
-                })
+                }
+            })
         });
         assert!(
             paste_token_path.is_some(),
@@ -8220,7 +8456,9 @@ mod tests {
             ],
         );
         let type_text = |text: &'static str| {
-            move |v: &mut AgentSessionView, window: &mut Window, cx: &mut Context<AgentSessionView>| {
+            move |v: &mut AgentSessionView,
+                  window: &mut Window,
+                  cx: &mut Context<AgentSessionView>| {
                 v.composer_input.update(cx, |inp, cx| {
                     inp.set_value(text, window, cx);
                     inp.set_selected_range(text.len()..text.len(), cx);
@@ -8235,7 +8473,11 @@ mod tests {
             let _ = window.draw(cx);
         });
         let popup = view.read_with(&*vcx, |v, _| v.completion.clone()).unwrap();
-        let idx = popup.items.iter().position(|it| it.label == "/compact").unwrap();
+        let idx = popup
+            .items
+            .iter()
+            .position(|it| it.label == "/compact")
+            .unwrap();
         assert_eq!(popup.items[idx].argument_hint, "[instructions]");
         assert_eq!(
             popup.items[idx].action,
@@ -8275,7 +8517,11 @@ mod tests {
             view.update(cx, |v, cx| {
                 type_text("先 /comp")(v, window, cx);
                 let popup = v.completion.as_ref().unwrap();
-                let item = popup.items.iter().find(|it| it.label == "/compact").unwrap();
+                let item = popup
+                    .items
+                    .iter()
+                    .find(|it| it.label == "/compact")
+                    .unwrap();
                 assert_eq!(
                     item.action,
                     CompletionAction::ProviderCommand {
@@ -8295,11 +8541,12 @@ mod tests {
                 v.completion = None;
                 v.handle_composer_enter_action(false, false, window, cx);
                 assert_eq!(v.composer_input.read(cx).value(), "/model nope");
-                assert!(v
-                    .composer_notices
-                    .ordered()
-                    .iter()
-                    .any(|n| n.kind == ComposerNoticeKind::CommandError));
+                assert!(
+                    v.composer_notices
+                        .ordered()
+                        .iter()
+                        .any(|n| n.kind == ComposerNoticeKind::CommandError)
+                );
             });
             let _ = window.draw(cx);
         });
@@ -8333,23 +8580,26 @@ mod tests {
                 v.model_popover_open = false;
                 v.focus_composer(window, cx);
             });
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\u{200B}b\u{202E}c".into()));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "a\u{200B}b\u{202E}c".into(),
+            ));
             view.update(cx, |v, cx| {
                 assert!(v.try_paste_clipboard_attachment(window, cx));
                 assert_eq!(v.composer_input.read(cx).value(), "abc");
-                assert!(v
-                    .composer_notices
-                    .ordered()
-                    .iter()
-                    .any(|n| n.kind == ComposerNoticeKind::HiddenCharacters
-                        && n.text.contains('2')));
+                assert!(v.composer_notices.ordered().iter().any(|n| n.kind
+                    == ComposerNoticeKind::HiddenCharacters
+                    && n.text.contains('2')));
                 v.composer_input
                     .update(cx, |inp, cx| inp.set_value("", window, cx));
             });
         });
         vcx.run_until_parked();
         let kinds: Vec<ComposerNoticeKind> = view.read_with(&*vcx, |v, _| {
-            v.composer_notices.ordered().iter().map(|n| n.kind).collect()
+            v.composer_notices
+                .ordered()
+                .iter()
+                .map(|n| n.kind)
+                .collect()
         });
         // 隐藏字符提示随草稿清空消失；第 5 步的命令错误已被之后成功的 `/model` 清掉
         assert!(kinds.is_empty(), "{kinds:?}");
@@ -8399,19 +8649,30 @@ mod tests {
                     })
                 );
                 v.attach_external_paths(&[root.join("gone.txt")], window, cx);
-                assert!(v
-                    .composer_notices
-                    .ordered()
-                    .iter()
-                    .any(|n| n.kind == ComposerNoticeKind::Attachment));
+                assert!(
+                    v.composer_notices
+                        .ordered()
+                        .iter()
+                        .any(|n| n.kind == ComposerNoticeKind::Attachment)
+                );
                 assert_eq!(v.composer_input.read(cx).tokens().len(), 1);
 
                 v.append_quote_to_composer("甲\n\n乙", window, cx);
                 let value = v.composer_input.read(cx).value().to_string();
                 assert!(value.ends_with("\n\n> 甲\n>\n> 乙\n\n"), "{value:?}");
-                assert_eq!(v.composer_input.read(cx).tokens().len(), 1, "引用不冲掉已有 pill");
+                assert_eq!(
+                    v.composer_input.read(cx).tokens().len(),
+                    1,
+                    "引用不冲掉已有 pill"
+                );
 
-                v.start_reply_quote("assistant".into(), "原回答".into(), Some("1-a1".into()), window, cx);
+                v.start_reply_quote(
+                    "assistant".into(),
+                    "原回答".into(),
+                    Some("1-a1".into()),
+                    window,
+                    cx,
+                );
             });
         });
         vcx.background_executor
@@ -8427,10 +8688,15 @@ mod tests {
         vcx2.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        let quote = restored.read_with(&*vcx2, |v, _| v.reply_quote.clone()).unwrap();
+        let quote = restored
+            .read_with(&*vcx2, |v, _| v.reply_quote.clone())
+            .unwrap();
         assert_eq!(quote.author, "assistant");
         assert_eq!(quote.message_id.as_deref(), Some("1-a1"));
-        assert!(vcx2.debug_bounds("agent-reply-strip").is_some(), "回复条画在输入卡里");
+        assert!(
+            vcx2.debug_bounds("agent-reply-strip").is_some(),
+            "回复条画在输入卡里"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8489,7 +8755,10 @@ mod tests {
                     title.bottom() <= card.top() + gpui::px(0.5),
                     "{window_h}px：空态标题不被输入卡盖住（{title:?} / {card:?}）"
                 );
-                assert!(title.top().as_f32() >= -0.5, "{window_h}px：空态标题没被顶出 {title:?}");
+                assert!(
+                    title.top().as_f32() >= -0.5,
+                    "{window_h}px：空态标题没被顶出 {title:?}"
+                );
             }
         }
     }
@@ -8581,7 +8850,9 @@ mod tests {
 
     /// 3. 历史消息 ↑ / ↓ 取回与 Esc 优先级关闭浮层/取消编辑。
     #[gpui::test]
-    fn m4_排队卡管理_历史取回_上下文环与模型effort弹窗验收(cx: &mut gpui::TestAppContext) {
+    fn m4_排队卡管理_历史取回_上下文环与模型effort弹窗验收(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use mt_app_core::agent_session::{
             AgentDriverKind, AgentErrorInfo, DriverEvent, EffortOption, ModelOption, TurnOutcome,
         };
@@ -8736,13 +9007,15 @@ mod tests {
                     excerpt: "我的引用".into(),
                     message_id: None,
                 });
-                v.composer_input.update(cx, |inp, cx| inp.set_value("我的草稿", window, cx));
+                v.composer_input
+                    .update(cx, |inp, cx| inp.set_value("我的草稿", window, cx));
                 v.begin_edit_queued(ids[1], window, cx);
                 assert_eq!(v.editing_queued.as_ref().map(|(id, _)| *id), Some(ids[1]));
                 assert_eq!(v.queue_edit_input.read(cx).value().as_ref(), "排队 B");
                 assert_eq!(v.composer_input.read(cx).value().as_ref(), "我的草稿");
                 // 命令不能存进队列：提示原因、编辑不退出
-                v.queue_edit_input.update(cx, |inp, cx| inp.set_value("/compact", window, cx));
+                v.queue_edit_input
+                    .update(cx, |inp, cx| inp.set_value("/compact", window, cx));
                 v.save_edit_queued(window, cx);
                 assert!(v.editing_queued.is_some());
                 assert!(v.queue_edit_error.is_some());
@@ -8806,13 +9079,18 @@ mod tests {
                     "我的草稿\n\n排队 B（再改）",
                     "编辑没能写回时原草稿与编辑内容都要留在输入框"
                 );
-                v.composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                v.composer_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
                 v.reply_quote = None;
             });
             let _ = window.draw(cx);
         });
         let snap = mgr.snapshot(&created.id).unwrap();
-        let texts: Vec<&str> = snap.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+        let texts: Vec<&str> = snap
+            .queued_prompts
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect();
         assert_eq!(texts, vec!["排队 A"]);
         assert!(snap.queue_edit_hold.is_none());
 
@@ -8905,7 +9183,9 @@ mod tests {
     /// 3. 自己发出的消息进了时间线才回到最新并恢复跟随，进排队不动滚动位置；
     /// 4. Effort 滑块聚焦后键盘可用（Home / End / ←→ / PageDown，对齐 orca）。
     #[gpui::test]
-    fn b0_混合粘贴_缺图挡发送_发送后回到最新与effort键盘(cx: &mut gpui::TestAppContext) {
+    fn b0_混合粘贴_缺图挡发送_发送后回到最新与effort键盘(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use gpui::{ClipboardEntry, ClipboardItem, ClipboardString};
         use mt_app_core::agent_session::{
             AgentDriverKind, DriverEvent, EffortOption, ModelOption, TurnOutcome,
@@ -9018,7 +9298,10 @@ mod tests {
         });
         vcx.run_until_parked();
         let (atts, text) = view.read_with(&*vcx, |v, cx| {
-            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+            (
+                v.attachments.clone(),
+                v.composer_input.read(cx).value().to_string(),
+            )
         });
         assert_eq!(text, "看这张图", "混合剪贴板里的文字也要贴进输入框");
         assert_eq!(atts.len(), 1, "混合剪贴板里的位图也要附上");
@@ -9037,13 +9320,21 @@ mod tests {
         // 键路径（Ctrl/Cmd+V）：根节点按键处理消费了这次粘贴，`Paste` 动作不再重复附图
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                v.composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                v.composer_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
                 v.attachments.clear();
             });
         });
-        vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
+        vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
         let (atts, text) = view.read_with(&*vcx, |v, cx| {
-            (v.attachments.clone(), v.composer_input.read(cx).value().to_string())
+            (
+                v.attachments.clone(),
+                v.composer_input.read(cx).value().to_string(),
+            )
         });
         assert_eq!(atts.len(), 1, "一次粘贴只附一张图");
         assert_eq!(text, "看这张图", "一次粘贴只插一遍文字");
@@ -9106,8 +9397,13 @@ mod tests {
             focus.focus(window, cx);
             let _ = window.draw(cx);
         });
-        let effort_now =
-            || mgr.snapshot(&created.id).unwrap().reasoning_effort.clone().unwrap_or_default();
+        let effort_now = || {
+            mgr.snapshot(&created.id)
+                .unwrap()
+                .reasoning_effort
+                .clone()
+                .unwrap_or_default()
+        };
         assert_eq!(effort_now(), "high");
         vcx.simulate_keystrokes("home");
         assert_eq!(effort_now(), "low", "Home 到首档");
@@ -9128,7 +9424,9 @@ mod tests {
     /// 4. 右侧精简消息导航 rail 渲染与跳转；
     /// 5. 「回到此处（Rewind to here?）」浮层确认后截断对话并将原文填回主输入框。
     #[gpui::test]
-    fn m5_new分隔线_引用回复_回到此处_会话内查找与导航rail验收(cx: &mut gpui::TestAppContext) {
+    fn m5_new分隔线_引用回复_回到此处_会话内查找与导航rail验收(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use mt_app_core::agent_session::{AgentDriverKind, DriverEvent, TurnOutcome};
         use mt_service::agent_session::CreateSessionRequest;
 
@@ -9285,11 +9583,9 @@ mod tests {
                 .any(|r| matches!(r, TimelineRow::NewDivider { .. }))),
             "用户开始输入后 NEW 分隔线应消失"
         );
-        assert!(view.read_with(&*vcx, |v, cx| v
-            .composer_input
-            .read(cx)
-            .value()
-            .contains("> 参考这句")));
+        assert!(view.read_with(&*vcx, |v, cx| {
+            v.composer_input.read(cx).value().contains("> 参考这句")
+        }));
 
         // 2. 会话内查找条（Ctrl+F）：搜索 `alpha` 应命中 3 行并支持上下跳转
         vcx.update(|window, cx| {
@@ -9337,7 +9633,10 @@ mod tests {
             "继续处理 alpha 第二步"
         );
         assert_eq!(
-            view.read_with(&*vcx, |v, _| v.reply_quote.as_ref().map(|q| q.excerpt.clone())),
+            view.read_with(&*vcx, |v, _| v
+                .reply_quote
+                .as_ref()
+                .map(|q| q.excerpt.clone())),
             Some("已检查 Cargo.toml".to_string())
         );
 
@@ -9385,7 +9684,12 @@ mod tests {
     }
 
     /// 一轮「用户提问 → 助手回答」的已完成回合。
-    fn b1_finished_turn(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId, user: &str, answer: &str) {
+    fn b1_finished_turn(
+        mgr: &Arc<AgentSessionManager>,
+        id: &AgentSessionId,
+        user: &str,
+        answer: &str,
+    ) {
         use mt_app_core::agent_session::{DriverEvent, TurnOutcome};
         mgr.apply_driver_events_batch(
             id,
@@ -9446,7 +9750,10 @@ mod tests {
             })
         };
         vcx.simulate_keystrokes("home");
-        assert_eq!(focus_and_preview(vcx), (Some(ids[0].clone()), Some(ids[0].clone())));
+        assert_eq!(
+            focus_and_preview(vcx),
+            (Some(ids[0].clone()), Some(ids[0].clone()))
+        );
         vcx.simulate_keystrokes("down");
         assert_eq!(focus_and_preview(vcx).0.as_deref(), Some(ids[1].as_str()));
         vcx.simulate_keystrokes("end");
@@ -9483,19 +9790,31 @@ mod tests {
             Some(rail::RailListMode::Focus)
         );
         assert!(vcx.update(|window, cx| {
-            view.read(cx).rail.filter.read(cx).focus_handle(cx).is_focused(window)
+            view.read(cx)
+                .rail
+                .filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         }));
         vcx.simulate_input("q27");
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
         });
         vcx.simulate_keystrokes("enter");
-        assert_eq!(view.read_with(&*vcx, |v, _| v.rail.list_mode()), None, "选中后关列表");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.rail.list_mode()),
+            None,
+            "选中后关列表"
+        );
         assert_eq!(
             view.read_with(&*vcx, |v, _| v.rail.clicked_id().map(str::to_string)),
             Some(items[26].message_id.clone())
         );
-        assert!(vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)), "焦点还给刻度栏");
+        assert!(
+            vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)),
+            "焦点还给刻度栏"
+        );
 
         // Esc：有查询先清查询，再按一次关列表
         vcx.simulate_keystrokes("alt-down");
@@ -9518,7 +9837,9 @@ mod tests {
     /// 焦点进输入框；按出现次数计数，Markdown 正文按渲染文字的区间高亮；Enter / Shift+Enter
     /// 上下跳（首尾相接）；Esc 关闭并把焦点还给打开前的输入框。
     #[gpui::test]
-    fn b6_会话内查找按键打开按次计数区间高亮跳转与关闭(cx: &mut gpui::TestAppContext) {
+    fn b6_会话内查找按键打开按次计数区间高亮跳转与关闭(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let (view, vcx, _store, mgr, id) = b1_view(cx);
         vcx.update(|_, cx| {
             cx.bind_keys([gpui::KeyBinding::new("ctrl-f", crate::TerminalSearch, None)]);
@@ -9534,9 +9855,16 @@ mod tests {
         });
 
         vcx.simulate_keystrokes("ctrl-f");
-        assert!(view.read_with(&*vcx, |v, _| v.find_bar_open), "Ctrl+F 在聊天里打开查找条");
+        assert!(
+            view.read_with(&*vcx, |v, _| v.find_bar_open),
+            "Ctrl+F 在聊天里打开查找条"
+        );
         assert!(vcx.update(|window, cx| {
-            view.read(cx).find_input.read(cx).focus_handle(cx).is_focused(window)
+            view.read(cx)
+                .find_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         }));
         vcx.simulate_input("alpha");
         vcx.run_until_parked();
@@ -9554,21 +9882,43 @@ mod tests {
                 .unwrap();
             (v.find.hits.len(), format!("user-md-{key}"))
         });
-        assert_eq!(hits, 4, "按出现次数：第一问 2 处、两段回答各 1 处（加粗不影响）");
-        let ranges = view.read_with(&*vcx, |v, _| v.find.prose_ranges(&user_seg)).unwrap();
-        assert_eq!(ranges, vec![0..5, 10..15], "区间落在渲染文字上（「与」占 3 字节）");
+        assert_eq!(
+            hits, 4,
+            "按出现次数：第一问 2 处、两段回答各 1 处（加粗不影响）"
+        );
+        let ranges = view
+            .read_with(&*vcx, |v, _| v.find.prose_ranges(&user_seg))
+            .unwrap();
+        assert_eq!(
+            ranges,
+            vec![0..5, 10..15],
+            "区间落在渲染文字上（「与」占 3 字节）"
+        );
         assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 0);
 
         vcx.simulate_keystrokes("enter");
-        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 1, "Enter 下一处");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.find.current),
+            1,
+            "Enter 下一处"
+        );
         vcx.simulate_keystrokes("shift-enter");
         vcx.simulate_keystrokes("shift-enter");
-        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 3, "Shift+Enter 上一处，首尾相接");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.find.current),
+            3,
+            "Shift+Enter 上一处，首尾相接"
+        );
 
         vcx.simulate_keystrokes("escape");
         assert!(!view.read_with(&*vcx, |v, _| v.find_bar_open), "Esc 关闭");
         assert!(
-            vcx.update(|window, cx| view.read(cx).composer_input.read(cx).focus_handle(cx).is_focused(window)),
+            vcx.update(|window, cx| view
+                .read(cx)
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)),
             "焦点还给打开前的输入框"
         );
         assert!(view.read_with(&*vcx, |v, _| v.find.hits.is_empty()));
@@ -9584,7 +9934,9 @@ mod tests {
     /// （查找搜的是被盖住的主时间线）；Esc 先收切换器、再关 sheet 并把焦点还给打开前的输入框；
     /// sheet 正文 = Prompt + 子代理自己的时间线 + 结尾；名册列出在跑的子代理与后台命令，Stop 记「停止中」。
     #[gpui::test]
-    fn b6_子代理sheet按键关闭与切换_名册列出后台任务(cx: &mut gpui::TestAppContext) {
+    fn b6_子代理sheet按键关闭与切换_名册列出后台任务(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use mt_app_core::agent_session::{
             BackgroundTask, BackgroundTaskKind, DriverEvent, RosterKind, SubagentEnding,
             SubagentMeta, ToolCallMeta, ToolStatus, collect_roster,
@@ -9680,7 +10032,10 @@ mod tests {
             roster.iter().map(|e| (e.id.as_str(), e.kind)).collect();
         assert_eq!(
             kinds,
-            vec![("task-a", RosterKind::Subagent), ("bash-1", RosterKind::Command)]
+            vec![
+                ("task-a", RosterKind::Subagent),
+                ("bash-1", RosterKind::Command)
+            ]
         );
 
         // sheet 正文：Prompt + 自己的时间线；完成的那个有 Result
@@ -9688,7 +10043,9 @@ mod tests {
         let a = timeline::project_subagent_rows(&state, "task-a", 5000, &HashMap::new()).unwrap();
         assert_eq!(a.prompt.as_deref(), Some("look at the repo"));
         assert!(
-            a.rows.iter().any(|r| matches!(r, TimelineRow::WorkLog { .. })),
+            a.rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::WorkLog { .. })),
             "子代理自己的 Read 调用成行"
         );
         assert!(a.rows.iter().any(|r| matches!(
@@ -9697,7 +10054,10 @@ mod tests {
         )));
         assert_eq!(a.ending, None, "还在跑、已有步骤：不收尾");
         let b = timeline::project_subagent_rows(&state, "task-b", 5000, &HashMap::new()).unwrap();
-        assert_eq!(b.ending, Some(SubagentEnding::Reply("tests written".into())));
+        assert_eq!(
+            b.ending,
+            Some(SubagentEnding::Reply("tests written".into()))
+        );
 
         // 打开（↗ / 名册行）：焦点进 sheet，Ctrl+F 不开查找
         vcx.update(|window, cx| {
@@ -9706,7 +10066,10 @@ mod tests {
         });
         assert!(vcx.update(|window, cx| view.read(cx).subagent_sheet.focus.is_focused(window)));
         vcx.simulate_keystrokes("ctrl-f");
-        assert!(!view.read_with(&*vcx, |v, _| v.find_bar_open), "sheet 盖着时不开查找");
+        assert!(
+            !view.read_with(&*vcx, |v, _| v.find_bar_open),
+            "sheet 盖着时不开查找"
+        );
 
         // Stop：记「停止中」，任务还在跑就一直记着
         vcx.update(|window, cx| {
@@ -9730,13 +10093,22 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert_eq!(
-            view.read_with(&*vcx, |v, _| v.subagent_sheet.open.clone()).as_deref(),
+            view.read_with(&*vcx, |v, _| v.subagent_sheet.open.clone())
+                .as_deref(),
             Some("task-b")
         );
         vcx.simulate_keystrokes("escape");
-        assert!(!view.read_with(&*vcx, |v, _| v.subagent_sheet.is_open()), "Esc 关 sheet");
         assert!(
-            vcx.update(|window, cx| view.read(cx).composer_input.read(cx).focus_handle(cx).is_focused(window)),
+            !view.read_with(&*vcx, |v, _| v.subagent_sheet.is_open()),
+            "Esc 关 sheet"
+        );
+        assert!(
+            vcx.update(|window, cx| view
+                .read(cx)
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)),
             "焦点还给打开前的输入框"
         );
         // 关上后 Ctrl+F 照常打开查找
@@ -9758,19 +10130,30 @@ mod tests {
         let increase = t("agentSession", "increaseFontSize");
         let decrease = t("agentSession", "decreaseFontSize");
         let reset = t("agentSession", "fontSizeReset");
-        let entries = vcx.update(|_, cx| crate::menu::open_entries_snapshot(cx)).unwrap();
+        let entries = vcx
+            .update(|_, cx| crate::menu::open_entries_snapshot(cx))
+            .unwrap();
         assert_eq!(entries[0], format!("# {text_size} | {}", px_label(13)));
         assert_eq!(entries[1], increase);
         assert_eq!(entries[2], decrease);
-        assert_eq!(entries[3], format!("{reset} [disabled]"), "缺省字号时「重置」禁用");
+        assert_eq!(
+            entries[3],
+            format!("{reset} [disabled]"),
+            "缺省字号时「重置」禁用"
+        );
         assert_eq!(entries[4], "---");
         assert_eq!(entries[5], format!("# {}", t("agentSession", "widthLabel")));
         assert_eq!(entries.len(), 9);
 
         assert!(vcx.update(|window, cx| crate::menu::activate_open_item(increase, window, cx)));
         assert_eq!(store.read_with(&*vcx, |s, _| s.chat_font_size()), 14);
-        assert!(vcx.update(|_, cx| crate::menu::is_open(cx)), "字号项执行后菜单不关");
-        let entries = vcx.update(|_, cx| crate::menu::open_entries_snapshot(cx)).unwrap();
+        assert!(
+            vcx.update(|_, cx| crate::menu::is_open(cx)),
+            "字号项执行后菜单不关"
+        );
+        let entries = vcx
+            .update(|_, cx| crate::menu::open_entries_snapshot(cx))
+            .unwrap();
         assert_eq!(entries[0], format!("# {text_size} | {}", px_label(14)));
         assert_eq!(entries[3], reset, "离开缺省后「重置」可用");
 
@@ -9780,8 +10163,14 @@ mod tests {
 
         let wide = t("agentSession", "widthWide");
         assert!(vcx.update(|window, cx| crate::menu::activate_open_item(wide, window, cx)));
-        assert_eq!(store.read_with(&*vcx, |s, _| s.chat_content_width()), "wide");
-        assert!(!vcx.update(|_, cx| crate::menu::is_open(cx)), "宽度项选完关菜单");
+        assert_eq!(
+            store.read_with(&*vcx, |s, _| s.chat_content_width()),
+            "wide"
+        );
+        assert!(
+            !vcx.update(|_, cx| crate::menu::is_open(cx)),
+            "宽度项选完关菜单"
+        );
     }
 
     /// R5#24：焦点在面板里时 Ctrl+= / Ctrl+- / Ctrl+0 只改聊天字号（终端字号不动）。
@@ -9831,7 +10220,10 @@ mod tests {
             view.update(cx, |v, cx| {
                 (
                     v.composer_input.read(cx).value().to_string(),
-                    v.composer_input.read(cx).focus_handle(cx).is_focused(window),
+                    v.composer_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
                 )
             })
         });
@@ -9844,7 +10236,10 @@ mod tests {
             view.update(cx, |v, cx| {
                 (
                     v.composer_input.read(cx).value().to_string(),
-                    v.composer_input.read(cx).focus_handle(cx).is_focused(window),
+                    v.composer_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
                 )
             })
         });
@@ -9939,10 +10334,7 @@ mod tests {
         assert!(yielded, "正打着草稿：卡片让位，Enter 不批准");
         assert!(card_focused, "焦点交给卡片容器（输入框已被顶替）");
         assert_eq!(draft, "还没写完的草稿", "草稿留在输入框实体里");
-        assert!(
-            view.read_with(&*vcx, |v, _| v.card_was_shown),
-            "交互卡在场"
-        );
+        assert!(view.read_with(&*vcx, |v, _| v.card_was_shown), "交互卡在场");
 
         // 交互处理完：卡片离开，输入框回来并拿回焦点，草稿原样
         mgr.apply_driver_events_batch(
@@ -9963,7 +10355,10 @@ mod tests {
             view.update(cx, |v, cx| {
                 (
                     v.composer_input.read(cx).value().to_string(),
-                    v.composer_input.read(cx).focus_handle(cx).is_focused(window),
+                    v.composer_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window),
                 )
             })
         });
@@ -9974,7 +10369,9 @@ mod tests {
     /// B1 × B3 合并口径：B3 审批卡顶替了写到一半的草稿时，Enter / Space 不按到默认项，焦点环不亮；
     /// 第一次 Tab 落到默认项 Allow 并亮焦点环（orca mid-draft）；面板里打字转入卡片的页脚回复框。
     #[gpui::test]
-    fn 合并_顶替草稿的审批卡回车不批准且首次tab落到默认项(cx: &mut gpui::TestAppContext) {
+    fn 合并_顶替草稿的审批卡回车不批准且首次tab落到默认项(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use mt_app_core::agent_session::{ApprovalDetail, DriverEvent};
         let (view, vcx, _store, mgr, id) = b1_view(cx);
         vcx.update(|window, cx| {
@@ -10032,7 +10429,10 @@ mod tests {
 
                 v.handle_interaction_key_down(&key("tab"), window, cx);
                 assert!(!v.interaction_card.yielded_to_draft, "Tab 解除让位");
-                assert_eq!(v.interaction_card.focused_btn_idx, 0, "第一次 Tab 落到默认项");
+                assert_eq!(
+                    v.interaction_card.focused_btn_idx, 0,
+                    "第一次 Tab 落到默认项"
+                );
                 assert!(v.interaction_card.focus_visible);
 
                 // 面板里打字转入卡片的页脚回复框，主输入框草稿不动
@@ -10110,8 +10510,14 @@ mod tests {
         let copied = vcx
             .update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
             .unwrap_or_default();
-        assert!(copied.contains("请检查 README"), "上下文含用户消息：{copied}");
-        assert!(copied.contains("已检查，没有问题。"), "上下文含助手回答：{copied}");
+        assert!(
+            copied.contains("请检查 README"),
+            "上下文含用户消息：{copied}"
+        );
+        assert!(
+            copied.contains("已检查，没有问题。"),
+            "上下文含助手回答：{copied}"
+        );
 
         vcx.update(|window, cx| {
             let entries = AgentSessionView::pane_menu_entries(&view, cx);
@@ -10147,7 +10553,8 @@ mod tests {
         assert!(!view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()));
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                v.scroller_state.update(cx, |sc, cx| sc.scroll_by(-20.0, cx));
+                v.scroller_state
+                    .update(cx, |sc, cx| sc.scroll_by(-20.0, cx));
             });
             let _ = window.draw(cx);
         });
@@ -10157,13 +10564,16 @@ mod tests {
         );
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                v.scroller_state.update(cx, |sc, cx| sc.scroll_by(-200.0, cx));
+                v.scroller_state
+                    .update(cx, |sc, cx| sc.scroll_by(-200.0, cx));
             });
             let _ = window.draw(cx);
         });
         assert!(view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()));
         vcx.update(|window, cx| {
-            view.update(cx, |v, cx| v.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx)));
+            view.update(cx, |v, cx| {
+                v.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx))
+            });
             let _ = window.draw(cx);
         });
         assert!(!view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()));

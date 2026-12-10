@@ -263,7 +263,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // 白名单动作:覆盖物压着照样开(设置面板本身就是弹窗),焦点在别处输入框里时仍让路
-        if yields_to_typing(window, cx) && !self.store.read(cx).agent_view_contains_focus(window, cx)
+        if yields_to_typing(window, cx)
+            && !self.store.read(cx).agent_view_contains_focus(window, cx)
         {
             return;
         }

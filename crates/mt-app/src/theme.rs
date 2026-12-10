@@ -316,7 +316,12 @@ pub(crate) fn contrast(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
 /// 把 `color` 往正文字色 `ink` 那头推,直到在每一种 `surfaces` 上都够 `min` 的对比度
 /// (色相大体保住,只是亮色主题下压暗、暗色主题下提亮一点);本来就够的原样返回。
 /// 推到 `ink` 还不够(外置皮肤自己的正文字色就不够)就停在 `ink`。
-fn readable_on(color: gpui::Hsla, ink: gpui::Hsla, surfaces: &[gpui::Hsla], min: f32) -> gpui::Hsla {
+fn readable_on(
+    color: gpui::Hsla,
+    ink: gpui::Hsla,
+    surfaces: &[gpui::Hsla],
+    min: f32,
+) -> gpui::Hsla {
     let worst = |c: gpui::Hsla| {
         surfaces
             .iter()
@@ -331,7 +336,10 @@ fn readable_on(color: gpui::Hsla, ink: gpui::Hsla, surfaces: &[gpui::Hsla], min:
     for step in 1..=50 {
         let candidate = mix_rgb(base, ink, step as f32 / 50.0);
         if worst(candidate) >= min {
-            return gpui::Hsla { a: color.a, ..candidate };
+            return gpui::Hsla {
+                a: color.a,
+                ..candidate
+            };
         }
     }
     gpui::Hsla { a: color.a, ..ink }

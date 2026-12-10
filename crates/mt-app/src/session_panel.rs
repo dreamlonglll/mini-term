@@ -1095,16 +1095,15 @@ impl SessionPanel {
             };
             let _ = cx.update(|window, cx| {
                 let mgr = store.read(cx).agent_manager();
-                let state = mgr.resume_external_session(
-                    mt_service::agent_session::ResumeSessionRequest {
+                let state =
+                    mgr.resume_external_session(mt_service::agent_session::ResumeSessionRequest {
                         project_id: project_id.clone(),
                         driver,
                         cli_session_id: cli_id,
                         cwd,
                         title,
                         fork,
-                    },
-                );
+                    });
                 store.update(cx, |store, cx| {
                     store.open_agent_pane(&project_id, state.id, None, window, cx);
                 });
@@ -1211,7 +1210,11 @@ impl SessionPanel {
         let project_id = store
             .find_live_session_pane(session_id)
             .map(|(pid, _, _)| pid)
-            .or_else(|| store.find_live_agent_session(session_id).map(|(pid, _, _)| pid))?;
+            .or_else(|| {
+                store
+                    .find_live_agent_session(session_id)
+                    .map(|(pid, _, _)| pid)
+            })?;
         let project = store
             .projects()
             .iter()

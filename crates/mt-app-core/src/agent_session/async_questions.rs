@@ -68,7 +68,10 @@ pub fn parse_codex_async_questions(item: &Value) -> Option<Vec<AsyncQuestion>> {
 
 /// 答复里每道题开头的引用（orca `askAnswerQuote`：问题里的换行压成空格）。
 pub fn async_answer_quote(title: &str) -> String {
-    let flat: Vec<&str> = title.split(['\r', '\n']).filter(|s| !s.is_empty()).collect();
+    let flat: Vec<&str> = title
+        .split(['\r', '\n'])
+        .filter(|s| !s.is_empty())
+        .collect();
     format!("> {}\n\n", flat.join(" "))
 }
 
@@ -129,10 +132,17 @@ mod tests {
         assert_eq!(qs.len(), 2, "空标题的题丢掉");
         assert_eq!(qs[0].options, ["SQLite", "Postgres"]);
         assert!(qs[1].options.is_empty());
-        assert!(parse_codex_async_questions(&json!({ "type": "agentMessage", "questions": [{ "title": "x" }] })).is_none());
         assert!(
-            parse_codex_async_questions(&json!({ "type": "agentMessage", "delivery": "async", "questions": [] }))
-                .is_none()
+            parse_codex_async_questions(
+                &json!({ "type": "agentMessage", "questions": [{ "title": "x" }] })
+            )
+            .is_none()
+        );
+        assert!(
+            parse_codex_async_questions(
+                &json!({ "type": "agentMessage", "delivery": "async", "questions": [] })
+            )
+            .is_none()
         );
     }
 
@@ -151,7 +161,10 @@ mod tests {
             format_async_answers(&[&a, &b], &[Some(1), Some(0)]),
             "> 用哪个 数据库？\n\nPostgres\n\n> 部署到哪？\n\n本机"
         );
-        assert_eq!(format_async_answers(&[&a, &b], &[None, Some(0)]), "> 部署到哪？\n\n本机");
+        assert_eq!(
+            format_async_answers(&[&a, &b], &[None, Some(0)]),
+            "> 部署到哪？\n\n本机"
+        );
         assert_eq!(format_async_answers(&[&a], &[None]), "");
 
         let sets = vec![

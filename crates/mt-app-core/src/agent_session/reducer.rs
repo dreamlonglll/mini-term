@@ -195,8 +195,15 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
         }
         "webfetch" | "web_fetch" | "websearch" | "web_search" | "search_web" | "fetch_url"
         | "read_url_content" => ToolCategory::Web,
-        "edit" | "edit_file" | "write" | "write_file" | "replace_file_content"
-        | "multi_replace_file_content" | "multi_edit" | "notebookedit" | "filechange"
+        "edit"
+        | "edit_file"
+        | "write"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "multi_edit"
+        | "notebookedit"
+        | "filechange"
         | "apply_patch" => ToolCategory::Edit,
         "bash" | "powershell" | "shell" | "commandexecution" | "run_command" => ToolCategory::Shell,
         "task" | "agent" | "subagent" | "collabagenttoolcall" | "invoke_subagent" => {
@@ -212,10 +219,7 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
 
 /// 按字素安全截断字符串作为默认会话标题（剥掉换行与首尾空白）。
 pub fn derive_auto_title(text: &str) -> Option<String> {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
+    let first_line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     let mut out = String::new();
     let mut count = 0usize;
     let mut truncated = false;
@@ -393,8 +397,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                         t.status == TurnStatus::InProgress && t.id.starts_with("optimistic-")
                     })
                     .cloned();
-                let historical_len =
-                    state.turns.len().saturating_sub(usize::from(pending_optimistic.is_some()));
+                let historical_len = state
+                    .turns
+                    .len()
+                    .saturating_sub(usize::from(pending_optimistic.is_some()));
                 if should_adopt_driver_history(state, historical_len, turns.len()) {
                     state.turns = turns;
                     if let Some(mut opt) = pending_optimistic {
@@ -449,10 +455,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             state.background_tasks.retain(|t| t.state.is_running());
 
             // 若当前最后一个回合就是同一个 InProgress 回合（例如宿主乐观追加后服务端再回推），复用它
-            let reuse_last = state
-                .turns
-                .last()
-                .is_some_and(|t| t.status == TurnStatus::InProgress && (t.id == turn_id || t.id.starts_with("optimistic-")));
+            let reuse_last = state.turns.last().is_some_and(|t| {
+                t.status == TurnStatus::InProgress
+                    && (t.id == turn_id || t.id.starts_with("optimistic-"))
+            });
 
             if reuse_last {
                 if let Some(last) = state.turns.last_mut() {
@@ -530,10 +536,22 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             event,
         } => match *event {
             DriverEvent::ThinkingDelta { item_id, delta } => {
-                apply_thinking_delta(state, item_id, delta, Some(parent_tool_use_id), &mut effects);
+                apply_thinking_delta(
+                    state,
+                    item_id,
+                    delta,
+                    Some(parent_tool_use_id),
+                    &mut effects,
+                );
             }
             DriverEvent::TextDelta { item_id, delta } => {
-                apply_text_delta(state, item_id, delta, Some(parent_tool_use_id), &mut effects);
+                apply_text_delta(
+                    state,
+                    item_id,
+                    delta,
+                    Some(parent_tool_use_id),
+                    &mut effects,
+                );
             }
             DriverEvent::TextReplaced {
                 item_id,
@@ -557,10 +575,13 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             estimated_tokens,
         } => {
             let (turn, created) = ensure_active_turn(state);
-            if let Some((_, TimelineItem::Thinking {
-                estimated_tokens: tok,
-                ..
-            })) = find_item_mut(turn, &item_id)
+            if let Some((
+                _,
+                TimelineItem::Thinking {
+                    estimated_tokens: tok,
+                    ..
+                },
+            )) = find_item_mut(turn, &item_id)
             {
                 *tok = Some(estimated_tokens);
             } else {
@@ -587,11 +608,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             if created {
                 effects.persist_delta.mark_turn(seq);
             }
-            if let Some((idx, TimelineItem::Thinking {
-                duration_ms: dur,
-                finished,
-                ..
-            })) = find_item_mut(turn, &item_id)
+            if let Some((
+                idx,
+                TimelineItem::Thinking {
+                    duration_ms: dur,
+                    finished,
+                    ..
+                },
+            )) = find_item_mut(turn, &item_id)
             {
                 *finished = true;
                 if duration_ms.is_some() {
@@ -626,14 +650,17 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             if created {
                 effects.persist_delta.mark_turn(seq);
             }
-            let idx = if let Some((idx, TimelineItem::ToolCall {
-                summary: s,
-                input_json: inp,
-                file_diff: fd,
-                started_at_ms: started,
-                parent_tool_use_id: parent,
-                ..
-            })) = find_item_mut(turn, &item_id)
+            let idx = if let Some((
+                idx,
+                TimelineItem::ToolCall {
+                    summary: s,
+                    input_json: inp,
+                    file_diff: fd,
+                    started_at_ms: started,
+                    parent_tool_use_id: parent,
+                    ..
+                },
+            )) = find_item_mut(turn, &item_id)
             {
                 if !summary.is_empty() {
                     *s = summary;
@@ -702,14 +729,18 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 let seq = turn.seq;
                 find_item_mut(turn, &item_id).map(|(idx, item)| (seq, idx, item))
             });
-            if let Some((seq, idx, TimelineItem::ToolCall {
-                output_text: out,
-                file_diff: fd,
-                status: st,
-                exit_code: ec,
-                duration_ms: dur,
-                ..
-            })) = found
+            if let Some((
+                seq,
+                idx,
+                TimelineItem::ToolCall {
+                    output_text: out,
+                    file_diff: fd,
+                    status: st,
+                    exit_code: ec,
+                    duration_ms: dur,
+                    ..
+                },
+            )) = found
             {
                 if let Some(text) = output_text {
                     if !text.is_empty() {
@@ -770,11 +801,14 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 TimelineItem::Plan { steps: s, .. } if !s.is_empty() => Some(s.clone()),
                 _ => None,
             });
-            let idx = if let Some((idx, TimelineItem::Plan {
-                steps: s,
-                prev_steps,
-                ..
-            })) = find_item_mut(turn, &item_id)
+            let idx = if let Some((
+                idx,
+                TimelineItem::Plan {
+                    steps: s,
+                    prev_steps,
+                    ..
+                },
+            )) = find_item_mut(turn, &item_id)
             {
                 if *s != steps {
                     *prev_steps = std::mem::replace(s, steps);
@@ -1104,11 +1138,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                     notice_kind: NoticeKind::RateLimited,
                     ..
                 },
-            )) = turn
-                .items
-                .iter_mut()
-                .enumerate()
-                .last()
+            )) = turn.items.iter_mut().enumerate().last()
             {
                 *text = display_text;
                 if details.is_some() {
@@ -1154,7 +1184,9 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         }
         DriverEvent::ClaudeGoalReported { objective, now_ms } => {
             let next = objective.map(|objective| match state.thread_goal.as_ref() {
-                Some(cur) if cur.status == ThreadGoalStatus::Active && cur.objective == objective => {
+                Some(cur)
+                    if cur.status == ThreadGoalStatus::Active && cur.objective == objective =>
+                {
                     cur.clone()
                 }
                 _ => ThreadGoal::new_active(objective, now_ms),
@@ -1162,7 +1194,8 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             set_thread_goal(state, next, &mut effects);
         }
         DriverEvent::AsyncQuestionsAsked { item_id, questions } => {
-            if !questions.is_empty() && !state.async_questions.iter().any(|s| s.item_id == item_id) {
+            if !questions.is_empty() && !state.async_questions.iter().any(|s| s.item_id == item_id)
+            {
                 state
                     .async_questions
                     .push(super::async_questions::AsyncQuestionSet { item_id, questions });
@@ -1259,7 +1292,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                         TimelineItem::ToolCall { status, meta, .. }
                             if *status == ToolStatus::Running && meta.subagent.background => {}
                         TimelineItem::ToolCall { status, .. }
-                            if matches!(*status, ToolStatus::Running | ToolStatus::WaitingApproval) =>
+                            if matches!(
+                                *status,
+                                ToolStatus::Running | ToolStatus::WaitingApproval
+                            ) =>
                         {
                             // 中断（Stop）收尾时还没跑完的调用记「中断」，不是「被拒」：
                             // 被拒只来自审批 / 驱动回报（orca：interrupted ≠ failed / declined）
@@ -1699,7 +1735,8 @@ fn settle_goal_on_turn_end(
     };
     let checks = std::mem::take(&mut goal.turn_checks);
     let last_check = goal.last_check.clone();
-    if driver == AgentDriverKind::ClaudeStream && goal.status == ThreadGoalStatus::Active && worked {
+    if driver == AgentDriverKind::ClaudeStream && goal.status == ThreadGoalStatus::Active && worked
+    {
         let since = goal.updated_at_ms.max(turn_started);
         goal.time_used_seconds += ((now_ms - since).max(0) / 1000) as u64;
         goal.updated_at_ms = now_ms;
@@ -1780,8 +1817,7 @@ fn apply_text_delta(
     effects: &mut ReduceEffects,
 ) {
     let (turn, created) = ensure_active_turn(state);
-    if let Some((_, TimelineItem::AssistantText { markdown, .. })) = find_item_mut(turn, &item_id)
-    {
+    if let Some((_, TimelineItem::AssistantText { markdown, .. })) = find_item_mut(turn, &item_id) {
         markdown.push_str(&delta);
     } else {
         turn.items.push(TimelineItem::AssistantText {
@@ -1950,8 +1986,7 @@ pub fn classify_error_notice(err: &AgentErrorInfo) -> (NoticeKind, Option<Notice
     if combined.contains("compact") && combined.contains("fail") {
         return (NoticeKind::CompactFailed, Some(NoticeAction::Retry));
     }
-    if combined.contains("resume")
-        && (combined.contains("fail") || combined.contains("not found"))
+    if combined.contains("resume") && (combined.contains("fail") || combined.contains("not found"))
     {
         return (NoticeKind::SessionNotRestored, None);
     }
@@ -2150,7 +2185,10 @@ mod tests {
     #[test]
     fn plan_base_mode_changes_only_the_mode_restored_after_plan() {
         let mut st = new_state(AgentDriverKind::ClaudeStream);
-        reduce_event(&mut st, DriverEvent::ModeChanged(PermissionMode::AcceptEdits));
+        reduce_event(
+            &mut st,
+            DriverEvent::ModeChanged(PermissionMode::AcceptEdits),
+        );
         reduce_event(&mut st, DriverEvent::ModeChanged(PermissionMode::Plan));
         assert_eq!(st.pre_plan_mode, Some(PermissionMode::AcceptEdits));
         let fx = reduce_event(
@@ -2160,9 +2198,15 @@ mod tests {
         assert!(fx.persist_delta.thread_meta);
         assert_eq!(st.permission_mode, PermissionMode::Plan);
         assert_eq!(st.pre_plan_mode, Some(PermissionMode::FullAccess));
-        reduce_event(&mut st, DriverEvent::ModeChanged(PermissionMode::FullAccess));
+        reduce_event(
+            &mut st,
+            DriverEvent::ModeChanged(PermissionMode::FullAccess),
+        );
         assert_eq!(st.pre_plan_mode, None);
-        reduce_event(&mut st, DriverEvent::PlanBaseModeChanged(PermissionMode::Manual));
+        reduce_event(
+            &mut st,
+            DriverEvent::PlanBaseModeChanged(PermissionMode::Manual),
+        );
         assert_eq!(st.permission_mode, PermissionMode::FullAccess);
         assert_eq!(st.pre_plan_mode, None);
     }
@@ -2196,7 +2240,10 @@ mod tests {
         reduce_event(&mut paused, DriverEvent::Connecting);
         paused.enqueue_prompt(submission("restored"));
         paused.queue_paused = true;
-        assert!(!reduce_event(&mut paused, initialized()).flush_queue, "暂停的队列不自动发");
+        assert!(
+            !reduce_event(&mut paused, initialized()).flush_queue,
+            "暂停的队列不自动发"
+        );
 
         let mut empty = new_state(AgentDriverKind::AgyAcp);
         reduce_event(&mut empty, DriverEvent::Connecting);
@@ -2210,7 +2257,9 @@ mod tests {
         let mut st = new_state(AgentDriverKind::ClaudeStream);
         let fx = reduce_event(
             &mut st,
-            DriverEvent::PermissionFallbackSettled { text: "nothing".into() },
+            DriverEvent::PermissionFallbackSettled {
+                text: "nothing".into(),
+            },
         );
         assert!(!fx.content_changed, "没有警告时不动");
         reduce_event(
@@ -2225,7 +2274,9 @@ mod tests {
         );
         let fx = reduce_event(
             &mut st,
-            DriverEvent::PermissionFallbackSettled { text: "back to Ask".into() },
+            DriverEvent::PermissionFallbackSettled {
+                text: "back to Ask".into(),
+            },
         );
         assert!(fx.content_changed);
         assert_eq!(fx.persist_delta.dirty_items.len(), 1);
@@ -2242,12 +2293,17 @@ mod tests {
         ));
         let fx = reduce_event(
             &mut st,
-            DriverEvent::PermissionFallbackSettled { text: "again".into() },
+            DriverEvent::PermissionFallbackSettled {
+                text: "again".into(),
+            },
         );
         assert!(!fx.content_changed, "已经说明过的不再改");
         // 存库再读回来分类不丢
         let json = serde_json::to_string(&NoticeKind::PermissionFallback).unwrap();
-        assert_eq!(serde_json::from_str::<NoticeKind>(&json).unwrap(), NoticeKind::PermissionFallback);
+        assert_eq!(
+            serde_json::from_str::<NoticeKind>(&json).unwrap(),
+            NoticeKind::PermissionFallback
+        );
     }
 
     /// 本地库里还有没载入内存的更早历史时，驱动回推的（有损）历史一律不顶替本地回合，
@@ -2315,7 +2371,10 @@ mod tests {
     #[test]
     fn fork_anchor_per_driver() {
         let mut t = plain_turn("turn-abc", 3);
-        assert_eq!(t.fork_anchor(AgentDriverKind::CodexAppServer), Some("turn-abc"));
+        assert_eq!(
+            t.fork_anchor(AgentDriverKind::CodexAppServer),
+            Some("turn-abc")
+        );
         assert_eq!(t.fork_anchor(AgentDriverKind::ClaudeStream), None);
         t.cli_anchor = Some("uuid-3".into());
         assert_eq!(t.fork_anchor(AgentDriverKind::ClaudeStream), Some("uuid-3"));
@@ -2576,7 +2635,10 @@ mod tests {
         assert_eq!(st.turns[0].status, TurnStatus::Interrupted);
         assert!(matches!(
             &st.turns[0].items[1],
-            TimelineItem::ToolCall { status: ToolStatus::Interrupted, .. }
+            TimelineItem::ToolCall {
+                status: ToolStatus::Interrupted,
+                ..
+            }
         ));
         assert!(st.turns[0].items.iter().any(|it| matches!(
             it,
@@ -2663,7 +2725,9 @@ mod tests {
             .iter()
             .flat_map(|t| &t.items)
             .find_map(|it| match it {
-                TimelineItem::ToolCall { id: tid, status, .. } if tid == id => Some(*status),
+                TimelineItem::ToolCall {
+                    id: tid, status, ..
+                } if tid == id => Some(*status),
                 _ => None,
             })
             .expect("tool item")
@@ -3091,7 +3155,10 @@ mod tests {
                 permission_mode: Some(PermissionMode::AcceptEdits),
             },
         );
-        assert_eq!(agy.display_model_label().as_deref(), Some("Gemini 4 Hydrogen"));
+        assert_eq!(
+            agy.display_model_label().as_deref(),
+            Some("Gemini 4 Hydrogen")
+        );
         assert_eq!(agy.display_effort_label().as_deref(), Some("High"));
         assert_eq!(agy.permission_mode, PermissionMode::AcceptEdits);
 
@@ -3384,7 +3451,13 @@ mod tests {
                 server_busy: false,
             },
         );
-        let raw = st.rate_limit_retry.as_ref().unwrap().raw_message.clone().unwrap();
+        let raw = st
+            .rate_limit_retry
+            .as_ref()
+            .unwrap()
+            .raw_message
+            .clone()
+            .unwrap();
         assert_eq!(raw.chars().count(), RETRY_RAW_MESSAGE_MAX + 1);
         reduce_event(
             &mut st,
@@ -3508,7 +3581,8 @@ mod tests {
             "\"contextCleared\""
         );
         // 回复引用的跳转键可缺省，旧数据照读
-        let quote: ReplyQuote = serde_json::from_str(r#"{"author":"assistant","excerpt":"x"}"#).unwrap();
+        let quote: ReplyQuote =
+            serde_json::from_str(r#"{"author":"assistant","excerpt":"x"}"#).unwrap();
         assert_eq!(quote.message_id, None);
         assert!(!serde_json::to_string(&quote).unwrap().contains("messageId"));
     }
@@ -3538,7 +3612,9 @@ mod tests {
             .iter()
             .flat_map(|t| t.items.iter())
             .filter_map(|it| match it {
-                TimelineItem::SystemNotice { text, details, .. } => Some((text.clone(), details.clone())),
+                TimelineItem::SystemNotice { text, details, .. } => {
+                    Some((text.clone(), details.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -3561,7 +3637,10 @@ mod tests {
         assert_eq!(goal.status, ThreadGoalStatus::Active);
         // 光秃秃的 /goal 回合：模型没干活，不结算
         reduce_event(&mut st, completed(TurnOutcome::Completed, 2_500));
-        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Active);
+        assert_eq!(
+            st.thread_goal.as_ref().unwrap().status,
+            ThreadGoalStatus::Active
+        );
 
         // 模型干活的回合里来了两次检查
         reduce_event(&mut st, started("继续", 10_000));
@@ -3584,12 +3663,19 @@ mod tests {
         assert_eq!((goal.checks, goal.turn_checks), (2, 2));
         reduce_event(&mut st, completed(TurnOutcome::Completed, 25_000));
         let goal = st.thread_goal.as_ref().unwrap();
-        assert_eq!(goal.status, ThreadGoalStatus::Complete, "干净收尾 = Stop hook 放行");
+        assert_eq!(
+            goal.status,
+            ThreadGoalStatus::Complete,
+            "干净收尾 = Stop hook 放行"
+        );
         assert_eq!(goal.time_used_seconds, 15, "从回合开始算到收尾");
         assert_eq!(goal.turn_checks, 0);
         assert_eq!(
             notices(&st).last().cloned(),
-            Some(("2 goal checks".to_string(), Some("测试还差一个".to_string())))
+            Some((
+                "2 goal checks".to_string(),
+                Some("测试还差一个".to_string())
+            ))
         );
         // 之后又来一次本目标的检查：完成被推翻，重新打开
         reduce_event(
@@ -3598,7 +3684,10 @@ mod tests {
                 text: "Stop hook feedback:\n[全绿]: 还有一个失败".into(),
             },
         );
-        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Active);
+        assert_eq!(
+            st.thread_goal.as_ref().unwrap().status,
+            ThreadGoalStatus::Active
+        );
         // 清掉：攒着的那次检查先汇总
         reduce_event(
             &mut st,
@@ -3624,7 +3713,10 @@ mod tests {
             },
         );
         reduce_event(&mut st, completed(TurnOutcome::Interrupted, 4_000));
-        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Active);
+        assert_eq!(
+            st.thread_goal.as_ref().unwrap().status,
+            ThreadGoalStatus::Active
+        );
         assert_eq!(st.thread_goal.as_ref().unwrap().time_used_seconds, 2);
 
         reduce_event(
@@ -3636,7 +3728,10 @@ mod tests {
         assert_eq!(st.thread_goal.as_ref().unwrap().checks, 0);
         assert_eq!(
             notices(&st).last().cloned(),
-            Some(("Stop hook feedback".to_string(), Some("[lint]: 有警告".to_string())))
+            Some((
+                "Stop hook feedback".to_string(),
+                Some("[lint]: 有警告".to_string())
+            ))
         );
     }
 
@@ -3679,7 +3774,10 @@ mod tests {
 
         reduce_event(&mut st, ask("m3"));
         let fx = reduce_event(&mut st, DriverEvent::AsyncQuestionsDismissed);
-        assert!(st.async_questions.is_empty() && fx.persist_delta.thread_meta, "跳过收起并落盘");
+        assert!(
+            st.async_questions.is_empty() && fx.persist_delta.thread_meta,
+            "跳过收起并落盘"
+        );
     }
 
     /// R1#42：回合结束后到的建议记下（不落库），回合进行中到的不算，新回合 / 关设置时作废。
@@ -3699,7 +3797,10 @@ mod tests {
         reduce_event(&mut st, completed(TurnOutcome::Completed, 2_000));
         let fx = reduce_event(&mut st, guess("跑一下测试"));
         assert_eq!(st.prompt_suggestion.as_ref().unwrap().text, "跑一下测试");
-        assert!(fx.content_changed && !fx.persist_delta.thread_meta, "不落库");
+        assert!(
+            fx.content_changed && !fx.persist_delta.thread_meta,
+            "不落库"
+        );
         reduce_event(&mut st, started("别的", 3_000));
         assert!(st.prompt_suggestion.is_none(), "新回合作废");
         reduce_event(&mut st, completed(TurnOutcome::Completed, 4_000));
@@ -3718,9 +3819,7 @@ mod tests {
         paused.status = ThreadGoalStatus::Paused;
         let fx = reduce_event(
             &mut st,
-            DriverEvent::ThreadGoalUpdated {
-                goal: Some(paused),
-            },
+            DriverEvent::ThreadGoalUpdated { goal: Some(paused) },
         );
         assert!(fx.structural_changed && fx.persist_delta.thread_meta);
         let goal = st.thread_goal.as_ref().unwrap();
@@ -3728,7 +3827,10 @@ mod tests {
         // Codex 的用时由它自己报，回合收尾不动
         reduce_event(&mut st, started("x", 3_000));
         reduce_event(&mut st, completed(TurnOutcome::Completed, 9_000));
-        assert_eq!(st.thread_goal.as_ref().unwrap().status, ThreadGoalStatus::Paused);
+        assert_eq!(
+            st.thread_goal.as_ref().unwrap().status,
+            ThreadGoalStatus::Paused
+        );
         reduce_event(&mut st, DriverEvent::ThreadGoalUpdated { goal: None });
         assert_eq!(st.thread_goal, None);
         let fx = reduce_event(&mut st, DriverEvent::ThreadGoalUpdated { goal: None });

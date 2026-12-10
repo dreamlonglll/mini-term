@@ -20,7 +20,10 @@ pub fn is_dollar_amount(body: &str) -> bool {
     let after_number = body
         .chars()
         .find(|c| !(c.is_ascii_digit() || *c == '.' || *c == ','));
-    if !matches!(after_number, Some(' ' | '\t' | '\r' | '\n' | '!' | ')' | ':' | ';' | '?')) {
+    if !matches!(
+        after_number,
+        Some(' ' | '\t' | '\r' | '\n' | '!' | ')' | ':' | ';' | '?')
+    ) {
         return false;
     }
     let has_tex = body.contains('^')
@@ -109,8 +112,16 @@ mod tests {
 
     #[test]
     fn 价格与_shell_变量不当公式() {
-        assert_eq!(accept_inline_math("$5 and $", None), None, "花了 $5 and $10");
-        assert_eq!(accept_inline_math("$HOME and $", None), None, "$HOME and $PATH");
+        assert_eq!(
+            accept_inline_math("$5 and $", None),
+            None,
+            "花了 $5 and $10"
+        );
+        assert_eq!(
+            accept_inline_math("$HOME and $", None),
+            None,
+            "$HOME and $PATH"
+        );
         assert_eq!(accept_inline_math("$ 5$", None), None);
         assert_eq!(accept_inline_math("$3$", Some('4')), None, "$3$4");
         assert_eq!(accept_inline_math("$$", None), None);
@@ -122,7 +133,10 @@ mod tests {
         // 数字开头带 TeX：没有裸词是公式，有裸词是金额
         assert!(!is_dollar_amount("2 \\times 3"));
         assert!(is_dollar_amount("5 each, x_1 total"));
-        assert!(!is_dollar_amount("2 \\text{cm}^2"), "花括号里的字母不算裸词");
+        assert!(
+            !is_dollar_amount("2 \\text{cm}^2"),
+            "花括号里的字母不算裸词"
+        );
     }
 
     #[test]

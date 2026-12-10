@@ -150,7 +150,11 @@ fn 打开文件定位带列号时光标落在那一列(cx: &mut gpui::TestAppCon
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("main.rs");
-    std::fs::write(&path, "fn a() {}\nfn b() {}\n    let x = 中文变量 + 1;\nfn c() {}\n").unwrap();
+    std::fs::write(
+        &path,
+        "fn a() {}\nfn b() {}\n    let x = 中文变量 + 1;\nfn c() {}\n",
+    )
+    .unwrap();
     let source = DocumentSource::Local {
         project_id: "p1".into(),
         project_root: dir.clone(),
@@ -181,7 +185,11 @@ fn 打开文件定位带列号时光标落在那一列(cx: &mut gpui::TestAppCon
         v.editor.as_ref().map(|e| e.read(cx).cursor_position())
     });
     let pos = pos.expect("编辑器建好了");
-    assert_eq!((pos.line, pos.character), (2, 8), "第 3 行第 9 列（0 起算 2 / 8）");
+    assert_eq!(
+        (pos.line, pos.character),
+        (2, 8),
+        "第 3 行第 9 列（0 起算 2 / 8）"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

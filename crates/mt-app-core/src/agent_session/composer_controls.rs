@@ -63,7 +63,10 @@ pub struct ComposerSendInput {
 /// 算这一帧的发送语义（orca `NativeChatComposerActions` 的 `stops` / `alternateSend` / `steerInterrupts`）。
 pub fn composer_send_state(input: ComposerSendInput) -> ComposerSendState {
     let stopping = input.status == AgentRunStatus::Stopping;
-    let working = matches!(input.status, AgentRunStatus::Working | AgentRunStatus::Stopping);
+    let working = matches!(
+        input.status,
+        AgentRunStatus::Working | AgentRunStatus::Stopping
+    );
     let primary = if working && !input.has_draft {
         PrimaryButton::Stop { stopping }
     } else {
@@ -124,8 +127,7 @@ pub fn steer_chord_preview(
 
 /// 改形后的主钮读作「Interrupt & send」（插话要先打断当前回合）。
 pub fn steer_preview_interrupts(preview: SteerPreview, state: ComposerSendState) -> bool {
-    state.steer_interrupts
-        && matches!(preview, SteerPreview::Steer | SteerPreview::SteerQueued)
+    state.steer_interrupts && matches!(preview, SteerPreview::Steer | SteerPreview::SteerQueued)
 }
 
 /// Send 的悬停提示里那句快捷键说明（orca `alternate{Steer,Queue,Interrupt}Hint`）。
@@ -346,7 +348,11 @@ pub fn fit_composer_toolbar(
         let trailing: Vec<&ToolbarControl> =
             right.iter().filter(|c| !hidden.contains(&c.id)).collect();
         let more = !hidden.is_empty();
-        let controls: f32 = leading.iter().chain(trailing.iter()).map(|c| width(c)).sum();
+        let controls: f32 = leading
+            .iter()
+            .chain(trailing.iter())
+            .map(|c| width(c))
+            .sum();
         controls
             + metrics.primary_width
             + if more { metrics.more_width } else { 0.0 }
@@ -463,7 +469,10 @@ mod tests {
             Some(SteerPreview::Steer)
         );
         assert!(steer_preview_interrupts(SteerPreview::Steer, s));
-        assert_eq!(alternate_send_hint(s), Some(AlternateSendHint::InterruptAndSend));
+        assert_eq!(
+            alternate_send_hint(s),
+            Some(AlternateSendHint::InterruptAndSend)
+        );
         // 没按够 / 菜单开着：不改
         assert_eq!(steer_chord_preview(false, false, s, true, false), None);
         assert_eq!(steer_chord_preview(true, true, s, true, false), None);
@@ -499,14 +508,34 @@ mod tests {
 
     #[test]
     fn 模型搜索多词匹配且忽略分隔符() {
-        assert!(model_search_matches("", "Claude Sonnet 4.5", "claude-sonnet-4-5"));
-        assert!(model_search_matches("sonnet 4.5", "Sonnet", "claude-sonnet-4-5"));
+        assert!(model_search_matches(
+            "",
+            "Claude Sonnet 4.5",
+            "claude-sonnet-4-5"
+        ));
+        assert!(model_search_matches(
+            "sonnet 4.5",
+            "Sonnet",
+            "claude-sonnet-4-5"
+        ));
         assert!(model_search_matches("gpt5", "GPT-5", "gpt-5"));
-        assert!(model_search_matches("GPT 5 codex", "GPT-5 Codex", "gpt-5-codex"));
-        assert!(model_search_matches("claude_sonnet", "Sonnet", "claude-sonnet-4-5"));
+        assert!(model_search_matches(
+            "GPT 5 codex",
+            "GPT-5 Codex",
+            "gpt-5-codex"
+        ));
+        assert!(model_search_matches(
+            "claude_sonnet",
+            "Sonnet",
+            "claude-sonnet-4-5"
+        ));
         assert!(!model_search_matches("opus", "Sonnet", "claude-sonnet-4-5"));
         // 数字之间的分隔保留：4.5 不等于 45
-        assert!(!model_search_matches("45", "Sonnet 4.5", "claude-sonnet-4-5"));
+        assert!(!model_search_matches(
+            "45",
+            "Sonnet 4.5",
+            "claude-sonnet-4-5"
+        ));
     }
 
     #[test]
@@ -519,7 +548,11 @@ mod tests {
             vec!["完全访问", "Full access"],
         ];
         assert_eq!(menu_typeahead_target(&names, 0, "f"), Some(3));
-        assert_eq!(menu_typeahead_target(&names, 3, "F"), Some(3), "只有一项时停在原处");
+        assert_eq!(
+            menu_typeahead_target(&names, 3, "F"),
+            Some(3),
+            "只有一项时停在原处"
+        );
         // A 从当前项之后找起，依次轮转
         assert_eq!(menu_typeahead_target(&names, 0, "a"), Some(1));
         assert_eq!(menu_typeahead_target(&names, 1, "a"), Some(2));
@@ -611,7 +644,10 @@ mod tests {
             ctl("context", Some(0), 20.0, 20.0),
         ];
         // 全部放得下：32+28+60 + 180+20 + 32 + 2*2 + 2*6 + 8 = 376
-        assert_eq!(fit_composer_toolbar(&left, &right, metrics(400.0), None), ToolbarFit::default());
+        assert_eq!(
+            fit_composer_toolbar(&left, &right, metrics(400.0), None),
+            ToolbarFit::default()
+        );
         // compact：32+28+28 + 28+20 + 32 + 4 + 12 + 8 = 192
         let fit = fit_composer_toolbar(&left, &right, metrics(200.0), None);
         assert!(fit.compact && fit.hidden.is_empty() && !fit.wraps);

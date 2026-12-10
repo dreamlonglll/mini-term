@@ -35,8 +35,7 @@ from your last reply. Reply with only that message, no quotes or preamble. \
 Reply NO_PREDICTION only if the user has said they are done.";
 
 fn is_json_payload(text: &str) -> bool {
-    (text.starts_with('{') || text.starts_with('['))
-        && serde_json::from_str::<Value>(text).is_ok()
+    (text.starts_with('{') || text.starts_with('[')) && serde_json::from_str::<Value>(text).is_ok()
 }
 
 /// 建议正文（去首尾空白）；空的、太长的、JSON 载荷（如采样器的 `{"suggestion":null}`）都不算
@@ -123,10 +122,7 @@ pub struct SuggestionGate {
 
 /// 现在该显示的建议（orca `nativeChatComposerSendState.promptSuggestion` + 输入框的
 /// `placeholderSuggestion`）。
-pub fn visible_prompt_suggestion(
-    state: &AgentThreadState,
-    gate: SuggestionGate,
-) -> Option<&str> {
+pub fn visible_prompt_suggestion(state: &AgentThreadState, gate: SuggestionGate) -> Option<&str> {
     if !gate.enabled
         || !gate.draft_empty
         || gate.has_attachments
@@ -163,12 +159,18 @@ mod tests {
 
     #[test]
     fn 建议正文_空的_太长的_json_都不算() {
-        assert_eq!(read_prompt_suggestion_text("  Run the tests \n").as_deref(), Some("Run the tests"));
+        assert_eq!(
+            read_prompt_suggestion_text("  Run the tests \n").as_deref(),
+            Some("Run the tests")
+        );
         assert_eq!(read_prompt_suggestion_text("   "), None);
         assert_eq!(read_prompt_suggestion_text(r#"{"suggestion":null}"#), None);
         assert_eq!(read_prompt_suggestion_text("[1, 2]"), None);
         // 看着像 JSON、其实不是：照常算
-        assert_eq!(read_prompt_suggestion_text("[WIP] 先修 lint").as_deref(), Some("[WIP] 先修 lint"));
+        assert_eq!(
+            read_prompt_suggestion_text("[WIP] 先修 lint").as_deref(),
+            Some("[WIP] 先修 lint")
+        );
         assert!(read_prompt_suggestion_text(&"字".repeat(1000)).is_some());
         assert_eq!(read_prompt_suggestion_text(&"字".repeat(1001)), None);
     }
@@ -184,7 +186,9 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_claude_prompt_suggestion(&json!({"type": "prompt_suggestion", "suggestion": "x"})),
+            parse_claude_prompt_suggestion(
+                &json!({"type": "prompt_suggestion", "suggestion": "x"})
+            ),
             None,
             "没有 uuid"
         );
@@ -193,16 +197,26 @@ mod tests {
                 .map(|s| s.text),
             Some("Add a test".into())
         );
-        assert_eq!(parse_codex_sample(&json!({"responseId": "r1", "text": "NO_PREDICTION"})), None);
+        assert_eq!(
+            parse_codex_sample(&json!({"responseId": "r1", "text": "NO_PREDICTION"})),
+            None
+        );
         assert_eq!(parse_codex_sample(&json!({"text": "Add a test"})), None);
         let params = codex_sample_params("th", "turn-3");
         assert_eq!(params["expectedTurnId"], "turn-3");
         assert_eq!(params["effort"], "low");
-        assert!(params["prompt"].as_str().unwrap().contains(CODEX_NO_PREDICTION));
+        assert!(
+            params["prompt"]
+                .as_str()
+                .unwrap()
+                .contains(CODEX_NO_PREDICTION)
+        );
         assert!(is_codex_method_refusal(
             "codex rpc error (-32600): unknown variant `thread/sample`, expected one of …"
         ));
-        assert!(!is_codex_method_refusal("codex rpc error (-32600): bad params"));
+        assert!(!is_codex_method_refusal(
+            "codex rpc error (-32600): bad params"
+        ));
     }
 
     #[test]
@@ -215,12 +229,30 @@ mod tests {
         };
         assert_eq!(visible_prompt_suggestion(&st, open), Some("Run the tests"));
         for gate in [
-            SuggestionGate { enabled: false, ..open },
-            SuggestionGate { draft_empty: false, ..open },
-            SuggestionGate { has_attachments: true, ..open },
-            SuggestionGate { goal_mode: true, ..open },
-            SuggestionGate { editing_queued: true, ..open },
-            SuggestionGate { completion_open: true, ..open },
+            SuggestionGate {
+                enabled: false,
+                ..open
+            },
+            SuggestionGate {
+                draft_empty: false,
+                ..open
+            },
+            SuggestionGate {
+                has_attachments: true,
+                ..open
+            },
+            SuggestionGate {
+                goal_mode: true,
+                ..open
+            },
+            SuggestionGate {
+                editing_queued: true,
+                ..open
+            },
+            SuggestionGate {
+                completion_open: true,
+                ..open
+            },
         ] {
             assert_eq!(visible_prompt_suggestion(&st, gate), None, "{gate:?}");
         }

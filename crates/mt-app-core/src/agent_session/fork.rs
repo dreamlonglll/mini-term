@@ -18,8 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::model::{
-    AgentDriverKind, AgentThreadState, AgentTurn, NoticeKind, TimelineItem, TurnDiffRef,
-    TurnStatus,
+    AgentDriverKind, AgentThreadState, AgentTurn, NoticeKind, TimelineItem, TurnDiffRef, TurnStatus,
 };
 use super::session_context::session_context_for_copy;
 
@@ -45,7 +44,10 @@ pub struct ForkOrigin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForkMode {
     /// agent 自己的副本：新会话首次连接时从源 CLI 会话的锚点 fork（`PendingRewind::Fork`）。
-    Native { cli_session_id: String, anchor: String },
+    Native {
+        cli_session_id: String,
+        anchor: String,
+    },
     /// 全新 agent 会话，首条消息带上继承的历史。
     Portable,
 }
@@ -57,7 +59,9 @@ pub fn fork_mode(
     through_turn: &AgentTurn,
     source_cli_session_id: Option<&str>,
 ) -> ForkMode {
-    let cli = source_cli_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let cli = source_cli_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match (cli, through_turn.fork_anchor(driver)) {
         (Some(cli), Some(anchor)) if driver != AgentDriverKind::AgyAcp => ForkMode::Native {
             cli_session_id: cli.to_string(),
@@ -154,11 +158,7 @@ pub fn fork_command_target(state: &AgentThreadState, working: bool) -> ForkComma
 pub fn rebase_checkpoint_ref(name: &str, source_id: &str, fork_id: &str) -> String {
     let needle = format!("/{source_id}/");
     match name.rfind(&needle) {
-        Some(pos) => format!(
-            "{}/{fork_id}/{}",
-            &name[..pos],
-            &name[pos + needle.len()..]
-        ),
+        Some(pos) => format!("{}/{fork_id}/{}", &name[..pos], &name[pos + needle.len()..]),
         None => name.to_string(),
     }
 }
@@ -304,12 +304,32 @@ mod tests {
             record: None,
         };
         let st = state(vec![
-            turn(1, TurnStatus::Completed, vec![user("u1", "a"), reply("r1", "x", None)]),
-            turn(2, TurnStatus::Completed, vec![user("u2", "/clear"), cleared]),
-            turn(3, TurnStatus::Interrupted, vec![user("u3", "b"), reply("r3", "y", None)]),
+            turn(
+                1,
+                TurnStatus::Completed,
+                vec![user("u1", "a"), reply("r1", "x", None)],
+            ),
+            turn(
+                2,
+                TurnStatus::Completed,
+                vec![user("u2", "/clear"), cleared],
+            ),
+            turn(
+                3,
+                TurnStatus::Interrupted,
+                vec![user("u3", "b"), reply("r3", "y", None)],
+            ),
             // 只有子代理正文、没有主线回复
-            turn(4, TurnStatus::Completed, vec![user("u4", "c"), reply("r4", "z", Some("task"))]),
-            turn(5, TurnStatus::InProgress, vec![user("u5", "d"), reply("r5", "w", None)]),
+            turn(
+                4,
+                TurnStatus::Completed,
+                vec![user("u4", "c"), reply("r4", "z", Some("task"))],
+            ),
+            turn(
+                5,
+                TurnStatus::InProgress,
+                vec![user("u5", "d"), reply("r5", "w", None)],
+            ),
         ]);
         let floor = fork_context_floor(&st);
         assert_eq!(floor, 2);
@@ -326,9 +346,17 @@ mod tests {
     #[test]
     fn claude_clear_command_without_notice_is_a_context_floor() {
         let st = state(vec![
-            turn(1, TurnStatus::Completed, vec![user("u1", "a"), reply("r1", "x", None)]),
+            turn(
+                1,
+                TurnStatus::Completed,
+                vec![user("u1", "a"), reply("r1", "x", None)],
+            ),
             turn(2, TurnStatus::Completed, vec![user("u2", "  /clear ")]),
-            turn(3, TurnStatus::Completed, vec![user("u3", "b"), reply("r3", "y", None)]),
+            turn(
+                3,
+                TurnStatus::Completed,
+                vec![user("u3", "b"), reply("r3", "y", None)],
+            ),
         ]);
         let floor = fork_context_floor(&st);
         assert_eq!(floor, 2);
@@ -339,7 +367,10 @@ mod tests {
             .map(|t| t.seq)
             .collect();
         assert_eq!(offered, vec![3]);
-        assert_eq!(fork_command_target(&st, false), ForkCommandTarget::Through(3));
+        assert_eq!(
+            fork_command_target(&st, false),
+            ForkCommandTarget::Through(3)
+        );
         // 别名与带参数的写法也算；只是以 /clear 开头的别的词不算
         for text in ["/reset", "/new", "/clear my-name"] {
             assert!(is_context_clear_command(text), "{text}");
@@ -356,10 +387,17 @@ mod tests {
     #[test]
     fn fork_command_picks_latest_finished_or_explains_why_not() {
         let st = state(vec![
-            turn(1, TurnStatus::Completed, vec![user("u1", "a"), reply("r1", "x", None)]),
+            turn(
+                1,
+                TurnStatus::Completed,
+                vec![user("u1", "a"), reply("r1", "x", None)],
+            ),
             turn(2, TurnStatus::InProgress, vec![user("u2", "b")]),
         ]);
-        assert_eq!(fork_command_target(&st, true), ForkCommandTarget::Through(1));
+        assert_eq!(
+            fork_command_target(&st, true),
+            ForkCommandTarget::Through(1)
+        );
         let st = state(vec![turn(1, TurnStatus::InProgress, vec![user("u1", "a")])]);
         assert_eq!(fork_command_target(&st, true), ForkCommandTarget::Busy);
         let st = state(Vec::new());
@@ -386,13 +424,19 @@ mod tests {
             }
         );
         // 没有 CLI 会话、没有锚点（首屏回放回合）或 Antigravity：退回 portable
-        assert_eq!(fork_mode(AgentDriverKind::ClaudeStream, &t, None), ForkMode::Portable);
+        assert_eq!(
+            fork_mode(AgentDriverKind::ClaudeStream, &t, None),
+            ForkMode::Portable
+        );
         t.id = "hist-3".into();
         assert_eq!(
             fork_mode(AgentDriverKind::CodexAppServer, &t, Some("th-1")),
             ForkMode::Portable
         );
-        assert_eq!(fork_mode(AgentDriverKind::AgyAcp, &t, Some("a-1")), ForkMode::Portable);
+        assert_eq!(
+            fork_mode(AgentDriverKind::AgyAcp, &t, Some("a-1")),
+            ForkMode::Portable
+        );
     }
 
     #[test]
@@ -414,7 +458,10 @@ mod tests {
                 after_ref,
                 ..
             }) => {
-                assert_eq!(before_ref, "refs/miniterm/checkpoints/ns/fork-2/turn-1-before");
+                assert_eq!(
+                    before_ref,
+                    "refs/miniterm/checkpoints/ns/fork-2/turn-1-before"
+                );
                 assert_eq!(
                     after_ref.as_deref(),
                     Some("refs/miniterm/checkpoints/ns/fork-2/turn-1-after")
@@ -430,7 +477,10 @@ mod tests {
         let turns = vec![turn(
             1,
             TurnStatus::Completed,
-            vec![user("u1", "hello"), reply("r1", "use ```rust``` fences", None)],
+            vec![
+                user("u1", "hello"),
+                reply("r1", "use ```rust``` fences", None),
+            ],
         )];
         let prompt = build_fork_catch_up_prompt(&turns).expect("has history");
         assert!(prompt.starts_with(NEXT_MESSAGE_OPENING));

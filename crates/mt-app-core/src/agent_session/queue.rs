@@ -396,7 +396,10 @@ mod tests {
             reply_to: before.reply_to.clone(),
             ..Default::default()
         };
-        assert_eq!(st.save_queued_edit(a, &before, edited).0, QueuedEditOutcome::Saved);
+        assert_eq!(
+            st.save_queued_edit(a, &before, edited).0,
+            QueuedEditOutcome::Saved
+        );
         assert_eq!(st.queued_prompts[0].reply_to.as_ref(), Some(&quote));
 
         let before = st.hold_queued_for_edit(a).unwrap();

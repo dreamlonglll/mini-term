@@ -45,7 +45,10 @@ fn session_local_link_allowed(url: &str) -> bool {
             // 别的协议一律不放行（一个字母的是 Windows 盘符）
             let scheme_like = lower.split_once(':').is_some_and(|(scheme, _)| {
                 scheme.len() > 1
-                    && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
                     && scheme
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))

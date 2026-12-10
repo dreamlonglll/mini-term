@@ -110,7 +110,10 @@ fn leak(s: String) -> &'static str {
 }
 
 /// 最后一条助手回复所在行的 key。
-fn last_assistant_key(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> String {
+fn last_assistant_key(
+    vcx: &mut gpui::VisualTestContext,
+    view: &Entity<AgentSessionView>,
+) -> String {
     view.read_with(&*vcx, |v, _| {
         v.cached_rows
             .iter()
@@ -121,9 +124,14 @@ fn last_assistant_key(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSess
     })
 }
 
-fn lightbox_index(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> Option<usize> {
+fn lightbox_index(
+    vcx: &mut gpui::VisualTestContext,
+    view: &Entity<AgentSessionView>,
+) -> Option<usize> {
     view.read_with(&*vcx, |v, cx| {
-        v.media_lightbox.as_ref().and_then(|lb| lb.read(cx).gallery_index())
+        v.media_lightbox
+            .as_ref()
+            .and_then(|lb| lb.read(cx).gallery_index())
     })
 }
 
@@ -154,7 +162,11 @@ fn 点回复里的图片打开查看器不崩且能翻页(cx: &mut gpui::TestApp
         "宽图不随行高拉伸：{:?}",
         wide_box.size
     );
-    assert!(f32::from(tall_box.size.height) > 150.0, "高图照原比例：{:?}", tall_box.size);
+    assert!(
+        f32::from(tall_box.size.height) > 150.0,
+        "高图照原比例：{:?}",
+        tall_box.size
+    );
 
     vcx.simulate_click(wide_box.center(), gpui::Modifiers::none());
     frames(vcx, &view, 3);
@@ -187,7 +199,9 @@ fn 点输入框附件缩略图打开查看器不崩(cx: &mut gpui::TestAppContex
     });
     vcx.simulate_resize(gpui::size(px(900.0), px(760.0)));
     frames(vcx, &view, 4);
-    let thumb = vcx.debug_bounds("agent-img-att-1").expect("第二张缩略图画出来了");
+    let thumb = vcx
+        .debug_bounds("agent-img-att-1")
+        .expect("第二张缩略图画出来了");
     vcx.simulate_click(thumb.center(), gpui::Modifiers::none());
     frames(vcx, &view, 3);
     assert_eq!(lightbox_index(vcx, &view), Some(1), "从点的那张开始");
@@ -206,7 +220,12 @@ fn 重启后底部pageup走够一屏的八分之七(cx: &mut gpui::TestAppContex
     let mgr = store.read_with(cx, |s, _| s.agent_manager());
     let id = new_session(&mgr, std::env::temp_dir());
     for i in 0..40 {
-        finished_turn(&mgr, &id, &format!("问题 {i}"), &format!("第 {i} 条回答。\n\n{}", "一段话。".repeat(30)));
+        finished_turn(
+            &mgr,
+            &id,
+            &format!("问题 {i}"),
+            &format!("第 {i} 条回答。\n\n{}", "一段话。".repeat(30)),
+        );
     }
     // 会话已有历史时才建视图 = 重启后打开
     let (view, vcx) = cx.add_window_view(|window, cx| {
@@ -239,7 +258,10 @@ fn 重启后底部pageup走够一屏的八分之七(cx: &mut gpui::TestAppContex
         vcx.run_until_parked();
     }
     assert!(
-        !view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).has_pending_scroll()),
+        !view.read_with(&*vcx, |v, cx| v
+            .scroller_state
+            .read(cx)
+            .has_pending_scroll()),
         "分帧滚动走完了"
     );
     let after = list.bounds_for_item(top_ix).expect("原顶行仍可定位").top();
@@ -335,7 +357,10 @@ fn 切页签离开再回来出new分隔线(cx: &mut gpui::TestAppContext) {
         store.update(cx, |s, cx| s.activate_pane("p1", &pane(&b), window, cx));
     });
     draw(vcx);
-    assert!(!store.read_with(&*vcx, |s, _| s.is_agent_pane_visible(&a)), "A 已隐藏");
+    assert!(
+        !store.read_with(&*vcx, |s, _| s.is_agent_pane_visible(&a)),
+        "A 已隐藏"
+    );
 
     // 离开期间 A 来了新回复（与真机一样经 store 广播）
     finished_turn(&mgr, &a, "第二问", "离开期间到的回答。");
@@ -357,20 +382,24 @@ fn 切页签离开再回来出new分隔线(cx: &mut gpui::TestAppContext) {
         .iter()
         .position(|r| matches!(r, TimelineRow::NewDivider { .. }))
         .expect("回来后出 NEW 分隔线");
-    let next_user = rows[divider + 1..]
-        .iter()
-        .find_map(|r| match r {
-            TimelineRow::UserBubble { text, .. } => Some(text.clone()),
-            _ => None,
-        });
-    assert_eq!(next_user.as_deref(), Some("第二问"), "NEW 画在离开后新到的第一行前");
+    let next_user = rows[divider + 1..].iter().find_map(|r| match r {
+        TimelineRow::UserBubble { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        next_user.as_deref(),
+        Some("第二问"),
+        "NEW 画在离开后新到的第一行前"
+    );
 }
 
 /// 同上，但用真实的工作区（`WorkbenchArea` → `TerminalArea` 叶子，带切页签过渡，旧页签在过渡里还会被画）、
 /// 离开时 A 的回合正在跑（思考 + 工具，工作过程行展开着）：离开期间回合结束、工作过程折叠起来，离开时
 /// 读到的那几行都不在了 —— 以前按「离开时最后一行」定锚，锚行一折叠就整个不画（B5 E2E：NEW 完全不出现）。
 #[gpui::test]
-fn 真实工作区里回复写到一半切走再回来出new分隔线(cx: &mut gpui::TestAppContext) {
+fn 真实工作区里回复写到一半切走再回来出new分隔线(
+    cx: &mut gpui::TestAppContext,
+) {
     init_app(cx);
     let root_dir = std::env::temp_dir();
     let config = mt_config::AppConfig {
@@ -429,7 +458,9 @@ fn 真实工作区里回复写到一半切走再回来出new分隔线(cx: &mut g
     let view_a = store.read_with(&*vcx, |s, _| s.agent_view(&a).unwrap().clone());
     // 在 A 上：发了第二问，回复写了个开头
     vcx.update(|window, cx| {
-        store.update(cx, |s, cx| s.activate_pane("p1", &a.tracker_id(), window, cx));
+        store.update(cx, |s, cx| {
+            s.activate_pane("p1", &a.tracker_id(), window, cx)
+        });
     });
     draw(vcx, 3);
     mgr.apply_driver_events_batch(
@@ -472,7 +503,9 @@ fn 真实工作区里回复写到一半切走再回来出new分隔线(cx: &mut g
 
     // 切到 B；过渡期间 A 还在被画，同时继续收字
     vcx.update(|window, cx| {
-        store.update(cx, |s, cx| s.activate_pane("p1", &b.tracker_id(), window, cx));
+        store.update(cx, |s, cx| {
+            s.activate_pane("p1", &b.tracker_id(), window, cx)
+        });
     });
     mgr.apply_driver_events_batch(
         &a,
@@ -483,7 +516,8 @@ fn 真实工作区里回复写到一半切走再回来出new分隔线(cx: &mut g
     );
     broadcast(vcx);
     draw(vcx, 2);
-    vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
     draw(vcx, 2);
     // 离开期间：回复写完
     mgr.apply_driver_events_batch(
@@ -511,15 +545,19 @@ fn 真实工作区里回复写到一半切走再回来出new分隔线(cx: &mut g
     );
     broadcast(vcx);
     draw(vcx, 2);
-    vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
     draw(vcx, 2);
 
     // 点回 A
     vcx.update(|window, cx| {
-        store.update(cx, |s, cx| s.activate_pane("p1", &a.tracker_id(), window, cx));
+        store.update(cx, |s, cx| {
+            s.activate_pane("p1", &a.tracker_id(), window, cx)
+        });
     });
     draw(vcx, 3);
-    vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
     draw(vcx, 2);
     let rows = view_a.read_with(&*vcx, |v, _| v.cached_rows.clone());
     let divider = rows
@@ -528,7 +566,9 @@ fn 真实工作区里回复写到一半切走再回来出new分隔线(cx: &mut g
         .unwrap_or_else(|| {
             panic!(
                 "回来后出 NEW 分隔线：{:?}",
-                rows.iter().map(|r| r.row_key().to_string()).collect::<Vec<_>>()
+                rows.iter()
+                    .map(|r| r.row_key().to_string())
+                    .collect::<Vec<_>>()
             )
         });
     assert!(
@@ -565,8 +605,16 @@ fn 窗口失活后在会话里按下算回来出new分隔线(cx: &mut gpui::Test
     };
     assert!(!has_divider(vcx), "还没回来，不画");
     // 读者在会话里按了一下（窗口仍未激活）
-    vcx.simulate_mouse_down(gpui::point(px(450.0), px(200.0)), gpui::MouseButton::Left, gpui::Modifiers::none());
-    vcx.simulate_mouse_up(gpui::point(px(450.0), px(200.0)), gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.simulate_mouse_down(
+        gpui::point(px(450.0), px(200.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        gpui::point(px(450.0), px(200.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
     frames(vcx, &view, 2);
     assert!(has_divider(vcx), "按下算回来，出 NEW");
     assert!(
@@ -575,7 +623,10 @@ fn 窗口失活后在会话里按下算回来出new分隔线(cx: &mut gpui::Test
     );
 }
 
-fn composer_notice_texts(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> Vec<String> {
+fn composer_notice_texts(
+    vcx: &mut gpui::VisualTestContext,
+    view: &Entity<AgentSessionView>,
+) -> Vec<String> {
     view.read_with(&*vcx, |v, _| {
         v.composer_notices
             .ordered()
@@ -588,7 +639,9 @@ fn composer_notice_texts(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentS
 /// #11：还没有回复时 `/fork` 也列在菜单里，Enter 执行它（提示「还没有可以分叉的回复」），
 /// 不会选中模糊命中的技能、也不会当消息发出去。
 #[gpui::test]
-fn 没有回复时输入fork回车执行分叉命令不选模糊命中的技能(cx: &mut gpui::TestAppContext) {
+fn 没有回复时输入fork回车执行分叉命令不选模糊命中的技能(
+    cx: &mut gpui::TestAppContext,
+) {
     let (view, vcx, mgr, id) = open_view(cx, std::env::temp_dir());
     mgr.apply_driver_events_batch(
         &id,
@@ -618,11 +671,16 @@ fn 没有回复时输入fork回车执行分叉命令不选模糊命中的技能(
     vcx.run_until_parked();
     let notices = composer_notice_texts(vcx, &view);
     assert!(
-        notices.iter().any(|t| t == crate::i18n::t("agentSession", "forkCommandNothing")),
+        notices
+            .iter()
+            .any(|t| t == crate::i18n::t("agentSession", "forkCommandNothing")),
         "提示还没有可以分叉的回复：{notices:?}"
     );
     let st = mgr.snapshot(&id).unwrap();
-    assert!(st.turns.is_empty() && st.queued_prompts.is_empty(), "没当消息发出去");
+    assert!(
+        st.turns.is_empty() && st.queued_prompts.is_empty(),
+        "没当消息发出去"
+    );
 }
 
 /// #12：模型目录里一档推理强度都没有时 `/effort high` 说清楚「当前模型没有可选的推理强度」，
@@ -630,7 +688,10 @@ fn 没有回复时输入fork回车执行分叉命令不选模糊命中的技能(
 #[gpui::test]
 fn 推理强度目录为空时effort命令提示没有可选档位(cx: &mut gpui::TestAppContext) {
     let (view, vcx, mgr, id) = open_view(cx, std::env::temp_dir());
-    assert!(mgr.snapshot(&id).unwrap().available_efforts.is_empty(), "新会话还没有强度目录");
+    assert!(
+        mgr.snapshot(&id).unwrap().available_efforts.is_empty(),
+        "新会话还没有强度目录"
+    );
     vcx.simulate_resize(gpui::size(px(900.0), px(760.0)));
     frames(vcx, &view, 2);
     vcx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
@@ -647,7 +708,10 @@ fn 推理强度目录为空时effort命令提示没有可选档位(cx: &mut gpui
         "只提示没有可选档位"
     );
     let st = mgr.snapshot(&id).unwrap();
-    assert!(st.turns.is_empty() && st.reasoning_effort.is_none(), "没发出去也没改强度");
+    assert!(
+        st.turns.is_empty() && st.reasoning_effort.is_none(),
+        "没发出去也没改强度"
+    );
 }
 
 /// #7：约 200px 宽的面板里模型 / 强度弹层夹在面板内，左侧不伸出去被裁掉。
@@ -693,7 +757,10 @@ fn 窄面板里模型弹层不伸出面板左侧(cx: &mut gpui::TestAppContext) 
             "{w}px：弹层在面板内（{pop:?}）"
         );
         if w >= 900.0 {
-            assert!((f32::from(pop.size.width) - 384.0).abs() <= 0.5, "宽面板照常 384px：{pop:?}");
+            assert!(
+                (f32::from(pop.size.width) - 384.0).abs() <= 0.5,
+                "宽面板照常 384px：{pop:?}"
+            );
         }
     }
 }
@@ -716,7 +783,10 @@ fn 窄矮面板空态标题不压到顶栏按钮(cx: &mut gpui::TestAppContext) 
             !title.intersects(&actions),
             "{w}×{h}：空态标题与按钮簇不重叠（{title:?} / {actions:?}）"
         );
-        assert!(title.left() >= px(-0.5) && title.right() <= px(w + 0.5), "{w}×{h}：标题在面板内 {title:?}");
+        assert!(
+            title.left() >= px(-0.5) && title.right() <= px(w + 0.5),
+            "{w}×{h}：标题在面板内 {title:?}"
+        );
     }
 }
 
@@ -746,7 +816,11 @@ fn 带附件时上键不翻历史_去掉附件后照常取回(cx: &mut gpui::Tes
     vcx.simulate_keystrokes("up");
     vcx.run_until_parked();
     assert_eq!(text(vcx), "", "带附件 ↑ 不取回");
-    assert_eq!(view.read_with(&*vcx, |v, _| v.attachments.len()), 1, "附件还在");
+    assert_eq!(
+        view.read_with(&*vcx, |v, _| v.attachments.len()),
+        1,
+        "附件还在"
+    );
 
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {

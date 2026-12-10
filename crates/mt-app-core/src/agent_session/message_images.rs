@@ -24,7 +24,10 @@ pub enum MessageSegment {
     Text(String),
     Images(Vec<MdImageRef>),
     /// 一块闭合的 ```mermaid 围栏：`code` 是图表正文，`fence` 是含围栏的原文（画不出来时照它显示源码）。
-    Mermaid { code: String, fence: String },
+    Mermaid {
+        code: String,
+        fence: String,
+    },
 }
 
 /// 图片从哪儿来。
@@ -136,7 +139,11 @@ fn parse_image_line(line: &str) -> Option<Vec<MdImageRef>> {
             rest = after[close + 1..].trim_start();
         } else {
             let (alt, src, used) = parse_image(rest)?;
-            images.push(MdImageRef { alt, src, href: None });
+            images.push(MdImageRef {
+                alt,
+                src,
+                href: None,
+            });
             rest = rest[used..].trim_start();
         }
     }
@@ -335,7 +342,8 @@ mod tests {
 
     #[test]
     fn streaming_segment_indices_only_grow_at_the_end() {
-        let full = "前言\n\n![a](a.png)\n![b](b.png)\n\n中段\n```mermaid\ngraph TD\n  A-->B\n```\n尾巴";
+        let full =
+            "前言\n\n![a](a.png)\n![b](b.png)\n\n中段\n```mermaid\ngraph TD\n  A-->B\n```\n尾巴";
         let mut prev: Vec<MessageSegment> = Vec::new();
         for end in (0..=full.len()).filter(|i| full.is_char_boundary(*i)) {
             let Some(segs) = split_streaming_images(&full[..end]) else {
@@ -347,9 +355,16 @@ mod tests {
                     (old, &segs[i]),
                     (MessageSegment::Text(_), MessageSegment::Text(_))
                         | (MessageSegment::Images(_), MessageSegment::Images(_))
-                        | (MessageSegment::Mermaid { .. }, MessageSegment::Mermaid { .. })
+                        | (
+                            MessageSegment::Mermaid { .. },
+                            MessageSegment::Mermaid { .. }
+                        )
                 );
-                assert!(same_kind || i + 1 == prev.len(), "第 {i} 段变了种类：{old:?} → {:?}", segs[i]);
+                assert!(
+                    same_kind || i + 1 == prev.len(),
+                    "第 {i} 段变了种类：{old:?} → {:?}",
+                    segs[i]
+                );
             }
             prev = segs;
         }
@@ -374,15 +389,24 @@ mod tests {
             classify_chat_image_src("http://a.b/c.png", cwd),
             ChatImageSrc::RemoteHttp { .. }
         ));
-        assert_eq!(classify_chat_image_src("data:image/png;base64,AAAA", cwd), ChatImageSrc::Unsupported);
-        assert_eq!(classify_chat_image_src("notes.txt", cwd), ChatImageSrc::Unsupported);
+        assert_eq!(
+            classify_chat_image_src("data:image/png;base64,AAAA", cwd),
+            ChatImageSrc::Unsupported
+        );
+        assert_eq!(
+            classify_chat_image_src("notes.txt", cwd),
+            ChatImageSrc::Unsupported
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn unc_images_only_under_the_session_cwd() {
         let wsl = Path::new("\\\\wsl.localhost\\Ubuntu\\home\\u\\proj");
-        assert!(matches!(classify_chat_image_src("shots/a.png", wsl), ChatImageSrc::Local(_)));
+        assert!(matches!(
+            classify_chat_image_src("shots/a.png", wsl),
+            ChatImageSrc::Local(_)
+        ));
         assert_eq!(
             classify_chat_image_src("\\\\evil\\share\\x.png", Path::new("D:\\proj")),
             ChatImageSrc::Unsupported

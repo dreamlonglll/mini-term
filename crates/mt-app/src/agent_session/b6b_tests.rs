@@ -2,7 +2,9 @@
 //! 免得与输入框那几个大文件的并行改动撞车。
 
 use gpui::{AppContext as _, TestAppContext};
-use mt_app_core::agent_session::{AgentDriverKind, DriverEvent, ModelOption, ModelPickerRow, PermissionMode};
+use mt_app_core::agent_session::{
+    AgentDriverKind, DriverEvent, ModelOption, ModelPickerRow, PermissionMode,
+};
 use mt_service::agent_session::CreateSessionRequest;
 
 use super::AgentSessionView;
@@ -21,7 +23,9 @@ fn ids(rows: &[ModelPickerRow]) -> Vec<String> {
     rows.iter()
         .map(|r| match r {
             ModelPickerRow::Model(m) => m.id.clone(),
-            ModelPickerRow::LegacyToggle { total, expanded } => format!("<toggle {total} {expanded}>"),
+            ModelPickerRow::LegacyToggle { total, expanded } => {
+                format!("<toggle {total} {expanded}>")
+            }
         })
         .collect()
 }
@@ -80,9 +84,18 @@ fn r1_9_模型弹层折叠旧模型_隐藏同族别名_搜索时全出(cx: &mut 
     vcx.update(|window, cx| view.update(cx, |v, cx| v.toggle_model_popover(window, cx)));
     assert_eq!(
         ids(&rows(vcx)),
-        vec!["default", "claude-opus-5-5", "claude-sonnet-5-0", "<toggle 1 false>"]
+        vec![
+            "default",
+            "claude-opus-5-5",
+            "claude-sonnet-5-0",
+            "<toggle 1 false>"
+        ]
     );
-    assert_eq!(view.read_with(&*vcx, |v, _| v.model_highlight), 0, "高亮落在当前模型上");
+    assert_eq!(
+        view.read_with(&*vcx, |v, _| v.model_highlight),
+        0,
+        "高亮落在当前模型上"
+    );
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
@@ -96,10 +109,20 @@ fn r1_9_模型弹层折叠旧模型_隐藏同族别名_搜索时全出(cx: &mut 
     });
     assert_eq!(
         ids(&rows(vcx)),
-        vec!["default", "claude-opus-5-5", "claude-sonnet-5-0", "sonnet", "<toggle 1 true>"]
+        vec![
+            "default",
+            "claude-opus-5-5",
+            "claude-sonnet-5-0",
+            "sonnet",
+            "<toggle 1 true>"
+        ]
     );
     assert!(view.read_with(&*vcx, |v, _| v.model_popover_open));
-    assert_eq!(view.read_with(&*vcx, |v, _| v.model_highlight), 4, "高亮留在切换行上");
+    assert_eq!(
+        view.read_with(&*vcx, |v, _| v.model_highlight),
+        4,
+        "高亮留在切换行上"
+    );
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
@@ -120,7 +143,10 @@ fn r1_9_模型弹层折叠旧模型_隐藏同族别名_搜索时全出(cx: &mut 
             v.toggle_model_popover(window, cx);
         })
     });
-    assert_eq!(ids(&rows(vcx)).last().cloned(), Some("<toggle 1 false>".to_string()));
+    assert_eq!(
+        ids(&rows(vcx)).last().cloned(),
+        Some("<toggle 1 false>".to_string())
+    );
 }
 
 /// R1#51：「Add to chat」把文字交给输入框时输入卡闪一次（记下起点、画得出阴影），再触发从头来。
@@ -149,14 +175,20 @@ fn r1_51_add_to_chat_输入卡闪一次(cx: &mut TestAppContext) {
     });
     assert!(view.read_with(&*vcx, |v, _| v.composer_glow_at.is_none()));
     vcx.update(|window, cx| {
-        view.update(cx, |v, cx| v.append_quote_to_composer("引用这一段", window, cx));
+        view.update(cx, |v, cx| {
+            v.append_quote_to_composer("引用这一段", window, cx)
+        });
         let _ = window.draw(cx);
     });
-    let first = view.read_with(&*vcx, |v, _| v.composer_glow_at).expect("闪一次");
+    let first = view
+        .read_with(&*vcx, |v, _| v.composer_glow_at)
+        .expect("闪一次");
     let text = view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string());
     assert!(text.contains("> 引用这一段"), "{text}");
     vcx.update(|window, cx| {
-        view.update(cx, |v, cx| v.append_quote_to_composer("再来一段", window, cx));
+        view.update(cx, |v, cx| {
+            v.append_quote_to_composer("再来一段", window, cx)
+        });
         let _ = window.draw(cx);
     });
     let second = view.read_with(&*vcx, |v, _| v.composer_glow_at).unwrap();
@@ -187,7 +219,9 @@ fn b6_子代理sheet贴底跟随新内容_翻上去不抢(cx: &mut TestAppContex
     });
     let id = created.id.clone();
     let paragraphs = |from: usize, n: usize| -> String {
-        (from..from + n).map(|i| format!("第 {i} 段子代理输出。\n\n")).collect()
+        (from..from + n)
+            .map(|i| format!("第 {i} 段子代理输出。\n\n"))
+            .collect()
     };
     let delta = |text: String| DriverEvent::SubagentContent {
         parent_tool_use_id: "task-a".into(),
@@ -254,15 +288,23 @@ fn b6_子代理sheet贴底跟随新内容_翻上去不抢(cx: &mut TestAppContex
     draw(vcx);
     let (scrolled2, max2) = pos(vcx);
     assert!(max2 > max, "内容变长：{max} → {max2}");
-    assert!((max2 - scrolled2).abs() < 1.0, "跟到新底：{scrolled2}/{max2}");
+    assert!(
+        (max2 - scrolled2).abs() < 1.0,
+        "跟到新底：{scrolled2}/{max2}"
+    );
 
     // 往上翻：不抢
     view.read_with(&*vcx, |v, _| {
-        v.subagent_sheet.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-40.)))
+        v.subagent_sheet
+            .scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-40.)))
     });
     mgr.apply_driver_events_batch(&id, vec![delta(paragraphs(90, 30))]);
     draw(vcx);
     let (scrolled3, max3) = pos(vcx);
     assert!(max3 > max2);
-    assert!((scrolled3 - 40.0).abs() < 1.0, "翻上去后停在原处：{scrolled3}/{max3}");
+    assert!(
+        (scrolled3 - 40.0).abs() < 1.0,
+        "翻上去后停在原处：{scrolled3}/{max3}"
+    );
 }

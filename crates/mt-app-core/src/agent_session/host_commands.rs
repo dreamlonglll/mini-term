@@ -99,8 +99,7 @@ pub fn resolve_model_argument(models: &[ModelOption], arg: &str) -> ModelArgMatc
     if let Some(m) = models.iter().find(|m| {
         m.id.eq_ignore_ascii_case(needle)
             || m.label.eq_ignore_ascii_case(needle)
-            || m
-                .resolved_id
+            || m.resolved_id
                 .as_deref()
                 .is_some_and(|r| r.eq_ignore_ascii_case(needle))
     }) {
@@ -166,7 +165,10 @@ mod tests {
 
     #[test]
     fn parses_only_whole_draft_host_commands() {
-        assert_eq!(parse_host_slash_command("/model"), Some(HostSlashCommand::Model(None)));
+        assert_eq!(
+            parse_host_slash_command("/model"),
+            Some(HostSlashCommand::Model(None))
+        );
         assert_eq!(
             parse_host_slash_command("  /Model  opus 5 \n"),
             Some(HostSlashCommand::Model(Some("opus 5".into())))
@@ -175,9 +177,18 @@ mod tests {
             parse_host_slash_command("/effort high"),
             Some(HostSlashCommand::Effort(Some("high".into())))
         );
-        assert_eq!(parse_host_slash_command("/plan"), Some(HostSlashCommand::Plan));
-        assert_eq!(parse_host_slash_command("/default"), Some(HostSlashCommand::Default));
-        assert_eq!(parse_host_slash_command(" /Fork "), Some(HostSlashCommand::Fork));
+        assert_eq!(
+            parse_host_slash_command("/plan"),
+            Some(HostSlashCommand::Plan)
+        );
+        assert_eq!(
+            parse_host_slash_command("/default"),
+            Some(HostSlashCommand::Default)
+        );
+        assert_eq!(
+            parse_host_slash_command(" /Fork "),
+            Some(HostSlashCommand::Fork)
+        );
         assert_eq!(parse_host_slash_command("/fork 这里"), None);
         // 带正文的 /plan、/default 交给 agent；别的命令、普通文本都不是宿主命令
         assert_eq!(parse_host_slash_command("/plan 先列步骤"), None);
@@ -186,7 +197,10 @@ mod tests {
         assert_eq!(parse_host_slash_command("看看 /model"), None);
         assert_eq!(parse_host_slash_command("/models"), None);
         // `/goal`：无参数 = 进 Goal 模式，带参数 = 改目标（是否当宿主命令由调用方按 agent 判断）
-        assert_eq!(parse_host_slash_command(" /goal "), Some(HostSlashCommand::Goal(None)));
+        assert_eq!(
+            parse_host_slash_command(" /goal "),
+            Some(HostSlashCommand::Goal(None))
+        );
         assert_eq!(
             parse_host_slash_command("/GOAL 修完 lint"),
             Some(HostSlashCommand::Goal(Some("修完 lint".into())))
@@ -196,12 +210,22 @@ mod tests {
 
     #[test]
     fn 侧聊命令_整条草稿才算() {
-        assert_eq!(parse_side_chat_command("/btw 这个函数为什么慢？").as_deref(), Some("这个函数为什么慢？"));
-        assert_eq!(parse_side_chat_command(" /SIDE\n多行\n问题 ").as_deref(), Some("多行\n问题"));
+        assert_eq!(
+            parse_side_chat_command("/btw 这个函数为什么慢？").as_deref(),
+            Some("这个函数为什么慢？")
+        );
+        assert_eq!(
+            parse_side_chat_command(" /SIDE\n多行\n问题 ").as_deref(),
+            Some("多行\n问题")
+        );
         assert_eq!(parse_side_chat_command("/side").as_deref(), Some(""));
         assert_eq!(parse_side_chat_command("/sidebar x"), None);
         assert_eq!(parse_side_chat_command("顺便 /btw x"), None);
-        assert_eq!(parse_host_slash_command("/btw x"), None, "不是 parse_host_slash_command 管的");
+        assert_eq!(
+            parse_host_slash_command("/btw x"),
+            None,
+            "不是 parse_host_slash_command 管的"
+        );
     }
 
     #[test]
@@ -245,7 +269,10 @@ mod tests {
             resolve_model_argument(&models, "5.5"),
             ModelArgMatch::Ambiguous(vec!["Opus 5.5".into(), "Sonnet 5.5".into()])
         );
-        assert_eq!(resolve_model_argument(&models, "gpt"), ModelArgMatch::NotFound);
+        assert_eq!(
+            resolve_model_argument(&models, "gpt"),
+            ModelArgMatch::NotFound
+        );
 
         // 目录 id 是别名时，多词搜索认 resolved_id 里的完整型号
         let aliased = vec![ModelOption {
@@ -273,9 +300,18 @@ mod tests {
             effort("medium", "Medium"),
             effort("xhigh", "Extra high"),
         ];
-        assert_eq!(resolve_effort_argument(&efforts, "MEDIUM").as_deref(), Some("medium"));
-        assert_eq!(resolve_effort_argument(&efforts, "med").as_deref(), Some("medium"));
-        assert_eq!(resolve_effort_argument(&efforts, "extra high").as_deref(), Some("xhigh"));
+        assert_eq!(
+            resolve_effort_argument(&efforts, "MEDIUM").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            resolve_effort_argument(&efforts, "med").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            resolve_effort_argument(&efforts, "extra high").as_deref(),
+            Some("xhigh")
+        );
         assert_eq!(resolve_effort_argument(&efforts, "max"), None);
     }
 }

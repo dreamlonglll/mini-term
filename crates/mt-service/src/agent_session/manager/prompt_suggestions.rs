@@ -264,7 +264,11 @@ mod tests {
         let a = codex_session(&mgr);
 
         finish_turn(&mgr, &a, "turn-1");
-        assert_eq!(unread(&mgr, &a).as_deref(), Some("turn-1"), "没人看：记下、不问");
+        assert_eq!(
+            unread(&mgr, &a).as_deref(),
+            Some("turn-1"),
+            "没人看：记下、不问"
+        );
 
         mgr.set_prompt_suggestion_readers([a.clone()]);
         assert_eq!(unread(&mgr, &a), None, "读者回来：取走去补问");

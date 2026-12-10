@@ -117,7 +117,9 @@ pub fn goal_status_label(status: ThreadGoalStatus, working: bool) -> Option<Goal
         ThreadGoalStatus::Active => GoalStatusLabel::Set,
         ThreadGoalStatus::Paused => GoalStatusLabel::Paused,
         ThreadGoalStatus::Blocked => GoalStatusLabel::Blocked,
-        ThreadGoalStatus::UsageLimited | ThreadGoalStatus::BudgetLimited => GoalStatusLabel::Limited,
+        ThreadGoalStatus::UsageLimited | ThreadGoalStatus::BudgetLimited => {
+            GoalStatusLabel::Limited
+        }
         ThreadGoalStatus::Complete => return None,
     })
 }
@@ -187,7 +189,11 @@ pub fn agent_owned_goal_command(change: &GoalChange, agent_resumes: bool) -> Opt
 }
 
 /// 只在回合在跑、目标在跑时累加：从 `updated_at` 与回合开始中较晚的那一刻算起。
-pub fn goal_elapsed_seconds(goal: &ThreadGoal, now_ms: i64, running_turn_started_ms: Option<i64>) -> u64 {
+pub fn goal_elapsed_seconds(
+    goal: &ThreadGoal,
+    now_ms: i64,
+    running_turn_started_ms: Option<i64>,
+) -> u64 {
     let reported = goal.time_used_seconds;
     let Some(turn_start) = running_turn_started_ms else {
         return reported;
@@ -298,15 +304,18 @@ pub fn parse_claude_goal_check(text: &str, objective: &str) -> Option<String> {
     })?;
     let reason = reason.trim();
     // 再出现一段「\n[…]: 」说明是好几个 hook 的反馈拼在一起，不算本目标的检查
-    let multiple = reason.split('\n').skip(1).any(|line| {
-        line.starts_with('[') && line.find("]: ").is_some_and(|i| i > 1)
-    });
+    let multiple = reason
+        .split('\n')
+        .skip(1)
+        .any(|line| line.starts_with('[') && line.find("]: ").is_some_and(|i| i > 1));
     (!multiple).then(|| reason.to_string())
 }
 
 /// 把检查理由去掉「Stop hook feedback: 」前缀（旧格式的单行写法）。
 pub fn goal_check_display(reason: &str) -> &str {
-    reason.strip_prefix("Stop hook feedback: ").unwrap_or(reason)
+    reason
+        .strip_prefix("Stop hook feedback: ")
+        .unwrap_or(reason)
 }
 
 /// Codex `thread/goal/updated` 的 `goal` 对象（`createdAt` / `updatedAt` 是秒）。
@@ -350,25 +359,61 @@ mod tests {
     #[test]
     fn 状态文案_运行中是_pursuing_完成不出横幅() {
         use GoalStatusLabel::*;
-        assert_eq!(goal_status_label(ThreadGoalStatus::Active, true), Some(Pursuing));
-        assert_eq!(goal_status_label(ThreadGoalStatus::Active, false), Some(Set));
-        assert_eq!(goal_status_label(ThreadGoalStatus::Paused, true), Some(Paused));
-        assert_eq!(goal_status_label(ThreadGoalStatus::Blocked, false), Some(Blocked));
-        assert_eq!(goal_status_label(ThreadGoalStatus::UsageLimited, false), Some(Limited));
-        assert_eq!(goal_status_label(ThreadGoalStatus::BudgetLimited, false), Some(Limited));
+        assert_eq!(
+            goal_status_label(ThreadGoalStatus::Active, true),
+            Some(Pursuing)
+        );
+        assert_eq!(
+            goal_status_label(ThreadGoalStatus::Active, false),
+            Some(Set)
+        );
+        assert_eq!(
+            goal_status_label(ThreadGoalStatus::Paused, true),
+            Some(Paused)
+        );
+        assert_eq!(
+            goal_status_label(ThreadGoalStatus::Blocked, false),
+            Some(Blocked)
+        );
+        assert_eq!(
+            goal_status_label(ThreadGoalStatus::UsageLimited, false),
+            Some(Limited)
+        );
+        assert_eq!(
+            goal_status_label(ThreadGoalStatus::BudgetLimited, false),
+            Some(Limited)
+        );
         assert_eq!(goal_status_label(ThreadGoalStatus::Complete, true), None);
     }
 
     #[test]
     fn 状态切换_宿主管的才能暂停() {
         use GoalStatusChange::*;
-        assert_eq!(goal_offered_status_change(ThreadGoalStatus::Active, true, false), Some(Pause));
-        assert_eq!(goal_offered_status_change(ThreadGoalStatus::Paused, true, false), Some(Resume));
-        assert_eq!(goal_offered_status_change(ThreadGoalStatus::BudgetLimited, true, false), None);
+        assert_eq!(
+            goal_offered_status_change(ThreadGoalStatus::Active, true, false),
+            Some(Pause)
+        );
+        assert_eq!(
+            goal_offered_status_change(ThreadGoalStatus::Paused, true, false),
+            Some(Resume)
+        );
+        assert_eq!(
+            goal_offered_status_change(ThreadGoalStatus::BudgetLimited, true, false),
+            None
+        );
         // agent 自己的 /goal：没有暂停；能恢复的 agent 才给恢复
-        assert_eq!(goal_offered_status_change(ThreadGoalStatus::Active, false, true), None);
-        assert_eq!(goal_offered_status_change(ThreadGoalStatus::Paused, false, true), Some(Resume));
-        assert_eq!(goal_offered_status_change(ThreadGoalStatus::Paused, false, false), None);
+        assert_eq!(
+            goal_offered_status_change(ThreadGoalStatus::Active, false, true),
+            None
+        );
+        assert_eq!(
+            goal_offered_status_change(ThreadGoalStatus::Paused, false, true),
+            Some(Resume)
+        );
+        assert_eq!(
+            goal_offered_status_change(ThreadGoalStatus::Paused, false, false),
+            None
+        );
     }
 
     #[test]
@@ -381,7 +426,11 @@ mod tests {
         // 回合早于 updated_at：从 updated_at 算
         assert_eq!(goal_elapsed_seconds(&goal, 70_000, Some(1_000)), 65);
         goal.status = ThreadGoalStatus::Paused;
-        assert_eq!(goal_elapsed_seconds(&goal, 70_000, Some(20_000)), 5, "暂停的不累加");
+        assert_eq!(
+            goal_elapsed_seconds(&goal, 70_000, Some(20_000)),
+            5,
+            "暂停的不累加"
+        );
         assert_eq!(format_goal_elapsed(12), "12s");
         assert_eq!(format_goal_elapsed(63), "1m 3s");
         assert_eq!(format_goal_elapsed(7_500), "2h 5m");
@@ -390,9 +439,18 @@ mod tests {
     #[test]
     fn goal_模式的草稿去掉_goal_前缀() {
         assert_eq!(goal_objective_from_draft("  让测试全绿  "), "让测试全绿");
-        assert_eq!(goal_objective_from_draft("/goal 修完所有 lint"), "修完所有 lint");
-        assert_eq!(goal_objective_from_draft("/GOAL\n第一行\n第二行"), "第一行\n第二行");
-        assert_eq!(goal_objective_from_draft("/goalkeeper 不是命令"), "/goalkeeper 不是命令");
+        assert_eq!(
+            goal_objective_from_draft("/goal 修完所有 lint"),
+            "修完所有 lint"
+        );
+        assert_eq!(
+            goal_objective_from_draft("/GOAL\n第一行\n第二行"),
+            "第一行\n第二行"
+        );
+        assert_eq!(
+            goal_objective_from_draft("/goalkeeper 不是命令"),
+            "/goalkeeper 不是命令"
+        );
         assert!(is_bare_goal_command(" /goal "));
         assert!(is_bare_goal_command("/Goal"));
         assert!(!is_bare_goal_command("/goal x"));
@@ -401,7 +459,10 @@ mod tests {
 
     #[test]
     fn agent_自己管的目标改动走命令() {
-        assert_eq!(agent_owned_goal_command(&GoalChange::Clear, false).as_deref(), Some("/goal clear"));
+        assert_eq!(
+            agent_owned_goal_command(&GoalChange::Clear, false).as_deref(),
+            Some("/goal clear")
+        );
         assert_eq!(
             agent_owned_goal_command(&GoalChange::Set("全绿".into()), false).as_deref(),
             Some("/goal 全绿")
@@ -411,7 +472,8 @@ mod tests {
             None
         );
         assert_eq!(
-            agent_owned_goal_command(&GoalChange::Status(GoalStatusChange::Resume), true).as_deref(),
+            agent_owned_goal_command(&GoalChange::Status(GoalStatusChange::Resume), true)
+                .as_deref(),
             Some("/goal resume")
         );
         assert_eq!(
@@ -439,7 +501,10 @@ mod tests {
             Some(ClaudeGoalReport::Set("x".into()))
         );
         assert_eq!(parse_claude_goal_report("Goal active: x (soon)"), None);
-        assert_eq!(parse_claude_goal_report("Goal cleared: x"), Some(ClaudeGoalReport::Cleared));
+        assert_eq!(
+            parse_claude_goal_report("Goal cleared: x"),
+            Some(ClaudeGoalReport::Cleared)
+        );
         assert_eq!(
             parse_claude_goal_report("Goal cleared after an unrecoverable error (Goal paused)"),
             Some(ClaudeGoalReport::Cleared)
@@ -455,7 +520,10 @@ mod tests {
     #[test]
     fn 读目标的_stop_hook_检查() {
         assert_eq!(
-            parse_claude_goal_check("Stop hook feedback:\n[ship it]: tests still fail", "ship it"),
+            parse_claude_goal_check(
+                "Stop hook feedback:\n[ship it]: tests still fail",
+                "ship it"
+            ),
             Some("tests still fail".into())
         );
         assert_eq!(
@@ -464,10 +532,7 @@ mod tests {
             "别的目标 / 别的 hook"
         );
         assert_eq!(
-            parse_claude_goal_check(
-                "Stop hook feedback:\n[ship it]: a\n[lint]: b",
-                "ship it"
-            ),
+            parse_claude_goal_check("Stop hook feedback:\n[ship it]: a\n[lint]: b", "ship it"),
             None,
             "好几个 hook 拼在一起"
         );
@@ -504,6 +569,8 @@ mod tests {
         goal.last_check = Some("还差一步".into());
         let raw = serde_json::to_string(&goal).unwrap();
         assert_eq!(serde_json::from_str::<ThreadGoal>(&raw).unwrap(), goal);
-        assert!(serde_json::from_str::<ThreadGoal>(r#"{"objective":"x","status":"future"}"#).is_err());
+        assert!(
+            serde_json::from_str::<ThreadGoal>(r#"{"objective":"x","status":"future"}"#).is_err()
+        );
     }
 }

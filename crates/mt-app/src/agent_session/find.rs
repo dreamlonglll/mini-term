@@ -156,14 +156,24 @@ impl FindState {
 
     /// 当前项若是画着的命中，它在 `hits` 里的下标。
     pub fn current_drawn(&self) -> Option<usize> {
-        match find_slot(self.current, self.before.total(), self.hits.len(), self.after.total())? {
+        match find_slot(
+            self.current,
+            self.before.total(),
+            self.hits.len(),
+            self.after.total(),
+        )? {
             FindSlot::Drawn(ix) => Some(ix),
             _ => None,
         }
     }
 
     fn current_target(&self) -> Option<CurrentTarget> {
-        match find_slot(self.current, self.before.total(), self.hits.len(), self.after.total())? {
+        match find_slot(
+            self.current,
+            self.before.total(),
+            self.hits.len(),
+            self.after.total(),
+        )? {
             FindSlot::Before(ix) => self.before.hit(ix).map(CurrentTarget::Host),
             FindSlot::Drawn(ix) => self.hits.get(ix).cloned().map(CurrentTarget::Drawn),
             FindSlot::After(ix) => self.after.hit(ix).map(CurrentTarget::Host),
@@ -214,7 +224,10 @@ pub(super) fn prose_segments(row: &TimelineRow) -> Vec<(SharedString, SharedStri
     match row {
         TimelineRow::UserBubble {
             key, text, content, ..
-        } if !text.is_empty() => vec![(SharedString::from(format!("user-md-{key}")), content.clone())],
+        } if !text.is_empty() => vec![(
+            SharedString::from(format!("user-md-{key}")),
+            content.clone(),
+        )],
         TimelineRow::AssistantMessage {
             key,
             content,
@@ -295,9 +308,7 @@ impl AgentSessionView {
         }
         let input_focus = self.find_input.read(cx).focus_handle(cx);
         if !self.find_bar_open {
-            self.find.return_focus = window
-                .focused(cx)
-                .filter(|f| *f != input_focus);
+            self.find.return_focus = window.focused(cx).filter(|f| *f != input_focus);
             self.find_bar_open = true;
             self.recompute_find_matches(true, cx);
         }
@@ -377,7 +388,11 @@ impl AgentSessionView {
             }
             return;
         };
-        let previous = if jump { None } else { self.find.current_target() };
+        let previous = if jump {
+            None
+        } else {
+            self.find.current_target()
+        };
         if jump {
             self.find.landing = None;
         }
@@ -454,7 +469,9 @@ impl AgentSessionView {
             .landing
             .as_ref()
             .filter(|l| l.needle == needle)
-            .and_then(|l| landing_drawn_index(&drawn_messages, &l.hit.message_id, l.hit.occurrence));
+            .and_then(|l| {
+                landing_drawn_index(&drawn_messages, &l.hit.message_id, l.hit.occurrence)
+            });
         let current = if let Some(ix) = landed {
             self.find.landing = None;
             reveal = true;
@@ -615,8 +632,8 @@ impl AgentSessionView {
                 if fold_query(&current_query).as_deref() != Some(needle.as_str()) {
                     return;
                 }
-                let land_first = std::mem::take(&mut this.find.awaiting_first)
-                    && this.find.hits.is_empty();
+                let land_first =
+                    std::mem::take(&mut this.find.awaiting_first) && this.find.hits.is_empty();
                 this.recompute_find_matches(false, cx);
                 if land_first
                     && let Some(place) = first_history_landing(
@@ -730,7 +747,9 @@ impl AgentSessionView {
         if prose.source != *source {
             prose.source = source.clone();
             let text = source.clone();
-            prose.state.update(cx, |s, cx| s.set_text(text.as_str(), cx));
+            prose
+                .state
+                .update(cx, |s, cx| s.set_text(text.as_str(), cx));
         }
         let rendered = prose.state.read(cx).rendered_text();
         let fresh = prose
@@ -770,7 +789,11 @@ impl AgentSessionView {
                 .map(|(i, r)| {
                     RangeHighlight::new(
                         r.clone(),
-                        if Some(i) == current_nth { current_color } else { other },
+                        if Some(i) == current_nth {
+                            current_color
+                        } else {
+                            other
+                        },
                     )
                 })
                 .collect();
@@ -786,7 +809,8 @@ impl AgentSessionView {
     /// 查找高亮的两种底色（跟当前配色走）。
     fn find_colors(&self, cx: &Context<Self>) -> (Hsla, Hsla) {
         let store = self.store.read(cx);
-        let tokens = ChatTokens::resolve_with(store.background_art().is_some(), store.chat_contrast());
+        let tokens =
+            ChatTokens::resolve_with(store.background_art().is_some(), store.chat_contrast());
         (tokens.search_match_bg, tokens.search_current_bg)
     }
 
@@ -833,9 +857,8 @@ impl AgentSessionView {
             let sc = self.scroller_state.read(cx);
             let list = sc.list_state();
             let viewport = list.viewport_bounds();
-            list.bounds_for_item(hit.row_ix).is_some_and(|b| {
-                b.bottom() > viewport.top() && b.top() < viewport.bottom()
-            })
+            list.bounds_for_item(hit.row_ix)
+                .is_some_and(|b| b.bottom() > viewport.top() && b.top() < viewport.bottom())
         };
         if !visible {
             self.note_reader_acted();
@@ -898,7 +921,11 @@ impl AgentSessionView {
                 .child(icon(
                     shape,
                     14.0,
-                    if enabled { tokens.text_body } else { tokens.text_subtle },
+                    if enabled {
+                        tokens.text_body
+                    } else {
+                        tokens.text_subtle
+                    },
                 ))
                 .when(enabled, |btn| {
                     btn.cursor_pointer().hover(move |s| s.bg(tokens.hover_bg))
@@ -986,10 +1013,15 @@ impl AgentSessionView {
                 )
                 .child(separator())
                 .child(
-                    button("agent-find-close", ICON_CLOSE, t("agentSession", "findCloseTip").into(), true)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_chat_find_bar(window, cx);
-                        })),
+                    button(
+                        "agent-find-close",
+                        ICON_CLOSE,
+                        t("agentSession", "findCloseTip").into(),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_chat_find_bar(window, cx);
+                    })),
                 ),
         )
     }

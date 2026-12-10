@@ -1364,12 +1364,30 @@ mod tests {
             p.attention = attention;
             p
         };
-        assert!(!counts_for_window_close(&make_agent(PaneStatus::Idle, false)));
-        assert!(!counts_for_window_close(&make_agent(PaneStatus::AiIdle, false)));
-        assert!(!counts_for_window_close(&make_agent(PaneStatus::Error, false)));
-        assert!(counts_for_window_close(&make_agent(PaneStatus::AiWorking, false)));
-        assert!(counts_for_window_close(&make_agent(PaneStatus::AiIdle, true)));
-        assert!(counts_for_window_close(&make_agent(PaneStatus::AiWorking, true)));
+        assert!(!counts_for_window_close(&make_agent(
+            PaneStatus::Idle,
+            false
+        )));
+        assert!(!counts_for_window_close(&make_agent(
+            PaneStatus::AiIdle,
+            false
+        )));
+        assert!(!counts_for_window_close(&make_agent(
+            PaneStatus::Error,
+            false
+        )));
+        assert!(counts_for_window_close(&make_agent(
+            PaneStatus::AiWorking,
+            false
+        )));
+        assert!(counts_for_window_close(&make_agent(
+            PaneStatus::AiIdle,
+            true
+        )));
+        assert!(counts_for_window_close(&make_agent(
+            PaneStatus::AiWorking,
+            true
+        )));
     }
 
     /// 状态判据与关 tab 完全一致:只有两个 AI 态算,idle / error 都不算。

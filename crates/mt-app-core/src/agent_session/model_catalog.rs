@@ -47,13 +47,21 @@ fn versioned_model_id(id: &str) -> Option<(String, Vec<u64>, String)> {
     }
     let parts: Option<Vec<u64>> = version
         .split('.')
-        .map(|p| (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).then(|| p.parse().ok()).flatten())
+        .map(|p| {
+            (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                .then(|| p.parse().ok())
+                .flatten()
+        })
         .collect();
     let parts = parts?;
     if !family.is_empty() {
         let mut chars = family.chars();
         let first_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase());
-        if !first_ok || !family.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        if !first_ok
+            || !family
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
             return None;
         }
     }
@@ -62,7 +70,11 @@ fn versioned_model_id(id: &str) -> Option<(String, Vec<u64>, String)> {
 
 fn compare_versions(left: &[u64], right: &[u64]) -> std::cmp::Ordering {
     for i in 0..left.len().max(right.len()) {
-        let ord = left.get(i).copied().unwrap_or(0).cmp(&right.get(i).copied().unwrap_or(0));
+        let ord = left
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&right.get(i).copied().unwrap_or(0));
         if ord != std::cmp::Ordering::Equal {
             return ord;
         }
@@ -97,7 +109,8 @@ fn codex_classes(models: &[ModelOption]) -> impl Fn(&ModelOption) -> Option<Mode
         let superseded = newest_in_family
             .get(&(prefix.clone(), family.clone()))
             .is_some_and(|newest| compare_versions(newest, version).is_gt());
-        let old_major = newest_major.get(prefix).copied().unwrap_or(0) > version.first().copied().unwrap_or(0);
+        let old_major =
+            newest_major.get(prefix).copied().unwrap_or(0) > version.first().copied().unwrap_or(0);
         (superseded || old_major).then_some(ModelClass::Legacy)
     }
 }
@@ -108,7 +121,8 @@ fn claude_alias_family(id: &str) -> Option<String> {
         Some(base) => (base, "[1m]"),
         None => (id, ""),
     };
-    (!base.is_empty() && base.chars().all(|c| c.is_ascii_lowercase())).then(|| format!("{base}{suffix}"))
+    (!base.is_empty() && base.chars().all(|c| c.is_ascii_lowercase()))
+        .then(|| format!("{base}{suffix}"))
 }
 
 /// `^claude-([a-z]+)-\d[\d-]*(\[1m\])?$` → 族名（带 `[1m]` 后缀）。
@@ -123,7 +137,9 @@ fn claude_versioned_family(id: &str) -> Option<String> {
         return None;
     }
     let mut chars = version.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_digit()) || !chars.all(|c| c.is_ascii_digit() || c == '-') {
+    if !chars.next().is_some_and(|c| c.is_ascii_digit())
+        || !chars.all(|c| c.is_ascii_digit() || c == '-')
+    {
         return None;
     }
     Some(format!("{family}{suffix}"))
@@ -149,11 +165,13 @@ fn claude_classes(models: &[ModelOption]) -> impl Fn(&ModelOption) -> Option<Mod
                 if !self_resolved.contains(resolved) {
                     return None;
                 }
-                Some(if family.is_some() && claude_versioned_family(resolved) == family {
-                    ModelClass::Hidden
-                } else {
-                    ModelClass::Legacy
-                })
+                Some(
+                    if family.is_some() && claude_versioned_family(resolved) == family {
+                        ModelClass::Hidden
+                    } else {
+                        ModelClass::Legacy
+                    },
+                )
             }
             _ => family
                 .is_some_and(|f| versioned_families.contains(&f))
@@ -197,7 +215,10 @@ pub fn classify_agent_models(driver: AgentDriverKind, models: &[ModelOption]) ->
 pub enum ModelPickerRow {
     Model(ModelOption),
     /// 「More models (N)」/「Fewer models」切换行（orca `AgentPickerLegacyModelsToggle`）。
-    LegacyToggle { total: usize, expanded: bool },
+    LegacyToggle {
+        total: usize,
+        expanded: bool,
+    },
 }
 
 /// 搜索词有没有真在筛（只有分隔符的查询不算，orca：只敲 `/` `-` 是在浏览，不该露出隐藏的）。
@@ -233,7 +254,9 @@ pub fn model_picker_rows(
         .filter(|m| searching || !classes.hidden.contains(&m.id) || is_current(m))
         .collect();
     let folded = |m: &ModelOption| !searching && classes.legacy.contains(&m.id);
-    let current_is_legacy = models.iter().any(|m| is_current(m) && classes.legacy.contains(&m.id));
+    let current_is_legacy = models
+        .iter()
+        .any(|m| is_current(m) && classes.legacy.contains(&m.id));
     let expanded = legacy_models_expanded(legacy_user_choice, current_is_legacy);
     let mut rows: Vec<ModelPickerRow> = listed
         .iter()
@@ -276,7 +299,9 @@ mod tests {
         rows.iter()
             .map(|r| match r {
                 ModelPickerRow::Model(m) => m.id.clone(),
-                ModelPickerRow::LegacyToggle { total, expanded } => format!("<toggle {total} {expanded}>"),
+                ModelPickerRow::LegacyToggle { total, expanded } => {
+                    format!("<toggle {total} {expanded}>")
+                }
             })
             .collect()
     }
@@ -319,7 +344,11 @@ mod tests {
             classes.legacy,
             HashSet::from(["opusplan".to_string(), "sonnet".to_string()])
         );
-        assert!(classify_agent_models(AgentDriverKind::AgyAcp, &models).legacy.is_empty());
+        assert!(
+            classify_agent_models(AgentDriverKind::AgyAcp, &models)
+                .legacy
+                .is_empty()
+        );
     }
 
     #[test]
@@ -335,21 +364,44 @@ mod tests {
         // 不搜：隐藏的不列，旧模型折起来
         assert_eq!(
             ids(&model_picker_rows(d, &models, "", None, None)),
-            vec!["default", "claude-opus-5-5", "claude-sonnet-5-0", "<toggle 1 false>"]
+            vec![
+                "default",
+                "claude-opus-5-5",
+                "claude-sonnet-5-0",
+                "<toggle 1 false>"
+            ]
         );
         // 展开
         assert_eq!(
             ids(&model_picker_rows(d, &models, "", None, Some(true))),
-            vec!["default", "claude-opus-5-5", "claude-sonnet-5-0", "sonnet", "<toggle 1 true>"]
+            vec![
+                "default",
+                "claude-opus-5-5",
+                "claude-sonnet-5-0",
+                "sonnet",
+                "<toggle 1 true>"
+            ]
         );
         // 当前模型是旧模型：自动展开；当前模型是隐藏的：照列
         assert_eq!(
             ids(&model_picker_rows(d, &models, "", Some("sonnet"), None)),
-            vec!["default", "claude-opus-5-5", "claude-sonnet-5-0", "sonnet", "<toggle 1 true>"]
+            vec![
+                "default",
+                "claude-opus-5-5",
+                "claude-sonnet-5-0",
+                "sonnet",
+                "<toggle 1 true>"
+            ]
         );
         assert_eq!(
             ids(&model_picker_rows(d, &models, "", Some("opus"), None)),
-            vec!["default", "opus", "claude-opus-5-5", "claude-sonnet-5-0", "<toggle 1 false>"]
+            vec![
+                "default",
+                "opus",
+                "claude-opus-5-5",
+                "claude-sonnet-5-0",
+                "<toggle 1 false>"
+            ]
         );
         // 搜索：隐藏的也出、不折叠
         assert_eq!(
@@ -359,7 +411,9 @@ mod tests {
         // 只有分隔符不算在搜
         assert!(!model_query_is_searching(" -/ "));
         assert_eq!(
-            ids(&model_picker_rows(d, &models, "-", None, None)).last().cloned(),
+            ids(&model_picker_rows(d, &models, "-", None, None))
+                .last()
+                .cloned(),
             Some("<toggle 1 false>".to_string())
         );
     }
@@ -370,10 +424,16 @@ mod tests {
             versioned_model_id("gpt-6.1-sol"),
             Some(("gpt".into(), vec![6, 1], "sol".into()))
         );
-        assert_eq!(versioned_model_id("gpt-5"), Some(("gpt".into(), vec![5], String::new())));
+        assert_eq!(
+            versioned_model_id("gpt-5"),
+            Some(("gpt".into(), vec![5], String::new()))
+        );
         assert_eq!(versioned_model_id("o3"), None);
         assert_eq!(versioned_model_id("gpt-x"), None);
-        assert_eq!(claude_versioned_family("claude-opus-5-5[1m]"), Some("opus[1m]".into()));
+        assert_eq!(
+            claude_versioned_family("claude-opus-5-5[1m]"),
+            Some("opus[1m]".into())
+        );
         assert_eq!(claude_alias_family("opus[1m]"), Some("opus[1m]".into()));
         assert_eq!(claude_alias_family("opusplan"), Some("opusplan".into()));
         assert_eq!(claude_alias_family("claude-x"), None);

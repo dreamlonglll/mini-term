@@ -70,7 +70,10 @@ fn line_at(text: &str, offset: usize) -> Line {
 }
 
 fn leading_space(text: &str) -> &str {
-    let n = text.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    let n = text
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
     &text[..n]
 }
 
@@ -78,7 +81,11 @@ fn leading_space(text: &str) -> &str {
 fn columns(space: &str, from: usize) -> usize {
     let mut column = from;
     for ch in space.chars() {
-        column = if ch == '\t' { column + 4 - column % 4 } else { column + 1 };
+        column = if ch == '\t' {
+            column + 4 - column % 4
+        } else {
+            column + 1
+        };
     }
     column - from
 }
@@ -220,7 +227,9 @@ fn is_thematic_break(line: &str) -> bool {
     if !matches!(c, b'-' | b'*' | b'_') {
         return false;
     }
-    rest[1..].iter().all(|b| *b == c || *b == b' ' || *b == b'\t')
+    rest[1..]
+        .iter()
+        .all(|b| *b == c || *b == b' ' || *b == b'\t')
         && rest[1..].iter().filter(|b| **b == c).count() >= 2
 }
 
@@ -245,7 +254,10 @@ fn parse_list_item(line: &str) -> Option<ListItem> {
     let (bullet, ordered, marker_len) = match bytes[at] {
         b @ (b'-' | b'*' | b'+') => (Some(b), None, 1),
         _ => {
-            let digits = bytes[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let digits = bytes[at..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
             let number = line[at..at + digits].parse::<u64>().ok()?;
             let delimiter = bytes[at + digits];
             (
@@ -285,7 +297,12 @@ fn parse_list_item(line: &str) -> Option<ListItem> {
         task: task_len.is_some(),
         content_start: head_end + task_len.unwrap_or(0),
         // 间距超过四列就是缩进代码，正文算在标记后一列
-        content_column: marker_end + if (1..=4).contains(&padding) { padding } else { 1 },
+        content_column: marker_end
+            + if (1..=4).contains(&padding) {
+                padding
+            } else {
+                1
+            },
     })
 }
 
@@ -401,7 +418,11 @@ impl Iterator for FencedLines<'_> {
 /// 围栏代码块里（含闭合行）每一行的起点。
 fn fenced_line_starts(text: &str) -> HashSet<usize> {
     fenced_lines(text, 0)
-        .filter(|fl| fl.block.as_ref().is_some_and(|b| b.open.start != fl.line.start))
+        .filter(|fl| {
+            fl.block
+                .as_ref()
+                .is_some_and(|b| b.open.start != fl.line.start)
+        })
         .map(|fl| fl.line.start)
         .collect()
 }
@@ -542,7 +563,11 @@ fn pad_number(number: u64, digits: usize) -> String {
 
 fn next_marker(item: &ListItem) -> String {
     let marker = match item.ordered {
-        Some(o) => format!("{}{}", pad_number(o.number + 1, o.digits), o.delimiter as char),
+        Some(o) => format!(
+            "{}{}",
+            pad_number(o.number + 1, o.digits),
+            o.delimiter as char
+        ),
         None => (item.bullet.unwrap_or(b'-') as char).to_string(),
     };
     format!(
@@ -583,7 +608,9 @@ fn parent_item(text: &str, line: Line, width: usize) -> Option<ListItem> {
     if width == 0 {
         return None;
     }
-    items_above(text, line).into_iter().find(|a| a.width < width)
+    items_above(text, line)
+        .into_iter()
+        .find(|a| a.width < width)
 }
 
 /// `line` 之后、挂在 `width` 列标记下的行，直到第一行缩进不超过 `width` 的非空行。空行跳过；
@@ -595,7 +622,11 @@ fn lines_under(text: &str, line: Line, width: isize) -> Vec<(Line, usize)> {
         if below.start == line.start {
             continue;
         }
-        if fl.block.as_ref().is_some_and(|b| b.open.start != below.start) {
+        if fl
+            .block
+            .as_ref()
+            .is_some_and(|b| b.open.start != below.start)
+        {
             out.push((below, usize::MAX));
             continue;
         }
@@ -799,7 +830,8 @@ fn outdent_item(text: &str, line: Line, item: &ListItem) -> Option<Move> {
     } else {
         String::new()
     };
-    let mut renumbered = renumber_following(text, line, parent.as_ref().filter(|_| continues), None);
+    let mut renumbered =
+        renumber_following(text, line, parent.as_ref().filter(|_| continues), None);
     // 留下的同级项变成一个子列表，要从 1 开始才能打断段落
     renumbered.extend(renumber_following(text, line, Some(item), Some(1)));
     Some(Move {
@@ -879,7 +911,10 @@ mod tests {
             // `»` 前面还有一个 `«`（2 字节）
             (s, marked.find('»').unwrap() - '«'.len_utf8())
         };
-        let text: String = marked.chars().filter(|c| !matches!(c, '|' | '«' | '»')).collect();
+        let text: String = marked
+            .chars()
+            .filter(|c| !matches!(c, '|' | '«' | '»'))
+            .collect();
         let edit = markdown_key_edit(&text, start, end, name, shift)?;
         let next = apply_markdown_text_edit(&text, &edit);
         let (from, to) = edit.selection;
@@ -916,7 +951,10 @@ mod tests {
     #[test]
     fn 代码块里_enter_换行并保留缩进() {
         assert_eq!(enter("\n```ts|"), s("\n```ts\n|"));
-        assert_eq!(enter("```\n  return 1|\n```"), s("```\n  return 1\n  |\n```"));
+        assert_eq!(
+            enter("```\n  return 1|\n```"),
+            s("```\n  return 1\n  |\n```")
+        );
         assert_eq!(enter("~~~~\na\n```|"), s("~~~~\na\n```\n|"));
         // 闭合围栏已经结束了块，从它上面 Enter 就是发送
         assert_eq!(enter("```\na\n```|"), None);
@@ -954,7 +992,10 @@ mod tests {
     fn 续写列表_重排编号_空项结束() {
         assert_eq!(line_break("- [x] done|"), s("- [x] done\n- [ ] |"));
         assert_eq!(line_break("09) a|"), s("09) a\n10) |"));
-        assert_eq!(line_break("1. a|\n2. b\n\n3. c"), s("1. a\n2. |\n3. b\n\n4. c"));
+        assert_eq!(
+            line_break("1. a|\n2. b\n\n3. c"),
+            s("1. a\n2. |\n3. b\n\n4. c")
+        );
         assert_eq!(
             line_break("8. h|\n9. i\n   - sub"),
             s("8. h\n9. |\n10. i\n    - sub")
@@ -980,8 +1021,14 @@ mod tests {
             s("1. a\n2. |\n  ~~~\n2. text\n  ~~~")
         );
         assert_eq!(line_break("- one\n- |"), s("- one\n|"));
-        assert_eq!(line_break("1. a\n   - b\n   - |\n2. c"), s("1. a\n   - b\n2. |\n3. c"));
-        assert_eq!(line_break("1. p\n   - a\n\n   - |"), s("1. p\n   - a\n\n2. |"));
+        assert_eq!(
+            line_break("1. a\n   - b\n   - |\n2. c"),
+            s("1. a\n   - b\n2. |\n3. c")
+        );
+        assert_eq!(
+            line_break("1. p\n   - a\n\n   - |"),
+            s("1. p\n   - a\n\n2. |")
+        );
         assert_eq!(line_break("-|"), None);
         assert_eq!(line_break("|- one"), None);
     }
@@ -998,7 +1045,10 @@ mod tests {
         assert_eq!(shift_tab("- a\n  - b|\n    - c"), s("- a\n- b|\n  - c"));
         assert_eq!(shift_tab("- a\n  - b|\n\t- c"), s("- a\n- b|\n  - c"));
         assert_eq!(tab("- a\n- b|\n\t- c"), s("- a\n  - b|\n      - c"));
-        assert_eq!(shift_tab("1. p\n   1. a|\n   2. b"), s("1. p\n2. a|\n   1. b"));
+        assert_eq!(
+            shift_tab("1. p\n   1. a|\n   2. b"),
+            s("1. p\n2. a|\n   1. b")
+        );
         assert_eq!(shift_tab("1. a\n   1. b|\n2. c"), s("1. a\n2. b|\n3. c"));
         assert_eq!(tab("- first|"), None);
         assert_eq!(
@@ -1021,7 +1071,10 @@ mod tests {
         assert_eq!(arrow_down("~~~\nhi\n~~~  |"), s("~~~\nhi\n~~~  \n|"));
         assert_eq!(arrow_down("- ```\n  x\n  ```|"), s("- ```\n  x\n  ```\n|"));
         assert_eq!(arrow_down("```\n```|"), s("```\n```\n|"));
-        assert_eq!(key(MarkdownKey::ArrowDown, true, "```ts\nhello\n```|"), None);
+        assert_eq!(
+            key(MarkdownKey::ArrowDown, true, "```ts\nhello\n```|"),
+            None
+        );
         assert_eq!(arrow_down("```ts\nhello\n```\nafter|"), None);
         assert_eq!(arrow_down("```ts\nhello\n```|\nafter"), None);
         assert_eq!(arrow_down("```ts\nhello|"), None);
@@ -1047,6 +1100,9 @@ mod tests {
         assert_eq!(line_break("- 第一项|"), s("- 第一项\n- |"));
         // 不在字符边界的偏移直接不处理
         let text = "```\n中";
-        assert_eq!(markdown_key_edit(text, 5, 5, MarkdownKey::Enter, false), None);
+        assert_eq!(
+            markdown_key_edit(text, 5, 5, MarkdownKey::Enter, false),
+            None
+        );
     }
 }

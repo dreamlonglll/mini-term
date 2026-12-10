@@ -30,8 +30,8 @@ use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, CompactionSizes, MessageAttachment,
     MessageTimeLabel, NoticeAction, NoticeKind, NoticeLevel, ReplyQuote, TurnStatus,
     USER_MESSAGE_COLLAPSED_HEIGHT_PX, classify_message_time, clipboard_line_endings,
-    format_message_time_full, format_token_count_short, format_turn_elapsed,
-    month_short_en, reply_quote_first_line, should_collapse_user_message,
+    format_message_time_full, format_token_count_short, format_turn_elapsed, month_short_en,
+    reply_quote_first_line, should_collapse_user_message,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -41,14 +41,14 @@ use crate::ui;
 use super::AgentSessionView;
 use super::code_block::session_code_block_actions;
 use super::icons::{
-    ICON_BRAIN, ICON_CHECK, ICON_CIRCLE_ALERT, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_GIT_FORK,
-    ICON_FILE_TEXT, ICON_IMAGE, ICON_INFO, ICON_LOADER, ICON_MINIMIZE, ICON_PENCIL, ICON_PLAY,
+    ICON_BRAIN, ICON_CHECK, ICON_CIRCLE_ALERT, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_FILE_TEXT,
+    ICON_GIT_FORK, ICON_IMAGE, ICON_INFO, ICON_LOADER, ICON_MINIMIZE, ICON_PENCIL, ICON_PLAY,
     ICON_REPLY, ICON_REWIND, ICON_ROTATE_CCW, ICON_SCROLL_TOP, ICON_TRIANGLE_ALERT, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
 use super::timeline::{
-    AssistantActions, MessageMenuTarget, RowEnv, RowSegment, centered, disclosure_chevron, row_top_gap,
-    show_message_context_menu, truncate_display, wrap_search_highlight,
+    AssistantActions, MessageMenuTarget, RowEnv, RowSegment, centered, disclosure_chevron,
+    row_top_gap, show_message_context_menu, truncate_display, wrap_search_highlight,
 };
 
 /// 流式正文逐词淡入时长（orca `STREAM_FADE_MS = 300`）。
@@ -226,7 +226,10 @@ pub(super) fn message_time_text(ts_ms: i64) -> Option<(String, String)> {
     if ts_ms <= 0 {
         return None;
     }
-    let local = chrono::Local.timestamp_millis_opt(ts_ms).single()?.naive_local();
+    let local = chrono::Local
+        .timestamp_millis_opt(ts_ms)
+        .single()?
+        .naive_local();
     let now = chrono::Local::now().naive_local();
     let short = match classify_message_time(local, now) {
         MessageTimeLabel::Today { time } => time,
@@ -258,7 +261,12 @@ pub(super) fn message_time_text(ts_ms: i64) -> Option<(String, String)> {
 }
 
 /// orca `NativeChatMessageTimestamp`：xs 弱色、不换行，悬停给完整时间。
-fn message_timestamp(id: String, ts_ms: i64, tokens: ChatTokens, typo: ChatTypography) -> Option<AnyElement> {
+fn message_timestamp(
+    id: String,
+    ts_ms: i64,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+) -> Option<AnyElement> {
     let (short, full) = message_time_text(ts_ms)?;
     Some(
         div()
@@ -377,21 +385,21 @@ pub(super) fn render_assistant_message(
             Some(state) => gpui_base::TextView::new(state),
             None => gpui_base::TextView::markdown(id, text),
         }
-            .style(style.clone())
-            // 数学公式（R3#41）：`$…$` / `$$…$$`
-            .markdown_extensions(super::math::MATH_EXTENSIONS.clone())
-            .selectable(true)
-            .motion(stream_motion())
-            .code_block_actions(session_code_block_actions(
-                env.code_feedback,
-                scope,
-                tokens,
-                Some(group.clone()),
-            ))
-            .on_link_click({
-                let link_ctx = env.link_ctx.clone();
-                move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
-            })
+        .style(style.clone())
+        // 数学公式（R3#41）：`$…$` / `$$…$$`
+        .markdown_extensions(super::math::MATH_EXTENSIONS.clone())
+        .selectable(true)
+        .motion(stream_motion())
+        .code_block_actions(session_code_block_actions(
+            env.code_feedback,
+            scope,
+            tokens,
+            Some(group.clone()),
+        ))
+        .on_link_click({
+            let link_ctx = env.link_ctx.clone();
+            move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+        })
     };
     // 有独占一行的图片：文字段与图片组交替（R3#20），否则整段一个 TextView
     let body = match segments {
@@ -399,28 +407,32 @@ pub(super) fn render_assistant_message(
             .w_full()
             .flex()
             .flex_col()
-            .children(segments.iter().enumerate().map(|(i, seg)| match seg {
-                RowSegment::Markdown(text) => markdown(
-                    SharedString::from(format!("{key}-seg{i}")),
-                    text.clone(),
-                )
-                .into_any_element(),
-                RowSegment::Images(images) => super::chat_images::render_image_group(
-                    &format!("{key}-seg{i}"),
-                    images,
-                    tokens,
-                    typo,
-                    view.clone(),
-                ),
-                RowSegment::Mermaid { code, fence } => super::chat_images::render_mermaid(
-                    &format!("{key}-seg{i}"),
-                    code,
-                    markdown(SharedString::from(format!("{key}-seg{i}-src")), fence.clone())
+            .children(segments.iter().enumerate().map(|(i, seg)| {
+                match seg {
+                    RowSegment::Markdown(text) => {
+                        markdown(SharedString::from(format!("{key}-seg{i}")), text.clone())
+                            .into_any_element()
+                    }
+                    RowSegment::Images(images) => super::chat_images::render_image_group(
+                        &format!("{key}-seg{i}"),
+                        images,
+                        tokens,
+                        typo,
+                        view.clone(),
+                    ),
+                    RowSegment::Mermaid { code, fence } => super::chat_images::render_mermaid(
+                        &format!("{key}-seg{i}"),
+                        code,
+                        markdown(
+                            SharedString::from(format!("{key}-seg{i}-src")),
+                            fence.clone(),
+                        )
                         .into_any_element(),
-                    tokens,
-                    typo,
-                    view.clone(),
-                ),
+                        tokens,
+                        typo,
+                        view.clone(),
+                    ),
+                }
             }))
             .into_any_element(),
         None => markdown(SharedString::from(key.to_string()), content.clone()).into_any_element(),
@@ -465,28 +477,30 @@ pub(super) fn render_assistant_message(
         .text_size(typo.body_size())
         .line_height(typo.body_line_height())
         .text_color(tokens.text_body)
-        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            show_message_context_menu(
-                ev.position,
-                &menu_target,
-                &cwd_menu,
-                view_menu.clone(),
-                window,
-                cx,
-            );
-        })
+        .on_mouse_down(
+            MouseButton::Right,
+            move |ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                show_message_context_menu(
+                    ev.position,
+                    &menu_target,
+                    &cwd_menu,
+                    view_menu.clone(),
+                    window,
+                    cx,
+                );
+            },
+        )
         .child(body)
         .children(controls)
         .children(ring);
 
     centered(
         typo,
-        div().w_full().pt(row_top_gap(ix, compact_top)).child(wrap_search_highlight(
-            message,
-            search_match,
-            tokens,
-        )),
+        div()
+            .w_full()
+            .pt(row_top_gap(ix, compact_top))
+            .child(wrap_search_highlight(message, search_match, tokens)),
     )
     .into_any_element()
 }
@@ -559,7 +573,12 @@ fn render_agent_controls(
             })
         })
         .children(fork_seq.map(|seq| {
-            render_fork_action(format!("asst-fork-{message_id}-{ix}"), seq, env, view.clone())
+            render_fork_action(
+                format!("asst-fork-{message_id}-{ix}"),
+                seq,
+                env,
+                view.clone(),
+            )
         }))
         .child({
             let view = view.clone();
@@ -574,11 +593,9 @@ fn render_agent_controls(
                 view.update(cx, |this, cx| this.scroll_row_to_top(&scroll_key, cx));
             })
         })
-        .children(
-            actions
-                .timestamp_ms
-                .and_then(|ts| message_timestamp(format!("asst-time-{message_id}-{ix}"), ts, tokens, typo)),
-        );
+        .children(actions.timestamp_ms.and_then(|ts| {
+            message_timestamp(format!("asst-time-{message_id}-{ix}"), ts, tokens, typo)
+        }));
 
     if actions.is_latest {
         div()
@@ -662,7 +679,13 @@ pub(super) fn render_forked_from_row(
 ) -> AnyElement {
     let tokens = env.tokens;
     let typo = env.typo;
-    let rule = || div().flex_1().min_w(px(24.0)).h(px(1.0)).bg(tokens.border_soft);
+    let rule = || {
+        div()
+            .flex_1()
+            .min_w(px(24.0))
+            .h(px(1.0))
+            .bg(tokens.border_soft)
+    };
     let middle = if source_missing {
         div()
             .text_size(typo.xs_size())
@@ -796,7 +819,8 @@ pub(super) fn render_user_bubble(
         .relative()
         .w_full()
         .when(!is_expanded, |el| {
-            el.max_h(px(USER_MESSAGE_COLLAPSED_HEIGHT_PX)).overflow_hidden()
+            el.max_h(px(USER_MESSAGE_COLLAPSED_HEIGHT_PX))
+                .overflow_hidden()
         })
         .child(
             div()
@@ -814,7 +838,9 @@ pub(super) fn render_user_bubble(
                     .selectable(true)
                     .on_link_click({
                         let link_ctx = env.link_ctx.clone();
-                        move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+                        move |href, ev, window, cx| {
+                            open_message_link(href, ev, &link_ctx, window, cx)
+                        }
                     })
                 }),
         )
@@ -868,7 +894,13 @@ pub(super) fn render_user_bubble(
         .gap(px(6.0))
         .children(quote_chip)
         .when(!attachments.is_empty(), |el| {
-            el.child(render_sent_attachments(id, attachments, ix, env, view.clone()))
+            el.child(render_sent_attachments(
+                id,
+                attachments,
+                ix,
+                env,
+                view.clone(),
+            ))
         })
         .when(!text.is_empty(), |el| el.child(text_body))
         .children(toggle);
@@ -909,7 +941,8 @@ pub(super) fn render_user_bubble(
                     )
                     .on_click(move |_, _window, cx| {
                         copy_to_clipboard(&copy_text, cx);
-                        view_copy.update(cx, |this, cx| this.mark_message_copied(copy_id.clone(), cx));
+                        view_copy
+                            .update(cx, |this, cx| this.mark_message_copied(copy_id.clone(), cx));
                     }),
                 )
                 .child(
@@ -933,7 +966,12 @@ pub(super) fn render_user_bubble(
                     }),
                 )
             })
-            .children(message_timestamp(format!("user-time-{id}-{ix}"), timestamp_ms, tokens, typo))
+            .children(message_timestamp(
+                format!("user-time-{id}-{ix}"),
+                timestamp_ms,
+                tokens,
+                typo,
+            ))
             .when(show_rewind, |el| {
                 el.child(
                     control_btn(
@@ -952,7 +990,8 @@ pub(super) fn render_user_bubble(
             })
     };
 
-    let failed_line = send_failed.map(|err| render_send_failed_line(id, turn_seq, err, ix, env, view.clone()));
+    let failed_line =
+        send_failed.map(|err| render_send_failed_line(id, turn_seq, err, ix, env, view.clone()));
 
     let menu_target = MessageMenuTarget {
         author: "user",
@@ -979,10 +1018,20 @@ pub(super) fn render_user_bubble(
         .flex()
         .flex_col()
         .items_end()
-        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            show_message_context_menu(ev.position, &menu_target, &cwd_menu, view_menu.clone(), window, cx);
-        })
+        .on_mouse_down(
+            MouseButton::Right,
+            move |ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                show_message_context_menu(
+                    ev.position,
+                    &menu_target,
+                    &cwd_menu,
+                    view_menu.clone(),
+                    window,
+                    cx,
+                );
+            },
+        )
         .child(bubble)
         .children(failed_line)
         .when(send_failed.is_none(), |el| el.child(meta))
@@ -990,11 +1039,10 @@ pub(super) fn render_user_bubble(
 
     centered(
         typo,
-        div().w_full().pt(row_top_gap(ix, compact_top)).child(wrap_search_highlight(
-            row,
-            search_match,
-            tokens,
-        )),
+        div()
+            .w_full()
+            .pt(row_top_gap(ix, compact_top))
+            .child(wrap_search_highlight(row, search_match, tokens)),
     )
     .into_any_element()
 }
@@ -1078,7 +1126,11 @@ fn render_sent_attachments(
         .filter_map(|att| match att {
             MessageAttachment::LocalImage { name, path } if Path::new(path).is_file() => Some((
                 PathBuf::from(path),
-                if name.is_empty() { path.clone() } else { name.clone() },
+                if name.is_empty() {
+                    path.clone()
+                } else {
+                    name.clone()
+                },
             )),
             _ => None,
         })
@@ -1090,7 +1142,11 @@ fn render_sent_attachments(
         .gap(px(6.0))
         .children(attachments.iter().enumerate().map(|(aix, att)| match att {
             MessageAttachment::LocalImage { name, path } => {
-                let label = if name.is_empty() { path.clone() } else { name.clone() };
+                let label = if name.is_empty() {
+                    path.clone()
+                } else {
+                    name.clone()
+                };
                 let path_buf = PathBuf::from(path);
                 if path_buf.is_file() {
                     let view = view.clone();
@@ -1131,7 +1187,11 @@ fn render_sent_attachments(
                 }
             }
             MessageAttachment::FileMention { display, path } => {
-                let label = if display.is_empty() { path.clone() } else { display.clone() };
+                let label = if display.is_empty() {
+                    path.clone()
+                } else {
+                    display.clone()
+                };
                 let pasted = is_pasted_text_path(path);
                 let name = if pasted {
                     t("agentSession", "pastedTextName").to_string()
@@ -1286,13 +1346,25 @@ pub(super) fn render_turn_status_bar(
             duration = format_turn_elapsed(ms.unwrap_or(0))
         ),
         (TurnStatus::Completed, Some(ms)) => {
-            tr!("agentSession", "turnWorkedFor", duration = format_turn_elapsed(ms))
+            tr!(
+                "agentSession",
+                "turnWorkedFor",
+                duration = format_turn_elapsed(ms)
+            )
         }
         (TurnStatus::Interrupted, Some(ms)) => {
-            tr!("agentSession", "turnInterruptedAfter", duration = format_turn_elapsed(ms))
+            tr!(
+                "agentSession",
+                "turnInterruptedAfter",
+                duration = format_turn_elapsed(ms)
+            )
         }
         (TurnStatus::Failed, Some(ms)) => {
-            tr!("agentSession", "turnFailedAfter", duration = format_turn_elapsed(ms))
+            tr!(
+                "agentSession",
+                "turnFailedAfter",
+                duration = format_turn_elapsed(ms)
+            )
         }
         (TurnStatus::Completed, None) => t("agentSession", "workLogWorked").to_string(),
         (TurnStatus::Interrupted, None) => t("agentSession", "turnInterrupted").to_string(),
@@ -1315,7 +1387,12 @@ pub(super) fn render_turn_status_bar(
             let view = view.clone();
             el.cursor_pointer()
                 .hover(move |s| s.text_color(tokens.text_strong))
-                .child(disclosure_chevron(&chev_key, work_expanded, CONTROL_ICON_PX, faint))
+                .child(disclosure_chevron(
+                    &chev_key,
+                    work_expanded,
+                    CONTROL_ICON_PX,
+                    faint,
+                ))
                 .on_click(move |_, _window, cx| {
                     view.update(cx, |this, cx| this.toggle_turn_work(seq, cx));
                 })
@@ -1439,7 +1516,16 @@ pub(super) fn render_activity_line(
     let tokens = env.tokens;
     let typo = env.typo;
     if compacting {
-        return render_compaction_row(key, label, None, CompactionState::Running, None, true, ix, env);
+        return render_compaction_row(
+            key,
+            label,
+            None,
+            CompactionState::Running,
+            None,
+            true,
+            ix,
+            env,
+        );
     }
     let text = div()
         .id(SharedString::from(format!("activity-label-{key}")))
@@ -1516,7 +1602,11 @@ pub(super) fn render_compaction_row(
     let tokens = env.tokens;
     let typo = env.typo;
     let failed = state == CompactionState::Failed;
-    let fg = if failed { tokens.error } else { tokens.text_subtle };
+    let fg = if failed {
+        tokens.error
+    } else {
+        tokens.text_subtle
+    };
     let rule_color = if failed {
         ui::with_alpha(tokens.error, 0.4)
     } else {
@@ -1531,7 +1621,10 @@ pub(super) fn render_compaction_row(
     };
     let text = format!(
         "{label}{}",
-        sizes.as_deref().map(|s| format!(" · {s}")).unwrap_or_default()
+        sizes
+            .as_deref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default()
     );
     let label_el: AnyElement = if state == CompactionState::Running {
         ShimmerText::new(text)
@@ -1566,7 +1659,11 @@ pub(super) fn render_compaction_row(
                         .items_center()
                         .gap(px(6.0))
                         .child(icon(
-                            if failed { ICON_CIRCLE_ALERT } else { ICON_MINIMIZE },
+                            if failed {
+                                ICON_CIRCLE_ALERT
+                            } else {
+                                ICON_MINIMIZE
+                            },
                             12.0,
                             fg,
                         ))
@@ -1579,7 +1676,12 @@ pub(super) fn render_compaction_row(
 }
 
 /// orca `NativeChatDividerRow`：「Context cleared」夹在两条整宽细线之间。
-pub(super) fn render_divider_row(label: &str, compact_top: bool, ix: usize, env: &RowEnv<'_>) -> AnyElement {
+pub(super) fn render_divider_row(
+    label: &str,
+    compact_top: bool,
+    ix: usize,
+    env: &RowEnv<'_>,
+) -> AnyElement {
     let tokens = env.tokens;
     let typo = env.typo;
     centered(
@@ -1692,7 +1794,12 @@ pub(super) fn render_notice_row(
                     .text_color(tokens.text_subtle)
                     .child(t("agentSession", "noticeDetails")),
             )
-            .child(disclosure_chevron(&details_key, details_open, CONTROL_ICON_PX, tokens.text_subtle))
+            .child(disclosure_chevron(
+                &details_key,
+                details_open,
+                CONTROL_ICON_PX,
+                tokens.text_subtle,
+            ))
             .on_click(move |_, _window, cx| {
                 view.update(cx, |this, cx| this.toggle_expanded(&dkey, cx));
             })
@@ -1726,7 +1833,12 @@ pub(super) fn render_notice_row(
         .flex()
         .items_start()
         .gap(px(8.0))
-        .child(div().flex_none().pt(px(2.0)).child(icon(shapes, 16.0, tone)))
+        .child(
+            div()
+                .flex_none()
+                .pt(px(2.0))
+                .child(icon(shapes, 16.0, tone)),
+        )
         .child(
             div()
                 .flex_1()
@@ -1801,11 +1913,16 @@ pub(super) fn render_event_row(
             .gap(px(4.0))
             .opacity(if is_open { 1.0 } else { 0.0 })
             .group_hover(group.clone(), |s| s.opacity(1.0))
-            .children(
-                timestamp_ms.and_then(|ts| message_timestamp(format!("event-time-{key}-{ix}"), ts, tokens, typo)),
-            )
+            .children(timestamp_ms.and_then(|ts| {
+                message_timestamp(format!("event-time-{key}-{ix}"), ts, tokens, typo)
+            }))
             .when(details.is_some(), |el| {
-                el.child(disclosure_chevron(&open_key, is_open, CONTROL_ICON_PX, faint))
+                el.child(disclosure_chevron(
+                    &open_key,
+                    is_open,
+                    CONTROL_ICON_PX,
+                    faint,
+                ))
             })
     });
 
@@ -1820,13 +1937,7 @@ pub(super) fn render_event_row(
         .text_size(typo.ui_size())
         .text_color(faint)
         .child(icon_el)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(text.to_string()),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(text.to_string()))
         .children(controls)
         .when(details.is_some(), |el| {
             let view = view.clone();
@@ -1852,7 +1963,10 @@ pub(super) fn render_event_row(
             .pt(px(6.0))
             .pb(px(8.0))
             .rounded(px(10.0))
-            .bg(ui::with_alpha(tokens.text_strong, if tokens.is_dark { 0.045 } else { 0.035 }))
+            .bg(ui::with_alpha(
+                tokens.text_strong,
+                if tokens.is_dark { 0.045 } else { 0.035 },
+            ))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -1924,16 +2038,12 @@ pub(super) fn render_info_event_notice(
 ) -> AnyElement {
     centered(
         env.typo,
-        div().w_full().pt(row_top_gap(ix, compact_top)).child(render_event_row(
-            key,
-            ICON_INFO,
-            text,
-            details,
-            None,
-            ix,
-            env,
-            view,
-        )),
+        div()
+            .w_full()
+            .pt(row_top_gap(ix, compact_top))
+            .child(render_event_row(
+                key, ICON_INFO, text, details, None, ix, env, view,
+            )),
     )
     .into_any_element()
 }
@@ -1959,7 +2069,9 @@ pub(super) fn render_reasoning_entry(
     let group = SharedString::from(format!("reasoning-{entry_id}"));
     let title: AnyElement = if !finished {
         ShimmerText::new(t("agentSession", "reasoningLive"))
-            .id(SharedString::from(format!("think-shimmer-{entry_id}-{row_ix}")))
+            .id(SharedString::from(format!(
+                "think-shimmer-{entry_id}-{row_ix}"
+            )))
             .text_size(typo.ui_size())
             .text_color(faint)
             .into_any_element()
@@ -1978,7 +2090,9 @@ pub(super) fn render_reasoning_entry(
     };
     let toggle_id = entry_id.to_string();
     let header = div()
-        .id(SharedString::from(format!("wl-think-{entry_id}-{row_ix}-{entry_ix}")))
+        .id(SharedString::from(format!(
+            "wl-think-{entry_id}-{row_ix}-{entry_ix}"
+        )))
         .group(group.clone())
         .w_full()
         .min_h(px(24.0))
@@ -1998,7 +2112,12 @@ pub(super) fn render_reasoning_entry(
                         .flex_none()
                         .opacity(if is_open { 1.0 } else { 0.0 })
                         .group_hover(group.clone(), |s| s.opacity(1.0))
-                        .child(disclosure_chevron(entry_id, is_open, CONTROL_ICON_PX, faint)),
+                        .child(disclosure_chevron(
+                            entry_id,
+                            is_open,
+                            CONTROL_ICON_PX,
+                            faint,
+                        )),
                 )
                 .on_click(move |_, _window, cx| {
                     view.update(cx, |this, cx| this.toggle_expanded(&toggle_id, cx));
@@ -2009,7 +2128,9 @@ pub(super) fn render_reasoning_entry(
         super::chained_scroll::chained_scroll(
             SharedString::from(format!("wl-think-chain-{entry_id}-{row_ix}")),
             div()
-                .id(SharedString::from(format!("wl-think-body-{entry_id}-{row_ix}")))
+                .id(SharedString::from(format!(
+                    "wl-think-body-{entry_id}-{row_ix}"
+                )))
                 .mt(px(4.0))
                 .max_h(px(320.0))
                 .overflow_y_scroll()
@@ -2027,7 +2148,9 @@ pub(super) fn render_reasoning_entry(
                     .motion(stream_motion())
                     .on_link_click({
                         let link_ctx = link_ctx.clone();
-                        move |href, ev, window, cx| open_message_link(href, ev, &link_ctx, window, cx)
+                        move |href, ev, window, cx| {
+                            open_message_link(href, ev, &link_ctx, window, cx)
+                        }
                     }),
                 ),
         )

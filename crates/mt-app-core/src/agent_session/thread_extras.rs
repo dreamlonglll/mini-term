@@ -12,8 +12,8 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::model::{AgentThreadState, EffortOption, ModelOption, PermissionMode, QueuedPrompt};
 use super::async_questions::AsyncQuestionSet;
+use super::model::{AgentThreadState, EffortOption, ModelOption, PermissionMode, QueuedPrompt};
 use super::thread_goal::ThreadGoal;
 
 /// 把线程的附加状态编码成 JSON；全是缺省值时返回 `None`（列里存 NULL）。
@@ -59,7 +59,8 @@ pub fn apply_thread_extras(state: &mut AgentThreadState, raw: Option<&str>) {
         return;
     };
     let field = |key: &str| obj.get(key).cloned();
-    if let Some(mode) = field("prePlanMode").and_then(|v| serde_json::from_value::<PermissionMode>(v).ok())
+    if let Some(mode) =
+        field("prePlanMode").and_then(|v| serde_json::from_value::<PermissionMode>(v).ok())
     {
         // 只在当前确实处于 Plan 时才有意义（退出 Plan 时会清掉）
         if state.permission_mode == PermissionMode::Plan && mode != PermissionMode::Plan {
@@ -79,13 +80,19 @@ pub fn apply_thread_extras(state: &mut AgentThreadState, raw: Option<&str>) {
     if let Some(queued) = field("queued").and_then(lenient_list::<QueuedPrompt>)
         && !queued.is_empty()
     {
-        let next = queued.iter().map(|q| q.id).max().map_or(0, |m| m.wrapping_add(1));
+        let next = queued
+            .iter()
+            .map(|q| q.id)
+            .max()
+            .map_or(0, |m| m.wrapping_add(1));
         state.next_queue_id = state.next_queue_id.max(next);
         state.queued_prompts = queued;
         state.queue_paused = true;
     }
     // 目标状态读不懂（更新的版本写了新状态）就当没有目标，宿主重连后 Codex 会再报
-    if let Some(goal) = field("threadGoal").and_then(|v| serde_json::from_value::<ThreadGoal>(v).ok()) {
+    if let Some(goal) =
+        field("threadGoal").and_then(|v| serde_json::from_value::<ThreadGoal>(v).ok())
+    {
         state.thread_goal = Some(goal);
     }
     if let Some(sets) = field("asyncQuestions").and_then(lenient_list::<AsyncQuestionSet>) {
@@ -161,9 +168,16 @@ mod tests {
         assert_eq!(restored.available_models.len(), 1);
         assert_eq!(restored.available_models[0].label, "Sonnet 5.5");
         assert_eq!(restored.available_efforts[0].id, "high");
-        let texts: Vec<&str> = restored.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+        let texts: Vec<&str> = restored
+            .queued_prompts
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect();
         assert_eq!(texts, vec!["排队 A", "排队 B"]);
-        assert!(restored.queue_paused, "重启后的排队一律先暂停，由用户决定何时发");
+        assert!(
+            restored.queue_paused,
+            "重启后的排队一律先暂停，由用户决定何时发"
+        );
         assert_eq!(restored.next_queue_id, 2, "id 从已用的最大值之后继续");
     }
 

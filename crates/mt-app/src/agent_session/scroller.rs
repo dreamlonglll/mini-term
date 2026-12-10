@@ -121,7 +121,12 @@ impl ChatScrollerState {
 
     /// 把 `old_range` 换成 `count` 行；越界返回 `false` 且不动。首尾行的留白随位置变化，
     /// 涉及的邻行一并重测（同 `MessageScrollerState::splice`）。
-    pub fn splice(&mut self, old_range: Range<usize>, count: usize, cx: &mut Context<Self>) -> bool {
+    pub fn splice(
+        &mut self,
+        old_range: Range<usize>,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.valid_range(&old_range) {
             return false;
         }
@@ -217,7 +222,11 @@ impl ChatScrollerState {
             return;
         }
         let step = delta.clamp(-MAX_SCROLL_STEP_PX, MAX_SCROLL_STEP_PX);
-        self.pending_scroll = if (delta - step).abs() < 0.5 { 0.0 } else { delta - step };
+        self.pending_scroll = if (delta - step).abs() < 0.5 {
+            0.0
+        } else {
+            delta - step
+        };
         if step < 0.0 {
             self.list_state.pause_following_tail();
         } else if self.list_state.is_following_tail() {

@@ -23,50 +23,49 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use gpui_component::diff::DiffState;
 use gpui_component::text::{TextView, TextViewStyle};
+use mt_app_core::agent_session::chat_layout::TRANSCRIPT_COLUMN_PAD_PX;
 use mt_app_core::agent_session::{
     AgentRunStatus, AgentThreadState, CompactionSizes, InlineFileDiff, InteractionRecord,
-    InteractiveQuestion, KeyedRow, McpIdentity, MessageAttachment, NoticeAction, NoticeKind,
-    NoticeLevel, PendingInteraction, PlanStep, PlanStepStatus, RateLimitRetry, ReplyQuote,
-    RunCall, RunCategory, SubagentCallSummary, TOOL_OUTPUT_PREVIEW_CHARS, TimelineItem,
-    ToolCategory, ToolLineInput, ToolLineLabel, ToolStatus, TurnDiffAggregate, TurnDiffRef,
-    TurnStatus, WebSearchResult, aggregate_turn_diffs, clipboard_line_endings,
-    collect_subagent_summaries, completed_plan_steps, diff_plan_steps, escape_single_tildes,
-    extract_candidate_file_paths, fork_context_floor, format_run_duration_secs, format_tool_duration,
-    format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index,
-    parse_compaction_sizes, NewRowsAnchor, NewRowsRow, MessageSegment, classify_chat_image_src,
-    split_standalone_images, split_streaming_images,
-    retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
-    subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
+    InteractiveQuestion, KeyedRow, McpIdentity, MessageAttachment, MessageSegment, NewRowsAnchor,
+    NewRowsRow, NoticeAction, NoticeKind, NoticeLevel, PendingInteraction, PlanStep,
+    PlanStepStatus, RateLimitRetry, ReplyQuote, RunCall, RunCategory, SubagentCallSummary,
+    TOOL_OUTPUT_PREVIEW_CHARS, TimelineItem, ToolCategory, ToolLineInput, ToolLineLabel,
+    ToolStatus, TurnDiffAggregate, TurnDiffRef, TurnStatus, WebSearchResult, aggregate_turn_diffs,
+    classify_chat_image_src, clipboard_line_endings, collect_subagent_summaries,
+    completed_plan_steps, diff_plan_steps, escape_single_tildes, extract_candidate_file_paths,
+    fork_context_floor, format_run_duration_secs, format_tool_duration, format_turn_elapsed,
+    is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index, parse_compaction_sizes,
+    retry_status_parts, run_category, run_shared_category, split_standalone_images,
+    split_streaming_images, split_turn_work_and_answer, subagent_group_header, tool_line_label,
+    tool_run_headline, turn_offers_fork,
 };
-use mt_app_core::agent_session::chat_layout::TRANSCRIPT_COLUMN_PAD_PX;
 
 use crate::file_viewer::sanitize_session_markdown;
 use crate::i18n::{t, tr};
 use crate::menu::{self, MenuEntry, MenuItem};
 use crate::ui;
 
-use super::{AgentSessionView, menu_icon, pane_menu_options};
 use super::code_block::{CODE_HEADER_HEIGHT, SessionCodeFeedback};
-use super::message_rows::{
-    CompactionState, MessageStyles, compaction_sizes_text, render_activity_line,
-    render_assistant_message, render_compaction_row, render_divider_row, render_info_event_notice,
-    render_forked_from_row, render_notice_row, render_reasoning_entry, render_turn_status_bar,
-    render_user_bubble,
-};
 use super::diff_view::{render_edit_diff_row, render_turn_diff_summary_card};
 use super::icons::{
-    ICON_ARROW_UP_RIGHT, ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_GIT_FORK,
-    ICON_LIST_CHECKS,
-    ICON_LOADER, ICON_PLUG, ICON_QUOTE, ICON_REPLY, ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE,
-    ICON_TASK_FAILED, ICON_TASK_PENDING, ICON_TASK_SKIPPED, icon, run_category_icon,
-    tool_category_icon,
+    ICON_ARROW_UP_RIGHT, ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY,
+    ICON_FILE, ICON_GIT_FORK, ICON_LIST_CHECKS, ICON_LOADER, ICON_PLUG, ICON_QUOTE, ICON_REPLY,
+    ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE, ICON_TASK_FAILED, ICON_TASK_PENDING,
+    ICON_TASK_SKIPPED, icon, run_category_icon, tool_category_icon,
 };
 use super::interaction::{render_awaiting_input_row, render_interaction_record};
+use super::message_rows::{
+    CompactionState, MessageStyles, compaction_sizes_text, render_activity_line,
+    render_assistant_message, render_compaction_row, render_divider_row, render_forked_from_row,
+    render_info_event_notice, render_notice_row, render_reasoning_entry, render_turn_status_bar,
+    render_user_bubble,
+};
 use super::theme::{ChatTokens, ChatTypography};
 use super::tool_words::{
     plan_delta_text, run_call_counts_text, run_headline_text, subagent_group_headline,
     subagent_state_text, subagent_tokens_text, tool_row_verb_text,
 };
+use super::{AgentSessionView, menu_icon, pane_menu_options};
 use mt_ui::tooltip::TooltipExt as _;
 
 /// 助手正文按独占一行的图片切开后的一段（见 `mt_app_core::agent_session::split_standalone_images`）。
@@ -107,9 +106,7 @@ pub(super) enum TimelineRow {
         phase: HistoryLoaderPhase,
     },
     /// 离开期间到达的新消息之前插入的「NEW」细分隔线（§5.1：一输入即消失）。
-    NewDivider {
-        key: String,
-    },
+    NewDivider { key: String },
     /// 分叉会话继承的历史之后那条「Forked from」分隔线（orca `NativeChatForkedFromRow`，R3#34）。
     ForkedFrom {
         key: String,
@@ -225,10 +222,7 @@ pub(super) enum TimelineRow {
         compact_top: bool,
     },
     /// 「Context cleared」整宽分隔线（orca `NativeChatDividerRow`）。
-    ContextCleared {
-        key: String,
-        compact_top: bool,
-    },
+    ContextCleared { key: String, compact_top: bool },
     SystemNotice {
         key: String,
         id: String,
@@ -312,7 +306,10 @@ impl TimelineRow {
                 expand_key == key || expand_key.starts_with(&format!("awaiting:{key}"))
             }
             Self::SubagentSummary { key, subagents, .. } => {
-                expand_key == key || subagents.iter().any(|s| expand_key == format!("sub:{}", s.id))
+                expand_key == key
+                    || subagents
+                        .iter()
+                        .any(|s| expand_key == format!("sub:{}", s.id))
             }
             Self::TurnDiffSummary { key, seq, .. } => {
                 expand_key == key
@@ -471,8 +468,8 @@ pub(super) fn project_rows_with_options(
             .iter()
             .any(|t| t.status == TurnStatus::Completed);
         let turn_in_progress = turn.status == TurnStatus::InProgress;
-        let fork_seq = (!opts.read_only_window && turn_offers_fork(turn, fork_floor))
-            .then_some(turn.seq);
+        let fork_seq =
+            (!opts.read_only_window && turn_offers_fork(turn, fork_floor)).then_some(turn.seq);
         let items = &turn.items;
         let (has_collapsible_work, final_answer_idx) = split_turn_work_and_answer(items);
         let work_expanded = turn_in_progress || expanded_turns.contains(&turn.seq);
@@ -685,7 +682,9 @@ pub(super) fn project_rows_with_options(
                     } else {
                         split_streaming_images(markdown)
                     }
-                    .map(|segs| row_segments(segs, &state.cwd, opts.verified_file_paths, *finished));
+                    .map(|segs| {
+                        row_segments(segs, &state.cwd, opts.verified_file_paths, *finished)
+                    });
                     rows.push(TimelineRow::AssistantMessage {
                         key: format!("md-{}-{id}", turn.seq),
                         message_id: format!("{}-{id}", turn.seq),
@@ -1029,8 +1028,15 @@ pub(super) fn new_rows_view(rows: &[TimelineRow]) -> Vec<NewRowsRow<'_>> {
 }
 
 /// 回合进行中时助手正在写的那一行（最后一条回复或运行段，orca `nativeChatLeftAt` 的 writer）。
-pub(super) fn writing_row_key<'a>(state: &AgentThreadState, rows: &'a [TimelineRow]) -> Option<&'a str> {
-    if state.turns.last().is_none_or(|t| t.status != TurnStatus::InProgress) {
+pub(super) fn writing_row_key<'a>(
+    state: &AgentThreadState,
+    rows: &'a [TimelineRow],
+) -> Option<&'a str> {
+    if state
+        .turns
+        .last()
+        .is_none_or(|t| t.status != TurnStatus::InProgress)
+    {
         return None;
     }
     rows.iter()
@@ -1145,7 +1151,10 @@ fn active_turn_activity(
     }
     if matches!(
         turn.items.last(),
-        Some(TimelineItem::Thinking { finished: false, .. })
+        Some(TimelineItem::Thinking {
+            finished: false,
+            ..
+        })
     ) {
         return TurnActivity::plain(t("agentSession", "thinkingRunning"), false);
     }
@@ -1294,9 +1303,12 @@ fn build_work_log_row(
                     has_output: !output_text.trim().is_empty(),
                     diff_path: file_diff.as_ref().map(|d| d.file_path.as_str()),
                 });
-                let command = label
-                    .is_command
-                    .then(|| label.command_detail.clone().unwrap_or_else(|| label.title.clone()));
+                let command = label.is_command.then(|| {
+                    label
+                        .command_detail
+                        .clone()
+                        .unwrap_or_else(|| label.title.clone())
+                });
                 calls.push((run_category(*category, name), command));
                 for path in &meta.output_images {
                     if !viewed_images.contains(path) {
@@ -1612,10 +1624,16 @@ pub(super) fn render_row(
                             .text_color(tokens.unread)
                             .child(t("agentSession", "newMessagesDivider").to_uppercase()),
                     )
-                    .child(div().flex_1().h(px(1.0)).bg(ui::with_alpha(tokens.unread, 0.5)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(1.0))
+                            .bg(ui::with_alpha(tokens.unread, 0.5)),
+                    )
                     .with_animation(
                         "agent-new-rows-marker",
-                        Animation::new(Duration::from_millis(300)).with_easing(gpui::ease_out_quint()),
+                        Animation::new(Duration::from_millis(300))
+                            .with_easing(gpui::ease_out_quint()),
                         |el, delta| el.opacity(delta),
                     ),
             )
@@ -1752,7 +1770,9 @@ pub(super) fn render_row(
 
         // 设置里关了回合改动汇总（卡头「隐藏」写的同一个键）：这一行不占高度
         TimelineRow::TurnDiffSummary { .. }
-            if !crate::store::AppStore::global(cx).read(cx).chat_show_turn_diffs() =>
+            if !crate::store::AppStore::global(cx)
+                .read(cx)
+                .chat_show_turn_diffs() =>
         {
             return div().into_any_element();
         }
@@ -1815,9 +1835,15 @@ pub(super) fn render_row(
             compact_top,
         } => {
             let (label, state) = if *failed {
-                (t("agentSession", "compactionFailed"), CompactionState::Failed)
+                (
+                    t("agentSession", "compactionFailed"),
+                    CompactionState::Failed,
+                )
             } else {
-                (t("agentSession", "contextCompacted"), CompactionState::Compacted)
+                (
+                    t("agentSession", "contextCompacted"),
+                    CompactionState::Compacted,
+                )
             };
             render_compaction_row(
                 key,
@@ -1851,10 +1877,8 @@ pub(super) fn render_row(
             if let Some(record) = record {
                 return centered(
                     typo,
-                    div()
-                        .w_full()
-                        .pt(row_top_gap(ix, *compact_top))
-                        .child(render_interaction_record(
+                    div().w_full().pt(row_top_gap(ix, *compact_top)).child(
+                        render_interaction_record(
                             key,
                             record,
                             expanded,
@@ -1862,13 +1886,17 @@ pub(super) fn render_row(
                             typo,
                             text_style,
                             view.clone(),
-                        )),
+                        ),
+                    ),
                 )
                 .into_any_element();
             }
             // 旧版本留下的审批决策微行（无结构化记录）：一行紧凑文本
             if *notice_kind == NoticeKind::ApprovalDecision {
-                let is_denied = text.starts_with("Denied") || text.starts_with("Cancelled") || text.starts_with("已拒绝") || text.starts_with("已取消");
+                let is_denied = text.starts_with("Denied")
+                    || text.starts_with("Cancelled")
+                    || text.starts_with("已拒绝")
+                    || text.starts_with("已取消");
                 let icon_shape = if is_denied { ICON_CLOSE } else { ICON_CHECK };
                 let icon_color = if is_denied {
                     tokens.text_muted
@@ -1893,7 +1921,10 @@ pub(super) fn render_row(
             }
 
             // 普通 Info 通知（CLI 的状态提示、登录链接等）走通用事件行（orca `NativeChatEventRow`）
-            if *level == NoticeLevel::Info && *notice_kind == NoticeKind::Generic && action.is_none() {
+            if *level == NoticeLevel::Info
+                && *notice_kind == NoticeKind::Generic
+                && action.is_none()
+            {
                 return render_info_event_notice(
                     key,
                     text,
@@ -1965,7 +1996,11 @@ fn extract_first_fenced_code(markdown: &str) -> Option<String> {
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence = if trimmed.starts_with("```") { "```" } else { "~~~" };
+            let fence = if trimmed.starts_with("```") {
+                "```"
+            } else {
+                "~~~"
+            };
             let mut body = Vec::new();
             for inner in lines.by_ref() {
                 if inner.trim_start().starts_with(fence) {
@@ -2018,13 +2053,8 @@ pub(super) fn show_message_context_menu(
             .and_then(|it| it.text())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s.len() <= 2000 && trimmed.contains(s.as_str()));
-        let snippet = clip_excerpt.unwrap_or_else(|| {
-            trimmed
-                .lines()
-                .take(4)
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
+        let snippet =
+            clip_excerpt.unwrap_or_else(|| trimmed.lines().take(4).collect::<Vec<_>>().join("\n"));
         let view_add = view.clone();
         entries.push(MenuEntry::Item(
             MenuItem::new(t("agentSession", "addToChat"))
@@ -2143,7 +2173,12 @@ pub(super) fn show_message_context_menu(
 }
 
 /// 展开 / 收起的 `›`：展开时 150ms 转到朝下（orca `transition-transform rotate-90`），收起直接复位。
-pub(super) fn disclosure_chevron(anim_key: &str, open: bool, size: f32, color: gpui::Hsla) -> AnyElement {
+pub(super) fn disclosure_chevron(
+    anim_key: &str,
+    open: bool,
+    size: f32,
+    color: gpui::Hsla,
+) -> AnyElement {
     if !open {
         return icon(ICON_CHEVRON_RIGHT, size, color).into_any_element();
     }
@@ -2189,7 +2224,11 @@ pub(super) fn render_task_row(
     tokens: ChatTokens,
 ) -> AnyElement {
     let active = status == PlanStepStatus::InProgress;
-    let color = if active { tokens.text_strong } else { base_color };
+    let color = if active {
+        tokens.text_strong
+    } else {
+        base_color
+    };
     let icon_color = if status == PlanStepStatus::Failed {
         tokens.error
     } else {
@@ -2207,12 +2246,11 @@ pub(super) fn render_task_row(
         .gap(px(6.0))
         .text_color(color)
         .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-        .child(
-            div()
-                .flex_none()
-                .pt(px(2.0))
-                .child(icon(task_status_icon(status), 14.0, icon_color)),
-        )
+        .child(div().flex_none().pt(px(2.0)).child(icon(
+            task_status_icon(status),
+            14.0,
+            icon_color,
+        )))
         .child(
             div()
                 .flex_1()
@@ -2307,22 +2345,11 @@ fn render_task_list_member(
                     .child(t("agentSession", "taskListUnchanged")),
             )
         } else {
-            col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .py(px(4.0))
-                    .children(changes.iter().map(|change| {
-                        render_task_row(
-                            change.status,
-                            plan_delta_text(change),
-                            true,
-                            faint,
-                            tokens,
-                        )
-                    })),
-            )
+            col.child(div().flex().flex_col().gap(px(4.0)).py(px(4.0)).children(
+                changes.iter().map(|change| {
+                    render_task_row(change.status, plan_delta_text(change), true, faint, tokens)
+                }),
+            ))
         };
         let full_key = format!("tasks-full:{id}");
         let open = expanded.contains(&full_key);
@@ -2354,12 +2381,7 @@ fn render_task_list_member(
 }
 
 /// 运行头下直接显示 agent 看过的图片（orca `nativeChatToolRunViewedImages`）：缩略图点开原文件。
-fn render_viewed_images(
-    key: &str,
-    paths: &[String],
-    cwd: &Path,
-    tokens: ChatTokens,
-) -> AnyElement {
+fn render_viewed_images(key: &str, paths: &[String], cwd: &Path, tokens: ChatTokens) -> AnyElement {
     div()
         .mt(px(4.0))
         .flex()
@@ -2475,7 +2497,10 @@ fn render_work_log(
         .child(summary_sentence.to_string());
     let sentence_el: AnyElement = if is_active {
         pulse(
-            sentence.flex_none().max_w(relative(0.72)).text_color(tokens.text_body),
+            sentence
+                .flex_none()
+                .max_w(relative(0.72))
+                .text_color(tokens.text_body),
             format!("run-pulse-{key}"),
         )
     } else {
@@ -2623,7 +2648,11 @@ fn render_subagent_summary_row(
     let group = SharedString::from(format!("sub-grp-{key}"));
     let (verdict_state, verdict_count) = header.verdict();
     let mut parts: Vec<String> = vec![subagent_group_headline(&header)];
-    parts.push(subagent_state_text(verdict_state, verdict_count, header.total));
+    parts.push(subagent_state_text(
+        verdict_state,
+        verdict_count,
+        header.total,
+    ));
     let alert = header
         .alert()
         .map(|(state, count)| format!("+{}", subagent_state_text(state, count, header.total)));
@@ -2739,13 +2768,11 @@ pub(super) fn subagent_icon_with_badge(
                     .size(px(8.0))
                     .rounded_full()
                     .bg(tokens.card_bg)
-                    .child(
-                        icon(ICON_LOADER, 8.0, faint).with_animation(
-                            SharedString::from(format!("sub-spin-{anim_key}")),
-                            Animation::new(Duration::from_millis(1000)).repeat(),
-                            |el, delta| el.rotation(delta),
-                        ),
-                    ),
+                    .child(icon(ICON_LOADER, 8.0, faint).with_animation(
+                        SharedString::from(format!("sub-spin-{anim_key}")),
+                        Animation::new(Duration::from_millis(1000)).repeat(),
+                        |el, delta| el.rotation(delta),
+                    )),
             )
         })
         .when(failed, |el| {
@@ -2779,7 +2806,10 @@ fn render_subagent_event_row(
     let sub_key = format!("sub:{}", sub.id);
     let is_open = expanded.contains(&sub_key);
     let toggle_key = sub_key.clone();
-    let working = matches!(sub.status, ToolStatus::Running | ToolStatus::WaitingApproval);
+    let working = matches!(
+        sub.status,
+        ToolStatus::Running | ToolStatus::WaitingApproval
+    );
     let failed = sub.status == ToolStatus::Failed;
     let name = if sub.label.trim().is_empty() {
         t("agentSession", "subagentUnnamed").to_string()
@@ -2998,9 +3028,7 @@ fn render_work_log_entry(
             id,
             steps,
             prev_steps,
-        } => render_task_list_member(
-            id, steps, prev_steps, row_ix, tokens, typo, expanded, view,
-        ),
+        } => render_task_list_member(id, steps, prev_steps, row_ix, tokens, typo, expanded, view),
 
         WorkLogEntry::EditDiff { id, diff, .. } => {
             let cached = diff_cache.get(&format!("tool-diff:{id}")).cloned();
@@ -3038,14 +3066,11 @@ fn render_work_log_entry(
             } else {
                 tool_category_icon(*category)
             };
-            let icon_color = if failed {
-                tokens.error_icon
-            } else {
-                faint
-            };
+            let icon_color = if failed { tokens.error_icon } else { faint };
             let group = SharedString::from(format!("tool-line-{entry_id}-{row_ix}"));
             // 运行里的命令行只显示命令本身：运行头已经说了「跑过」，动词只留给读屏
-            let command_alone = label.is_command && label.verb.is_some() && !label.target.is_empty();
+            let command_alone =
+                label.is_command && label.verb.is_some() && !label.target.is_empty();
             let output_full_key = format!("output-full:{entry_id}");
             let show_full_output = expanded.contains(&output_full_key);
             let output_truncated =
@@ -3153,8 +3178,16 @@ fn render_work_log_entry(
                                 .when_some(*exit_code, |el, code| {
                                     el.child(
                                         ui::mono(div())
-                                            .text_color(if code == 0 { faint } else { tokens.error })
-                                            .child(tr!("agentSession", "toolExitCode", code = code)),
+                                            .text_color(if code == 0 {
+                                                faint
+                                            } else {
+                                                tokens.error
+                                            })
+                                            .child(tr!(
+                                                "agentSession",
+                                                "toolExitCode",
+                                                code = code
+                                            )),
                                     )
                                 })
                                 .when_some(*duration_ms, |el, ms| {
@@ -3195,7 +3228,11 @@ fn render_work_log_entry(
                             .gap(px(6.0))
                             .when(!web_results.is_empty(), |d| {
                                 d.child(render_web_results(
-                                    &entry_id, web_results, row_ix, tokens, typo,
+                                    &entry_id,
+                                    web_results,
+                                    row_ix,
+                                    tokens,
+                                    typo,
                                 ))
                             })
                             // 内滚框：滚轮先滚框、到边界再交给时间线（`chained_scroll`）
@@ -3311,7 +3348,9 @@ fn render_web_results(
         .children(results.iter().take(5).enumerate().map(|(ridx, hit)| {
             let url = hit.url.clone();
             div()
-                .id(SharedString::from(format!("wl-web-{entry_id}-{row_ix}-{ridx}")))
+                .id(SharedString::from(format!(
+                    "wl-web-{entry_id}-{row_ix}-{ridx}"
+                )))
                 .px(px(6.0))
                 .py(px(3.0))
                 .rounded(px(6.0))
@@ -3472,7 +3511,10 @@ mod tests {
             &collapsed[2],
             TimelineRow::AssistantMessage {
                 finished: true,
-                actions: Some(AssistantActions { is_latest: true, .. }),
+                actions: Some(AssistantActions {
+                    is_latest: true,
+                    ..
+                }),
                 ..
             }
         ));
@@ -3504,7 +3546,12 @@ mod tests {
                 // 读取目标是文件名，悬停 / 点击用完整路径
                 if let WorkLogEntry::Tool { label, .. } = &entries[3] {
                     assert_eq!(label.target, "design.md");
-                    assert!(label.file_path.as_deref().is_some_and(|p| p.ends_with("design.md")));
+                    assert!(
+                        label
+                            .file_path
+                            .as_deref()
+                            .is_some_and(|p| p.ends_with("design.md"))
+                    );
                 } else {
                     panic!("expected read tool");
                 }
@@ -3521,7 +3568,12 @@ mod tests {
             } else {
                 ToolCategory::Shell
             },
-            name: if id.starts_with("task") { "Task" } else { "Bash" }.into(),
+            name: if id.starts_with("task") {
+                "Task"
+            } else {
+                "Bash"
+            }
+            .into(),
             summary: format!("run {id}"),
             input_json: String::new(),
             output_text: String::new(),
@@ -3603,7 +3655,11 @@ mod tests {
             .enumerate()
             .filter_map(|(i, r)| matches!(r, TimelineRow::SubagentSummary { .. }).then_some(i))
             .collect();
-        assert_eq!(sub_rows.len(), 1, "子代理只出一行，不在最终回复下再出一张卡");
+        assert_eq!(
+            sub_rows.len(),
+            1,
+            "子代理只出一行，不在最终回复下再出一张卡"
+        );
         assert!(matches!(
             &rows[sub_rows[0]],
             TimelineRow::SubagentSummary { subagents, .. }
@@ -3613,7 +3669,10 @@ mod tests {
             .iter()
             .position(|r| matches!(r, TimelineRow::AssistantMessage { .. }))
             .unwrap();
-        assert!(sub_rows[0] < main_ix, "子代理行排在所属运行的位置，在最终回复之前");
+        assert!(
+            sub_rows[0] < main_ix,
+            "子代理行排在所属运行的位置，在最终回复之前"
+        );
         // 最新一条助手消息的操作行属于主线正文
         assert!(rows.iter().any(|r| matches!(
             r,
@@ -3729,19 +3788,31 @@ mod tests {
             ])
         );
         // 行内夹在文字里的图片不切
-        let st = b3_state(TurnStatus::Completed, vec![reply("a2", "行内 ![x](a.png) 不切", true)]);
+        let st = b3_state(
+            TurnStatus::Completed,
+            vec![reply("a2", "行内 ![x](a.png) 不切", true)],
+        );
         let rows = project_rows(&st, &HashSet::new(), 10_000);
         assert!(rows.iter().all(|r| !matches!(
             r,
-            TimelineRow::AssistantMessage { segments: Some(_), .. }
+            TimelineRow::AssistantMessage {
+                segments: Some(_),
+                ..
+            }
         )));
 
         // 流式中：图片那一行还在写（没换行）不切
-        let st = b3_state(TurnStatus::InProgress, vec![reply("a1", "![shot](a.png)", false)]);
+        let st = b3_state(
+            TurnStatus::InProgress,
+            vec![reply("a1", "![shot](a.png)", false)],
+        );
         let rows = project_rows(&st, &HashSet::new(), 10_000);
         assert!(rows.iter().all(|r| !matches!(
             r,
-            TimelineRow::AssistantMessage { segments: Some(_), .. }
+            TimelineRow::AssistantMessage {
+                segments: Some(_),
+                ..
+            }
         )));
         // 流式中：那一行写完了就拎出来，后面正在写的半行是最后一段文字（不加路径链接）
         let mut st = b3_state(
@@ -3753,7 +3824,9 @@ mod tests {
         let segs = rows
             .iter()
             .find_map(|r| match r {
-                TimelineRow::AssistantMessage { segments: Some(s), .. } => Some(s.clone()),
+                TimelineRow::AssistantMessage {
+                    segments: Some(s), ..
+                } => Some(s.clone()),
                 _ => None,
             })
             .expect("流式中已收尾的图片行切开");
@@ -3790,13 +3863,18 @@ mod tests {
         let forks: Vec<(String, Option<u64>)> = rows
             .iter()
             .filter_map(|r| match r {
-                TimelineRow::AssistantMessage { key, fork_seq, .. } => Some((key.clone(), *fork_seq)),
+                TimelineRow::AssistantMessage { key, fork_seq, .. } => {
+                    Some((key.clone(), *fork_seq))
+                }
                 _ => None,
             })
             .collect();
         assert_eq!(
             forks,
-            vec![("md-1-a1".to_string(), Some(1)), ("md-2-a2".to_string(), None)]
+            vec![
+                ("md-1-a1".to_string(), Some(1)),
+                ("md-2-a2".to_string(), None)
+            ]
         );
         let divider = rows
             .iter()
@@ -3893,23 +3971,31 @@ mod tests {
     fn b3_awaiting_input_row_and_continue_on_interrupted_turn() {
         let mut st = b3_state(TurnStatus::InProgress, vec![]);
         st.status = AgentRunStatus::Working;
-        st.pending_interactions.push(PendingInteraction::UserQuestion {
-            request_id: "q1".into(),
-            tool_use_id: None,
-            questions: vec![InteractiveQuestion {
-                question: "Which DB?".into(),
-                ..Default::default()
-            }],
-        });
+        st.pending_interactions
+            .push(PendingInteraction::UserQuestion {
+                request_id: "q1".into(),
+                tool_use_id: None,
+                questions: vec![InteractiveQuestion {
+                    question: "Which DB?".into(),
+                    ..Default::default()
+                }],
+            });
         let rows = project_rows(&st, &HashSet::new(), 5000);
         assert!(rows.iter().any(|r| matches!(
             r,
             TimelineRow::AwaitingInput { key, questions, .. }
                 if key == "awaiting-q1" && questions[0].question == "Which DB?"
         )));
-        assert!(!rows.iter().any(|r| matches!(r, TimelineRow::ActivityLine { .. })));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::ActivityLine { .. }))
+        );
 
-        let mut st = b3_state(TurnStatus::Interrupted, vec![tool("a", ToolStatus::Interrupted, None)]);
+        let mut st = b3_state(
+            TurnStatus::Interrupted,
+            vec![tool("a", ToolStatus::Interrupted, None)],
+        );
         st.status = AgentRunStatus::Idle;
         let rows = project_rows(&st, &HashSet::new(), 10_000);
         assert!(rows.iter().any(|r| matches!(
@@ -3949,8 +4035,10 @@ mod tests {
             cost_usd: None,
             cli_anchor: None,
         });
-        let has_activity =
-            |rows: &[TimelineRow]| rows.iter().any(|r| matches!(r, TimelineRow::ActivityLine { .. }));
+        let has_activity = |rows: &[TimelineRow]| {
+            rows.iter()
+                .any(|r| matches!(r, TimelineRow::ActivityLine { .. }))
+        };
 
         // 1. 刚开跑、还没任何过程：活动行是唯一的「正在跑」提示
         assert!(has_activity(&project_rows(&st, &HashSet::new(), 19_000)));
@@ -3972,11 +4060,17 @@ mod tests {
             meta: Default::default(),
         });
         let rows = project_rows(&st, &HashSet::new(), 19_000);
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::WorkLog {
+                is_active: true,
+                ..
+            }
+        )));
         assert!(
-            rows.iter()
-                .any(|r| matches!(r, TimelineRow::WorkLog { is_active: true, .. }))
+            !has_activity(&rows),
+            "进行中的工具摘要下不应再有运行中活动行"
         );
-        assert!(!has_activity(&rows), "进行中的工具摘要下不应再有运行中活动行");
 
         // 3. 停止中说的是别的事：即便末尾是工具摘要也照常显示
         st.status = AgentRunStatus::Stopping;
@@ -4022,8 +4116,13 @@ mod tests {
         ];
         let rows = project_rows(&st, &HashSet::new(), 19_000);
         assert!(
-            rows.iter()
-                .any(|r| matches!(r, TimelineRow::WorkLog { is_active: true, .. })),
+            rows.iter().any(|r| matches!(
+                r,
+                TimelineRow::WorkLog {
+                    is_active: true,
+                    ..
+                }
+            )),
             "工具还在跑，摘要应保持进行中"
         );
     }
@@ -4068,7 +4167,11 @@ mod tests {
         ));
         assert!(matches!(
             &rows[2],
-            TimelineRow::ActivityLine { compacting: false, tooltip: None, .. }
+            TimelineRow::ActivityLine {
+                compacting: false,
+                tooltip: None,
+                ..
+            }
         ));
     }
 
@@ -4116,7 +4219,11 @@ mod tests {
                     actions,
                     finished,
                     ..
-                } => Some((key.as_str(), actions.as_ref().map(|a| a.is_latest), *finished)),
+                } => Some((
+                    key.as_str(),
+                    actions.as_ref().map(|a| a.is_latest),
+                    *finished,
+                )),
                 _ => None,
             })
             .collect();
@@ -4149,7 +4256,11 @@ mod tests {
         let md = "See [docs][1].\n\n- one\n\n- two\n\n```rust\nfn main() {}\n```\n\n[1]: https://example.com\n";
         for finished in [false, true] {
             let mut st = b3_state(
-                if finished { TurnStatus::Completed } else { TurnStatus::InProgress },
+                if finished {
+                    TurnStatus::Completed
+                } else {
+                    TurnStatus::InProgress
+                },
                 vec![
                     b2_user("u1", "q"),
                     TimelineItem::AssistantText {
@@ -4160,7 +4271,11 @@ mod tests {
                     },
                 ],
             );
-            st.status = if finished { AgentRunStatus::Idle } else { AgentRunStatus::Working };
+            st.status = if finished {
+                AgentRunStatus::Idle
+            } else {
+                AgentRunStatus::Working
+            };
             let rows = project_rows(&st, &HashSet::new(), 12_000);
             let bodies: Vec<String> = rows
                 .iter()
@@ -4221,7 +4336,9 @@ mod tests {
         ));
         assert!(matches!(dividers[2], TimelineRow::ContextCleared { .. }));
         assert!(
-            !rows.iter().any(|r| matches!(r, TimelineRow::SystemNotice { .. })),
+            !rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::SystemNotice { .. })),
             "这三类不再出通知卡"
         );
     }
@@ -4291,7 +4408,9 @@ mod tests {
                 if *label == expected && t == "529 overloaded"
         ));
         assert!(
-            !rows.iter().any(|r| matches!(r, TimelineRow::SystemNotice { .. })),
+            !rows
+                .iter()
+                .any(|r| matches!(r, TimelineRow::SystemNotice { .. })),
             "回合进行中的限流由活动行说，不再出卡"
         );
 
@@ -4300,7 +4419,10 @@ mod tests {
         let rows = project_rows(&st, &HashSet::new(), 5_000);
         assert!(matches!(
             rows.last(),
-            Some(TimelineRow::ActivityLine { compacting: true, .. })
+            Some(TimelineRow::ActivityLine {
+                compacting: true,
+                ..
+            })
         ));
     }
 
@@ -4310,6 +4432,9 @@ mod tests {
         let glass = ChatTokens::resolve(true);
         assert!(glass.user_bubble_bg.a >= 0.80);
         assert!(glass.composer_bg.a >= 0.80);
-        assert!(dark.canvas_bg.a <= 0.10, "画布不能叠乘实心砖块遮住终端区底层");
+        assert!(
+            dark.canvas_bg.a <= 0.10,
+            "画布不能叠乘实心砖块遮住终端区底层"
+        );
     }
 }

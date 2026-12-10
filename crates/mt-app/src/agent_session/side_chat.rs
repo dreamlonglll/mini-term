@@ -73,7 +73,8 @@ impl AgentSessionView {
             }
         };
         self.fork_pending = Some(through);
-        self.composer_notices.clear_kind(ComposerNoticeKind::CommandError);
+        self.composer_notices
+            .clear_kind(ComposerNoticeKind::CommandError);
         cx.notify();
         let submitted = self.composer_input.read(cx).value().to_string();
         let agent = state.driver.label();

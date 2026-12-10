@@ -13,9 +13,7 @@ use std::path::Path;
 
 use ignore::WalkBuilder;
 use mt_ai::AgentKind;
-use mt_ai::skills::{
-    DiscoveredSkill, discover_skills_with_home, skill_prefix_for_agent,
-};
+use mt_ai::skills::{DiscoveredSkill, discover_skills_with_home, skill_prefix_for_agent};
 use mt_relay_protocol::{AssistFailReason, MobileProjectFile, MobileSkillItem, TerminalKey};
 
 /// 单次 `@` 扫描最多检查的文件数（防巨型仓库或未忽略的构建产物目录拖慢响应）。

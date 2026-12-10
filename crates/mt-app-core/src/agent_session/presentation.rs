@@ -301,7 +301,22 @@ fn clean_path_candidate(raw: &str) -> Option<String> {
     let s = raw.trim_matches(|c: char| {
         matches!(
             c,
-            '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '。' | '，' | '、' | '：'
+            '`' | '"'
+                | '\''
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '。'
+                | '，'
+                | '、'
+                | '：'
         )
     });
     if s.is_empty()
@@ -478,8 +493,9 @@ fn linkify_single_line(line: &str, verified_abs: &HashMap<String, String>) -> St
             && let Some(abs) = verified_abs.get(&cand)
         {
             // `a.rs:12:3` 的行列号带进链接，打开时跳到那一行（R3#36）
-            let (_, line, column) =
-                super::message_links::split_line_col_suffix(core.trim_matches('`').trim_end_matches('.'));
+            let (_, line, column) = super::message_links::split_line_col_suffix(
+                core.trim_matches('`').trim_end_matches('.'),
+            );
             let href = super::message_links::encode_mt_file_link_at(abs, line, column);
             out.push_str(leading);
             out.push('[');
@@ -500,7 +516,21 @@ fn split_token_wrappers(token: &str) -> (&str, &str, &str) {
     let is_wrap = |c: char| {
         matches!(
             c,
-            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '。' | '，' | '、' | '：'
+            '"' | '\''
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '。'
+                | '，'
+                | '、'
+                | '：'
         )
     };
     let mut start = 0;
@@ -592,9 +622,15 @@ mod tests {
     #[test]
     fn user_message_collapse_thresholds_match_orca() {
         assert!(!should_collapse_user_message("short"));
-        let eight_lines = (0..8).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let eight_lines = (0..8)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!should_collapse_user_message(&eight_lines));
-        let nine_lines = (0..9).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let nine_lines = (0..9)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(should_collapse_user_message(&nine_lines));
 
         let exact_600: String = "a".repeat(600);
@@ -759,14 +795,26 @@ mod tests {
         .collect();
         let link = |p: &str| encode_mt_file_link(&verified[p]);
         let cases: &[(&str, &str, String)] = &[
-            ("例如，lib.rs", "lib.rs", format!("例如，[lib.rs]({})", link("lib.rs"))),
-            ("a.rs，并把", "a.rs", format!("[a.rs]({})，并把", link("a.rs"))),
+            (
+                "例如，lib.rs",
+                "lib.rs",
+                format!("例如，[lib.rs]({})", link("lib.rs")),
+            ),
+            (
+                "a.rs，并把",
+                "a.rs",
+                format!("[a.rs]({})，并把", link("a.rs")),
+            ),
             (
                 "改了crates/x.rs里的",
                 "crates/x.rs",
                 format!("改了[crates/x.rs]({})里的", link("crates/x.rs")),
             ),
-            ("（见 a.rs）", "a.rs", format!("（见 [a.rs]({})）", link("a.rs"))),
+            (
+                "（见 a.rs）",
+                "a.rs",
+                format!("（见 [a.rs]({})）", link("a.rs")),
+            ),
             ("`a.rs`。", "a.rs", format!("[`a.rs`]({})。", link("a.rs"))),
             // 代码记号里的路径整段算一个候选，里面的汉字不断开
             (
@@ -777,7 +825,10 @@ mod tests {
         ];
         for (md, cand, linked) in cases {
             let cands = extract_candidate_file_paths(md);
-            assert!(cands.contains(&cand.to_string()), "{md}：候选 {cands:?} 里应有 {cand}");
+            assert!(
+                cands.contains(&cand.to_string()),
+                "{md}：候选 {cands:?} 里应有 {cand}"
+            );
             assert_eq!(&linkify_verified_file_paths(md, &verified), linked, "{md}");
         }
         // 带空白的行内代码里不改链接语法（否则原样显示成 `[a.rs](mt-file://…)`）

@@ -462,7 +462,13 @@ mod tests {
             panic!("应还原成叶子");
         };
         assert_eq!(active_pane_id, &back.panes()[1].id);
-        assert_eq!(back.panes()[1].agent_session_id.as_ref().map(|s| s.0.as_str()), Some("gui-a"));
+        assert_eq!(
+            back.panes()[1]
+                .agent_session_id
+                .as_ref()
+                .map(|s| s.0.as_str()),
+            Some("gui-a")
+        );
 
         // 第一个激活：不写键
         let first = tree.panes()[0].id.clone();
@@ -484,7 +490,11 @@ mod tests {
         };
         assert_eq!(back.panes().len(), 2, "终端那格没能还原");
         assert_eq!(
-            back.panes().iter().find(|p| &p.id == active_pane_id).and_then(|p| p.agent_session_id.as_ref()).map(|s| s.0.as_str()),
+            back.panes()
+                .iter()
+                .find(|p| &p.id == active_pane_id)
+                .and_then(|p| p.agent_session_id.as_ref())
+                .map(|s| s.0.as_str()),
             Some("gui-a")
         );
     }
@@ -520,7 +530,10 @@ mod tests {
         assert!(restored.is_agent());
         assert_eq!(restored.agent_session_id.as_ref(), Some(&sid));
         assert_eq!(restored.id, sid.tracker_id());
-        assert_eq!(restored.shell_name, "修复分屏布局", "不应被回落为默认 PowerShell");
+        assert_eq!(
+            restored.shell_name, "修复分屏布局",
+            "不应被回落为默认 PowerShell"
+        );
         assert_eq!(restored.cwd.as_deref(), Some("D:/proj"));
         assert!(!restored.resume_pending, "GUI 会话不走终端 PTY 自动续接");
         assert!(restored.pty_id.is_none());

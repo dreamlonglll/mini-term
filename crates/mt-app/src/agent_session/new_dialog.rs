@@ -137,15 +137,15 @@ impl Render for NewAgentSessionForm {
                                     .iter()
                                     .chain(std::iter::once(&PermissionMode::Plan))
                                     .map(|&mode| {
-                                choice_pill(
-                                    SharedString::from(format!("pm-{mode:?}")),
-                                    permission_mode_label(mode),
-                                    self.mode == mode,
-                                    cx.listener(move |this, _, _window, cx| {
-                                        this.mode = mode;
-                                        cx.notify();
-                                    }),
-                                )
+                                        choice_pill(
+                                            SharedString::from(format!("pm-{mode:?}")),
+                                            permission_mode_label(mode),
+                                            self.mode == mode,
+                                            cx.listener(move |this, _, _window, cx| {
+                                                this.mode = mode;
+                                                cx.notify();
+                                            }),
+                                        )
                                     }),
                             ),
                     ),
@@ -255,11 +255,15 @@ fn driver_pill(
         })
         .cursor_pointer()
         .hover(|s| s.border_color(ui::accent()))
-        .child(BrandIcon::new(Some(vendor)).size(px(14.0)).color(if selected {
-            ui::accent()
-        } else {
-            ui::text_primary()
-        }))
+        .child(
+            BrandIcon::new(Some(vendor))
+                .size(px(14.0))
+                .color(if selected {
+                    ui::accent()
+                } else {
+                    ui::text_primary()
+                }),
+        )
         .child(label)
         .on_click(on_click)
 }
@@ -294,11 +298,7 @@ fn choice_pill(
 }
 
 /// 打开「新建 GUI AI 会话」弹窗；对不支持的 SSH 远程项目弹提示不打开。
-pub fn open_new_session_dialog(
-    project_id: Option<String>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+pub fn open_new_session_dialog(project_id: Option<String>, window: &mut Window, cx: &mut App) {
     open_new_session_dialog_at(project_id, None, false, window, cx);
 }
 
@@ -335,10 +335,7 @@ pub fn open_new_session_dialog_at(
     let project_name = project.name.clone();
     let project_path = PathBuf::from(&project.path);
 
-    let default_branch = format!(
-        "agent/{}",
-        chrono::Local::now().format("%m%d-%H%M")
-    );
+    let default_branch = format!("agent/{}", chrono::Local::now().format("%m%d-%H%M"));
     let branch_input = cx.new(|cx| {
         let mut st = InputState::new(window, cx);
         st.set_value(default_branch, window, cx);
@@ -364,130 +361,119 @@ pub fn open_new_session_dialog_at(
     });
 
     let form_ok = form.clone();
-    open_guarded(
-        DIALOG_KIND,
-        window,
-        cx,
-        move |dialog, _window, _cx| {
-            let form_render = form.clone();
-            let form_confirm = form_ok.clone();
-            let anchor_ok = anchor_pane_id.clone();
-            dialog
-                .w(px(DIALOG_W + 40.0))
-                .title(dialog_title(DIALOG_KIND, t("agentSession", "newSessionTitle")))
-                .child(form_render)
-                .footer(confirm_footer(
-                    t("agentSession", "createButton"),
-                    Some(t("prompt", "cancel")),
-                ))
-                .on_ok(move |_, window, cx| {
-                    let (pid, pname, ppath, driver, mode, use_wt, branch_raw, busy, first) = {
-                        let f = form_confirm.read(cx);
-                        let first = f.prompt_input.read(cx).value().trim().to_string();
-                        (
-                            f.project_id.clone(),
-                            f.project_name.clone(),
-                            f.project_path.clone(),
-                            f.driver,
-                            f.mode,
-                            f.use_worktree,
-                            f.branch_input.read(cx).value().trim().to_string(),
-                            f.busy,
-                            (!first.is_empty()).then_some(first),
-                        )
-                    };
-                    if busy {
-                        return false;
-                    }
+    open_guarded(DIALOG_KIND, window, cx, move |dialog, _window, _cx| {
+        let form_render = form.clone();
+        let form_confirm = form_ok.clone();
+        let anchor_ok = anchor_pane_id.clone();
+        dialog
+            .w(px(DIALOG_W + 40.0))
+            .title(dialog_title(
+                DIALOG_KIND,
+                t("agentSession", "newSessionTitle"),
+            ))
+            .child(form_render)
+            .footer(confirm_footer(
+                t("agentSession", "createButton"),
+                Some(t("prompt", "cancel")),
+            ))
+            .on_ok(move |_, window, cx| {
+                let (pid, pname, ppath, driver, mode, use_wt, branch_raw, busy, first) = {
+                    let f = form_confirm.read(cx);
+                    let first = f.prompt_input.read(cx).value().trim().to_string();
+                    (
+                        f.project_id.clone(),
+                        f.project_name.clone(),
+                        f.project_path.clone(),
+                        f.driver,
+                        f.mode,
+                        f.use_worktree,
+                        f.branch_input.read(cx).value().trim().to_string(),
+                        f.busy,
+                        (!first.is_empty()).then_some(first),
+                    )
+                };
+                if busy {
+                    return false;
+                }
 
-                    if !use_wt {
-                        launch_gui_session(
-                            pid,
-                            driver,
-                            ppath,
-                            None,
-                            mode,
-                            first,
-                            anchor_ok.clone(),
-                            new_panel,
-                            window,
-                            cx,
-                        );
-                        return true;
-                    }
+                if !use_wt {
+                    launch_gui_session(
+                        pid,
+                        driver,
+                        ppath,
+                        None,
+                        mode,
+                        first,
+                        anchor_ok.clone(),
+                        new_panel,
+                        window,
+                        cx,
+                    );
+                    return true;
+                }
 
-                    if branch_raw.is_empty() {
-                        form_confirm.update(cx, |f, cx| {
-                            f.error = Some(t("agentSession", "branchRequired").to_string());
-                            cx.notify();
-                        });
-                        return false;
-                    }
-
+                if branch_raw.is_empty() {
                     form_confirm.update(cx, |f, cx| {
-                        f.busy = true;
-                        f.error = None;
+                        f.error = Some(t("agentSession", "branchRequired").to_string());
                         cx.notify();
                     });
+                    return false;
+                }
 
-                    let dir_slug = sanitize_branch_for_dir(&branch_raw);
-                    let parent = ppath.parent().unwrap_or(&ppath);
-                    let base_name = ppath
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("repo");
-                    let wt_path = parent.join(format!("{base_name}-{dir_slug}"));
-                    let wt_path_str = wt_path.to_string_lossy().into_owned();
-                    let branch_for_bg = branch_raw.clone();
+                form_confirm.update(cx, |f, cx| {
+                    f.busy = true;
+                    f.error = None;
+                    cx.notify();
+                });
 
-                    let bg = cx.background_executor().spawn(async move {
-                        mt_project::git::add_worktree(
-                            &ppath,
-                            &wt_path_str,
-                            &branch_for_bg,
-                            true,
-                            None,
-                        )
-                    });
-                    let anchor_bg = anchor_ok.clone();
-                    window
-                        .spawn(cx, async move |cx| {
-                            let res = bg.await;
-                            let _ = cx.update(|window, cx| match res {
-                                Ok(_) => {
-                                    launch_gui_session(
-                                        pid,
-                                        driver,
-                                        wt_path,
-                                        Some(branch_raw),
-                                        mode,
-                                        first,
-                                        anchor_bg,
-                                        new_panel,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                                Err(err) => {
-                                    toast::push_message(
-                                        ToastKind::Error,
-                                        pid,
-                                        pname,
-                                        tr!(
-                                            "agentSession",
-                                            "worktreeCreateFailed",
-                                            err = format!("{err:#}")
-                                        ),
-                                        cx,
-                                    );
-                                }
-                            });
-                        })
-                        .detach();
-                    true
-                })
-        },
-    );
+                let dir_slug = sanitize_branch_for_dir(&branch_raw);
+                let parent = ppath.parent().unwrap_or(&ppath);
+                let base_name = ppath.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+                let wt_path = parent.join(format!("{base_name}-{dir_slug}"));
+                let wt_path_str = wt_path.to_string_lossy().into_owned();
+                let branch_for_bg = branch_raw.clone();
+
+                let bg = cx.background_executor().spawn(async move {
+                    mt_project::git::add_worktree(&ppath, &wt_path_str, &branch_for_bg, true, None)
+                });
+                let anchor_bg = anchor_ok.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let res = bg.await;
+                        let _ = cx.update(|window, cx| match res {
+                            Ok(_) => {
+                                launch_gui_session(
+                                    pid,
+                                    driver,
+                                    wt_path,
+                                    Some(branch_raw),
+                                    mode,
+                                    first,
+                                    anchor_bg,
+                                    new_panel,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                toast::push_message(
+                                    ToastKind::Error,
+                                    pid,
+                                    pname,
+                                    tr!(
+                                        "agentSession",
+                                        "worktreeCreateFailed",
+                                        err = format!("{err:#}")
+                                    ),
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
+                true
+            })
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

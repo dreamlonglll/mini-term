@@ -74,7 +74,10 @@ fn resolve_executable_in(
         }
         // 常见用户本地目录补充探测（部分环境启动 PATH 尚未刷新）
         if let Some(home) = dirs::home_dir() {
-            let local_bin = home.join(".local").join("bin").join(format!("{program}.exe"));
+            let local_bin = home
+                .join(".local")
+                .join("bin")
+                .join(format!("{program}.exe"));
             if local_bin.is_file() {
                 return ResolvedProgram::Direct(local_bin);
             }
@@ -191,9 +194,7 @@ fn attach_kill_on_close_job(pid: u32) -> Option<WinJobGuard> {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
     };
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
     unsafe {
         let job = CreateJobObjectW(None, None).ok()?;
@@ -476,7 +477,11 @@ mod tests {
     fn resolve_executable_searches_the_given_path() {
         let dir = std::env::temp_dir().join(format!("mt-transport-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file_name = if cfg!(windows) { "mt-fake-cli.exe" } else { "mt-fake-cli" };
+        let file_name = if cfg!(windows) {
+            "mt-fake-cli.exe"
+        } else {
+            "mt-fake-cli"
+        };
         let bin = dir.join(file_name);
         std::fs::write(&bin, b"").unwrap();
 

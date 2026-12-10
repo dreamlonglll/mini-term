@@ -204,11 +204,12 @@ impl AppStore {
         let view =
             cx.new(|cx| AgentSessionView::new(sid.clone(), store_entity, manager, window, cx));
         let sid_sub = id.clone();
-        let sub = cx.subscribe(&view, move |store, _view, event: &AgentViewEvent, cx| {
-            match event {
+        let sub = cx.subscribe(
+            &view,
+            move |store, _view, event: &AgentViewEvent, cx| match event {
                 AgentViewEvent::Focused => store.note_agent_focused(&sid_sub, cx),
-            }
-        });
+            },
+        );
         self.agent_subs.insert(id.clone(), sub);
         self.agent_views.insert(id.clone(), view.clone());
         Some(view)
@@ -340,7 +341,13 @@ impl AppStore {
             })
             .unwrap_or(false);
         if !inserted {
-            return self.open_agent_pane(project_id, id, Some(anchor_pane_id.to_string()), window, cx);
+            return self.open_agent_pane(
+                project_id,
+                id,
+                Some(anchor_pane_id.to_string()),
+                window,
+                cx,
+            );
         }
         self.ensure_agent_view(&id, window, cx);
         self.after_layout_change(project_id, cx);
@@ -502,13 +509,14 @@ impl AppStore {
                 state.panels.push(panel);
             } else if let Some(layout) = state.active_layout_mut() {
                 let leaf_id = layout.first_leaf_id();
-                let prev_active = leaf_id
-                    .as_deref()
-                    .and_then(|id| layout.node(id))
-                    .and_then(|node| match node {
-                        SplitNode::Leaf { active_pane_id, .. } => Some(active_pane_id.clone()),
-                        SplitNode::Split { .. } => None,
-                    });
+                let prev_active =
+                    leaf_id
+                        .as_deref()
+                        .and_then(|id| layout.node(id))
+                        .and_then(|node| match node {
+                            SplitNode::Leaf { active_pane_id, .. } => Some(active_pane_id.clone()),
+                            SplitNode::Split { .. } => None,
+                        });
                 layout.append_pane(None, pane);
                 if let (Some(leaf_id), Some(prev)) = (leaf_id, prev_active)
                     && let Some(SplitNode::Leaf { active_pane_id, .. }) = layout.node_mut(&leaf_id)

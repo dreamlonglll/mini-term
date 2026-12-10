@@ -2641,7 +2641,10 @@ mod tests {
             hits(&keymap, "tab", &contexts(&["Root", WORKSPACE, "Input"])).first(),
             Some(&InputIndentStub.name())
         );
-        assert_eq!(hits(&keymap, "tab", &contexts(&["Root", WORKSPACE])).len(), 1);
+        assert_eq!(
+            hits(&keymap, "tab", &contexts(&["Root", WORKSPACE])).len(),
+            1
+        );
     }
 
     // 组件库 Input 自带 enter / shift-enter → `Enter { shift }`（多行框插换行）的替身

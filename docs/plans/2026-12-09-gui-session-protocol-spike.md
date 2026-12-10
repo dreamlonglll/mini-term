@@ -1,8 +1,8 @@
 # GUI Session 协议层本机 Spike 实测报告（Codex `app-server` & Claude `stream-json`）
 
-> **实测日期**：2026-12-09  
-> **实测平台**：Windows 10/11 x86_64 (`10.0.26300`)  
-> **关联调研**：[2026-12-09-gui-session-interface-research.md](./2026-12-09-gui-session-interface-research.md)  
+> **实测日期**：2026-12-09
+> **实测平台**：Windows 10/11 x86_64 (`10.0.26300`)
+> **关联调研**：[2026-12-09-gui-session-interface-research.md](./2026-12-09-gui-session-interface-research.md)
 > **目标**：在进入「方案 A（`WorkbenchArea` 页签挂载）」详细设计前，对本机已安装的 Codex CLI 与 Claude Code CLI 做真实双向 stdio 协议实测，验证握手、流式增量、权限审批、`AskUserQuestion`、模式切换、中断、退出与 Windows 环境坑点，并拍板 Claude Code 接入路线。
 
 ---
@@ -89,7 +89,7 @@ claude --print \
   --permission-prompt-tool stdio
 ```
 
-> 可按需追加：`--forward-subagent-text`（转发子代理正文与思考并带 `parent_tool_use_id`）、`--prompt-suggestions`（每回合后给建议追问）、`--effort <low|medium|high|xhigh|max>`、`--resume <session_id>`、`--fork-session`、`--no-session-persistence`（仅单测用）。  
+> 可按需追加：`--forward-subagent-text`（转发子代理正文与思考并带 `parent_tool_use_id`）、`--prompt-suggestions`（每回合后给建议追问）、`--effort <low|medium|high|xhigh|max>`、`--resume <session_id>`、`--fork-session`、`--no-session-persistence`（仅单测用）。
 > **切勿加 `--bare`**：`--help` 明示 `--bare` 会跳过 OAuth 与 Keychain 读取，破坏用户 Claude Max/Pro 订阅复用。
 
 ### 4.2 实测全链路数据（2 轮对照实测：无 `--permission-prompt-tool` vs 带 `--permission-prompt-tool stdio`）

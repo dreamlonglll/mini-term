@@ -105,8 +105,7 @@ impl AppStore {
     }
 
     pub fn set_chat_enter_to_queue(&mut self, enter_to_queue: bool, cx: &mut Context<Self>) {
-        if self.chat_enter_to_queue() == enter_to_queue
-            && self.config.chat_enter_to_queue.is_some()
+        if self.chat_enter_to_queue() == enter_to_queue && self.config.chat_enter_to_queue.is_some()
         {
             return;
         }

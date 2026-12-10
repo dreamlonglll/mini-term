@@ -13,10 +13,10 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, HighlightStyle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, HighlightStyle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, Task, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
@@ -24,8 +24,7 @@ use mt_app_core::agent_session::{
     RAIL_LIST_CLOSE_MS, RAIL_LIST_OPEN_MS, RAIL_LIST_PAD_PX, RAIL_LIST_ROW_PX, RAIL_PANEL_RIGHT_PX,
     RAIL_PANEL_WIDTH_PX, RAIL_PREVIEW_CLOSE_MS, RAIL_PREVIEW_GAP_PX, RAIL_PREVIEW_WIDTH_PX,
     RAIL_RIGHT_PX, RAIL_TICK_PITCH_PX, RAIL_WIDTH_PX, RailLandingHold, RailOutlineEntry,
-    active_rail_item,
-    assistant_reply_prose, filter_rail_items, rail_key_step, rail_list_highlight,
+    active_rail_item, assistant_reply_prose, filter_rail_items, rail_key_step, rail_list_highlight,
     rail_panel_height_px, rail_preview_top_px, rail_row_display, rail_tick_capacity, rail_top_px,
     select_rail_ticks,
 };
@@ -174,8 +173,10 @@ impl AgentSessionView {
     /// 订阅筛选框：改字回到默认高亮；点进去把悬停打开的列表升成对话框；失焦关掉对话框。
     pub(super) fn subscribe_rail_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let filter = self.rail.filter.clone();
-        let sub = cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, window, cx| {
-            match event {
+        let sub = cx.subscribe_in(
+            &filter,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.rail.list_chosen = None;
                     cx.notify();
@@ -197,8 +198,8 @@ impl AgentSessionView {
                     }
                 }
                 InputEvent::PressEnter { .. } => {}
-            }
-        });
+            },
+        );
         self._subs.push(sub);
     }
 
@@ -224,7 +225,10 @@ impl AgentSessionView {
                     turn_seq: *turn_seq,
                     text: mt_app_core::agent_session::rail_message_preview(text),
                     has_images: attachments.iter().any(|a| {
-                        matches!(a, mt_app_core::agent_session::MessageAttachment::LocalImage { .. })
+                        matches!(
+                            a,
+                            mt_app_core::agent_session::MessageAttachment::LocalImage { .. }
+                        )
                     }),
                     timestamp_ms: *timestamp_ms,
                     outline_reply: None,
@@ -362,9 +366,9 @@ impl AgentSessionView {
         self.rail.preview = None;
         self.rail.preview_close = None;
         self.note_reader_acted();
-        let row_ix = self.cached_rows.iter().position(|r| {
-            matches!(r, TimelineRow::UserBubble { message_id: m, .. } if m == message_id)
-        });
+        let row_ix = self.cached_rows.iter().position(
+            |r| matches!(r, TimelineRow::UserBubble { message_id: m, .. } if m == message_id),
+        );
         if let Some(ix) = row_ix {
             self.rail.pending_jump = None;
             self.rail.clicked = Some(RailClicked {
@@ -394,9 +398,10 @@ impl AgentSessionView {
         let Some(id) = self.rail.pending_jump.clone() else {
             return;
         };
-        let loaded = self.cached_rows.iter().any(|r| {
-            matches!(r, TimelineRow::UserBubble { message_id: m, .. } if *m == id)
-        });
+        let loaded = self
+            .cached_rows
+            .iter()
+            .any(|r| matches!(r, TimelineRow::UserBubble { message_id: m, .. } if *m == id));
         if loaded {
             self.rail_select(&id, cx);
         } else if has_older_turns && self.older_load_error.is_none() {
@@ -478,7 +483,13 @@ impl AgentSessionView {
         }
     }
 
-    fn on_rail_tick_hover(&mut self, id: &str, hovered: bool, list_mode: bool, cx: &mut Context<Self>) {
+    fn on_rail_tick_hover(
+        &mut self,
+        id: &str,
+        hovered: bool,
+        list_mode: bool,
+        cx: &mut Context<Self>,
+    ) {
         if hovered {
             self.rail.hovered_tick = Some(id.to_string());
             if !list_mode {
@@ -513,7 +524,11 @@ impl AgentSessionView {
                 this.rail.preview_close = None;
                 if this.rail.hovered_tick.is_none() && !this.rail.preview_hovered {
                     // 键盘焦点项的预览留着（焦点离开时一并收掉）
-                    let keep = this.rail.focus_id.clone().filter(|_| this.rail.hovered_tick.is_none());
+                    let keep = this
+                        .rail
+                        .focus_id
+                        .clone()
+                        .filter(|_| this.rail.hovered_tick.is_none());
                     if this.rail.preview != keep {
                         this.rail.preview = keep;
                         cx.notify();
@@ -524,7 +539,12 @@ impl AgentSessionView {
     }
 
     /// 打开列表（键盘：对话框，焦点进筛选框）。
-    fn open_rail_list_from_keyboard(&mut self, opener: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_rail_list_from_keyboard(
+        &mut self,
+        opener: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.rail.list_open_task = None;
         self.rail.list_close_task = None;
         self.rail.list = Some(RailListMode::Focus);
@@ -551,7 +571,12 @@ impl AgentSessionView {
     }
 
     /// 列表里选中一条：关列表，焦点从刻度打开的就还给刻度，再跳过去。
-    fn pick_rail_list_item(&mut self, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_rail_list_item(
+        &mut self,
+        message_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let was_focus = self.rail.list == Some(RailListMode::Focus);
         let opener = self.rail.list_opener.clone();
         self.close_rail_list(false, cx);
@@ -570,7 +595,8 @@ impl AgentSessionView {
         let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let hits = filter_rail_items(&label_refs, &query);
         let active = self.rail_last_active_index(&items);
-        let Some(current) = rail_list_highlight(&hits, self.rail.list_chosen, active, &query) else {
+        let Some(current) = rail_list_highlight(&hits, self.rail.list_chosen, active, &query)
+        else {
             return;
         };
         let next = (current as isize + delta).clamp(0, hits.len() as isize - 1) as usize;
@@ -596,7 +622,9 @@ impl AgentSessionView {
     /// 列表里的 Esc：有查询先清查询，否则关列表并把焦点还给刻度。
     fn rail_list_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.rail.filter.read(cx).value().is_empty() {
-            self.rail.filter.update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.rail
+                .filter
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
             self.rail.list_chosen = None;
             cx.notify();
             return;
@@ -609,7 +637,12 @@ impl AgentSessionView {
 
     /// rail 自己的按键（焦点在刻度栏上）：↑↓ / Home / End 在全部消息间移动并预览，Enter / 空格
     /// 跳转，Alt+↓ 打开列表，Esc 收掉预览。
-    fn handle_rail_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_rail_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ks = &event.keystroke;
         let m = ks.modifiers;
         let items = self.rail_items();
@@ -704,7 +737,8 @@ impl AgentSessionView {
         if list_mode && self.rail.preview.is_some() {
             self.rail.preview = None;
         }
-        let pos_of = |id: Option<&str>| id.and_then(|id| items.iter().position(|i| i.message_id == id));
+        let pos_of =
+            |id: Option<&str>| id.and_then(|id| items.iter().position(|i| i.message_id == id));
         let active = self.rail_active_index(&items, cx);
         self.rail.last_active = active.map(|ix| items[ix].message_id.clone());
         let focus_ix = pos_of(self.rail.focus_id.as_deref());
@@ -717,7 +751,10 @@ impl AgentSessionView {
             max_ticks,
         );
         let lit_ix = preview_ix.or(active);
-        let tab_ix = focus_ix.or(active).filter(|ix| ticks.contains(ix)).or(ticks.first().copied());
+        let tab_ix = focus_ix
+            .or(active)
+            .filter(|ix| ticks.contains(ix))
+            .or(ticks.first().copied());
 
         // 展开：悬停、键盘焦点、预览或列表打开（150ms 过渡）
         let expanded_target = self.rail.hovered
@@ -743,7 +780,10 @@ impl AgentSessionView {
                 let lit = Some(ix) == lit_ix;
                 let pending = Some(ix) == pending_ix;
                 let (width, alpha) = if lit {
-                    (lerp(10.0, 20.0), if pending { 0.5 } else { lerp(0.30, 1.0) })
+                    (
+                        lerp(10.0, 20.0),
+                        if pending { 0.5 } else { lerp(0.30, 1.0) },
+                    )
                 } else {
                     (lerp(8.0, 12.0), if pending { 0.5 } else { lerp(0.18, 0.5) })
                 };
@@ -817,7 +857,13 @@ impl AgentSessionView {
                 let item = &items[ix];
                 let reply = self.rail_reply_preview(item);
                 let line = 12.0 * 1.375;
-                let est_h = 32.0 + 2.0 * line + if reply.is_empty() { 0.0 } else { 4.0 + 3.0 * line };
+                let est_h = 32.0
+                    + 2.0 * line
+                    + if reply.is_empty() {
+                        0.0
+                    } else {
+                        4.0 + 3.0 * line
+                    };
                 let top = rail_preview_top_px(list_h, ticks.len(), pos, est_h);
                 div()
                     .id("agent-rail-preview")
@@ -847,7 +893,12 @@ impl AgentSessionView {
                             .child(item.label()),
                     )
                     .when(!reply.is_empty(), |el| {
-                        el.child(div().text_color(tokens.text_muted).line_clamp(3).child(reply))
+                        el.child(
+                            div()
+                                .text_color(tokens.text_muted)
+                                .line_clamp(3)
+                                .child(reply),
+                        )
                     })
                     .into_any_element()
             });
@@ -934,7 +985,11 @@ impl AgentSessionView {
                     .rounded(px(6.0))
                     .text_size(px(12.0))
                     .cursor_pointer()
-                    .text_color(if current { tokens.text_strong } else { tokens.text_muted })
+                    .text_color(if current {
+                        tokens.text_strong
+                    } else {
+                        tokens.text_muted
+                    })
                     .when(selected, |el| el.bg(tokens.hover_bg))
                     .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
                     .when(current, |el| {
@@ -1035,13 +1090,13 @@ impl AgentSessionView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.rail.filter)
-                                .small()
-                                .prefix(icon(ICON_SEARCH, 12.0, tokens.text_muted)),
-                        ),
-                    )
+                    .child(div().flex_1().min_w_0().child(
+                        Input::new(&self.rail.filter).small().prefix(icon(
+                            ICON_SEARCH,
+                            12.0,
+                            tokens.text_muted,
+                        )),
+                    ))
                     .when_some(count_text, |el, count| {
                         el.child(
                             div()

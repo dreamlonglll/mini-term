@@ -139,15 +139,33 @@ mod tests {
     fn 内框能滚就自己滚_到边界放行给外层() {
         let max = px(200.0);
         // 往下滚（delta.y 为负）：从顶上滚进去
-        assert_eq!(inner_scroll_target(px(0.0), max, point(px(0.0), px(-40.0))), Some(px(-40.0)));
+        assert_eq!(
+            inner_scroll_target(px(0.0), max, point(px(0.0), px(-40.0))),
+            Some(px(-40.0))
+        );
         // 快到底：只滚剩下那一截
-        assert_eq!(inner_scroll_target(px(-180.0), max, point(px(0.0), px(-40.0))), Some(px(-200.0)));
+        assert_eq!(
+            inner_scroll_target(px(-180.0), max, point(px(0.0), px(-40.0))),
+            Some(px(-200.0))
+        );
         // 已经到底再往下：交给外层时间线
-        assert_eq!(inner_scroll_target(px(-200.0), max, point(px(0.0), px(-40.0))), None);
+        assert_eq!(
+            inner_scroll_target(px(-200.0), max, point(px(0.0), px(-40.0))),
+            None
+        );
         // 在顶上往上：交给外层
-        assert_eq!(inner_scroll_target(px(0.0), max, point(px(0.0), px(40.0))), None);
+        assert_eq!(
+            inner_scroll_target(px(0.0), max, point(px(0.0), px(40.0))),
+            None
+        );
         // 内容放得下 / 横向为主的手势：不管
-        assert_eq!(inner_scroll_target(px(0.0), px(0.0), point(px(0.0), px(-40.0))), None);
-        assert_eq!(inner_scroll_target(px(0.0), max, point(px(-50.0), px(-10.0))), None);
+        assert_eq!(
+            inner_scroll_target(px(0.0), px(0.0), point(px(0.0), px(-40.0))),
+            None
+        );
+        assert_eq!(
+            inner_scroll_target(px(0.0), max, point(px(-50.0), px(-10.0))),
+            None
+        );
     }
 }

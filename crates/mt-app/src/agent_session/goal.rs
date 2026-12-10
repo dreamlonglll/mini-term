@@ -10,11 +10,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use mt_app_core::agent_session::{
-    AgentRunStatus, AgentThreadState, ComposerDraft, ComposerNoticeKind,
-    ComposerSubmission, GoalChange, GoalStatusChange, GoalStatusLabel, TurnStatus,
-    format_goal_elapsed, goal_change_from_argument, goal_check_display, goal_elapsed_seconds,
-    goal_host_changes, goal_mode_supported, goal_objective_from_draft, goal_offered_status_change,
-    goal_status_label, serialize_composer_submission,
+    AgentRunStatus, AgentThreadState, ComposerDraft, ComposerNoticeKind, ComposerSubmission,
+    GoalChange, GoalStatusChange, GoalStatusLabel, TurnStatus, format_goal_elapsed,
+    goal_change_from_argument, goal_check_display, goal_elapsed_seconds, goal_host_changes,
+    goal_mode_supported, goal_objective_from_draft, goal_offered_status_change, goal_status_label,
+    serialize_composer_submission,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -140,7 +140,8 @@ impl AgentSessionView {
                         } else {
                             this.aux.goal_mode = false;
                         }
-                        this.composer_notices.clear_kind(ComposerNoticeKind::CommandError);
+                        this.composer_notices
+                            .clear_kind(ComposerNoticeKind::CommandError);
                     }
                     Err(msg) => {
                         let msg = if msg.is_empty() {
@@ -185,7 +186,8 @@ impl AgentSessionView {
                 this.aux.goal_pending = false;
                 match outcome {
                     Ok(()) => {
-                        this.composer_notices.clear_kind(ComposerNoticeKind::CommandError);
+                        this.composer_notices
+                            .clear_kind(ComposerNoticeKind::CommandError);
                         this.refresh_rows_now(cx);
                     }
                     Err(msg) => {
@@ -227,7 +229,10 @@ impl AgentSessionView {
         let host = goal_host_changes(state.driver);
         let status_change = goal_offered_status_change(goal.status, host, false);
         // agent 自己的 `/goal` 改动是一条要开新回合的消息：回合在跑时先不让点（orca `sendUnavailable`）
-        let busy = matches!(state.status, AgentRunStatus::Working | AgentRunStatus::Stopping);
+        let busy = matches!(
+            state.status,
+            AgentRunStatus::Working | AgentRunStatus::Stopping
+        );
         let agent_command_unavailable = !host && busy;
         let pending = self.aux.goal_pending;
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -271,13 +276,19 @@ impl AgentSessionView {
         });
         let status_btn = status_change.map(|change| {
             let (id, tip, shape) = match change {
-                GoalStatusChange::Pause => ("agent-goal-pause", t("agentSession", "goalPause"), ICON_PAUSE),
-                GoalStatusChange::Resume => {
-                    ("agent-goal-resume", t("agentSession", "goalResume"), ICON_PLAY)
-                }
+                GoalStatusChange::Pause => (
+                    "agent-goal-pause",
+                    t("agentSession", "goalPause"),
+                    ICON_PAUSE,
+                ),
+                GoalStatusChange::Resume => (
+                    "agent-goal-resume",
+                    t("agentSession", "goalResume"),
+                    ICON_PLAY,
+                ),
             };
-            let disabled = pending
-                || (change == GoalStatusChange::Resume && agent_command_unavailable);
+            let disabled =
+                pending || (change == GoalStatusChange::Resume && agent_command_unavailable);
             action(id, tip, shape, disabled).when(!disabled, |el| {
                 el.on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
                     if ev.click_count() > 1 {
@@ -294,7 +305,11 @@ impl AgentSessionView {
             } else {
                 t("agentSession", "goalExpand")
             },
-            if expanded { ICON_CHEVRON_UP } else { ICON_CHEVRON_DOWN },
+            if expanded {
+                ICON_CHEVRON_UP
+            } else {
+                ICON_CHEVRON_DOWN
+            },
             false,
         )
         .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -343,7 +358,12 @@ impl AgentSessionView {
             .py(px(4.0))
             .pr(px(4.0))
             .pl(px(12.0))
-            .child(div().pt(px(4.0)).flex_none().child(icon(ICON_GOAL, 14.0, tokens.text_muted)))
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .flex_none()
+                    .child(icon(ICON_GOAL, 14.0, tokens.text_muted)),
+            )
             .child(objective)
             .children(checks.map(|c| div().flex_none().py(px(2.0)).whitespace_nowrap().child(c)))
             .child(

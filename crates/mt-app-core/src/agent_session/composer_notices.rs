@@ -245,7 +245,11 @@ mod tests {
         let mut n = ComposerNotices::default();
         let hidden = n.push(ComposerNoticeKind::HiddenCharacters, "h".into(), None);
         let err1 = n.push(ComposerNoticeKind::CommandError, "e1".into(), None);
-        let err2 = n.push(ComposerNoticeKind::CommandError, "e2".into(), Some("raw".into()));
+        let err2 = n.push(
+            ComposerNoticeKind::CommandError,
+            "e2".into(),
+            Some("raw".into()),
+        );
         let order: Vec<&str> = n.ordered().iter().map(|x| x.text.as_str()).collect();
         assert_eq!(order, ["e2", "h"], "同类替换、错误在前");
         assert!(!n.dismiss(err1), "被替换掉的旧 id 关不掉");
@@ -262,7 +266,10 @@ mod tests {
         n.push(ComposerNoticeKind::CommandError, "e".into(), None);
         n.push(ComposerNoticeKind::Attachment, "a".into(), None);
         assert!(n.clear_kind(ComposerNoticeKind::CommandError));
-        assert!(!n.clear_kind(ComposerNoticeKind::CommandError), "再清一次没变化");
+        assert!(
+            !n.clear_kind(ComposerNoticeKind::CommandError),
+            "再清一次没变化"
+        );
         let left: Vec<&str> = n.ordered().iter().map(|x| x.text.as_str()).collect();
         assert_eq!(left, ["a"]);
     }
@@ -309,7 +316,11 @@ mod tests {
         assert_eq!(r.removed, 6);
         assert_eq!(
             r.kinds,
-            [HiddenCharKind::ZeroWidth, HiddenCharKind::Bidi, HiddenCharKind::Tag]
+            [
+                HiddenCharKind::ZeroWidth,
+                HiddenCharKind::Bidi,
+                HiddenCharKind::Tag
+            ]
         );
         // 干净文本原样
         let clean = strip_hidden_characters("普通 text\n第二行");

@@ -276,10 +276,14 @@ pub fn approval_record_tool(tool: &str) -> ApprovalRecordTool {
         "commandexecution" | "execcommand" | "exec_command" | "run_command" | "runcommand" => {
             ApprovalRecordTool::Command
         }
-        "filechange" | "applypatch" | "apply_patch" | "write_to_file" | "write_file"
-        | "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
-            ApprovalRecordTool::FileChanges
-        }
+        "filechange"
+        | "applypatch"
+        | "apply_patch"
+        | "write_to_file"
+        | "write_file"
+        | "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => ApprovalRecordTool::FileChanges,
         _ => ApprovalRecordTool::Named(name.to_string()),
     }
 }
@@ -564,7 +568,10 @@ mod tests {
     fn codex_approval_options_follow_available_decisions() {
         let decl = |ds: &[&str]| ds.iter().map(|d| d.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            approval_options_for(AgentDriverKind::CodexAppServer, &decl(&["accept", "decline"])),
+            approval_options_for(
+                AgentDriverKind::CodexAppServer,
+                &decl(&["accept", "decline"])
+            ),
             vec![ApprovalOption::Allow, ApprovalOption::Deny]
         );
         assert_eq!(
@@ -614,7 +621,10 @@ mod tests {
         let footer = approval_footer_options(&opts, false);
         let order: Vec<_> = footer.iter().map(|(o, _)| *o).collect();
         assert_eq!(order, vec![Stop, Deny, AllowForSession, Allow]);
-        assert!(footer.last().unwrap().1.primary, "默认项 Allow 在最右且实心");
+        assert!(
+            footer.last().unwrap().1.primary,
+            "默认项 Allow 在最右且实心"
+        );
         assert_eq!(
             footer[1].1,
             ApprovalOptionLook {
@@ -716,14 +726,26 @@ mod tests {
     /// 审批记录的工具名：Codex 条目类型 / agy 内部工具名换成卡片标题的说法，Claude 工具名原样。
     #[test]
     fn 审批记录工具名_内部名换成友好说法() {
-        assert_eq!(approval_record_tool("commandExecution"), ApprovalRecordTool::Command);
-        assert_eq!(approval_record_tool("run_command"), ApprovalRecordTool::Command);
-        assert_eq!(approval_record_tool("fileChange"), ApprovalRecordTool::FileChanges);
+        assert_eq!(
+            approval_record_tool("commandExecution"),
+            ApprovalRecordTool::Command
+        );
+        assert_eq!(
+            approval_record_tool("run_command"),
+            ApprovalRecordTool::Command
+        );
+        assert_eq!(
+            approval_record_tool("fileChange"),
+            ApprovalRecordTool::FileChanges
+        );
         assert_eq!(
             approval_record_tool("replace_file_content"),
             ApprovalRecordTool::FileChanges
         );
-        assert_eq!(approval_record_tool("permissions"), ApprovalRecordTool::Action);
+        assert_eq!(
+            approval_record_tool("permissions"),
+            ApprovalRecordTool::Action
+        );
         assert_eq!(approval_record_tool("  "), ApprovalRecordTool::Action);
         assert_eq!(
             approval_record_tool("Bash"),
@@ -740,7 +762,10 @@ mod tests {
         assert_eq!(question_option_label("Tabs (Recommended)"), ("Tabs", true));
         assert_eq!(question_option_label("Tabs (recommended)"), ("Tabs", true));
         assert_eq!(question_option_label("稳妥（推荐）"), ("稳妥", true));
-        assert_eq!(question_option_label("(Recommended)"), ("(Recommended)", false));
+        assert_eq!(
+            question_option_label("(Recommended)"),
+            ("(Recommended)", false)
+        );
         assert_eq!(question_option_label("Spaces"), ("Spaces", false));
     }
 
@@ -749,7 +774,10 @@ mod tests {
         assert_eq!(toggle_ask_option(&[2], 0, true, false), vec![0, 2]);
         assert_eq!(toggle_ask_option(&[0, 2], 2, true, false), vec![0]);
         assert_eq!(toggle_ask_option(&[1], 0, false, false), vec![0]);
-        assert_eq!(toggle_ask_option(&[1], 1, false, false), Vec::<usize>::new());
+        assert_eq!(
+            toggle_ask_option(&[1], 1, false, false),
+            Vec::<usize>::new()
+        );
         assert_eq!(toggle_ask_option(&[1], 1, false, true), vec![1]);
     }
 
@@ -807,9 +835,6 @@ mod tests {
         assert_eq!(ask_advance_or_submit(&qs, &form, 1), AskAdvance::GoTo(0));
         form.pick(0, 0, false, false);
         assert_eq!(ask_advance_or_submit(&qs, &form, 1), AskAdvance::Submit);
-        assert_eq!(
-            ask_unanswered_required(&qs, |i| form.answered_at(i)),
-            None
-        );
+        assert_eq!(ask_unanswered_required(&qs, |i| form.answered_at(i)), None);
     }
 }

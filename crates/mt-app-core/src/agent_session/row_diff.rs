@@ -57,9 +57,7 @@ pub fn diff_keyed_rows<T: KeyedRow>(old: &[T], new: &[T]) -> RowDiff {
     let old_span = old_end - prefix;
     let new_span = new_end - prefix;
 
-    if old_span == new_span
-        && (prefix..old_end).all(|i| old[i].row_key() == new[i].row_key())
-    {
+    if old_span == new_span && (prefix..old_end).all(|i| old[i].row_key() == new[i].row_key()) {
         RowDiff::Remeasure(prefix..old_end)
     } else {
         RowDiff::Splice {

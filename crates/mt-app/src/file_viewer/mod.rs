@@ -144,8 +144,8 @@ pub use git_gutter::git_change_key_bindings;
 pub use http::PreviewHttpClient;
 pub(crate) use image_pixels::{FrameGeom, PIXELATE_FROM, PixelTiles, paint_with_tile, visible_src};
 pub(crate) use image_view::{format_dimensions, format_zoom, step_zoom};
-pub use reveal::LineTarget;
 pub(crate) use mermaid::{MermaidAsset, MermaidKey};
+pub use reveal::LineTarget;
 pub use sanitize::sanitize_session_markdown;
 
 use document::{

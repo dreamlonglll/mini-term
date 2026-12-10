@@ -69,7 +69,10 @@ pub(super) fn settle(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessi
     }
 }
 
-pub(super) fn composer_text(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> String {
+pub(super) fn composer_text(
+    vcx: &mut gpui::VisualTestContext,
+    view: &Entity<AgentSessionView>,
+) -> String {
     view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string())
 }
 
@@ -109,7 +112,11 @@ fn 代码块里_enter_换行不发送_两个空行收尾(cx: &mut gpui::TestAppC
     settle(vcx, &view);
     set_composer(vcx, &view, "```ts");
     vcx.simulate_keystrokes("enter");
-    assert_eq!(composer_text(vcx, &view), "```ts\n", "开围栏行上 Enter 只换行");
+    assert_eq!(
+        composer_text(vcx, &view),
+        "```ts\n",
+        "开围栏行上 Enter 只换行"
+    );
     assert!(queued_texts(&mgr, &id).is_empty(), "没有发出去");
     vcx.simulate_input("let a = 1;");
     vcx.simulate_keystrokes("enter enter");
@@ -139,12 +146,24 @@ fn 列表续写与嵌套_闭合围栏上右键跳出(cx: &mut gpui::TestAppConte
     settle(vcx, &view);
     set_composer(vcx, &view, "1. 第一步");
     vcx.simulate_keystrokes("shift-enter");
-    assert_eq!(composer_text(vcx, &view), "1. 第一步\n2. ", "Shift+Enter 续写下一项");
+    assert_eq!(
+        composer_text(vcx, &view),
+        "1. 第一步\n2. ",
+        "Shift+Enter 续写下一项"
+    );
     vcx.simulate_input("第二步");
     vcx.simulate_keystrokes("tab");
-    assert_eq!(composer_text(vcx, &view), "1. 第一步\n   1. 第二步", "Tab 嵌到上一项下面");
+    assert_eq!(
+        composer_text(vcx, &view),
+        "1. 第一步\n   1. 第二步",
+        "Tab 嵌到上一项下面"
+    );
     vcx.simulate_keystrokes("shift-tab");
-    assert_eq!(composer_text(vcx, &view), "1. 第一步\n2. 第二步", "Shift+Tab 提出一层");
+    assert_eq!(
+        composer_text(vcx, &view),
+        "1. 第一步\n2. 第二步",
+        "Shift+Tab 提出一层"
+    );
     // 普通段落里 Shift+Enter 仍是普通换行
     set_composer(vcx, &view, "普通一行");
     vcx.simulate_keystrokes("shift-enter");
@@ -156,7 +175,11 @@ fn 列表续写与嵌套_闭合围栏上右键跳出(cx: &mut gpui::TestAppConte
     assert!(queued_texts(&mgr, &id).is_empty(), "行键都不发送");
 }
 
-fn click(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>, selector: &'static str) {
+fn click(
+    vcx: &mut gpui::VisualTestContext,
+    view: &Entity<AgentSessionView>,
+    selector: &'static str,
+) {
     let bounds = vcx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("{selector} 画出来了"));
@@ -263,7 +286,11 @@ fn claude_goal_菜单进模式_发送成_goal_命令_横幅出现(cx: &mut gpui:
     vcx.simulate_input("让 CI 全绿");
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
-    assert_eq!(queued_texts(&mgr, &id), ["/goal 让 CI 全绿"], "发成 agent 自己的 /goal");
+    assert_eq!(
+        queued_texts(&mgr, &id),
+        ["/goal 让 CI 全绿"],
+        "发成 agent 自己的 /goal"
+    );
     assert!(!goal_mode(vcx, &view), "发出去就退出 Goal 模式");
     assert_eq!(composer_text(vcx, &view), "");
 
@@ -278,12 +305,19 @@ fn claude_goal_菜单进模式_发送成_goal_命令_横幅出现(cx: &mut gpui:
     settle(vcx, &view);
     assert!(drawn(vcx, "agent-goal-banner"));
     assert!(drawn(vcx, "agent-goal-clear"));
-    assert!(!drawn(vcx, "agent-goal-pause"), "agent 自己的 /goal 没有暂停");
+    assert!(
+        !drawn(vcx, "agent-goal-pause"),
+        "agent 自己的 /goal 没有暂停"
+    );
     // 回合在跑：清除 = 一条要开新回合的消息，先不让点
     let clear = vcx.debug_bounds("agent-goal-clear").unwrap();
     vcx.simulate_click(clear.center(), gpui::Modifiers::none());
     vcx.run_until_parked();
-    assert_eq!(queued_texts(&mgr, &id), ["/goal 让 CI 全绿"], "没有多发 /goal clear");
+    assert_eq!(
+        queued_texts(&mgr, &id),
+        ["/goal 让 CI 全绿"],
+        "没有多发 /goal clear"
+    );
     // 展开看完整目标
     let expand = vcx.debug_bounds("agent-goal-expand").unwrap();
     vcx.simulate_click(expand.center(), gpui::Modifiers::none());
@@ -386,14 +420,20 @@ fn open_project_view(
 
 fn notice_texts(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> Vec<String> {
     view.read_with(&*vcx, |v, _| {
-        v.composer_notices.ordered().into_iter().map(|n| n.text.clone()).collect()
+        v.composer_notices
+            .ordered()
+            .into_iter()
+            .map(|n| n.text.clone())
+            .collect()
     })
 }
 
 /// R1#46：`/btw 问题` 从最新一条已结束的回复分叉，分叉开在源会话右侧新分出的一格，问题发到分叉；
 /// 源会话不多回合、不排队，草稿清掉。还没有回复时拒绝并提示；带附件时拒绝；菜单选中只补全。
 #[gpui::test]
-fn 侧聊_btw_分叉到右侧一格_问题发到分叉_源会话不动(cx: &mut gpui::TestAppContext) {
+fn 侧聊_btw_分叉到右侧一格_问题发到分叉_源会话不动(
+    cx: &mut gpui::TestAppContext,
+) {
     let (view, vcx, mgr, id, store) = open_project_view(cx);
     settle(vcx, &view);
 
@@ -401,7 +441,10 @@ fn 侧聊_btw_分叉到右侧一格_问题发到分叉_源会话不动(cx: &mut 
     set_composer(vcx, &view, "/btw 先问一句");
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
-    assert_eq!(notice_texts(vcx, &view), [t("agentSession", "sideChatNoReply").to_string()]);
+    assert_eq!(
+        notice_texts(vcx, &view),
+        [t("agentSession", "sideChatNoReply").to_string()]
+    );
     assert_eq!(composer_text(vcx, &view), "/btw 先问一句");
     assert_eq!(mgr.all_snapshots().len(), 1, "没有分叉");
 
@@ -463,7 +506,10 @@ fn 侧聊_btw_分叉到右侧一格_问题发到分叉_源会话不动(cx: &mut 
     assert!(asked(&mgr.snapshot(&fork.id).unwrap()), "问题发到分叉里");
     let source = mgr.snapshot(&id).unwrap();
     assert_eq!(source.turns.len(), source_turns, "源会话不多回合");
-    assert!(source.queued_prompts.is_empty() && !asked(&source), "源会话不收这个问题");
+    assert!(
+        source.queued_prompts.is_empty() && !asked(&source),
+        "源会话不收这个问题"
+    );
     assert_eq!(composer_text(vcx, &view), "", "发出去了清草稿");
 
     // 分叉开在源会话旁边新分出的一格（不是同一格里的页签）
@@ -471,11 +517,17 @@ fn 侧聊_btw_分叉到右侧一格_问题发到分叉_源会话不动(cx: &mut 
     store.read_with(&*vcx, |s, _| {
         let state = s.project_state("p1").unwrap();
         let panel = state.panel_id_of_pane(&src_pane).unwrap();
-        assert_eq!(state.panel_id_of_pane(&fork_pane), Some(panel), "同一个面板");
+        assert_eq!(
+            state.panel_id_of_pane(&fork_pane),
+            Some(panel),
+            "同一个面板"
+        );
         let layout = &state.panels.iter().find(|p| p.id == panel).unwrap().layout;
         match layout {
             crate::tree::SplitNode::Split {
-                direction, children, ..
+                direction,
+                children,
+                ..
             } => {
                 assert_eq!(*direction, crate::tree::SplitDirection::Horizontal);
                 assert_eq!(children.len(), 2, "左右两格");
@@ -529,12 +581,20 @@ fn codex_光秃秃的_goal_进模式_横幅给暂停与恢复(cx: &mut gpui::Tes
     assert!(drawn(vcx, "agent-goal-banner"));
     assert!(drawn(vcx, "agent-goal-pause"));
     goal.status = ThreadGoalStatus::Paused;
-    mgr.apply_driver_events_batch(&id, vec![DriverEvent::ThreadGoalUpdated { goal: Some(goal.clone()) }]);
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::ThreadGoalUpdated {
+            goal: Some(goal.clone()),
+        }],
+    );
     settle(vcx, &view);
     assert!(drawn(vcx, "agent-goal-resume"));
     assert!(!drawn(vcx, "agent-goal-pause"));
     goal.status = ThreadGoalStatus::Complete;
-    mgr.apply_driver_events_batch(&id, vec![DriverEvent::ThreadGoalUpdated { goal: Some(goal) }]);
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::ThreadGoalUpdated { goal: Some(goal) }],
+    );
     settle(vcx, &view);
     assert!(!drawn(vcx, "agent-goal-banner"), "完成的目标不出横幅");
 }
@@ -640,7 +700,9 @@ fn 提示建议_只把正显示着的会话报给管理器当读者(cx: &mut gpu
     });
     assert_eq!(readers(vcx), ["b"]);
     vcx.update(|window, cx| {
-        store.update(cx, |s, cx| s.activate_pane("p1", &a.tracker_id(), window, cx));
+        store.update(cx, |s, cx| {
+            s.activate_pane("p1", &a.tracker_id(), window, cx)
+        });
     });
     assert_eq!(readers(vcx), ["a"], "切页签");
 
@@ -654,11 +716,15 @@ fn 提示建议_只把正显示着的会话报给管理器当读者(cx: &mut gpu
 
     // 最大化右侧那格：只算它；还原后两格都算
     vcx.update(|_, cx| {
-        store.update(cx, |s, cx| s.toggle_maximized_leaf("p1", &c.tracker_id(), cx));
+        store.update(cx, |s, cx| {
+            s.toggle_maximized_leaf("p1", &c.tracker_id(), cx)
+        });
     });
     assert_eq!(readers(vcx), ["c"], "最大化");
     vcx.update(|_, cx| {
-        store.update(cx, |s, cx| s.toggle_maximized_leaf("p1", &c.tracker_id(), cx));
+        store.update(cx, |s, cx| {
+            s.toggle_maximized_leaf("p1", &c.tracker_id(), cx)
+        });
     });
     assert_eq!(readers(vcx), ["a", "c"]);
 
@@ -690,7 +756,10 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     assert_eq!(mgr.snapshot(&id).unwrap().turns.len(), turns, "不发送");
     assert!(queued_texts(&mgr, &id).is_empty());
     settle(vcx, &view);
-    assert!(!drawn(vcx, "agent-prompt-suggestion-accept"), "有草稿就不显示");
+    assert!(
+        !drawn(vcx, "agent-prompt-suggestion-accept"),
+        "有草稿就不显示"
+    );
     // 有草稿时 Tab 照常（不再填一遍）
     vcx.simulate_keystrokes("tab");
     vcx.run_until_parked();
@@ -718,7 +787,10 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     settle(vcx, &view);
     assert_ne!(placeholder(vcx, &view), "跑一下全部测试");
     assert!(!drawn(vcx, "agent-prompt-suggestion-accept"));
-    assert!(mgr.snapshot(&id).unwrap().prompt_suggestion.is_none(), "关设置作废建议");
+    assert!(
+        mgr.snapshot(&id).unwrap().prompt_suggestion.is_none(),
+        "关设置作废建议"
+    );
     vcx.update(|_, cx| {
         AppStore::global(cx).update(cx, |s, cx| s.set_chat_prompt_suggestions(true, cx));
     });

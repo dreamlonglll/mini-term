@@ -967,10 +967,7 @@ impl TerminalArea {
                 .rounded(px(TAB_CHIP_ROUND))
                 .cursor_pointer()
                 .opacity(0.68)
-                .hover(|el| {
-                    el.opacity(1.0)
-                        .bg(ui::with_alpha(ui::text_muted(), 0.12))
-                })
+                .hover(|el| el.opacity(1.0).bg(ui::with_alpha(ui::text_muted(), 0.12)))
                 .tip(tip)
                 .on_click(cx.listener(move |_this, _event: &ClickEvent, window, cx| {
                     cx.stop_propagation();
@@ -982,7 +979,9 @@ impl TerminalArea {
                         cx,
                     );
                 }))
-                .child(VectorIcon::new(crate::agent_session::ICON_SPARKLE, px(12.0)).ink(ui::accent()))
+                .child(
+                    VectorIcon::new(crate::agent_session::ICON_SPARKLE, px(12.0)).ink(ui::accent()),
+                )
         });
 
         let trailing_new = div()

@@ -4,8 +4,7 @@ use std::collections::HashMap;
 
 use super::model::{
     AgentTurn, DiffChangeKind, PlanStep, PlanStepStatus, SubagentMeta, TimelineItem, ToolCategory,
-    ToolStatus,
-    TurnDiffRef,
+    ToolStatus, TurnDiffRef,
 };
 
 /// 单个工具调用的输出超过此字符数时默认截断并展示「显示完整输出」。
@@ -300,7 +299,11 @@ pub fn tool_full_command(input_json: &str, summary: &str) -> Option<String> {
 
 /// 命令 / 预览截短：取首个非空行，超过 `max` 字符在最近的空白处截断并补「…」。
 pub fn clip_preview(text: &str, max: usize) -> String {
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     let multi_line = text.trim().lines().count() > 1;
     if first.chars().count() <= max {
         return if multi_line {
@@ -393,7 +396,10 @@ fn plan_opening_line(plan: &str) -> String {
 /// - 搜索 / 列目录 / 网页三态（WebFetch 是「Fetching」+ 去协议头的 URL，WebSearch 是「Searching the web」）；
 /// - 子代理「Subagent」+ description；MCP 与其它工具不加动词。
 pub fn tool_line_label(input: &ToolLineInput<'_>) -> ToolLineLabel {
-    let running = matches!(input.status, ToolStatus::Running | ToolStatus::WaitingApproval);
+    let running = matches!(
+        input.status,
+        ToolStatus::Running | ToolStatus::WaitingApproval
+    );
     let failed = matches!(
         input.status,
         ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Interrupted
@@ -488,9 +494,17 @@ pub fn tool_line_label(input: &ToolLineInput<'_>) -> ToolLineLabel {
         ToolCategory::Read | ToolCategory::Edit => {
             let read = input.category == ToolCategory::Read;
             label.verb = if read {
-                phase(ToolRowVerb::Reading, ToolRowVerb::Read, ToolRowVerb::TriedRead)
+                phase(
+                    ToolRowVerb::Reading,
+                    ToolRowVerb::Read,
+                    ToolRowVerb::TriedRead,
+                )
             } else {
-                phase(ToolRowVerb::Editing, ToolRowVerb::Edited, ToolRowVerb::TriedEdit)
+                phase(
+                    ToolRowVerb::Editing,
+                    ToolRowVerb::Edited,
+                    ToolRowVerb::TriedEdit,
+                )
             };
             let path = input
                 .diff_path
@@ -521,10 +535,17 @@ pub fn tool_line_label(input: &ToolLineInput<'_>) -> ToolLineLabel {
             );
         }
         ToolCategory::ListFiles => {
-            label.verb = phase(ToolRowVerb::Listing, ToolRowVerb::Listed, ToolRowVerb::TriedList);
+            label.verb = phase(
+                ToolRowVerb::Listing,
+                ToolRowVerb::Listed,
+                ToolRowVerb::TriedList,
+            );
         }
         ToolCategory::Web => {
-            if matches!(lower.as_str(), "webfetch" | "web_fetch" | "read_url_content" | "fetch") {
+            if matches!(
+                lower.as_str(),
+                "webfetch" | "web_fetch" | "read_url_content" | "fetch"
+            ) {
                 let url = input_text(value.as_ref(), "url").unwrap_or_else(|| summary.clone());
                 label.target = strip_url_scheme(&url).to_string();
                 label.title = url;
@@ -748,7 +769,9 @@ pub fn normalize_patch_for_diff_viewer(
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.contains("\n@@ ") || trimmed.starts_with("diff --git ") || trimmed.starts_with("--- ")
+    if trimmed.contains("\n@@ ")
+        || trimmed.starts_with("diff --git ")
+        || trimmed.starts_with("--- ")
     {
         return raw_patch.to_string();
     }
@@ -1173,7 +1196,10 @@ fn strip_subagent_trailer(lines: &[&str]) -> String {
         }
         let last = lines[end - 1].trim();
         if last.ends_with("</usage>") {
-            match lines[..end].iter().rposition(|l| l.trim_start().starts_with("<usage>")) {
+            match lines[..end]
+                .iter()
+                .rposition(|l| l.trim_start().starts_with("<usage>"))
+            {
                 Some(start) => end = start,
                 None => break,
             }
@@ -1271,7 +1297,10 @@ pub fn subagent_group_header(agents: &[SubagentCallSummary]) -> SubagentGroupHea
             ToolStatus::Failed => header.failed += 1,
             ToolStatus::Denied | ToolStatus::Interrupted => header.stopped += 1,
         }
-        let settled = !matches!(agent.status, ToolStatus::Running | ToolStatus::WaitingApproval);
+        let settled = !matches!(
+            agent.status,
+            ToolStatus::Running | ToolStatus::WaitingApproval
+        );
         let duration = agent.duration_ms.or(agent.meta.total_duration_ms);
         match (agent.started_at_ms, settled, duration) {
             (Some(start), true, Some(d)) => {
@@ -1319,7 +1348,9 @@ mod tests {
                         let (one, many) = match (c.category, live) {
                             (RunCategory::Read, false) => ("Read 1 file", "Read {n} files"),
                             (RunCategory::Read, true) => ("Reading 1 file", "Reading {n} files"),
-                            (RunCategory::Search, false) => ("Searched 1 time", "Searched {n} times"),
+                            (RunCategory::Search, false) => {
+                                ("Searched 1 time", "Searched {n} times")
+                            }
                             (RunCategory::Command, false) => ("Ran 1 command", "Ran {n} commands"),
                             (RunCategory::Command, true) => {
                                 ("Running 1 command", "Running {n} commands")
@@ -1370,7 +1401,11 @@ mod tests {
         assert_eq!(en_sentence(&pair, true), "Reading 1 file and used 1 tool");
         // 中文不改大小写，顿号串联
         let zh = join_run_clauses(
-            &["已读取 3 个文件".into(), "已搜索 2 次".into(), "已运行 1 条命令".into()],
+            &[
+                "已读取 3 个文件".into(),
+                "已搜索 2 次".into(),
+                "已运行 1 条命令".into(),
+            ],
             false,
             |a, b| format!("{a} 和 {b}"),
             |a, b| format!("{a}、{b}"),
@@ -1436,7 +1471,13 @@ mod tests {
         );
     }
 
-    fn label(category: ToolCategory, name: &str, summary: &str, input: &str, status: ToolStatus) -> ToolLineLabel {
+    fn label(
+        category: ToolCategory,
+        name: &str,
+        summary: &str,
+        input: &str,
+        status: ToolStatus,
+    ) -> ToolLineLabel {
         tool_line_label(&ToolLineInput {
             category,
             name,
@@ -1452,46 +1493,106 @@ mod tests {
     #[test]
     fn tool_line_verbs_follow_orca_rules() {
         // shell 没有「Tried to run」：失败且无结果时不加动词，只剩命令
-        let failed_cmd = label(ToolCategory::Shell, "Bash", "", r#"{"command":"cargo build"}"#, ToolStatus::Failed);
+        let failed_cmd = label(
+            ToolCategory::Shell,
+            "Bash",
+            "",
+            r#"{"command":"cargo build"}"#,
+            ToolStatus::Failed,
+        );
         assert_eq!(failed_cmd.verb, None);
         assert!(failed_cmd.is_command);
         assert_eq!(failed_cmd.target, "cargo build");
         assert_eq!(failed_cmd.command_detail, None);
-        let ran = label(ToolCategory::Shell, "Bash", "", r#"{"command":"cargo build"}"#, ToolStatus::Completed);
+        let ran = label(
+            ToolCategory::Shell,
+            "Bash",
+            "",
+            r#"{"command":"cargo build"}"#,
+            ToolStatus::Completed,
+        );
         assert_eq!(ran.verb, Some(ToolRowVerb::Ran));
         // 多行命令行内只显示首行，完整命令进展开详情
-        let multi = label(ToolCategory::Shell, "Bash", "", r#"{"command":"cd a\ncargo test"}"#, ToolStatus::Running);
+        let multi = label(
+            ToolCategory::Shell,
+            "Bash",
+            "",
+            r#"{"command":"cd a\ncargo test"}"#,
+            ToolStatus::Running,
+        );
         assert_eq!(multi.verb, Some(ToolRowVerb::Running));
         assert_eq!(multi.target, "cd a …");
         assert_eq!(multi.command_detail.as_deref(), Some("cd a\ncargo test"));
 
         // Write 归编辑；目标是文件名，title 是完整路径
-        let write = label(ToolCategory::Edit, "Write", "", r#"{"file_path":"D:\\repo\\src\\main.rs"}"#, ToolStatus::Completed);
+        let write = label(
+            ToolCategory::Edit,
+            "Write",
+            "",
+            r#"{"file_path":"D:\\repo\\src\\main.rs"}"#,
+            ToolStatus::Completed,
+        );
         assert_eq!(write.verb, Some(ToolRowVerb::Edited));
         assert_eq!(write.target, "main.rs");
         assert_eq!(write.file_path.as_deref(), Some("D:\\repo\\src\\main.rs"));
-        let read_fail = label(ToolCategory::Read, "Read", "src/lib.rs", "", ToolStatus::Interrupted);
+        let read_fail = label(
+            ToolCategory::Read,
+            "Read",
+            "src/lib.rs",
+            "",
+            ToolStatus::Interrupted,
+        );
         assert_eq!(read_fail.verb, Some(ToolRowVerb::TriedRead));
         assert_eq!(read_fail.target, "lib.rs");
 
         // WebFetch 与 WebSearch 分开
-        let fetch = label(ToolCategory::Web, "WebFetch", "", r#"{"url":"https://example.com/a"}"#, ToolStatus::Running);
+        let fetch = label(
+            ToolCategory::Web,
+            "WebFetch",
+            "",
+            r#"{"url":"https://example.com/a"}"#,
+            ToolStatus::Running,
+        );
         assert_eq!(fetch.verb, Some(ToolRowVerb::Fetching));
         assert_eq!(fetch.target, "example.com/a");
         assert_eq!(fetch.title, "https://example.com/a");
-        let search = label(ToolCategory::Web, "WebSearch", "", r#"{"query":"gpui"}"#, ToolStatus::Completed);
+        let search = label(
+            ToolCategory::Web,
+            "WebSearch",
+            "",
+            r#"{"query":"gpui"}"#,
+            ToolStatus::Completed,
+        );
         assert_eq!(search.verb, Some(ToolRowVerb::SearchedWeb));
         assert_eq!(search.target, "gpui");
 
         // MCP 与其它工具不加动词
-        let mcp = label(ToolCategory::Mcp, "mcp__github__list_prs", "repo", "", ToolStatus::Completed);
+        let mcp = label(
+            ToolCategory::Mcp,
+            "mcp__github__list_prs",
+            "repo",
+            "",
+            ToolStatus::Completed,
+        );
         assert_eq!(mcp.verb, None);
         assert_eq!(mcp.mcp.as_ref().map(|m| m.server.as_str()), Some("Github"));
-        let other = label(ToolCategory::Other, "NotebookEdit", "x", "", ToolStatus::Completed);
+        let other = label(
+            ToolCategory::Other,
+            "NotebookEdit",
+            "x",
+            "",
+            ToolStatus::Completed,
+        );
         assert_eq!(other.verb, None);
 
         // 子代理用 description
-        let sub = label(ToolCategory::Subagent, "Task", "Explore", r#"{"description":"Find callers"}"#, ToolStatus::Running);
+        let sub = label(
+            ToolCategory::Subagent,
+            "Task",
+            "Explore",
+            r#"{"description":"Find callers"}"#,
+            ToolStatus::Running,
+        );
         assert_eq!(sub.verb, Some(ToolRowVerb::Subagent));
         assert_eq!(sub.target, "Find callers");
 
@@ -1543,7 +1644,12 @@ mod tests {
         assert_eq!(completed_plan_steps(&next), 1);
     }
 
-    fn sub(status: ToolStatus, start: Option<i64>, dur: Option<u64>, tokens: Option<u64>) -> SubagentCallSummary {
+    fn sub(
+        status: ToolStatus,
+        start: Option<i64>,
+        dur: Option<u64>,
+        tokens: Option<u64>,
+    ) -> SubagentCallSummary {
         SubagentCallSummary {
             id: "s".into(),
             label: "x".into(),
@@ -1720,7 +1826,10 @@ mod tests {
         assert_eq!(subs.len(), 1);
         assert_eq!(subs[0].label, "Explore auth module");
         assert_eq!(subs[0].child_tool_count, 1);
-        assert_eq!(subs[0].last_child_action.as_deref(), Some("Read: src/auth.rs"));
+        assert_eq!(
+            subs[0].last_child_action.as_deref(),
+            Some("Read: src/auth.rs")
+        );
     }
 
     /// 子代理的正文挂在它的 Task 下：Task 还没输出时预览显示子代理最近一段正文。
@@ -1748,14 +1857,23 @@ mod tests {
             parent_tool_use_id: Some("sub-1".into()),
         };
         let items = vec![task(""), prose("p1", "looking"), prose("p2", " found it ")];
-        assert_eq!(collect_subagent_summaries(&items)[0].output_preview, "found it");
+        assert_eq!(
+            collect_subagent_summaries(&items)[0].output_preview,
+            "found it"
+        );
         let items = vec![task("final report"), prose("p1", "looking")];
-        assert_eq!(collect_subagent_summaries(&items)[0].output_preview, "final report");
+        assert_eq!(
+            collect_subagent_summaries(&items)[0].output_preview,
+            "final report"
+        );
         // 后台子代理刚发起：结果只是元数据，预览照旧取子代理的正文
         let launched = "Async agent launched successfully. (This tool result is internal metadata)\n\
                         agentId: aff17b399513ac3b7 (internal ID - do not mention to user.)";
         let items = vec![task(launched), prose("p1", "still digging")];
-        assert_eq!(collect_subagent_summaries(&items)[0].output_preview, "still digging");
+        assert_eq!(
+            collect_subagent_summaries(&items)[0].output_preview,
+            "still digging"
+        );
     }
 
     /// Claude 2.1.340 Agent 调用的真实结果（12-10 B3 E2E 抓的）：框行 + 缩进两格的报告 + 顶格的
@@ -1775,7 +1893,10 @@ mod tests {
         // 旧版不带框：只剥结尾的 agentId 行与 usage 块
         let legacy = "fn main() {\nagentId: add69e3ec060617c0 (use SendMessage …)\n<usage>total_tokens: 30608\ntool_uses: 1\nduration_ms: 2793</usage>";
         assert_eq!(subagent_reply_text(legacy).as_deref(), Some("fn main() {"));
-        assert_eq!(subagent_reply_text("plain answer").as_deref(), Some("plain answer"));
+        assert_eq!(
+            subagent_reply_text("plain answer").as_deref(),
+            Some("plain answer")
+        );
 
         // 没有回答
         assert_eq!(subagent_reply_text("  \n"), None);

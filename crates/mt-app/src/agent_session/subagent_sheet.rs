@@ -405,7 +405,9 @@ impl AgentSessionView {
                         .w_full()
                         .text_size(typo.body_size())
                         .text_color(tokens.text_strong)
-                        .when(foldable && !expanded, |el| el.max_h(fold_h).overflow_hidden())
+                        .when(foldable && !expanded, |el| {
+                            el.max_h(fold_h).overflow_hidden()
+                        })
                         .child(
                             TextView::markdown(
                                 SharedString::from(format!("subagent-prompt-{sub_id}")),

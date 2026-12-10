@@ -45,7 +45,8 @@ impl CheckpointNamespace {
     ///
     /// 哈希用 FNV-1a 64：实现钉死在这里，不随 Rust 版本变化（`DefaultHasher` 的算法不保证稳定）。
     pub fn for_data_dir(data_dir: &Path) -> Self {
-        let resolved = mt_core::path::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let resolved =
+            mt_core::path::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         let mut key = resolved.to_string_lossy().replace('\\', "/");
         while key.len() > 1 && key.ends_with('/') {
             key.pop();
@@ -374,7 +375,10 @@ fn prune_session_checkpoints_in_repo(
     max_turns: usize,
 ) -> Result<usize> {
     let mut by_turn: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for r in repo.references_glob(&format!("{session_prefix}*"))?.flatten() {
+    for r in repo
+        .references_glob(&format!("{session_prefix}*"))?
+        .flatten()
+    {
         let Some(name) = r.name().map(String::from) else {
             continue;
         };
@@ -385,7 +389,11 @@ fn prune_session_checkpoints_in_repo(
         return Ok(0);
     }
     let excess = by_turn.len() - max_turns;
-    let names: Vec<String> = by_turn.into_iter().take(excess).flat_map(|(_, refs)| refs).collect();
+    let names: Vec<String> = by_turn
+        .into_iter()
+        .take(excess)
+        .flat_map(|(_, refs)| refs)
+        .collect();
     Ok(delete_refs(repo, names))
 }
 
@@ -508,8 +516,10 @@ fn normalize_path_against_workdir(raw: &str, workdir: &Path) -> String {
         if let Ok(rel) = p.strip_prefix(workdir) {
             return normalize_rel_path(&rel.to_string_lossy());
         }
-        if let (Ok(cp), Ok(cw)) = (mt_core::path::canonicalize(p), mt_core::path::canonicalize(workdir))
-            && let Ok(rel) = cp.strip_prefix(&cw)
+        if let (Ok(cp), Ok(cw)) = (
+            mt_core::path::canonicalize(p),
+            mt_core::path::canonicalize(workdir),
+        ) && let Ok(rel) = cp.strip_prefix(&cw)
         {
             return normalize_rel_path(&rel.to_string_lossy());
         }
@@ -563,7 +573,6 @@ mod tests {
         (dir, repo)
     }
 
-
     fn ns() -> CheckpointNamespace {
         CheckpointNamespace::from_key("test-instance")
     }
@@ -584,14 +593,16 @@ mod tests {
             .find_reference(&ns().turn_ref("fork", 1, CheckpointPhase::Before))
             .unwrap();
         assert_eq!(forked.target().unwrap().to_string(), s1.commit_oid);
-        assert!(repo
-            .find_reference(&ns().turn_ref("fork", 2, CheckpointPhase::Before))
-            .is_err());
+        assert!(
+            repo.find_reference(&ns().turn_ref("fork", 2, CheckpointPhase::Before))
+                .is_err()
+        );
         // 源会话关掉清自己的引用，分叉会话的那份还在
         cleanup_session_checkpoints(&dir, &ns(), "src").unwrap();
-        assert!(repo
-            .find_reference(&ns().turn_ref("fork", 1, CheckpointPhase::After))
-            .is_ok());
+        assert!(
+            repo.find_reference(&ns().turn_ref("fork", 1, CheckpointPhase::After))
+                .is_ok()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -604,7 +615,10 @@ mod tests {
         // P0-6：ref 挂在本实例命名空间下，指向 commit 对象而非裸 tree
         assert_eq!(
             before.ref_name,
-            format!("refs/miniterm/checkpoints/{}/s1/turn-1-before", ns().as_str())
+            format!(
+                "refs/miniterm/checkpoints/{}/s1/turn-1-before",
+                ns().as_str()
+            )
         );
         let r = repo.find_reference(&before.ref_name).unwrap();
         assert_eq!(r.target(), Some(Oid::from_str(&before.commit_oid).unwrap()));
@@ -690,8 +704,13 @@ mod tests {
 
         // 执行 P0-6 安全回滚：只把 AI 触及的 hello.txt 与 ai_created.txt 传进回滚范围
         let touched = vec!["hello.txt".to_string(), "ai_created.txt".to_string()];
-        restore_checkpoint_safe(&dir, &before.tree_oid, &touched, &before.skipped_large_files)
-            .unwrap();
+        restore_checkpoint_safe(
+            &dir,
+            &before.tree_oid,
+            &touched,
+            &before.skipped_large_files,
+        )
+        .unwrap();
 
         // 1. AI 改的文件恢复、AI 新建的文件删除
         assert_eq!(
@@ -713,7 +732,8 @@ mod tests {
         assert!(
             statuses
                 .iter()
-                .any(|s| s.path() == Some("staged.txt") && s.status().contains(Status::INDEX_MODIFIED)),
+                .any(|s| s.path() == Some("staged.txt")
+                    && s.status().contains(Status::INDEX_MODIFIED)),
             "暂存区里的 INDEX_MODIFIED 必须原样保留"
         );
 
@@ -750,7 +770,12 @@ mod tests {
         let paths = changed_paths_between(&dir, &before.tree_oid, &after.tree_oid).unwrap();
         let restored = restore_checkpoint_safe(&dir, &before.tree_oid, &paths, &[]).unwrap();
         assert_eq!(restored, 2);
-        assert_eq!(std::fs::read_to_string(dir.join("hello.txt")).unwrap().trim(), "v1");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello.txt"))
+                .unwrap()
+                .trim(),
+            "v1"
+        );
         assert!(!dir.join("gen.txt").exists());
         assert_eq!(
             std::fs::read_to_string(dir.join("notes.md")).unwrap(),
@@ -759,7 +784,10 @@ mod tests {
         assert!(dir.join("later.txt").exists());
 
         // 空范围什么也不做
-        assert_eq!(restore_checkpoint_safe(&dir, &before.tree_oid, &[], &[]).unwrap(), 0);
+        assert_eq!(
+            restore_checkpoint_safe(&dir, &before.tree_oid, &[], &[]).unwrap(),
+            0
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -832,7 +860,10 @@ mod tests {
         assert!(repo.find_reference(legacy).is_ok());
 
         // dev 实例自己清扫时才会删掉它的孤儿
-        assert_eq!(cleanup_orphan_checkpoints(&dir, &dev, &HashSet::new()).unwrap(), 1);
+        assert_eq!(
+            cleanup_orphan_checkpoints(&dir, &dev, &HashSet::new()).unwrap(),
+            1
+        );
         assert!(repo.find_reference(legacy).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -851,7 +882,10 @@ mod tests {
             CheckpointNamespace::for_data_dir(&b)
         );
         // FNV-1a 64 的实现钉死：空串是标准偏移基
-        assert_eq!(CheckpointNamespace::from_key("").as_str(), "cbf29ce484222325");
+        assert_eq!(
+            CheckpointNamespace::from_key("").as_str(),
+            "cbf29ce484222325"
+        );
         assert_eq!(CheckpointNamespace::from_key("x").as_str().len(), 16);
     }
 
@@ -859,7 +893,9 @@ mod tests {
     fn snapshot_rejects_session_ids_that_would_escape_the_namespace() {
         let (dir, _repo) = init_test_repo("bad-sid");
         assert!(create_checkpoint_snapshot(&dir, &ns(), "", 1, CheckpointPhase::Before).is_err());
-        assert!(create_checkpoint_snapshot(&dir, &ns(), "a/b", 1, CheckpointPhase::Before).is_err());
+        assert!(
+            create_checkpoint_snapshot(&dir, &ns(), "a/b", 1, CheckpointPhase::Before).is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

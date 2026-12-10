@@ -214,14 +214,21 @@ mod tests {
             "autoCompactWindow": 300000,
             "modelSettings": { "claude-opus-5-5": { "effortLevel": "xhigh", "autoCompactWindow": 500000 } }
         });
-        assert_eq!(resolve_with(&no_env, &[user.clone()], "claude-opus-5-5"), Some(500_000));
+        assert_eq!(
+            resolve_with(&no_env, &[user.clone()], "claude-opus-5-5"),
+            Some(500_000)
+        );
         // 没有专属条目的模型落到顶层
-        assert_eq!(resolve_with(&no_env, &[user], "claude-sonnet-5-5"), Some(300_000));
+        assert_eq!(
+            resolve_with(&no_env, &[user], "claude-sonnet-5-5"),
+            Some(300_000)
+        );
     }
 
     #[test]
     fn model_key_matches_1m_date_and_provider_forms() {
-        let user = json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
+        let user =
+            json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
         for model in [
             "claude-opus-5-5",
             "claude-opus-5-5[1m]",
@@ -231,10 +238,24 @@ mod tests {
             "us.anthropic.claude-opus-5-5-v1:0",
             "anthropic/claude-opus-5-5",
         ] {
-            assert_eq!(resolve_with(&no_env, &[user.clone()], model), Some(500_000), "{model}");
+            assert_eq!(
+                resolve_with(&no_env, &[user.clone()], model),
+                Some(500_000),
+                "{model}"
+            );
         }
-        for model in ["claude-opus-5", "claude-opus-5-5-1", "opus", "<synthetic>", ""] {
-            assert_eq!(resolve_with(&no_env, &[user.clone()], model), None, "{model}");
+        for model in [
+            "claude-opus-5",
+            "claude-opus-5-5-1",
+            "opus",
+            "<synthetic>",
+            "",
+        ] {
+            assert_eq!(
+                resolve_with(&no_env, &[user.clone()], model),
+                None,
+                "{model}"
+            );
         }
     }
 
@@ -244,15 +265,22 @@ mod tests {
             "claude-opus-5": { "autoCompactWindow": 200000 },
             "claude-opus-5-5": { "autoCompactWindow": 600000 }
         } });
-        assert_eq!(resolve_with(&no_env, &[user.clone()], "claude-opus-5-5"), Some(600_000));
-        assert_eq!(resolve_with(&no_env, &[user], "claude-opus-5"), Some(200_000));
+        assert_eq!(
+            resolve_with(&no_env, &[user.clone()], "claude-opus-5-5"),
+            Some(600_000)
+        );
+        assert_eq!(
+            resolve_with(&no_env, &[user], "claude-opus-5"),
+            Some(200_000)
+        );
     }
 
     #[test]
     fn first_file_that_mentions_the_model_decides() {
         let local = json!({ "theme": "dark" });
         let project = json!({ "autoCompactWindow": 250000 });
-        let user = json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
+        let user =
+            json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
         // project 的顶层值压过 user 的模型专属值：跨文件按文件优先级，不按键的具体程度
         assert_eq!(
             resolve_with(&no_env, &[local, project, user], "claude-opus-5-5"),
@@ -263,8 +291,12 @@ mod tests {
     #[test]
     fn auto_or_unset_hands_back_to_model_window() {
         let local = json!({ "autoCompactWindow": "auto" });
-        let user = json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
-        assert_eq!(resolve_with(&no_env, &[local, user], "claude-opus-5-5"), None);
+        let user =
+            json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
+        assert_eq!(
+            resolve_with(&no_env, &[local, user], "claude-opus-5-5"),
+            None
+        );
         assert_eq!(resolve_with(&no_env, &[json!({})], "claude-opus-5-5"), None);
         assert_eq!(resolve_with(&no_env, &[], "claude-opus-5-5"), None);
     }
@@ -274,28 +306,51 @@ mod tests {
         let local = json!({ "autoCompactWindow": 50000 });
         let project = json!({ "autoCompactWindow": "500k" });
         let user = json!({ "autoCompactWindow": 400000 });
-        assert_eq!(resolve_with(&no_env, &[local, project, user], "claude-opus-5-5"), Some(400_000));
+        assert_eq!(
+            resolve_with(&no_env, &[local, project, user], "claude-opus-5-5"),
+            Some(400_000)
+        );
     }
 
     #[test]
     fn env_window_beats_settings_and_follows_cli_parsing() {
-        let user = json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
-        let env_with = |val: &'static str| move |k: &str| (k == ENV_WINDOW).then(|| val.to_string());
+        let user =
+            json!({ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 500000 } } });
+        let env_with =
+            |val: &'static str| move |k: &str| (k == ENV_WINDOW).then(|| val.to_string());
         let files = [user];
-        assert_eq!(resolve_with(&env_with("200000"), &files, "claude-opus-5-5"), Some(200_000));
-        assert_eq!(resolve_with(&env_with("300k"), &files, "claude-opus-5-5"), Some(300_000));
-        assert_eq!(resolve_with(&env_with("1M"), &files, "claude-opus-5-5"), Some(1_000_000));
+        assert_eq!(
+            resolve_with(&env_with("200000"), &files, "claude-opus-5-5"),
+            Some(200_000)
+        );
+        assert_eq!(
+            resolve_with(&env_with("300k"), &files, "claude-opus-5-5"),
+            Some(300_000)
+        );
+        assert_eq!(
+            resolve_with(&env_with("1M"), &files, "claude-opus-5-5"),
+            Some(1_000_000)
+        );
         // 不带后缀的小数字按 token 数读，抬到 100k 下限
-        assert_eq!(resolve_with(&env_with("200"), &files, "claude-opus-5-5"), Some(100_000));
+        assert_eq!(
+            resolve_with(&env_with("200"), &files, "claude-opus-5-5"),
+            Some(100_000)
+        );
         // 读不懂就忽略，回落到设置文件
-        assert_eq!(resolve_with(&env_with("huge"), &files, "claude-opus-5-5"), Some(500_000));
+        assert_eq!(
+            resolve_with(&env_with("huge"), &files, "claude-opus-5-5"),
+            Some(500_000)
+        );
     }
 
     #[test]
     fn settings_env_block_beats_process_env() {
         let user = json!({ "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250000" } });
         let env = |k: &str| (k == ENV_WINDOW).then(|| "700000".to_string());
-        assert_eq!(resolve_with(&env, &[user], "claude-opus-5-5"), Some(250_000));
+        assert_eq!(
+            resolve_with(&env, &[user], "claude-opus-5-5"),
+            Some(250_000)
+        );
     }
 
     #[test]
@@ -310,14 +365,20 @@ mod tests {
         let env = |k: &str| (k == ENV_DISABLE_COMPACT).then(|| "1".to_string());
         assert_eq!(resolve_with(&env, &[user.clone()], "claude-opus-5-5"), None);
         let env_off = |k: &str| (k == ENV_DISABLE_COMPACT).then(|| "0".to_string());
-        assert_eq!(resolve_with(&env_off, &[user], "claude-opus-5-5"), Some(500_000));
+        assert_eq!(
+            resolve_with(&env_off, &[user], "claude-opus-5-5"),
+            Some(500_000)
+        );
     }
 
     #[test]
     fn local_true_overrides_user_disabled() {
         let local = json!({ "autoCompactEnabled": true });
         let user = json!({ "autoCompactEnabled": false, "autoCompactWindow": 500000 });
-        assert_eq!(resolve_with(&no_env, &[local, user], "claude-opus-5-5"), Some(500_000));
+        assert_eq!(
+            resolve_with(&no_env, &[local, user], "claude-opus-5-5"),
+            Some(500_000)
+        );
     }
 
     #[test]

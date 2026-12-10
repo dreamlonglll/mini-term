@@ -1,9 +1,9 @@
 # 方案 A 详细设计：mini-term GUI Session 页签（`WorkbenchArea` 挂载 · Codex & Claude Code）
 
-> **文档状态**：设计草案（待评审拍板）  
-> **日期**：2026-12-09  
-> **前置输入**：  
-> - 架构调研：[2026-12-09-gui-session-interface-research.md](./2026-12-09-gui-session-interface-research.md)  
+> **文档状态**：设计草案（待评审拍板）
+> **日期**：2026-12-09
+> **前置输入**：
+> - 架构调研：[2026-12-09-gui-session-interface-research.md](./2026-12-09-gui-session-interface-research.md)
 > - 本机协议实测：[2026-12-09-gui-session-protocol-spike.md](./2026-12-09-gui-session-protocol-spike.md)
 
 ---

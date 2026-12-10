@@ -516,7 +516,10 @@ pub fn infer_model_context_window(model: Option<&str>) -> Option<u64> {
     if raw.contains("gemini") {
         return Some(1_000_000);
     }
-    if raw.contains("claude") || raw.contains("opus") || raw.contains("sonnet") || raw.contains("haiku")
+    if raw.contains("claude")
+        || raw.contains("opus")
+        || raw.contains("sonnet")
+        || raw.contains("haiku")
     {
         return Some(200_000);
     }
@@ -691,8 +694,7 @@ mod tests {
         // 原草稿「看 @a.rs  」（尾部空白被收掉），编辑内容「改 @b.rs」
         let base = "看 @a.rs  ";
         let extra = "改 @b.rs";
-        let (text, tokens) =
-            append_draft_text(base, &[tok(4, 9, "a")], extra, &[tok(4, 9, "b")]);
+        let (text, tokens) = append_draft_text(base, &[tok(4, 9, "a")], extra, &[tok(4, 9, "b")]);
         assert_eq!(text, "看 @a.rs\n\n改 @b.rs");
         assert_eq!(tokens.len(), 2);
         assert_eq!(&text[tokens[0].start..tokens[0].end], "@a.rs");
@@ -735,7 +737,9 @@ mod tests {
         ));
         assert!(is_pasted_image_path("/x/MT-PASTE-1.PNG"));
         // 旧版落在系统临时目录的剪贴板截图
-        assert!(is_pasted_image_path("/tmp/mini-term-clipboard/clip-1700000000000.png"));
+        assert!(is_pasted_image_path(
+            "/tmp/mini-term-clipboard/clip-1700000000000.png"
+        ));
         // 用户磁盘上的原文件：能重新附加
         assert!(!is_pasted_image_path("/home/u/Pictures/clip-art.png"));
         assert!(!is_pasted_image_path("/home/u/shot.png"));
@@ -850,7 +854,10 @@ mod tests {
         // 非空文本不进入历史模式
         assert_eq!(cursor.navigate_up(&turns, "draft", true), None);
         // 空输入 + 首行 → 取最近一条
-        assert_eq!(cursor.navigate_up(&turns, "", true).as_deref(), Some("third"));
+        assert_eq!(
+            cursor.navigate_up(&turns, "", true).as_deref(),
+            Some("third")
+        );
         assert_eq!(
             cursor.navigate_up(&turns, "third", true).as_deref(),
             Some("second")
@@ -858,11 +865,17 @@ mod tests {
         // 光标不在首行 / 末行：按键交还给光标移动，不换条目
         assert_eq!(cursor.navigate_up(&turns, "second", false), None);
         assert_eq!(cursor.navigate_down(&turns, false), None);
-        assert_eq!(cursor.navigate_up(&turns, "second", true).as_deref(), Some("first"));
+        assert_eq!(
+            cursor.navigate_up(&turns, "second", true).as_deref(),
+            Some("first")
+        );
         // 到最旧一条后交还按键
         assert_eq!(cursor.navigate_up(&turns, "first", true), None);
         assert!(cursor.is_active());
-        assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some("second"));
+        assert_eq!(
+            cursor.navigate_down(&turns, true).as_deref(),
+            Some("second")
+        );
         assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some("third"));
         assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some(""));
         assert!(!cursor.is_active());
@@ -870,16 +883,19 @@ mod tests {
 
     #[test]
     fn history_strips_image_placeholders() {
-        assert_eq!(strip_image_placeholders("看 [Image #1] 和 [Image #12]"), "看  和 ");
-        assert_eq!(strip_image_placeholders("[Image #x] [Image #"), "[Image #x] [Image #");
+        assert_eq!(
+            strip_image_placeholders("看 [Image #1] 和 [Image #12]"),
+            "看  和 "
+        );
+        assert_eq!(
+            strip_image_placeholders("[Image #x] [Image #"),
+            "[Image #x] [Image #"
+        );
     }
 
     #[test]
     fn inline_token编解码与提交序列化正确展开文件技能与长粘贴() {
-        let dir = std::env::temp_dir().join(format!(
-            "mini-term-pill-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("mini-term-pill-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let pasted_file = dir.join("pasted.txt");
         std::fs::write(&pasted_file, "line1\nline2").unwrap();
@@ -972,14 +988,21 @@ mod tests {
         assert!(ranked[0].is_recent);
         assert_eq!(ranked[0].basename, "composer.rs");
         assert_eq!(ranked[0].parent_dir, "crates/mt-app/src/agent_session");
-        assert!(ranked.iter().any(|e| e.is_dir && e.rel_path == "crates/mt-app/"));
+        assert!(
+            ranked
+                .iter()
+                .any(|e| e.is_dir && e.rel_path == "crates/mt-app/")
+        );
     }
 
     #[test]
     fn add_to_chat_quotes_the_whole_selection() {
         let sel = "第一行\n\n第三行\n第四行\n五\n六\n七";
         let block = quote_block_for_composer("", sel);
-        assert_eq!(block, "> 第一行\n>\n> 第三行\n> 第四行\n> 五\n> 六\n> 七\n\n");
+        assert_eq!(
+            block,
+            "> 第一行\n>\n> 第三行\n> 第四行\n> 五\n> 六\n> 七\n\n"
+        );
         assert_eq!(quote_block_for_composer("已有", "x"), "\n\n> x\n\n");
         assert_eq!(quote_block_for_composer("已有\n", "x"), "\n> x\n\n");
         assert_eq!(quote_block_for_composer("已有\n\n", "x"), "> x\n\n");

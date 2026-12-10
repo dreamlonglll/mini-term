@@ -76,10 +76,7 @@ fn slice_chars(value: &str, start: usize, end: usize) -> String {
 }
 
 fn entry_chars(entries: &[Entry]) -> i64 {
-    entries
-        .iter()
-        .map(|e| char_len(&e.text) as i64 + 2)
-        .sum()
+    entries.iter().map(|e| char_len(&e.text) as i64 + 2).sum()
 }
 
 fn collect_messages(turns: &[AgentTurn]) -> Vec<ChatMessage<'_>> {
@@ -93,7 +90,11 @@ fn collect_messages(turns: &[AgentTurn]) -> Vec<ChatMessage<'_>> {
                 for att in attachments {
                     if let MessageAttachment::LocalImage { path, name } = att {
                         let label = if path.is_empty() { name } else { path };
-                        let label = if label.is_empty() { "image omitted" } else { label };
+                        let label = if label.is_empty() {
+                            "image omitted"
+                        } else {
+                            label
+                        };
                         blocks.push(format!(
                             "[image] {}",
                             excerpt(label, (MAX_MESSAGE_CHARS / 2) as usize)
@@ -206,14 +207,20 @@ fn prioritize_conversation(messages: &[ChatMessage<'_>]) -> Vec<Vec<Entry>> {
         candidates.push((index, *role, entries));
     }
     let first_user = candidates.iter().find(|c| c.1 == Role::User).map(|c| c.0);
-    let latest_user = candidates.iter().rev().find(|c| c.1 == Role::User).map(|c| c.0);
+    let latest_user = candidates
+        .iter()
+        .rev()
+        .find(|c| c.1 == Role::User)
+        .map(|c| c.0);
     let latest_assistant = candidates
         .iter()
         .rev()
         .find(|c| c.1 == Role::Assistant)
         .map(|c| c.0);
     let priority = |index: usize| -> u8 {
-        if Some(index) == first_user || Some(index) == latest_user || Some(index) == latest_assistant
+        if Some(index) == first_user
+            || Some(index) == latest_user
+            || Some(index) == latest_assistant
         {
             0
         } else {
@@ -256,7 +263,11 @@ fn format_tool_pair(pair: &ToolPair<'_>, index: usize, max_chars: i64) -> (Vec<E
     let mut parts = vec![Entry {
         message: index,
         block: 0,
-        text: format!("[tool {name} {} input preview] {}", pair.state, reference(pair.id)),
+        text: format!(
+            "[tool {name} {} input preview] {}",
+            pair.state,
+            reference(pair.id)
+        ),
     }];
     if let Some((is_error, _)) = pair.result {
         parts.push(Entry {
@@ -529,8 +540,20 @@ mod tests {
                 finished: true,
                 parent_tool_use_id: None,
             },
-            tool("c1", "Read", "{\"path\":\"main.rs\"}", "fn main() {}", ToolStatus::Completed),
-            tool("c2", "Bash", "{\"command\":\"false\"}", "boom", ToolStatus::Failed),
+            tool(
+                "c1",
+                "Read",
+                "{\"path\":\"main.rs\"}",
+                "fn main() {}",
+                ToolStatus::Completed,
+            ),
+            tool(
+                "c2",
+                "Bash",
+                "{\"command\":\"false\"}",
+                "boom",
+                ToolStatus::Failed,
+            ),
             assistant("a1", "读完了"),
             // 子代理正文不进摘录
             TimelineItem::AssistantText {
@@ -611,7 +634,13 @@ mod tests {
         let output = "o".repeat(3_000);
         let mut items = vec![user("u", "跑一堆命令")];
         for i in 0..12 {
-            items.push(tool(&format!("c{i}"), "Bash", "{}", &output, ToolStatus::Completed));
+            items.push(tool(
+                &format!("c{i}"),
+                "Bash",
+                "{}",
+                &output,
+                ToolStatus::Completed,
+            ));
         }
         let text = build_handoff_context(&[turn(items)]);
         assert!(text.starts_with(HANDOFF_OMISSION_MARKER));

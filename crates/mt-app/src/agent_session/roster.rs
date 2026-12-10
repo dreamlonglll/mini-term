@@ -4,8 +4,8 @@
 //! 它的 sheet；能停的不止一个时底部有「全部停止」。没有任何行时整张卡不出。
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use mt_app_core::agent_session::{
     AgentThreadState, RosterEntry, RosterKind, RosterState, RosterSummary, collect_roster,
@@ -31,7 +31,11 @@ pub(super) fn roster_headline(summary: &RosterSummary) -> String {
         parts.push(if summary.subagents == 1 {
             t("agentSession", "rosterSubagentOne").to_string()
         } else {
-            tr!("agentSession", "rosterSubagentMany", count = summary.subagents)
+            tr!(
+                "agentSession",
+                "rosterSubagentMany",
+                count = summary.subagents
+            )
         });
     }
     if summary.commands > 0 {
@@ -44,11 +48,23 @@ pub(super) fn roster_headline(summary: &RosterSummary) -> String {
         });
     }
     let status = if summary.failed > 0 {
-        Some(tr!("agentSession", "rosterFailedCount", count = summary.failed))
+        Some(tr!(
+            "agentSession",
+            "rosterFailedCount",
+            count = summary.failed
+        ))
     } else if summary.needs_you > 0 {
-        Some(tr!("agentSession", "rosterNeedsYouCount", count = summary.needs_you))
+        Some(tr!(
+            "agentSession",
+            "rosterNeedsYouCount",
+            count = summary.needs_you
+        ))
     } else if summary.running > 0 {
-        Some(tr!("agentSession", "rosterRunningCount", count = summary.running))
+        Some(tr!(
+            "agentSession",
+            "rosterRunningCount",
+            count = summary.running
+        ))
     } else {
         None
     };
@@ -144,9 +160,8 @@ impl AgentSessionView {
             .child(icon(ICON_CHEVRON_RIGHT, 14.0, faint).rotation(if open { 0.25 } else { 0.0 }));
 
         let body = open.then(|| {
-            let (agents, background): (Vec<&RosterEntry>, Vec<&RosterEntry>) = entries
-                .iter()
-                .partition(|e| e.kind == RosterKind::Subagent);
+            let (agents, background): (Vec<&RosterEntry>, Vec<&RosterEntry>) =
+                entries.iter().partition(|e| e.kind == RosterKind::Subagent);
             let agents_group = self.render_roster_group(
                 t("agentSession", "rosterGroupAgents"),
                 &agents,
@@ -174,29 +189,35 @@ impl AgentSessionView {
                 .children(background_group)
                 .when(stop_all.len() > 1, |el| {
                     el.child(
-                        div().w_full().px(px(12.0)).pt(px(6.0)).flex().justify_end().child(
-                            div()
-                                .id("agent-roster-stop-all")
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(8.0))
-                                .h(px(22.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(tokens.border_card)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .text_size(typo.xs_size())
-                                .text_color(tokens.text_body)
-                                .child(icon(ICON_STOP, 10.0, faint))
-                                .child(t("agentSession", "rosterStopAll"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    for id in stop_all.clone() {
-                                        this.stop_background_task(id, cx);
-                                    }
-                                })),
-                        ),
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .pt(px(6.0))
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("agent-roster-stop-all")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(tokens.border_card)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(tokens.hover_bg))
+                                    .text_size(typo.xs_size())
+                                    .text_color(tokens.text_body)
+                                    .child(icon(ICON_STOP, 10.0, faint))
+                                    .child(t("agentSession", "rosterStopAll"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        for id in stop_all.clone() {
+                                            this.stop_background_task(id, cx);
+                                        }
+                                    })),
+                            ),
                     )
                 })
         });
@@ -292,7 +313,10 @@ impl AgentSessionView {
             .is_some_and(|id| self.subagent_sheet.stopping.contains(id));
         let stop = entry.stop_task_id.clone().filter(|_| live).map(|task_id| {
             div()
-                .id(SharedString::from(format!("agent-roster-stop-{}", entry.id)))
+                .id(SharedString::from(format!(
+                    "agent-roster-stop-{}",
+                    entry.id
+                )))
                 .flex_none()
                 .px(px(6.0))
                 .h(px(20.0))
@@ -347,7 +371,12 @@ impl AgentSessionView {
                     .child(title.clone()),
             )
             .child(div().flex_none().text_color(faint).child(kind_text))
-            .child(div().flex_none().text_color(state_color).child(state_label(entry.state)))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(state_color)
+                    .child(state_label(entry.state)),
+            )
             .children(elapsed.map(|e| div().flex_none().text_color(faint).child(e)))
             .children(stop)
             .into_any_element()

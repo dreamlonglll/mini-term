@@ -92,9 +92,8 @@ fn 悬停plan芯片与排队行不崩(cx: &mut gpui::TestAppContext) {
     settle(vcx, &view, 900.0, 760.0);
 
     let queued_id = mgr.snapshot(&id).unwrap().queued_prompts[0].id;
-    let hovered_row = |vcx: &mut gpui::VisualTestContext| {
-        view.read_with(&*vcx, |v, _| v.hovered_queued_row)
-    };
+    let hovered_row =
+        |vcx: &mut gpui::VisualTestContext| view.read_with(&*vcx, |v, _| v.hovered_queued_row);
     for selector in ["agent-plan-mode-chip", "agent-queued-row-0"] {
         let is_row = selector.starts_with("agent-queued-row");
         let bounds = vcx
@@ -107,7 +106,11 @@ fn 悬停plan芯片与排队行不崩(cx: &mut gpui::TestAppContext) {
             let _ = window.draw(cx);
         });
         if is_row {
-            assert_eq!(hovered_row(vcx), Some(queued_id), "悬停的排队行出编辑 / 删除钮");
+            assert_eq!(
+                hovered_row(vcx),
+                Some(queued_id),
+                "悬停的排队行出编辑 / 删除钮"
+            );
         }
         // 移开再移回来：反方向的切换同样要画得完
         vcx.simulate_mouse_move(gpui::point(px(1.0), px(1.0)), None, gpui::Modifiers::none());
@@ -135,10 +138,15 @@ fn 权限下拉首字母按英文档名跳转(cx: &mut gpui::TestAppContext) {
     });
     let modes = PermissionMode::modes_for(AgentDriverKind::ClaudeStream);
     let at = |m: PermissionMode| modes.iter().position(|x| *x == m).unwrap();
-    let highlight = |vcx: &mut gpui::VisualTestContext| view.read_with(&*vcx, |v, _| v.mode_highlight);
+    let highlight =
+        |vcx: &mut gpui::VisualTestContext| view.read_with(&*vcx, |v, _| v.mode_highlight);
 
     vcx.simulate_keystrokes("f");
-    assert_eq!(highlight(vcx), at(PermissionMode::FullAccess), "F → 完全访问 / Full access");
+    assert_eq!(
+        highlight(vcx),
+        at(PermissionMode::FullAccess),
+        "F → 完全访问 / Full access"
+    );
     // A：Ask / Accept / Approve 依次轮转（从当前项之后找起）
     vcx.simulate_keystrokes("a");
     assert_eq!(highlight(vcx), at(PermissionMode::Manual));
@@ -166,8 +174,9 @@ fn 窄面板排队卡头按钮完整且更多弹层不超宽(cx: &mut gpui::Test
     start_turn(&mgr, &id, "第一问");
     vcx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.composer_input
-                .update(cx, |inp, cx| inp.set_value("排队的一条，文字写长一点好占满一行", window, cx));
+            v.composer_input.update(cx, |inp, cx| {
+                inp.set_value("排队的一条，文字写长一点好占满一行", window, cx)
+            });
             v.submit_composer(false, window, cx);
         });
     });
@@ -185,20 +194,30 @@ fn 窄面板排队卡头按钮完整且更多弹层不超宽(cx: &mut gpui::Test
 
     settle(vcx, &view, 900.0, 760.0);
     let wide_resume = vcx.debug_bounds("agent-queue-resume").expect("继续执行钮");
-    let wide_clear = vcx.debug_bounds("agent-queue-clear-all").expect("清空队列钮");
+    let wide_clear = vcx
+        .debug_bounds("agent-queue-clear-all")
+        .expect("清空队列钮");
 
     // 测试字体下约 200px 起状态文字就该让位（修复前状态文字不缩、按钮组被挤出右缘裁掉）
     for w in [300.0_f32, 200.0, 180.0] {
         settle(vcx, &view, w, 760.0);
         let resume = vcx.debug_bounds("agent-queue-resume").expect("继续执行钮");
-        let clear = vcx.debug_bounds("agent-queue-clear-all").expect("清空队列钮");
+        let clear = vcx
+            .debug_bounds("agent-queue-clear-all")
+            .expect("清空队列钮");
         assert!(
             (resume.size.width - wide_resume.size.width).abs() < px(0.5)
                 && (clear.size.width - wide_clear.size.width).abs() < px(0.5),
             "{w}px：按钮保持原宽（{resume:?} / {clear:?}）"
         );
-        assert!(resume.right() <= px(w + 0.5), "{w}px：继续执行钮没出右边界 {resume:?}");
-        assert!(clear.left() >= px(-0.5), "{w}px：清空队列钮没出左边界 {clear:?}");
+        assert!(
+            resume.right() <= px(w + 0.5),
+            "{w}px：继续执行钮没出右边界 {resume:?}"
+        );
+        assert!(
+            clear.left() >= px(-0.5),
+            "{w}px：清空队列钮没出左边界 {clear:?}"
+        );
     }
 
     // 「…」弹层：窄到控件收进「…」时，弹层夹在面板里
@@ -218,7 +237,10 @@ fn 窄面板排队卡头按钮完整且更多弹层不超宽(cx: &mut gpui::Test
     let pop = vcx
         .debug_bounds("agent-more-controls-popover")
         .expect("「…」弹层画出来了");
-    assert!(pop.right() <= px(narrow + 0.5), "{narrow}px：「…」弹层不超出面板右缘：{pop:?}");
+    assert!(
+        pop.right() <= px(narrow + 0.5),
+        "{narrow}px：「…」弹层不超出面板右缘：{pop:?}"
+    );
     assert!(pop.left() >= px(-0.5), "{pop:?}");
 }
 
@@ -230,7 +252,14 @@ fn 窄面板排队卡头按钮完整且更多弹层不超宽(cx: &mut gpui::Test
 /// 与上面的视图测试互补：视图测试只覆盖到这两处控件，这条扫整个 `src/`，新写法一出现就红。
 #[test]
 fn group_hover_里不切_display() {
-    const FORBIDDEN: [&str; 6] = [".hidden()", ".flex()", ".block()", ".grid()", ".display(", "Display::"];
+    const FORBIDDEN: [&str; 6] = [
+        ".hidden()",
+        ".flex()",
+        ".block()",
+        ".grid()",
+        ".display(",
+        "Display::",
+    ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let this_file = std::path::Path::new(file!())
         .file_name()
@@ -256,7 +285,13 @@ fn group_hover_里不切_display() {
             // 整行注释换成空行（文档里会提到反面写法），行号不变
             let code: String = text
                 .lines()
-                .map(|l| if l.trim_start().starts_with("//") { "" } else { l })
+                .map(|l| {
+                    if l.trim_start().starts_with("//") {
+                        ""
+                    } else {
+                        l
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let mut from = 0;
@@ -288,7 +323,11 @@ fn group_hover_里不切_display() {
         }
     }
     assert!(scanned > 50, "扫到了源码：{scanned}");
-    assert!(offenders.is_empty(), "group_hover 里切了 display：\n{}", offenders.join("\n"));
+    assert!(
+        offenders.is_empty(),
+        "group_hover 里切了 display：\n{}",
+        offenders.join("\n")
+    );
 }
 
 /// 补全菜单打开时 ↓ / ↑ / Tab / Enter 经真实按键分发到达处理函数（输入框自己的
@@ -343,7 +382,11 @@ fn 补全菜单的方向键tab与enter经真实按键分发生效(cx: &mut gpui:
 
     vcx.simulate_keystrokes("up");
     let wrapped = view.read_with(&*vcx, |v, _| v.completion.as_ref().map(|p| p.selected));
-    assert_eq!(wrapped, Some((first + len - 1) % len), "↑ 首项再往上绕到末项");
+    assert_eq!(
+        wrapped,
+        Some((first + len - 1) % len),
+        "↑ 首项再往上绕到末项"
+    );
     vcx.simulate_keystrokes("down");
 
     // Tab：只补全（命令不派发），不插缩进
@@ -353,13 +396,21 @@ fn 补全菜单的方向键tab与enter经真实按键分发生效(cx: &mut gpui:
     });
     vcx.simulate_keystrokes("tab");
     vcx.run_until_parked();
-    assert_eq!(composer_text(vcx, &view), format!("{picked} "), "Tab 补全成命令文本");
-    assert!(mgr.snapshot(&id).unwrap().queued_prompts.is_empty(), "Tab 不派发");
+    assert_eq!(
+        composer_text(vcx, &view),
+        format!("{picked} "),
+        "Tab 补全成命令文本"
+    );
+    assert!(
+        mgr.snapshot(&id).unwrap().queued_prompts.is_empty(),
+        "Tab 不派发"
+    );
 
     // Enter：选中项是句首 agent 命令时直接发出（回合进行中 → 进队列）
     vcx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+            v.composer_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
         });
     });
     vcx.run_until_parked();

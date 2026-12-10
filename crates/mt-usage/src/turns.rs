@@ -1188,8 +1188,11 @@ fn pi_user_title_from_content(content: &serde_json::Value) -> Option<String> {
 
 fn pi_duration_ms(msg: &serde_json::Value) -> Option<u64> {
     let raw = msg.get("durationMs").and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+        v.as_i64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.round() as i64)
+        })
     })?;
     clamp_estimated_duration_ms(raw)
 }
@@ -1291,9 +1294,8 @@ fn pi_turns_from_lines<'a>(
                         }
                     }
                     Some("assistant") => {
-                        let ts_ms = entry_ts.or_else(|| {
-                            msg.get("timestamp").and_then(|v| v.as_i64())
-                        });
+                        let ts_ms =
+                            entry_ts.or_else(|| msg.get("timestamp").and_then(|v| v.as_i64()));
 
                         // 工具 / Shell / MCP 排行：独立于 usage 收集
                         if let Some(blocks) = msg.get("content").and_then(|v| v.as_array()) {
@@ -2103,22 +2105,32 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let file = root.join("2026-12-10T11-19-33-264Z_01a25fae-test.jsonl");
         let content = concat!(
-            r#"{"type":"session","version":3,"id":"01a25fae-test","timestamp":"2026-12-10T11:19:33.264Z","cwd":"D:\\Git\\mini-term"}"#, "\n",
-            r#"{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-12-10T11:19:33.270Z","provider":"deepseek","modelId":"deepseek-v4-pro"}"#, "\n",
-            r#"{"type":"message","id":"u1","parentId":"m1","timestamp":"2026-12-10T11:19:40.000Z","message":{"role":"user","content":[{"type":"text","text":"看看当前项目记忆"}]}}"#, "\n",
+            r#"{"type":"session","version":3,"id":"01a25fae-test","timestamp":"2026-12-10T11:19:33.264Z","cwd":"D:\\Git\\mini-term"}"#,
+            "\n",
+            r#"{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-12-10T11:19:33.270Z","provider":"deepseek","modelId":"deepseek-v4-pro"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":"m1","timestamp":"2026-12-10T11:19:40.000Z","message":{"role":"user","content":[{"type":"text","text":"看看当前项目记忆"}]}}"#,
+            "\n",
             // 1. 正常 assistant 回合：output=490 已含 reasoning=110，cacheWrite1h=30 钳到 <= cacheWrite=100，含 bash + mcp + 普通工具
-            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T11:19:46.258Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","stopReason":"toolUse","durationMs":6258,"usage":{"input":7144,"output":490,"reasoning":110,"cacheRead":200,"cacheWrite":100,"cacheWrite1h":30,"totalTokens":7934},"content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.rs"}},{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"cd crates && cargo test -p mt-usage"}},{"type":"toolCall","id":"c3","name":"mcp__ai_memory__query","arguments":{}}]}}"#, "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T11:19:46.258Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","stopReason":"toolUse","durationMs":6258,"usage":{"input":7144,"output":490,"reasoning":110,"cacheRead":200,"cacheWrite":100,"cacheWrite1h":30,"totalTokens":7934},"content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.rs"}},{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"cd crates && cargo test -p mt-usage"}},{"type":"toolCall","id":"c3","name":"mcp__ai_memory__query","arguments":{}}]}}"#,
+            "\n",
             // 2. 失败全 0 用量：不得占 calls
-            r#"{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-10T11:19:50.000Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","stopReason":"error","durationMs":51,"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"content":[]}}"#, "\n",
+            r#"{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-10T11:19:50.000Z","message":{"role":"assistant","provider":"google-ai-ultra","model":"gemini-4-neon","stopReason":"error","durationMs":51,"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"content":[]}}"#,
+            "\n",
             // 3. 后台 usage 条目（如 cache_warm）
-            r#"{"type":"usage","id":"bg1","parentId":"a2","timestamp":"2026-12-10T11:20:00.000Z","kind":"cache_warm","provider":"google-ai-ultra","model":"gemini-4-neon","usage":{"input":100,"output":0,"cacheRead":0,"cacheWrite":500,"totalTokens":600}}"#, "\n",
+            r#"{"type":"usage","id":"bg1","parentId":"a2","timestamp":"2026-12-10T11:20:00.000Z","kind":"cache_warm","provider":"google-ai-ultra","model":"gemini-4-neon","usage":{"input":100,"output":0,"cacheRead":0,"cacheWrite":500,"totalTokens":600}}"#,
+            "\n",
             // 4. compaction 带可选 usage：无顶层 model/provider，回落最近 model_change
-            r#"{"type":"compaction","id":"cmp1","parentId":"bg1","timestamp":"2026-12-10T11:21:00.000Z","summary":"sum","firstKeptEntryId":"u1","tokensBefore":9000,"usage":{"input":800,"output":200,"reasoning":50,"cacheRead":0,"cacheWrite":0,"totalTokens":1000}}"#, "\n",
+            r#"{"type":"compaction","id":"cmp1","parentId":"bg1","timestamp":"2026-12-10T11:21:00.000Z","summary":"sum","firstKeptEntryId":"u1","tokensBefore":9000,"usage":{"input":800,"output":200,"reasoning":50,"cacheRead":0,"cacheWrite":0,"totalTokens":1000}}"#,
+            "\n",
             // 5. branch_summary 带可选 usage
-            r#"{"type":"branch_summary","id":"br1","parentId":"cmp1","timestamp":"2026-12-10T11:22:00.000Z","fromId":"a1","summary":"bsum","usage":{"input":300,"output":100,"cacheRead":0,"cacheWrite":0,"totalTokens":400}}"#, "\n",
+            r#"{"type":"branch_summary","id":"br1","parentId":"cmp1","timestamp":"2026-12-10T11:22:00.000Z","fromId":"a1","summary":"bsum","usage":{"input":300,"output":100,"cacheRead":0,"cacheWrite":0,"totalTokens":400}}"#,
+            "\n",
             // 6. session_info 重命名，随后清空 → 标题应回落到首条用户消息
-            r#"{"type":"session_info","id":"si1","parentId":"br1","timestamp":"2026-12-10T11:22:05.000Z","name":"自定义标题"}"#, "\n",
-            r#"{"type":"session_info","id":"si2","parentId":"si1","timestamp":"2026-12-10T11:22:06.000Z","name":"   "}"#, "\n",
+            r#"{"type":"session_info","id":"si1","parentId":"br1","timestamp":"2026-12-10T11:22:05.000Z","name":"自定义标题"}"#,
+            "\n",
+            r#"{"type":"session_info","id":"si2","parentId":"si1","timestamp":"2026-12-10T11:22:06.000Z","name":"   "}"#,
+            "\n",
         );
         fs::write(&file, content).unwrap();
 
@@ -2126,7 +2138,11 @@ mod tests {
         assert_eq!(s.agent, "pi");
         assert_eq!(s.session_id, "01a25fae-test");
         assert_eq!(s.cwd.as_deref(), Some(r"D:\Git\mini-term"));
-        assert_eq!(s.title.as_deref(), Some("看看当前项目记忆"), "清空 session_info 后回落首条用户消息");
+        assert_eq!(
+            s.title.as_deref(),
+            Some("看看当前项目记忆"),
+            "清空 session_info 后回落首条用户消息"
+        );
         // google-ai-ultra 占 2 次（a1 + bg1），deepseek 占 2 次（cmp1 + br1，出现更晚），平手取后者
         assert_eq!(s.provider.as_deref(), Some("deepseek"));
 
@@ -2135,7 +2151,10 @@ mod tests {
         assert_eq!(t0.model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(t0.duration_ms, Some(6258));
         assert_eq!(t0.usage.input, 7144);
-        assert_eq!(t0.usage.output, 380, "output 必须扣除 reasoning 避免重复计费");
+        assert_eq!(
+            t0.usage.output, 380,
+            "output 必须扣除 reasoning 避免重复计费"
+        );
         assert_eq!(t0.usage.reasoning, 110);
         assert_eq!(t0.usage.cache_read, 200);
         assert_eq!(t0.usage.cache_write, 100);
@@ -2157,10 +2176,22 @@ mod tests {
 
         // 工具 / Shell / MCP 提取
         assert_eq!(s.tool_uses.len(), 4);
-        assert_eq!((s.tool_uses[0].kind, s.tool_uses[0].name.as_str()), ("tool", "read"));
-        assert_eq!((s.tool_uses[1].kind, s.tool_uses[1].name.as_str()), ("tool", "bash"));
-        assert_eq!((s.tool_uses[2].kind, s.tool_uses[2].name.as_str()), ("shell", "cargo"));
-        assert_eq!((s.tool_uses[3].kind, s.tool_uses[3].name.as_str()), ("mcp", "ai_memory"));
+        assert_eq!(
+            (s.tool_uses[0].kind, s.tool_uses[0].name.as_str()),
+            ("tool", "read")
+        );
+        assert_eq!(
+            (s.tool_uses[1].kind, s.tool_uses[1].name.as_str()),
+            ("tool", "bash")
+        );
+        assert_eq!(
+            (s.tool_uses[2].kind, s.tool_uses[2].name.as_str()),
+            ("shell", "cargo")
+        );
+        assert_eq!(
+            (s.tool_uses[3].kind, s.tool_uses[3].name.as_str()),
+            ("mcp", "ai_memory")
+        );
         assert_eq!(
             s.tool_uses[0].dedup_key.as_deref(),
             Some("pi:a1@1796901586258#c1")
@@ -2176,16 +2207,24 @@ mod tests {
     #[test]
     fn pi_session_info_overrides_title_and_fork_shares_dedup_keys() {
         let base = concat!(
-            r#"{"type":"session","version":3,"id":"sess-parent","timestamp":"2026-12-10T10:00:00.000Z","cwd":"/proj"}"#, "\n",
-            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"原始提问"}}"#, "\n",
-            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":150},"content":[{"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"git status"}}]}}"#, "\n",
-            r#"{"type":"session_info","id":"si1","parentId":"a1","timestamp":"2026-12-10T10:00:10.000Z","name":"重命名会话"}"#, "\n",
+            r#"{"type":"session","version":3,"id":"sess-parent","timestamp":"2026-12-10T10:00:00.000Z","cwd":"/proj"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"原始提问"}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":150},"content":[{"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"git status"}}]}}"#,
+            "\n",
+            r#"{"type":"session_info","id":"si1","parentId":"a1","timestamp":"2026-12-10T10:00:10.000Z","name":"重命名会话"}"#,
+            "\n",
         );
         let fork = concat!(
-            r#"{"type":"session","version":3,"id":"sess-child","timestamp":"2026-12-10T10:05:00.000Z","cwd":"/proj","parentSession":"/proj/parent.jsonl"}"#, "\n",
-            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"原始提问"}}"#, "\n",
-            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":150},"content":[{"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"git status"}}]}}"#, "\n",
-            r#"{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-10T10:06:00.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":200,"output":80,"cacheRead":0,"cacheWrite":0,"totalTokens":280},"content":[]}}"#, "\n",
+            r#"{"type":"session","version":3,"id":"sess-child","timestamp":"2026-12-10T10:05:00.000Z","cwd":"/proj","parentSession":"/proj/parent.jsonl"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-10T10:00:01.000Z","message":{"role":"user","content":"原始提问"}}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-10T10:00:05.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"totalTokens":150},"content":[{"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"git status"}}]}}"#,
+            "\n",
+            r#"{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-10T10:06:00.000Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":200,"output":80,"cacheRead":0,"cacheWrite":0,"totalTokens":280},"content":[]}}"#,
+            "\n",
         );
         let (pid, _, ptitle, pprov, pturns, ptools) = pi_turns_from_lines(base.lines());
         let (cid, _, _, _, cturns, ctools) = pi_turns_from_lines(fork.lines());
@@ -2194,9 +2233,21 @@ mod tests {
         assert_eq!(cid.as_deref(), Some("sess-child"));
         assert_eq!(ptitle.as_deref(), Some("重命名会话"));
         assert_eq!(pprov.as_deref(), Some("anthropic"));
-        assert_eq!(pturns[0].message_id, cturns[0].message_id, "fork 复制回合共享 message_id");
-        assert_ne!(pturns[0].message_id, cturns[1].message_id, "fork 新增回合独立计费");
-        assert_eq!(ptools[0].dedup_key, ctools[0].dedup_key, "fork 复制工具事件共享 dedup_key");
-        assert_eq!(ptools[1].dedup_key, ctools[1].dedup_key, "fork 复制 shell 事件共享 dedup_key");
+        assert_eq!(
+            pturns[0].message_id, cturns[0].message_id,
+            "fork 复制回合共享 message_id"
+        );
+        assert_ne!(
+            pturns[0].message_id, cturns[1].message_id,
+            "fork 新增回合独立计费"
+        );
+        assert_eq!(
+            ptools[0].dedup_key, ctools[0].dedup_key,
+            "fork 复制工具事件共享 dedup_key"
+        );
+        assert_eq!(
+            ptools[1].dedup_key, ctools[1].dedup_key,
+            "fork 复制 shell 事件共享 dedup_key"
+        );
     }
 }

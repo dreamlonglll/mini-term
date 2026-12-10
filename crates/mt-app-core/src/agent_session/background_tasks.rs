@@ -452,7 +452,10 @@ mod tests {
 
     #[test]
     fn 任务种类按_claude_task_type_分_子代理类不进任务表() {
-        assert_eq!(BackgroundTaskKind::from_claude_task_type("local_agent"), None);
+        assert_eq!(
+            BackgroundTaskKind::from_claude_task_type("local_agent"),
+            None
+        );
         assert_eq!(BackgroundTaskKind::from_claude_task_type("teammate"), None);
         assert_eq!(
             BackgroundTaskKind::from_claude_task_type("local_bash"),
@@ -470,19 +473,31 @@ mod tests {
             BackgroundTaskKind::from_claude_task_type("weird"),
             Some(BackgroundTaskKind::Other)
         );
-        assert_eq!(BackgroundTaskState::from_claude_status("killed"), BackgroundTaskState::Stopped);
-        assert_eq!(BackgroundTaskState::from_claude_status("error"), BackgroundTaskState::Failed);
+        assert_eq!(
+            BackgroundTaskState::from_claude_status("killed"),
+            BackgroundTaskState::Stopped
+        );
+        assert_eq!(
+            BackgroundTaskState::from_claude_status("error"),
+            BackgroundTaskState::Failed
+        );
         assert_eq!(
             BackgroundTaskState::from_claude_status("completed"),
             BackgroundTaskState::Completed
         );
-        assert_eq!(BackgroundTaskState::from_claude_status("running"), BackgroundTaskState::Running);
+        assert_eq!(
+            BackgroundTaskState::from_claude_status("running"),
+            BackgroundTaskState::Running
+        );
     }
 
     #[test]
     fn 任务表按_task_id_合并_结束后不被迟到的运行中拉回() {
         let mut tasks = Vec::new();
-        assert!(upsert_background_task(&mut tasks, task("a", BackgroundTaskState::Running)));
+        assert!(upsert_background_task(
+            &mut tasks,
+            task("a", BackgroundTaskState::Running)
+        ));
         // 只带状态的更新不抹掉已有说明
         let done = BackgroundTask {
             task_id: "a".into(),
@@ -571,7 +586,11 @@ mod tests {
         ];
         let roster = collect_roster(&st);
         let ids: Vec<&str> = roster.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["early", "late", "bash", "old"], "已结束的子代理不进名册");
+        assert_eq!(
+            ids,
+            vec!["early", "late", "bash", "old"],
+            "已结束的子代理不进名册"
+        );
         assert_eq!(roster[0].state, RosterState::NeedsYou);
         assert_eq!(roster[0].subagent_id.as_deref(), Some("early"));
         assert_eq!(roster[1].role.as_deref(), Some("Explore"));
@@ -587,7 +606,10 @@ mod tests {
                 failed: 1
             }
         );
-        assert_eq!(roster_stop_all_ids(&roster), vec!["t2".to_string(), "bash".to_string()]);
+        assert_eq!(
+            roster_stop_all_ids(&roster),
+            vec!["t2".to_string(), "bash".to_string()]
+        );
     }
 
     #[test]
@@ -613,7 +635,11 @@ mod tests {
                 now_ms: 5,
             },
         );
-        let ids: Vec<&str> = st.background_tasks.iter().map(|t| t.task_id.as_str()).collect();
+        let ids: Vec<&str> = st
+            .background_tasks
+            .iter()
+            .map(|t| t.task_id.as_str())
+            .collect();
         assert_eq!(ids, vec!["a"], "已结束的到此为止，还在跑的留着");
         reduce_event(
             &mut st,
@@ -650,7 +676,12 @@ mod tests {
         );
         // 时间线里最后一段正文已经说过（空白归一后开头一致）：不重复
         assert_eq!(
-            subagent_ending(ToolStatus::Completed, framed, Some("Found the bug. More."), true),
+            subagent_ending(
+                ToolStatus::Completed,
+                framed,
+                Some("Found the bug. More."),
+                true
+            ),
             None
         );
         assert_eq!(

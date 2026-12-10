@@ -16,9 +16,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, ImageSource, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, RenderOnce, Resource, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, ImageSource, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, RenderOnce, Resource, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use mt_app_core::agent_session::ChatImageSrc;
 use mt_ui::tooltip::TooltipExt as _;
@@ -81,13 +82,19 @@ impl MediaItem {
             Resource::Uri(u) => u.to_string().to_ascii_lowercase(),
             Resource::Embedded(e) => e.to_string().to_ascii_lowercase(),
         };
-        name.split(['?', '#']).next().is_some_and(|n| n.ends_with(".svg"))
+        name.split(['?', '#'])
+            .next()
+            .is_some_and(|n| n.ends_with(".svg"))
     }
 }
 
 /// 位图的原始逻辑尺寸（svg 那条路按 `SMOOTH_SVG_SCALE_FACTOR` 栅格化，除回去；口径同文件预览）。
 fn natural_size(data: &gpui::RenderImage, is_svg: bool) -> gpui::Size<f32> {
-    let scale = if is_svg { gpui::SMOOTH_SVG_SCALE_FACTOR } else { 1.0 };
+    let scale = if is_svg {
+        gpui::SMOOTH_SVG_SCALE_FACTOR
+    } else {
+        1.0
+    };
     let size = data.size(0);
     gpui::size(
         (size.width.0.max(1) as f32 / scale).max(1.0),
@@ -149,14 +156,19 @@ pub(super) fn render_image_group(
         // 默认 stretch 会把矮的图拉到这一行最高那张的高度（B5 E2E）
         .items_start()
         .gap(px(8.0))
-        .children(images.iter().enumerate().map(|(i, image)| ChatMarkdownImage {
-            id: SharedString::from(format!("{id_prefix}-img-{i}")),
-            image: image.clone(),
-            group: images.to_vec(),
-            tokens,
-            typo,
-            view: view.clone(),
-        }))
+        .children(
+            images
+                .iter()
+                .enumerate()
+                .map(|(i, image)| ChatMarkdownImage {
+                    id: SharedString::from(format!("{id_prefix}-img-{i}")),
+                    image: image.clone(),
+                    group: images.to_vec(),
+                    tokens,
+                    typo,
+                    view: view.clone(),
+                }),
+        )
         .into_any_element()
 }
 
@@ -217,7 +229,9 @@ impl ChatMarkdownImage {
                 };
                 let index = gallery.iter().position(|g| *g == me).unwrap_or(0);
                 let items = gallery.clone();
-                view.update(cx, |this, cx| this.open_media_viewer(items, index, window, cx));
+                view.update(cx, |this, cx| {
+                    this.open_media_viewer(items, index, window, cx)
+                });
             })
             .into_any_element()
     }
@@ -386,7 +400,11 @@ impl RenderOnce for ChatMarkdownImage {
         let width = natural.width.min(MARKDOWN_IMAGE_MAX_H * ratio);
         let tokens = self.tokens;
         let view = self.view.clone();
-        let href = self.image.href.clone().filter(|h| h.starts_with("http://") || h.starts_with("https://"));
+        let href = self
+            .image
+            .href
+            .clone()
+            .filter(|h| h.starts_with("http://") || h.starts_with("https://"));
         let gallery: Vec<MediaItem> = self.group.iter().filter_map(RowImage::media_item).collect();
         let me = self.image.media_item();
         let selector = self.id.to_string();
@@ -422,7 +440,9 @@ impl RenderOnce for ChatMarkdownImage {
                 };
                 let index = gallery.iter().position(|g| *g == me).unwrap_or(0);
                 let items = gallery.clone();
-                view.update(cx, |this, cx| this.open_media_viewer(items, index, window, cx));
+                view.update(cx, |this, cx| {
+                    this.open_media_viewer(items, index, window, cx)
+                });
             })
             .into_any_element()
     }
@@ -497,7 +517,11 @@ impl RenderOnce for ChatMermaid {
                     .border_1()
                     .border_color(self.tokens.border_soft)
                     .cursor_pointer()
-                    .child(img(ImageSource::Render(data)).size_full().object_fit(ObjectFit::Contain))
+                    .child(
+                        img(ImageSource::Render(data))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let image = image.clone();
@@ -556,11 +580,19 @@ impl AgentSessionView {
                     this.navigate_media_viewer(*target, cx);
                 }
                 ImageLightboxEvent::Copied => {
-                    this.toast(ToastKind::Info, t("agentSession", "imageCopiedPng").to_string(), cx);
+                    this.toast(
+                        ToastKind::Info,
+                        t("agentSession", "imageCopiedPng").to_string(),
+                        cx,
+                    );
                 }
                 ImageLightboxEvent::Saved(path) => {
                     let path = path.display().to_string();
-                    this.toast(ToastKind::Info, tr!("agentSession", "imageSaved", path = path), cx);
+                    this.toast(
+                        ToastKind::Info,
+                        tr!("agentSession", "imageSaved", path = path),
+                        cx,
+                    );
                 }
                 ImageLightboxEvent::ActionFailed(err) => {
                     let error = err.clone();
@@ -619,7 +651,11 @@ impl AgentSessionView {
             Some(Err(_)) => {
                 self.pending_media = None;
                 let name = item.name.clone();
-                self.toast(ToastKind::Info, tr!("agentSession", "imagePreviewUnavailable", name = name), cx);
+                self.toast(
+                    ToastKind::Info,
+                    tr!("agentSession", "imagePreviewUnavailable", name = name),
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -654,7 +690,11 @@ impl AgentSessionView {
             Some(Err(_)) => {
                 self.pending_media_nav = None;
                 let name = item.name.clone();
-                self.toast(ToastKind::Info, tr!("agentSession", "imagePreviewUnavailable", name = name), cx);
+                self.toast(
+                    ToastKind::Info,
+                    tr!("agentSession", "imagePreviewUnavailable", name = name),
+                    cx,
+                );
             }
         }
     }
@@ -685,7 +725,9 @@ impl AgentSessionView {
             }
         }
         if due {
-            cx.defer_in(window, |this, window, cx| this.retry_pending_media(window, cx));
+            cx.defer_in(window, |this, window, cx| {
+                this.retry_pending_media(window, cx)
+            });
         }
     }
 
@@ -705,7 +747,8 @@ mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use mt_app_core::agent_session::{
-        AgentDriverKind, AgentSessionId, ComposerSubmission, DriverEvent, PermissionMode, TurnOutcome,
+        AgentDriverKind, AgentSessionId, ComposerSubmission, DriverEvent, PermissionMode,
+        TurnOutcome,
     };
     use mt_service::agent_session::{AgentSessionManager, CreateSessionRequest};
 
@@ -827,31 +870,41 @@ mod tests {
     /// R3#22：读不出来的图画成一行弱色名字（不是带边框的小标签）；点了重读一次 —— 还读不到不开
     /// 查看器，文件补上后再点就开。
     #[gpui::test]
-    fn r3_22_缺图显示名字_点了重读_文件补上后能开查看器(cx: &mut TestAppContext) {
+    fn r3_22_缺图显示名字_点了重读_文件补上后能开查看器(
+        cx: &mut TestAppContext,
+    ) {
         let root = scratch_dir("missing");
         let (view, vcx, mgr, id) = setup(cx, &root);
         start_turn(&mgr, &id, "看图：\n\n![shot](shot.png)\n\n完。");
         finish_turn(&mgr, &id);
         settle(vcx, &view);
 
-        let label = vcx.debug_bounds("chat-image-missing").expect("缺图画成名字");
+        let label = vcx
+            .debug_bounds("chat-image-missing")
+            .expect("缺图画成名字");
         assert!(vcx.debug_bounds("chat-image-frame").is_none());
         vcx.simulate_click(label.center(), Modifiers::none());
         settle(vcx, &view);
         assert!(
-            view.read_with(&*vcx, |v, _| v.media_lightbox.is_none() && v.pending_media.is_none()),
+            view.read_with(&*vcx, |v, _| v.media_lightbox.is_none()
+                && v.pending_media.is_none()),
             "还读不到：不开查看器（toast 预览不可用）"
         );
 
         write_png(&root.join("shot.png"));
-        let label = vcx.debug_bounds("chat-image-missing").expect("文件补上之前仍是名字");
+        let label = vcx
+            .debug_bounds("chat-image-missing")
+            .expect("文件补上之前仍是名字");
         vcx.simulate_click(label.center(), Modifiers::none());
         settle(vcx, &view);
         assert!(
             view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()),
             "重读到了：开查看器"
         );
-        assert!(vcx.debug_bounds("chat-image-frame").is_some(), "正文里换成了图");
+        assert!(
+            vcx.debug_bounds("chat-image-frame").is_some(),
+            "正文里换成了图"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -863,11 +916,17 @@ mod tests {
         let (view, vcx, mgr, id) = setup(cx, &root);
         start_turn(&mgr, &id, "看图：\n\n![shot](a.pn");
         settle(vcx, &view);
-        assert!(vcx.debug_bounds("chat-image-frame").is_none(), "那一行还在写：不切");
+        assert!(
+            vcx.debug_bounds("chat-image-frame").is_none(),
+            "那一行还在写：不切"
+        );
 
         push_delta(&mgr, &id, "g)\n继续");
         settle(vcx, &view);
-        assert!(vcx.debug_bounds("chat-image-frame").is_some(), "那一行写完了：画成图片");
+        assert!(
+            vcx.debug_bounds("chat-image-frame").is_some(),
+            "那一行写完了：画成图片"
+        );
 
         push_delta(&mgr, &id, "写下去");
         settle(vcx, &view);
@@ -880,7 +939,10 @@ mod tests {
         let frame = vcx.debug_bounds("chat-image-frame").unwrap();
         vcx.simulate_click(frame.center(), Modifiers::none());
         settle(vcx, &view);
-        assert!(view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()), "点图开查看器");
+        assert!(
+            view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()),
+            "点图开查看器"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

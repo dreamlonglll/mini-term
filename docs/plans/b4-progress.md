@@ -289,4 +289,3 @@ B4 E2E 修复后（最终提交之上）：
 - `cargo clippy -p mt-app -p mt-app-core -p mt-service --all-targets`：102 条（基线 103，无新增；少的一条是
   `mod.rs` 里被重写掉的 collapsible if）
 - `cargo build -p mt-app`：通过（唯一告警 `timeline.rs` `project_rows` 未使用，基线已有）
-

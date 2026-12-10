@@ -30,7 +30,12 @@ pub enum LinkClickGesture {
 ///
 /// orca 对文件链接是「不是纯单击就直接打开，Shift 换默认程序」—— 单按 Shift 也算直接打开
 /// （B5 起 mini-term 的 Shift+单击用默认程序打开，口径一致）；Alt 单击同样直接打开主行。
-pub fn link_click_gesture(left_button: bool, platform_mod: bool, shift: bool, alt: bool) -> LinkClickGesture {
+pub fn link_click_gesture(
+    left_button: bool,
+    platform_mod: bool,
+    shift: bool,
+    alt: bool,
+) -> LinkClickGesture {
     if !left_button {
         return LinkClickGesture::Ignore;
     }
@@ -91,7 +96,10 @@ pub enum LinkAction {
 impl LinkAction {
     /// 打开到 mini-term 外面的那几行（orca `external: true`，行首画外链图标）。
     pub fn is_external(self) -> bool {
-        matches!(self, LinkAction::SystemBrowser | LinkAction::RevealInFileManager)
+        matches!(
+            self,
+            LinkAction::SystemBrowser | LinkAction::RevealInFileManager
+        )
     }
 
     /// 打开到应用内网页视图的那一行（orca `external: false`，行首画地球图标）。
@@ -163,7 +171,10 @@ mod tests {
 
     #[test]
     fn 单击弹菜单_修饰键直接打开_shift走备选() {
-        assert_eq!(link_click_gesture(true, false, false, false), LinkClickGesture::Menu);
+        assert_eq!(
+            link_click_gesture(true, false, false, false),
+            LinkClickGesture::Menu
+        );
         assert_eq!(
             link_click_gesture(true, true, false, false),
             LinkClickGesture::Open { alternate: false }
@@ -182,8 +193,14 @@ mod tests {
             LinkClickGesture::Open { alternate: false }
         );
         // 右键 / 中键：不当链接点击（右键另有消息菜单）
-        assert_eq!(link_click_gesture(false, false, false, false), LinkClickGesture::Ignore);
-        assert_eq!(link_click_gesture(false, true, false, false), LinkClickGesture::Ignore);
+        assert_eq!(
+            link_click_gesture(false, false, false, false),
+            LinkClickGesture::Ignore
+        );
+        assert_eq!(
+            link_click_gesture(false, true, false, false),
+            LinkClickGesture::Ignore
+        );
     }
 
     #[test]
@@ -201,7 +218,10 @@ mod tests {
         let plan = link_action_plan(LinkKind::File, true);
         assert_eq!(plan.primary, LinkAction::OpenFile);
         assert_eq!(plan.alternate, Some(LinkAction::OpenDefaultApp));
-        assert_eq!(plan.secondary, vec![LinkAction::RevealInTree, LinkAction::RevealInFileManager]);
+        assert_eq!(
+            plan.secondary,
+            vec![LinkAction::RevealInTree, LinkAction::RevealInFileManager]
+        );
         assert_eq!(plan.direct_action(false), LinkAction::OpenFile);
         assert_eq!(plan.direct_action(true), LinkAction::OpenDefaultApp);
         // 项目外的文件没有文件树可定位
@@ -217,7 +237,10 @@ mod tests {
         assert!(plan.primary.is_external());
         assert!(LinkAction::InAppPreview.is_in_app_web());
         assert_eq!(plan.direct_action(true), LinkAction::InAppPreview);
-        assert_eq!(plan.secondary, vec![LinkAction::RevealInTree, LinkAction::RevealInFileManager]);
+        assert_eq!(
+            plan.secondary,
+            vec![LinkAction::RevealInTree, LinkAction::RevealInFileManager]
+        );
     }
 
     #[test]

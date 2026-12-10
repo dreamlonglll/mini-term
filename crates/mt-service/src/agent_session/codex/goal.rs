@@ -13,7 +13,9 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
-use mt_app_core::agent_session::{GoalChange, GoalStatusChange, ThreadGoal, parse_codex_thread_goal};
+use mt_app_core::agent_session::{
+    GoalChange, GoalStatusChange, ThreadGoal, parse_codex_thread_goal,
+};
 use serde_json::{Value, json};
 
 use super::CodexServerPool;
@@ -105,7 +107,11 @@ impl CodexServerPool {
     }
 
     /// Stop 之前把在跑的目标暂停（读不到目标 / 没开目标功能时什么也不做）。返回是否暂停了。
-    pub async fn pause_active_goal(&self, cwd: &Path, thread_id: &str) -> Result<Option<ThreadGoal>> {
+    pub async fn pause_active_goal(
+        &self,
+        cwd: &Path,
+        thread_id: &str,
+    ) -> Result<Option<ThreadGoal>> {
         let proc_arc = self.ensure_process(cwd).await?;
         let read = proc_arc
             .request("thread/goal/get", json!({ "threadId": thread_id }))

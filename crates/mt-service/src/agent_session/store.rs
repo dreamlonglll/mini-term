@@ -441,8 +441,8 @@ impl AgentSessionDb {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("open sqlite {}", path.display()))?;
+        let conn =
+            Connection::open(path).with_context(|| format!("open sqlite {}", path.display()))?;
         init_connection(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -529,7 +529,12 @@ impl AgentSessionDb {
     }
 
     /// 保存或更新会话线程本体及其全部回合快照（兼容旧入口，内部走 `agent_items`）。
-    pub fn save_thread(&self, state: &AgentThreadState, is_open_tab: bool, tab_order: i64) -> Result<()> {
+    pub fn save_thread(
+        &self,
+        state: &AgentThreadState,
+        is_open_tab: bool,
+        tab_order: i64,
+    ) -> Result<()> {
         let patch = ThreadWritePatch::full_snapshot(state, is_open_tab, tab_order);
         self.apply_patches(&[patch])
     }
@@ -560,7 +565,10 @@ impl AgentSessionDb {
     }
 
     /// §5.1：按首屏视觉行数预算（如 300 行）分页加载全部未关闭页签，超长历史按需向上翻页加载。
-    pub fn load_all_open_tabs_paged(&self, initial_row_budget: usize) -> Result<Vec<AgentThreadState>> {
+    pub fn load_all_open_tabs_paged(
+        &self,
+        initial_row_budget: usize,
+    ) -> Result<Vec<AgentThreadState>> {
         self.load_all_open_tabs_inner(Some(initial_row_budget))
     }
 
@@ -737,7 +745,12 @@ impl AgentSessionDb {
         row_budget: usize,
     ) -> Result<TurnsPage> {
         let conn = self.conn.lock();
-        load_turns_page_conn(&conn, thread_id, Some(end_seq.saturating_add(1)), row_budget)
+        load_turns_page_conn(
+            &conn,
+            thread_id,
+            Some(end_seq.saturating_add(1)),
+            row_budget,
+        )
     }
 
     /// 库里有没有这个会话（含已关掉的页签）：「Forked from」分隔线判断源会话还能不能打开。
@@ -1351,7 +1364,10 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
         cols.iter().any(|c| c == column)
     };
     if !exists {
-        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            [],
+        )?;
     }
     Ok(())
 }
@@ -1390,7 +1406,8 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
     let id = AgentSessionId(row.get::<_, String>(0)?);
     let project_id: String = row.get(1)?;
     let driver_str: String = row.get(2)?;
-    let driver = AgentDriverKind::from_agent_key(&driver_str).unwrap_or(AgentDriverKind::ClaudeStream);
+    let driver =
+        AgentDriverKind::from_agent_key(&driver_str).unwrap_or(AgentDriverKind::ClaudeStream);
     let cwd = PathBuf::from(row.get::<_, String>(3)?);
     let worktree_branch: Option<String> = row.get(4)?;
     let cli_session_id: Option<String> = row.get(5)?;
@@ -1517,7 +1534,9 @@ fn map_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTurn> {
         started_at_ms: row.get(3)?,
         completed_at_ms: row.get(4)?,
         items: serde_json::from_str(&items_raw).unwrap_or_default(),
-        turn_diff: diff_raw.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+        turn_diff: diff_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()),
         cost_usd: row.get(7)?,
         cli_anchor: row.get(8)?,
     })
@@ -1747,10 +1766,17 @@ mod tests {
         assert_eq!(loaded.available_efforts.len(), 1);
         assert_eq!(loaded.permission_mode, PermissionMode::Plan);
         assert_eq!(loaded.pre_plan_mode, Some(PermissionMode::FullAccess));
-        let texts: Vec<&str> = loaded.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+        let texts: Vec<&str> = loaded
+            .queued_prompts
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect();
         assert_eq!(texts, vec!["排队 A", "排队 B"]);
         assert!(loaded.queue_paused, "恢复出来的队列先暂停");
-        assert_eq!(permission_mode_from_db("fullAccess"), PermissionMode::FullAccess);
+        assert_eq!(
+            permission_mode_from_db("fullAccess"),
+            PermissionMode::FullAccess
+        );
         assert_eq!(
             permission_mode_from_db("someFutureMode"),
             PermissionMode::Manual,
@@ -1822,7 +1848,10 @@ mod tests {
         assert_eq!(seqs, vec![1, 2]);
         match &loaded.turns[0].turn_diff {
             Some(TurnDiffRef::GitCheckpoint { before_ref, .. }) => {
-                assert_eq!(before_ref, "refs/miniterm/checkpoints/ns/fork/turn-1-before");
+                assert_eq!(
+                    before_ref,
+                    "refs/miniterm/checkpoints/ns/fork/turn-1-before"
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1906,7 +1935,10 @@ mod tests {
         assert!(!window.has_more);
         assert_eq!(window.turns[1].items.len(), 3);
         let tight = db.load_history_window(&st.id, 3, 1).unwrap();
-        assert_eq!(tight.turns.iter().map(|t| t.seq).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(
+            tight.turns.iter().map(|t| t.seq).collect::<Vec<_>>(),
+            vec![3]
+        );
         assert!(tight.has_more);
     }
 
@@ -1942,16 +1974,21 @@ mod tests {
         );
 
         // 其它状态原样往返，不带 endedAs
-        for status in [ToolStatus::Failed, ToolStatus::Denied, ToolStatus::Completed] {
+        for status in [
+            ToolStatus::Failed,
+            ToolStatus::Denied,
+            ToolStatus::Completed,
+        ] {
             let raw = encode_item_json(&tool_call("t2", status)).unwrap();
             assert!(!raw.contains("endedAs"));
             assert_eq!(decode_item_json(&raw), Some(tool_call("t2", status)));
         }
 
         // 更新版本的未知状态：读成失败
-        let mut v: serde_json::Value =
-            serde_json::from_str(&encode_item_json(&tool_call("t3", ToolStatus::Completed)).unwrap())
-                .unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(
+            &encode_item_json(&tool_call("t3", ToolStatus::Completed)).unwrap(),
+        )
+        .unwrap();
         v["status"] = "pausedForReview".into();
         assert_eq!(
             decode_item_json(&v.to_string()),
@@ -1964,12 +2001,18 @@ mod tests {
             finished: true,
             parent_tool_use_id: Some("task-1".into()),
         };
-        assert_eq!(decode_item_json(&encode_item_json(&sub).unwrap()), Some(sub));
+        assert_eq!(
+            decode_item_json(&encode_item_json(&sub).unwrap()),
+            Some(sub)
+        );
         // 旧库里没有归属字段的正文照常读出，算主线
         let main_raw = r#"{"kind":"assistantText","id":"a","markdown":"hi","finished":true}"#;
         assert!(matches!(
             decode_item_json(main_raw),
-            Some(TimelineItem::AssistantText { parent_tool_use_id: None, .. })
+            Some(TimelineItem::AssistantText {
+                parent_tool_use_id: None,
+                ..
+            })
         ));
     }
 
@@ -2013,7 +2056,8 @@ mod tests {
     #[test]
     fn incremental_tool_write_on_500_turn_session_is_o1() {
         let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
-        let writer = AgentPersistWriter::spawn_with_window(Arc::clone(&db), Duration::from_millis(20));
+        let writer =
+            AgentPersistWriter::spawn_with_window(Arc::clone(&db), Duration::from_millis(20));
 
         let mut st = AgentThreadState::new(
             AgentSessionId("sess-500".into()),
@@ -2101,7 +2145,10 @@ mod tests {
         let stats = db.write_stats();
         assert_eq!(stats.thread_writes, 0, "工具事件不应重写 agent_threads");
         assert_eq!(stats.turn_writes, 0, "工具事件不应重写 500 个历史回合");
-        assert_eq!(stats.item_writes, 1, "同一工具的两次更新在窗口内合并为 1 条 item 写盘");
+        assert_eq!(
+            stats.item_writes, 1,
+            "同一工具的两次更新在窗口内合并为 1 条 item 写盘"
+        );
 
         let loaded = db.load_all_open_tabs().unwrap();
         assert_eq!(loaded[0].turns.len(), 501);
@@ -2264,18 +2311,33 @@ mod tests {
         writer.flush();
         assert!(!writer.draft_unsaved(&id));
 
-        db.conn.lock().execute_batch("ALTER TABLE agent_drafts RENAME TO agent_drafts_gone").unwrap();
+        db.conn
+            .lock()
+            .execute_batch("ALTER TABLE agent_drafts RENAME TO agent_drafts_gone")
+            .unwrap();
         writer.save_draft(id.clone(), draft.clone());
         writer.flush();
         assert!(writer.draft_unsaved(&id), "写不进去：报未保存");
 
-        db.conn.lock().execute_batch("ALTER TABLE agent_drafts_gone RENAME TO agent_drafts").unwrap();
+        db.conn
+            .lock()
+            .execute_batch("ALTER TABLE agent_drafts_gone RENAME TO agent_drafts")
+            .unwrap();
         writer.save_draft(id.clone(), draft);
         writer.flush();
         assert!(!writer.draft_unsaved(&id), "之后存成功：复位");
 
-        db.conn.lock().execute_batch("ALTER TABLE agent_drafts RENAME TO agent_drafts_gone").unwrap();
-        writer.save_draft(id.clone(), ComposerDraft { text: "x".into(), ..Default::default() });
+        db.conn
+            .lock()
+            .execute_batch("ALTER TABLE agent_drafts RENAME TO agent_drafts_gone")
+            .unwrap();
+        writer.save_draft(
+            id.clone(),
+            ComposerDraft {
+                text: "x".into(),
+                ..Default::default()
+            },
+        );
         writer.flush();
         assert!(writer.draft_unsaved(&id));
         writer.delete_draft(id.clone());

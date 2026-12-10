@@ -124,12 +124,18 @@ impl AgentSessionView {
 
     /// 窗口画着的回合范围（窗口没开时 `None`）。
     pub(super) fn history_window_range(&self) -> Option<(u64, u64)> {
-        self.history_window.as_ref().and_then(HistoryWindowView::seq_range)
+        self.history_window
+            .as_ref()
+            .and_then(HistoryWindowView::seq_range)
     }
 
     /// 实时状态变了：窗口里的 rail 列表跟上；实时尾部已经把窗口覆盖住（不该发生）或会话被清空
     /// 时回到实时。
-    pub(super) fn sync_history_window_with_live(&mut self, live: &AgentThreadState, cx: &mut Context<Self>) {
+    pub(super) fn sync_history_window_with_live(
+        &mut self,
+        live: &AgentThreadState,
+        cx: &mut Context<Self>,
+    ) {
         let Some(window) = self.history_window.as_mut() else {
             return;
         };
@@ -211,13 +217,18 @@ impl AgentSessionView {
     /// 「回到最新」：窗口开着先回到实时，再滚到底恢复跟随（orca `jumpToLatest`）。
     pub(super) fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.return_to_live(cx);
-        self.scroller_state.update(cx, |sc, cx| sc.scroll_to_end(cx));
+        self.scroller_state
+            .update(cx, |sc, cx| sc.scroll_to_end(cx));
         cx.notify();
     }
 
     /// 窗口里往上翻一页（只读，不并进会话状态）。
     pub(super) fn trigger_load_older_window(&mut self, cx: &mut Context<Self>) {
-        let Some(before) = self.history_window.as_ref().and_then(|w| w.turns.first()).map(|t| t.seq)
+        let Some(before) = self
+            .history_window
+            .as_ref()
+            .and_then(|w| w.turns.first())
+            .map(|t| t.seq)
         else {
             return;
         };
@@ -313,7 +324,13 @@ mod tests {
     use super::super::timeline::TimelineRow;
     use crate::store::AppStore;
 
-    fn finished_turn(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId, n: usize, user: &str, answer: &str) {
+    fn finished_turn(
+        mgr: &Arc<AgentSessionManager>,
+        id: &AgentSessionId,
+        n: usize,
+        user: &str,
+        answer: &str,
+    ) {
         mgr.apply_driver_events_batch(
             id,
             vec![
@@ -341,7 +358,10 @@ mod tests {
         );
     }
 
-    fn user_bubble_seqs(view: &gpui::Entity<AgentSessionView>, vcx: &gpui::VisualTestContext) -> Vec<u64> {
+    fn user_bubble_seqs(
+        view: &gpui::Entity<AgentSessionView>,
+        vcx: &gpui::VisualTestContext,
+    ) -> Vec<u64> {
         view.read_with(vcx, |v, _| {
             v.cached_rows
                 .iter()
@@ -357,7 +377,9 @@ mod tests {
     /// 它；窗口开着时「回到最新」常显、窗口里的回合不给回到此处 / Fork；点「回到最新」回到实时尾部，
     /// 查找的当前项仍记得那一处（落回整史命中）。
     #[gpui::test]
-    fn r5_30_查找落到未加载的旧消息时开只读历史窗口_回到最新回到实时(cx: &mut gpui::TestAppContext) {
+    fn r5_30_查找落到未加载的旧消息时开只读历史窗口_回到最新回到实时(
+        cx: &mut gpui::TestAppContext,
+    ) {
         cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
         cx.update(crate::toast::init);
@@ -396,7 +418,10 @@ mod tests {
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        assert_eq!(user_bubble_seqs(&view, vcx).first().copied(), Some(first_live));
+        assert_eq!(
+            user_bubble_seqs(&view, vcx).first().copied(),
+            Some(first_live)
+        );
 
         vcx.update(|window, cx| view.update(cx, |v, cx| v.open_chat_find_bar(window, cx)));
         vcx.simulate_input("needle");
@@ -409,14 +434,29 @@ mod tests {
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        assert!(view.read_with(&*vcx, |v, _| v.history_window_shown()), "开了历史窗口");
-        assert_eq!(user_bubble_seqs(&view, vcx), vec![1], "窗口以命中的回合结尾");
-        assert_eq!(view.read_with(&*vcx, |v, _| (v.find.total(), v.find.current_drawn())), (1, Some(0)));
+        assert!(
+            view.read_with(&*vcx, |v, _| v.history_window_shown()),
+            "开了历史窗口"
+        );
+        assert_eq!(
+            user_bubble_seqs(&view, vcx),
+            vec![1],
+            "窗口以命中的回合结尾"
+        );
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| (v.find.total(), v.find.current_drawn())),
+            (1, Some(0))
+        );
         // 窗口里的行只读：不给 Fork
-        assert!(view.read_with(&*vcx, |v, _| v.cached_rows.iter().all(|r| !matches!(
-            r,
-            TimelineRow::AssistantMessage { fork_seq: Some(_), .. }
-        ))));
+        assert!(
+            view.read_with(&*vcx, |v, _| v.cached_rows.iter().all(|r| !matches!(
+                r,
+                TimelineRow::AssistantMessage {
+                    fork_seq: Some(_),
+                    ..
+                }
+            )))
+        );
         // 实时尾部没被并进旧回合
         assert_eq!(
             mgr.snapshot(&id).unwrap().turns.first().map(|t| t.seq),
@@ -429,9 +469,16 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert!(!view.read_with(&*vcx, |v, _| v.history_window_shown()));
-        assert_eq!(user_bubble_seqs(&view, vcx).first().copied(), Some(first_live));
         assert_eq!(
-            view.read_with(&*vcx, |v, _| (v.find.before.total(), v.find.current, v.find.current_drawn())),
+            user_bubble_seqs(&view, vcx).first().copied(),
+            Some(first_live)
+        );
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| (
+                v.find.before.total(),
+                v.find.current,
+                v.find.current_drawn()
+            )),
             (1, 0, None)
         );
 
@@ -443,6 +490,9 @@ mod tests {
             vcx.run_until_parked();
         }
         assert!(view.read_with(&*vcx, |v, _| v.history_window_shown()));
-        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current_drawn()), Some(0));
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.find.current_drawn()),
+            Some(0)
+        );
     }
 }

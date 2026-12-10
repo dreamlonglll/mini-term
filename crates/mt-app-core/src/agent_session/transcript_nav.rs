@@ -35,10 +35,10 @@ impl FoldedText {
 /// `ς` 按 `σ` 算。
 fn fold_variant(c: char) -> char {
     match c {
-        '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' | '\u{2032}' | '\u{2035}' | '\u{2039}'
-        | '\u{203a}' | '\u{ff07}' => '\'',
-        '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{2033}' | '\u{2036}' | '\u{00ab}'
-        | '\u{00bb}' | '\u{ff02}' => '"',
+        '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' | '\u{2032}' | '\u{2035}'
+        | '\u{2039}' | '\u{203a}' | '\u{ff07}' => '\'',
+        '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' | '\u{2033}' | '\u{2036}'
+        | '\u{00ab}' | '\u{00bb}' | '\u{ff02}' => '"',
         '\u{03c2}' => '\u{03c3}',
         other => other,
     }
@@ -109,7 +109,10 @@ pub enum FindStatus {
     Empty,
     NoResults,
     /// 1 起的当前项序号与总数。
-    Position { current: usize, total: usize },
+    Position {
+        current: usize,
+        total: usize,
+    },
 }
 
 pub fn find_status(query: &str, total: usize, current: usize) -> FindStatus {
@@ -207,7 +210,8 @@ pub struct RailOutlineEntry {
 
 /// 列表区高能放下几根刻度：区高 70% 以内，夹在 3..=20。
 pub fn rail_tick_capacity(list_height_px: f32) -> usize {
-    let fit = (list_height_px.max(0.0) * RAIL_MAX_HEIGHT_SHARE / RAIL_TICK_PITCH_PX).floor() as usize;
+    let fit =
+        (list_height_px.max(0.0) * RAIL_MAX_HEIGHT_SHARE / RAIL_TICK_PITCH_PX).floor() as usize;
     fit.clamp(RAIL_MIN_TICKS, RAIL_MAX_TICKS)
 }
 
@@ -396,12 +400,7 @@ pub fn active_rail_item(
         return None;
     }
     let row = if at_bottom { last_row } else { top_row };
-    Some(
-        user_rows
-            .iter()
-            .rposition(|r| *r <= row)
-            .unwrap_or(0),
-    )
+    Some(user_rows.iter().rposition(|r| *r <= row).unwrap_or(0))
 }
 
 /// rail 在列表区里的竖直位置（居中）：返回刻度栏顶边离列表区顶边的距离。
@@ -425,7 +424,9 @@ pub fn rail_preview_top_px(
 /// 列表面板高：全部行的高度（筛选时不缩，输入框不跳）加筛选栏，最高列表区的 60%。
 pub fn rail_panel_height_px(list_height_px: f32, item_count: usize, filter_bar_px: f32) -> f32 {
     let natural = item_count as f32 * RAIL_LIST_ROW_PX + RAIL_LIST_PAD_PX * 2.0 + filter_bar_px;
-    natural.min(list_height_px * RAIL_PANEL_MAX_HEIGHT_SHARE).max(0.0)
+    natural
+        .min(list_height_px * RAIL_PANEL_MAX_HEIGHT_SHARE)
+        .max(0.0)
 }
 
 /// 列表里高亮哪一行：用户移过的那行还在结果里就留着；否则空查询时落在当前读到的那条（不在
@@ -482,7 +483,10 @@ impl RailLandingHold {
             .is_some_and(|(ix, off)| ix == pos.0 && (off - pos.1).abs() <= RAIL_LANDING_SLACK_PX);
         let started = *self.started_ms.get_or_insert(now_ms);
         // 过了等待期才来的这一帧按「已落地」判：闲着时视口不会自己挪，变了就是用户动过
-        if !self.settled && self.pos.is_some() && now_ms.saturating_sub(started) >= RAIL_LANDING_SETTLE_MS {
+        if !self.settled
+            && self.pos.is_some()
+            && now_ms.saturating_sub(started) >= RAIL_LANDING_SETTLE_MS
+        {
             self.settled = true;
         }
         if self.settled {
@@ -559,7 +563,10 @@ mod tests {
         let mut moved = RailLandingHold::default();
         assert!(moved.observe((10, 0.0), 0));
         assert!(moved.observe((8, 30.0), 16));
-        assert!(!moved.observe((7, 0.0), 2_000), "隔了很久再来的帧动了：放手");
+        assert!(
+            !moved.observe((7, 0.0), 2_000),
+            "隔了很久再来的帧动了：放手"
+        );
     }
 
     #[test]
@@ -567,7 +574,10 @@ mod tests {
         assert!(sheet_follows_tail(true, 400.0, 400.0));
         assert!(sheet_follows_tail(true, 395.0, 400.0));
         assert!(sheet_follows_tail(true, 0.0, 0.0), "内容不满一屏");
-        assert!(!sheet_follows_tail(true, 100.0, 400.0), "往上翻过：不抢滚动");
+        assert!(
+            !sheet_follows_tail(true, 100.0, 400.0),
+            "往上翻过：不抢滚动"
+        );
         assert!(!sheet_follows_tail(false, 400.0, 400.0), "结束了：不跟");
     }
 
@@ -595,7 +605,10 @@ mod tests {
         assert_eq!(find_occurrences("Don\u{2019}t stop", &needle).len(), 1);
         let needle = fold_query("\u{201c}x\u{201d}").unwrap();
         assert_eq!(find_occurrences("say \"x\"", &needle).len(), 1);
-        assert_eq!(find_occurrences("λόγος", &fold_query("λόγοσ").unwrap()).len(), 1);
+        assert_eq!(
+            find_occurrences("λόγος", &fold_query("λόγοσ").unwrap()).len(),
+            1
+        );
         assert!(fold_query("   ").is_none());
         // 查询本身的空格保留（不 trim）
         assert_eq!(fold_query(" a ").as_deref(), Some(" a "));
@@ -653,7 +666,10 @@ mod tests {
         let picked = select_rail_ticks(100, &[Some(30), None], 5);
         assert_eq!(picked, vec![0, 30, 50, 74, 99]);
         // 必留项就在抽样里：不变
-        assert_eq!(select_rail_ticks(100, &[Some(50)], 5), vec![0, 25, 50, 74, 99]);
+        assert_eq!(
+            select_rail_ticks(100, &[Some(50)], 5),
+            vec![0, 25, 50, 74, 99]
+        );
         // 首尾不会被挤掉
         let picked = select_rail_ticks(100, &[Some(1), Some(98)], 3);
         assert!(picked.contains(&0) && picked.contains(&99));
@@ -674,7 +690,8 @@ mod tests {
 
     #[test]
     fn 回复预览跳过代码与记号() {
-        let md = "# 标题\n\n```rust\nfn x() {}\n```\n- **第一点** 说明\n1. `code` 第二\n---\n> 引用";
+        let md =
+            "# 标题\n\n```rust\nfn x() {}\n```\n- **第一点** 说明\n1. `code` 第二\n---\n> 引用";
         assert_eq!(assistant_reply_prose(md), "标题 第一点 说明 code 第二 引用");
         let long = "字".repeat(300);
         assert_eq!(assistant_reply_prose(&long).chars().count(), 200);
@@ -699,7 +716,10 @@ mod tests {
     #[test]
     fn 列表行命中不在开头时从命中处起补省略号() {
         assert_eq!(rail_row_display("abc", None), ("abc".into(), None));
-        assert_eq!(rail_row_display("abc", Some(0..1)), ("abc".into(), Some(0..1)));
+        assert_eq!(
+            rail_row_display("abc", Some(0..1)),
+            ("abc".into(), Some(0..1))
+        );
         let (text, mark) = rail_row_display("hello world", Some(6..11));
         assert_eq!(text, "…world");
         assert_eq!(&text[mark.unwrap()], "world");
@@ -721,7 +741,10 @@ mod tests {
         assert_eq!(rail_preview_top_px(220.0, 10, 0, 80.0), 36.5);
         // 夹在列表区内
         assert_eq!(rail_preview_top_px(220.0, 10, 9, 200.0), 20.0);
-        assert_eq!(rail_panel_height_px(1000.0, 3, 40.0), 3.0 * 28.0 + 16.0 + 40.0);
+        assert_eq!(
+            rail_panel_height_px(1000.0, 3, 40.0),
+            3.0 * 28.0 + 16.0 + 40.0
+        );
         assert!((rail_panel_height_px(200.0, 30, 40.0) - 120.0).abs() < 0.01);
     }
 

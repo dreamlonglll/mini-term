@@ -119,7 +119,9 @@ pub fn discover_skills_with_home(
         project_root,
         home,
         kind,
-        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).as_deref(),
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .as_deref(),
         std::env::var_os("CODEX_HOME").map(PathBuf::from).as_deref(),
     )
 }
@@ -335,14 +337,11 @@ fn discover_skills_with_env(
 
     let mut list: Vec<DiscoveredSkill> = by_name.into_values().collect();
     list.sort_by(|a, b| {
-        a.scope
-            .sort_rank()
-            .cmp(&b.scope.sort_rank())
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
+        a.scope.sort_rank().cmp(&b.scope.sort_rank()).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     list
 }
@@ -530,10 +529,7 @@ fn parse_frontmatter(text: &str) -> (ParsedFrontmatter, &str) {
         if let Some((k, raw_v)) = line_no_nl.split_once(':') {
             let key = k.trim();
             let v_trimmed = raw_v.trim();
-            if matches!(
-                v_trimmed,
-                "|" | ">" | "|-" | ">-" | "|+" | ">+"
-            ) {
+            if matches!(v_trimmed, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
                 active_block_key = Some(key.to_ascii_lowercase());
                 active_block_buf.clear();
                 continue;
@@ -552,8 +548,7 @@ fn parse_frontmatter(text: &str) -> (ParsedFrontmatter, &str) {
 fn apply_frontmatter_kv(fm: &mut ParsedFrontmatter, key: &str, val: &str) {
     if key.eq_ignore_ascii_case("name") && fm.name.is_none() {
         fm.name = Some(val.to_string());
-    } else if (key.eq_ignore_ascii_case("display-name")
-        || key.eq_ignore_ascii_case("displayName"))
+    } else if (key.eq_ignore_ascii_case("display-name") || key.eq_ignore_ascii_case("displayName"))
         && fm.display_name.is_none()
     {
         fm.display_name = Some(val.to_string());
@@ -665,7 +660,10 @@ fn read_claude_skill_overrides(
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
-        let Some(obj) = val.get("skillOverrides").and_then(serde_json::Value::as_object) else {
+        let Some(obj) = val
+            .get("skillOverrides")
+            .and_then(serde_json::Value::as_object)
+        else {
             continue;
         };
         // 对齐 Claude CLI / t3code：整张 map 全合法才应用，防止单条非法配置产生半生效状态

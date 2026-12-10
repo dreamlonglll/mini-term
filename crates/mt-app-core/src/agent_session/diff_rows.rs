@@ -79,7 +79,10 @@ pub fn diff_line_counts(added: usize, removed: usize) -> Option<(Option<usize>, 
     if added == 0 && removed == 0 {
         return None;
     }
-    Some(((added > 0).then_some(added), (removed > 0).then_some(removed)))
+    Some((
+        (added > 0).then_some(added),
+        (removed > 0).then_some(removed),
+    ))
 }
 
 /// 补丁里的行号是不是真的。编辑工具（`old_string` / `new_string`）合成的补丁只有一个从 1（或 0）
@@ -205,7 +208,10 @@ mod tests {
         assert_eq!(diff_file_base_name("src/a/b.rs"), "b.rs");
         assert_eq!(diff_file_base_name(r"D:\repo\src\b.rs"), "b.rs");
         assert_eq!(diff_file_base_name("b.rs"), "b.rs");
-        assert_eq!(diff_file_dir_label(r"D:\repo\src\ui\b.rs", r"D:\repo"), "src/ui/");
+        assert_eq!(
+            diff_file_dir_label(r"D:\repo\src\ui\b.rs", r"D:\repo"),
+            "src/ui/"
+        );
         assert_eq!(diff_file_dir_label("d:/Repo/src/b.rs", r"D:\repo\"), "src/");
         assert_eq!(diff_file_dir_label("README.md", "/home/x"), "");
         // 不在 cwd 里：整条路径去掉文件名
@@ -274,8 +280,17 @@ diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @
     #[test]
     fn diff行动词_四档() {
         assert_eq!(DiffRowVerb::of(DiffChangeKind::Added), DiffRowVerb::Added);
-        assert_eq!(DiffRowVerb::of(DiffChangeKind::Deleted), DiffRowVerb::Deleted);
-        assert_eq!(DiffRowVerb::of(DiffChangeKind::Renamed), DiffRowVerb::Renamed);
-        assert_eq!(DiffRowVerb::of(DiffChangeKind::Modified), DiffRowVerb::Edited);
+        assert_eq!(
+            DiffRowVerb::of(DiffChangeKind::Deleted),
+            DiffRowVerb::Deleted
+        );
+        assert_eq!(
+            DiffRowVerb::of(DiffChangeKind::Renamed),
+            DiffRowVerb::Renamed
+        );
+        assert_eq!(
+            DiffRowVerb::of(DiffChangeKind::Modified),
+            DiffRowVerb::Edited
+        );
     }
 }

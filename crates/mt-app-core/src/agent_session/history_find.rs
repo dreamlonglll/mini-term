@@ -123,7 +123,10 @@ impl HistoryHits {
 
     /// 某条消息里第 `occurrence` 处在这段里的序号（超出这条消息的处数时取它的最后一处）。
     pub fn index_of(&self, message_id: &str, occurrence: usize) -> Option<usize> {
-        let at = self.entries.iter().position(|e| e.message_id == message_id)?;
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.message_id == message_id)?;
         let entry = &self.entries[at];
         Some(self.starts[at] + occurrence.min(entry.count.saturating_sub(1)))
     }
@@ -326,7 +329,11 @@ mod tests {
         let drawn = ["1-u", "2-a", "2-a", "2-a", "3-u"];
         assert_eq!(landing_drawn_index(&drawn, "2-a", 0), Some(1));
         assert_eq!(landing_drawn_index(&drawn, "2-a", 2), Some(3));
-        assert_eq!(landing_drawn_index(&drawn, "2-a", 9), Some(3), "画出来的少，落到最后一处");
+        assert_eq!(
+            landing_drawn_index(&drawn, "2-a", 9),
+            Some(3),
+            "画出来的少，落到最后一处"
+        );
         assert_eq!(landing_drawn_index(&drawn, "4-u", 0), None);
     }
 
@@ -335,6 +342,10 @@ mod tests {
         assert_eq!(first_history_landing(3, 0, 2), Some(3));
         assert_eq!(first_history_landing(3, 0, 0), Some(0));
         assert_eq!(first_history_landing(0, 0, 0), None);
-        assert_eq!(first_history_landing(3, 1, 2), None, "画着的有命中时照常从视口顶算");
+        assert_eq!(
+            first_history_landing(3, 1, 2),
+            None,
+            "画着的有命中时照常从视口顶算"
+        );
     }
 }

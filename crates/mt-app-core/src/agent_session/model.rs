@@ -150,9 +150,12 @@ impl PermissionMode {
     /// 这里——它是独立的「交互模式」维度，由 Plan 芯片 / `/plan` 进出。
     pub fn modes_for(driver: AgentDriverKind) -> &'static [Self] {
         match driver {
-            AgentDriverKind::ClaudeStream => {
-                &[Self::Manual, Self::AcceptEdits, Self::Auto, Self::FullAccess]
-            }
+            AgentDriverKind::ClaudeStream => &[
+                Self::Manual,
+                Self::AcceptEdits,
+                Self::Auto,
+                Self::FullAccess,
+            ],
             AgentDriverKind::CodexAppServer => &[Self::Manual, Self::Auto, Self::FullAccess],
             // agy 的 ACP `mode` 只有 default / accept-edits / auto / plan，没有完全放行
             AgentDriverKind::AgyAcp => &[Self::Manual, Self::AcceptEdits, Self::Auto],
@@ -629,7 +632,12 @@ impl ComposerDraft {
         self.text.trim().is_empty()
             && self.tokens.is_empty()
             && self.attachments.is_empty()
-            && self.reply_quote.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self
+                .reply_quote
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
     }
 }
 
@@ -652,7 +660,10 @@ pub enum ToolCategory {
 impl ToolCategory {
     /// 只读类工具在连续出现时可在 UI 自动收束成一组，避免刷屏。
     pub fn is_collapsible_readonly(self) -> bool {
-        matches!(self, Self::Read | Self::Search | Self::ListFiles | Self::Web)
+        matches!(
+            self,
+            Self::Read | Self::Search | Self::ListFiles | Self::Web
+        )
     }
 }
 
@@ -1574,8 +1585,10 @@ impl AgentThreadState {
 
     /// 关闭页签前是否需要二次确认（运行中 / 正在停止 / 有未决审批）。
     pub fn requires_close_confirm(&self) -> bool {
-        matches!(self.status, AgentRunStatus::Working | AgentRunStatus::Stopping)
-            || self.needs_attention()
+        matches!(
+            self.status,
+            AgentRunStatus::Working | AgentRunStatus::Stopping
+        ) || self.needs_attention()
     }
 
     /// 查找与当前 `model` 对应的 `ModelOption`（优先精确匹配 `id`，其次匹配非 `default` 的 `resolved_id`）。
@@ -1641,10 +1654,7 @@ impl AgentThreadState {
 pub fn claude_family_label(model: &str) -> Option<&'static str> {
     let id = model.trim().to_ascii_lowercase();
     let rest = id.strip_prefix("claude-").unwrap_or(&id);
-    let family = rest
-        .split(['-', '[', '@'])
-        .next()
-        .unwrap_or("");
+    let family = rest.split(['-', '[', '@']).next().unwrap_or("");
     match family {
         "fable" => Some("Fable"),
         "opus" => Some("Opus"),

@@ -210,7 +210,10 @@ async fn send_and_wait(
             .unwrap();
         } else if snap.status == AgentRunStatus::Idle
             && snap.turns.len() == turns
-            && snap.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+            && snap
+                .turns
+                .last()
+                .is_some_and(|t| t.completed_at_ms.is_some())
         {
             return (snap, denied);
         }
@@ -241,9 +244,7 @@ fn last_reply(snap: &AgentThreadState) -> String {
 }
 
 fn remember_prompt(ordinal: &str, codeword: &str) -> String {
-    format!(
-        "这是一个记忆测试。请记住{ordinal}暗号：{codeword}。不要使用任何工具，只回复 OK。"
-    )
+    format!("这是一个记忆测试。请记住{ordinal}暗号：{codeword}。不要使用任何工具，只回复 OK。")
 }
 
 const RECALL_PROMPT: &str = "到目前为止我让你记住了哪些暗号？不要使用任何工具，\
@@ -256,18 +257,15 @@ async fn rewind_recall_script(
     expect_pending: impl Fn(&AgentThreadState) -> Option<PendingRewind>,
 ) -> (Option<String>, String, bool, AgentThreadState) {
     send_and_wait(mgr, id, &remember_prompt("第一个", KEPT_CODEWORD), 1).await;
-    let (before, _) = send_and_wait(
-        mgr,
-        id,
-        &remember_prompt("第二个", DROPPED_CODEWORD),
-        2,
-    )
-    .await;
+    let (before, _) = send_and_wait(mgr, id, &remember_prompt("第二个", DROPPED_CODEWORD), 2).await;
     let orig_cli = before.cli_session_id.clone();
     assert!(orig_cli.is_some(), "两轮之后应拿到 CLI 会话 id");
 
     let res = mgr.rewind_to_turn(id, 2, false).unwrap();
-    assert_eq!(res.restored_text, remember_prompt("第二个", DROPPED_CODEWORD));
+    assert_eq!(
+        res.restored_text,
+        remember_prompt("第二个", DROPPED_CODEWORD)
+    );
     let after_rewind = mgr.snapshot(id).unwrap();
     assert_eq!(after_rewind.turns.len(), 1);
     assert_eq!(after_rewind.pending_rewind, expect_pending(&before));
@@ -294,22 +292,24 @@ fn claude_real_rewind_resumes_context_at_kept_turn() {
             Some("haiku"),
             PermissionMode::Manual,
         );
-        let (orig_cli, reply, context_reset, snap) =
-            rewind_recall_script(&mgr, &id, |before| {
-                let anchor = before.turns[0]
-                    .cli_anchor
-                    .clone()
-                    .expect("真实 stream-json 的 assistant 消息应带 uuid 作锚点");
-                assert!(before.turns[1].cli_anchor.is_some());
-                assert_ne!(before.turns[0].cli_anchor, before.turns[1].cli_anchor);
-                Some(PendingRewind::Fork {
-                    anchor,
-                    source_cli_session_id: None,
-                })
+        let (orig_cli, reply, context_reset, snap) = rewind_recall_script(&mgr, &id, |before| {
+            let anchor = before.turns[0]
+                .cli_anchor
+                .clone()
+                .expect("真实 stream-json 的 assistant 消息应带 uuid 作锚点");
+            assert!(before.turns[1].cli_anchor.is_some());
+            assert_ne!(before.turns[0].cli_anchor, before.turns[1].cli_anchor);
+            Some(PendingRewind::Fork {
+                anchor,
+                source_cli_session_id: None,
             })
-            .await;
+        })
+        .await;
         assert!(!context_reset);
-        assert!(reply.contains(KEPT_CODEWORD), "应记得保留回合的暗号: {reply:?}");
+        assert!(
+            reply.contains(KEPT_CODEWORD),
+            "应记得保留回合的暗号: {reply:?}"
+        );
         assert!(
             !reply.contains(DROPPED_CODEWORD),
             "不应记得被截掉回合的暗号: {reply:?}"
@@ -345,16 +345,18 @@ fn codex_real_rewind_fork_and_plan_sandbox_per_turn() {
             None,
             PermissionMode::Manual,
         );
-        let (orig_cli, reply, context_reset, snap) =
-            rewind_recall_script(&mgr, &id, |before| {
-                Some(PendingRewind::Fork {
-                    anchor: before.turns[0].id.clone(),
-                    source_cli_session_id: None,
-                })
+        let (orig_cli, reply, context_reset, snap) = rewind_recall_script(&mgr, &id, |before| {
+            Some(PendingRewind::Fork {
+                anchor: before.turns[0].id.clone(),
+                source_cli_session_id: None,
             })
-            .await;
+        })
+        .await;
         assert!(!context_reset);
-        assert!(reply.contains(KEPT_CODEWORD), "应记得保留回合的暗号: {reply:?}");
+        assert!(
+            reply.contains(KEPT_CODEWORD),
+            "应记得保留回合的暗号: {reply:?}"
+        );
         assert!(
             !reply.contains(DROPPED_CODEWORD),
             "不应记得被截掉回合的暗号: {reply:?}"
@@ -485,7 +487,10 @@ fn agy_real_rewind_starts_fresh_context() {
         );
         let (orig_cli, reply, context_reset, snap) =
             rewind_recall_script(&mgr, &id, |_| Some(PendingRewind::Fresh)).await;
-        assert!(context_reset, "agy 截断后保留了回合却续不上，必须如实报 context_reset");
+        assert!(
+            context_reset,
+            "agy 截断后保留了回合却续不上，必须如实报 context_reset"
+        );
         assert!(
             !reply.contains(DROPPED_CODEWORD),
             "新上下文不应记得被截掉回合的暗号: {reply:?}"

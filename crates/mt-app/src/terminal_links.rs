@@ -198,9 +198,7 @@ fn absolute_on_host(raw: &str, host: &Host) -> Option<PathBuf> {
         // 项目外的 Linux 路径文件页反正打不开,只换项目根下的
         Host::Wsl {
             root, unix_root, ..
-        } => {
-            strip_dir_prefix(raw, unix_root).map(|rest| root.join(rest))
-        }
+        } => strip_dir_prefix(raw, unix_root).map(|rest| root.join(rest)),
         Host::Local { wsl_shell, .. } => {
             if cfg!(windows) {
                 posix_drive_to_windows(raw, *wsl_shell)
@@ -630,7 +628,11 @@ mod tests {
             Some(PathBuf::from(r"C:\Users\u")),
             "Git Bash"
         );
-        assert_eq!(location_candidate(r"\\nas\share\a.txt", &local), None, "网络共享");
+        assert_eq!(
+            location_candidate(r"\\nas\share\a.txt", &local),
+            None,
+            "网络共享"
+        );
         assert_eq!(location_candidate("//nas/share/a.txt", &local), None);
         assert_eq!(
             location_candidate(r"\\wsl.localhost\Ubuntu\etc", &local),
@@ -658,7 +660,9 @@ mod tests {
         let wsl = wsl_host();
         assert_eq!(
             location_candidate("/etc/nginx/nginx.conf", &wsl),
-            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\etc\nginx\nginx.conf")),
+            Some(PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\etc\nginx\nginx.conf"
+            )),
             "项目外的 Linux 路径换成本发行版的 UNC"
         );
         assert_eq!(
@@ -688,10 +692,8 @@ mod tests {
     /// 真实盘上:项目外的文件与文件夹都认,不存在的、相对的、盘符根不认。
     #[test]
     fn 打开所在位置验盘() {
-        let base = std::env::temp_dir().join(format!(
-            "mini-term-terminal-links-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("mini-term-terminal-links-{}", std::process::id()));
         let root = base.join("proj");
         let outside = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
@@ -708,7 +710,11 @@ mod tests {
             Some(normalize(&outside.join("a.log"))),
             "项目外的文件"
         );
-        let dir = format!("{}{}", text(&outside.join("sub")), std::path::MAIN_SEPARATOR);
+        let dir = format!(
+            "{}{}",
+            text(&outside.join("sub")),
+            std::path::MAIN_SEPARATOR
+        );
         assert_eq!(
             location_target(&dir, &host),
             Some(normalize(&outside.join("sub"))),
@@ -727,7 +733,11 @@ mod tests {
         assert_eq!(location_target("outside/a.log", &host), None, "相对路径");
         if cfg!(windows) {
             assert_eq!(location_target(r"C:\", &host), None, "盘符根");
-            assert_eq!(location_target("/c", &host), None, "命令行开关 /c 换出来的盘符根");
+            assert_eq!(
+                location_target("/c", &host),
+                None,
+                "命令行开关 /c 换出来的盘符根"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&base);
@@ -880,10 +890,8 @@ mod tests {
         use mt_ui::terminal::TerminalLink;
         use mt_ui::{TerminalStyle, TerminalTheme, TerminalView};
 
-        let base = std::env::temp_dir().join(format!(
-            "mini-term-terminal-reveal-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("mini-term-terminal-reveal-{}", std::process::id()));
         let root = base.join("proj");
         let outside = base.join("logs");
         std::fs::create_dir_all(&root).unwrap();

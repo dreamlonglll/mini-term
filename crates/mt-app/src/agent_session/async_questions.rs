@@ -22,7 +22,11 @@ use super::theme::{ChatTokens, ChatTypography};
 
 /// 卡片上平铺的一道题：(所属消息 id, 题号, 题)。
 fn shown_questions(state: &AgentThreadState) -> Vec<(String, usize, AsyncQuestion)> {
-    let queued: Vec<&str> = state.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+    let queued: Vec<&str> = state
+        .queued_prompts
+        .iter()
+        .map(|q| q.text.as_str())
+        .collect();
     visible_async_questions(&state.async_questions, &queued)
         .into_iter()
         .flat_map(|set| {
@@ -134,7 +138,11 @@ impl AgentSessionView {
                         div()
                             .text_color(tokens.text_strong)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr!("agentSession", "asyncQuestionTitle", agent = state.driver.label())),
+                            .child(tr!(
+                                "agentSession",
+                                "asyncQuestionTitle",
+                                agent = state.driver.label()
+                            )),
                     )
                     .child(
                         div()
@@ -165,53 +173,56 @@ impl AgentSessionView {
                     })),
             );
 
-        let rows = shown.iter().enumerate().map(|(row_ix, (item_id, q_ix, question))| {
-            let picked = self.async_pick(item_id, *q_ix);
-            let options = question.options.iter().enumerate().map(|(opt_ix, label)| {
-                let selected = picked == Some(opt_ix);
-                let item = item_id.clone();
-                let q = *q_ix;
-                div()
-                    .id(("agent-async-option", row_ix * 64 + opt_ix))
-                    .debug_selector(move || format!("agent-async-option-{row_ix}-{opt_ix}"))
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(selected, |el| {
-                        el.border_color(tokens.accent)
-                            .bg(ui::with_alpha(tokens.accent, 0.12))
-                            .text_color(tokens.text_strong)
-                    })
-                    .when(!selected, |el| {
-                        el.border_color(tokens.border_card)
-                            .text_color(tokens.text_body)
-                            .hover(move |s| s.bg(tokens.hover_bg))
-                    })
-                    .child(label.clone())
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
-                        if ev.click_count() > 1 {
-                            return;
-                        }
-                        this.toggle_async_pick(item.clone(), q, opt_ix, cx);
-                    }))
-            });
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
+        let rows = shown
+            .iter()
+            .enumerate()
+            .map(|(row_ix, (item_id, q_ix, question))| {
+                let picked = self.async_pick(item_id, *q_ix);
+                let options = question.options.iter().enumerate().map(|(opt_ix, label)| {
+                    let selected = picked == Some(opt_ix);
+                    let item = item_id.clone();
+                    let q = *q_ix;
                     div()
-                        .text_color(tokens.text_body)
-                        .child(question.title.clone()),
-                )
-                .when(!question.options.is_empty(), |el| {
-                    el.child(div().flex().flex_wrap().gap(px(4.0)).children(options))
-                })
-        });
+                        .id(("agent-async-option", row_ix * 64 + opt_ix))
+                        .debug_selector(move || format!("agent-async-option-{row_ix}-{opt_ix}"))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.border_color(tokens.accent)
+                                .bg(ui::with_alpha(tokens.accent, 0.12))
+                                .text_color(tokens.text_strong)
+                        })
+                        .when(!selected, |el| {
+                            el.border_color(tokens.border_card)
+                                .text_color(tokens.text_body)
+                                .hover(move |s| s.bg(tokens.hover_bg))
+                        })
+                        .child(label.clone())
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
+                            if ev.click_count() > 1 {
+                                return;
+                            }
+                            this.toggle_async_pick(item.clone(), q, opt_ix, cx);
+                        }))
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_color(tokens.text_body)
+                            .child(question.title.clone()),
+                    )
+                    .when(!question.options.is_empty(), |el| {
+                        el.child(div().flex().flex_wrap().gap(px(4.0)).children(options))
+                    })
+            });
 
         let send_btn = div()
             .id("agent-async-question-send")

@@ -14,13 +14,12 @@ use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
     DriverEvent, ForkMode, ForkOrigin, HistoryFindEntry, InteractionRecord, InteractionReply,
-    MessageAttachment,
-    NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome,
-    QuestionRecordAnswer, QueuedEditOutcome, RailOutlineEntry, ReplyQuote, SkillOption,
-    StatusChangeNotice,
-    TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus, build_fork_catch_up_prompt,
-    collect_edit_touched_paths, fork_mode, inherit_turns_for_fork, is_skill_reload_command,
-    reconcile_interrupted_on_load, reduce_events_batch, with_history_catch_up,
+    MessageAttachment, NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode,
+    PlanRecordOutcome, QuestionRecordAnswer, QueuedEditOutcome, RailOutlineEntry, ReplyQuote,
+    SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
+    build_fork_catch_up_prompt, collect_edit_touched_paths, fork_mode, inherit_turns_for_fork,
+    is_skill_reload_command, reconcile_interrupted_on_load, reduce_events_batch,
+    with_history_catch_up,
 };
 use mt_project::git::{CheckpointNamespace, CheckpointPhase};
 use parking_lot::RwLock;
@@ -226,7 +225,12 @@ impl AgentSessionManager {
     pub fn open(data_dir: &Path, binaries: DriverBinaryConfig) -> Arc<Self> {
         let db = Arc::new(AgentSessionDb::open_or_fallback(data_dir));
         let runtime = crate::terminal_session::runtime_handle();
-        Self::from_parts(db, binaries, runtime, CheckpointNamespace::for_data_dir(data_dir))
+        Self::from_parts(
+            db,
+            binaries,
+            runtime,
+            CheckpointNamespace::for_data_dir(data_dir),
+        )
     }
 
     /// 测试/只读入口：使用内存 SQLite 库并复跑在共享 tokio 运行时上（调用方无需依赖 `tokio`）。
@@ -239,7 +243,12 @@ impl AgentSessionManager {
     /// 无头测试入口：使用内存 SQLite 库与调用方提供的 tokio 运行时句柄。
     pub fn open_in_memory(binaries: DriverBinaryConfig, runtime: Handle) -> Result<Arc<Self>> {
         let db = Arc::new(AgentSessionDb::open_in_memory()?);
-        Ok(Self::from_parts(db, binaries, runtime, random_checkpoint_ns()))
+        Ok(Self::from_parts(
+            db,
+            binaries,
+            runtime,
+            random_checkpoint_ns(),
+        ))
     }
 
     fn from_parts(
@@ -341,7 +350,8 @@ impl AgentSessionManager {
         }
         drop(map);
         // 重新编的号回写库里、计数器接在后面：之后新开 / 分叉的页签不会和旧页签撞号
-        self.tab_order_seq.store(orders.len() as i64, Ordering::Release);
+        self.tab_order_seq
+            .store(orders.len() as i64, Ordering::Release);
         if let Err(err) = self.db.renumber_tab_orders(&orders) {
             tracing::warn!(error = %err, "回写 GUI 会话页签顺序失败");
         }
@@ -469,12 +479,15 @@ impl AgentSessionManager {
         state.permission_mode = req.permission_mode;
 
         let tab_order = self.next_tab_order();
-        self.persist.enqueue(
-            ThreadWritePatch::meta_only(&state, true, tab_order),
-            true,
-        );
+        self.persist
+            .enqueue(ThreadWritePatch::meta_only(&state, true, tab_order), true);
 
-        let slot = Arc::new(SessionSlot::new(state.clone(), false, req.ephemeral, tab_order));
+        let slot = Arc::new(SessionSlot::new(
+            state.clone(),
+            false,
+            req.ephemeral,
+            tab_order,
+        ));
         self.sessions.write().insert(id.clone(), slot);
         self.emit_structural(&id, &req.project_id, None);
         self.refresh_skills(&id);
@@ -488,7 +501,11 @@ impl AgentSessionManager {
                         &sid,
                         DriverEvent::Notice {
                             level: NoticeLevel::Error,
-                            text: mt_i18n::tr!("agentSession", "noticeConnectFailed", err = format!("{err:#}")),
+                            text: mt_i18n::tr!(
+                                "agentSession",
+                                "noticeConnectFailed",
+                                err = format!("{err:#}")
+                            ),
                         },
                     );
                 }
@@ -552,8 +569,7 @@ impl AgentSessionManager {
 
         // 若本地尚无缓存回合，尝试借用 mt-ai 的本机历史阅读器做首屏快速填充
         if state.turns.is_empty() {
-            if let Some(turns) =
-                load_local_preview_turns(req.driver, &req.cli_session_id, &req.cwd)
+            if let Some(turns) = load_local_preview_turns(req.driver, &req.cli_session_id, &req.cwd)
             {
                 state.turns = turns;
             }
@@ -675,8 +691,10 @@ impl AgentSessionManager {
             ) {
                 tracing::debug!(error = %err, "分叉会话复制 checkpoint 引用未成（不在 Git 仓库等）");
             }
-            self.persist
-                .enqueue(ThreadWritePatch::full_snapshot(&state, true, tab_order), true);
+            self.persist.enqueue(
+                ThreadWritePatch::full_snapshot(&state, true, tab_order),
+                true,
+            );
             if state.has_older_turns
                 && let Some(first) = first_loaded_seq
             {
@@ -686,7 +704,12 @@ impl AgentSessionManager {
             }
         }
 
-        let new_slot = Arc::new(SessionSlot::new(state.clone(), false, slot.ephemeral, tab_order));
+        let new_slot = Arc::new(SessionSlot::new(
+            state.clone(),
+            false,
+            slot.ephemeral,
+            tab_order,
+        ));
         self.sessions.write().insert(fork_id.clone(), new_slot);
         self.emit_structural(&fork_id, &project_id, None);
 
@@ -698,7 +721,11 @@ impl AgentSessionManager {
                     &sid,
                     DriverEvent::Notice {
                         level: NoticeLevel::Error,
-                        text: mt_i18n::tr!("agentSession", "noticeConnectFailed", err = format!("{err:#}")),
+                        text: mt_i18n::tr!(
+                            "agentSession",
+                            "noticeConnectFailed",
+                            err = format!("{err:#}")
+                        ),
                     },
                 );
             }
@@ -713,7 +740,10 @@ impl AgentSessionManager {
 
     /// 重新打开一个已关掉页签的会话（「Forked from」分隔线点源会话）：已开着直接返回快照，库里没有
     /// 返回 `None`。只读库里的首屏一页，不连接驱动。
-    pub fn reopen_session(self: &Arc<Self>, id: &AgentSessionId) -> Result<Option<AgentThreadState>> {
+    pub fn reopen_session(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+    ) -> Result<Option<AgentThreadState>> {
         if let Some(snap) = self.snapshot(id) {
             return Ok(Some(snap));
         }
@@ -936,7 +966,11 @@ impl AgentSessionManager {
 
         let (model, effort, mode) = {
             let st = slot.state.read();
-            (st.model.clone(), st.reasoning_effort.clone(), st.permission_mode)
+            (
+                st.model.clone(),
+                st.reasoning_effort.clone(),
+                st.permission_mode,
+            )
         };
 
         // portable 分叉欠着的历史：随第一条消息一起交给新的 agent 会话（气泡里仍只显示用户原文）
@@ -1023,7 +1057,12 @@ impl AgentSessionManager {
                 .filter(|t| t.seq <= origin.through_seq)
                 .cloned()
                 .collect();
-            (st.id.clone(), origin.through_seq, st.has_older_turns, loaded)
+            (
+                st.id.clone(),
+                origin.through_seq,
+                st.has_older_turns,
+                loaded,
+            )
         };
         let turns = if has_older && !slot.ephemeral {
             self.db
@@ -1069,7 +1108,11 @@ impl AgentSessionManager {
                 outcome: TurnOutcome::Failed,
                 error: Some(AgentErrorInfo {
                     code: mt_app_core::agent_session::SEND_FAILED_CODE.into(),
-                    message: mt_i18n::tr!("agentSession", "noticeSendFailed", err = format!("{err:#}")),
+                    message: mt_i18n::tr!(
+                        "agentSession",
+                        "noticeSendFailed",
+                        err = format!("{err:#}")
+                    ),
                     auth_required: false,
                 }),
                 cost_usd: None,
@@ -1154,7 +1197,8 @@ impl AgentSessionManager {
                     ) => Some(restore_mode.unwrap_or(PermissionMode::Manual)),
                     _ => None,
                 };
-                let summary = format_approval_decision_summary(target_interaction.as_ref(), decision);
+                let summary =
+                    format_approval_decision_summary(target_interaction.as_ref(), decision);
                 (request_id.clone(), is_denied, restore, summary)
             }
             InteractionReply::QuestionAnswers {
@@ -1352,7 +1396,9 @@ impl AgentSessionManager {
                 // 在跑的目标先暂停，否则打断后 Codex 马上又开下一回合
                 self.pause_codex_goal_for_stop(id, &cwd, thread_id).await;
                 if let Some(tid) = turn_id {
-                    self.codex_pool.interrupt_turn(&cwd, thread_id, &tid).await?;
+                    self.codex_pool
+                        .interrupt_turn(&cwd, thread_id, &tid)
+                        .await?;
                 }
             }
             ActiveDriverHandle::Claude(proc_arc) => {
@@ -1384,7 +1430,11 @@ impl AgentSessionManager {
                     &sid,
                     DriverEvent::Notice {
                         level: NoticeLevel::Warning,
-                        text: mt_i18n::tr!("agentSession", "noticeStopTaskFailed", err = format!("{err:#}")),
+                        text: mt_i18n::tr!(
+                            "agentSession",
+                            "noticeStopTaskFailed",
+                            err = format!("{err:#}")
+                        ),
                     },
                 );
             }
@@ -1445,8 +1495,8 @@ impl AgentSessionManager {
                             Err(err) => last_err = Some(err),
                         }
                     }
-                    let falls_back = mode == PermissionMode::FullAccess
-                        && !proc_arc.launched_full_access();
+                    let falls_back =
+                        mode == PermissionMode::FullAccess && !proc_arc.launched_full_access();
                     if falls_back {
                         // 不论退到哪档，下次拉起进程都以完全访问启动
                         slot.full_access_on_launch.store(true, Ordering::Release);
@@ -1518,7 +1568,11 @@ impl AgentSessionManager {
                                 &sid,
                                 DriverEvent::Notice {
                                     level: NoticeLevel::Warning,
-                                    text: mt_i18n::tr!("agentSession", "noticeSetPermissionFailed", err = format!("{err:#}")),
+                                    text: mt_i18n::tr!(
+                                        "agentSession",
+                                        "noticeSetPermissionFailed",
+                                        err = format!("{err:#}")
+                                    ),
                                 },
                             );
                         }
@@ -1547,7 +1601,11 @@ impl AgentSessionManager {
                             &sid,
                             DriverEvent::Notice {
                                 level: NoticeLevel::Warning,
-                                text: mt_i18n::tr!("agentSession", "noticeSetModelFailed", err = format!("{err:#}")),
+                                text: mt_i18n::tr!(
+                                    "agentSession",
+                                    "noticeSetModelFailed",
+                                    err = format!("{err:#}")
+                                ),
                             },
                         );
                     }
@@ -1577,7 +1635,11 @@ impl AgentSessionManager {
                                 &sid,
                                 DriverEvent::Notice {
                                     level: NoticeLevel::Warning,
-                                    text: mt_i18n::tr!("agentSession", "noticeSetModelFailed", err = format!("{err:#}")),
+                                    text: mt_i18n::tr!(
+                                        "agentSession",
+                                        "noticeSetModelFailed",
+                                        err = format!("{err:#}")
+                                    ),
                                 },
                             );
                         }
@@ -1606,7 +1668,11 @@ impl AgentSessionManager {
                             &sid,
                             DriverEvent::Notice {
                                 level: NoticeLevel::Warning,
-                                text: mt_i18n::tr!("agentSession", "noticeSetEffortFailed", err = format!("{err:#}")),
+                                text: mt_i18n::tr!(
+                                    "agentSession",
+                                    "noticeSetEffortFailed",
+                                    err = format!("{err:#}")
+                                ),
                             },
                         );
                     }
@@ -1636,7 +1702,11 @@ impl AgentSessionManager {
                                 &sid,
                                 DriverEvent::Notice {
                                     level: NoticeLevel::Warning,
-                                    text: mt_i18n::tr!("agentSession", "noticeSetEffortFailed", err = format!("{err:#}")),
+                                    text: mt_i18n::tr!(
+                                        "agentSession",
+                                        "noticeSetEffortFailed",
+                                        err = format!("{err:#}")
+                                    ),
                                 },
                             );
                         }
@@ -1681,8 +1751,8 @@ impl AgentSessionManager {
             let mut st = slot.state.write();
             let (result, to_send) = f(&mut st);
             // 排队消息随附加状态落盘（进程崩溃 / 重启不丢）
-            let patch = (!slot.ephemeral)
-                .then(|| ThreadWritePatch::meta_only(&st, true, slot.tab_order));
+            let patch =
+                (!slot.ephemeral).then(|| ThreadWritePatch::meta_only(&st, true, slot.tab_order));
             (result, to_send, st.project_id.clone(), patch)
         };
         if let Some(patch) = patch {
@@ -1774,7 +1844,11 @@ impl AgentSessionManager {
     /// 运行中且支持插话时插话发送；空闲时直接发送；运行中 / 停止中但不支持插话时「打断并发送」——
     /// 挪到队首、打断当前回合，收尾后立刻发它。连接中只置顶。
     /// 返回实际去向（`Dropped` = 这条已经不在 / 等打断后再发 / 只是被置顶）。
-    pub fn send_queued_now(self: &Arc<Self>, id: &AgentSessionId, queue_id: u64) -> SubmissionRoute {
+    pub fn send_queued_now(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+        queue_id: u64,
+    ) -> SubmissionRoute {
         let mut needs_interrupt = false;
         let route = self
             .mutate_queue(id, |st| {
@@ -2044,9 +2118,21 @@ impl AgentSessionManager {
             .cloned()
             .ok_or_else(|| anyhow!("会话不存在"))?;
 
-        let (cwd, driver, restored_text, restored_attachments, restored_reply_to, tail_turns, kept_last, has_older) = {
+        let (
+            cwd,
+            driver,
+            restored_text,
+            restored_attachments,
+            restored_reply_to,
+            tail_turns,
+            kept_last,
+            has_older,
+        ) = {
             let st = slot.state.read();
-            if matches!(st.status, AgentRunStatus::Working | AgentRunStatus::Stopping) {
+            if matches!(
+                st.status,
+                AgentRunStatus::Working | AgentRunStatus::Stopping
+            ) {
                 anyhow::bail!("请先停止当前正在运行的回合再执行回退");
             }
             let turn = st
@@ -2083,11 +2169,15 @@ impl AgentSessionManager {
         // 截断点之前的回合一个都没载入内存（分页）时，从库里补载截断点前的一页：既要拿到续接锚点，
         // 也要让内存里留有回合——否则下一回合会从 seq 1 重新编号，覆盖库里的旧回合。
         let backfill = if kept_last.is_none() && has_older {
-            Some(self.db.load_turns_page(id, Some(turn_seq), REWIND_BACKFILL_ROWS)?)
+            Some(
+                self.db
+                    .load_turns_page(id, Some(turn_seq), REWIND_BACKFILL_ROWS)?,
+            )
         } else {
             None
         };
-        let kept_last = kept_last.or_else(|| backfill.as_ref().and_then(|p| p.turns.last().cloned()));
+        let kept_last =
+            kept_last.or_else(|| backfill.as_ref().and_then(|p| p.turns.last().cloned()));
 
         let mut restored_files_count = 0usize;
         if restore_files {
@@ -2165,7 +2255,9 @@ impl AgentSessionManager {
                         .or_else(|| val.get("url"))
                         .and_then(|v| v.as_str())
                         .map(|u| mt_i18n::tr!("agentSession", "noticeCodexLoginUrl", url = u))
-                        .unwrap_or_else(|| mt_i18n::t("agentSession", "noticeCodexLoginStarted").to_string());
+                        .unwrap_or_else(|| {
+                            mt_i18n::t("agentSession", "noticeCodexLoginStarted").to_string()
+                        });
                     mgr.apply_driver_event(
                         &sid,
                         DriverEvent::Notice {
@@ -2179,7 +2271,11 @@ impl AgentSessionManager {
                         &sid,
                         DriverEvent::Notice {
                             level: NoticeLevel::Error,
-                            text: mt_i18n::tr!("agentSession", "noticeCodexLoginFailed", err = format!("{err:#}")),
+                            text: mt_i18n::tr!(
+                                "agentSession",
+                                "noticeCodexLoginFailed",
+                                err = format!("{err:#}")
+                            ),
                         },
                     );
                 }
@@ -2261,13 +2357,12 @@ impl AgentSessionManager {
             if interrupt_first {
                 let interrupted = tokio::time::timeout(CLOSE_INTERRUPT_TIMEOUT, async {
                     match &handle {
-                        ActiveDriverHandle::Codex { thread_id } => match turn_id
-                            .as_deref()
-                            .filter(|t| !t.starts_with("optimistic-"))
-                        {
-                            Some(tid) => codex_pool.interrupt_turn(&cwd, thread_id, tid).await,
-                            None => Ok(()),
-                        },
+                        ActiveDriverHandle::Codex { thread_id } => {
+                            match turn_id.as_deref().filter(|t| !t.starts_with("optimistic-")) {
+                                Some(tid) => codex_pool.interrupt_turn(&cwd, thread_id, tid).await,
+                                None => Ok(()),
+                            }
+                        }
                         ActiveDriverHandle::Claude(proc_arc) => proc_arc.interrupt().await,
                         ActiveDriverHandle::Agy { session_id } => {
                             agy_pool.cancel_turn(&cwd, session_id).await
@@ -2544,7 +2639,9 @@ impl AgentSessionManager {
             AgentDriverKind::CodexAppServer => {
                 let res = self
                     .codex_pool
-                    .attach_thread(cwd, resume_id, fork, fork_at, model, mode, ephemeral, drv_tx)
+                    .attach_thread(
+                        cwd, resume_id, fork, fork_at, model, mode, ephemeral, drv_tx,
+                    )
                     .await
                     .context("连接 Codex app-server 失败")?;
                 let mut events = Vec::with_capacity(2);
@@ -2821,8 +2918,15 @@ fn random_checkpoint_ns() -> CheckpointNamespace {
 }
 
 /// 克隆 `seq >= from_seq` 的回合（回滚只看这一段；克隆后释放会话读锁，再做 git 操作）。
-fn turns_from(turns: &[mt_app_core::agent_session::AgentTurn], from_seq: u64) -> Vec<mt_app_core::agent_session::AgentTurn> {
-    turns.iter().filter(|t| t.seq >= from_seq).cloned().collect()
+fn turns_from(
+    turns: &[mt_app_core::agent_session::AgentTurn],
+    from_seq: u64,
+) -> Vec<mt_app_core::agent_session::AgentTurn> {
+    turns
+        .iter()
+        .filter(|t| t.seq >= from_seq)
+        .cloned()
+        .collect()
 }
 
 /// 「把工作区回滚到 `turn_seq` 执行前」的计划：回到目标回合的回合前快照，回滚范围逐回合确定——
@@ -3000,7 +3104,9 @@ fn build_interaction_record(
     at_ms: i64,
 ) -> Option<InteractionRecord> {
     fn non_blank(s: Option<&str>) -> Option<String> {
-        s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        s.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
     match (interaction?, reply) {
         (
@@ -3031,9 +3137,7 @@ fn build_interaction_record(
                 ApprovalDetail::FileChange { path, reason, .. } => {
                     (non_blank(Some(path)), reason.as_deref())
                 }
-                ApprovalDetail::Generic { description, .. } => {
-                    (non_blank(Some(description)), None)
-                }
+                ApprovalDetail::Generic { description, .. } => (non_blank(Some(description)), None),
             };
             Some(InteractionRecord::Approval {
                 tone,
@@ -3051,10 +3155,13 @@ fn build_interaction_record(
             let (outcome, said) = match decision {
                 ApprovalDecision::AllowOnce
                 | ApprovalDecision::AllowForSession
-                | ApprovalDecision::AllowWithSuggestion { .. } => (PlanRecordOutcome::Approved, None),
-                ApprovalDecision::Deny { reason } => {
-                    (PlanRecordOutcome::KeepPlanning, non_blank(reason.as_deref()))
+                | ApprovalDecision::AllowWithSuggestion { .. } => {
+                    (PlanRecordOutcome::Approved, None)
                 }
+                ApprovalDecision::Deny { reason } => (
+                    PlanRecordOutcome::KeepPlanning,
+                    non_blank(reason.as_deref()),
+                ),
                 ApprovalDecision::CancelTurn => (PlanRecordOutcome::Cancelled, None),
             };
             Some(InteractionRecord::Plan {
@@ -3125,7 +3232,10 @@ mod interaction_record_tests {
         let rec = |d| build_interaction_record(Some(&p), &approve(d), 42).unwrap();
         for (decision, tone) in [
             (ApprovalDecision::AllowOnce, ApprovalRecordTone::Allowed),
-            (ApprovalDecision::AllowForSession, ApprovalRecordTone::AllowedForSession),
+            (
+                ApprovalDecision::AllowForSession,
+                ApprovalRecordTone::AllowedForSession,
+            ),
             (
                 ApprovalDecision::AllowWithSuggestion {
                     payload_json: "{}".into(),
@@ -3148,8 +3258,14 @@ mod interaction_record_tests {
         }
         // 空白理由不算用户说了话
         assert!(matches!(
-            rec(ApprovalDecision::Deny { reason: Some("   ".into()) }),
-            InteractionRecord::Approval { tone: ApprovalRecordTone::Denied, said: None, .. }
+            rec(ApprovalDecision::Deny {
+                reason: Some("   ".into())
+            }),
+            InteractionRecord::Approval {
+                tone: ApprovalRecordTone::Denied,
+                said: None,
+                ..
+            }
         ));
     }
 
@@ -3174,7 +3290,10 @@ mod interaction_record_tests {
         ));
         assert!(matches!(
             rec(ApprovalDecision::CancelTurn),
-            InteractionRecord::Plan { outcome: PlanRecordOutcome::Cancelled, .. }
+            InteractionRecord::Plan {
+                outcome: PlanRecordOutcome::Cancelled,
+                ..
+            }
         ));
     }
 
@@ -3224,7 +3343,10 @@ mod interaction_record_tests {
         );
         assert_eq!(build_interaction_record(None, &reply, 1), None);
         // 交互类型与回复对不上（审批收到了提问答案）也不留
-        assert_eq!(build_interaction_record(Some(&bash_approval()), &reply, 1), None);
+        assert_eq!(
+            build_interaction_record(Some(&bash_approval()), &reply, 1),
+            None
+        );
     }
 }
 
@@ -3232,7 +3354,12 @@ mod interaction_record_tests {
 mod tab_order_tests {
     use super::*;
 
-    fn seed(db: &AgentSessionDb, project: &str, tab_order: i64, created_at_ms: i64) -> AgentSessionId {
+    fn seed(
+        db: &AgentSessionDb,
+        project: &str,
+        tab_order: i64,
+        created_at_ms: i64,
+    ) -> AgentSessionId {
         let id = AgentSessionId(Uuid::new_v4().to_string());
         let state = AgentThreadState::new(
             id.clone(),
@@ -3322,10 +3449,15 @@ mod tab_order_tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let mgr = Arc::clone(&mgr);
-                std::thread::spawn(move || (0..50).map(|_| mgr.next_tab_order()).collect::<Vec<_>>())
+                std::thread::spawn(move || {
+                    (0..50).map(|_| mgr.next_tab_order()).collect::<Vec<_>>()
+                })
             })
             .collect();
-        let mut all: Vec<i64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let mut all: Vec<i64> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
         let n = all.len();
         all.sort_unstable();
         all.dedup();

@@ -501,10 +501,16 @@ fn 会话正文放行本地文件链接_远程文档不放行() {
     ] {
         let sanitized = sanitize_session_markdown(blocked);
         let ast = markdown::to_mdast(&sanitized, &ParseOptions::gfm()).unwrap();
-        assert!(!contains_active_markdown_construct(&ast), "{blocked} → {sanitized}");
+        assert!(
+            !contains_active_markdown_construct(&ast),
+            "{blocked} → {sanitized}"
+        );
     }
     // 图片在会话里照旧只留 alt
     let image = sanitize_session_markdown("![shot](docs/a.png)\n");
     let ast = markdown::to_mdast(&image, &ParseOptions::gfm()).unwrap();
-    assert!(!contains_network_loading_markdown_construct(&ast), "{image}");
+    assert!(
+        !contains_network_loading_markdown_construct(&ast),
+        "{image}"
+    );
 }
