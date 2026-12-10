@@ -29,11 +29,10 @@ use gpui::{
     Subscription, Task, Window, actions, canvas, div,
     prelude::FluentBuilder as _, px, relative,
 };
-use gpui_component::Sizable as _;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::diff::DiffState;
 use gpui_component::input::{
-    InlineToken, InlineTokenClickEvent, Input, InputContent, InputEvent, InputState, TextareaState,
+    InlineToken, InlineTokenClickEvent, InputContent, InputEvent, InputState, TextareaState,
 };
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
@@ -89,6 +88,7 @@ mod context_ring;
 mod diff_view;
 #[cfg(test)]
 mod e2e_fix_tests;
+mod find;
 mod goal;
 mod icons;
 mod interaction;
@@ -97,8 +97,11 @@ mod math;
 mod message_rows;
 mod new_dialog;
 mod prompt_suggestion;
+mod rail;
+mod roster;
 mod scroller;
 mod side_chat;
+mod subagent_sheet;
 mod theme;
 mod timeline;
 mod tool_words;
@@ -129,7 +132,7 @@ impl EventEmitter<AgentViewEvent> for AgentSessionView {}
 use code_block::SessionCodeFeedback;
 use diff_view::DiffStateCache;
 use icons::{
-    ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
+    ICON_ALERT, ICON_ARROW_DOWN, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
     ICON_CLOSE, ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PLUS,
     ICON_PAPERCLIP, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
 };
@@ -137,7 +140,7 @@ use scroller::ChatScrollerState;
 use interaction::InteractionCardState;
 use theme::{ChatTokens, ChatTypography};
 use timeline::{
-    HistoryLoaderPhase, ProjectOptions, TimelineRow, WorkLogEntry, find_matching_rows, project_rows_with_options,
+    HistoryLoaderPhase, ProjectOptions, TimelineRow, WorkLogEntry, project_rows_with_options,
     render_row, render_task_row, session_markdown_style,
 };
 
@@ -388,10 +391,16 @@ pub struct AgentSessionView {
     fork_pending: Option<u64>,
     /// 分叉会话的源会话还在不在库里（`None` = 还没查）：不在时分隔线只写「Forked from another chat」。
     fork_source_missing: Option<bool>,
+    /// 消息导航 rail（R5#3）：悬停 / 键盘 / 列表面板 / 全史大纲。
+    rail: rail::RailState,
     find_bar_open: bool,
     find_input: Entity<InputState>,
-    find_matches: Vec<usize>,
-    find_current: usize,
+    /// 会话内查找的命中与自管正文 state（R5#4，见 `find.rs`）。
+    find: find::FindState,
+    /// 子代理全屏 sheet（R4#42，见 `subagent_sheet.rs`）。
+    subagent_sheet: subagent_sheet::SubagentSheetState,
+    /// 后台任务名册展开着（R4#43，见 `roster.rs`）。
+    roster_open: bool,
     connecting_spinner_visible: bool,
     connecting_delay_task: Option<Task<()>>,
     elapsed_timer_task: Option<Task<()>>,
@@ -455,6 +464,7 @@ impl AgentSessionView {
                 })
         });
         let interaction_card = InteractionCardState::new(window, cx);
+        let rail_state = rail::RailState::new(window, cx);
         let code_feedback = cx.new(|_| SessionCodeFeedback::default());
 
         let expanded_turns = HashSet::new();
@@ -684,10 +694,12 @@ impl AgentSessionView {
             rewind_dialog: None,
             fork_pending: None,
             fork_source_missing: None,
+            rail: rail_state,
             find_bar_open: false,
             find_input,
-            find_matches: Vec::new(),
-            find_current: 0,
+            find: find::FindState::default(),
+            subagent_sheet: subagent_sheet::SubagentSheetState::new(cx),
+            roster_open: false,
             connecting_spinner_visible: false,
             connecting_delay_task: None,
             elapsed_timer_task: None,
@@ -699,6 +711,7 @@ impl AgentSessionView {
         if let Some(st) = initial_state.as_ref() {
             view.schedule_file_path_verification(st, cx);
         }
+        view.subscribe_rail_filter(window, cx);
         view.sync_background_timers(initial_state.as_ref(), false, cx);
         view
     }
@@ -1125,11 +1138,13 @@ impl AgentSessionView {
                         this.older_autoload_paused = page.turns.is_empty();
                         if let Some(st) = this.snapshot(cx) {
                             this.apply_older_page(&st, cx);
+                            this.continue_rail_jump(st.has_older_turns, cx);
                         }
                     }
                     Err(err) => {
                         this.older_load_error = Some(err.to_string());
                         this.older_autoload_paused = true;
+                        this.cancel_rail_jump();
                         this.refresh_history_loader_row(cx);
                     }
                 }
@@ -1735,58 +1750,6 @@ impl AgentSessionView {
                 AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
             )
         })
-    }
-
-    /// 打开面板内会话查找条（Ctrl+F / Cmd+F 或右键菜单「在聊天中查找」）。
-    pub(super) fn open_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find_bar_open = true;
-        self.recompute_find_matches(false, cx);
-        self.find_input.update(cx, |inp, cx| {
-            inp.focus_handle(cx).focus(window, cx);
-            inp.select_all(window, cx);
-        });
-        cx.notify();
-    }
-
-    pub(super) fn close_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_bar_open {
-            self.find_bar_open = false;
-            self.find_matches.clear();
-            self.find_current = 0;
-            self.focus_composer(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn recompute_find_matches(&mut self, scroll_to_first: bool, cx: &mut Context<Self>) {
-        let query = self.find_input.read(cx).value().to_string();
-        self.find_matches = find_matching_rows(&self.cached_rows, &query);
-        if self.find_matches.is_empty() {
-            self.find_current = 0;
-            return;
-        }
-        if scroll_to_first || self.find_current >= self.find_matches.len() {
-            self.find_current = 0;
-        }
-        if scroll_to_first {
-            let target = self.find_matches[self.find_current];
-            self.scroller_state.update(cx, |sc, cx| {
-                sc.scroll_to_item(target, cx);
-            });
-        }
-    }
-
-    pub(super) fn step_find_match(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.find_matches.is_empty() {
-            return;
-        }
-        let len = self.find_matches.len() as isize;
-        self.find_current = ((self.find_current as isize + delta).rem_euclid(len)) as usize;
-        let target = self.find_matches[self.find_current];
-        self.scroller_state.update(cx, |sc, cx| {
-            sc.scroll_to_item(target, cx);
-        });
-        cx.notify();
     }
 
     pub(super) fn toggle_expanded(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -3291,26 +3254,11 @@ impl AgentSessionView {
             cx.stop_propagation();
             return;
         }
-        if self.find_bar_open
-            && self
-                .find_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-        {
-            if ks.key.as_str() == "enter" {
-                let delta = if ks.modifiers.shift { -1 } else { 1 };
-                self.step_find_match(delta, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if ks.key.as_str() == "escape" {
-                self.close_chat_find_bar(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-        }
         if ks.key.as_str() == "escape" {
+            if self.subagent_sheet_escape(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             if self.find_bar_open {
                 self.close_chat_find_bar(window, cx);
                 cx.stop_propagation();
@@ -4565,229 +4513,6 @@ impl AgentSessionView {
         )
     }
 
-    /// 面板内会话查找条（Ctrl+F / Cmd+F，§4.1 橙/黄高亮 + 上下跳转 + 计数）。
-    fn render_find_bar(
-        &self,
-        tokens: ChatTokens,
-        typo: ChatTypography,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        if !self.find_bar_open {
-            return None;
-        }
-        let query_non_empty = !self.find_input.read(cx).value().trim().is_empty();
-        let total = self.find_matches.len();
-        let counter = if !query_non_empty {
-            String::new()
-        } else if total == 0 {
-            t("agentSession", "findNoMatches").to_string()
-        } else {
-            format!("{}/{}", self.find_current + 1, total)
-        };
-        let has_matches = total > 0;
-
-        Some(
-            div()
-                .id("agent-chat-find-bar")
-                .absolute()
-                // 叠加顶栏之下再空 2 单位（orca `top-[calc(find-top-inset + spacing*2)] right-4`）
-                .top(px(PANE_HEADER_HEIGHT_PX) + typo.sp(2.0))
-                .right(typo.sp(4.0))
-                .w(px(310.0))
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(10.0))
-                .bg(tokens.card_bg)
-                .border_1()
-                .border_color(tokens.border_card)
-                .shadow_md()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(icon(ICON_SEARCH, 12.5, tokens.text_muted))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.find_input).small()),
-                )
-                .when(!counter.is_empty(), |el| {
-                    el.child(
-                        ui::mono(div())
-                            .flex_none()
-                            .px(px(4.0))
-                            .text_size(typo.xxs_size())
-                            .text_color(if has_matches {
-                                tokens.text_muted
-                            } else {
-                                tokens.error
-                            })
-                            .child(counter),
-                    )
-                })
-                .child(
-                    div()
-                        .id("agent-find-prev")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tip(t("agentSession", "findPrevTip"))
-                        .child(icon(
-                            ICON_ARROW_UP,
-                            11.5,
-                            if has_matches {
-                                tokens.text_body
-                            } else {
-                                tokens.text_subtle
-                            },
-                        ))
-                        .when(has_matches, |btn| {
-                            btn.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.step_find_match(-1, cx);
-                                }))
-                        }),
-                )
-                .child(
-                    div()
-                        .id("agent-find-next")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tip(t("agentSession", "findNextTip"))
-                        .child(icon(
-                            ICON_ARROW_DOWN,
-                            11.5,
-                            if has_matches {
-                                tokens.text_body
-                            } else {
-                                tokens.text_subtle
-                            },
-                        ))
-                        .when(has_matches, |btn| {
-                            btn.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.step_find_match(1, cx);
-                                }))
-                        }),
-                )
-                .child(
-                    div()
-                        .id("agent-find-close")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tokens.hover_bg))
-                        .child(icon(ICON_CLOSE, 11.5, tokens.text_muted))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_chat_find_bar(window, cx);
-                        })),
-                ),
-        )
-    }
-
-    /// 右侧精简用户消息导航 rail（M5：仅在存在 >=2 条用户消息时显示，点节点跳对应行）。
-    fn render_message_nav_rail(
-        &self,
-        tokens: ChatTokens,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        let nodes: Vec<(usize, String)> = self
-            .cached_rows
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, row)| match row {
-                TimelineRow::UserBubble { text, .. } => {
-                    let preview: String = text
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(36)
-                        .collect();
-                    Some((ix, preview))
-                }
-                _ => None,
-            })
-            .collect();
-        if nodes.len() < 2 {
-            return None;
-        }
-        let top_ix = self.scroller_state.read(cx).logical_scroll_top().item_ix;
-        // 找离当前视口顶部最近的用户消息节点作为激活点
-        let active_node = nodes
-            .iter()
-            .rposition(|(row_ix, _)| *row_ix <= top_ix + 2)
-            .unwrap_or(0);
-        let current_find_row = self.find_matches.get(self.find_current).copied();
-
-        Some(
-            div()
-                .absolute()
-                .top(px(48.0))
-                .bottom(px(24.0))
-                .right(px(6.0))
-                .w(px(14.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(5.0))
-                .children(nodes.into_iter().enumerate().map(|(nidx, (row_ix, preview))| {
-                    let is_active = nidx == active_node;
-                    let is_find_hit = current_find_row == Some(row_ix);
-                    let color = if is_find_hit {
-                        tokens.search_current_bg
-                    } else if is_active {
-                        tokens.accent
-                    } else {
-                        tokens.text_subtle
-                    };
-                    let tip_label =
-                        tr!("agentSession", "jumpToUserMessageTip", preview = preview);
-                    div()
-                        .id(SharedString::from(format!("agent-nav-node-{nidx}")))
-                        .w(px(12.0))
-                        .h(px(if is_active { 12.0 } else { 8.0 }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .tip(tip_label)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.scroller_state.update(cx, |sc, cx| {
-                                sc.scroll_to_item(row_ix, cx);
-                            });
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(if is_active { 4.0 } else { 3.0 }))
-                                .h(px(if is_active { 10.0 } else { 5.0 }))
-                                .rounded_full()
-                                .bg(color)
-                                .opacity(if is_active || is_find_hit { 0.95 } else { 0.45 }),
-                        )
-                })),
-        )
-    }
-
     /// §5.2「回到此处（Rewind to here?）」模态确认框（含可选「同时回滚工作区文件」勾选框）。
     ///
     /// orca `NativeChatRewindDialog`：标题 + 说明；有快照时多一个默认勾上的「同时回滚工作区文件」；
@@ -5598,6 +5323,10 @@ impl Render for AgentSessionView {
 
         // R5#21：离开底部后滚到接近顶部时自动预取更早一页历史
         self.maybe_prefetch_older_turns(&state, cx);
+        // R5#3：rail 覆盖整个会话，有更早历史时读一次大纲
+        if rail_visible {
+            self.ensure_rail_outline(state.has_older_turns, cx);
+        }
 
         // ── 交互卡顶替输入框（orca：提问 / 审批卡出现时输入框整个让位，草稿留在输入框实体里）──
         let card_shown = !state.pending_interactions.is_empty();
@@ -5664,21 +5393,54 @@ impl Render for AgentSessionView {
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
         );
-        let find_match_set: HashSet<usize> = if self.find_bar_open {
-            self.find_matches.iter().copied().collect()
+        // 查找：非 Markdown 行整行标出（行下标 → 是不是当前项）；Markdown 正文改用自管 state 挂区间高亮
+        let find_row_marks = if self.find_bar_open {
+            self.find.row_marks()
         } else {
-            HashSet::new()
+            HashMap::new()
         };
-        let current_find_row = if self.find_bar_open {
-            self.find_matches.get(self.find_current).copied()
+        let find_states = Rc::new(if self.find_bar_open {
+            self.find.text_states()
+        } else {
+            HashMap::new()
+        });
+        let nav_rail =
+            self.render_message_rail(rail_visible && !is_empty, &root_eid, tokens, typo, window, cx);
+
+        // R4#42：子代理 sheet（滑入进度每帧都取：关上后再打开才有动画）
+        let sheet_shown = gpui_base::motion::transition(
+            (root_eid.clone(), "subagent-sheet"),
+            if self.subagent_sheet.is_open() { 1.0_f32 } else { 0.0 },
+            subagent_sheet::sheet_transition(),
+            window,
+            cx,
+        );
+        self.prune_stopping(&state);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let subagent_sheet_el = if self.subagent_sheet.is_open() {
+            let no_find_states = HashMap::new();
+            let env = timeline::RowEnv {
+                find_states: &no_find_states,
+                cwd: &cwd,
+                tokens,
+                typo,
+                expanded: &expanded,
+                copied_msg_id: copied_msg_id.as_deref(),
+                code_feedback: &code_feedback,
+                diff_cache: &diff_cache,
+                text_style: &text_style,
+                md: &message_styles,
+                landing_key: None,
+                chat_busy,
+                fork_pending,
+                link_ctx: &link_ctx,
+            };
+            self.render_subagent_sheet(&state, &env, sheet_shown, pane_height, now_ms, cx)
         } else {
             None
         };
-        let nav_rail = if rail_visible {
-            self.render_message_nav_rail(tokens, cx)
-        } else {
-            None
-        };
+        // R4#43：后台任务名册（输入框上方）
+        let roster_dock = self.render_background_roster(&state, now_ms, tokens, typo, cx);
 
         let timeline_content = if is_empty {
             let loading = self.connecting_spinner_visible
@@ -5729,14 +5491,9 @@ impl Render for AgentSessionView {
                 let Some(row) = rows.get(ix) else {
                     return div().into_any_element();
                 };
-                let search_match = if current_find_row == Some(ix) {
-                    Some(true)
-                } else if find_match_set.contains(&ix) {
-                    Some(false)
-                } else {
-                    None
-                };
+                let search_match = find_row_marks.get(&ix).copied();
                 let env = timeline::RowEnv {
+                    find_states: &find_states,
                     cwd: &cwd,
                     tokens,
                     typo,
@@ -5908,7 +5665,7 @@ impl Render for AgentSessionView {
         );
         let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
         let drop_overlay = self.render_drop_overlay(tokens, typo);
-        let find_bar = self.render_find_bar(tokens, typo, cx);
+        let find_bar = self.render_find_bar(tokens, typo, self.panel_width_px, cx);
         let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, chat_busy, cx);
         let header = self.render_header(self.contains_focus(window, cx), tokens, cx);
 
@@ -5992,6 +5749,7 @@ impl Render for AgentSessionView {
             .child(dock_box_probe)
             .children(plan_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(diff_sheet.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
+            .children(roster_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(pending_el)
             // 异步提问卡（R4#22）与目标横幅（R5#7）：交互卡顶替输入框时一起让位
             .children(
@@ -6051,6 +5809,11 @@ impl Render for AgentSessionView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_root_key_down(event, window, cx);
             }))
+            // 会话内查找跟着全局「终端内查找」键位走（Ctrl/Cmd+F 及用户改过的键）：聊天里先接住，
+            // 不落到工作区的终端查找（那里对聊天面板什么也不做，按键就被白白吞掉）
+            .on_action(cx.listener(|this, _: &crate::TerminalSearch, window, cx| {
+                this.open_chat_find_bar(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &AgentComposerSend, window, cx| {
                 this.handle_composer_enter_action(false, false, window, cx);
             }))
@@ -6067,6 +5830,7 @@ impl Render for AgentSessionView {
             .child(bottom_dock)
             .child(header)
             .children(find_bar)
+            .children(subagent_sheet_el)
             .children(pasted_preview_overlay)
             // 图片查看器整窗浮层（deferred，不受祖先裁剪）
             .children(self.media_lightbox.clone())
@@ -9381,14 +9145,14 @@ mod tests {
             });
             let _ = window.draw(cx);
         });
-        let match_cnt = view.read_with(&*vcx, |v, _| v.find_matches.len());
-        assert_eq!(match_cnt, 3, "两轮共 3 行含 alpha 关键词");
+        let match_cnt = view.read_with(&*vcx, |v, _| v.find.hits.len());
+        assert_eq!(match_cnt, 3, "两轮共 3 处 alpha（按出现次数计）");
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.step_find_match(1, cx);
-                assert_eq!(v.find_current, 1);
+                assert_eq!(v.find.current, 1);
                 v.step_find_match(-1, cx);
-                assert_eq!(v.find_current, 0);
+                assert_eq!(v.find.current, 0);
                 v.close_chat_find_bar(window, cx);
                 assert!(!v.find_bar_open);
             });
@@ -9491,6 +9255,336 @@ mod tests {
                 },
             ],
         );
+    }
+
+    /// R5#3：消息导航 rail 的键盘操作走真实按键分发 —— 焦点在刻度栏上时 Home / ↓ / End 在全部消息
+    /// 间移动并预览、Enter 跳转；消息多于刻度容量时 Alt+↓ 打开列表、筛选后 Enter 跳过去、Esc 关列表
+    /// 并把焦点还给刻度栏。
+    #[gpui::test]
+    fn b6_消息导航rail键盘移动预览跳转与列表筛选(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        for n in 1..=3 {
+            b1_finished_turn(&mgr, &id, &format!("问题 q{n}"), &format!("回答 a{n}"));
+        }
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        let items = view.read_with(&*vcx, |v, _| v.rail_items());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].text, "问题 q1");
+        let ids: Vec<String> = items.iter().map(|i| i.message_id.clone()).collect();
+
+        vcx.update(|window, cx| {
+            let focus = view.read(cx).rail.focus.clone();
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let focus_and_preview = |vcx: &mut gpui::VisualTestContext| {
+            view.read_with(&*vcx, |v, _| {
+                (
+                    v.rail.focus_id().map(str::to_string),
+                    v.rail.preview_id().map(str::to_string),
+                )
+            })
+        };
+        vcx.simulate_keystrokes("home");
+        assert_eq!(focus_and_preview(vcx), (Some(ids[0].clone()), Some(ids[0].clone())));
+        vcx.simulate_keystrokes("down");
+        assert_eq!(focus_and_preview(vcx).0.as_deref(), Some(ids[1].as_str()));
+        vcx.simulate_keystrokes("end");
+        assert_eq!(focus_and_preview(vcx).0.as_deref(), Some(ids[2].as_str()));
+        vcx.simulate_keystrokes("up");
+        assert_eq!(focus_and_preview(vcx).0.as_deref(), Some(ids[1].as_str()));
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.rail.clicked_id().map(str::to_string)),
+            Some(ids[1].clone()),
+            "Enter 跳到键盘焦点那条"
+        );
+        assert!(
+            view.read_with(&*vcx, |v, _| v.rail.preview_id().is_none()),
+            "跳转收掉预览卡"
+        );
+
+        // 长会话：消息多于刻度容量（最多 20 根）→ 列表模式，Alt+↓ 打开列表并聚焦筛选框
+        for n in 4..=30 {
+            b1_finished_turn(&mgr, &id, &format!("问题 q{n}"), &format!("回答 a{n}"));
+        }
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let focus = view.read(cx).rail.focus.clone();
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let items = view.read_with(&*vcx, |v, _| v.rail_items());
+        assert_eq!(items.len(), 30);
+        vcx.simulate_keystrokes("alt-down");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.rail.list_mode()),
+            Some(rail::RailListMode::Focus)
+        );
+        assert!(vcx.update(|window, cx| {
+            view.read(cx).rail.filter.read(cx).focus_handle(cx).is_focused(window)
+        }));
+        vcx.simulate_input("q27");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.rail.list_mode()), None, "选中后关列表");
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.rail.clicked_id().map(str::to_string)),
+            Some(items[26].message_id.clone())
+        );
+        assert!(vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)), "焦点还给刻度栏");
+
+        // Esc：有查询先清查询，再按一次关列表
+        vcx.simulate_keystrokes("alt-down");
+        vcx.simulate_input("zz");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(
+            view.read_with(&*vcx, |v, cx| v.rail.filter.read(cx).value().to_string()),
+            ""
+        );
+        assert!(view.read_with(&*vcx, |v, _| v.rail.list_mode().is_some()));
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.rail.list_mode()), None);
+        assert!(vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)));
+    }
+
+    /// R5#4：会话内查找走真实按键分发 —— Ctrl+F（全局「终端内查找」键位）在聊天里打开查找条、
+    /// 焦点进输入框；按出现次数计数，Markdown 正文按渲染文字的区间高亮；Enter / Shift+Enter
+    /// 上下跳（首尾相接）；Esc 关闭并把焦点还给打开前的输入框。
+    #[gpui::test]
+    fn b6_会话内查找按键打开按次计数区间高亮跳转与关闭(cx: &mut gpui::TestAppContext) {
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        vcx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-f", crate::TerminalSearch, None)]);
+        });
+        b1_finished_turn(&mgr, &id, "alpha 与 Alpha", "**ALPHA** 结果");
+        b1_finished_turn(&mgr, &id, "没有命中", "第二段 alpha");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let composer = view.read(cx).composer_input.clone();
+            composer.read(cx).focus_handle(cx).focus(window, cx);
+            let _ = window.draw(cx);
+        });
+
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(view.read_with(&*vcx, |v, _| v.find_bar_open), "Ctrl+F 在聊天里打开查找条");
+        assert!(vcx.update(|window, cx| {
+            view.read(cx).find_input.read(cx).focus_handle(cx).is_focused(window)
+        }));
+        vcx.simulate_input("alpha");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (hits, user_seg) = view.read_with(&*vcx, |v, _| {
+            let key = v
+                .cached_rows
+                .iter()
+                .find_map(|r| match r {
+                    TimelineRow::UserBubble { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            (v.find.hits.len(), format!("user-md-{key}"))
+        });
+        assert_eq!(hits, 4, "按出现次数：第一问 2 处、两段回答各 1 处（加粗不影响）");
+        let ranges = view.read_with(&*vcx, |v, _| v.find.prose_ranges(&user_seg)).unwrap();
+        assert_eq!(ranges, vec![0..5, 10..15], "区间落在渲染文字上（「与」占 3 字节）");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 0);
+
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 1, "Enter 下一处");
+        vcx.simulate_keystrokes("shift-enter");
+        vcx.simulate_keystrokes("shift-enter");
+        assert_eq!(view.read_with(&*vcx, |v, _| v.find.current), 3, "Shift+Enter 上一处，首尾相接");
+
+        vcx.simulate_keystrokes("escape");
+        assert!(!view.read_with(&*vcx, |v, _| v.find_bar_open), "Esc 关闭");
+        assert!(
+            vcx.update(|window, cx| view.read(cx).composer_input.read(cx).focus_handle(cx).is_focused(window)),
+            "焦点还给打开前的输入框"
+        );
+        assert!(view.read_with(&*vcx, |v, _| v.find.hits.is_empty()));
+        // 查询词保留：再打开时还在
+        vcx.simulate_keystrokes("ctrl-f");
+        assert_eq!(
+            view.read_with(&*vcx, |v, cx| v.find_input.read(cx).value().to_string()),
+            "alpha"
+        );
+    }
+
+    /// R4#42 / R4#43：子代理 sheet 与后台任务名册。sheet 打开后焦点进 sheet、Ctrl+F 不开查找
+    /// （查找搜的是被盖住的主时间线）；Esc 先收切换器、再关 sheet 并把焦点还给打开前的输入框；
+    /// sheet 正文 = Prompt + 子代理自己的时间线 + 结尾；名册列出在跑的子代理与后台命令，Stop 记「停止中」。
+    #[gpui::test]
+    fn b6_子代理sheet按键关闭与切换_名册列出后台任务(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{
+            BackgroundTask, BackgroundTaskKind, DriverEvent, RosterKind, SubagentEnding,
+            SubagentMeta, ToolCallMeta, ToolStatus, collect_roster,
+        };
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        vcx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-f", crate::TerminalSearch, None)]);
+        });
+        let task = |item: &str, summary: &str, prompt: &str, start: i64| DriverEvent::ToolStarted {
+            item_id: item.into(),
+            name: "Task".into(),
+            summary: summary.into(),
+            input_json: format!(r#"{{"prompt":"{prompt}","description":"{summary}"}}"#),
+            file_diff: None,
+            started_at_ms: Some(start),
+            parent_tool_use_id: None,
+        };
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t-sub".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "派两个子代理".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                task("task-a", "Explore repo", "look at the repo", 1000),
+                task("task-b", "Write tests", "write tests", 1100),
+                DriverEvent::ToolMetaUpdated {
+                    item_id: "task-a".into(),
+                    meta: ToolCallMeta {
+                        subagent: SubagentMeta {
+                            role: Some("Explore".into()),
+                            task_id: Some("ta".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+                DriverEvent::SubagentContent {
+                    parent_tool_use_id: "task-a".into(),
+                    event: Box::new(DriverEvent::TextDelta {
+                        item_id: "a-text".into(),
+                        delta: "子代理正在看代码".into(),
+                    }),
+                },
+                DriverEvent::ToolStarted {
+                    item_id: "child-read".into(),
+                    name: "Read".into(),
+                    summary: "src/main.rs".into(),
+                    input_json: r#"{"file_path":"src/main.rs"}"#.into(),
+                    file_diff: None,
+                    started_at_ms: Some(1200),
+                    parent_tool_use_id: Some("task-a".into()),
+                },
+                DriverEvent::ToolCompleted {
+                    item_id: "task-b".into(),
+                    output_text: Some(
+                        "[Subagent hand-back] done\n  tests written\nagentId: x".into(),
+                    ),
+                    file_diff: None,
+                    status: ToolStatus::Completed,
+                    exit_code: None,
+                    duration_ms: Some(2000),
+                },
+                DriverEvent::BackgroundTaskUpdated(BackgroundTask {
+                    task_id: "bash-1".into(),
+                    kind: BackgroundTaskKind::Command,
+                    description: "npm run dev".into(),
+                    started_at_ms: 1000,
+                    ..Default::default()
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_rows_now(cx);
+                v.roster_open = true;
+            });
+            let _ = window.draw(cx);
+            let composer = view.read(cx).composer_input.clone();
+            composer.read(cx).focus_handle(cx).focus(window, cx);
+            let _ = window.draw(cx);
+        });
+
+        // 名册：在跑的子代理 + 后台命令（已完成的子代理不在名册里）
+        let roster = collect_roster(&mgr.snapshot(&id).unwrap());
+        let kinds: Vec<(&str, RosterKind)> =
+            roster.iter().map(|e| (e.id.as_str(), e.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![("task-a", RosterKind::Subagent), ("bash-1", RosterKind::Command)]
+        );
+
+        // sheet 正文：Prompt + 自己的时间线；完成的那个有 Result
+        let state = mgr.snapshot(&id).unwrap();
+        let a = timeline::project_subagent_rows(&state, "task-a", 5000, &HashMap::new()).unwrap();
+        assert_eq!(a.prompt.as_deref(), Some("look at the repo"));
+        assert!(
+            a.rows.iter().any(|r| matches!(r, TimelineRow::WorkLog { .. })),
+            "子代理自己的 Read 调用成行"
+        );
+        assert!(a.rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::AssistantMessage { content, actions: None, .. } if content.contains("正在看代码")
+        )));
+        assert_eq!(a.ending, None, "还在跑、已有步骤：不收尾");
+        let b = timeline::project_subagent_rows(&state, "task-b", 5000, &HashMap::new()).unwrap();
+        assert_eq!(b.ending, Some(SubagentEnding::Reply("tests written".into())));
+
+        // 打开（↗ / 名册行）：焦点进 sheet，Ctrl+F 不开查找
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_subagent_sheet("task-a", window, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.update(|window, cx| view.read(cx).subagent_sheet.focus.is_focused(window)));
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(!view.read_with(&*vcx, |v, _| v.find_bar_open), "sheet 盖着时不开查找");
+
+        // Stop：记「停止中」，任务还在跑就一直记着
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.stop_background_task("ta".into(), cx));
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(&*vcx, |v, _| v.subagent_sheet.stopping.contains("ta")));
+
+        // 切换器开着时 Esc 先收切换器，再按才关 sheet
+        vcx.update(|window, cx| {
+            view.update(cx, |v, _| v.subagent_sheet.switcher_open = true);
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        assert!(view.read_with(&*vcx, |v, _| {
+            !v.subagent_sheet.switcher_open && v.subagent_sheet.is_open()
+        }));
+        // 切到另一个子代理
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_subagent_sheet("task-b", window, cx));
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            view.read_with(&*vcx, |v, _| v.subagent_sheet.open.clone()).as_deref(),
+            Some("task-b")
+        );
+        vcx.simulate_keystrokes("escape");
+        assert!(!view.read_with(&*vcx, |v, _| v.subagent_sheet.is_open()), "Esc 关 sheet");
+        assert!(
+            vcx.update(|window, cx| view.read(cx).composer_input.read(cx).focus_handle(cx).is_focused(window)),
+            "焦点还给打开前的输入框"
+        );
+        // 关上后 Ctrl+F 照常打开查找
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(view.read_with(&*vcx, |v, _| v.find_bar_open));
     }
 
     /// R5#12：⚙ 菜单 = 「文字大小 … N px」标签行 + 增大 / 减小 / 重置（执行后不关菜单、数值与禁用态

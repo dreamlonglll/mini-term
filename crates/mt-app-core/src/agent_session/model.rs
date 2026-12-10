@@ -744,6 +744,9 @@ pub struct SubagentMeta {
     /// 不跟着结算（还在跑），等通知或进程退出。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// Claude 任务帧的 `task_id`：停掉这个子代理（`control_request: stop_task`）要用它。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 impl SubagentMeta {
@@ -802,6 +805,9 @@ impl ToolCallMeta {
         }
         if sub.background {
             self.subagent.background = true;
+        }
+        if sub.task_id.is_some() {
+            self.subagent.task_id = sub.task_id;
         }
     }
 }
@@ -1459,6 +1465,10 @@ pub struct AgentThreadState {
     /// 有一次回合收尾的自动冲刷被编辑租约挡下了：租约放开时补发队首。
     #[serde(default)]
     pub queue_drain_blocked: bool,
+    /// CLI 在后台跑着的命令 / 监视器 / 工作流（R4#43 名册；子代理不在这里，它们是时间线里的
+    /// Task 调用）。只活在进程里，不落盘：进程退出时还在跑的记「已停止」，下一回合开始时清掉已结束的。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<super::background_tasks::BackgroundTask>,
     /// 「打断并发送」（orca `Interrupt & send`）：这条排队消息等当前回合被打断后立即发出
     /// （agent 不支持回合中插话时，插话 = 先取消当前回合再发）。回合一收尾就清。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1530,6 +1540,7 @@ impl AgentThreadState {
             queue_paused: false,
             queue_edit_hold: None,
             queue_drain_blocked: false,
+            background_tasks: Vec::new(),
             send_after_interrupt: None,
             next_queue_id: 0,
             usage: ThreadUsageSummary::default(),
@@ -1741,6 +1752,9 @@ pub enum DriverEvent {
         item_id: String,
         meta: ToolCallMeta,
     },
+    /// 后台任务（命令 / 监视器 / 工作流）开始或状态变化：按 `task_id` 并进
+    /// `AgentThreadState::background_tasks`（见 [`super::background_tasks::upsert_background_task`]）。
+    BackgroundTaskUpdated(super::background_tasks::BackgroundTask),
     PlanUpdated {
         item_id: String,
         steps: Vec<PlanStep>,

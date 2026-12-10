@@ -55,7 +55,7 @@ use super::message_rows::{
 };
 use super::diff_view::{render_edit_diff_row, render_turn_diff_summary_card};
 use super::icons::{
-    ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_GIT_FORK,
+    ICON_ARROW_UP_RIGHT, ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_GIT_FORK,
     ICON_LIST_CHECKS,
     ICON_LOADER, ICON_PLUG, ICON_QUOTE, ICON_REPLY, ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE,
     ICON_TASK_FAILED, ICON_TASK_PENDING, ICON_TASK_SKIPPED, icon, run_category_icon,
@@ -828,6 +828,109 @@ pub(super) fn project_rows_with_options(
     rows
 }
 
+/// 子代理 sheet 里那条时间线的回合序号偏移：行 key（`worklog-{seq}-…`）与主时间线错开，
+/// 展开 / 折叠状态互不串。
+const SUBAGENT_SHEET_SEQ_BASE: u64 = 1 << 40;
+
+/// 子代理 sheet 的正文（R4#42，orca `NativeChatSubagentTranscripts`）。
+pub(super) struct SubagentSheetData {
+    /// Task 调用本身：状态、输出、开始时刻、角色 / 模型 / tokens。
+    pub summary: SubagentCallSummary,
+    pub prompt: Option<String>,
+    /// 子代理自己的那条时间线（摘掉归属后当一条主线回合投影，去掉回合状态条 / 活动行 /
+    /// diff 汇总 / 回复操作行这些主对话才有的东西）。
+    pub rows: Vec<TimelineRow>,
+    pub ending: Option<mt_app_core::agent_session::SubagentEnding>,
+}
+
+/// 投影一个子代理的 sheet 正文；找不到这个子代理（被分页卸掉 / 回退删了）返回 `None`。
+pub(super) fn project_subagent_rows(
+    state: &AgentThreadState,
+    sub_id: &str,
+    now_ms: i64,
+    verified: &HashMap<String, String>,
+) -> Option<SubagentSheetData> {
+    use mt_app_core::agent_session::{
+        AgentTurn, last_own_prose, subagent_ending, subagent_own_items, subagent_prompt,
+    };
+    let (seq, task, own) = subagent_own_items(state, sub_id)?;
+    let TimelineItem::ToolCall {
+        input_json,
+        output_text,
+        status,
+        started_at_ms,
+        ..
+    } = &task
+    else {
+        return None;
+    };
+    let summary = collect_subagent_summaries(std::slice::from_ref(&task))
+        .into_iter()
+        .next()?;
+    let ending = subagent_ending(*status, output_text, last_own_prose(&own), !own.is_empty());
+    let running = matches!(status, ToolStatus::Running | ToolStatus::WaitingApproval);
+    let sheet_seq = SUBAGENT_SHEET_SEQ_BASE + seq;
+    let mut sub_state = AgentThreadState::new(
+        state.id.clone(),
+        state.project_id.clone(),
+        state.driver,
+        state.cwd.clone(),
+        None,
+        0,
+    );
+    sub_state.turns.push(AgentTurn {
+        id: format!("subagent-{sub_id}"),
+        seq: sheet_seq,
+        status: if running {
+            TurnStatus::InProgress
+        } else {
+            TurnStatus::Completed
+        },
+        started_at_ms: started_at_ms.unwrap_or(now_ms),
+        items: own,
+        ..Default::default()
+    });
+    let expanded_turns: HashSet<u64> = [sheet_seq].into_iter().collect();
+    let rows = project_rows_with_options(
+        &sub_state,
+        &expanded_turns,
+        now_ms,
+        &ProjectOptions {
+            history_loader: None,
+            new_divider: None,
+            verified_file_paths: verified,
+            fork_source: None,
+        },
+    )
+    .into_iter()
+    .filter(|row| {
+        !matches!(
+            row,
+            TimelineRow::TurnStatusBar { .. }
+                | TimelineRow::ActivityLine { .. }
+                | TimelineRow::TurnDiffSummary { .. }
+                | TimelineRow::AwaitingInput { .. }
+        )
+    })
+    .map(|mut row| {
+        if let TimelineRow::AssistantMessage {
+            actions, fork_seq, ..
+        } = &mut row
+        {
+            *actions = None;
+            *fork_seq = None;
+        }
+        row
+    })
+    .collect();
+    Some(SubagentSheetData {
+        summary,
+        prompt: subagent_prompt(input_json),
+        rows,
+        ending,
+    })
+}
+
 /// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化）再加路径链接，图片按来源分类。
 fn row_segments(
     segments: Vec<MessageSegment>,
@@ -920,66 +1023,6 @@ pub(super) fn writing_row_key<'a>(state: &AgentThreadState, rows: &'a [TimelineR
             )
         })
         .map(|r| r.row_key())
-}
-
-/// 会话内查找（Ctrl+F）：大小写不敏感匹配所有可搜索时间线行，返回行索引升序列表。
-pub(super) fn find_matching_rows(rows: &[TimelineRow], query: &str) -> Vec<usize> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    rows.iter()
-        .enumerate()
-        .filter_map(|(ix, row)| {
-            let matched = match row {
-                TimelineRow::UserBubble { text, reply_to, .. } => {
-                    text.to_ascii_lowercase().contains(&q)
-                        || reply_to
-                            .as_ref()
-                            .is_some_and(|r| r.excerpt.to_ascii_lowercase().contains(&q))
-                }
-                TimelineRow::AssistantMessage { raw_markdown, .. } => {
-                    raw_markdown.to_ascii_lowercase().contains(&q)
-                }
-                TimelineRow::WorkLog {
-                    summary_sentence,
-                    entries,
-                    ..
-                } => {
-                    summary_sentence.to_ascii_lowercase().contains(&q)
-                        || entries.iter().any(|e| match e {
-                            WorkLogEntry::Thinking { text, .. } => {
-                                text.to_ascii_lowercase().contains(&q)
-                            }
-                            WorkLogEntry::Tool {
-                                label,
-                                output_text,
-                                raw_name,
-                                ..
-                            } => {
-                                raw_name.to_ascii_lowercase().contains(&q)
-                                    || label.title.to_ascii_lowercase().contains(&q)
-                                    || output_text.to_ascii_lowercase().contains(&q)
-                            }
-                            WorkLogEntry::EditDiff { diff, .. } => {
-                                diff.file_path.to_ascii_lowercase().contains(&q)
-                            }
-                            WorkLogEntry::TaskList { steps, .. } => steps
-                                .iter()
-                                .any(|s| s.label.to_ascii_lowercase().contains(&q)),
-                        })
-                }
-                TimelineRow::SystemNotice { text, details, .. } => {
-                    text.to_ascii_lowercase().contains(&q)
-                        || details
-                            .as_deref()
-                            .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
-                }
-                _ => false,
-            };
-            matched.then_some(ix)
-        })
-        .collect()
 }
 
 /// 运行中回合活动行的内容（orca `NativeChatTurnActivityLine` 的优先级：停止中 → 限流重试 →
@@ -1398,6 +1441,8 @@ pub(super) fn row_top_gap(ix: usize, compact_top: bool) -> gpui::Pixels {
 
 /// 渲染一行要用到的视图级上下文（一帧一份）。
 pub(super) struct RowEnv<'a> {
+    /// 查找打开期间各段正文改用的自管 `TextViewState`（按 `TextView` id），挂区间高亮用（R5#4）。
+    pub find_states: &'a HashMap<SharedString, Entity<gpui_base::TextViewState>>,
     pub cwd: &'a Path,
     pub tokens: ChatTokens,
     pub typo: ChatTypography,
@@ -1862,10 +1907,17 @@ pub(super) fn render_row(
             compacting,
         } => render_activity_line(key, label, tooltip.as_deref(), *compacting, ix, env),
     };
-    rendered
+    // 非 Markdown 行（工具行、通知）命中查找：整行淡底（Markdown 正文按文字区间高亮）
+    match (search_match, row) {
+        (Some(_), TimelineRow::WorkLog { .. } | TimelineRow::SystemNotice { .. }) => {
+            wrap_search_highlight(rendered, search_match, tokens).into_any_element()
+        }
+        _ => rendered,
+    }
 }
 
-/// 为命中会话内查找的行包一层柔和的高亮底色与左指示边（§4.1：当前项橙 60%，其他黄 50%）。
+/// 非 Markdown 行（工具行、通知）命中会话内查找时整行铺一层淡底（当前项橙、其他黄）。只改底色，
+/// 不加边框 / 内边距，行高不变、虚拟列表不用重测。Markdown 正文按文字区间高亮，不走这里。
 pub(super) fn wrap_search_highlight(
     child: impl IntoElement,
     search_match: Option<bool>,
@@ -1882,9 +1934,6 @@ pub(super) fn wrap_search_highlight(
                 .w_full()
                 .rounded(px(8.0))
                 .bg(ui::with_alpha(color, if is_current { 0.24 } else { 0.16 }))
-                .border_l_2()
-                .border_color(color)
-                .pl(px(6.0))
                 .child(child)
         }
         None => div().w_full().child(child),
@@ -2521,7 +2570,7 @@ fn render_work_log(
 
 /// 子代理行（orca `NativeChatSubagentRun`）：单个是一条事件行（Bot 14 + 右下角运行中转圈 / 失败红 ✕
 /// 徽标 + 名称），多个是汇总行「Kicked off 3 subagents · 2 working +1 failed · 12s · 34k tokens」，
-/// 默认收起，展开逐个列出。打开子代理 sheet 属 B6，这里不放「Open」按钮。
+/// 默认收起，展开逐个列出。每个子代理行带 ↗，打开它的全屏 sheet（B6，见 `super::subagent_sheet`）。
 #[allow(clippy::too_many_arguments)]
 fn render_subagent_summary_row(
     key: &str,
@@ -2650,7 +2699,7 @@ fn render_subagent_summary_row(
 }
 
 /// Bot 14px + 右下角徽标：运行中转圈、失败红 ✕。
-fn subagent_icon_with_badge(
+pub(super) fn subagent_icon_with_badge(
     anim_key: &str,
     working: bool,
     failed: bool,
@@ -2733,6 +2782,7 @@ fn render_subagent_event_row(
         .chain(sub.meta.total_tokens.map(subagent_tokens_text))
         .collect();
     let group = SharedString::from(format!("sub-row-{}", sub.id));
+    let open_button = subagent_open_button(&sub.id, &name, ix, tokens, view.clone());
 
     div()
         .w_full()
@@ -2770,6 +2820,8 @@ fn render_subagent_event_row(
                             .child(format_tool_duration(ms)),
                     )
                 })
+                // orca `NativeChatEventOpenButton`：↗ 打开子代理自己的 sheet
+                .child(open_button)
                 .child(disclosure_chevron(&sub_key, is_open, 14.0, faint))
                 .on_click(move |_, _window, cx| {
                     view.update(cx, |this, cx| this.toggle_expanded(&toggle_key, cx));
@@ -2823,6 +2875,35 @@ fn render_subagent_event_row(
                         )
                     }),
             )
+        })
+        .into_any_element()
+}
+
+/// 子代理行的 ↗ 按钮（orca `NativeChatEventOpenButton`，提示「Open 名称」）：打开它的 sheet，
+/// 不连带展开 / 收起这一行。
+fn subagent_open_button(
+    sub_id: &str,
+    name: &str,
+    ix: usize,
+    tokens: ChatTokens,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let id = sub_id.to_string();
+    div()
+        .id(SharedString::from(format!("sub-open-{sub_id}-{ix}")))
+        .flex_none()
+        .size(px(20.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(tokens.hover_bg))
+        .tip(tr!("agentSession", "subagentOpen", name = name).to_string())
+        .child(icon(ICON_ARROW_UP_RIGHT, 12.0, tokens.text_subtle))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            view.update(cx, |this, cx| this.open_subagent_sheet(&id, window, cx));
         })
         .into_any_element()
 }

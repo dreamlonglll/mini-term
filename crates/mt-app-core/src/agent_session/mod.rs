@@ -4,6 +4,7 @@
 //! 供 `mt-service::agent_session`（无头运行时）与 `mt-app::agent_session`（GPUI 视图）共用。
 
 pub mod async_questions;
+pub mod background_tasks;
 pub mod chat_layout;
 pub mod composer_controls;
 pub mod composer_logic;
@@ -29,8 +30,10 @@ pub mod session_context;
 pub mod thread_extras;
 pub mod thread_goal;
 pub mod tools;
+pub mod transcript_nav;
 
 pub use async_questions::*;
+pub use background_tasks::*;
 pub use chat_layout::*;
 pub use composer_controls::*;
 pub use composer_logic::*;
@@ -62,3 +65,4 @@ pub use session_context::{build_handoff_context, session_context_for_copy};
 pub use thread_extras::{apply_thread_extras, encode_thread_extras};
 pub use thread_goal::*;
 pub use tools::*;
+pub use transcript_nav::*;

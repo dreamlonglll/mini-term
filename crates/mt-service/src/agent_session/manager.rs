@@ -15,7 +15,8 @@ use mt_app_core::agent_session::{
     ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
     DriverEvent, ForkMode, ForkOrigin, InteractionRecord, InteractionReply, MessageAttachment,
     NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome,
-    QuestionRecordAnswer, QueuedEditOutcome, ReplyQuote, SkillOption, StatusChangeNotice,
+    QuestionRecordAnswer, QueuedEditOutcome, RailOutlineEntry, ReplyQuote, SkillOption,
+    StatusChangeNotice,
     TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus, build_fork_catch_up_prompt,
     collect_edit_touched_paths, fork_mode, inherit_turns_for_fork, is_skill_reload_command,
     reconcile_interrupted_on_load, reduce_events_batch, with_history_catch_up,
@@ -1347,6 +1348,31 @@ impl AgentSessionManager {
         Ok(())
     }
 
+    /// 停掉一个子代理 / 后台任务（R4#42 / R4#43：sheet 的 Stop、名册的逐行 Stop 与「Stop all」）。
+    /// 只有 Claude 能单独停（`control_request: stop_task`）；结果随 CLI 之后的
+    /// `task_notification` 回来，下发失败时落一条警告。
+    pub fn stop_task(self: &Arc<Self>, id: &AgentSessionId, task_id: String) {
+        let mgr = Arc::clone(self);
+        let sid = id.clone();
+        self.runtime.spawn(async move {
+            let Some(slot) = mgr.sessions.read().get(&sid).cloned() else {
+                return;
+            };
+            let guard = slot.driver_handle.lock().await;
+            if let ActiveDriverHandle::Claude(proc_arc) = &*guard
+                && let Err(err) = proc_arc.stop_task(&task_id).await
+            {
+                mgr.apply_driver_event(
+                    &sid,
+                    DriverEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        text: format!("停止后台任务失败: {err:#}"),
+                    },
+                );
+            }
+        });
+    }
+
     /// Plan 模式期间改权限档：只记下退出 Plan 后回到的那一档（不下发给 CLI —— CLI 此刻仍在
     /// Plan，退出 Plan 时 `set_permission_mode` 才把它带过去）。不在 Plan 时直接切档。
     pub fn set_plan_base_mode(self: &Arc<Self>, id: &AgentSessionId, mode: PermissionMode) {
@@ -1841,6 +1867,25 @@ impl AgentSessionManager {
             slot.bump_revision();
         }
         Ok(page)
+    }
+
+    /// 消息导航 rail 的全史大纲（R5#3）：已加载窗口之前各回合的用户消息（老的在前）。没有更早
+    /// 历史时为空。读库，调用方放后台线程。
+    pub fn rail_outline(&self, id: &AgentSessionId) -> Result<Vec<RailOutlineEntry>> {
+        let slot = self
+            .sessions
+            .read()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("会话不存在"))?;
+        let (has_older, earliest) = {
+            let st = slot.state.read();
+            (st.has_older_turns, st.turns.first().map(|t| t.seq))
+        };
+        match (has_older, earliest) {
+            (true, Some(before)) => self.db.user_message_outline(id, before),
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// P0-6：校验同 Git 仓库工作区下是否存在其他活跃中的 GUI 会话（防止并发改文件时误回滚）。

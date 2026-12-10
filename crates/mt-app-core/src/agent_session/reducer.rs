@@ -436,6 +436,8 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             };
             state.last_error = None;
             state.updated_at_ms = now_ms;
+            // 名册里上一回合已结束的后台任务到此为止（还在跑的留着）
+            state.background_tasks.retain(|t| t.state.is_running());
 
             // 若当前最后一个回合就是同一个 InProgress 回合（例如宿主乐观追加后服务端再回推），复用它
             let reuse_last = state
@@ -740,6 +742,12 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             });
             if let Some((seq, idx)) = found {
                 effects.persist_delta.mark_item(seq, idx);
+                effects.content_changed = true;
+            }
+        }
+        DriverEvent::BackgroundTaskUpdated(task) => {
+            // 只活在进程里：不落盘，只通知视图重画名册
+            if super::background_tasks::upsert_background_task(&mut state.background_tasks, task) {
                 effects.content_changed = true;
             }
         }
@@ -1356,6 +1364,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         } => {
             push_cancelled_interaction_records(state, None, &mut effects);
             clear_transient_activity(state);
+            super::background_tasks::stop_running_background_tasks(&mut state.background_tasks);
             // 进程没了，后台子代理也跟着没了：还挂着「运行中」的记「中断」（不管落在哪个回合）
             for turn in state.turns.iter_mut() {
                 let seq = turn.seq;
