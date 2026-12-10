@@ -1430,9 +1430,17 @@ fn parse_acp_session_update(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
+                            // ACP `AvailableCommand.input.hint`：未结构化的参数提示
+                            let argument_hint = c
+                                .pointer("/input/hint")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .to_string();
                             Some(SlashCommandOption {
                                 name,
                                 description,
+                                argument_hint,
                                 ..Default::default()
                             })
                         })

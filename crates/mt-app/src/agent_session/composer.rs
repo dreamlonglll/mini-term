@@ -24,7 +24,8 @@ use gpui_component::input::{
     Enter, Escape, InlineTokenContext, Input, MoveDown, MoveUp, Paste, Textarea,
 };
 use mt_app_core::agent_session::{
-    AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerSendInput,
+    AgentDriverKind, AgentRunStatus, AgentThreadState, AlternateSendHint, ComposerNoticeKind,
+    ComposerSendInput,
     ComposerSendState, InlinePillKind, MessageAttachment, ModelPillLabel, PermissionMode,
     PrimaryButton, SendAllBlock, SteerPreview, ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint,
     composer_send_state, decode_pill_token_id, effort_short_label, effort_slider_key_target,
@@ -39,8 +40,10 @@ use crate::ui;
 use super::context_ring::{render_context_popover, render_context_ring_button};
 use super::icons::{
     ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_STOP,
-    ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT, ICON_ELLIPSIS, ICON_FILE, ICON_FILE_PEN_LINE, ICON_FOLDER, ICON_GRIP_VERTICAL,
-    ICON_HAND, ICON_IMAGE, ICON_LIST_END, ICON_PAPER_PLANE, ICON_PENCIL, ICON_PENCIL_RULER,
+    ICON_ARROW_UP_RIGHT, ICON_CIRCLE_ALERT, ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT,
+    ICON_ELLIPSIS, ICON_EYE_OFF, ICON_FILE, ICON_FILE_PEN_LINE, ICON_GRIP_VERTICAL,
+    ICON_HAND, ICON_IMAGE, ICON_IMAGE_OFF, ICON_LIST_END, ICON_PACKAGE, ICON_PAPERCLIP,
+    ICON_PAPER_PLANE, ICON_PENCIL, ICON_PENCIL_RULER, ICON_REPLY,
     ICON_PLAY, ICON_PLUS, ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS, ICON_SPARKLE,
     ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
@@ -248,7 +251,9 @@ pub(super) fn render_composer(
     let completion_popup = view
         .completion
         .as_ref()
-        .map(|popup| render_completion_popup(popup, tokens, typo, cx));
+        .map(|popup| render_completion_popup(view, popup, gutter_x, tokens, typo, cx));
+    let notices = render_composer_notices(view, tokens, typo, cx);
+    let reply_strip = render_reply_strip(view, state, tokens, typo, cx);
 
     // 浮层（模型·effort / 权限 / 更多控件 / 上下文环详情）挂在输入卡正上方：
     // 模型弹层右对齐（pill 文字会变，只有右边缘稳定）；权限与「…」左对齐到各自按钮
@@ -405,6 +410,12 @@ pub(super) fn render_composer(
         }))
         .child(
             apply_max_w(div().w_full())
+                .flex()
+                .flex_col()
+                .children(notices)
+                .child(
+            div()
+                .w_full()
                 .id("agent-composer-card")
                 .debug_selector(|| "agent-composer-card".into())
                 .p(px(6.0))
@@ -416,6 +427,7 @@ pub(super) fn render_composer(
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
+                .children(reply_strip)
                 .children(attachments_bar)
                 // 编辑区最小 48px（`min-h-12`），点到单行下面的空白也聚焦输入框
                 .child(
@@ -434,6 +446,7 @@ pub(super) fn render_composer(
                         .child(textarea_el),
                 )
                 .child(toolbar),
+                ),
         );
 
     div()
@@ -1615,225 +1628,438 @@ fn queue_icon_btn(
         .on_click(on_click)
 }
 
-/// 渲染 `@` / `/` / `$` 补全菜单（带分组标题、加载中/失败态、目录图标、文件名在前路径在后、鼠标移动防抖）。
+/// `@` / `/` / `$` 补全菜单（orca `NativeChatPickerParts` + `NativeChatAutocompleteMenus`）：
+/// 输入卡正上方、与输入列同宽、间距 4px；最高 288px、圆角 10、边框、popover 底、`p-1`；没有标题行
+/// 和关闭钮。只有 `/` 菜单里命令与技能同时在场才画 Commands / Skills 分组标题；命令行两行
+/// （mono token + 参数提示 / 描述），技能行带 Package 图标与来源；`@` 文件行 32px、文件类型图标。
 fn render_completion_popup(
+    view: &AgentSessionView,
     popup: &CompletionPopup,
+    gutter_x: f32,
     tokens: ChatTokens,
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let header = match popup.kind {
-        CompletionKind::File => t("agentSession", "mentionFiles"),
-        CompletionKind::Command => t("agentSession", "commandsAndSkills"),
-        CompletionKind::Skill => t("agentSession", "skillMenuTitle"),
-    };
+    let has_skills = view
+        .snapshot(cx)
+        .is_some_and(|st| !st.available_skills.is_empty());
     let empty_text = match popup.kind {
         CompletionKind::File => t("agentSession", "noMatchingFile"),
+        CompletionKind::Command if has_skills => t("agentSession", "noMatchingCommandOrSkill"),
         CompletionKind::Command => t("agentSession", "noMatchingCommand"),
         CompletionKind::Skill => t("agentSession", "noMatchingSkill"),
     };
-    let mut box_div = div().id("agent-completion-scroll").w_full();
-    if let Some(w) = typo.max_width_px {
-        box_div = box_div.max_w(px(w));
-    }
+    let mono = crate::pane_preview::preview_style(view.store.read(cx)).font_family;
+    let show_headers = super::completion_shows_group_headers(popup);
+
+    let status_row = |text: SharedString, color: gpui::Hsla| {
+        div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .text_size(typo.xs_size())
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    };
 
     let mut rows: Vec<AnyElement> = Vec::new();
+    if popup.items.is_empty() {
+        if popup.loading {
+            rows.push(status_row(t("agentSession", "loadingFiles").into(), tokens.text_muted));
+        } else if let Some(err) = popup.error.as_ref() {
+            rows.push(status_row(
+                tr!("agentSession", "filesLoadFailed", err = err.clone()).into(),
+                tokens.error,
+            ));
+        } else {
+            rows.push(status_row(empty_text.into(), tokens.text_muted));
+        }
+    }
     let mut last_group: Option<CompletionGroup> = None;
     for (idx, item) in popup.items.iter().enumerate() {
-        if let Some(group) = item.group
+        if show_headers
+            && let Some(group) = item.group
             && last_group != Some(group)
         {
             last_group = Some(group);
-            let group_label = match group {
+            let label = match group {
                 CompletionGroup::Commands => t("agentSession", "completionGroupCommands"),
-                CompletionGroup::Skills => t("agentSession", "completionGroupSkills"),
-                CompletionGroup::Recent => t("agentSession", "completionGroupRecent"),
-                CompletionGroup::Files => t("agentSession", "completionGroupFiles"),
+                _ => t("agentSession", "completionGroupSkills"),
             };
+            // 2xs、semibold、大写、字距 0.05em、`px-2 pt-1.5 pb-1`
             rows.push(
                 div()
                     .px(px(8.0))
-                    .pt(px(if idx == 0 { 2.0 } else { 6.0 }))
-                    .pb(px(2.0))
-                    .text_size(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(4.0))
+                    .text_size(typo.xxs_size())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(tokens.text_subtle)
-                    .child(group_label.to_uppercase())
+                    .child(label.to_uppercase())
                     .into_any_element(),
             );
         }
-
         let selected = idx == popup.selected;
-        let muted_prefix = item.muted_prefix.clone();
-        let label = item.label.clone();
-        let desc = item.description.clone();
-        let has_desc = !desc.is_empty();
-        let badge = item.badge.clone();
-        let leading_icon = match popup.kind {
-            CompletionKind::File => Some(if item.is_dir { ICON_FOLDER } else { ICON_FILE }),
-            _ => None,
-        };
-
-        rows.push(
-            div()
-                .id(SharedString::from(format!("comp-item-{idx}")))
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .when(selected, |el| el.bg(tokens.accent_subtle))
-                .hover(move |s| s.bg(tokens.hover_bg))
-                .text_size(typo.xs_size())
-                .when_some(leading_icon, |el, shapes| {
-                    el.child(icon(
-                        shapes,
-                        12.0,
-                        if selected {
-                            tokens.accent
-                        } else {
-                            tokens.text_muted
-                        },
-                    ))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .max_w(px(260.0))
-                        .truncate()
-                        .children(muted_prefix.map(|p| {
-                            div().text_color(tokens.text_muted).child(p)
-                        }))
-                        .child(
-                            div()
-                                .text_color(if selected {
-                                    tokens.accent
-                                } else {
-                                    tokens.text_strong
-                                })
-                                .child(label),
-                        ),
-                )
-                .when(has_desc, |el| {
-                    el.child(
+        let row = div()
+            .id(SharedString::from(format!("comp-item-{idx}")))
+            .w_full()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                this.on_completion_item_mouse_move(idx, ev.position, cx);
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.apply_completion(idx, window, cx);
+            }));
+        let row = match popup.kind {
+            CompletionKind::File => {
+                // 32px：文件类型图标 + 文件名 + 灰色目录；悬停提示完整路径；选中底 fg/10
+                let icon_el = if item.is_dir {
+                    mt_ui::icons::FileIcon::folder(false).size(px(14.0)).into_any_element()
+                } else {
+                    mt_ui::icons::FileIcon::new(&item.label, false, false)
+                        .size(px(14.0))
+                        .into_any_element()
+                };
+                row.h(px(32.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(selected, |el| el.bg(tokens.quiet_hover_bg))
+                    .when_some(item.title.clone(), |el, title| el.tip(title))
+                    .text_size(typo.xs_size())
+                    .child(div().flex_none().child(icon_el))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(260.0))
+                            .truncate()
+                            .text_color(tokens.text_strong)
+                            .child(item.label.clone()),
+                    )
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(desc),
+                            .text_color(tokens.text_subtle)
+                            .child(item.description.clone()),
                     )
-                })
-                .when(!has_desc, |el| el.child(div().flex_1()))
-                .children(badge.map(|b| {
-                    div()
-                        .flex_none()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(5.0))
-                        .bg(tokens.pill_bg)
-                        .border_1()
-                        .border_color(tokens.border_soft)
-                        .text_size(px(10.0))
-                        .text_color(tokens.text_muted)
-                        .child(b)
-                }))
-                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
-                    this.on_completion_item_mouse_move(idx, ev.position, cx);
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_completion(idx, window, cx);
-                }))
-                .into_any_element(),
-        );
+            }
+            _ => {
+                let is_skill = item.group == Some(CompletionGroup::Skills);
+                let token: SharedString = match &item.muted_prefix {
+                    Some(prefix) if prefix == "$" => format!("${}", item.label).into(),
+                    _ if is_skill => item.label.clone().into(),
+                    _ => item.label.clone().into(),
+                };
+                // 第一行：[Package] token（mono 12 medium）+ 参数提示（mono 2xs muted）+ 右侧来源
+                let line1 = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .when(is_skill, |el| {
+                        el.child(icon(ICON_PACKAGE, 12.0, tokens.text_muted))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(320.0))
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(tokens.text_strong)
+                            .child(token),
+                    )
+                    .when(!item.argument_hint.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .max_w(px(200.0))
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(typo.xxs_size())
+                                .text_color(tokens.text_muted)
+                                .child(item.argument_hint.clone()),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when_some(item.badge.clone(), |el, badge| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(typo.xxs_size())
+                                .text_color(tokens.text_subtle)
+                                .child(badge),
+                        )
+                    });
+                row.px(px(8.0))
+                    .py(px(6.0))
+                    .border_1()
+                    .border_color(if selected {
+                        tokens.border_card
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(selected, |el| el.bg(tokens.hover_bg))
+                    .when_some(item.title.clone(), |el, title| el.tip(title))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(line1)
+                    .when(!item.description.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .text_size(typo.xs_size())
+                                .text_color(tokens.text_muted)
+                                .child(item.description.clone()),
+                        )
+                    })
+            }
+        };
+        rows.push(row.into_any_element());
     }
 
+    let mut column = div().w_full();
+    if let Some(w) = typo.max_width_px {
+        column = column.max_w(px(w));
+    }
     div()
         .w_full()
         .flex()
         .justify_center()
-        .px(px(24.0))
-        .pb(px(6.0))
+        .px(px(gutter_x))
+        .pb(px(4.0))
         .child(
-            box_div
-                .occlude()
-                .max_h(px(250.0))
-                .overflow_y_scroll()
-                .rounded(px(10.0))
-                .bg(tokens.card_bg)
-                .border_1()
-                .border_color(tokens.border_card)
-                .shadow_md()
-                .p(px(5.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(typo.xxs_size())
-                                .text_color(tokens.text_muted)
-                                .child(header),
-                        )
-                        .child(
-                            div()
-                                .id("agent-completion-dismiss")
-                                .p(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .child(icon(ICON_CLOSE, 10.5, tokens.text_muted))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.dismiss_completion(cx);
-                                })),
-                        ),
-                )
-                .when(popup.loading && popup.items.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .text_size(typo.xs_size())
-                            .text_color(tokens.text_muted)
-                            .child(t("agentSession", "loadingFiles")),
-                    )
-                })
-                .when_some(popup.error.as_ref(), |el, err| {
-                    el.child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .text_size(typo.xs_size())
-                            .text_color(tokens.error)
-                            .child(tr!("agentSession", "filesLoadFailed", err = err.clone())),
-                    )
-                })
-                .when(
-                    !popup.loading && popup.error.is_none() && popup.items.is_empty(),
-                    |el| {
-                        el.child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .text_size(typo.xs_size())
-                                .text_color(tokens.text_muted)
-                                .child(empty_text),
-                        )
-                    },
-                )
-                .children(rows),
+            column.child(
+                div()
+                    .id("agent-completion-scroll")
+                    .debug_selector(|| "agent-completion-menu".into())
+                    .occlude()
+                    .w_full()
+                    .max_h(px(288.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&view.completion_scroll)
+                    .rounded(px(10.0))
+                    .bg(tokens.popover_bg)
+                    .border_1()
+                    .border_color(tokens.border_card)
+                    .shadow_md()
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            ),
         )
         .into_any_element()
+}
+
+/// 输入卡上方的提示条（orca `NativeChatComposerNotices`）：`mb-1.5`、圆角 8、边框、卡片底、xs，
+/// 行间分隔线；错误排最前、边框用 destructive；每行一个类型图标与 24px ×（关闭后焦点回输入框）。
+fn render_composer_notices(
+    view: &AgentSessionView,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> Option<AnyElement> {
+    if view.composer_notices.is_empty() {
+        return None;
+    }
+    let ordered = view.composer_notices.ordered();
+    let has_error = ordered.iter().any(|n| n.kind.is_error());
+    let mut list = div()
+        .id("agent-composer-notices")
+        .debug_selector(|| "agent-composer-notices".into())
+        .w_full()
+        .mb(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(if has_error {
+            tokens.error.opacity(0.5)
+        } else {
+            tokens.border_card
+        })
+        .bg(tokens.card_bg)
+        .flex()
+        .flex_col()
+        .text_size(typo.xs_size());
+    for (i, notice) in ordered.iter().enumerate() {
+        let (shapes, color) = match notice.kind {
+            ComposerNoticeKind::PasteFailed => (ICON_IMAGE_OFF, tokens.error),
+            ComposerNoticeKind::CommandError => (ICON_CIRCLE_ALERT, tokens.error),
+            ComposerNoticeKind::Attachment => (ICON_PAPERCLIP, tokens.text_muted),
+            ComposerNoticeKind::HiddenCharacters => (ICON_EYE_OFF, tokens.warning),
+        };
+        let id = notice.id;
+        list = list.child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .when(i > 0, |el| el.border_t_1().border_color(tokens.border_soft))
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(div().pt(px(3.0)).flex_none().child(icon(shapes, 13.0, color)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .py(px(2.0))
+                        .text_color(tokens.text_body)
+                        .child(notice.text.clone())
+                        .when_some(notice.detail.clone(), |el, detail| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("notice-detail-{id}")))
+                                    .mt(px(4.0))
+                                    .max_h(px(112.0))
+                                    .overflow_y_scroll()
+                                    .rounded(px(6.0))
+                                    .bg(tokens.code_bg)
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .text_size(typo.xxs_size())
+                                    .text_color(tokens.code_fg)
+                                    .child(detail),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("notice-dismiss-{id}")))
+                        .size(px(24.0))
+                        .flex_none()
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(tokens.hover_bg))
+                        .tip(t("agentSession", "dismissNotice"))
+                        .child(icon(ICON_X, 12.0, tokens.text_muted))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dismiss_composer_notice(id, window, cx);
+                        })),
+                ),
+        );
+    }
+    Some(list.into_any_element())
+}
+
+/// 输入卡内顶部的回复条（orca `NativeChatReplyStrip`）：rounded-lg、`bg-muted/70`、xs；
+/// Reply 图标 +「Replying to **your message** / **Claude**」；片段可点跳回原消息（ArrowUpRight），
+/// 原消息不在时斜体「Message unavailable」；24px ×（「Cancel reply」）点完焦点回输入框。
+fn render_reply_strip(
+    view: &AgentSessionView,
+    state: &AgentThreadState,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> Option<AnyElement> {
+    let quote = view.reply_quote.as_ref()?;
+    let target = if quote.author == "user" {
+        t("agentSession", "replyTargetYou").to_string()
+    } else {
+        match state.driver {
+            AgentDriverKind::ClaudeStream => "Claude".to_string(),
+            other => other.label().to_string(),
+        }
+    };
+    let preview: String = quote
+        .excerpt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(140)
+        .collect();
+    let available = view.reply_target_available(state);
+    let message_id = quote.message_id.clone();
+    let snippet: AnyElement = if available {
+        let mid = message_id.clone().unwrap_or_default();
+        div()
+            .id("reply-strip-jump")
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .min_w_0()
+            .cursor_pointer()
+            .rounded(px(4.0))
+            .hover(move |s| s.bg(tokens.hover_bg))
+            .tip(t("agentSession", "replyJumpTip"))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tokens.text_muted)
+                    .child(preview),
+            )
+            .child(icon(ICON_ARROW_UP_RIGHT, 11.0, tokens.text_subtle))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.jump_to_message(&mid, cx);
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .italic()
+            .text_color(tokens.text_subtle)
+            .child(t("agentSession", "replyMessageUnavailable"))
+            .into_any_element()
+    };
+    Some(
+        div()
+            .debug_selector(|| "agent-reply-strip".into())
+            .w_full()
+            .rounded(px(10.0))
+            .bg(tokens.muted_bg.opacity(0.7))
+            .pl(px(8.0))
+            .pr(px(2.0))
+            .py(px(2.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(typo.xs_size())
+            .child(icon(ICON_REPLY, 12.0, tokens.text_muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(tokens.text_body)
+                            .child(tr!("agentSession", "replyingTo", target = target)),
+                    )
+                    .child(snippet),
+            )
+            .child(
+                div()
+                    .id("clear-reply-quote-btn")
+                    .size(px(24.0))
+                    .flex_none()
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tokens.hover_bg))
+                    .tip(t("agentSession", "cancelReply"))
+                    .child(icon(ICON_X, 12.0, tokens.text_muted))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_reply_quote(window, cx);
+                    })),
+            )
+            .into_any_element(),
+    )
 }
 
 /// 模型 · effort 弹层（orca `NativeChatSessionOptionPickers`：384px、向上右对齐、搜索框自动获焦、

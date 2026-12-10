@@ -49,8 +49,11 @@ use mt_app_core::agent_session::{
     encode_pill_token_id, extend_replacement_range_for_trailing_space,
     extract_candidate_file_paths, normalize_patch_for_diff_viewer, rank_file_completions,
     replace_text_range, reply_excerpt, resolve_composer_enter_action, resolve_skill_source_kind,
-    search_skill_items, search_slash_menu_items, serialize_composer_submission,
+    search_skill_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
+    ComposerNoticeKind, ComposerNotices, HostSlashCommand, ModelArgMatch, parse_host_slash_command,
+    rank_slash_menu_items, resolve_effort_argument, resolve_model_argument, strip_hidden_characters,
+    HiddenCharKind,
 };
 use mt_app_core::agent_session::chat_layout::{
     DockFitApplies, DockFitMeasure, DockFitState, JUMP_BUTTON_BOTTOM_UNITS,
@@ -111,7 +114,7 @@ use diff_view::DiffStateCache;
 use icons::{
     ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
     ICON_CLOSE, ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PLUS,
-    ICON_REPLY, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
+    ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
 };
 use scroller::ChatScrollerState;
 use interaction::InteractionCardState;
@@ -174,7 +177,6 @@ pub(super) enum CompletionKind {
 pub(super) enum CompletionGroup {
     Commands,
     Skills,
-    Recent,
     Files,
 }
 
@@ -182,8 +184,10 @@ pub(super) enum CompletionGroup {
 pub(super) enum CompletionAction {
     InsertFile(String),
     InsertSkill(String),
-    InsertText(String),
-    OpenModelPicker,
+    /// agent 自己的斜杠命令：Tab 只补全成 `/name `；`dispatch`（位于句首）时 Enter / 点击直接发出。
+    ProviderCommand { name: String, dispatch: bool },
+    /// 宿主命令（`/model` `/effort` `/plan` `/default`）：Enter / 点击执行，Tab 只补全文本。
+    Host(BuiltinSlashCommand),
 }
 
 #[derive(Clone, Debug)]
@@ -196,8 +200,12 @@ pub(super) struct CompletionItem {
     pub muted_prefix: Option<String>,
     pub label: String,
     pub description: String,
-    /// 可选右侧来源徽章（如「项目」「个人」「系统」）。
+    /// 可选右侧来源徽章（Project / Personal / Built-in / Plugin）。
     pub badge: Option<String>,
+    /// 命令的参数提示（mono 灰字，跟在 token 后面）。
+    pub argument_hint: String,
+    /// 悬停提示（`@` 文件行的完整路径）。
+    pub title: Option<String>,
     pub action: CompletionAction,
 }
 
@@ -207,6 +215,8 @@ pub(super) struct CompletionPopup {
     pub trigger_start_byte: usize,
     pub trigger_end_byte: usize,
     pub trigger_key: String,
+    /// 触发词当前的查询串：查询变了高亮回到最佳匹配，没变（数据刷新）保留用户移过的高亮。
+    pub query: String,
     pub items: Vec<CompletionItem>,
     pub selected: usize,
     pub loading: bool,
@@ -235,6 +245,10 @@ pub struct AgentSessionView {
     question_drafts: HashMap<String, HashMap<String, String>>,
     interaction_card: InteractionCardState,
     pub(super) completion: Option<CompletionPopup>,
+    /// 补全列表的滚动句柄：键盘移动高亮时把那一行滚进视野（R1#31）。
+    pub(super) completion_scroll: ScrollHandle,
+    /// 输入卡上方的提示条（粘贴失败 / 隐藏字符 / 宿主命令错误等，R1#34）。
+    pub(super) composer_notices: ComposerNotices,
     dismissed_trigger_key: Option<String>,
     completion_last_mouse_pos: Option<Point<Pixels>>,
     project_files: Option<Vec<String>>,
@@ -449,6 +463,12 @@ impl AgentSessionView {
                         this.dismiss_new_divider(cx);
                         this.refresh_completion(window, cx);
                         this.schedule_draft_save(cx);
+                        // 草稿删光：跟着草稿走的提示（隐藏字符）一起消失
+                        if this.attachments.is_empty()
+                            && this.composer_input.read(cx).value().is_empty()
+                        {
+                            this.composer_notices.on_draft_cleared();
+                        }
                         cx.notify();
                     }
                     InputEvent::Focus => {
@@ -514,6 +534,8 @@ impl AgentSessionView {
             question_drafts: HashMap::new(),
             interaction_card,
             completion: None,
+            completion_scroll: ScrollHandle::new(),
+            composer_notices: ComposerNotices::default(),
             dismissed_trigger_key: None,
             completion_last_mouse_pos: None,
             project_files: None,
@@ -1278,6 +1300,25 @@ impl AgentSessionView {
         }
     }
 
+    /// 回复条里的 ×（「Cancel reply」）：去掉引用，焦点回输入框。
+    pub(super) fn cancel_reply_quote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_reply_quote(cx);
+        self.focus_composer(window, cx);
+    }
+
+    /// 被回复的原消息是否还在时间线里（回退 / 分页卸载后不在，回复条写「Message unavailable」）。
+    pub(super) fn reply_target_available(&self, state: &AgentThreadState) -> bool {
+        let Some(mid) = self.reply_quote.as_ref().and_then(|q| q.message_id.as_deref()) else {
+            return false;
+        };
+        if self.cached_rows.iter().any(|r| r.message_id() == Some(mid)) {
+            return true;
+        }
+        mid.split_once('-')
+            .and_then(|(seq, _)| seq.parse::<u64>().ok())
+            .is_some_and(|seq| state.turns.iter().any(|t| t.seq == seq))
+    }
+
     /// 打开「回到此处（Rewind to here?）」模态确认框（§5.2）。
     pub(super) fn open_rewind_here_dialog(
         &mut self,
@@ -1915,6 +1956,26 @@ impl AgentSessionView {
             return;
         }
         let draft = self.collect_current_draft(cx);
+        // 整条草稿就是一条宿主命令（`/model 名`、`/effort 级`、`/plan`、`/default`）：宿主执行，
+        // 不发给 agent；参数不对时报在提示条里、草稿留着（orca R1#43）
+        if draft.tokens.is_empty()
+            && draft.attachments.is_empty()
+            && self.reply_quote.is_none()
+            && let Some(command) = parse_host_slash_command(&draft.text)
+        {
+            if self.run_host_command(command, window, cx) {
+                self.completion = None;
+                self.dismissed_trigger_key = None;
+                self.draft_save_task = None;
+                self.composer_input.update(cx, |input, cx| {
+                    input.set_value(String::new(), window, cx);
+                });
+                self.store.read(cx).agent_manager().clear_draft(&self.id);
+                self.composer_notices.on_draft_cleared();
+                cx.notify();
+            }
+            return;
+        }
         let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
         let (body_text, attachments) = serialize_composer_submission(
             &draft.text,
@@ -1932,6 +1993,7 @@ impl AgentSessionView {
         self.completion = None;
         self.dismissed_trigger_key = None;
         self.draft_save_task = None;
+        self.composer_notices.on_draft_cleared();
         self.history_cursor.exit_on_edit();
         self.suppress_history_exit = true;
         self.composer_input.update(cx, |input, cx| {
@@ -2374,13 +2436,14 @@ impl AgentSessionView {
         // 2. 系统截图 / 浏览器复制图片（Win32 CF_DIB/CF_BITMAP 优先，再退 gpui Image entry）
         match read_composer_clipboard_image(item.as_ref()) {
             ClipboardImage::Saved(path) => {
-                // 先插文字（orca 顺序），再附图片
-                if let Some(text) = mixed_text.as_deref()
-                    && !self.insert_large_paste_pill(text, window, cx)
-                {
-                    self.composer_input.update(cx, |inp, cx| {
-                        inp.replace(text.to_string(), window, cx);
-                    });
+                // 先插文字（orca 顺序，去掉隐藏字符），再附图片
+                if let Some(text) = mixed_text.as_deref() {
+                    let text = self.strip_pasted_hidden_chars(text, cx);
+                    if !self.insert_large_paste_pill(&text, window, cx) {
+                        self.composer_input.update(cx, |inp, cx| {
+                            inp.replace(text, window, cx);
+                        });
+                    }
                 }
                 let normalized = normalize_image_for_agent(&path);
                 if normalized != path {
@@ -2400,15 +2463,12 @@ impl AgentSessionView {
             }
             // 位图读不出来、但还有文字：照常贴文字（往下走），不报图片错误
             ClipboardImage::Unreadable if mixed_text.is_none() => {
-                if let Some(st) = self.snapshot(cx) {
-                    toast::push_message(
-                        ToastKind::Error,
-                        st.project_id,
-                        st.title,
-                        t("agentSession", "attachImage").to_string(),
-                        cx,
-                    );
-                }
+                // 粘贴失败报在输入卡上方的提示条里（orca R1#34），不再弹 toast
+                self.push_composer_notice(
+                    ComposerNoticeKind::PasteFailed,
+                    t("agentSession", "pasteImageFailed").to_string(),
+                    cx,
+                );
                 return true;
             }
             ClipboardImage::Unreadable | ClipboardImage::None => {}
@@ -2421,13 +2481,52 @@ impl AgentSessionView {
                 return true;
             }
 
-            // 4. >= 32 KiB 长纯文本：写保留目录并插入行内原子 PastedText pill
-            if self.insert_large_paste_pill(&text, window, cx) {
+            // 4. 去掉零宽 / 双向控制 / Tag 等隐藏字符（orca R1#35），提示条里说明去掉了多少
+            let cleaned = self.strip_pasted_hidden_chars(&text, cx);
+
+            // 5. >= 32 KiB 长纯文本：写保留目录并插入行内原子 PastedText pill
+            if self.insert_large_paste_pill(&cleaned, window, cx) {
+                return true;
+            }
+            if cleaned.len() != text.len() {
+                self.composer_input.update(cx, |inp, cx| {
+                    inp.replace(cleaned, window, cx);
+                });
+                self.schedule_draft_save(cx);
+                cx.notify();
                 return true;
             }
         }
 
         false
+    }
+
+    /// 去掉粘贴文本里的隐藏字符；去掉了就推一条「隐藏字符」提示（草稿清空或关闭前一直在）。
+    fn strip_pasted_hidden_chars(&mut self, text: &str, cx: &mut Context<Self>) -> String {
+        let stripped = strip_hidden_characters(text);
+        if stripped.removed > 0 {
+            let kinds = stripped
+                .kinds
+                .iter()
+                .map(|k| match k {
+                    HiddenCharKind::ZeroWidth => t("agentSession", "hiddenKindZeroWidth"),
+                    HiddenCharKind::Bidi => t("agentSession", "hiddenKindBidi"),
+                    HiddenCharKind::Tag => t("agentSession", "hiddenKindTag"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.push_composer_notice(
+                ComposerNoticeKind::HiddenCharacters,
+                tr!(
+                    "agentSession",
+                    "hiddenCharsRemoved",
+                    count = stripped.removed,
+                    kinds = kinds
+                ),
+                cx,
+            );
+        }
+        stripped.text
     }
 
     /// ≥32 KiB 的长文本：写进粘贴保留目录，在光标处插入不可编辑的「Pasted text」行内 pill。
@@ -2610,20 +2709,23 @@ impl AgentSessionView {
                         } else {
                             popup.selected - 1
                         };
+                        self.scroll_completion_to_selected();
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "down" => {
                         popup.selected = (popup.selected + 1) % len;
+                        self.scroll_completion_to_selected();
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "tab" => {
+                        // Tab 只补全（命令不派发，orca `use-native-chat-composer-keydown`）
                         let idx = popup.selected;
                         cx.stop_propagation();
-                        self.apply_completion(idx, window, cx);
+                        self.apply_completion_with(idx, false, window, cx);
                         return;
                     }
                     _ => {}
@@ -2891,8 +2993,13 @@ impl AgentSessionView {
             self.completion = None;
             return;
         }
-
-        let Some(trigger) = detect_composer_trigger(&value, cursor) else {
+        let Some(state) = self.snapshot(cx) else {
+            self.completion = None;
+            return;
+        };
+        // `$` 只在技能前缀是 `$` 的 agent（Codex）上弹（orca `native-chat-picker-triggers.ts`）
+        let skill_dollar = state.driver == AgentDriverKind::CodexAppServer;
+        let Some(trigger) = detect_composer_trigger(&value, cursor, skill_dollar) else {
             self.dismissed_trigger_key = None;
             self.completion = None;
             return;
@@ -2904,14 +3011,14 @@ impl AgentSessionView {
             return;
         }
 
-        let prev_selected = self
+        // 同一个 token、查询没变（文件索引 / 技能目录刷新）：保留用户移过的高亮；否则回到最佳匹配
+        let kept_selection = self
             .completion
             .as_ref()
-            .filter(|p| p.trigger_key == trigger_key)
-            .map(|p| p.selected)
-            .unwrap_or(0);
+            .filter(|p| p.trigger_key == trigger_key && p.query == trigger.query)
+            .map(|p| p.selected);
 
-        match trigger.kind {
+        let (kind, items, best, loading, error) = match trigger.kind {
             ComposerTriggerKind::File => {
                 self.ensure_project_files_loaded(window, cx);
                 let files = self.project_files.as_deref().unwrap_or(&[]);
@@ -2919,52 +3026,47 @@ impl AgentSessionView {
                 let items: Vec<CompletionItem> = ranked
                     .into_iter()
                     .map(|entry| CompletionItem {
-                        group: Some(if entry.is_recent {
-                            CompletionGroup::Recent
-                        } else {
-                            CompletionGroup::Files
-                        }),
+                        group: Some(CompletionGroup::Files),
                         is_dir: entry.is_dir,
                         muted_prefix: None,
                         label: entry.basename,
                         description: entry.parent_dir,
                         badge: None,
+                        argument_hint: String::new(),
+                        title: Some(entry.rel_path.clone()),
                         action: CompletionAction::InsertFile(entry.rel_path),
                     })
                     .collect();
-                let selected = prev_selected.min(items.len().saturating_sub(1));
-                self.completion = Some(CompletionPopup {
-                    kind: CompletionKind::File,
-                    trigger_start_byte: trigger.range_start,
-                    trigger_end_byte: trigger.range_end,
-                    trigger_key,
+                (
+                    CompletionKind::File,
                     items,
-                    selected,
-                    loading: self.files_loading,
-                    error: self.files_load_error.clone(),
-                });
+                    0,
+                    self.files_loading,
+                    self.files_load_error.clone(),
+                )
             }
             ComposerTriggerKind::SlashCommand => {
-                let (commands, skills) = self
-                    .snapshot(cx)
-                    .map(|s| (s.available_commands, s.available_skills))
-                    .unwrap_or_default();
+                let at_start = trigger.at_prompt_start();
                 let mut all_items: Vec<SlashMenuItem> = Vec::new();
-                all_items.push(SlashMenuItem::Builtin {
-                    command: BuiltinSlashCommand::Model,
-                    description: t("agentSession", "slashModelDesc").to_string(),
-                });
-                for cmd in slash_commands_for_slash_menu(&commands, &skills) {
+                for command in self.available_host_commands(&state) {
+                    all_items.push(SlashMenuItem::Builtin {
+                        command,
+                        description: host_command_description(command).to_string(),
+                    });
+                }
+                for cmd in
+                    slash_commands_for_slash_menu(&state.available_commands, &state.available_skills)
+                {
                     all_items.push(SlashMenuItem::ProviderCommand(cmd));
                 }
-                for sk in skills_for_slash_menu(&skills, true) {
+                for sk in skills_for_slash_menu(&state.available_skills, true) {
                     all_items.push(SlashMenuItem::Skill(sk));
                 }
 
-                let positioned =
-                    slash_items_for_prompt_position(all_items, trigger.at_prompt_start());
-                let matched = search_slash_menu_items(positioned, &trigger.query);
-                let items: Vec<CompletionItem> = matched
+                let positioned = slash_items_for_prompt_position(all_items, at_start);
+                let ranking = rank_slash_menu_items(positioned, &trigger.query);
+                let items: Vec<CompletionItem> = ranking
+                    .items
                     .into_iter()
                     .take(24)
                     .map(|entry| match entry {
@@ -2978,9 +3080,9 @@ impl AgentSessionView {
                             label: format!("/{}", command.name()),
                             description,
                             badge: None,
-                            action: match command {
-                                BuiltinSlashCommand::Model => CompletionAction::OpenModelPicker,
-                            },
+                            argument_hint: command.argument_hint().to_string(),
+                            title: None,
+                            action: CompletionAction::Host(command),
                         },
                         SlashMenuItem::ProviderCommand(cmd) => CompletionItem {
                             group: Some(CompletionGroup::Commands),
@@ -2994,81 +3096,115 @@ impl AgentSessionView {
                             },
                             description: cmd.description,
                             badge: None,
-                            action: CompletionAction::InsertText(format!("/{} ", cmd.name)),
+                            argument_hint: cmd.argument_hint,
+                            title: None,
+                            action: CompletionAction::ProviderCommand {
+                                name: cmd.name,
+                                dispatch: at_start,
+                            },
                         },
-                        SlashMenuItem::Skill(sk) => {
-                            let badge = skill_source_badge(resolve_skill_source_kind(&sk));
-                            CompletionItem {
-                                group: Some(CompletionGroup::Skills),
-                                is_dir: false,
-                                muted_prefix: Some("/skill:".into()),
-                                label: sk.display_label().to_string(),
-                                description: sk.summary_text().to_string(),
-                                badge: Some(badge.to_string()),
-                                action: CompletionAction::InsertSkill(sk.name),
-                            }
-                        }
+                        SlashMenuItem::Skill(sk) => CompletionItem {
+                            group: Some(CompletionGroup::Skills),
+                            is_dir: false,
+                            muted_prefix: Some("/skill:".into()),
+                            label: sk.display_label().to_string(),
+                            description: sk.summary_text().to_string(),
+                            badge: skill_source_badge(resolve_skill_source_kind(&sk))
+                                .map(str::to_string),
+                            argument_hint: String::new(),
+                            title: sk.path.clone(),
+                            action: CompletionAction::InsertSkill(sk.name),
+                        },
                     })
                     .collect();
-                let selected = prev_selected.min(items.len().saturating_sub(1));
-                self.completion = Some(CompletionPopup {
-                    kind: CompletionKind::Command,
-                    trigger_start_byte: trigger.range_start,
-                    trigger_end_byte: trigger.range_end,
-                    trigger_key,
-                    items,
-                    selected,
-                    loading: false,
-                    error: None,
-                });
+                let best = ranking.best.min(items.len().saturating_sub(1));
+                (CompletionKind::Command, items, best, false, None)
             }
             ComposerTriggerKind::Skill => {
-                let skills = self
-                    .snapshot(cx)
-                    .map(|s| s.available_skills)
-                    .unwrap_or_default();
-                let matched = search_skill_items(&skills, &trigger.query);
+                let matched = search_skill_items(&state.available_skills, &trigger.query);
                 let items: Vec<CompletionItem> = matched
                     .into_iter()
                     .take(24)
-                    .map(|sk| {
-                        let badge = skill_source_badge(resolve_skill_source_kind(&sk));
-                        CompletionItem {
-                            group: Some(CompletionGroup::Skills),
-                            is_dir: false,
-                            muted_prefix: Some("$".into()),
-                            label: sk.display_label().to_string(),
-                            description: sk.summary_text().to_string(),
-                            badge: Some(badge.to_string()),
-                            action: CompletionAction::InsertSkill(sk.name),
-                        }
+                    .map(|sk| CompletionItem {
+                        group: Some(CompletionGroup::Skills),
+                        is_dir: false,
+                        muted_prefix: Some("$".into()),
+                        label: sk.display_label().to_string(),
+                        description: sk.summary_text().to_string(),
+                        badge: skill_source_badge(resolve_skill_source_kind(&sk))
+                            .map(str::to_string),
+                        argument_hint: String::new(),
+                        title: sk.path.clone(),
+                        action: CompletionAction::InsertSkill(sk.name),
                     })
                     .collect();
-                let selected = prev_selected.min(items.len().saturating_sub(1));
-                self.completion = Some(CompletionPopup {
-                    kind: CompletionKind::Skill,
-                    trigger_start_byte: trigger.range_start,
-                    trigger_end_byte: trigger.range_end,
-                    trigger_key,
-                    items,
-                    selected,
-                    loading: false,
-                    error: None,
-                });
+                (CompletionKind::Skill, items, 0, false, None)
             }
+        };
+        let selected = kept_selection
+            .unwrap_or(best)
+            .min(items.len().saturating_sub(1));
+        let changed_selection = self
+            .completion
+            .as_ref()
+            .is_none_or(|p| p.trigger_key != trigger_key || p.selected != selected);
+        self.completion = Some(CompletionPopup {
+            kind,
+            trigger_start_byte: trigger.range_start,
+            trigger_end_byte: trigger.range_end,
+            trigger_key,
+            query: trigger.query,
+            items,
+            selected,
+            loading,
+            error,
+        });
+        if changed_selection {
+            self.scroll_completion_to_selected();
         }
     }
 
-    pub(super) fn dismiss_completion(&mut self, cx: &mut Context<Self>) {
-        if let Some(popup) = self.completion.take() {
-            self.dismissed_trigger_key = Some(popup.trigger_key);
-            cx.notify();
+    /// 当前会话可用的宿主斜杠命令（orca `structured-agent-session-slash-menu.ts`）：
+    /// `/model` 总在；`/effort` 要能切 effort；`/plan` 要支持 Plan 且不在 Plan 里；`/default` 只在 Plan 里。
+    fn available_host_commands(&self, state: &AgentThreadState) -> Vec<BuiltinSlashCommand> {
+        let in_plan = state.permission_mode == PermissionMode::Plan;
+        BuiltinSlashCommand::ALL
+            .into_iter()
+            .filter(|c| match c {
+                BuiltinSlashCommand::Model => true,
+                BuiltinSlashCommand::Effort => state.capabilities.can_switch_effort,
+                BuiltinSlashCommand::Plan => state.capabilities.can_switch_mode && !in_plan,
+                BuiltinSlashCommand::Default => in_plan,
+            })
+            .collect()
+    }
+
+    /// 键盘移动补全高亮后把这一行滚进视野（orca `scrollIntoView({block:'nearest'})`）。
+    pub(super) fn scroll_completion_to_selected(&self) {
+        if let Some(popup) = self.completion.as_ref()
+            && !popup.items.is_empty()
+        {
+            self.completion_scroll
+                .scroll_to_item(completion_child_index(popup, popup.selected));
         }
     }
 
+    /// Enter / 点击选中补全项：句首的 agent 命令直接发出、宿主命令直接执行，其余同 Tab。
     pub(super) fn apply_completion(
         &mut self,
         index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_completion_with(index, true, window, cx);
+    }
+
+    /// 选中补全项。`execute == false`（Tab）时命令只补全成文本（orca
+    /// `use-native-chat-composer-keydown.ts:105-117`：Tab 只补全，句首 Enter 才派发）。
+    pub(super) fn apply_completion_with(
+        &mut self,
+        index: usize,
+        execute: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3082,6 +3218,15 @@ impl AgentSessionView {
         let end = popup.trigger_end_byte;
         let action = item.action.clone();
         let cur = self.composer_input.read(cx).value().to_string();
+
+        let insert_text = |this: &mut Self, replacement: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let replace_end = extend_replacement_range_for_trailing_space(&cur, end, replacement);
+            let (next_text, next_cursor) = replace_text_range(&cur, start, replace_end, replacement);
+            this.composer_input.update(cx, |input, cx| {
+                input.set_value(next_text, window, cx);
+                input.set_selected_range(next_cursor..next_cursor, cx);
+            });
+        };
 
         match action {
             CompletionAction::InsertFile(rel_path) => {
@@ -3115,32 +3260,182 @@ impl AgentSessionView {
                     }
                 });
             }
-            CompletionAction::InsertText(replacement) => {
-                let replace_end =
-                    extend_replacement_range_for_trailing_space(&cur, end, &replacement);
-                let (next_text, next_cursor) =
-                    replace_text_range(&cur, start, replace_end, &replacement);
-                self.composer_input.update(cx, |input, cx| {
-                    input.set_value(next_text, window, cx);
-                    input.set_selected_range(next_cursor..next_cursor, cx);
-                });
+            CompletionAction::ProviderCommand { name, dispatch } => {
+                if execute && dispatch {
+                    // 句首命令按 Enter 直接发出（命令后面已经写了的正文一起带上）
+                    let rest = cur[end.min(cur.len())..].trim_start();
+                    let text = if rest.is_empty() {
+                        format!("/{name}")
+                    } else {
+                        format!("/{name} {rest}")
+                    };
+                    self.composer_input.update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                    });
+                    self.completion = None;
+                    self.dismissed_trigger_key = None;
+                    self.handle_composer_enter_action(false, false, window, cx);
+                    return;
+                }
+                insert_text(self, &format!("/{name} "), window, cx);
             }
-            CompletionAction::OpenModelPicker => {
-                let (next_text, next_cursor) = replace_text_range(&cur, start, end, "");
-                self.composer_input.update(cx, |input, cx| {
-                    input.set_value(next_text, window, cx);
-                    input.set_selected_range(next_cursor..next_cursor, cx);
-                });
-                self.completion = None;
-                self.dismissed_trigger_key = None;
-                self.toggle_model_popover(window, cx);
-                return;
+            CompletionAction::Host(command) => {
+                if execute {
+                    let (next_text, next_cursor) = replace_text_range(&cur, start, end, "");
+                    self.composer_input.update(cx, |input, cx| {
+                        input.set_value(next_text, window, cx);
+                        input.set_selected_range(next_cursor..next_cursor, cx);
+                    });
+                    self.completion = None;
+                    self.dismissed_trigger_key = None;
+                    let cmd = match command {
+                        BuiltinSlashCommand::Model => HostSlashCommand::Model(None),
+                        BuiltinSlashCommand::Effort => HostSlashCommand::Effort(None),
+                        BuiltinSlashCommand::Plan => HostSlashCommand::Plan,
+                        BuiltinSlashCommand::Default => HostSlashCommand::Default,
+                    };
+                    self.run_host_command(cmd, window, cx);
+                    self.schedule_draft_save(cx);
+                    cx.notify();
+                    return;
+                }
+                insert_text(self, &format!("/{} ", command.name()), window, cx);
             }
         }
         self.completion = None;
         self.dismissed_trigger_key = None;
         self.schedule_draft_save(cx);
         cx.notify();
+    }
+
+    /// 执行宿主斜杠命令（orca `structured-agent-session-composer.ts`）。成功返回 `true`；参数
+    /// 解析不了时在输入卡上方提示条里报错、草稿留着（返回 `false`）。
+    pub(super) fn run_host_command(
+        &mut self,
+        command: HostSlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(state) = self.snapshot(cx) else {
+            return false;
+        };
+        match command {
+            HostSlashCommand::Model(None) | HostSlashCommand::Effort(None) => {
+                if !self.model_popover_open {
+                    self.toggle_model_popover(window, cx);
+                }
+                true
+            }
+            HostSlashCommand::Model(Some(arg)) => {
+                if !state.capabilities.can_switch_model {
+                    self.push_composer_notice(
+                        ComposerNoticeKind::CommandError,
+                        t("agentSession", "hostModelUnsupported").to_string(),
+                        cx,
+                    );
+                    return false;
+                }
+                match resolve_model_argument(&state.available_models, &arg) {
+                    ModelArgMatch::Found(id) => {
+                        self.select_model(id, cx);
+                        true
+                    }
+                    ModelArgMatch::Ambiguous(labels) => {
+                        self.push_composer_notice(
+                            ComposerNoticeKind::CommandError,
+                            tr!(
+                                "agentSession",
+                                "hostModelAmbiguous",
+                                name = arg,
+                                options = labels.join(", ")
+                            ),
+                            cx,
+                        );
+                        false
+                    }
+                    ModelArgMatch::NotFound => {
+                        self.push_composer_notice(
+                            ComposerNoticeKind::CommandError,
+                            tr!("agentSession", "hostModelNotFound", name = arg),
+                            cx,
+                        );
+                        false
+                    }
+                }
+            }
+            HostSlashCommand::Effort(Some(arg)) => {
+                let efforts = state
+                    .active_model_option()
+                    .map(|m| m.supported_efforts.clone())
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| state.available_efforts.clone());
+                if !state.capabilities.can_switch_effort {
+                    self.push_composer_notice(
+                        ComposerNoticeKind::CommandError,
+                        t("agentSession", "hostEffortUnsupported").to_string(),
+                        cx,
+                    );
+                    return false;
+                }
+                match resolve_effort_argument(&efforts, &arg) {
+                    Some(id) => {
+                        self.select_effort(id, cx);
+                        true
+                    }
+                    None => {
+                        let levels: Vec<String> = efforts.iter().map(|e| e.id.clone()).collect();
+                        self.push_composer_notice(
+                            ComposerNoticeKind::CommandError,
+                            tr!(
+                                "agentSession",
+                                "hostEffortNotFound",
+                                level = arg,
+                                options = levels.join(", ")
+                            ),
+                            cx,
+                        );
+                        false
+                    }
+                }
+            }
+            HostSlashCommand::Plan => {
+                if state.permission_mode != PermissionMode::Plan {
+                    let mgr = self.store.read(cx).agent_manager();
+                    mgr.set_permission_mode(&self.id, PermissionMode::Plan);
+                }
+                self.focus_composer(window, cx);
+                true
+            }
+            HostSlashCommand::Default => {
+                self.exit_plan_mode(cx);
+                self.focus_composer(window, cx);
+                true
+            }
+        }
+    }
+
+    /// 往输入卡上方的提示条推一条（同类替换）。
+    pub(super) fn push_composer_notice(
+        &mut self,
+        kind: ComposerNoticeKind,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_notices.push(kind, text, None);
+        cx.notify();
+    }
+
+    /// 关掉一条提示，焦点回输入框（orca × 关闭后焦点回到输入框）。
+    pub(super) fn dismiss_composer_notice(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_notices.dismiss(id) {
+            self.focus_composer(window, cx);
+            cx.notify();
+        }
     }
 
     fn ensure_project_files_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4402,72 +4697,6 @@ impl AgentSessionView {
         )
     }
 
-    fn render_reply_quote_bar(
-        &self,
-        tokens: ChatTokens,
-        typo: ChatTypography,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        let quote = self.reply_quote.as_ref()?;
-        let preview: String = quote
-            .excerpt
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(100)
-            .collect();
-        let mut inner = div()
-            .w_full()
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(8.0))
-            .bg(tokens.card_bg)
-            .border_1()
-            .border_color(tokens.border_soft)
-            .flex()
-            .items_center()
-            .gap(px(8.0));
-        if let Some(max_w) = typo.max_width_px {
-            inner = inner.max_w(px(max_w));
-        }
-        Some(
-            div()
-                .flex_none()
-                .w_full()
-                .flex()
-                .justify_center()
-                .px(px(24.0))
-                .pb(px(4.0))
-                .child(
-                    inner
-                        .child(icon(ICON_REPLY, 11.5, tokens.accent))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(typo.xs_size())
-                                .text_color(tokens.text_muted)
-                                .child(preview),
-                        )
-                        .child(
-                            div()
-                                .id("clear-reply-quote-btn")
-                                .p(px(2.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(tokens.hover_bg))
-                                .child(icon(ICON_CLOSE, 11.5, tokens.text_muted))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.clear_reply_quote(cx);
-                                })),
-                        ),
-                ),
-        )
-    }
-
     fn render_turn_diff_sheet(
         &self,
         tokens: ChatTokens,
@@ -5118,11 +5347,6 @@ impl Render for AgentSessionView {
             cx,
         );
         let diff_sheet = self.render_turn_diff_sheet(tokens, typo, cx);
-        let reply_bar = if card_shown {
-            None
-        } else {
-            self.render_reply_quote_bar(tokens, typo, cx)
-        };
         // 输入框失焦时 Ctrl 改形还原（松键事件会派发到别处，这里补一刀）
         if (self.steer_chord_held || self.steer_chord_task.is_some()) && !composer_focused {
             self.steer_chord_held = false;
@@ -5226,7 +5450,6 @@ impl Render for AgentSessionView {
             .children(plan_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(diff_sheet.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(pending_el)
-            .children(reply_bar)
             .child(composer_el)
             .child(dock_end_probe);
 
@@ -5402,15 +5625,53 @@ fn apply_chat_font_size_action(store: &Entity<AppStore>, action: ChatFontSizeAct
     });
 }
 
-fn skill_source_badge(kind: SkillSourceKind) -> &'static str {
+/// 技能来源徽标，按 orca 四类（Project / Personal / Built-in / Plugin）；归不了类的不显示。
+fn skill_source_badge(kind: SkillSourceKind) -> Option<&'static str> {
     match kind {
-        SkillSourceKind::App => t("agentSession", "skillSourceApp"),
-        SkillSourceKind::Repo => t("agentSession", "skillSourceRepo"),
-        SkillSourceKind::Project => t("agentSession", "skillSourceProject"),
-        SkillSourceKind::Personal => t("agentSession", "skillSourcePersonal"),
-        SkillSourceKind::System => t("agentSession", "skillSourceSystem"),
-        SkillSourceKind::Other => t("agentSession", "skillSourceOther"),
+        SkillSourceKind::App => Some(t("agentSession", "skillSourcePlugin")),
+        SkillSourceKind::Repo | SkillSourceKind::Project => {
+            Some(t("agentSession", "skillSourceProject"))
+        }
+        SkillSourceKind::Personal => Some(t("agentSession", "skillSourcePersonal")),
+        SkillSourceKind::System => Some(t("agentSession", "skillSourceBuiltIn")),
+        SkillSourceKind::Other => None,
     }
+}
+
+/// 宿主斜杠命令在 `/` 菜单里的说明。
+fn host_command_description(command: BuiltinSlashCommand) -> &'static str {
+    match command {
+        BuiltinSlashCommand::Model => t("agentSession", "slashModelDesc"),
+        BuiltinSlashCommand::Effort => t("agentSession", "slashEffortDesc"),
+        BuiltinSlashCommand::Plan => t("agentSession", "slashPlanDesc"),
+        BuiltinSlashCommand::Default => t("agentSession", "slashDefaultDesc"),
+    }
+}
+
+/// 补全项在列表容器里的子元素下标（`/` 菜单命令、技能都有时带两行分组标题）。
+pub(super) fn completion_child_index(popup: &CompletionPopup, item_idx: usize) -> usize {
+    if !completion_shows_group_headers(popup) {
+        return item_idx;
+    }
+    let first_skill = popup
+        .items
+        .iter()
+        .position(|it| it.group == Some(CompletionGroup::Skills))
+        .unwrap_or(popup.items.len());
+    item_idx + 1 + usize::from(item_idx >= first_skill)
+}
+
+/// 只有 `/` 菜单里命令与技能同时在场才画分组标题（orca：`$` 与普通会话的 `@` 不画）。
+pub(super) fn completion_shows_group_headers(popup: &CompletionPopup) -> bool {
+    popup.kind == CompletionKind::Command
+        && popup
+            .items
+            .iter()
+            .any(|it| it.group == Some(CompletionGroup::Skills))
+        && popup
+            .items
+            .iter()
+            .any(|it| it.group == Some(CompletionGroup::Commands))
 }
 
 /// `InputContent` 里的行内 token（pill）转成可持久化 / 可拼接的 `DraftInlineToken` 列表。
@@ -7418,6 +7679,192 @@ mod tests {
     /// M4 验收（二）：
     /// 1. 上下文环（D7 用量分级色 + 150ms 悬停浮卡）、合并模型·effort 弹窗、权限模式弹窗与极窄屏溢出菜单渲染零 panic；
     /// 2. 排队卡编辑 / 重排 / 失败暂停与恢复全流程；
+    /// B4：补全菜单（参数提示、Tab 只补全、句首 Enter 直接发出、句中只补全、`$` 只对 Codex）、
+    /// 宿主斜杠命令（参数不对报在提示条里、草稿留着；`/model` 打开弹层）、粘贴去隐藏字符。
+    #[gpui::test]
+    fn b4_补全菜单宿主命令与提示条(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{
+            AgentDriverKind, ComposerNoticeKind, DriverEvent, SlashCommandOption,
+        };
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        // 回合进行中：Enter 发出的东西进队列，不必真起 CLI 就能看到「发出」了什么
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::CommandsUpdated(vec![
+                    SlashCommandOption {
+                        name: "compact".into(),
+                        description: "Compact context".into(),
+                        builtin: true,
+                        argument_hint: "[instructions]".into(),
+                        ..Default::default()
+                    },
+                    SlashCommandOption {
+                        name: "clear".into(),
+                        description: "Clear".into(),
+                        builtin: true,
+                        ..Default::default()
+                    },
+                ]),
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "第一问".into(),
+                        ..ComposerSubmission::default()
+                    }),
+                    now_ms: 1000,
+                },
+            ],
+        );
+        let type_text = |text: &'static str| {
+            move |v: &mut AgentSessionView, window: &mut Window, cx: &mut Context<AgentSessionView>| {
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.set_value(text, window, cx);
+                    inp.set_selected_range(text.len()..text.len(), cx);
+                });
+                v.refresh_completion(window, cx);
+            }
+        };
+
+        // 1. 句首 `/comp`：命令带参数提示、可派发；菜单画出来
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| type_text("/comp")(v, window, cx));
+            let _ = window.draw(cx);
+        });
+        let popup = view.read_with(&*vcx, |v, _| v.completion.clone()).unwrap();
+        let idx = popup.items.iter().position(|it| it.label == "/compact").unwrap();
+        assert_eq!(popup.items[idx].argument_hint, "[instructions]");
+        assert_eq!(
+            popup.items[idx].action,
+            CompletionAction::ProviderCommand {
+                name: "compact".into(),
+                dispatch: true
+            }
+        );
+        assert!(vcx.debug_bounds("agent-completion-menu").is_some());
+
+        // 2. Tab 只补全成 `/compact `
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.apply_completion_with(idx, false, window, cx));
+        });
+        let val = view.read_with(&*vcx, |v, cx| v.composer_input.read(cx).value().to_string());
+        assert_eq!(val, "/compact ");
+        assert!(mgr.snapshot(&created.id).unwrap().queued_prompts.is_empty());
+
+        // 3. 句首 Enter：直接发出（运行中 → 进队列）
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                type_text("/comp")(v, window, cx);
+                let idx = v
+                    .completion
+                    .as_ref()
+                    .and_then(|p| p.items.iter().position(|it| it.label == "/compact"))
+                    .unwrap();
+                v.apply_completion(idx, window, cx);
+            });
+        });
+        let snap = mgr.snapshot(&created.id).unwrap();
+        assert_eq!(snap.queued_prompts.len(), 1);
+        assert_eq!(snap.queued_prompts[0].text, "/compact");
+
+        // 4. 句中 `/`：命令照列但只补全；Claude 上 `$` 不弹
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                type_text("先 /comp")(v, window, cx);
+                let popup = v.completion.as_ref().unwrap();
+                let item = popup.items.iter().find(|it| it.label == "/compact").unwrap();
+                assert_eq!(
+                    item.action,
+                    CompletionAction::ProviderCommand {
+                        name: "compact".into(),
+                        dispatch: false
+                    }
+                );
+                type_text("use $tdd")(v, window, cx);
+                assert!(v.completion.is_none(), "Claude 的技能前缀不是 `$`");
+            });
+        });
+
+        // 5. 宿主命令：参数不对 → 提示条报错、草稿留着；`/model` → 打开模型弹层、清空草稿
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                type_text("/model nope")(v, window, cx);
+                v.completion = None;
+                v.handle_composer_enter_action(false, false, window, cx);
+                assert_eq!(v.composer_input.read(cx).value(), "/model nope");
+                assert!(v
+                    .composer_notices
+                    .ordered()
+                    .iter()
+                    .any(|n| n.kind == ComposerNoticeKind::CommandError));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("agent-composer-notices").is_some());
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                type_text("/model")(v, window, cx);
+                v.completion = None;
+                v.handle_composer_enter_action(false, false, window, cx);
+                assert!(v.model_popover_open);
+                assert_eq!(v.composer_input.read(cx).value(), "");
+            });
+        });
+        assert_eq!(
+            mgr.snapshot(&created.id).unwrap().queued_prompts.len(),
+            1,
+            "宿主命令不发给 agent"
+        );
+
+        // 6. 粘贴去掉隐藏字符并提示；草稿删光后这条提示跟着消失
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.model_popover_open = false;
+                v.focus_composer(window, cx);
+            });
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\u{200B}b\u{202E}c".into()));
+            view.update(cx, |v, cx| {
+                assert!(v.try_paste_clipboard_attachment(window, cx));
+                assert_eq!(v.composer_input.read(cx).value(), "abc");
+                assert!(v
+                    .composer_notices
+                    .ordered()
+                    .iter()
+                    .any(|n| n.kind == ComposerNoticeKind::HiddenCharacters
+                        && n.text.contains('2')));
+                v.composer_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+            });
+        });
+        vcx.run_until_parked();
+        let kinds: Vec<ComposerNoticeKind> = view.read_with(&*vcx, |v, _| {
+            v.composer_notices.ordered().iter().map(|n| n.kind).collect()
+        });
+        assert_eq!(kinds, [ComposerNoticeKind::CommandError]);
+    }
+
     /// B0 E2E：面板很矮、dock 里只有输入框时，输入卡不能被截掉（矮于时间线最小高度时让出最小高度、
     /// 再不行 dock 整体滚动）；面板恰在 192px 时空态的图标与标题不被输入框盖住。
     #[gpui::test]

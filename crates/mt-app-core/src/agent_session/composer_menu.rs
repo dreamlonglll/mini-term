@@ -39,13 +39,15 @@ impl ComposerTrigger {
         self.range_start == 0
     }
 
+    /// Esc 关闭菜单时记下的键：只看触发类型与 token 起点（orca `use-native-chat-picker-dismissal`）——
+    /// 在已关掉的 token 里接着打字仍保持关闭，删掉这个 token（触发消失）后才会重新弹出。
     pub fn cache_key(&self) -> String {
         let tag = match self.kind {
             ComposerTriggerKind::File => "file",
             ComposerTriggerKind::SlashCommand => "slash",
             ComposerTriggerKind::Skill => "skill",
         };
-        format!("{tag}:{}:{}", self.range_start, self.query)
+        format!("{tag}:{}", self.range_start)
     }
 }
 
@@ -64,20 +66,37 @@ pub enum SkillSourceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinSlashCommand {
     Model,
+    Effort,
+    Plan,
+    Default,
 }
 
 impl BuiltinSlashCommand {
-    pub const ALL: [Self; 1] = [Self::Model];
+    pub const ALL: [Self; 4] = [Self::Model, Self::Effort, Self::Plan, Self::Default];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Model => "model",
+            Self::Effort => "effort",
+            Self::Plan => "plan",
+            Self::Default => "default",
         }
     }
 
+    /// 菜单里 token 后的参数提示（orca `argumentHint`）。
+    pub const fn argument_hint(self) -> &'static str {
+        match self {
+            Self::Model => "[model]",
+            Self::Effort => "[level]",
+            Self::Plan | Self::Default => "",
+        }
+    }
+
+    /// 切模式的命令只在句首有意义（句中选到它也只是补全文本，不会执行）。
     pub const fn requires_prompt_start(self) -> bool {
         match self {
-            Self::Model => false,
+            Self::Model | Self::Effort => false,
+            Self::Plan | Self::Default => true,
         }
     }
 }
@@ -206,10 +225,16 @@ pub fn is_currency_symbol(ch: char) -> bool {
 
 /// 在光标 `cursor_byte` 处检测 `@文件`、`/命令或技能` 或 `$技能` 触发词。
 ///
-/// 对齐 t3code `detectComposerTrigger`：
-/// - `/` 不再局限于行首，任意空白后均可触发（非行首时由上层隐藏 Provider 命令、保留 Skill）；
-/// - 排除路径词（`/src/a.ts`）与货币金额（`$9.99` / `$10k`）。
-pub fn detect_composer_trigger(text: &str, cursor_byte: usize) -> Option<ComposerTrigger> {
+/// 对齐 orca `native-chat-picker-triggers.ts`：
+/// - `/` 不局限于行首，任意空白后均可触发（句中命令只补全、不派发）；
+/// - 排除路径词（`/src/a.ts`）；
+/// - `$` 只在技能前缀是 `$` 的 agent（Codex，`skill_dollar == true`）上触发，且只认 `$` 一个符号；
+///   排除金额（`$9.99` / `$10k`）、全大写环境变量（`$HOME`）与 `$(`。
+pub fn detect_composer_trigger(
+    text: &str,
+    cursor_byte: usize,
+    skill_dollar: bool,
+) -> Option<ComposerTrigger> {
     let cursor = clamp_char_boundary(text, cursor_byte);
     let prefix = &text[..cursor];
     let token_start = prefix
@@ -237,8 +262,13 @@ pub fn detect_composer_trigger(text: &str, cursor_byte: usize) -> Option<Compose
             range_end: cursor,
         });
     }
-    if is_currency_symbol(head) {
-        if is_currency_amount_query(rest) || (head == '$' && is_env_var_query(rest)) {
+    if head == '$' {
+        if !skill_dollar
+            || is_currency_amount_query(rest)
+            || is_env_var_query(rest)
+            || rest.starts_with('(')
+            || rest.starts_with('{')
+        {
             return None;
         }
         return Some(ComposerTrigger {
@@ -383,9 +413,9 @@ pub fn is_skill_reload_command(prompt: &str) -> bool {
 
 // ─── 3. 位置过滤与多层级打分排序 ───────────────────────────────────
 
-/// 按光标是否在消息开头过滤 `/` 菜单候选（对齐 `slashCommandItemsForPromptPosition`）：
-/// - 行首（`is_at_prompt_start == true`）：保留全部（内置命令 + Provider 命令 + Skills）；
-/// - 非行首（`is_at_prompt_start == false`）：隐藏 Provider 原生命令，**保留 Skills 与无需行首的内置命令**。
+/// 按光标是否在消息开头过滤 `/` 菜单候选（orca `native-chat-composer-autocomplete.ts:81-102`）：
+/// - 行首：保留全部（宿主命令 + agent 命令 + Skills）；
+/// - 句中：agent 命令与 Skills 照列（命令只补全、不派发），只藏掉必须在句首执行的宿主命令。
 pub fn slash_items_for_prompt_position(
     items: Vec<SlashMenuItem>,
     is_at_prompt_start: bool,
@@ -396,9 +426,8 @@ pub fn slash_items_for_prompt_position(
     items
         .into_iter()
         .filter(|item| match item {
-            SlashMenuItem::Skill(_) => true,
+            SlashMenuItem::Skill(_) | SlashMenuItem::ProviderCommand(_) => true,
             SlashMenuItem::Builtin { command, .. } => !command.requires_prompt_start(),
-            SlashMenuItem::ProviderCommand(_) => false,
         })
         .collect()
 }
@@ -684,11 +713,23 @@ fn slash_tie_breaker(item: &SlashMenuItem) -> (u8, String) {
     }
 }
 
-/// 在 `/` 菜单候选中执行 t3code 风格打分过滤与排序。
-pub fn search_slash_menu_items(items: Vec<SlashMenuItem>, query: &str) -> Vec<SlashMenuItem> {
+/// `/` 菜单排序结果：命令块在前、技能块在后（各自按分数排），`best` 是全局分数最好的那一项
+/// 的下标（Enter 高亮跳到它，orca `native-chat-picker-items.ts:146-151,262-279`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashMenuRanking {
+    pub items: Vec<SlashMenuItem>,
+    pub best: usize,
+}
+
+/// 在 `/` 菜单候选中打分过滤，并按「命令块 → 技能块」两段排序。
+pub fn rank_slash_menu_items(items: Vec<SlashMenuItem>, query: &str) -> SlashMenuRanking {
     let normalized = query.trim().trim_start_matches('/').to_lowercase();
+    let is_skill = |item: &SlashMenuItem| matches!(item, SlashMenuItem::Skill(_));
     if normalized.is_empty() {
-        return items;
+        let (commands, skills): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| !is_skill(i));
+        let mut items = commands;
+        items.extend(skills);
+        return SlashMenuRanking { items, best: 0 };
     }
     let mut ranked: Vec<(i64, (u8, String), SlashMenuItem)> = items
         .into_iter()
@@ -698,8 +739,27 @@ pub fn search_slash_menu_items(items: Vec<SlashMenuItem>, query: &str) -> Vec<Sl
             Some((score, tb, item))
         })
         .collect();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().map(|(_, _, item)| item).collect()
+    ranked.sort_by(|a, b| {
+        is_skill(&a.2)
+            .cmp(&is_skill(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let best = ranked
+        .iter()
+        .enumerate()
+        .min_by(|(ia, a), (ib, b)| a.0.cmp(&b.0).then_with(|| ia.cmp(ib)))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    SlashMenuRanking {
+        items: ranked.into_iter().map(|(_, _, item)| item).collect(),
+        best,
+    }
+}
+
+/// 在 `/` 菜单候选中打分过滤与排序（只要列表，见 [`rank_slash_menu_items`]）。
+pub fn search_slash_menu_items(items: Vec<SlashMenuItem>, query: &str) -> Vec<SlashMenuItem> {
+    rank_slash_menu_items(items, query).items
 }
 
 /// 在 `$` 技能菜单中过滤排序用户可调用 Skills（对齐 `searchProviderSkills`）。
@@ -907,35 +967,42 @@ mod tests {
     #[test]
     fn trigger_detects_slash_anywhere_and_ignores_paths_and_currency() {
         // 行首 `/`
-        let t = detect_composer_trigger("/sk", 3).unwrap();
+        let t = detect_composer_trigger("/sk", 3, false).unwrap();
         assert_eq!(t.kind, ComposerTriggerKind::SlashCommand);
         assert_eq!(t.query, "sk");
         assert!(t.at_prompt_start());
 
         // 句中 `/` 同样触发（用于带出 skills）
         let s = "先看下代码再 /rev";
-        let t = detect_composer_trigger(s, s.len()).unwrap();
+        let t = detect_composer_trigger(s, s.len(), false).unwrap();
         assert_eq!(t.kind, ComposerTriggerKind::SlashCommand);
         assert_eq!(t.query, "rev");
         assert!(!t.at_prompt_start());
 
         // 路径词不触发（即使光标在第一个斜杠后）
-        assert_eq!(detect_composer_trigger("/src/main.rs", 4), None);
-        assert_eq!(detect_composer_trigger("open /usr/bin", 9), None);
+        assert_eq!(detect_composer_trigger("/src/main.rs", 4, false), None);
+        assert_eq!(detect_composer_trigger("open /usr/bin", 9, false), None);
 
         // `$` 触发 skill，货币金额不触发
-        let t = detect_composer_trigger("use $tdd", 8).unwrap();
+        let t = detect_composer_trigger("use $tdd", 8, true).unwrap();
         assert_eq!(t.kind, ComposerTriggerKind::Skill);
         assert_eq!(t.query, "tdd");
-        assert_eq!(detect_composer_trigger("costs $5", 8), None);
-        assert_eq!(detect_composer_trigger("budget $9.99", 12), None);
-        assert_eq!(detect_composer_trigger("about $10k", 10), None);
-        assert_eq!(detect_composer_trigger("price ¥120", "price ¥120".len()), None);
+        assert_eq!(detect_composer_trigger("costs $5", 8, true), None);
+        assert_eq!(detect_composer_trigger("budget $9.99", 12, true), None);
+        assert_eq!(detect_composer_trigger("about $10k", 10, true), None);
+        // 只认 `$`：别的货币符号不触发
+        assert_eq!(detect_composer_trigger("price ¥abc", "price ¥abc".len(), true), None);
+        assert_eq!(detect_composer_trigger("run $(pwd)", 7, true), None);
+        // 技能前缀不是 `$` 的 agent 不触发
+        assert_eq!(detect_composer_trigger("use $tdd", 8, false), None);
 
         // `$HOME` / `$PATH` 等全大写环境变量不触发 skill 菜单（§5.6）
-        assert_eq!(detect_composer_trigger("echo $HOME", 10), None);
-        assert_eq!(detect_composer_trigger("check $CARGO_TARGET_DIR", 23), None);
-        assert_eq!(detect_composer_trigger("use $A", 6).map(|t| t.kind), Some(ComposerTriggerKind::Skill));
+        assert_eq!(detect_composer_trigger("echo $HOME", 10, true), None);
+        assert_eq!(detect_composer_trigger("check $CARGO_TARGET_DIR", 23, true), None);
+        assert_eq!(
+            detect_composer_trigger("use $A", 6, true).map(|t| t.kind),
+            Some(ComposerTriggerKind::Skill)
+        );
     }
 
     #[test]
@@ -982,12 +1049,16 @@ mod tests {
             SlashMenuItem::Skill(skill("code-review", "Review code changes", "user")),
         ];
 
-        // 非行首：ProviderCommand 隐藏，Builtin(/model) 与 Skill 保留
+        // 非行首：agent 命令与 Skill 照列（只补全），/model 保留
         let mid = slash_items_for_prompt_position(items.clone(), false);
-        assert!(mid
-            .iter()
-            .all(|it| !matches!(it, SlashMenuItem::ProviderCommand(_))));
-        assert_eq!(mid.len(), 3);
+        assert_eq!(mid.len(), 4);
+        // 必须句首执行的宿主命令（/plan）句中藏掉
+        let with_plan = vec![SlashMenuItem::Builtin {
+            command: BuiltinSlashCommand::Plan,
+            description: String::new(),
+        }];
+        assert!(slash_items_for_prompt_position(with_plan.clone(), false).is_empty());
+        assert_eq!(slash_items_for_prompt_position(with_plan, true).len(), 1);
 
         // `/skill` 置顶全部 skills
         let res = search_slash_menu_items(items.clone(), "skill");
@@ -1021,7 +1092,41 @@ mod tests {
             description: format!("{name} command"),
             builtin,
             aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            argument_hint: String::new(),
         }
+    }
+
+    #[test]
+    fn slash_ranking_keeps_commands_before_skills_and_marks_global_best() {
+        let items = vec![
+            SlashMenuItem::ProviderCommand(cmd("review-pr", false, &[])),
+            SlashMenuItem::Skill(skill("review", "Review code", "project")),
+            SlashMenuItem::Skill(skill("tdd", "Tests first", "user")),
+            SlashMenuItem::ProviderCommand(cmd("compact", true, &[])),
+        ];
+        // 空查询：命令块在前、技能块在后，高亮第一项
+        let r = rank_slash_menu_items(items.clone(), "");
+        assert!(matches!(r.items[0], SlashMenuItem::ProviderCommand(_)));
+        assert!(matches!(r.items[1], SlashMenuItem::ProviderCommand(_)));
+        assert!(matches!(r.items[2], SlashMenuItem::Skill(_)));
+        assert_eq!(r.best, 0);
+        // `review`：技能精确命中分数更好，但仍排在命令块后面；高亮跳到它
+        let r = rank_slash_menu_items(items, "review");
+        assert_eq!(r.items.len(), 2);
+        assert!(matches!(r.items[0], SlashMenuItem::ProviderCommand(_)));
+        match &r.items[r.best] {
+            SlashMenuItem::Skill(s) => assert_eq!(s.name, "review"),
+            other => panic!("expected skill best, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dismissal_key_ignores_the_query() {
+        let a = detect_composer_trigger("/re", 3, false).unwrap();
+        let b = detect_composer_trigger("/rev", 4, false).unwrap();
+        assert_eq!(a.cache_key(), b.cache_key(), "在关掉的 token 里接着打字仍算同一个");
+        let c = detect_composer_trigger("x /rev", 6, false).unwrap();
+        assert_ne!(a.cache_key(), c.cache_key());
     }
 
     #[test]

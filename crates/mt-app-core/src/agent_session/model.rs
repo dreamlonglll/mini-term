@@ -332,6 +332,9 @@ pub struct SlashCommandOption {
     /// 同一命令的别名（Claude 报 `clear` 带 `["reset", "new"]`），补全时与主名同样可搜。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// 参数提示（Claude `initialize.commands[].argumentHint`、ACP `input.hint`），菜单里命令名后灰字显示。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub argument_hint: String,
 }
 
 /// 单个可用于 `/` 与 `$` 补全菜单的 Agent Skill 摘要（对标 t3code `ServerProviderSkill`）。

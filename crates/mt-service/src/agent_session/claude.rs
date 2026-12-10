@@ -1789,11 +1789,18 @@ fn parse_claude_commands(init: &Value) -> Vec<SlashCommandOption> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let argument_hint = c
+                .get("argumentHint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
             Some(SlashCommandOption {
                 name,
                 description,
                 builtin,
                 aliases,
+                argument_hint,
             })
         })
         .collect()
@@ -2658,6 +2665,9 @@ mod tests {
         assert!(cmds[1].builtin);
         assert_eq!(cmds[1].aliases, ["reset", "new"]);
         assert_eq!(cmds[2].description, "Sync your design system");
+        // 参数提示原样带进菜单（空串 = 没有）
+        assert_eq!(cmds[0].argument_hint, "");
+        assert_eq!(cmds[1].argument_hint, "[name]");
     }
 
     #[test]

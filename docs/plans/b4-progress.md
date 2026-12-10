@@ -42,6 +42,36 @@
   （R2#34）；排队增删改都会写一次 meta。
 - IME（R1#57）：发送入口先问 `marked_text_range`，组字中的 Enter 不发送也不选补全。
 
+### 阶段 3：补全菜单、宿主斜杠命令、提示条、隐藏字符、回复条
+
+- 补全菜单容器（R1#20）：去掉标题行与 ×；与输入列同宽、贴输入卡上方 4px；最高 288px、圆角 10、边框、
+  popover 底、`p-1`；高亮行随 ↑↓ 滚进视野（`completion_scroll` + `scroll_to_item`，R1#31）。
+- 分组（R1#21）：`rank_slash_menu_items` 两段排序（命令块在前、技能块在后，各自按分数），初始高亮跳到
+  全局最佳匹配；只有 `/` 菜单命令与技能同时在场才画 Commands / Skills 标题（2xs、semibold、大写）；
+  `@` / `$` 不画标题（`@` 去掉 Recent / Files 分组）。
+- 行样式（R1#22 / #23 / #25）：命令两行（mono 12 medium token + mono 2xs 参数提示 / xs 描述），选中带边框 +
+  accent 底；技能行 Package 图标 + 右侧来源（归并为 Project / Personal / Built-in / Plugin，归不了类不显示）；
+  `@` 文件行 32px、mt-ui 文件类型彩色图标 / 文件夹图标、文件名 + 灰色目录、悬停完整路径、选中底 fg/10。
+  `SlashCommandOption.argument_hint`（前向兼容）：Claude 解析 `initialize.commands[].argumentHint`，agy 解析 ACP
+  `input.hint`。
+- Enter / Tab（R1#27 / #28）：句首 agent 命令 Enter（或点击）直接发出（运行中按排队 / 插话规则走），Tab 只补全
+  `/name `；句中 `/` 也列 agent 命令（只补全不派发）。
+- `$`（R1#29）：只在 Codex 上触发、只认 `$`（不再认 ¥ € 等），排除金额、全大写环境变量与 `$(` / `${`。
+- 关闭不再弹（R1#30）：关闭键只看触发类型 + token 起点，在关掉的 token 里接着打字保持关闭；查询变了高亮
+  回到最佳匹配，数据刷新（查询没变）保留用户移过的高亮。
+- 宿主斜杠命令（R1#43 部分）：`/model [名]`、`/effort [级]`、`/plan`、`/default` 进 `/` 菜单（`/plan` 只在可切
+  模式且不在 Plan、`/default` 只在 Plan 里；后两者只在句首列）；菜单里 Enter 执行（`/model` `/effort` 打开模型弹层），
+  整条草稿是命令时发送即由宿主执行、不发给 agent（`parse_host_slash_command`：名字 / id / 别名精确再唯一搜索、
+  effort 认 id / 显示名 / 短名）；参数不对时报在提示条里、草稿留着。
+- 提示条（R1#34）：`ComposerNotices`（同类替换、错误排最前、隐藏字符类随草稿清空消失），输入卡上方 `mb-1.5`、
+  圆角 8、边框（有错误时 destructive）、卡片底、行间分隔线、类型图标、24px ×（关闭后焦点回输入框），外部错误原文
+  放进最高 112px 的 mono 块。剪贴板图片读不出改报这里（原来是 toast）。
+- 隐藏字符（R1#35）：`strip_hidden_characters` 去掉零宽 / 双向控制 / Tag 字符（保留表情序列里的 ZWJ 与旗帜 Tag
+  序列），粘贴文字（含图文混贴、≥32KB 转 pill 的文本）先清理，提示「N hidden characters removed (…)…」。
+- 回复条（R1#33）：移进输入卡内顶部，rounded-lg、`muted/70` 底、xs；Reply 图标 +「Replying to your message /
+  Claude」，片段可点跳回原消息（ArrowUpRight），原消息已不在时斜体「Message unavailable」；24px ×（Cancel reply）
+  点完焦点回输入框。
+
 ### 阶段 4：排队卡全套
 
 - 卡片：rounded-lg、边框、`muted/50` 底、xs 字、`shadow-xs`，外围与输入卡同列（左右 12 / 16、上 8）。

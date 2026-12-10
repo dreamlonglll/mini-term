@@ -403,8 +403,16 @@ use mt_i18n::{
 /// 暂停横幅提示（−5）；`queuedCount` 改文案不改键（+12）。
 ///
 /// 2570 → 2571：B4 新建会话对话框的首条消息输入框（`agentSession.newSessionFirstMessage`，+1）。
+/// 2571 → 2583：B4 补全菜单、宿主斜杠命令、提示条与回复条对齐 orca —— 新增空结果
+/// `noMatchingCommandOrSkill`、技能来源 `skillSource{Plugin,BuiltIn}`、宿主命令说明
+/// `slash{Effort,Plan,Default}Desc` 与报错 `host{ModelUnsupported,ModelAmbiguous,ModelNotFound,
+/// EffortUnsupported,EffortNotFound}`、提示条 `dismissNotice` / `pasteImageFailed` /
+/// `hiddenCharsRemoved` / `hiddenKind{ZeroWidth,Bidi,Tag}`、回复条 `replyingTo` / `replyTargetYou` /
+/// `replyJumpTip` / `replyMessageUnavailable` / `cancelReply`（+22）；删掉补全菜单标题行与 `@` 分组
+/// （`mentionFiles` / `commandsAndSkills` / `skillMenuTitle` / `completionGroup{Recent,Files}`）、
+/// 归并后不用的来源 `skillSource{App,Repo,System,Other}` 与旧 toast `attachImage`（−10）。
 const EXPECTED_NAMESPACES: usize = 40;
-const EXPECTED_ENTRIES_PER_LANG: usize = 2571;
+const EXPECTED_ENTRIES_PER_LANG: usize = 2583;
 
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
