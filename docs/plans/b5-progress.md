@@ -234,3 +234,14 @@ NEW 分隔线
   顺手补齐 ↓ 同样看附件（以前只有 ↑ 看），并加用例钉住：带附件 ↑ 不取回、附件还在；去掉附件后 ↑ 照常取回。
 
 i18n：`modeFullAccessWithdrawn`、`hostEffortNoLevels`（+2），`EXPECTED_ENTRIES_PER_LANG` 2654 → 2656。
+
+验证（提交 `e3dffdbd`）
+
+- `cargo test -p mt-app-core`：610 通过。
+- `cargo test -p mt-service`：单测 219；`agent_session_smoke` 20 通过 / 1 忽略；`headless_service_smoke` 2；
+  `agent_session_real_e2e` 5 忽略（要真 CLI）。
+- `cargo test -p mt-i18n`：7 + 12 + 3 + 3 通过。
+- `cargo test -p mt-app`：1383 通过 / 4 忽略（`b5_e2e_fix_tests` 11 条）。
+- `cargo clippy -p mt-app --all-targets 2>&1 | grep -c "^warning"`：103（与基线持平，改动文件里没有新增）。
+- 原会话正文清洗用例 `html_block_type_1到5…` 改为按各自放行口径核对不动点：会话正文里 HTML 块后的
+  `[local](file:///etc/passwd)` 现在保留成链接（#4 的本意，点了才按路径打开），远程文档仍一个活动结构都不留。
