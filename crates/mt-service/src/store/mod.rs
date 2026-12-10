@@ -429,6 +429,7 @@ mod tests {
             tabs: vec![SavedTab {
                 custom_title: None,
                 split_layout: SavedSplitNode::Leaf {
+                    active_pane_index: None,
                     pane: None,
                     panes: vec![SavedPane {
                         shell_name: "cmd".into(),

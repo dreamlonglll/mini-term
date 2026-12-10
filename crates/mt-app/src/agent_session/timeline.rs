@@ -22,7 +22,6 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::diff::DiffState;
-use gpui_component::shimmer::ShimmerText;
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_app_core::agent_session::{
     AgentRunStatus, AgentThreadState, CompactionSizes, InlineFileDiff, InteractionRecord,
@@ -33,7 +32,8 @@ use mt_app_core::agent_session::{
     TurnStatus, WebSearchResult, aggregate_turn_diffs, clipboard_line_endings,
     collect_subagent_summaries, completed_plan_steps, diff_plan_steps, escape_single_tildes,
     extract_candidate_file_paths, fork_context_floor, format_run_duration_secs, format_tool_duration,
-    format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, parse_compaction_sizes,
+    format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index,
+    parse_compaction_sizes, NewRowsAnchor, NewRowsRow,
     retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
     subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
 };
@@ -68,14 +68,29 @@ use super::tool_words::{
 };
 use mt_ui::tooltip::TooltipExt as _;
 
+/// 顶部历史加载条的固定高度（orca 的哨兵 40px）。
+const HISTORY_LOADER_HEIGHT_PX: f32 = 32.0;
+
+/// 顶部历史加载条的状态（orca `NativeChatHistoryLoader`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum HistoryLoaderPhase {
+    /// 自动加载开着、没在加载：只占位，什么都不画（orca 的哨兵本身不可见）。
+    Idle,
+    /// 自动加载已停（上次失败或上次没拿到新行）：显示「Load earlier messages」按钮。
+    Manual,
+    /// 加载超过 200ms：淡色「Loading earlier messages…」。
+    Loading,
+    /// 加载失败：红字「Couldn't load earlier messages.」+「Retry」；参数是错误详情（悬停提示）。
+    Failed(String),
+}
+
 /// 供 `MessageScroller` 变高虚拟化消费的扁平时间线行。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TimelineRow {
-    /// 顶部历史分页加载条（§5.1：仅在有更早回合时出现，200ms 延迟展示加载中，支持失败重试与手动点击）。
+    /// 顶部历史分页加载条（R5#21：仅在有更早回合时出现；固定高度，换状态不顶动下面的正文）。
     HistoryLoader {
         key: String,
-        loading: bool,
-        error: Option<String>,
+        phase: HistoryLoaderPhase,
     },
     /// 离开期间到达的新消息之前插入的「NEW」细分隔线（§5.1：一输入即消失）。
     NewDivider {
@@ -351,10 +366,10 @@ impl WorkLogEntry {
 
 /// 投影附加选项（§5.1 历史分页、NEW 分隔线、§5.2 已验证存在的文件路径表）。
 pub(super) struct ProjectOptions<'a> {
-    /// `Some((loading_visible, error))` 时在时间线顶部挂载历史分页提示行。
-    pub history_loader: Option<(bool, Option<String>)>,
-    /// 若提供且匹配某行 key、且其后存在更新消息，则在其下一行前插入 `TimelineRow::NewDivider`。
-    pub new_divider_after_key: Option<&'a str>,
+    /// `Some(phase)` 时在时间线顶部挂载历史分页提示行。
+    pub history_loader: Option<HistoryLoaderPhase>,
+    /// 读者回来时定下的 NEW 锚点（R5#8）：锚点之后有正文行时插入 `TimelineRow::NewDivider`。
+    pub new_divider: Option<&'a NewRowsAnchor>,
     /// 已在后台批量验证存在的文件路径映射：`候选规范路径 -> 绝对路径`。
     pub verified_file_paths: &'a HashMap<String, String>,
     /// 分叉会话的源会话此刻的情况：`(当前名字，开着时取实时标题；库里已没有它)`。
@@ -373,8 +388,8 @@ pub(super) fn project_rows(
         expanded_turns,
         now_ms,
         &ProjectOptions {
-            history_loader: state.has_older_turns.then_some((false, None)),
-            new_divider_after_key: None,
+            history_loader: state.has_older_turns.then_some(HistoryLoaderPhase::Idle),
+            new_divider: None,
             verified_file_paths: &empty_verified,
             fork_source: None,
         },
@@ -389,11 +404,10 @@ pub(super) fn project_rows_with_options(
     opts: &ProjectOptions<'_>,
 ) -> Vec<TimelineRow> {
     let mut rows = Vec::new();
-    if let Some((loading, error)) = &opts.history_loader {
+    if let Some(phase) = &opts.history_loader {
         rows.push(TimelineRow::HistoryLoader {
             key: "history-loader".into(),
-            loading: *loading,
-            error: error.clone(),
+            phase: phase.clone(),
         });
     }
     let total_turns = state.turns.len();
@@ -774,25 +788,56 @@ pub(super) fn project_rows_with_options(
         }
     }
 
-    // §5.1：离开期间到达的新消息之前插入 NEW 分隔线
-    if let Some(after_key) = opts.new_divider_after_key
-        && let Some(pos) = rows.iter().position(|r| r.row_key() == after_key)
+    // R5#8：离开期间新到（或继续长）的第一行之前插入 NEW 分隔线
+    if let Some(anchor) = opts.new_divider
+        && let Some(insert_at) = new_rows_insert_index(anchor, &new_rows_view(&rows))
     {
-        let insert_at = pos + 1;
-        let has_new_content_after = rows[insert_at..]
-            .iter()
-            .any(|r| !matches!(r, TimelineRow::ActivityLine { .. }));
-        if has_new_content_after {
-            rows.insert(
-                insert_at,
-                TimelineRow::NewDivider {
-                    key: "new-divider".into(),
-                },
-            );
-        }
+        rows.insert(
+            insert_at,
+            TimelineRow::NewDivider {
+                key: "new-divider".into(),
+            },
+        );
     }
 
     rows
+}
+
+/// 时间线行在 NEW 判定里的样子（orca 只给有日志位置的正文行标：活动行、加载条、各种分隔线不算）。
+pub(super) fn new_rows_view(rows: &[TimelineRow]) -> Vec<NewRowsRow<'_>> {
+    rows.iter()
+        .map(|r| NewRowsRow {
+            key: r.row_key(),
+            counts: !matches!(
+                r,
+                TimelineRow::ActivityLine { .. }
+                    | TimelineRow::NewDivider { .. }
+                    | TimelineRow::HistoryLoader { .. }
+                    | TimelineRow::ForkedFrom { .. }
+            ),
+            size: match r {
+                TimelineRow::AssistantMessage { raw_markdown, .. } => raw_markdown.len(),
+                TimelineRow::WorkLog { entries, .. } => entries.len(),
+                _ => 0,
+            },
+        })
+        .collect()
+}
+
+/// 回合进行中时助手正在写的那一行（最后一条回复或运行段，orca `nativeChatLeftAt` 的 writer）。
+pub(super) fn writing_row_key<'a>(state: &AgentThreadState, rows: &'a [TimelineRow]) -> Option<&'a str> {
+    if state.turns.last().is_none_or(|t| t.status != TurnStatus::InProgress) {
+        return None;
+    }
+    rows.iter()
+        .rev()
+        .find(|r| {
+            matches!(
+                r,
+                TimelineRow::AssistantMessage { .. } | TimelineRow::WorkLog { .. }
+            )
+        })
+        .map(|r| r.row_key())
 }
 
 /// 会话内查找（Ctrl+F）：大小写不敏感匹配所有可搜索时间线行，返回行索引升序列表。
@@ -1310,65 +1355,74 @@ pub(super) fn render_row(
         ..
     } = *env;
     let rendered = match row {
-        TimelineRow::HistoryLoader { loading, error, .. } => {
+        TimelineRow::HistoryLoader { phase, .. } => {
+            // 固定高度：换状态（空白 → 加载中 → 失败）不顶动下面的正文（orca 的哨兵在流外）
             let view_click = view.clone();
-            return centered(
-                typo,
-                div()
-                    .w_full()
-                    .pb(px(12.0))
+            let body = match phase {
+                HistoryLoaderPhase::Idle => div().into_any_element(),
+                HistoryLoaderPhase::Loading => div()
+                    .text_size(typo.xxs_size())
+                    .text_color(ui::with_alpha(tokens.text_muted, 0.7))
+                    .child(t("agentSession", "loadingOlderMessages"))
+                    .into_any_element(),
+                HistoryLoaderPhase::Failed(err) => div()
                     .flex()
-                    .justify_center()
-                    .child(if let Some(err) = error {
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
                         div()
-                            .id("agent-history-loader-retry")
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.card_bg)
-                            .border_1()
-                            .border_color(ui::with_alpha(tokens.error, 0.45))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(tokens.hover_bg))
+                            .id("agent-history-loader-error")
                             .text_size(typo.xxs_size())
                             .text_color(tokens.error)
-                            .child(format!(
-                                "{} ({}) · {}",
-                                t("agentSession", "loadOlderFailed"),
-                                err,
-                                t("agentSession", "retryTurn")
-                            ))
-                            .on_click(move |_, _window, cx| {
-                                view_click.update(cx, |this, cx| this.trigger_load_older_turns(cx));
-                            })
-                            .into_any_element()
-                    } else if *loading {
+                            .tip(truncate_display(err, 600))
+                            .child(t("agentSession", "loadOlderFailed")),
+                    )
+                    .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(4.0))
-                            .text_size(typo.xxs_size())
-                            .text_color(tokens.text_muted)
-                            .child(ShimmerText::new(t("agentSession", "loadingOlderMessages")))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("agent-history-loader-btn")
-                            .px(px(12.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.pill_bg)
+                            .id("agent-history-loader-retry")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
                             .border_1()
                             .border_color(tokens.border_soft)
                             .cursor_pointer()
                             .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
                             .text_size(typo.xxs_size())
                             .text_color(tokens.text_muted)
-                            .child(t("agentSession", "loadOlderMessages"))
+                            .child(t("agentSession", "retryTurn"))
                             .on_click(move |_, _window, cx| {
                                 view_click.update(cx, |this, cx| this.trigger_load_older_turns(cx));
-                            })
-                            .into_any_element()
-                    }),
+                            }),
+                    )
+                    .into_any_element(),
+                HistoryLoaderPhase::Manual => div()
+                    .id("agent-history-loader-btn")
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_strong))
+                    .text_size(typo.xxs_size())
+                    .text_color(tokens.text_muted)
+                    .child(t("agentSession", "loadOlderMessages"))
+                    .on_click(move |_, _window, cx| {
+                        view_click.update(cx, |this, cx| this.trigger_load_older_turns(cx));
+                    })
+                    .into_any_element(),
+            };
+            return centered(
+                typo,
+                div()
+                    .w_full()
+                    .h(px(HISTORY_LOADER_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(body),
             )
             .into_any_element();
         }
@@ -1391,6 +1445,8 @@ pub(super) fn render_row(
         }
 
         TimelineRow::NewDivider { .. } => {
+            // orca `NativeChatNewRowsMarker`：左侧「NEW」11px 半粗大写、右侧一条 50% 细线，
+            // chat-unread 色，300ms 淡入；不接点击
             return centered(
                 typo,
                 div()
@@ -1398,20 +1454,21 @@ pub(super) fn render_row(
                     .py(px(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().h(px(1.0)).bg(ui::with_alpha(tokens.accent, 0.45)))
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(tokens.accent_subtle)
-                            .text_size(px(10.0))
+                            .flex_none()
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.accent)
-                            .child(t("agentSession", "newMessagesDivider")),
+                            .text_color(tokens.unread)
+                            .child(t("agentSession", "newMessagesDivider").to_uppercase()),
                     )
-                    .child(div().flex_1().h(px(1.0)).bg(ui::with_alpha(tokens.accent, 0.45))),
+                    .child(div().flex_1().h(px(1.0)).bg(ui::with_alpha(tokens.unread, 0.5)))
+                    .with_animation(
+                        "agent-new-rows-marker",
+                        Animation::new(Duration::from_millis(300)).with_easing(gpui::ease_out_quint()),
+                        |el, delta| el.opacity(delta),
+                    ),
             )
             .into_any_element();
         }

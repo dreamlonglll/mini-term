@@ -15,6 +15,13 @@ use mt_app_core::agent_session::{should_rearm_follow, shows_jump_to_latest};
 
 /// 视口上下各多排的像素（同 `MessageScroller`）。
 const LIST_OVERDRAW: gpui::Pixels = px(400.);
+/// 键盘滚动一帧最多挪的像素：不越过视口外已经实测过的那段 overdraw。
+///
+/// 列表按「各行高度之和」换算落点，没测过的行按 0（或 `remeasure` 留下的旧估算）计。重启后
+/// 跟随尾部只测了视口加上方 400px，一次 PageUp（视口的 7/8）越过这段就会按错的高度落点
+/// （E2E：重启后从底部第一次 PageUp 跳过超过一屏）。分几帧走，每一步都落在实测过的区间里，
+/// 下一帧排版又会把新的 overdraw 测出来。
+const MAX_SCROLL_STEP_PX: f32 = 399.0;
 
 pub(super) struct ChatScrollerState {
     list_state: ListState,
@@ -22,6 +29,8 @@ pub(super) struct ChatScrollerState {
     last_distance: f32,
     /// 上一次判定时「回到最新」是否该显示（只在它变了时通知视图）。
     jump_shown: bool,
+    /// 键盘滚动还没走完的距离（正数向下），下一帧渲染时接着走（见 [`MAX_SCROLL_STEP_PX`]）。
+    pending_scroll: f32,
 }
 
 impl ChatScrollerState {
@@ -40,6 +49,7 @@ impl ChatScrollerState {
             list_state,
             last_distance: 0.0,
             jump_shown: false,
+            pending_scroll: 0.0,
         }
     }
 
@@ -56,6 +66,14 @@ impl ChatScrollerState {
         self.list_state.max_offset_for_scrollbar().y > px(0.)
             && !self.list_state.is_following_tail()
             && !self.list_state.is_scrolled_to_end().unwrap_or(false)
+    }
+
+    /// 排过版、且内容不满一屏（滚不动）。未测的行按 0 高计，跟随尾部排版时会一路往回测到
+    /// 填满视口为止，所以这里不会把「没测到」误判成「不满一屏」。
+    pub fn content_fits_viewport(&self) -> bool {
+        self.list_state.viewport_bounds().size.height > px(0.)
+            && self.list_state.item_count() > 0
+            && self.list_state.max_offset_for_scrollbar().y <= px(0.)
     }
 
     pub fn is_following_tail(&self) -> bool {
@@ -89,6 +107,7 @@ impl ChatScrollerState {
         self.list_state.reset(item_count);
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.last_distance = 0.0;
+        self.pending_scroll = 0.0;
         cx.notify();
     }
 
@@ -116,10 +135,6 @@ impl ChatScrollerState {
         }
         cx.notify();
         true
-    }
-
-    pub fn prepend(&mut self, count: usize, cx: &mut Context<Self>) -> bool {
-        self.splice(0..0, count, cx)
     }
 
     pub fn remeasure(&mut self, cx: &mut Context<Self>) {
@@ -150,6 +165,7 @@ impl ChatScrollerState {
         if offset.item_ix >= self.list_state.item_count() {
             return false;
         }
+        self.pending_scroll = 0.0;
         self.list_state.scroll_to(offset);
         cx.notify();
         true
@@ -160,19 +176,40 @@ impl ChatScrollerState {
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
         self.last_distance = 0.0;
+        self.pending_scroll = 0.0;
         cx.notify();
     }
 
     /// 按像素滚动（正数向下）。往上立即脱离跟随；往下到底由 [`Self::on_scrolled`] 判重新跟随。
+    /// 一步超过 [`MAX_SCROLL_STEP_PX`] 的分帧走完。
     pub fn scroll_by(&mut self, delta: f32, cx: &mut Context<Self>) {
         if delta == 0.0 {
             return;
         }
-        if delta < 0.0 {
-            self.list_state.pause_following_tail();
-        }
-        self.list_state.scroll_by(px(delta));
+        self.pending_scroll = delta;
+        self.step_pending_scroll();
         self.on_scrolled(cx);
+        if self.pending_scroll != 0.0 {
+            cx.notify();
+        }
+    }
+
+    /// 走一步待走的键盘滚动。
+    fn step_pending_scroll(&mut self) {
+        let delta = self.pending_scroll;
+        if delta == 0.0 {
+            return;
+        }
+        let step = delta.clamp(-MAX_SCROLL_STEP_PX, MAX_SCROLL_STEP_PX);
+        self.pending_scroll = if (delta - step).abs() < 0.5 { 0.0 } else { delta - step };
+        if step < 0.0 {
+            self.list_state.pause_following_tail();
+        } else if self.list_state.is_following_tail() {
+            // 跟随中已经在底，往下没得走
+            self.pending_scroll = 0.0;
+            return;
+        }
+        self.list_state.scroll_by(px(step));
     }
 
     /// 滚到最顶（脱离跟随）。
@@ -180,6 +217,7 @@ impl ChatScrollerState {
         if self.list_state.item_count() == 0 {
             return;
         }
+        self.pending_scroll = 0.0;
         self.list_state.pause_following_tail();
         self.list_state.scroll_to(ListOffset {
             item_ix: 0,
@@ -212,12 +250,16 @@ impl ChatScrollerState {
     }
 
     /// 回弹手势与拖滚动条会绕过列表自己的滚动处理器：渲染时补判一次（不通知，本帧就在重画）。
-    pub fn sync_on_render(&mut self) {
+    /// 键盘滚动没走完时在这里接着走一步；返回 `true` = 还没走完，调用方要再请求一帧。
+    pub fn sync_on_render(&mut self) -> bool {
+        self.step_pending_scroll();
         let _ = self.settle();
+        self.pending_scroll != 0.0
     }
 
-    /// 回弹手势滚了列表本身，由渲染层转告。
+    /// 回弹手势滚了列表本身，由渲染层转告（读者自己接手了，没走完的键盘滚动作废）。
     pub fn note_external_scroll(&mut self, cx: &mut Context<Self>) {
+        self.pending_scroll = 0.0;
         self.on_scrolled(cx);
     }
 

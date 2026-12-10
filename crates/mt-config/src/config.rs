@@ -639,6 +639,10 @@ pub enum SavedSplitNode {
         /// 新格式（pane 数组），当前始终使用此字段
         #[serde(default)]
         panes: Vec<SavedPane>,
+        /// 叶子里退出前激活的那个 pane 的下标（重启后还原最后用的页签）。缺省 / 越界 = 第一个；
+        /// 旧版不认识这个键，读时忽略。
+        #[serde(default, rename = "activePaneIndex", skip_serializing_if = "Option::is_none")]
+        active_pane_index: Option<usize>,
     },
     Split {
         direction: String,
@@ -1266,7 +1270,7 @@ pub fn normalize_saved_layout(layout: &mut SavedProjectLayout) {
 /// 将旧格式 `pane`（单个）迁移到新格式 `panes`（数组）
 fn normalize_split_node(node: &mut SavedSplitNode) {
     match node {
-        SavedSplitNode::Leaf { pane, panes } => {
+        SavedSplitNode::Leaf { pane, panes, .. } => {
             // take() 无论如何都要执行:旧字段读完即清,序列化时才不会又写回去
             if let Some(p) = pane.take()
                 && panes.is_empty()
@@ -2915,6 +2919,7 @@ mod tests {
                     tabs: vec![SavedTab {
                         custom_title: None,
                         split_layout: SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: "cmd".into(),
@@ -2980,6 +2985,7 @@ mod tests {
                     direction: "horizontal".into(),
                     children: vec![
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: "cmd".into(),
@@ -2989,6 +2995,7 @@ mod tests {
                             }],
                         },
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![SavedPane {
                                 shell_name: "powershell".into(),
