@@ -8132,7 +8132,8 @@ mod tests {
         let kinds: Vec<ComposerNoticeKind> = view.read_with(&*vcx, |v, _| {
             v.composer_notices.ordered().iter().map(|n| n.kind).collect()
         });
-        assert_eq!(kinds, [ComposerNoticeKind::CommandError]);
+        // 隐藏字符提示随草稿清空消失；第 5 步的命令错误已被之后成功的 `/model` 清掉
+        assert!(kinds.is_empty(), "{kinds:?}");
     }
 
     /// B4：非图片文件作为行内文件 pill 插到光标处、读不到的报在提示条里（R2#15 / R2#27）；
