@@ -418,6 +418,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             user_submission,
             now_ms,
         } => {
+            // 用户发出了一条消息：之前的异步提问就算答过了（orca 送达的人类消息清掉待答提问）
+            if user_submission.is_some() {
+                state.async_questions.clear();
+            }
             let is_optimistic = turn_id.starts_with("optimistic-");
             let was_cold = matches!(
                 state.status,
@@ -1117,6 +1121,24 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             });
             set_thread_goal(state, next, &mut effects);
         }
+        DriverEvent::AsyncQuestionsAsked { item_id, questions } => {
+            if !questions.is_empty() && !state.async_questions.iter().any(|s| s.item_id == item_id) {
+                state
+                    .async_questions
+                    .push(super::async_questions::AsyncQuestionSet { item_id, questions });
+                effects.structural_changed = true;
+                effects.content_changed = true;
+                effects.persist_delta.thread_meta = true;
+            }
+        }
+        DriverEvent::AsyncQuestionsDismissed => {
+            if !state.async_questions.is_empty() {
+                state.async_questions.clear();
+                effects.structural_changed = true;
+                effects.content_changed = true;
+                effects.persist_delta.thread_meta = true;
+            }
+        }
         DriverEvent::StopHookFeedback { text } => {
             let reason = state
                 .thread_goal
@@ -1254,6 +1276,8 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 TurnOutcome::Interrupted => {
                     state.status = AgentRunStatus::Idle;
                     explicit_cause = Some("Interrupt");
+                    // 被打断的回合留下的异步提问不再等答（orca 打断状态行清掉待答提问）
+                    state.async_questions.clear();
                     // 「打断并发送」：被打断后立刻发出那条（已挪到队首）
                     if state.settle_send_after_interrupt(true) {
                         effects.flush_queue = true;
@@ -3474,6 +3498,48 @@ mod tests {
             notices(&st).last().cloned(),
             Some(("Stop hook feedback".to_string(), Some("[lint]: 有警告".to_string())))
         );
+    }
+
+    /// R4#22：异步提问记下来（同一条消息只记一次），用户发消息 / 打断 / 跳过时收起。
+    #[test]
+    fn 异步提问_发消息打断跳过都收起() {
+        use crate::agent_session::AsyncQuestion;
+        let ask = |item: &str| DriverEvent::AsyncQuestionsAsked {
+            item_id: item.into(),
+            questions: vec![AsyncQuestion {
+                title: "用哪个？".into(),
+                options: vec!["A".into(), "B".into()],
+            }],
+        };
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        reduce_event(&mut st, started("做", 1_000));
+        let fx = reduce_event(&mut st, ask("m1"));
+        assert!(fx.persist_delta.thread_meta && fx.structural_changed);
+        reduce_event(&mut st, ask("m1"));
+        assert_eq!(st.async_questions.len(), 1, "同一条消息重复报只记一次");
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 2_000));
+        assert_eq!(st.async_questions.len(), 1, "回合照常收尾，提问还在");
+        // agent 自己开的回合（没有用户消息）不算作答
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "t-auto".into(),
+                user_submission: None,
+                now_ms: 3_000,
+            },
+        );
+        assert_eq!(st.async_questions.len(), 1);
+        reduce_event(&mut st, completed(TurnOutcome::Completed, 3_500));
+        reduce_event(&mut st, started("> 用哪个？\n\nA", 4_000));
+        assert!(st.async_questions.is_empty(), "用户发了消息就算答过");
+
+        reduce_event(&mut st, ask("m2"));
+        reduce_event(&mut st, completed(TurnOutcome::Interrupted, 5_000));
+        assert!(st.async_questions.is_empty(), "打断收起");
+
+        reduce_event(&mut st, ask("m3"));
+        let fx = reduce_event(&mut st, DriverEvent::AsyncQuestionsDismissed);
+        assert!(st.async_questions.is_empty() && fx.persist_delta.thread_meta, "跳过收起并落盘");
     }
 
     #[test]

@@ -156,6 +156,69 @@ fn 列表续写与嵌套_闭合围栏上右键跳出(cx: &mut gpui::TestAppConte
     assert!(queued_texts(&mgr, &id).is_empty(), "行键都不发送");
 }
 
+fn click(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>, selector: &'static str) {
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} 画出来了"));
+    vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    settle(vcx, view);
+}
+
+/// R4#22：Codex 的异步提问不挡输入框；点选项「发送回答」发出 `> 问题\n\n答案` 并收起，
+/// 没选时发送钮不动；「跳过」只收起、不发东西。
+#[gpui::test]
+fn 异步提问卡_点选项发送回答_跳过收起(cx: &mut gpui::TestAppContext) {
+    use mt_app_core::agent_session::AsyncQuestion;
+    let ask = |item: &str| DriverEvent::AsyncQuestionsAsked {
+        item_id: item.into(),
+        questions: vec![
+            AsyncQuestion {
+                title: "用哪个数据库？".into(),
+                options: vec!["SQLite".into(), "Postgres".into()],
+            },
+            AsyncQuestion {
+                title: "还有别的要求吗？".into(),
+                options: Vec::new(),
+            },
+        ],
+    };
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::CodexAppServer);
+    start_turn(&mgr, &id, "第一问");
+    // 停止中：发出的东西一律排队（不会真去插话）
+    mgr.apply_driver_events_batch(&id, vec![ask("m1"), DriverEvent::Stopping]);
+    settle(vcx, &view);
+    assert!(drawn(vcx, "agent-async-question-card"));
+    assert!(drawn(vcx, "agent-composer-card"), "异步提问不挡输入框");
+    click(vcx, &view, "agent-async-question-send");
+    assert!(queued_texts(&mgr, &id).is_empty(), "一题没选时发送钮不动");
+
+    click(vcx, &view, "agent-async-option-0-1");
+    click(vcx, &view, "agent-async-question-send");
+    assert_eq!(queued_texts(&mgr, &id), ["> 用哪个数据库？\n\nPostgres"]);
+    assert!(mgr.snapshot(&id).unwrap().async_questions.is_empty());
+    assert!(!drawn(vcx, "agent-async-question-card"), "答完收起");
+
+    // 排队里的答复引用了这道题：同一道题再问也先藏着
+    mgr.apply_driver_events_batch(&id, vec![ask("m2")]);
+    settle(vcx, &view);
+    assert!(!drawn(vcx, "agent-async-question-card"), "排队里已有答复");
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::AsyncQuestionsAsked {
+            item_id: "m3".into(),
+            questions: vec![AsyncQuestion {
+                title: "部署到哪？".into(),
+                options: vec!["本机".into()],
+            }],
+        }],
+    );
+    settle(vcx, &view);
+    assert!(drawn(vcx, "agent-async-question-card"));
+    click(vcx, &view, "agent-async-question-skip");
+    assert!(!drawn(vcx, "agent-async-question-card"), "跳过收起");
+    assert_eq!(queued_texts(&mgr, &id).len(), 1, "跳过不发东西");
+}
+
 fn goal_mode(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> bool {
     view.read_with(&*vcx, |v, _| v.aux.goal_mode)
 }

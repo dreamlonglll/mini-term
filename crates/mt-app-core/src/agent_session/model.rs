@@ -1480,6 +1480,9 @@ pub struct AgentThreadState {
     /// 会话目标（R5#7 / R1#45，见 `thread_goal`；落 `extras_json.threadGoal`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_goal: Option<super::thread_goal::ThreadGoal>,
+    /// 还等着用户答的异步提问（R4#22，见 `async_questions`；落 `extras_json.asyncQuestions`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub async_questions: Vec<super::async_questions::AsyncQuestionSet>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1531,6 +1534,7 @@ impl AgentThreadState {
             pending_rewind: None,
             forked_from: None,
             thread_goal: None,
+            async_questions: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -1807,6 +1811,13 @@ pub enum DriverEvent {
     StopHookFeedback {
         text: String,
     },
+    /// Codex 的异步提问（`agentMessage.delivery == "async"`）：回合不等，用户下一条消息作答。
+    AsyncQuestionsAsked {
+        item_id: String,
+        questions: Vec<super::async_questions::AsyncQuestion>,
+    },
+    /// 用户在卡片上点了「跳过」（或已作答）：收起全部异步提问。
+    AsyncQuestionsDismissed,
     TurnCompleted {
         outcome: TurnOutcome,
         error: Option<AgentErrorInfo>,

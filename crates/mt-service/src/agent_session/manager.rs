@@ -31,6 +31,7 @@ use super::claude::ClaudeSessionProcess;
 use super::codex::CodexServerPool;
 use super::store::{AgentPersistWriter, AgentSessionDb, ThreadWritePatch, TurnsPage, WriteStats};
 
+mod async_questions;
 mod goal;
 
 /// 按用户消息「回到此处（Rewind）」的返回结果，供 UI 回填主输入框并展示提示。

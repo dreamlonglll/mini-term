@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2637;
+pub const ZH_ENTRY_COUNT: usize = 2641;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2637;
+pub const EN_ENTRY_COUNT: usize = 2641;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -27,6 +27,10 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("approvalReason", "原因"),
     ("approvalReasonPlaceholder", "或告诉 {agent} 改为如何处理…"),
     ("approvePlan", "批准计划"),
+    ("asyncQuestionHint", "点选项作答，或直接在输入框里回复"),
+    ("asyncQuestionSend", "发送回答"),
+    ("asyncQuestionSkip", "跳过"),
+    ("asyncQuestionTitle", "{agent} 在等你回答"),
     ("attachFile", "附加文件"),
     ("attachTooLarge", "超过 50 MB，没有附上：{names}。"),
     ("attachTooMany", "一次最多附加 {max} 个文件。"),
@@ -504,6 +508,10 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("approvalReason", "Reason"),
     ("approvalReasonPlaceholder", "Or tell {agent} what to do instead…"),
     ("approvePlan", "Approve plan"),
+    ("asyncQuestionHint", "Pick an answer, or reply in the message box"),
+    ("asyncQuestionSend", "Send answer"),
+    ("asyncQuestionSkip", "Skip"),
+    ("asyncQuestionTitle", "{agent} asked"),
     ("attachFile", "Attach file"),
     ("attachTooLarge", "Larger than 50 MB, not attached: {names}."),
     ("attachTooMany", "Attach {max} or fewer files at a time."),

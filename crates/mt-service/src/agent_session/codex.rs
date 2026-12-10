@@ -24,7 +24,8 @@ use mt_app_core::agent_session::{
     PlanStepStatus, SkillOption, SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus,
     TurnDiffRef, TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category,
     format_effort_label, normalize_codex_skill_mentions, normalize_patch_for_diff_viewer,
-    parse_codex_thread_goal, parse_retry_attempt_ratio, retry_is_server_busy,
+    parse_codex_async_questions, parse_codex_thread_goal, parse_retry_attempt_ratio,
+    retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -1485,11 +1486,20 @@ fn parse_codex_item_event(
                 .unwrap_or("")
                 .to_string();
             if completed {
-                vec![DriverEvent::TextReplaced {
+                // 异步提问（R4#22）：正文照常显示问题，另报一组待答提问给卡片
+                let asked = parse_codex_async_questions(item).map(|questions| {
+                    DriverEvent::AsyncQuestionsAsked {
+                        item_id: item_id.clone(),
+                        questions,
+                    }
+                });
+                std::iter::once(DriverEvent::TextReplaced {
                     item_id,
                     markdown: text,
                     finished: true,
-                }]
+                })
+                .chain(asked)
+                .collect()
             } else if !text.is_empty() {
                 vec![DriverEvent::TextDelta {
                     item_id,
@@ -1990,6 +2000,31 @@ fn codex_available_decisions(params: &Value) -> Vec<String> {
 #[cfg(test)]
 mod sandbox_policy_tests {
     use super::*;
+
+    /// R4#22：`delivery: async` 的 agent 消息除了正文，另报一组待答提问；普通消息不报。
+    #[test]
+    fn async_delivered_agent_message_asks_questions() {
+        let started = Mutex::new(HashMap::new());
+        let item = serde_json::json!({
+            "type": "agentMessage", "id": "m1", "text": "选一个", "delivery": "async",
+            "questions": [{ "title": "用哪个？", "options": ["A", "B"] }]
+        });
+        let events = parse_codex_item_event(&item, true, 0, &started);
+        assert!(matches!(&events[0], DriverEvent::TextReplaced { markdown, .. } if markdown == "选一个"));
+        let DriverEvent::AsyncQuestionsAsked { item_id, questions } = &events[1] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(item_id, "m1");
+        assert_eq!(questions[0].options, ["A", "B"]);
+        let plain = serde_json::json!({ "type": "agentMessage", "id": "m2", "text": "hi" });
+        assert_eq!(parse_codex_item_event(&plain, true, 0, &started).len(), 1);
+        // 流式中途（未完成）不报提问
+        assert!(
+            parse_codex_item_event(&item, false, 0, &started)
+                .iter()
+                .all(|e| !matches!(e, DriverEvent::AsyncQuestionsAsked { .. }))
+        );
+    }
 
     /// 命令审批请求声明的 `availableDecisions` 原样（只留认得的、按顺序）进 `ToolApproval`。
     #[test]

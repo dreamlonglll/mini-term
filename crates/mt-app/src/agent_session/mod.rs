@@ -77,6 +77,7 @@ use crate::store::{AppStore, StoreEvent};
 use crate::toast;
 use crate::ui;
 
+mod async_questions;
 mod aux_ui;
 #[cfg(test)]
 mod b7_tests;
@@ -5978,7 +5979,12 @@ impl Render for AgentSessionView {
             .children(plan_dock.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(diff_sheet.map(|el| el.when(dock_scrolls, |el| el.flex_none())))
             .children(pending_el)
-            // 目标横幅（R5#7）：交互卡顶替输入框时一起让位
+            // 异步提问卡（R4#22）与目标横幅（R5#7）：交互卡顶替输入框时一起让位
+            .children(
+                (!card_shown)
+                    .then(|| self.render_async_question_card(&state, tokens, typo, cx))
+                    .flatten(),
+            )
             .children((!card_shown).then(|| self.render_goal_banner(&state, tokens, typo, cx)).flatten())
             .child(composer_el)
             .child(dock_end_probe);
