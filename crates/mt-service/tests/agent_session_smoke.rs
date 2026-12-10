@@ -206,6 +206,8 @@ rl.on('line', (line) => {
     }
   } else if (msg.type === 'user') {
     send({ type: 'system', subtype: 'init', session_id: 'claude-sess-77', model: 'claude-opus-5-5', permissionMode: 'default' });
+    // 真 CLI 每回合都发一条额度快照；allowed = 额度正常，不该出任何提示
+    send({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1796871000, rateLimitType: 'five_hour', overageStatus: 'rejected', unifiedWindows: { five_hour: { utilization: 0.07 } } } });
     send({ type: 'system', subtype: 'thinking_tokens', estimated_tokens: 42 });
     send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
     send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '正在提问…' } } });
@@ -255,7 +257,9 @@ rl.on('line', (line) => {
             name: 'Write',
             input: { file_path: 'demo.txt', content: 'hi\n' }
           }
-        ]
+        ],
+        // 真 CLI 的 assistant 带单次调用的 usage：这一刻的主线上下文 = 18000
+        usage: { input_tokens: 2000, output_tokens: 300, cache_read_input_tokens: 15000, cache_creation_input_tokens: 1000 }
       }
     });
     send({
@@ -267,7 +271,9 @@ rl.on('line', (line) => {
           id: 'toolu_sub_read_1',
           name: 'Read',
           input: { file_path: 'README.md' }
-        }]
+        }],
+        // 子代理自己的上下文，不能算到主线头上
+        usage: { input_tokens: 500, output_tokens: 80, cache_read_input_tokens: 90000, cache_creation_input_tokens: 0 }
       }
     });
     send({
@@ -290,13 +296,15 @@ rl.on('line', (line) => {
         content: [{ type: 'tool_result', tool_use_id: 'toolu_write_1', content: 'Created demo.txt', is_error: false }]
       }
     });
-    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Claude DONE!' }] } });
+    // 主线最后一次调用：上下文 = 100 + 21900 + 1000 = 23000
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Claude DONE!' }], usage: { input_tokens: 100, output_tokens: 350, cache_read_input_tokens: 21900, cache_creation_input_tokens: 1000 } } });
     send({
       type: 'result',
       subtype: 'success',
       is_error: false,
       total_cost_usd: 0.015,
-      usage: { input_tokens: 18000, output_tokens: 650, cache_read_input_tokens: 4000, cache_creation_input_tokens: 1000 },
+      // 整回合所有调用（含子代理）的累计，按旧算法会得出 131500 的「上下文」
+      usage: { input_tokens: 2600, output_tokens: 730, cache_read_input_tokens: 126900, cache_creation_input_tokens: 2000 },
       modelUsage: { 'claude-opus-5-5': { contextWindow: 200000 } }
     });
   }
@@ -777,8 +785,30 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
         .expect("expected Claude turn completion");
 
         assert_eq!(snap.cli_session_id.as_deref(), Some("claude-sess-77"));
+        // 上下文 = 主线最后一次调用的 usage，不是 result 的整回合累计，也不是子代理的
         assert_eq!(snap.usage.context_used_tokens, Some(23000));
         assert_eq!(snap.usage.context_window_tokens, Some(150000));
+        // result 的累计照样进本回合 token 统计
+        assert_eq!(snap.usage.cache_read_tokens, 126900);
+        // 额度正常的 rate_limit_event 不出提示卡、不挂限流横幅
+        assert!(snap.rate_limit_banner.is_none());
+        // （回合里本来就有「已回答 / 已允许」这类审批提示，只排查限流相关的）
+        let rate_notices: Vec<_> = snap
+            .turns
+            .iter()
+            .flat_map(|t| t.items.iter())
+            .filter_map(|it| match it {
+                TimelineItem::SystemNotice { text, notice_kind, .. } => {
+                    Some(format!("{notice_kind:?}: {text}"))
+                }
+                _ => None,
+            })
+            .filter(|n| n.starts_with("RateLimited") || n.contains("allowed") || n.contains("limit"))
+            .collect();
+        assert!(
+            rate_notices.is_empty(),
+            "status=allowed 的 rate_limit_event 不应产生提示: {rate_notices:?}"
+        );
         assert_eq!(snap.display_model_label().as_deref(), Some("Opus"));
         assert_eq!(snap.available_efforts.len(), 5);
         assert_eq!(snap.available_commands[0].name, "commit");

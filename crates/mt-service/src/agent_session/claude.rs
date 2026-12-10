@@ -548,31 +548,10 @@ impl ClaudeSessionProcess {
                 }
             }
             "rate_limit_event" => {
-                // D6：Claude CLI 顶层限流事件
-                let info = msg.get("rate_limit_info").unwrap_or(&msg);
-                let message = info
-                    .get("message")
-                    .or_else(|| msg.get("message"))
-                    .or_else(|| info.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Rate limit reached")
-                    .to_string();
-                let attempt = info
-                    .get("retry_attempt")
-                    .or_else(|| msg.get("attempt"))
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
-                let max = info
-                    .get("max_attempts")
-                    .or_else(|| msg.get("max_attempts"))
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
-                let _ = tx.send(DriverEvent::RateLimited {
-                    message,
-                    retry_attempt: attempt,
-                    max_attempts: max,
-                    details: serde_json::to_string_pretty(&msg).ok(),
-                });
+                // CLI 每回合都报一次额度快照，`allowed` 只是「额度正常」，不是限流
+                if let Some(notice) = rate_limit_notice(&msg) {
+                    let _ = tx.send(notice);
+                }
             }
             "error" => {
                 let err_text = msg
@@ -627,7 +606,11 @@ impl ClaudeSessionProcess {
                 {
                     stream_state.autocompact.observe_model(m);
                 }
-                if let Some(usage) = msg.get("message").and_then(|m| m.get("usage")) {
+                // 单次 API 调用的 usage = 这一刻的上下文大小，上下文环只认它；子代理那份是
+                // 子代理自己的上下文，不能拿来覆盖主线
+                if parent_id.is_none()
+                    && let Some(usage) = msg.get("message").and_then(|m| m.get("usage"))
+                {
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
                     let cache_read = usage
@@ -757,24 +740,21 @@ impl ClaudeSessionProcess {
                     stream_state.autocompact.effective().or(model_context_window);
 
                 if let Some(usage) = msg.get("usage") {
+                    // `result.usage` 是整个回合所有 API 调用的累计（实测：多轮工具调用后缓存读取
+                    // 累到 1.0M），只当本回合 token 统计，不当上下文大小——那个以主线 assistant
+                    // 最后一次调用的 usage 为准
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
                     let cache_read_tokens = usage
                         .get("cache_read_input_tokens")
                         .and_then(Value::as_u64);
-                    let cache_create = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_u64);
-                    let ctx_used = input_tokens.unwrap_or(0)
-                        + cache_read_tokens.unwrap_or(0)
-                        + cache_create.unwrap_or(0);
                     let _ = tx.send(DriverEvent::UsageUpdated {
                         input_tokens,
                         output_tokens,
                         cache_read_tokens,
                         turn_cost_usd: cost_usd,
                         total_cost_usd: cost_usd,
-                        context_used_tokens: (ctx_used > 0).then_some(ctx_used),
+                        context_used_tokens: None,
                         context_window_tokens,
                     });
                 } else if context_window_tokens.is_some() || cost_usd.is_some() {
@@ -1233,6 +1213,86 @@ fn parse_claude_models(init: &Value) -> Vec<ModelOption> {
         .collect()
 }
 
+/// `rate_limit_event` → 时间线提示。实测 2.1.340：CLI 每回合都发一条额度快照，
+/// `rate_limit_info.status` 为 `allowed` / `allowed_warning` / `rejected`：
+/// - `allowed`：额度正常，什么都不出（以前当成限流，每回合冒一张「allowed」警告卡）；
+/// - `allowed_warning`：接近上限，出一条普通提醒；
+/// - `rejected`：真撞线，出带「重试」的限流提示。
+///
+/// 都不挂「Rate limited · retrying」横幅：CLI 自己的退避重试走 `system/api_retry`，不在这里。
+fn rate_limit_notice(msg: &Value) -> Option<DriverEvent> {
+    let info = msg.get("rate_limit_info").unwrap_or(msg);
+    let warning = match info.get("status").and_then(Value::as_str)? {
+        "allowed_warning" => true,
+        "rejected" => false,
+        _ => return None,
+    };
+    let window_key = info.get("rateLimitType").and_then(Value::as_str);
+    let window = window_key.map_or_else(|| "usage".to_string(), rate_limit_window_label);
+    let mut text = if warning {
+        let pct = info
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .or_else(|| {
+                info.get("unifiedWindows")?
+                    .get(window_key?)?
+                    .get("utilization")?
+                    .as_f64()
+            })
+            .map(|u| (u * 100.0).round() as u32);
+        match pct {
+            Some(p) => format!("Approaching {window} limit ({p}% used)"),
+            None => format!("Approaching {window} limit"),
+        }
+    } else {
+        let mut chars = window.chars();
+        let capitalized: String = chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        format!("{capitalized} limit reached")
+    };
+    if let Some(at) = info
+        .get("resetsAt")
+        .and_then(Value::as_i64)
+        .and_then(format_reset_time)
+    {
+        text.push_str(&format!(" · resets {at}"));
+    }
+    Some(DriverEvent::StructuredNotice {
+        level: NoticeLevel::Warning,
+        kind: if warning {
+            NoticeKind::Generic
+        } else {
+            NoticeKind::RateLimited
+        },
+        text,
+        details: serde_json::to_string_pretty(msg).ok(),
+        action: (!warning).then_some(NoticeAction::Retry),
+    })
+}
+
+fn rate_limit_window_label(key: &str) -> String {
+    match key {
+        "five_hour" => "5-hour".into(),
+        "seven_day" => "weekly".into(),
+        "seven_day_opus" => "weekly Opus".into(),
+        "seven_day_sonnet" => "weekly Sonnet".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+/// `resetsAt`（Unix 秒）→ 本地时间：当天只给 `HH:MM`，否则带上 `MM-DD`。
+fn format_reset_time(epoch_secs: i64) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp(epoch_secs, 0)?.with_timezone(&chrono::Local);
+    let fmt = if at.date_naive() == chrono::Local::now().date_naive() {
+        "%H:%M"
+    } else {
+        "%m-%d %H:%M"
+    };
+    Some(at.format(fmt).to_string())
+}
+
 fn parse_claude_commands(init: &Value) -> Vec<SlashCommandOption> {
     let Some(arr) = init.get("commands").and_then(Value::as_array) else {
         return Vec::new();
@@ -1586,6 +1646,45 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_event_only_surfaces_warning_and_rejected() {
+        // 形状取自 claude.exe 2.1.340 每回合都发的额度快照
+        let event = |status: &str, utilization: f64| {
+            json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": status,
+                    "resetsAt": 1796871000,
+                    "rateLimitType": "five_hour",
+                    "overageStatus": "rejected",
+                    "overageDisabledReason": "org_level_disabled",
+                    "isUsingOverage": false,
+                    "unifiedWindows": { "five_hour": { "utilization": utilization } }
+                }
+            })
+        };
+        assert!(rate_limit_notice(&event("allowed", 0.07)).is_none());
+        assert!(rate_limit_notice(&json!({ "type": "rate_limit_event" })).is_none());
+
+        match rate_limit_notice(&event("allowed_warning", 0.92)) {
+            Some(DriverEvent::StructuredNotice { level, kind, text, action, .. }) => {
+                assert_eq!(level, NoticeLevel::Warning);
+                assert_eq!(kind, NoticeKind::Generic);
+                assert!(text.starts_with("Approaching 5-hour limit (92% used) · resets "), "{text}");
+                assert!(action.is_none());
+            }
+            other => panic!("expected warning notice, got {other:?}"),
+        }
+        match rate_limit_notice(&event("rejected", 1.0)) {
+            Some(DriverEvent::StructuredNotice { kind, text, action, .. }) => {
+                assert_eq!(kind, NoticeKind::RateLimited);
+                assert!(text.starts_with("5-hour limit reached · resets "), "{text}");
+                assert_eq!(action, Some(NoticeAction::Retry));
+            }
+            other => panic!("expected rate-limited notice, got {other:?}"),
+        }
+    }
 
     #[test]
     fn parse_claude_commands_keeps_builtin_aliases_and_menu_description() {
