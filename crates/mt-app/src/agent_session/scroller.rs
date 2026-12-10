@@ -21,6 +21,10 @@ const LIST_OVERDRAW: gpui::Pixels = px(400.);
 /// 跟随尾部只测了视口加上方 400px，一次 PageUp（视口的 7/8）越过这段就会按错的高度落点
 /// （E2E：重启后从底部第一次 PageUp 跳过超过一屏）。分几帧走，每一步都落在实测过的区间里，
 /// 下一帧排版又会把新的 overdraw 测出来。
+///
+/// ⚠️ 每两步之间必须隔一次排版：`sync_on_render` 在本帧排版**之前**跑，按键当场走的那一步之后
+/// 紧接着的那次 render 还没排过版（上方测过的只剩 1px），再走就越过没测的行、按 0 高落点
+/// （B5 E2E：重启后 PageUp 只上翻约 437px，预期约 707px）。见 [`ChatScrollerState::awaiting_layout`]。
 const MAX_SCROLL_STEP_PX: f32 = 399.0;
 
 pub(super) struct ChatScrollerState {
@@ -31,6 +35,9 @@ pub(super) struct ChatScrollerState {
     jump_shown: bool,
     /// 键盘滚动还没走完的距离（正数向下），下一帧渲染时接着走（见 [`MAX_SCROLL_STEP_PX`]）。
     pending_scroll: f32,
+    /// 帧外（按键当场）走了一步、还没排过版：下一次 render 先不走，等这一帧排版把新位置上方的
+    /// overdraw 测出来，再下一帧接着走。render 里走的那一步本帧随即排版，不用等。
+    awaiting_layout: bool,
 }
 
 impl ChatScrollerState {
@@ -50,6 +57,7 @@ impl ChatScrollerState {
             last_distance: 0.0,
             jump_shown: false,
             pending_scroll: 0.0,
+            awaiting_layout: false,
         }
     }
 
@@ -188,10 +196,18 @@ impl ChatScrollerState {
         }
         self.pending_scroll = delta;
         self.step_pending_scroll();
+        // 这一步是在帧外走的：紧接着的那次 render 还没排过版，不能接着走
+        self.awaiting_layout = true;
         self.on_scrolled(cx);
         if self.pending_scroll != 0.0 {
             cx.notify();
         }
+    }
+
+    /// 还有没走完的键盘滚动（测试用）。
+    #[cfg(test)]
+    pub fn has_pending_scroll(&self) -> bool {
+        self.pending_scroll != 0.0
     }
 
     /// 走一步待走的键盘滚动。
@@ -252,7 +268,11 @@ impl ChatScrollerState {
     /// 回弹手势与拖滚动条会绕过列表自己的滚动处理器：渲染时补判一次（不通知，本帧就在重画）。
     /// 键盘滚动没走完时在这里接着走一步；返回 `true` = 还没走完，调用方要再请求一帧。
     pub fn sync_on_render(&mut self) -> bool {
-        self.step_pending_scroll();
+        if std::mem::take(&mut self.awaiting_layout) {
+            // 上一步在帧外走的、还没排过版：这一帧只排版，下一帧再走
+        } else {
+            self.step_pending_scroll();
+        }
         let _ = self.settle();
         self.pending_scroll != 0.0
     }
@@ -260,6 +280,7 @@ impl ChatScrollerState {
     /// 回弹手势滚了列表本身，由渲染层转告（读者自己接手了，没走完的键盘滚动作废）。
     pub fn note_external_scroll(&mut self, cx: &mut Context<Self>) {
         self.pending_scroll = 0.0;
+        self.awaiting_layout = false;
         self.on_scrolled(cx);
     }
 

@@ -3639,3 +3639,76 @@ fn questions_request_id(
         .and_then(|snap| snap.pending_interactions.first().map(|p| p.request_id().to_string()))
         .expect("应有挂着的提问")
 }
+
+/// B5 E2E：新会话（分叉出来的会话同理）后台握手期间状态是「连接中」，这时发的第一条消息进了队；
+/// 连上（`Initialized`）之后要立刻发出去，不能一直停在「排队中」等一个不会来的回合结束。
+#[test]
+fn prompt_queued_while_connecting_is_sent_once_connected() {
+    use mt_app_core::agent_session::DriverEvent;
+    use mt_service::agent_session::SubmissionRoute;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // 指向一个不存在的可执行文件：不去 PATH 上找真的 agy
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: None,
+                agy_path: Some(std::env::temp_dir().join("mt-no-such-agy-for-test.exe")),
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.apply_driver_events_batch(&s.id, vec![DriverEvent::Connecting]);
+        let route = mgr.send_submission(
+            &s.id,
+            ComposerSubmission {
+                text: "first".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        );
+        assert_eq!(route, SubmissionRoute::Queued, "连接中发的进队");
+        assert_eq!(mgr.snapshot(&s.id).unwrap().queued_prompts.len(), 1);
+
+        mgr.apply_driver_events_batch(
+            &s.id,
+            vec![DriverEvent::Initialized {
+                cli_session_id: Some("agy-1".into()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                models: Vec::new(),
+                efforts: Vec::new(),
+                commands: Vec::new(),
+                skills: Vec::new(),
+            }],
+        );
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert!(snap.queued_prompts.is_empty(), "连上就从队里取出来发");
+        let sent = snap.turns.last().and_then(|t| {
+            t.items.iter().find_map(|it| match it {
+                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        });
+        assert_eq!(sent.as_deref(), Some("first"), "发出去的那条起了回合");
+        mgr.close_tab(&s.id);
+    });
+}

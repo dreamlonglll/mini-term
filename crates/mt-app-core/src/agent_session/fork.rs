@@ -67,23 +67,37 @@ pub fn fork_mode(
     }
 }
 
+/// 用户消息是不是 Claude CLI 的清空上下文命令（`/clear`，及其别名 `/reset` / `/new`，可带参数）。
+///
+/// orca 的 `/clear` 由宿主执行、自己往 journal 写一条 context-cleared 状态行，所以它只认那条行；
+/// mini-term 把 `/clear` 原样交给 Claude CLI，CLI 2.1.x 的这一回合只回显一条用户消息、不发任何
+/// 「已清空」通知（B5 E2E），只能按用户提交的命令文本认。
+pub fn is_context_clear_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    matches!(first, "/clear" | "/reset" | "/new")
+}
+
+/// 回合是不是一次「上下文已清空」：带 ContextCleared 通知，或（Claude）用户提交的是 `/clear`。
+fn turn_clears_context(driver: AgentDriverKind, turn: &AgentTurn) -> bool {
+    turn.items.iter().any(|it| match it {
+        TimelineItem::SystemNotice {
+            notice_kind: NoticeKind::ContextCleared,
+            ..
+        } => true,
+        TimelineItem::UserMessage { text, .. } => {
+            driver == AgentDriverKind::ClaudeStream && is_context_clear_command(text)
+        }
+        _ => false,
+    })
+}
+
 /// 最近一次「上下文已清空」所在回合的 seq（没有清空过为 0）：它之前的回复已不在 agent 的上下文里，
 /// 不给分叉（orca `contextFloorSequence`）。
 pub fn fork_context_floor(state: &AgentThreadState) -> u64 {
     state
         .turns
         .iter()
-        .filter(|t| {
-            t.items.iter().any(|it| {
-                matches!(
-                    it,
-                    TimelineItem::SystemNotice {
-                        notice_kind: NoticeKind::ContextCleared,
-                        ..
-                    }
-                )
-            })
-        })
+        .filter(|t| turn_clears_context(state.driver, t))
         .map(|t| t.seq)
         .max()
         .unwrap_or(0)
@@ -306,6 +320,37 @@ mod tests {
             .map(|t| t.seq)
             .collect();
         assert_eq!(offered, vec![3]);
+    }
+
+    /// B5 E2E：Claude CLI 2.1.x 的 `/clear` 回合只有一条用户消息、没有「已清空」通知，照样算清空。
+    #[test]
+    fn claude_clear_command_without_notice_is_a_context_floor() {
+        let st = state(vec![
+            turn(1, TurnStatus::Completed, vec![user("u1", "a"), reply("r1", "x", None)]),
+            turn(2, TurnStatus::Completed, vec![user("u2", "  /clear ")]),
+            turn(3, TurnStatus::Completed, vec![user("u3", "b"), reply("r3", "y", None)]),
+        ]);
+        let floor = fork_context_floor(&st);
+        assert_eq!(floor, 2);
+        let offered: Vec<u64> = st
+            .turns
+            .iter()
+            .filter(|t| turn_offers_fork(t, floor))
+            .map(|t| t.seq)
+            .collect();
+        assert_eq!(offered, vec![3]);
+        assert_eq!(fork_command_target(&st, false), ForkCommandTarget::Through(3));
+        // 别名与带参数的写法也算；只是以 /clear 开头的别的词不算
+        for text in ["/reset", "/new", "/clear my-name"] {
+            assert!(is_context_clear_command(text), "{text}");
+        }
+        for text in ["/clearance", "/newsletter", "please /clear", "clear"] {
+            assert!(!is_context_clear_command(text), "{text}");
+        }
+        // 只认 Claude：别家把 `/clear` 当普通文字交给模型，不清上下文
+        let mut codex = state(st.turns.clone());
+        codex.driver = AgentDriverKind::CodexAppServer;
+        assert_eq!(fork_context_floor(&codex), 0);
     }
 
     #[test]

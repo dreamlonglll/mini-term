@@ -76,6 +76,8 @@ use crate::store::{AppStore, StoreEvent};
 use crate::toast;
 use crate::ui;
 
+#[cfg(test)]
+mod b5_e2e_fix_tests;
 mod chained_scroll;
 mod chat_images;
 mod code_block;
@@ -367,6 +369,9 @@ pub struct AgentSessionView {
     older_autoload_paused: bool,
     /// 读者离开（页签隐藏 / 窗口失去激活）时读到的位置；回来时据此定 NEW（R5#8）。
     left_at: Option<NewRowsLeftAt>,
+    /// `left_at` 是窗口失去激活时记的（页签还显示着）：之后读者在会话里按了鼠标 / 键盘就算回来了
+    /// （见 [`Self::note_reader_pressed`]）。
+    left_by_window: bool,
     /// 回来时定下的 NEW 锚点，输入或发送后清掉。
     new_divider: Option<NewRowsAnchor>,
     /// 刚回来、还没把 NEW 滚进视口：读者这期间按了鼠标或键盘就作废（orca `arriving`）。
@@ -673,6 +678,7 @@ impl AgentSessionView {
             older_load_error: None,
             older_autoload_paused: false,
             left_at: None,
+            left_by_window: false,
             new_divider: None,
             new_divider_arriving: false,
             verified_file_paths: HashMap::new(),
@@ -862,7 +868,7 @@ impl AgentSessionView {
         if !self.store.read(cx).is_agent_pane_visible(&self.id) {
             if !self.dirty_while_hidden {
                 // 隐藏的视图不刷新行，`cached_rows` 仍是离开那一刻的样子
-                self.note_reader_left(cx);
+                self.note_reader_left(false, cx);
             }
             self.dirty_while_hidden = true;
             self.throttle_task = None;
@@ -890,7 +896,7 @@ impl AgentSessionView {
 
     /// 读者离开（页签隐藏 / 窗口失去激活）：记下读到哪一行、助手还在写的那条有多长
     /// （orca `leaving`）。还挂着没答复的 NEW、且它那行还在时留着它，不重新记。
-    fn note_reader_left(&mut self, cx: &mut Context<Self>) {
+    fn note_reader_left(&mut self, by_window: bool, cx: &mut Context<Self>) {
         self.new_divider_arriving = false;
         if self.left_at.is_some() {
             return;
@@ -908,6 +914,7 @@ impl AgentSessionView {
             .and_then(|st| timeline::writing_row_key(&st, &self.cached_rows).map(str::to_string));
         let rows = timeline::new_rows_view(&self.cached_rows);
         self.left_at = Some(new_rows_left_at(&rows, writing.as_deref()));
+        self.left_by_window = by_window;
     }
 
     /// 读者回来：离开后有新到（或继续长）的行、且开着「返回聊天时标记新消息」时画 NEW
@@ -915,6 +922,7 @@ impl AgentSessionView {
     /// 滚到视口顶（orca 等一帧，让唤回窗口的那一下点击先算作「读者动过了」）。
     fn note_reader_returned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_rows_now(cx);
+        self.left_by_window = false;
         let Some(left) = self.left_at.take() else {
             return;
         };
@@ -939,6 +947,20 @@ impl AgentSessionView {
     /// 读者按了鼠标或键盘：刚回来那次「滚到 NEW」作废（orca `readerActed`）。
     fn note_reader_acted(&mut self) {
         self.new_divider_arriving = false;
+    }
+
+    /// 读者在会话里按了鼠标 / 键盘（根节点的按键 / 按下处理器里调）。窗口失去激活时记的离开还挂着、
+    /// 页签又显示着 = 窗口没报激活就有人在用（隐藏桌面上窗口激活恒为假；或点击先于激活通知到）：
+    /// 这一下就是读者回来了（orca `pressedAway`：把读者叫回来的就是这一下），按回来定 NEW，但不滚。
+    /// 页签切换那条路（`on_activated`）不依赖窗口激活，自己成立。
+    fn note_reader_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.left_by_window
+            && self.left_at.is_some()
+            && self.store.read(cx).is_agent_pane_visible(&self.id)
+        {
+            self.note_reader_returned(window, cx);
+        }
+        self.note_reader_acted();
     }
 
     fn reveal_new_divider(&mut self, cx: &mut Context<Self>) {
@@ -969,7 +991,7 @@ impl AgentSessionView {
                 self.note_reader_returned(window, cx);
             }
         } else {
-            self.note_reader_left(cx);
+            self.note_reader_left(true, cx);
         }
     }
 
@@ -3135,7 +3157,9 @@ impl AgentSessionView {
             return false;
         }
         match key {
-            // 有附件时不进历史浏览（取回会把附件晾在一边，orca 同样禁用）
+            // 有附件时不进历史浏览（取回会把附件晾在一边）。orca `use-native-chat-composer-keydown.ts`
+            // 「attachments make the composer non-empty」：有附件就不算空，↑ ↓ 都不翻历史
+            // （B5 E2E #14 报「带图片附件空输入 ↑ 不取回」，按 orca 口径这是对的，不改）
             ComposerNavKey::Up if self.attachments.is_empty() => {
                 let (cur_text, on_first_line) = {
                     let inp = self.composer_input.read(cx);
@@ -3151,7 +3175,7 @@ impl AgentSessionView {
                 }
                 false
             }
-            ComposerNavKey::Down if self.history_cursor.is_active() => {
+            ComposerNavKey::Down if self.history_cursor.is_active() && self.attachments.is_empty() => {
                 let on_last_line = {
                     let inp = self.composer_input.read(cx);
                     let last_line = inp.value().matches('\n').count();
@@ -3195,7 +3219,7 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.note_reader_acted();
+        self.note_reader_pressed(window, cx);
         let ks = &event.keystroke;
         let is_find = ks.key.eq_ignore_ascii_case("f")
             && ((cfg!(target_os = "macos") && ks.modifiers.platform)
@@ -3568,7 +3592,9 @@ impl AgentSessionView {
                 BuiltinSlashCommand::Effort => state.capabilities.can_switch_effort,
                 BuiltinSlashCommand::Plan => state.capabilities.can_switch_mode && !in_plan,
                 BuiltinSlashCommand::Default => in_plan,
-                BuiltinSlashCommand::Fork => !state.turns.is_empty(),
+                // 照列（orca：宿主与 agent 能分叉就给，不看有没有回复）；还没有可分叉的回复时执行才
+                // 提示「还没有可以分叉的回复」。以前没回复就不列，`/fork` + Enter 选中了模糊命中的技能
+                BuiltinSlashCommand::Fork => true,
             })
             .collect()
     }
@@ -3782,6 +3808,16 @@ impl AgentSessionView {
                     self.push_composer_notice(
                         ComposerNoticeKind::CommandError,
                         t("agentSession", "hostEffortUnsupported").to_string(),
+                        cx,
+                    );
+                    return false;
+                }
+                if efforts.is_empty() {
+                    // 目录里一档都没有（模型不分强度 / 目录还没到）：不报「可选：」加空列表（B5 E2E #12）。
+                    // 与输入框一致 —— 没有档位时不出强度控件（orca「No effort levels」）
+                    self.push_composer_notice(
+                        ComposerNoticeKind::CommandError,
+                        t("agentSession", "hostEffortNoLevels").to_string(),
                         cx,
                     );
                     return false;
@@ -4145,6 +4181,7 @@ impl AgentSessionView {
             .child(
                 div()
                     .id("agent-pane-header-actions")
+                    .debug_selector(|| "agent-pane-header-actions".into())
                     // 时间线的覆盖式滚动条从面板顶部画起，压在 ⚙ 下面：按钮簇不挡的话，
                     // 点 ⚙ 会同时点到滚动条轨道、时间线翻一页（12-10 B1 E2E）
                     .occlude()
@@ -4974,6 +5011,11 @@ impl AgentSessionView {
         } else {
             typo.sp(if compact { 2.0 } else { 6.0 })
         };
+        // 左右至少让出叠加顶栏右侧的按钮簇（`>_` / ⚙，两枚 18px + 顶栏 2px 内边距），两边对称保持居中：
+        // 窄面板（约 200px）里空态标题贴顶排时右端会压到按钮下面（B5 E2E 200×220）
+        let pad_x = typo
+            .sp(6.0)
+            .max(px(2.0 * PANE_HEADER_BUTTON_WIDTH_PX + 4.0));
         div()
             .size_full()
             .min_h(px(0.0))
@@ -4990,7 +5032,7 @@ impl AgentSessionView {
                     .flex_col()
                     .items_center()
                     .gap(gap)
-                    .px(typo.sp(6.0))
+                    .px(pad_x)
                     .py(pad_y)
                     .when(!compact, |el| {
                         el.child(
@@ -5173,7 +5215,7 @@ impl AgentSessionView {
 
 impl Render for AgentSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.retry_pending_media(window, cx);
+        self.poll_pending_media(window, cx);
         if self.dirty_while_hidden
             || self.manager.session_revision(&self.id) != self.last_seen_revision
         {
@@ -5704,8 +5746,8 @@ impl Render for AgentSessionView {
             .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.note_reader_acted();
+                cx.listener(|this, _, window, cx| {
+                    this.note_reader_pressed(window, cx);
                     if this.close_all_popovers() {
                         cx.notify();
                     }

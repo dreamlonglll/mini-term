@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use mt_ai::AgentKind;
@@ -205,6 +205,8 @@ pub struct AgentSessionManager {
     /// 本实例的 checkpoint 引用命名空间（由数据目录派生）：同一仓库被装机版与 dev 隔离实例
     /// 同时使用时，孤儿清扫只碰自己的引用。
     checkpoint_ns: CheckpointNamespace,
+    /// 下一个页签顺序号：进程内单调递增、全局唯一（[`Self::next_tab_order`]）。
+    tab_order_seq: AtomicI64,
 }
 
 impl AgentSessionManager {
@@ -250,6 +252,7 @@ impl AgentSessionManager {
             events_rx: parking_lot::Mutex::new(Some(events_rx)),
             runtime,
             checkpoint_ns,
+            tab_order_seq: AtomicI64::new(0),
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -303,6 +306,7 @@ impl AgentSessionManager {
         let mut live_id_set: HashSet<String> = HashSet::with_capacity(loaded.len());
         let mut cwds: Vec<PathBuf> = Vec::new();
         let mut repaired_patches = Vec::new();
+        let mut orders = Vec::with_capacity(loaded.len());
         let mut map = self.sessions.write();
         for (idx, mut state) in loaded.into_iter().enumerate() {
             // P0-4：重启恢复时把遗留的 InProgress 回合转为 Interrupted、未完成工具标 Failed，
@@ -316,10 +320,16 @@ impl AgentSessionManager {
                 cwds.push(state.cwd.clone());
             }
             ids.push(id.clone());
+            orders.push((id.clone(), idx as i64));
             let slot = Arc::new(SessionSlot::new(state, false, false, idx as i64));
             map.insert(id, slot);
         }
         drop(map);
+        // 重新编的号回写库里、计数器接在后面：之后新开 / 分叉的页签不会和旧页签撞号
+        self.tab_order_seq.store(orders.len() as i64, Ordering::Release);
+        if let Err(err) = self.db.renumber_tab_orders(&orders) {
+            tracing::warn!(error = %err, "回写 GUI 会话页签顺序失败");
+        }
         for patch in repaired_patches {
             self.persist.enqueue(patch, true);
         }
@@ -443,7 +453,7 @@ impl AgentSessionManager {
         state.reasoning_effort = req.effort;
         state.permission_mode = req.permission_mode;
 
-        let tab_order = self.next_tab_order(&req.project_id);
+        let tab_order = self.next_tab_order();
         self.persist.enqueue(
             ThreadWritePatch::meta_only(&state, true, tab_order),
             true,
@@ -487,7 +497,7 @@ impl AgentSessionManager {
         }
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let tab_order = self.next_tab_order(&req.project_id);
+        let tab_order = self.next_tab_order();
 
         // 非 fork 时尝试复用本库曾缓存的富时间线快照
         let mut state = if !req.fork {
@@ -639,7 +649,7 @@ impl AgentSessionManager {
         };
 
         let project_id = state.project_id.clone();
-        let tab_order = self.next_tab_order(&project_id);
+        let tab_order = self.next_tab_order();
         if !slot.ephemeral {
             if let Err(err) = mt_project::git::copy_session_checkpoints(
                 &state.cwd,
@@ -697,7 +707,7 @@ impl AgentSessionManager {
         };
         reconcile_interrupted_on_load(&mut state);
         let project_id = state.project_id.clone();
-        let tab_order = self.next_tab_order(&project_id);
+        let tab_order = self.next_tab_order();
         self.persist
             .enqueue(ThreadWritePatch::meta_only(&state, true, tab_order), true);
         let slot = Arc::new(SessionSlot::new(state.clone(), false, false, tab_order));
@@ -1388,9 +1398,20 @@ impl AgentSessionManager {
             };
             let cwd = slot.state.read().cwd.clone();
             let guard = slot.driver_handle.lock().await;
-            // 「下次以完全访问启动」的意图：选了别的档就作废（在句柄锁里改，与各次切换同序）
+            // 「下次以完全访问启动」的意图：选了别的档就作废（在句柄锁里改，与各次切换同序）；
+            // 还挂着的「完全访问没切进去」警告文案也就不成立了，就地改成一句说明（B5 E2E）
             if mode != PermissionMode::FullAccess {
                 slot.full_access_on_launch.store(false, Ordering::Release);
+                mgr.apply_driver_event(
+                    &sid,
+                    DriverEvent::PermissionFallbackSettled {
+                        text: mt_i18n::tr!(
+                            "agentSession",
+                            "modeFullAccessWithdrawn",
+                            mode = claude_permission_mode_label(mode)
+                        ),
+                    },
+                );
             }
             match &*guard {
                 ActiveDriverHandle::Claude(proc_arc) => {
@@ -1418,23 +1439,31 @@ impl AgentSessionManager {
                             mgr.apply_driver_event(&sid, DriverEvent::ModeChanged(step));
                         }
                     }
-                    let text = match applied {
+                    // 完全访问没切进去、退到了别的档：说清楚眼下按哪档跑、何时生效（orca
+                    // `claude-full-access-refusal-notice.ts`「not started with Full access」，普通警告行）；
+                    // 切换失败同样只是一行警告。两者都不带「重试」：重试的是回合，与切档无关（B5 E2E）
+                    let notice = match applied {
                         Some(step) if step == mode => None,
-                        // 完全访问没切进去、退到了别的档：说清楚眼下按哪档跑、何时生效
-                        // （orca `claude-full-access-refusal-notice.ts`「not started with Full access」）
-                        Some(step) if falls_back => Some(mt_i18n::tr!(
-                            "agentSession",
-                            "modeFullAccessNotLaunched",
-                            mode = claude_permission_mode_label(step)
+                        Some(step) if falls_back => Some((
+                            NoticeKind::PermissionFallback,
+                            mt_i18n::tr!(
+                                "agentSession",
+                                "modeFullAccessNotLaunched",
+                                mode = claude_permission_mode_label(step)
+                            ),
                         )),
-                        _ => last_err.map(|err| format!("切换权限模式失败: {err:#}")),
+                        _ => last_err
+                            .map(|err| (NoticeKind::Generic, format!("切换权限模式失败: {err:#}"))),
                     };
-                    if let Some(text) = text {
+                    if let Some((kind, text)) = notice {
                         mgr.apply_driver_event(
                             &sid,
-                            DriverEvent::Notice {
+                            DriverEvent::StructuredNotice {
                                 level: NoticeLevel::Warning,
+                                kind,
                                 text,
+                                details: None,
+                                action: None,
                             },
                         );
                     }
@@ -2672,15 +2701,13 @@ impl AgentSessionManager {
         self.apply_driver_events_batch(id, vec![event]);
     }
 
-    fn next_tab_order(&self, project_id: &str) -> i64 {
-        self.sessions
-            .read()
-            .values()
-            .filter(|s| s.state.read().project_id == project_id)
-            .map(|s| s.tab_order)
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(0)
+    /// 分配一个页签顺序号：全局单调递增，原子取号。
+    ///
+    /// 以前按「本项目已开页签的最大号 + 1」现算：分叉在后台线程先取号、做完 git / 落库才插进会话表，
+    /// 这期间新建的会话会取到同一个号；关掉最后一个页签后再开也会和库里那个关掉的撞号（B5 E2E：
+    /// 分叉与另一会话同为 17）。顺序号只用来排同一项目里的页签，跨项目不连续无所谓。
+    fn next_tab_order(&self) -> i64 {
+        self.tab_order_seq.fetch_add(1, Ordering::AcqRel)
     }
 
     fn emit_structural(
@@ -3125,5 +3152,110 @@ mod interaction_record_tests {
         assert_eq!(build_interaction_record(None, &reply, 1), None);
         // 交互类型与回复对不上（审批收到了提问答案）也不留
         assert_eq!(build_interaction_record(Some(&bash_approval()), &reply, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod tab_order_tests {
+    use super::*;
+
+    fn seed(db: &AgentSessionDb, project: &str, tab_order: i64, created_at_ms: i64) -> AgentSessionId {
+        let id = AgentSessionId(Uuid::new_v4().to_string());
+        let state = AgentThreadState::new(
+            id.clone(),
+            project.into(),
+            AgentDriverKind::ClaudeStream,
+            std::env::temp_dir(),
+            None,
+            created_at_ms,
+        );
+        db.save_thread(&state, true, tab_order).unwrap();
+        id
+    }
+
+    fn create(mgr: &Arc<AgentSessionManager>, project: &str) -> AgentSessionId {
+        mgr.create_session(CreateSessionRequest {
+            project_id: project.into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: false,
+        })
+        .id
+    }
+
+    fn slot_order(mgr: &AgentSessionManager, id: &AgentSessionId) -> i64 {
+        mgr.sessions.read().get(id).unwrap().tab_order
+    }
+
+    fn open(db: &Arc<AgentSessionDb>) -> Arc<AgentSessionManager> {
+        AgentSessionManager::from_parts(
+            Arc::clone(db),
+            DriverBinaryConfig::default(),
+            crate::terminal_session::runtime_handle(),
+            random_checkpoint_ns(),
+        )
+    }
+
+    /// B5 E2E #13：分叉与另一会话同为 17。库里旧页签的号是上上次启动留下的（重启只在内存里重编号），
+    /// 新开的会话按「本项目已开最大号 + 1」现算，就和没再写过元信息的旧页签撞号，下次启动排序就乱了。
+    #[test]
+    fn 页签顺序号重启后回写库里_新开会话不与旧页签撞号且下次启动顺序不变() {
+        let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
+        // 上上次启动留下的号：b 项目两个页签是 17、18，a 项目一个是 0
+        let a0 = seed(&db, "a", 0, 1);
+        let b17 = seed(&db, "b", 17, 2);
+        let b18 = seed(&db, "b", 18, 3);
+
+        let mgr = open(&db);
+        // 恢复时按 (项目, 旧号, 创建时间) 重编号并回写库里
+        assert_eq!(slot_order(&mgr, &a0), 0);
+        assert_eq!(slot_order(&mgr, &b17), 1);
+        assert_eq!(slot_order(&mgr, &b18), 2);
+        assert_eq!(db.tab_order_of(&b17).unwrap(), Some(1));
+        assert_eq!(db.tab_order_of(&b18).unwrap(), Some(2));
+
+        // 两个项目各新开一个：号全局唯一、接在恢复的后面
+        let a_new = create(&mgr, "a");
+        let b_new = create(&mgr, "b");
+        mgr.flush_persistence();
+        let mut all: Vec<i64> = [&a0, &b17, &b18, &a_new, &b_new]
+            .iter()
+            .map(|id| db.tab_order_of(id).unwrap().unwrap())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 5, "库里的页签顺序号撞了：{all:?}");
+
+        // 下次启动：每个项目的页签顺序与这次一致
+        drop(mgr);
+        let mgr = open(&db);
+        let ids = |p: &str| -> Vec<AgentSessionId> {
+            mgr.project_sessions(p).into_iter().map(|s| s.id).collect()
+        };
+        assert_eq!(ids("a"), vec![a0, a_new]);
+        assert_eq!(ids("b"), vec![b17, b18, b_new]);
+    }
+
+    /// 取号是原子的：分叉在后台线程先取号、做完 git / 落库才插进会话表，期间别处取号不会撞。
+    #[test]
+    fn 并发取页签顺序号不重复() {
+        let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
+        let mgr = open(&db);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let mgr = Arc::clone(&mgr);
+                std::thread::spawn(move || (0..50).map(|_| mgr.next_tab_order()).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut all: Vec<i64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let n = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), n);
     }
 }

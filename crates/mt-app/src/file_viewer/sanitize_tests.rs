@@ -336,9 +336,11 @@ fn html_block_type_1到5后的缩进活动载荷会清洗到不动点() {
     for html_block in html_blocks {
         for payload in indented_payloads {
             let source = format!("{html_block}\n    {payload}\n");
-            for sanitized in [
-                sanitize_remote_markdown(&source),
-                sanitize_session_markdown(&source),
+            // 各按各的放行口径核对不动点：会话正文放行本机 `file:` 链接（点了才按路径打开），
+            // 远程文档不放行；两边都不许留下 HTML / 图片 / 口径外的链接
+            for (sanitized, policy) in [
+                (sanitize_remote_markdown(&source), LinkPolicy::Remote),
+                (sanitize_session_markdown(&source), LinkPolicy::Session),
             ] {
                 assert_ne!(
                     sanitized,
@@ -348,15 +350,39 @@ fn html_block_type_1到5后的缩进活动载荷会清洗到不动点() {
                 let ast = markdown::to_mdast(&sanitized, &ParseOptions::gfm())
                     .expect("fixed-point Markdown must remain parseable");
                 let mut replacements = Vec::new();
-                collect_untrusted_markdown_replacements(&ast, &mut replacements);
+                collect_markdown_replacements(&ast, policy, &mut replacements);
                 assert!(replacements.is_empty(), "{source}\n---\n{sanitized}");
                 assert!(
-                    !contains_active_markdown_construct(&ast),
+                    !contains_disallowed_active_construct(&ast, policy),
                     "{source}\n---\n{sanitized}"
                 );
             }
+            assert!(
+                !contains_active_markdown_construct(
+                    &markdown::to_mdast(&sanitize_remote_markdown(&source), &ParseOptions::gfm())
+                        .unwrap()
+                ),
+                "远程文档一个活动结构都不留：{source}"
+            );
         }
     }
+}
+
+/// 口径外的活动结构：HTML、图片、链接引用，以及 `policy` 不放行的链接。
+fn contains_disallowed_active_construct(node: &MarkdownNode, policy: LinkPolicy) -> bool {
+    let here = match node {
+        MarkdownNode::Link(link) => !policy.allows(&link.url),
+        MarkdownNode::Html(_)
+        | MarkdownNode::LinkReference(_)
+        | MarkdownNode::Image(_)
+        | MarkdownNode::ImageReference(_) => true,
+        _ => false,
+    };
+    here || node.children().is_some_and(|children| {
+        children
+            .iter()
+            .any(|child| contains_disallowed_active_construct(child, policy))
+    })
 }
 
 #[test]
@@ -365,7 +391,7 @@ fn markdown清洗超出轮次时整篇降级为可见代码块() {
         "<!-- comment -->\n",
         "    ![network](https://attacker.example/image.png)\n",
     );
-    let sanitized = sanitize_untrusted_markdown_with_pass_limit(source, 1);
+    let sanitized = sanitize_untrusted_markdown_with_pass_limit(source, LinkPolicy::Remote, 1);
     assert_eq!(sanitized, markdown_as_indented_code(source));
 
     let ast = markdown::to_mdast(&sanitized, &ParseOptions::gfm())
@@ -444,4 +470,41 @@ fn 会话富文本不触发任何图片或外部_html_资源() {
     let mut unsafe_nodes = Vec::new();
     collect_untrusted_markdown_replacements(&ast, &mut unsafe_nodes);
     assert!(unsafe_nodes.is_empty(), "{sanitized}");
+}
+
+/// B5 E2E：会话正文里指向本地文件的显式链接要能点（相对路径带 `#L3`、`file:`、不存在的文件也照样是
+/// 链接、点了再提示）；远程文档预览的口径不变，照旧剥成纯文本。网络共享与别的协议在会话里也不放行。
+#[test]
+fn 会话正文放行本地文件链接_远程文档不放行() {
+    let source = concat!(
+        "[doc](docs/a.md#L3)\n\n",
+        "[abs](file:///D:/proj/src/main.rs)\n\n",
+        "[gone](docs/nope.md)\n\n",
+        "[win](D:/proj/a.rs:12:3)\n",
+    );
+    let session = sanitize_session_markdown(source);
+    assert_eq!(session, source, "会话里本地链接原样保留");
+    let remote = sanitize_remote_markdown(source);
+    for href in ["docs/a.md", "file:///", "docs/nope.md", "D:/proj"] {
+        assert!(!remote.contains(href), "远程文档照旧剥掉 {href}：{remote}");
+    }
+
+    for blocked in [
+        // Markdown 里 `\\` 才是一个反斜杠：链接目标是 `\\attacker\share\x.md`
+        r"[unc](\\\\attacker\\share\\x.md)",
+        "[unc2](//attacker/share/x.md)",
+        "[unc3](file://attacker/share/x.md)",
+        "[unc4](file:////attacker/share/x.md)",
+        "[unc5](%5C%5Cattacker%5Cshare%5Cx.md)",
+        "[js](javascript:alert(1))",
+        "[data](data:text/html,hi)",
+    ] {
+        let sanitized = sanitize_session_markdown(blocked);
+        let ast = markdown::to_mdast(&sanitized, &ParseOptions::gfm()).unwrap();
+        assert!(!contains_active_markdown_construct(&ast), "{blocked} → {sanitized}");
+    }
+    // 图片在会话里照旧只留 alt
+    let image = sanitize_session_markdown("![shot](docs/a.png)\n");
+    let ast = markdown::to_mdast(&image, &ParseOptions::gfm()).unwrap();
+    assert!(!contains_network_loading_markdown_construct(&ast), "{image}");
 }

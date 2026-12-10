@@ -215,8 +215,11 @@ pub(super) fn open_message_link(
     match classify_message_link(href.as_ref(), &ctx.cwd) {
         MessageLinkTarget::Web(url) => cx.open_url(&url),
         MessageLinkTarget::Ignore => {}
-        MessageLinkTarget::File { path, line, .. } => {
-            if path.as_os_str().is_empty() {
+        MessageLinkTarget::File { path, line, column } => {
+            // 工作目录外的网络共享不 stat：Windows 上一 stat 就连 SMB、交出 NTLM 凭据（同正文图片）
+            let raw = path.to_string_lossy();
+            let network = raw.starts_with("\\\\") || raw.starts_with("//");
+            if path.as_os_str().is_empty() || (network && !path.starts_with(&ctx.cwd)) {
                 toast(tr!("agentSession", "linkUnresolved", path = href.to_string()), cx);
                 return;
             }
@@ -248,7 +251,7 @@ pub(super) fn open_message_link(
             crate::workbench_area::open_active_file(
                 store,
                 path,
-                line.map(crate::file_viewer::LineTarget::line),
+                line.map(|line| crate::file_viewer::LineTarget::line(line).with_column(column)),
                 window,
                 cx,
             );

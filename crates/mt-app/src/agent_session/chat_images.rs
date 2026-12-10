@@ -145,6 +145,8 @@ pub(super) fn render_image_group(
         .my(px(6.0))
         .flex()
         .flex_wrap()
+        // 默认 stretch 会把矮的图拉到这一行最高那张的高度（B5 E2E）
+        .items_start()
         .gap(px(8.0))
         .children(images.iter().enumerate().map(|(i, image)| ChatMarkdownImage {
             id: SharedString::from(format!("{id_prefix}-img-{i}")),
@@ -357,9 +359,13 @@ impl RenderOnce for ChatMarkdownImage {
         let href = self.image.href.clone().filter(|h| h.starts_with("http://") || h.starts_with("https://"));
         let gallery: Vec<MediaItem> = self.group.iter().filter_map(RowImage::media_item).collect();
         let me = self.image.media_item();
+        let selector = self.id.to_string();
         let mut frame = div().id(self.id.clone());
         frame.style().aspect_ratio = Some(ratio);
         frame
+            .debug_selector(move || selector)
+            // 同一行几张图：不随行高拉伸、不被挤扁（高度只由宽 × 比例定；组容器另设 items_start）
+            .flex_none()
             .w(px(width))
             .max_w_full()
             .rounded(px(6.0))
@@ -502,15 +508,16 @@ impl AgentSessionView {
         self._media_sub = Some(cx.subscribe_in(
             lightbox,
             window,
-            |this: &mut Self, _, event: &ImageLightboxEvent, window, cx| match event {
+            |this: &mut Self, _, event: &ImageLightboxEvent, _window, cx| match event {
                 // 只丢实体，不动正在跑的这条订阅（同文件预览）
                 ImageLightboxEvent::Dismissed => {
                     this.media_lightbox = None;
                     this.pending_media = None;
+                    this.pending_media_nav = None;
                     cx.notify();
                 }
                 ImageLightboxEvent::Navigate(target) => {
-                    this.navigate_media_viewer(*target, window, cx);
+                    this.navigate_media_viewer(*target, cx);
                 }
                 ImageLightboxEvent::Copied => {
                     this.toast(ToastKind::Info, t("agentSession", "imageCopiedPng").to_string(), cx);
@@ -531,8 +538,12 @@ impl AgentSessionView {
         ));
     }
 
-    /// 打开图片查看器（画廊 = `items`，从第 `index` 张开始）。图片还没解好时先记下，
-    /// 资源到了视图重画时再开（见 [`Self::retry_pending_media`]）。
+    /// 打开图片查看器（画廊 = `items`，从第 `index` 张开始）。在点击 / 事件回调里调：
+    /// 位图从资源缓存里取（`cx.fetch_asset`，与 `img()` 同一份），已经解好就当场开；还没解好先记下，
+    /// 由 render 订阅资源（[`Self::poll_pending_media`]），到了再开。
+    ///
+    /// ⚠️ 不能在这里调 `window.use_asset`：它只能在 request_layout / prepaint / paint 里调，
+    /// 点击回调里调会 debug 断言失败、release 下拿错视图（B5 E2E 点图即崩）。
     pub(super) fn open_media_viewer(
         &mut self,
         items: Vec<MediaItem>,
@@ -544,7 +555,7 @@ impl AgentSessionView {
             return;
         };
         self.close_all_popovers();
-        match window.use_asset::<gpui::ImgResourceLoader>(&item.resource, cx) {
+        match cx.fetch_asset::<gpui::ImgResourceLoader>(&item.resource) {
             Some(Ok(data)) => {
                 self.pending_media = None;
                 // 先清后建（理由见 `ImageLightbox::new`）
@@ -565,7 +576,7 @@ impl AgentSessionView {
                 self.media_items = items;
                 self.media_lightbox = Some(lightbox);
             }
-            // 还在读：资源到了会重画本视图，届时再开
+            // 还在读：render 里订阅资源，到了再开
             None => self.pending_media = Some((items, index)),
             Some(Err(err)) => {
                 self.pending_media = None;
@@ -576,15 +587,16 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 画廊翻到第 `target` 张：图解好了就换上，没解好先记下等重画。
-    fn navigate_media_viewer(&mut self, target: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// 画廊翻到第 `target` 张（查看器的 ←/→ 事件里调）：图解好了就换上，没解好先记下等
+    /// render 订阅到资源再翻（理由同 [`Self::open_media_viewer`]）。
+    fn navigate_media_viewer(&mut self, target: usize, cx: &mut Context<Self>) {
         let Some(item) = self.media_items.get(target).cloned() else {
             return;
         };
         let Some(lightbox) = self.media_lightbox.clone() else {
             return;
         };
-        match window.use_asset::<gpui::ImgResourceLoader>(&item.resource, cx) {
+        match cx.fetch_asset::<gpui::ImgResourceLoader>(&item.resource) {
             Some(Ok(data)) => {
                 self.pending_media_nav = None;
                 let natural = natural_size(&data, item.is_svg());
@@ -596,18 +608,51 @@ impl AgentSessionView {
                     lb.replace_image(data, natural, !item.is_svg(), target, Some(actions), cx)
                 });
             }
-            None => self.pending_media_nav = Some(target),
+            None => {
+                self.pending_media_nav = Some(target);
+                cx.notify();
+            }
             Some(Err(_)) => self.pending_media_nav = None,
         }
     }
 
-    /// 渲染时补开 / 补翻还在等图的查看器。
-    pub(super) fn retry_pending_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// render 里调：替还在等图的查看器订阅资源（`use_asset` 让资源到了时重画本视图），
+    /// 到了就推迟到这一帧画完之后（[`Self::retry_pending_media`]，事件上下文）再开 / 再翻 ——
+    /// 建查看器要抢焦点、建实体，不放在排版阶段做。
+    pub(super) fn poll_pending_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut due = false;
+        if let Some((items, index)) = &self.pending_media {
+            match items.get(*index) {
+                Some(item) => {
+                    due |= window
+                        .use_asset::<gpui::ImgResourceLoader>(&item.resource, cx)
+                        .is_some();
+                }
+                None => self.pending_media = None,
+            }
+        }
+        if let Some(target) = self.pending_media_nav {
+            match self.media_items.get(target) {
+                Some(item) => {
+                    due |= window
+                        .use_asset::<gpui::ImgResourceLoader>(&item.resource, cx)
+                        .is_some();
+                }
+                None => self.pending_media_nav = None,
+            }
+        }
+        if due {
+            cx.defer_in(window, |this, window, cx| this.retry_pending_media(window, cx));
+        }
+    }
+
+    /// 补开 / 补翻还在等图的查看器（事件上下文；图到了才会走到这里）。
+    fn retry_pending_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((items, index)) = self.pending_media.take() {
             self.open_media_viewer(items, index, window, cx);
         }
         if let Some(target) = self.pending_media_nav.take() {
-            self.navigate_media_viewer(target, window, cx);
+            self.navigate_media_viewer(target, cx);
         }
     }
 }

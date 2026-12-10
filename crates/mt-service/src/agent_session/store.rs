@@ -687,6 +687,40 @@ impl AgentSessionDb {
             .is_some())
     }
 
+    /// 回写页签顺序：启动恢复时按 `(project_id, tab_order, created_at_ms)` 重新编过号，库里还是旧号，
+    /// 不回写的话新开 / 分叉的会话会和某个没再写过元信息的旧页签撞号（B5 E2E：分叉与另一会话同为 17），
+    /// 下次启动按撞号排序就乱了。值没变的行不写。
+    pub fn renumber_tab_orders(&self, orders: &[(AgentSessionId, i64)]) -> Result<()> {
+        if orders.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE agent_threads SET tab_order = ?2 WHERE id = ?1 AND tab_order <> ?2",
+            )?;
+            for (id, order) in orders {
+                stmt.execute(params![id.as_str(), order])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 测试用：库里某会话的页签顺序。
+    #[cfg(test)]
+    pub fn tab_order_of(&self, id: &AgentSessionId) -> Result<Option<i64>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT tab_order FROM agent_threads WHERE id = ?1",
+                params![id.as_str()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?)
+    }
+
     /// 按 id 读出一个会话（不论页签开没开），回合按首屏视觉行预算分页：重新打开已关掉的源会话用。
     pub fn load_thread_paged(
         &self,

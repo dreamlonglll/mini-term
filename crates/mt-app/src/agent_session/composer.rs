@@ -1054,6 +1054,7 @@ fn render_attachments_bar(
                         }
 
                         div()
+                            .debug_selector(move || format!("agent-img-att-{aidx}"))
                             .relative()
                             .flex_none()
                             .child(card)
@@ -2207,7 +2208,6 @@ fn render_model_effort_popover(
         .active_model_option()
         .map(|m| m.id.clone())
         .or_else(|| state.model.clone());
-    let max_w = (view.panel_width_px - 2.0 * composer_gutter_x(view.panel_width_px)).max(200.0);
 
     let list: AnyElement = if state.available_models.is_empty() || models.is_empty() {
         div()
@@ -2275,8 +2275,12 @@ fn render_model_effort_popover(
 
     div()
         .id("agent-model-effort-popover")
+        .debug_selector(|| "agent-model-effort-popover".into())
         .occlude()
-        .w(px(384.0_f32.min(max_w)))
+        .w(px(384.0))
+        // 窄面板夹到输入列可用宽度内（同权限 / 「…」弹层）。以前给了 200px 下限，约 200px 宽的面板里
+        // 右对齐的弹层左侧伸出面板被裁掉（B5 E2E）
+        .max_w_full()
         .p(px(4.0))
         .rounded(px(8.0))
         .bg(tokens.popover_bg)

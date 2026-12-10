@@ -395,6 +395,11 @@ impl ImageLightbox {
         self.fitted
     }
 
+    #[cfg(test)]
+    pub(crate) fn gallery_index(&self) -> Option<usize> {
+        self.gallery.map(|g| g.index)
+    }
+
     fn can_zoom(&self, zoom_in: bool) -> bool {
         let (lo, hi) = self.zoom_bounds();
         if zoom_in {

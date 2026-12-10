@@ -885,6 +885,9 @@ pub enum NoticeKind {
     ContextCleared,
     /// 消息没发出去（连接 / 握手失败）：画在用户气泡下方的投递失败行，带重试 / 编辑 / 忽略。
     SendFailed,
+    /// 要完全访问、CLI 没切进去，退到了别的档（orca `claude-full-access-refusal-notice.ts`）：
+    /// 普通警告行，不带动作。用户之后改选别的档时就地改成一行说明（[`DriverEvent::PermissionFallbackSettled`]）。
+    PermissionFallback,
 }
 
 impl<'de> Deserialize<'de> for NoticeKind {
@@ -904,6 +907,7 @@ impl<'de> Deserialize<'de> for NoticeKind {
             "contextCompacted" => Self::ContextCompacted,
             "contextCleared" => Self::ContextCleared,
             "sendFailed" => Self::SendFailed,
+            "permissionFallback" => Self::PermissionFallback,
             _ => Self::Generic,
         })
     }
@@ -1763,6 +1767,11 @@ pub enum DriverEvent {
     /// （orca 的 Plan 是独立的 interactionMode 维度，权限选择器显示与修改的是底下那一档）。
     /// 不在 Plan 模式时忽略。
     PlanBaseModeChanged(PermissionMode),
+    /// 用户改选了完全访问以外的档：还挂着的「完全访问没切进去」警告（[`NoticeKind::PermissionFallback`]）
+    /// 文案已不成立，就地改成这句说明（降为 Info）。没有挂着的警告时什么都不做。
+    PermissionFallbackSettled {
+        text: String,
+    },
     ModelChanged(String),
     EffortChanged(Option<String>),
     UsageUpdated {

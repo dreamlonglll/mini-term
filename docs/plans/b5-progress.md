@@ -180,3 +180,57 @@ NEW 分隔线
 22. 行内 `文字 ![x](a.png) 文字`：仍是 alt 文字。`![x](\\\\some-host\\share\\a.png)` 不显示成图、不触发网络访问。
 23. 用户消息里的图片缩略图 80px 方形，悬停描边变亮，点开进画廊；输入框里的图片附件、图片胶囊点开同样进查看器。
 24. 回复里 ```mermaid 围栏：流式中显示源码，定稿后变成图；写错的图表显示源码 + 一行原因；点图放大。
+
+## B5 E2E 修复
+
+隐藏桌面 E2E 报出的 15 项。每项都有经真实事件分发（点击 / `simulate_keystrokes` / 页签切换 / 窗口失活）的 gpui 视图用例或
+服务层用例，新用例在改动前都复现得出原症状（临时还原旧代码跑过：失败点与 E2E 描述一致）。视图用例集中在
+`crates/mt-app/src/agent_session/b5_e2e_fix_tests.rs`。
+
+已修
+
+- **P0 点图片即崩**（`chat_images.rs` `open_media_viewer` / `navigate_media_viewer` / `poll_pending_media`）：点击回调里
+  调 `window.use_asset`，它要求处在 prepaint / paint 阶段，debug 断言直接中止进程。改成事件里只用 `cx.fetch_asset`，
+  没解码完就记下待开项，render 里 `use_asset` 轮询，好了再 `defer_in` 回事件上下文打开。回复里的图、输入框附件缩略图、
+  查看器里 ←/→ 翻页三条路都覆盖。
+- **#5 同一行多张图被拉到行高**：图片框 `flex_none`，组容器 `items_start`（宽图 240×60 量出来是 60px 高）。
+- **#1 `/clear` 之前的回复还有 Fork 钮**（`mt-app-core` `fork.rs` `turn_clears_context`）：Claude CLI 2.1.x 执行 `/clear`
+  不发 ContextCleared 通知，分叉下限只认通知就失效了。Claude 回合的用户消息本身是 `/clear` / `/reset` / `/new` 也算清空。
+- **#2 重启后 PageUp 只走约 437px**（`scroller.rs` `awaiting_layout`）：按键当场走了第一步，紧接着那次 render 在排版前又走
+  一步，越过没测过的行按 0 高落点。帧外走过一步后下一次 render 只排版不走。
+- **#3 NEW 分隔线不出现**（`new_rows.rs` 重写 + `mod.rs` `note_reader_pressed`）：
+  - 以前按「离开时最后一行」定锚，回合结束后工作过程折叠，那一行（工具之间的过程话）不再画，锚丢了就整个不画。
+    改成记离开时已读的行 key 集合，回来后第一条不在集合里（或在写的那条变长了）的行前画 NEW。
+  - 窗口失活记下的离开，隐藏桌面上窗口永远报不回激活：在会话里按下（键盘或鼠标）就算回来了，出 NEW、不滚。
+    页签切换那条路不依赖窗口激活。
+- **#4 相对 / `file:` Markdown 链接被剥成纯文本**（`sanitize.rs` `LinkPolicy::Session` / `session_local_link_allowed`）：
+  - 只在会话正文放行本地路径与本机 `file:`，远程文档预览照旧只放网址。
+  - 网络共享（`\\host`、`//host`、`file://host`，含 `%5c` / `%2f` 编码）与其它协议一律不放行。
+  - 点击走原有的会话路径链接逻辑；工作目录外的网络路径点击时也不 stat、直接提示找不到（`message_rows.rs`）。
+- **#6 `a.rs:42:5` 光标停在第 1 列**（`reveal.rs` `LineTarget::with_column`）：列号一路带到编辑器摆光标。
+- **#7 窄面板模型弹层左侧被裁**（`composer.rs`）：去掉 200px 宽度下限，改 `max_w_full` 夹在输入列内；宽面板仍是 384px。
+- **#8 200×220 空态标题压到 `>_`**（`mod.rs` `render_chat_placeholder`）：左右内边距至少让出顶栏两枚按钮的宽度。
+- **#9 切回手动后完全访问警告还挂着、「重试」语义不明**：
+  - 回退警告改成带类别（`NoticeKind::PermissionFallback`）的普通警告行，不带「重试」：重试的是回合，与切档无关。
+  - 之后改选非完全访问的档时（`manager.rs` `set_permission_mode`）同时作废「下次以完全访问启动」的意图，并把还挂着的
+    回退警告就地改成一行说明（`DriverEvent::PermissionFallbackSettled`，新文案 `modeFullAccessWithdrawn`）。
+- **#10 agy 分叉后首条消息一直「排队中」**（`reducer.rs` `Initialized`）：分叉 / 新建后后台握手期间状态是「连接中」，
+  这时发的消息进了队，而队列只在回合结束时冲刷。连上（Initialized 把状态改成空闲）时队列没暂停就冲刷；重启还原的
+  暂停队列不动。服务层冒烟用例（`agent_session_smoke.rs`）用指向不存在路径的 agy，不会拉起真 agy。
+- **#11 没有回复时 `/fork` 不在菜单里、Enter 选中模糊命中的技能**：`/fork` 照列（orca 口径：宿主与 agent 能分叉就列，
+  不看有没有回复），没有可分叉的回复时执行提示「还没有可以分叉的回复」。
+- **#12 `/effort high` 在强度目录为空时报「可选：」加空列表**：一档都没有时提示「当前模型没有可选的推理强度」
+  （新文案 `hostEffortNoLevels`，与输入框没有档位就不出强度控件一致，orca「No effort levels」）。
+- **#13 `tab_order` 撞号（分叉与另一会话同为 17）**（`manager.rs` `next_tab_order`、`store.rs` `renumber_tab_orders`）：
+  - 以前按「本项目已开页签最大号 + 1」现算，有两处会撞号：分叉在后台线程先取号、做完 git / 落库才插进会话表；
+    重启只在内存里重编号，库里还是旧号。
+  - 改成进程内原子单调计数器，并把启动时重编的号回写库里（值没变的行不写）。
+  - 服务层单测覆盖两件事：库里旧号 17/18 重启后不撞号、下次启动顺序不变；8 线程并发取号不重复。
+
+按 orca 口径不改
+
+- **#14 带图片附件时空输入按 ↑ 不取回历史**：orca `use-native-chat-composer-keydown.ts` 明写「attachments make the
+  composer non-empty」，有附件时 ↑ / ↓ 都不翻历史（取回会把附件晾在一边）。现状本来就是这样，E2E 的预期与 orca 不符。
+  顺手补齐 ↓ 同样看附件（以前只有 ↑ 看），并加用例钉住：带附件 ↑ 不取回、附件还在；去掉附件后 ↑ 照常取回。
+
+i18n：`modeFullAccessWithdrawn`、`hostEffortNoLevels`（+2），`EXPECTED_ENTRIES_PER_LANG` 2654 → 2656。

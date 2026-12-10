@@ -311,6 +311,15 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 } else {
                     AgentRunStatus::Idle
                 };
+                // 连接中发的消息进了队（新建 / 分叉会话后台握手期间，状态是「连接中」）：连上了就发，
+                // 不必等一个永远不会来的回合结束（B5 E2E：agy 分叉后的首条消息一直停在「排队中」）。
+                // 重启还原的队列是暂停的，不在这里自动发
+                if state.status == AgentRunStatus::Idle
+                    && !state.queue_paused
+                    && !state.queued_prompts.is_empty()
+                {
+                    effects.flush_queue = true;
+                }
             }
             state.last_error = None;
             effects.structural_changed = true;
@@ -892,6 +901,27 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 effects.structural_changed = true;
                 effects.content_changed = true;
                 effects.persist_delta.thread_meta = true;
+            }
+        }
+        DriverEvent::PermissionFallbackSettled { text } => {
+            // 还是警告的都改（已经说明过的不动）
+            for turn in &mut state.turns {
+                let seq = turn.seq;
+                for (idx, item) in turn.items.iter_mut().enumerate() {
+                    if let TimelineItem::SystemNotice {
+                        notice_kind: NoticeKind::PermissionFallback,
+                        level,
+                        text: notice_text,
+                        ..
+                    } = item
+                        && *level == NoticeLevel::Warning
+                    {
+                        *level = NoticeLevel::Info;
+                        *notice_text = text.clone();
+                        effects.persist_delta.mark_item(seq, idx);
+                        effects.content_changed = true;
+                    }
+                }
             }
         }
         DriverEvent::ModelChanged(model) => {
@@ -1927,6 +1957,89 @@ mod tests {
         reduce_event(&mut st, DriverEvent::PlanBaseModeChanged(PermissionMode::Manual));
         assert_eq!(st.permission_mode, PermissionMode::FullAccess);
         assert_eq!(st.pre_plan_mode, None);
+    }
+
+    /// B5 E2E：连接中（新建 / 分叉会话后台握手）发的消息进了队，连上（`Initialized`）就冲刷；
+    /// 暂停的队列、还有进行中回合时不冲。
+    #[test]
+    fn initialized_flushes_prompts_queued_while_connecting() {
+        let submission = |text: &str| ComposerSubmission {
+            text: text.into(),
+            ..ComposerSubmission::default()
+        };
+        let initialized = || DriverEvent::Initialized {
+            cli_session_id: Some("agy-1".into()),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            models: Vec::new(),
+            efforts: Vec::new(),
+            commands: Vec::new(),
+            skills: Vec::new(),
+        };
+        let mut st = new_state(AgentDriverKind::AgyAcp);
+        reduce_event(&mut st, DriverEvent::Connecting);
+        st.enqueue_prompt(submission("first"));
+        let fx = reduce_event(&mut st, initialized());
+        assert_eq!(st.status, AgentRunStatus::Idle);
+        assert!(fx.flush_queue, "连上就发排队的那条");
+
+        let mut paused = new_state(AgentDriverKind::AgyAcp);
+        reduce_event(&mut paused, DriverEvent::Connecting);
+        paused.enqueue_prompt(submission("restored"));
+        paused.queue_paused = true;
+        assert!(!reduce_event(&mut paused, initialized()).flush_queue, "暂停的队列不自动发");
+
+        let mut empty = new_state(AgentDriverKind::AgyAcp);
+        reduce_event(&mut empty, DriverEvent::Connecting);
+        assert!(!reduce_event(&mut empty, initialized()).flush_queue);
+    }
+
+    /// B5 E2E：要完全访问被拒、出了警告之后改回别的档，警告就地改成说明（降为 Info，不带动作）；
+    /// 没挂着警告时什么都不做，已经说明过的不再改。
+    #[test]
+    fn permission_fallback_warning_is_settled_in_place_when_another_mode_is_chosen() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::PermissionFallbackSettled { text: "nothing".into() },
+        );
+        assert!(!fx.content_changed, "没有警告时不动");
+        reduce_event(
+            &mut st,
+            DriverEvent::StructuredNotice {
+                level: NoticeLevel::Warning,
+                kind: NoticeKind::PermissionFallback,
+                text: "not started with Full access".into(),
+                details: None,
+                action: None,
+            },
+        );
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::PermissionFallbackSettled { text: "back to Ask".into() },
+        );
+        assert!(fx.content_changed);
+        assert_eq!(fx.persist_delta.dirty_items.len(), 1);
+        let notice = st.turns.last().unwrap().items.last().unwrap().clone();
+        assert!(matches!(
+            notice,
+            TimelineItem::SystemNotice {
+                level: NoticeLevel::Info,
+                notice_kind: NoticeKind::PermissionFallback,
+                action: None,
+                ref text,
+                ..
+            } if text == "back to Ask"
+        ));
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::PermissionFallbackSettled { text: "again".into() },
+        );
+        assert!(!fx.content_changed, "已经说明过的不再改");
+        // 存库再读回来分类不丢
+        let json = serde_json::to_string(&NoticeKind::PermissionFallback).unwrap();
+        assert_eq!(serde_json::from_str::<NoticeKind>(&json).unwrap(), NoticeKind::PermissionFallback);
     }
 
     /// 本地库里还有没载入内存的更早历史时，驱动回推的（有损）历史一律不顶替本地回合，

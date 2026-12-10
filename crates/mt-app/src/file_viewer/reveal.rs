@@ -43,6 +43,8 @@ use super::file_kind::should_wrap;
 pub struct LineTarget {
     pub line: u32,
     pub end: Option<u32>,
+    /// 光标落在这一列（1 起算，按字符；越过行尾夹到行尾）。`None` = 行首。选范围时不用。
+    pub column: Option<u32>,
     /// 目标行滚到视口正中(快速打开的跳行);`false` = 顶到视口顶上(终端文件链接、全局搜索)
     pub center: bool,
 }
@@ -53,8 +55,14 @@ impl LineTarget {
         Self {
             line,
             end: None,
+            column: None,
             center: false,
         }
+    }
+
+    /// 光标落到这一列（会话里的 `a.rs:42:5`、`#L42C5`）。
+    pub fn with_column(self, column: Option<u32>) -> Self {
+        Self { column, ..self }
     }
 
     /// 目标行改为滚到视口正中(对标 IDEA 的 Ctrl+G:上下都留着上下文)。
@@ -130,7 +138,7 @@ pub(super) fn center_scroll(
         .max(px(0.))
 }
 
-/// 摆光标 / 选区:单行把光标放到行首,范围选中起点行首到终点行尾。组件顺带把光标
+/// 摆光标 / 选区:单行把光标放到行首(带列号时放到那一列),范围选中起点行首到终点行尾。组件顺带把光标
 /// 滚进视口(排过版时才滚得动,滚多少由 [`scroll_to_target`] 接着改)。
 fn place_cursor(
     state: &mut EditorState,
@@ -148,7 +156,10 @@ fn place_cursor(
             // 与 `set_cursor_position` 一样把焦点交给编辑器
             state.focus(window, cx);
         }
-        None => state.set_cursor_position(Position::new(row, 0), window, cx),
+        None => {
+            let column = target.column.map_or(0, |c| c.saturating_sub(1));
+            state.set_cursor_position(Position::new(row, column), window, cx)
+        }
     }
 }
 

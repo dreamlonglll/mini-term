@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2654;
+pub const ZH_ENTRY_COUNT: usize = 2656;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2654;
+pub const EN_ENTRY_COUNT: usize = 2656;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -121,6 +121,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("hiddenKindBidi", "文字方向控制符"),
     ("hiddenKindTag", "Tag 字符"),
     ("hiddenKindZeroWidth", "零宽字符"),
+    ("hostEffortNoLevels", "当前模型没有可选的推理强度"),
     ("hostEffortNotFound", "没有「{level}」这一档，可选：{options}"),
     ("hostEffortUnsupported", "这个 agent 不支持切换推理强度"),
     ("hostModelAmbiguous", "「{name}」匹配到多个模型：{options}"),
@@ -161,6 +162,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("modeFullAccessDesc", "编辑与命令前从不询问"),
     ("modeFullAccessDescCodex", "从不询问，可编辑任意文件并联网"),
     ("modeFullAccessNotLaunched", "这个 Claude 会话进程启动时没有开完全访问，暂按「{mode}」运行；下次启动会话进程时以完全访问启动"),
+    ("modeFullAccessWithdrawn", "已改用「{mode}」，下次启动会话进程时不再以完全访问启动"),
     ("modeManual", "请求审批"),
     ("modeManualDesc", "设置未允许的编辑与命令，执行前先询问"),
     ("modeManualDescShared", "尚未获准的编辑或命令，执行前先询问"),
@@ -615,6 +617,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("hiddenKindBidi", "bidi controls"),
     ("hiddenKindTag", "tag characters"),
     ("hiddenKindZeroWidth", "zero-width"),
+    ("hostEffortNoLevels", "The current model has no effort levels"),
     ("hostEffortNotFound", "No effort level \"{level}\". Options: {options}"),
     ("hostEffortUnsupported", "This agent can't change reasoning effort"),
     ("hostModelAmbiguous", "\"{name}\" matches several models: {options}"),
@@ -655,6 +658,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("modeFullAccessDesc", "Never asks before edits or commands"),
     ("modeFullAccessDescCodex", "Never asks; can edit any file and use the network"),
     ("modeFullAccessNotLaunched", "This Claude session was not started with Full access, so Claude uses {mode} for now. Full access applies the next time the session process starts."),
+    ("modeFullAccessWithdrawn", "Switched to {mode}. The session process will no longer start with Full access."),
     ("modeManual", "Ask for approval"),
     ("modeManualDesc", "Asks before edits and commands your settings don't allow"),
     ("modeManualDescShared", "Asks before edits or commands it isn't already allowed to make"),
