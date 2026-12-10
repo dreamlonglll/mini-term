@@ -51,7 +51,8 @@ use mt_app_core::agent_session::{
     replace_text_range, reply_excerpt, resolve_composer_enter_action, resolve_skill_source_kind,
     search_skill_items, serialize_composer_submission,
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
-    ComposerNoticeKind, ComposerNotices, HostSlashCommand, ModelArgMatch, parse_host_slash_command,
+    ComposerNoticeKind, ComposerNotices, ForkCommandTarget, HostSlashCommand, ModelArgMatch,
+    fork_command_target, parse_host_slash_command,
     rank_slash_menu_items, resolve_effort_argument, resolve_model_argument, strip_hidden_characters,
     HiddenCharKind, IntakeCandidate, MAX_ATTACHMENTS_PER_INTAKE, plan_attachment_intake,
     quote_block_for_composer,
@@ -347,6 +348,10 @@ pub struct AgentSessionView {
     verified_file_paths: HashMap<String, String>,
     checked_file_paths: HashSet<String>,
     rewind_dialog: Option<RewindHereDialog>,
+    /// 正在「Fork from this response」的回合（后台复制会话期间 Fork 钮转圈，别的 Fork 钮不可点）。
+    fork_pending: Option<u64>,
+    /// 分叉会话的源会话还在不在库里（`None` = 还没查）：不在时分隔线只写「Forked from another chat」。
+    fork_source_missing: Option<bool>,
     find_bar_open: bool,
     find_input: Entity<InputState>,
     find_matches: Vec<usize>,
@@ -434,6 +439,7 @@ impl AgentSessionView {
                         history_loader: st.has_older_turns.then_some((false, None)),
                         new_divider_after_key: None,
                         verified_file_paths: &empty_verified,
+                        fork_source: None,
                     },
                 )
             })
@@ -627,6 +633,8 @@ impl AgentSessionView {
             verified_file_paths: HashMap::new(),
             checked_file_paths: HashSet::new(),
             rewind_dialog: None,
+            fork_pending: None,
+            fork_source_missing: None,
             find_bar_open: false,
             find_input,
             find_matches: Vec::new(),
@@ -649,6 +657,18 @@ impl AgentSessionView {
         let history_loader = state
             .has_older_turns
             .then(|| (self.older_spinner_visible, self.older_load_error.clone()));
+        // 源会话开着就用它此刻的名字（改过名也跟上）
+        let live_source_title = state.forked_from.as_ref().and_then(|origin| {
+            self.manager
+                .snapshot(&AgentSessionId(origin.source_id.clone()))
+                .map(|s| s.title)
+        });
+        let fork_source = state.forked_from.as_ref().map(|origin| {
+            (
+                live_source_title.as_deref().unwrap_or(&origin.source_title),
+                self.fork_source_missing == Some(true),
+            )
+        });
         project_rows_with_options(
             state,
             &self.expanded_turns,
@@ -657,8 +677,122 @@ impl AgentSessionView {
                 history_loader,
                 new_divider_after_key: self.new_divider_after_key.as_deref(),
                 verified_file_paths: &self.verified_file_paths,
+                fork_source,
             },
         )
+    }
+
+    /// 正在分叉的回合（右键菜单据此置灰「Fork from this response」）。
+    pub(super) fn fork_pending(&self) -> Option<u64> {
+        self.fork_pending
+    }
+
+    /// 「Fork from this response」（orca `useNativeChatFork.request` + `launchNativeChatFork`）：后台把
+    /// 本会话复制到 `turn_seq`（含）成新会话，开在本页签右侧并激活；失败只提示，本会话不变。
+    pub(super) fn fork_from_turn(&mut self, turn_seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fork_pending.is_some() {
+            return;
+        }
+        let Some(state) = self.snapshot(cx) else {
+            return;
+        };
+        self.fork_pending = Some(turn_seq);
+        cx.notify();
+        let agent = state.driver.label();
+        let mgr = Arc::clone(&self.manager);
+        let sid = self.id.clone();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { mgr.fork_session(&sid, turn_seq) });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.fork_pending = None;
+                match outcome {
+                    Ok(forked) => {
+                        let anchor = Some(this.id.tracker_id());
+                        this.store.update(cx, |store, cx| {
+                            store.open_agent_pane(
+                                &forked.project_id,
+                                forked.id.clone(),
+                                anchor,
+                                window,
+                                cx,
+                            );
+                        });
+                        crate::workbench_area::activate_terminal_page(window, cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %format!("{err:#}"), "分叉会话失败");
+                        this.toast(
+                            ToastKind::Error,
+                            tr!("agentSession", "forkFailed", agent = agent),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `/fork`（orca `nativeChatForkCommand`）：从最新一个可分叉的已结束回合分叉；分叉中、正在回复且
+    /// 之前没有可分叉的回合、或还没有回复时，在提示条里说明。
+    fn run_fork_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.fork_pending.is_some() {
+            return Err(t("agentSession", "forkPending").to_string());
+        }
+        let Some(state) = self.snapshot(cx) else {
+            return Ok(());
+        };
+        let working = matches!(
+            state.status,
+            AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+        );
+        match fork_command_target(&state, working) {
+            ForkCommandTarget::Through(seq) => {
+                self.fork_from_turn(seq, window, cx);
+                Ok(())
+            }
+            ForkCommandTarget::Busy => Err(tr!(
+                "agentSession",
+                "forkCommandWorking",
+                agent = state.driver.label()
+            )),
+            ForkCommandTarget::Nothing => Err(t("agentSession", "forkCommandNothing").to_string()),
+        }
+    }
+
+    /// 点「Forked from」分隔线：源会话开着就跳过去，关掉了就从库里重新打开；库里也没有了就把分隔线
+    /// 改成「Forked from another chat」并提示。
+    pub(super) fn open_fork_source(
+        &mut self,
+        source_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = AgentSessionId(source_id.to_string());
+        match self.manager.reopen_session(&sid) {
+            Ok(Some(src)) => {
+                self.store.update(cx, |store, cx| {
+                    store.open_agent_pane(&src.project_id, src.id.clone(), None, window, cx);
+                });
+                crate::workbench_area::activate_terminal_page(window, cx);
+            }
+            Ok(None) => {
+                self.fork_source_missing = Some(true);
+                self.refresh_rows_now(cx);
+                self.toast(
+                    ToastKind::Info,
+                    t("agentSession", "forkSourceGone").to_string(),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.toast(ToastKind::Error, format!("{err:#}"), cx);
+            }
+        }
     }
 
     /// 收到无载荷 `StoreEvent` 时的零拷贝版本比对 + 隐藏视图标脏短路（P0-1），
@@ -791,6 +925,15 @@ impl AgentSessionView {
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Some(st) = state.as_ref() {
             self.schedule_file_path_verification(st, cx);
+            if self.fork_source_missing.is_none()
+                && let Some(origin) = st.forked_from.as_ref()
+            {
+                self.fork_source_missing = Some(
+                    !self
+                        .manager
+                        .session_exists(&AgentSessionId(origin.source_id.clone())),
+                );
+            }
         }
         let next = state
             .as_ref()
@@ -3272,6 +3415,7 @@ impl AgentSessionView {
                 BuiltinSlashCommand::Effort => state.capabilities.can_switch_effort,
                 BuiltinSlashCommand::Plan => state.capabilities.can_switch_mode && !in_plan,
                 BuiltinSlashCommand::Default => in_plan,
+                BuiltinSlashCommand::Fork => !state.turns.is_empty(),
             })
             .collect()
     }
@@ -3390,6 +3534,7 @@ impl AgentSessionView {
                         BuiltinSlashCommand::Effort => HostSlashCommand::Effort(None),
                         BuiltinSlashCommand::Plan => HostSlashCommand::Plan,
                         BuiltinSlashCommand::Default => HostSlashCommand::Default,
+                        BuiltinSlashCommand::Fork => HostSlashCommand::Fork,
                     };
                     self.run_host_command(cmd, window, cx);
                     self.schedule_draft_save(cx);
@@ -3508,6 +3653,13 @@ impl AgentSessionView {
                 self.focus_composer(window, cx);
                 true
             }
+            HostSlashCommand::Fork => match self.run_fork_command(window, cx) {
+                Ok(()) => true,
+                Err(msg) => {
+                    self.push_composer_notice(ComposerNoticeKind::CommandError, msg, cx);
+                    false
+                }
+            },
         }
     }
 
@@ -5310,6 +5462,7 @@ impl Render for AgentSessionView {
         let text_style = session_markdown_style(tokens, typo, false, cx);
         let message_styles = message_rows::MessageStyles::new(tokens, typo);
         let landing_key = self.landing_row_key.clone();
+        let fork_pending = self.fork_pending;
         let chat_busy = matches!(
             state.status,
             AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
@@ -5394,6 +5547,7 @@ impl Render for AgentSessionView {
                     md: &message_styles,
                     landing_key: landing_key.as_deref(),
                     chat_busy,
+                    fork_pending,
                 };
                 div()
                     .w_full()
@@ -5832,6 +5986,7 @@ fn host_command_description(command: BuiltinSlashCommand) -> &'static str {
         BuiltinSlashCommand::Effort => t("agentSession", "slashEffortDesc"),
         BuiltinSlashCommand::Plan => t("agentSession", "slashPlanDesc"),
         BuiltinSlashCommand::Default => t("agentSession", "slashDefaultDesc"),
+        BuiltinSlashCommand::Fork => t("agentSession", "slashForkDesc"),
     }
 }
 

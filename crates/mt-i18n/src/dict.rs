@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2591;
+pub const ZH_ENTRY_COUNT: usize = 2602;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2591;
+pub const EN_ENTRY_COUNT: usize = 2602;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -106,6 +106,16 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("findPrevTip", "上一个匹配"),
     ("fontSizePx", "{size} px"),
     ("fontSizeReset", "重置"),
+    ("forkAction", "从这条回复分叉"),
+    ("forkCommandNothing", "还没有可以分叉的回复。"),
+    ("forkCommandWorking", "{agent} 正在回复，暂时不能分叉。等它结束后再运行 /fork。"),
+    ("forkFailed", "{agent} 没能分叉这个会话。原会话没有变化，请再试一次。"),
+    ("forkMarkedName", "分叉 · {name}"),
+    ("forkPending", "正在分叉这个会话…"),
+    ("forkSourceGone", "源会话已经不在了。"),
+    ("forkTooltip", "从这条回复分叉。新会话包含这条回复，直到它所在回合结束。"),
+    ("forkedFrom", "分叉自"),
+    ("forkedFromUnknown", "分叉自另一个会话"),
     ("hiddenCharsRemoved", "去掉了 {count} 个隐藏字符（{kinds}）。隐藏字符可能夹带你看不见的指令。"),
     ("hiddenKindBidi", "文字方向控制符"),
     ("hiddenKindTag", "Tag 字符"),
@@ -351,6 +361,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("slashCommands", "斜杠命令"),
     ("slashDefaultDesc", "退出计划模式"),
     ("slashEffortDesc", "切换推理强度"),
+    ("slashForkDesc", "从最新一条回复分叉出新会话"),
     ("slashModelDesc", "切换当前会话使用的模型"),
     ("slashPlanDesc", "进入计划模式"),
     ("statusConnecting", "连接中…"),
@@ -541,6 +552,16 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("findPrevTip", "Previous match"),
     ("fontSizePx", "{size} px"),
     ("fontSizeReset", "Reset"),
+    ("forkAction", "Fork from this response"),
+    ("forkCommandNothing", "There’s no response to fork yet."),
+    ("forkCommandWorking", "Can’t fork while {agent} is replying. Run /fork again when it finishes."),
+    ("forkFailed", "{agent} couldn't fork this chat. Your chat is unchanged. Try again."),
+    ("forkMarkedName", "Fork · {name}"),
+    ("forkPending", "Forking this chat…"),
+    ("forkSourceGone", "The original chat is no longer available."),
+    ("forkTooltip", "Fork from this response. The new chat includes this whole response, up to the end of its turn."),
+    ("forkedFrom", "Forked from"),
+    ("forkedFromUnknown", "Forked from another chat"),
     ("hiddenCharsRemoved", "{count} hidden characters removed ({kinds}). Hidden characters can carry instructions you can't see."),
     ("hiddenKindBidi", "bidi controls"),
     ("hiddenKindTag", "tag characters"),
@@ -786,6 +807,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("slashCommands", "Slash commands"),
     ("slashDefaultDesc", "Leave plan mode"),
     ("slashEffortDesc", "Change reasoning effort"),
+    ("slashForkDesc", "Fork this chat from the latest response"),
     ("slashModelDesc", "Switch response model for this session"),
     ("slashPlanDesc", "Switch to plan mode"),
     ("statusConnecting", "Connecting…"),

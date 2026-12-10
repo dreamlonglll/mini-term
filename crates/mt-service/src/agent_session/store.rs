@@ -19,14 +19,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
-    PendingRewind, PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, ToolStatus,
+    ForkOrigin, PendingRewind, PermissionMode, PersistDelta, ThreadUsageSummary, TimelineItem, ToolStatus,
     TurnDiffRef, TurnStatus, apply_thread_extras, encode_thread_extras, estimate_turn_visual_rows,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DB_FILE_NAME: &str = "agent_sessions.db";
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
 const SCHEMA: &str = "
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS agent_threads (
     usage_json       TEXT,
     pending_rewind   TEXT,
     extras_json      TEXT,
+    fork_json        TEXT,
     created_at_ms    INTEGER NOT NULL,
     updated_at_ms    INTEGER NOT NULL
 );
@@ -163,6 +164,8 @@ pub struct ThreadMetaRow {
     pub pending_rewind: Option<PendingRewind>,
     /// 附加状态（模型目录、Plan 前模式、排队消息，见 `mt_app_core::agent_session::thread_extras`）。
     pub extras_json: Option<String>,
+    /// 分叉来源（`ForkOrigin` 的 JSON，schema v7）。旧版本不认识这一列，读写都不碰它。
+    pub fork_json: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -186,6 +189,10 @@ impl ThreadMetaRow {
             usage: state.usage.clone(),
             pending_rewind: state.pending_rewind.clone(),
             extras_json: encode_thread_extras(state),
+            fork_json: state
+                .forked_from
+                .as_ref()
+                .and_then(|f| serde_json::to_string(f).ok()),
             created_at_ms: state.created_at_ms,
             updated_at_ms: state.updated_at_ms,
         }
@@ -563,7 +570,7 @@ impl AgentSessionDb {
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
                     title, custom_title, model, reasoning_effort, permission_mode, usage_json,
-                    created_at_ms, updated_at_ms, pending_rewind, extras_json
+                    created_at_ms, updated_at_ms, pending_rewind, extras_json, fork_json
              FROM agent_threads
              WHERE is_open_tab = 1
              ORDER BY project_id ASC, tab_order ASC, created_at_ms ASC",
@@ -596,6 +603,81 @@ impl AgentSessionDb {
         load_turns_page_conn(&conn, thread_id, before_seq, row_budget)
     }
 
+    /// 库里有没有这个会话（含已关掉的页签）：「Forked from」分隔线判断源会话还能不能打开。
+    pub fn thread_exists(&self, id: &AgentSessionId) -> Result<bool> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM agent_threads WHERE id = ?1",
+                params![id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// 按 id 读出一个会话（不论页签开没开），回合按首屏视觉行预算分页：重新打开已关掉的源会话用。
+    pub fn load_thread_paged(
+        &self,
+        id: &AgentSessionId,
+        initial_row_budget: usize,
+    ) -> Result<Option<AgentThreadState>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
+                    title, custom_title, model, reasoning_effort, permission_mode, usage_json,
+                    created_at_ms, updated_at_ms, pending_rewind, extras_json, fork_json
+             FROM agent_threads
+             WHERE id = ?1",
+        )?;
+        let Some(mut state) = stmt
+            .query_row(params![id.as_str()], map_thread_row)
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let page = load_turns_page_conn(&conn, &state.id, None, initial_row_budget)?;
+        state.turns = page.turns;
+        state.has_older_turns = page.has_more;
+        Ok(Some(state))
+    }
+
+    /// 分叉：把源会话里 `seq < before_seq` 的回合与条目整段复制到分叉会话名下（内存里只载入了
+    /// 尾部那一段，更早的历史只在库里）。checkpoint 引用名里的源会话 id 换成分叉会话的。
+    /// 分叉会话的线程行必须已经落盘（外键）。返回复制的回合数。
+    pub fn copy_turns_before(
+        &self,
+        source: &AgentSessionId,
+        fork: &AgentSessionId,
+        before_seq: u64,
+    ) -> Result<usize> {
+        let before = i64::try_from(before_seq).unwrap_or(i64::MAX);
+        let src = source.as_str();
+        let dst = fork.as_str();
+        let needle = format!("/{src}/");
+        let replacement = format!("/{dst}/");
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let turns = tx.execute(
+            "INSERT OR IGNORE INTO agent_turns (
+                thread_id, seq, turn_id, status, started_at_ms, completed_at_ms, items_json,
+                turn_diff_json, cost_usd, cli_anchor
+             )
+             SELECT ?2, seq, turn_id, status, started_at_ms, completed_at_ms, items_json,
+                    replace(turn_diff_json, ?4, ?5), cost_usd, cli_anchor
+             FROM agent_turns WHERE thread_id = ?1 AND seq < ?3",
+            params![src, dst, before, needle, replacement],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO agent_items (thread_id, turn_seq, item_idx, item_id, item_json)
+             SELECT ?2, turn_seq, item_idx, item_id, item_json
+             FROM agent_items WHERE thread_id = ?1 AND turn_seq < ?3",
+            params![src, dst, before],
+        )?;
+        tx.commit()?;
+        Ok(turns)
+    }
+
     /// 列出数据库中所有现存会话 ID（供孤儿清理参考）。
     pub fn list_all_thread_ids(&self) -> Result<HashSet<String>> {
         let conn = self.conn.lock();
@@ -619,7 +701,7 @@ impl AgentSessionDb {
         let mut stmt = conn.prepare(
             "SELECT id, project_id, driver, cwd, worktree_branch, cli_session_id,
                     title, custom_title, model, reasoning_effort, permission_mode, usage_json,
-                    created_at_ms, updated_at_ms, pending_rewind, extras_json
+                    created_at_ms, updated_at_ms, pending_rewind, extras_json, fork_json
              FROM agent_threads
              WHERE driver = ?1 AND cli_session_id = ?2
              ORDER BY updated_at_ms DESC
@@ -898,8 +980,8 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
         "INSERT INTO agent_threads (
             id, project_id, driver, cwd, worktree_branch, cli_session_id,
             title, custom_title, model, reasoning_effort, permission_mode, is_open_tab, tab_order,
-            usage_json, created_at_ms, updated_at_ms, pending_rewind, extras_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            usage_json, created_at_ms, updated_at_ms, pending_rewind, extras_json, fork_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(id) DO UPDATE SET
             cwd = excluded.cwd,
             worktree_branch = excluded.worktree_branch,
@@ -914,7 +996,8 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
             usage_json = excluded.usage_json,
             updated_at_ms = excluded.updated_at_ms,
             pending_rewind = excluded.pending_rewind,
-            extras_json = excluded.extras_json",
+            extras_json = excluded.extras_json,
+            fork_json = excluded.fork_json",
         params![
             meta.id.as_str(),
             meta.project_id,
@@ -934,6 +1017,7 @@ fn upsert_thread_meta_tx(tx: &rusqlite::Transaction<'_>, meta: &ThreadMetaRow) -
             meta.updated_at_ms,
             pending_rewind_json,
             meta.extras_json,
+            meta.fork_json,
         ],
     )?;
     Ok(())
@@ -1054,6 +1138,8 @@ fn init_connection(conn: &Connection) -> Result<()> {
     ensure_column(conn, "agent_threads", "pending_rewind", "TEXT")?;
     // v6（B4）：模型目录 / Plan 前模式 / 排队消息的附加状态
     ensure_column(conn, "agent_threads", "extras_json", "TEXT")?;
+    // v7（B5）：「Fork from this response」分叉来源
+    ensure_column(conn, "agent_threads", "fork_json", "TEXT")?;
     migrate_legacy_turn_items(conn)?;
     // 只往上抬版本号：更新的版本写过的库被旧版本打开时不把版本号改回去
     conn.execute(
@@ -1131,6 +1217,10 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         .as_deref()
         .and_then(|s| serde_json::from_str::<PendingRewind>(s).ok());
     let extras_raw: Option<String> = row.get(15)?;
+    let forked_from = row
+        .get::<_, Option<String>>(16)?
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<ForkOrigin>(s).ok());
 
     let usage = usage_json
         .as_deref()
@@ -1171,6 +1261,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         usage,
         last_error: None,
         pending_rewind,
+        forked_from,
         created_at_ms,
         updated_at_ms,
     };
@@ -1471,6 +1562,81 @@ mod tests {
             PermissionMode::Manual,
             "更新版本写下的未知档按最保守的请求审批读"
         );
+    }
+
+    /// B5：分叉来源随库往返（`fork_json`，schema v7）；库里更早的回合按段复制到分叉会话名下，
+    /// checkpoint 引用名里的会话 id 一并换掉；按 id 读回已关掉的会话。
+    #[test]
+    fn fork_origin_roundtrip_and_copy_older_turns() {
+        use mt_app_core::agent_session::{AgentTurn, ForkOrigin};
+        let db = AgentSessionDb::open_in_memory().unwrap();
+        let mut src = AgentThreadState::new(
+            AgentSessionId("src".into()),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/workspace/demo"),
+            None,
+            1000,
+        );
+        src.turns = (1..=3)
+            .map(|seq| AgentTurn {
+                id: format!("t{seq}"),
+                seq,
+                status: TurnStatus::Completed,
+                turn_diff: Some(TurnDiffRef::GitCheckpoint {
+                    before_ref: format!("refs/miniterm/checkpoints/ns/src/turn-{seq}-before"),
+                    after_ref: None,
+                    before_tree: "a".into(),
+                    after_tree: None,
+                    skipped_large_files: Vec::new(),
+                }),
+                items: vec![TimelineItem::UserMessage {
+                    id: format!("u{seq}"),
+                    text: format!("q{seq}"),
+                    attachments: Vec::new(),
+                    reply_to: None,
+                }],
+                ..AgentTurn::default()
+            })
+            .collect();
+        db.save_thread(&src, false, 0).unwrap();
+
+        let mut fork = AgentThreadState::new(
+            AgentSessionId("fork".into()),
+            "proj-1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from("/workspace/demo"),
+            None,
+            2000,
+        );
+        fork.forked_from = Some(ForkOrigin {
+            source_id: "src".into(),
+            source_title: "源会话".into(),
+            through_seq: 2,
+            portable: true,
+            owes_history: true,
+            ..ForkOrigin::default()
+        });
+        fork.turns = vec![src.turns[1].clone()];
+        fork.has_older_turns = true;
+        db.save_thread(&fork, true, 1).unwrap();
+        assert_eq!(db.copy_turns_before(&src.id, &fork.id, 2).unwrap(), 1);
+
+        let loaded = db.load_all_open_tabs().unwrap().remove(0);
+        assert_eq!(loaded.forked_from, fork.forked_from);
+        let seqs: Vec<u64> = loaded.turns.iter().map(|t| t.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        match &loaded.turns[0].turn_diff {
+            Some(TurnDiffRef::GitCheckpoint { before_ref, .. }) => {
+                assert_eq!(before_ref, "refs/miniterm/checkpoints/ns/fork/turn-1-before");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(db.thread_exists(&src.id).unwrap());
+        assert!(!db.thread_exists(&AgentSessionId("nope".into())).unwrap());
+        let reopened = db.load_thread_paged(&src.id, 300).unwrap().unwrap();
+        assert_eq!(reopened.turns.len(), 3);
+        assert_eq!(reopened.forked_from, None);
     }
 
     fn tool_call(id: &str, status: ToolStatus) -> TimelineItem {

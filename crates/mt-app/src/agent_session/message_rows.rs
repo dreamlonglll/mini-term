@@ -41,7 +41,7 @@ use crate::ui;
 use super::AgentSessionView;
 use super::code_block::session_code_block_actions;
 use super::icons::{
-    ICON_BRAIN, ICON_CHECK, ICON_CIRCLE_ALERT, ICON_COPY, ICON_DIFF, ICON_FILE,
+    ICON_BRAIN, ICON_CHECK, ICON_CIRCLE_ALERT, ICON_COPY, ICON_DIFF, ICON_FILE, ICON_GIT_FORK,
     ICON_FILE_TEXT, ICON_IMAGE, ICON_INFO, ICON_LOADER, ICON_MINIMIZE, ICON_PENCIL, ICON_PLAY,
     ICON_REPLY, ICON_REWIND, ICON_ROTATE_CCW, ICON_SCROLL_TOP, ICON_TRIANGLE_ALERT, icon,
 };
@@ -340,6 +340,7 @@ pub(super) fn render_assistant_message(
     content: &SharedString,
     raw_markdown: &str,
     actions: Option<&AssistantActions>,
+    fork_seq: Option<u64>,
     compact_top: bool,
     ix: usize,
     search_match: Option<bool>,
@@ -375,11 +376,22 @@ pub(super) fn render_assistant_message(
         message_id: Some(message_id.to_string()),
         rewind: None,
         chat_busy: env.chat_busy,
+        fork_seq,
     };
     let view_menu = view.clone();
     let cwd_menu = env.cwd.to_path_buf();
     let controls = actions.map(|actions| {
-        render_agent_controls(key, message_id, raw_markdown, actions, &group, ix, env, view)
+        render_agent_controls(
+            key,
+            message_id,
+            raw_markdown,
+            actions,
+            fork_seq,
+            &group,
+            ix,
+            env,
+            view,
+        )
     });
     // 旧回复的操作行悬停才出、在正文下方的空隙里；最新回复的操作行在流里，环本来就圈着它
     let ring = landing_ring(
@@ -423,7 +435,7 @@ pub(super) fn render_assistant_message(
     .into_any_element()
 }
 
-/// 每回合一个的操作行（orca `NativeChatAgentControls`）：复制 · 回复 · 滚到顶部 · 时间戳。
+/// 每回合一个的操作行（orca `NativeChatAgentControls`）：复制 · 回复 · Fork · 滚到顶部 · 时间戳。
 /// 最新回复常显（20px、左移 5px、间距 4px）；旧回复的绝对定位在正文下方 16px、悬停才显。
 #[allow(clippy::too_many_arguments)]
 fn render_agent_controls(
@@ -431,6 +443,7 @@ fn render_agent_controls(
     message_id: &str,
     raw_markdown: &str,
     actions: &AssistantActions,
+    fork_seq: Option<u64>,
     group: &SharedString,
     ix: usize,
     env: &RowEnv<'_>,
@@ -489,6 +502,9 @@ fn render_agent_controls(
                 });
             })
         })
+        .children(fork_seq.map(|seq| {
+            render_fork_action(format!("asst-fork-{message_id}-{ix}"), seq, env, view.clone())
+        }))
         .child({
             let view = view.clone();
             control_btn(
@@ -533,6 +549,126 @@ fn render_agent_controls(
             .child(buttons)
             .into_any_element()
     }
+}
+
+/// 操作行里的 Fork 钮（orca `NativeChatForkAction`）：24px GitFork；这一条正在分叉时换成转圈，
+/// 别的回合正在分叉时置灰（tooltip「Forking this chat…」）。
+fn render_fork_action(
+    id: String,
+    turn_seq: u64,
+    env: &RowEnv<'_>,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let tokens = env.tokens;
+    let pending = env.fork_pending;
+    let tip = if pending.is_some() {
+        t("agentSession", "forkPending")
+    } else {
+        t("agentSession", "forkTooltip")
+    };
+    if pending == Some(turn_seq) {
+        return div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .size(px(CONTROL_BUTTON_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tip(tip)
+            .child(
+                icon(ICON_LOADER, CONTROL_ICON_PX, tokens.text_subtle).with_animation(
+                    "agent-fork-spin",
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |el, delta| el.rotation(delta),
+                ),
+            )
+            .into_any_element();
+    }
+    let btn = control_btn(id, ICON_GIT_FORK, tip, tokens.text_subtle, tokens);
+    if pending.is_some() {
+        return btn.opacity(0.5).cursor_default().into_any_element();
+    }
+    btn.on_click(move |_, window, cx| {
+        view.update(cx, |this, cx| this.fork_from_turn(turn_seq, window, cx));
+    })
+    .into_any_element()
+}
+
+/// 分叉会话继承历史之后的分隔线（orca `NativeChatForkedFromRow`）：两侧细线，中间是胶囊
+/// 「⑂ Forked from **源会话名** ›」，点了打开源会话；源会话已不在时只写「Forked from another chat」。
+pub(super) fn render_forked_from_row(
+    source_id: &str,
+    source_title: &str,
+    source_forked: bool,
+    source_missing: bool,
+    env: &RowEnv<'_>,
+    view: Entity<AgentSessionView>,
+) -> AnyElement {
+    let tokens = env.tokens;
+    let typo = env.typo;
+    let rule = || div().flex_1().min_w(px(24.0)).h(px(1.0)).bg(tokens.border_soft);
+    let middle = if source_missing {
+        div()
+            .text_size(typo.xs_size())
+            .text_color(tokens.text_subtle)
+            .child(t("agentSession", "forkedFromUnknown"))
+            .into_any_element()
+    } else {
+        let name = if source_forked {
+            tr!("agentSession", "forkMarkedName", name = source_title)
+        } else {
+            source_title.to_string()
+        };
+        let sid = source_id.to_string();
+        div()
+            .id("agent-forked-from")
+            .min_w_0()
+            .max_w(relative(0.8))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded_full()
+            .border_1()
+            .border_color(tokens.border_soft)
+            .bg(tokens.chip_bg)
+            .hover(move |s| s.bg(tokens.chip_hover_bg))
+            .cursor_pointer()
+            .text_size(typo.xs_size())
+            .text_color(tokens.text_subtle)
+            .child(icon(ICON_GIT_FORK, 14.0, tokens.text_subtle))
+            .child(div().flex_none().child(t("agentSession", "forkedFrom")))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_body)
+                    .child(name),
+            )
+            .child(div().flex_none().child("›"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                gpui_component::GlobalState::suppress_text_selection(cx)
+            })
+            .on_click(move |_, window, cx| {
+                view.update(cx, |this, cx| this.open_fork_source(&sid, window, cx));
+            })
+            .into_any_element()
+    };
+    super::timeline::centered(
+        typo,
+        div()
+            .w_full()
+            .py(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(rule())
+            .child(middle)
+            .child(rule()),
+    )
+    .into_any_element()
 }
 
 // ─────────────────────────────── 用户气泡 ───────────────────────────────
@@ -763,6 +899,7 @@ pub(super) fn render_user_bubble(
         message_id: Some(message_id.to_string()),
         rewind: (send_failed.is_none()).then_some((turn_seq, can_rewind)),
         chat_busy: env.chat_busy,
+        fork_seq: None,
     };
     let view_menu = view.clone();
     let cwd_menu = env.cwd.to_path_buf();

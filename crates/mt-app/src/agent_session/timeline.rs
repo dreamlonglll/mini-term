@@ -32,10 +32,10 @@ use mt_app_core::agent_session::{
     ToolCategory, ToolLineInput, ToolLineLabel, ToolStatus, TurnDiffAggregate, TurnDiffRef,
     TurnStatus, WebSearchResult, aggregate_turn_diffs, clipboard_line_endings,
     collect_subagent_summaries, completed_plan_steps, diff_plan_steps, escape_single_tildes,
-    extract_candidate_file_paths, format_run_duration_secs, format_tool_duration,
+    extract_candidate_file_paths, fork_context_floor, format_run_duration_secs, format_tool_duration,
     format_turn_elapsed, is_ask_tool_name, linkify_verified_file_paths, parse_compaction_sizes,
     retry_status_parts, run_category, run_shared_category, split_turn_work_and_answer,
-    subagent_group_header, tool_line_label, tool_run_headline,
+    subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
 };
 use mt_app_core::agent_session::chat_layout::TRANSCRIPT_COLUMN_PAD_PX;
 
@@ -49,11 +49,13 @@ use super::code_block::{CODE_HEADER_HEIGHT, SessionCodeFeedback};
 use super::message_rows::{
     CompactionState, MessageStyles, compaction_sizes_text, render_activity_line,
     render_assistant_message, render_compaction_row, render_divider_row, render_info_event_notice,
-    render_notice_row, render_reasoning_entry, render_turn_status_bar, render_user_bubble,
+    render_forked_from_row, render_notice_row, render_reasoning_entry, render_turn_status_bar,
+    render_user_bubble,
 };
 use super::diff_view::{render_edit_diff_row, render_turn_diff_summary_card};
 use super::icons::{
-    ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_LIST_CHECKS,
+    ICON_BOT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY, ICON_FILE, ICON_GIT_FORK,
+    ICON_LIST_CHECKS,
     ICON_LOADER, ICON_PLUG, ICON_QUOTE, ICON_REPLY, ICON_REWIND, ICON_TASK_ACTIVE, ICON_TASK_DONE,
     ICON_TASK_FAILED, ICON_TASK_PENDING, ICON_TASK_SKIPPED, icon, run_category_icon,
     tool_category_icon,
@@ -78,6 +80,16 @@ pub(super) enum TimelineRow {
     /// 离开期间到达的新消息之前插入的「NEW」细分隔线（§5.1：一输入即消失）。
     NewDivider {
         key: String,
+    },
+    /// 分叉会话继承的历史之后那条「Forked from」分隔线（orca `NativeChatForkedFromRow`，R3#34）。
+    ForkedFrom {
+        key: String,
+        source_id: String,
+        source_title: String,
+        /// 源会话自己也是 fork（名字带「Fork ·」）。
+        source_forked: bool,
+        /// 源会话已不在库里：只写「Forked from another chat」，不可点。
+        source_missing: bool,
     },
     UserBubble {
         key: String,
@@ -168,6 +180,8 @@ pub(super) enum TimelineRow {
         finished: bool,
         /// 回合的操作行挂在这一条下面（每回合只有最后一段正文有，进行中的回合没有）。
         actions: Option<AssistantActions>,
+        /// 这条回复所在回合可以「Fork from this response」（操作行的 Fork 钮 / 右键菜单），值是回合 seq。
+        fork_seq: Option<u64>,
         compact_top: bool,
     },
     /// 上下文压缩分隔行（orca `NativeChatCompactionRow`）：压缩完成 / 压缩失败。
@@ -222,6 +236,7 @@ impl KeyedRow for TimelineRow {
         match self {
             Self::HistoryLoader { key, .. }
             | Self::NewDivider { key }
+            | Self::ForkedFrom { key, .. }
             | Self::UserBubble { key, .. }
             | Self::TurnStatusBar { key, .. }
             | Self::WorkLog { key, .. }
@@ -342,6 +357,8 @@ pub(super) struct ProjectOptions<'a> {
     pub new_divider_after_key: Option<&'a str>,
     /// 已在后台批量验证存在的文件路径映射：`候选规范路径 -> 绝对路径`。
     pub verified_file_paths: &'a HashMap<String, String>,
+    /// 分叉会话的源会话此刻的情况：`(当前名字，开着时取实时标题；库里已没有它)`。
+    pub fork_source: Option<(&'a str, bool)>,
 }
 
 /// 兼容无附加选项的投影薄包装（用于单测及初始投影）。
@@ -359,6 +376,7 @@ pub(super) fn project_rows(
             history_loader: state.has_older_turns.then_some((false, None)),
             new_divider_after_key: None,
             verified_file_paths: &empty_verified,
+            fork_source: None,
         },
     )
 }
@@ -379,6 +397,28 @@ pub(super) fn project_rows_with_options(
         });
     }
     let total_turns = state.turns.len();
+    // 「Fork from this response」：最近一次清空上下文之前的回复不给分叉（orca contextFloorSequence）
+    let fork_floor = fork_context_floor(state);
+    // 分叉会话：继承历史之后画「Forked from」分隔线；继承的回合一个都没载入（分页）时画在最前
+    let forked_from_row = state.forked_from.as_ref().map(|origin| {
+        let (title, missing) = opts
+            .fork_source
+            .map(|(title, missing)| (title.to_string(), missing))
+            .unwrap_or_else(|| (origin.source_title.clone(), false));
+        TimelineRow::ForkedFrom {
+            key: "forked-from".into(),
+            source_id: origin.source_id.clone(),
+            source_title: title,
+            source_forked: origin.source_forked,
+            source_missing: missing,
+        }
+    });
+    let fork_through = state.forked_from.as_ref().map(|o| o.through_seq);
+    if let (Some(row), Some(through)) = (forked_from_row.as_ref(), fork_through)
+        && state.turns.first().is_none_or(|t| t.seq > through)
+    {
+        rows.push(row.clone());
+    }
 
     // 每回合一个操作行（orca `NativeChatAgentControls`）：挂在回合最后一段主线正文下，
     // 回合进行中不出；全会话最新的那条常显，其余悬停才显。
@@ -396,6 +436,7 @@ pub(super) fn project_rows_with_options(
             .iter()
             .any(|t| t.status == TurnStatus::Completed);
         let turn_in_progress = turn.status == TurnStatus::InProgress;
+        let fork_seq = turn_offers_fork(turn, fork_floor).then_some(turn.seq);
         let items = &turn.items;
         let (has_collapsible_work, final_answer_idx) = split_turn_work_and_answer(items);
         let work_expanded = turn_in_progress || expanded_turns.contains(&turn.seq);
@@ -606,6 +647,7 @@ pub(super) fn project_rows_with_options(
                         raw_markdown: markdown.clone(),
                         finished: *finished,
                         actions,
+                        fork_seq,
                         compact_top: emitted_agent_in_turn,
                     });
                     emitted_agent_in_turn = true;
@@ -723,6 +765,12 @@ pub(super) fn project_rows_with_options(
                     compacting: activity.compacting,
                 });
             }
+        }
+
+        if fork_through == Some(turn.seq)
+            && let Some(row) = forked_from_row.as_ref()
+        {
+            rows.push(row.clone());
         }
     }
 
@@ -1237,6 +1285,8 @@ pub(super) struct RowEnv<'a> {
     pub landing_key: Option<&'a str>,
     /// 会话正忙（运行中 / 连接中 / 停止中）：「回到此处」不可用。
     pub chat_busy: bool,
+    /// 正在分叉的回合（Fork 钮转圈，其余 Fork 钮暂时不可点）。
+    pub fork_pending: Option<u64>,
 }
 
 /// 渲染单行扁平时间线条目（适配 `MessageScroller` 回调签名）。
@@ -1321,6 +1371,23 @@ pub(super) fn render_row(
                     }),
             )
             .into_any_element();
+        }
+
+        TimelineRow::ForkedFrom {
+            source_id,
+            source_title,
+            source_forked,
+            source_missing,
+            ..
+        } => {
+            return render_forked_from_row(
+                source_id,
+                source_title,
+                *source_forked,
+                *source_missing,
+                env,
+                view,
+            );
         }
 
         TimelineRow::NewDivider { .. } => {
@@ -1513,6 +1580,7 @@ pub(super) fn render_row(
             content,
             raw_markdown,
             actions,
+            fork_seq,
             compact_top,
             ..
         } => render_assistant_message(
@@ -1521,6 +1589,7 @@ pub(super) fn render_row(
             content,
             raw_markdown,
             actions.as_ref(),
+            *fork_seq,
             *compact_top,
             ix,
             search_match,
@@ -1710,6 +1779,8 @@ pub(super) struct MessageMenuTarget {
     pub rewind: Option<(u64, bool)>,
     /// 会话正忙：「回到此处」置灰并在下面说明原因（orca `Available when chat is idle`）。
     pub chat_busy: bool,
+    /// 助手回复所在回合可以分叉：菜单给「Fork from this response」。
+    pub fork_seq: Option<u64>,
 }
 
 /// §5.2 时间线右键菜单（orca `NativeChatContextMenuTargetItems` + 面板段）：
@@ -1834,7 +1905,22 @@ pub(super) fn show_message_context_menu(
         entries.push(MenuEntry::Item(item));
     }
 
-    // 7. 面板段（查找 / 复制上下文 / 复制会话 ID / 关闭标签页）
+    // 7. Fork from this response（助手回复所在回合可分叉时；正在分叉别的回合时置灰）
+    if let Some(turn_seq) = target.fork_seq {
+        let view_fork = view.clone();
+        let pending = view.read(cx).fork_pending();
+        let mut item = MenuItem::new(t("agentSession", "forkAction"))
+            .icon(|_, _| menu_icon(ICON_GIT_FORK))
+            .on_click(move |window, cx| {
+                view_fork.update(cx, |this, cx| this.fork_from_turn(turn_seq, window, cx));
+            });
+        if pending.is_some() {
+            item = item.disabled(true).detail(t("agentSession", "forkPending"));
+        }
+        entries.push(MenuEntry::Item(item));
+    }
+
+    // 8. 面板段（查找 / 复制上下文 / 复制会话 ID / 关闭标签页）
     if !entries.is_empty() {
         entries.push(MenuEntry::Separator);
     }
@@ -3338,6 +3424,60 @@ mod tests {
             cli_anchor: None,
         });
         st
+    }
+
+    /// Fork（R3#33 / R3#34）：已结束回合的回复带 `fork_seq`，进行中的不带；分叉会话在继承的最后一个
+    /// 回合之后画「Forked from」分隔线，继承回合一个都没载入时画在最前。
+    #[test]
+    fn fork_offer_and_forked_from_divider_follow_the_inherited_boundary() {
+        use mt_app_core::agent_session::ForkOrigin;
+        let reply = |id: &str| TimelineItem::AssistantText {
+            id: id.into(),
+            markdown: "done".into(),
+            finished: true,
+            parent_tool_use_id: None,
+        };
+        let mut st = b3_state(TurnStatus::Completed, vec![reply("a1")]);
+        st.turns.push(AgentTurn {
+            id: "t2".into(),
+            seq: 2,
+            status: TurnStatus::InProgress,
+            started_at_ms: 9000,
+            items: vec![reply("a2")],
+            ..AgentTurn::default()
+        });
+        st.forked_from = Some(ForkOrigin {
+            source_id: "src".into(),
+            source_title: "源".into(),
+            through_seq: 1,
+            ..ForkOrigin::default()
+        });
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        let forks: Vec<(String, Option<u64>)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::AssistantMessage { key, fork_seq, .. } => Some((key.clone(), *fork_seq)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            forks,
+            vec![("md-1-a1".to_string(), Some(1)), ("md-2-a2".to_string(), None)]
+        );
+        let divider = rows
+            .iter()
+            .position(|r| matches!(r, TimelineRow::ForkedFrom { .. }))
+            .expect("有分隔线");
+        let first_of_turn2 = rows
+            .iter()
+            .position(|r| r.row_key().contains("-2"))
+            .expect("第 2 回合的行");
+        assert!(divider < first_of_turn2, "分隔线在继承的第 1 回合之后");
+
+        // 继承回合都没载入（分页）：分隔线在最前（历史加载条之后）
+        st.forked_from.as_mut().unwrap().through_seq = 0;
+        let rows = project_rows(&st, &HashSet::new(), 10_000);
+        assert!(matches!(rows.first(), Some(TimelineRow::ForkedFrom { .. })));
     }
 
     /// orca 运行规则：结束后只有一条命令时标题就是命令；提问工具不进运行；TodoWrite 化成任务清单成员；

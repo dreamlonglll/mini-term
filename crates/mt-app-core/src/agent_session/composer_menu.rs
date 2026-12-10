@@ -69,10 +69,18 @@ pub enum BuiltinSlashCommand {
     Effort,
     Plan,
     Default,
+    /// `/fork`：从最新一条可分叉的回复分叉（宿主执行）。
+    Fork,
 }
 
 impl BuiltinSlashCommand {
-    pub const ALL: [Self; 4] = [Self::Model, Self::Effort, Self::Plan, Self::Default];
+    pub const ALL: [Self; 5] = [
+        Self::Model,
+        Self::Effort,
+        Self::Plan,
+        Self::Default,
+        Self::Fork,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -80,6 +88,7 @@ impl BuiltinSlashCommand {
             Self::Effort => "effort",
             Self::Plan => "plan",
             Self::Default => "default",
+            Self::Fork => "fork",
         }
     }
 
@@ -88,15 +97,15 @@ impl BuiltinSlashCommand {
         match self {
             Self::Model => "[model]",
             Self::Effort => "[level]",
-            Self::Plan | Self::Default => "",
+            Self::Plan | Self::Default | Self::Fork => "",
         }
     }
 
-    /// 切模式的命令只在句首有意义（句中选到它也只是补全文本，不会执行）。
+    /// 切模式 / 分叉的命令只在句首有意义（句中选到它也只是补全文本，不会执行）。
     pub const fn requires_prompt_start(self) -> bool {
         match self {
             Self::Model | Self::Effort => false,
-            Self::Plan | Self::Default => true,
+            Self::Plan | Self::Default | Self::Fork => true,
         }
     }
 }
