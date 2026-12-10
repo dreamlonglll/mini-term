@@ -413,7 +413,7 @@ impl TerminalArea {
             && let Some(view) = self.store.read(cx).agent_view(session_id).cloned()
         {
             view.update(cx, |view, cx| {
-                view.attach_external_paths(paths, cx);
+                view.attach_external_paths(paths, window, cx);
                 view.focus_composer(window, cx);
             });
         }

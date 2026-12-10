@@ -1478,6 +1478,9 @@ fn m4_queue_management_and_draft_persistence_roundtrip() {
         }],
         attachments: vec![],
         reply_quote: Some("上一条要点".into()),
+        // 回复对象与原消息定位键一并落盘（orca R2#25）
+        reply_author: Some("assistant".into()),
+        reply_message_id: Some("1-a1".into()),
         updated_at_ms: 3000,
     };
     mgr.save_draft(&s.id, draft.clone());

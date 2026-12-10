@@ -612,6 +612,12 @@ pub struct ComposerDraft {
     pub attachments: Vec<MessageAttachment>,
     #[serde(default)]
     pub reply_quote: Option<String>,
+    /// 回复对象（`"user"` / `"assistant"`），恢复草稿时回复条照样写「Replying to …」（orca R2#25）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_author: Option<String>,
+    /// 被回复消息的定位键，恢复后回复条仍能点回原消息。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_message_id: Option<String>,
     pub updated_at_ms: i64,
 }
 

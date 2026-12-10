@@ -53,7 +53,8 @@ use mt_app_core::agent_session::{
     skills_for_slash_menu, slash_commands_for_slash_menu, slash_items_for_prompt_position,
     ComposerNoticeKind, ComposerNotices, HostSlashCommand, ModelArgMatch, parse_host_slash_command,
     rank_slash_menu_items, resolve_effort_argument, resolve_model_argument, strip_hidden_characters,
-    HiddenCharKind,
+    HiddenCharKind, IntakeCandidate, MAX_ATTACHMENTS_PER_INTAKE, plan_attachment_intake,
+    quote_block_for_composer,
 };
 use mt_app_core::agent_session::chat_layout::{
     DockFitApplies, DockFitMeasure, DockFitState, JUMP_BUTTON_BOTTOM_UNITS,
@@ -114,7 +115,7 @@ use diff_view::DiffStateCache;
 use icons::{
     ICON_ALERT, ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD,
     ICON_CLOSE, ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PLUS,
-    ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
+    ICON_PAPERCLIP, ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
 };
 use scroller::ChatScrollerState;
 use interaction::InteractionCardState;
@@ -383,12 +384,14 @@ impl AgentSessionView {
             .map(|d| d.attachments.clone())
             .unwrap_or_default();
         let initial_reply_quote = saved_draft.and_then(|d| {
+            let author = d.reply_author.unwrap_or_default();
+            let message_id = d.reply_message_id;
             d.reply_quote
                 .filter(|q| !q.trim().is_empty())
                 .map(|excerpt| ReplyQuote {
-                    author: String::new(),
+                    author,
                     excerpt,
-                    message_id: None,
+                    message_id,
                 })
         });
         let interaction_card = InteractionCardState::new(window, cx);
@@ -1257,36 +1260,24 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    /// 右键「Add to chat」：以 `> 行` 形式把摘录追加进主输入框（§5.2）。
+    /// 右键「Add to chat」：把选区整段按 `> 行` 引用接到草稿末尾（orca R2#6 的格式；行内 pill 保留），
+    /// 立刻保存草稿并把焦点交给输入框。
     pub(super) fn append_quote_to_composer(
         &mut self,
         snippet: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = snippet.trim();
-        if trimmed.is_empty() {
+        let current = self.composer_input.read(cx).value().to_string();
+        let block = quote_block_for_composer(&current, snippet);
+        if block.is_empty() {
             return;
         }
         self.dismiss_new_divider(cx);
-        let quoted: String = trimmed
-            .lines()
-            .take(6)
-            .map(|l| format!("> {l}"))
-            .collect::<Vec<_>>()
-            .join("\n");
         self.composer_input.update(cx, |inp, cx| {
-            let cur = inp.value().to_string();
-            let next = if cur.trim().is_empty() {
-                format!("{quoted}\n\n")
-            } else if cur.ends_with('\n') {
-                format!("{cur}\n{quoted}\n\n")
-            } else {
-                format!("{cur}\n\n{quoted}\n\n")
-            };
-            let end = next.len();
-            inp.set_value(next, window, cx);
+            let end = inp.value().len();
             inp.set_selected_range(end..end, cx);
+            inp.insert(&block, window, cx);
         });
         self.schedule_draft_save(cx);
         self.focus_composer(window, cx);
@@ -1492,6 +1483,12 @@ impl AgentSessionView {
             tokens: draft_tokens_of(&content),
             attachments: self.attachments.clone(),
             reply_quote: self.reply_quote.as_ref().map(|q| q.excerpt.clone()),
+            reply_author: self
+                .reply_quote
+                .as_ref()
+                .map(|q| q.author.clone())
+                .filter(|a| !a.is_empty()),
+            reply_message_id: self.reply_quote.as_ref().and_then(|q| q.message_id.clone()),
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
@@ -2269,6 +2266,18 @@ impl AgentSessionView {
         let route = mgr.send_queued_now(&self.id, queue_id);
         self.refresh_rows_now(cx);
         self.follow_own_send(route, cx);
+        self.return_focus_after_queue_op(window, cx);
+    }
+
+    /// 排队卡操作（立即发送 / 删除 / 清空）后焦点归还（orca R2#28）：有交互卡时留给卡片，
+    /// 否则交给输入框，免得焦点随着被删的那一行一起丢掉。
+    fn return_focus_after_queue_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let card_pending = self
+            .snapshot(cx)
+            .is_some_and(|st| !st.pending_interactions.is_empty());
+        if !card_pending {
+            self.focus_composer(window, cx);
+        }
     }
 
     pub(super) fn clear_queued_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2279,6 +2288,7 @@ impl AgentSessionView {
         let mgr = self.store.read(cx).agent_manager();
         mgr.clear_queued_prompts(&self.id);
         self.refresh_rows_now(cx);
+        self.return_focus_after_queue_op(window, cx);
     }
 
     pub(super) fn resume_queue(&mut self, cx: &mut Context<Self>) {
@@ -2299,6 +2309,7 @@ impl AgentSessionView {
         let mgr = self.store.read(cx).agent_manager();
         mgr.remove_queued_prompt(&self.id, queue_id);
         self.refresh_rows_now(cx);
+        self.return_focus_after_queue_op(window, cx);
     }
 
     pub(super) fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2429,7 +2440,7 @@ impl AgentSessionView {
                 _ => None,
             })
         }) {
-            self.attach_external_paths(&paths, cx);
+            self.attach_external_paths(&paths, window, cx);
             return true;
         }
 
@@ -2477,7 +2488,7 @@ impl AgentSessionView {
         // 3. 单行本地已有图片文件路径（例如「复制文件地址」带引号的路径）
         if let Some(text) = item.as_ref().and_then(|it| it.text()) {
             if let Some(path) = parse_clipboard_image_file_path(&text) {
-                self.attach_external_paths(&[path], cx);
+                self.attach_external_paths(&[path], window, cx);
                 return true;
             }
 
@@ -2549,7 +2560,8 @@ impl AgentSessionView {
             byte_len: text.len(),
             line_count,
         });
-        let label = tr!("agentSession", "pastedTextLabel", lines = line_count);
+        // pill 文案就是「Pasted text」（orca R2#3）；行数留给预览浮层的标题
+        let label = t("agentSession", "pastedTextPill").to_string();
         let raw_tok_text = format!("[{label}]");
         let token = InlineToken::new(token_id, raw_tok_text).with_label(label);
         self.composer_input.update(cx, |inp, cx| {
@@ -2577,7 +2589,7 @@ impl AgentSessionView {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                this.attach_external_paths(&paths, cx);
+                this.attach_external_paths(&paths, window, cx);
                 this.focus_composer(window, cx);
             });
         }));
@@ -2596,42 +2608,95 @@ impl AgentSessionView {
         });
     }
 
-    pub(crate) fn attach_external_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    /// 拖入 / 粘贴 / 选取的文件：图片进缩略图行，其他文件（含目录）作为行内文件 pill 插到光标处
+    /// （orca `insertFileReferences`，R2#15 / R1#19）。先按数量 / 可读性 / 大小筛（R2#27），问题报在提示条里。
+    pub(crate) fn attach_external_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
-        for p in paths {
-            let orig_name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            if is_image_extension(p) {
+        let candidates: Vec<IntakeCandidate> = paths
+            .iter()
+            .map(|p| {
+                let meta = std::fs::metadata(p).ok();
+                IntakeCandidate {
+                    name: p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    size: meta.as_ref().map(|m| m.len()),
+                    is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
+                }
+            })
+            .collect();
+        let plan = plan_attachment_intake(&candidates);
+        if plan.too_many {
+            self.push_composer_notice(
+                ComposerNoticeKind::Attachment,
+                tr!(
+                    "agentSession",
+                    "attachTooMany",
+                    max = MAX_ATTACHMENTS_PER_INTAKE
+                ),
+                cx,
+            );
+            return;
+        }
+        let mut problems: Vec<String> = Vec::new();
+        if plan.unreadable > 0 {
+            problems.push(t("agentSession", "attachUnreadable").to_string());
+        }
+        if !plan.too_large.is_empty() {
+            problems.push(tr!(
+                "agentSession",
+                "attachTooLarge",
+                names = plan.too_large.join(", ")
+            ));
+        }
+        if !problems.is_empty() {
+            self.push_composer_notice(ComposerNoticeKind::Attachment, problems.join(" "), cx);
+        }
+
+        for idx in plan.accepted {
+            let p = &paths[idx];
+            let candidate = &candidates[idx];
+            if !candidate.is_dir && is_image_extension(p) {
                 let normalized = normalize_image_for_agent(p);
-                let name = if orig_name.is_empty() {
+                let name = if candidate.name.is_empty() {
                     normalized
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("image.png")
                         .to_string()
                 } else {
-                    orig_name
+                    candidate.name.clone()
                 };
                 self.push_image_attachment(normalized, name);
-            } else {
-                let path_str = p.to_string_lossy().into_owned();
-                if self.attachments.iter().any(|a| {
-                    matches!(a, MessageAttachment::FileMention { path: existing, .. } if existing == &path_str)
-                }) {
-                    continue;
-                }
-                let display = p
-                    .strip_prefix(&cwd)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| path_str.clone());
-                self.attachments.push(MessageAttachment::FileMention {
-                    path: path_str,
-                    display,
-                });
+                continue;
             }
+            // 工作区里的用相对路径，外面的用绝对路径；目录带结尾 `/`
+            let mut rel_path = p
+                .strip_prefix(&cwd)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+            if candidate.is_dir && !rel_path.ends_with('/') {
+                rel_path.push('/');
+            }
+            let tok_id = encode_pill_token_id(&InlinePillKind::File {
+                rel_path: rel_path.clone(),
+            });
+            let display = format!("@{rel_path}");
+            let token = InlineToken::new(tok_id, display.clone()).with_label(display);
+            self.composer_input.update(cx, |input, cx| {
+                let _ = input.replace_with_token(token, window, cx);
+                let pos = input.cursor();
+                if !input.value()[pos..].starts_with(' ') {
+                    input.insert(" ", window, cx);
+                }
+            });
         }
         self.schedule_draft_save(cx);
         cx.notify();
@@ -4079,6 +4144,9 @@ impl AgentSessionView {
         )
     }
 
+    /// 拖入文件时的遮罩（orca `NativeChatDropOverlay`）：盖满面板、画布色 80%；居中一张卡（圆角 14、
+    /// fg/30 虚线、卡片底、左右 32 上下 20、浮起阴影）：36px 圆底里 18px 回形针 + 粗体标题 + 灰色副标题。
+    /// 不拦鼠标（拖放事件照常落到面板上）。
     fn render_drop_overlay(&self, tokens: ChatTokens, typo: ChatTypography) -> Option<gpui::Div> {
         if !self.drag_over_active {
             return None;
@@ -4086,24 +4154,52 @@ impl AgentSessionView {
         Some(
             div()
                 .absolute()
-                .inset(px(12.0))
-                .rounded(px(14.0))
-                .bg(ui::with_alpha(tokens.card_bg, 0.86))
-                .border_2()
-                .border_dashed()
-                .border_color(tokens.accent)
+                .inset_0()
+                .bg(ui::with_alpha(tokens.canvas_solid, 0.8))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .px(px(18.0))
-                        .py(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(tokens.accent_subtle)
-                        .text_size(typo.body_size())
-                        .text_color(tokens.accent)
-                        .child(t("agentSession", "dropFilesOverlay")),
+                        .debug_selector(|| "agent-drop-overlay-card".into())
+                        .max_w(px(360.0))
+                        .mx(px(16.0))
+                        .px(px(32.0))
+                        .py(px(20.0))
+                        .rounded(px(14.0))
+                        .bg(tokens.card_bg)
+                        .border_1()
+                        .border_dashed()
+                        .border_color(ui::with_alpha(tokens.text_strong, 0.3))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .size(px(36.0))
+                                .rounded_full()
+                                .bg(ui::with_alpha(tokens.text_strong, 0.1))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(ICON_PAPERCLIP, 18.0, tokens.text_strong)),
+                        )
+                        .child(
+                            div()
+                                .text_size(typo.body_size())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_strong)
+                                .child(t("agentSession", "dropFilesOverlay")),
+                        )
+                        .child(
+                            div()
+                                .text_size(typo.xs_size())
+                                .text_color(tokens.text_muted)
+                                .text_center()
+                                .child(t("agentSession", "dropFilesOverlayHint")),
+                        ),
                 ),
         )
     }
@@ -5492,7 +5588,7 @@ impl Render for AgentSessionView {
             .on_drop(cx.listener(|this, item: &gpui::ExternalPaths, window, cx| {
                 this.drag_over_active = false;
                 if !item.paths().is_empty() {
-                    this.attach_external_paths(item.paths(), cx);
+                    this.attach_external_paths(item.paths(), window, cx);
                     this.focus_composer(window, cx);
                     cx.stop_propagation();
                 }
@@ -7655,8 +7751,16 @@ mod tests {
         let snap = mgr.snapshot(&created.id).unwrap();
         assert_eq!(snap.queued_prompts.len(), 1);
         assert!(
-            snap.queued_prompts[0].text.contains("TAIL_MARKER_M4"),
-            "提交序列化应将 PastedText pill 还原为完整文本"
+            !snap.queued_prompts[0].text.contains("TAIL_MARKER_M4"),
+            "长粘贴不展开进正文（orca R2#3）"
+        );
+        assert!(
+            snap.queued_prompts[0].attachments.iter().any(|a| matches!(
+                a,
+                MessageAttachment::FileMention { path, .. }
+                    if Some(path) == paste_token_path.as_ref()
+            )),
+            "长粘贴作为文件附件只给路径"
         );
         assert!(
             snap.queued_prompts[0]
@@ -7863,6 +7967,85 @@ mod tests {
             v.composer_notices.ordered().iter().map(|n| n.kind).collect()
         });
         assert_eq!(kinds, [ComposerNoticeKind::CommandError]);
+    }
+
+    /// B4：非图片文件作为行内文件 pill 插到光标处、读不到的报在提示条里（R2#15 / R2#27）；
+    /// 「Add to chat」整段引用且不丢已有 pill（R2#6）；草稿恢复带回回复对象与原消息（R2#25）。
+    #[gpui::test]
+    fn b4_附件转行内pill与回复对象随草稿恢复(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{AgentDriverKind, ComposerNoticeKind};
+        use mt_service::agent_session::CreateSessionRequest;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let root = std::env::temp_dir().join(format!("mt-b4-attach-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        std::fs::write(root.join("notes.txt"), "hello").unwrap();
+        let config = mt_config::AppConfig::default();
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: root.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.attach_external_paths(&[root.join("notes.txt")], window, cx);
+                assert!(v.attachments.is_empty(), "非图片不进附件条");
+                let tokens = v.composer_input.read(cx).tokens();
+                assert_eq!(tokens.len(), 1);
+                assert_eq!(
+                    decode_pill_token_id(tokens[0].token().id().as_ref()),
+                    Some(InlinePillKind::File {
+                        rel_path: "notes.txt".into()
+                    })
+                );
+                v.attach_external_paths(&[root.join("gone.txt")], window, cx);
+                assert!(v
+                    .composer_notices
+                    .ordered()
+                    .iter()
+                    .any(|n| n.kind == ComposerNoticeKind::Attachment));
+                assert_eq!(v.composer_input.read(cx).tokens().len(), 1);
+
+                v.append_quote_to_composer("甲\n\n乙", window, cx);
+                let value = v.composer_input.read(cx).value().to_string();
+                assert!(value.ends_with("\n\n> 甲\n>\n> 乙\n\n"), "{value:?}");
+                assert_eq!(v.composer_input.read(cx).tokens().len(), 1, "引用不冲掉已有 pill");
+
+                v.start_reply_quote("assistant".into(), "原回答".into(), Some("1-a1".into()), window, cx);
+            });
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        let draft = mgr.load_draft(&created.id).unwrap();
+        assert_eq!(draft.reply_author.as_deref(), Some("assistant"));
+        assert_eq!(draft.reply_message_id.as_deref(), Some("1-a1"));
+
+        let (restored, vcx2) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        vcx2.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let quote = restored.read_with(&*vcx2, |v, _| v.reply_quote.clone()).unwrap();
+        assert_eq!(quote.author, "assistant");
+        assert_eq!(quote.message_id.as_deref(), Some("1-a1"));
+        assert!(vcx2.debug_bounds("agent-reply-strip").is_some(), "回复条画在输入卡里");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// B0 E2E：面板很矮、dock 里只有输入框时，输入卡不能被截掉（矮于时间线最小高度时让出最小高度、

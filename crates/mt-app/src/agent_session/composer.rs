@@ -41,10 +41,10 @@ use super::context_ring::{render_context_popover, render_context_ring_button};
 use super::icons::{
     ICON_ARROW_UP, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_STOP,
     ICON_ARROW_UP_RIGHT, ICON_CIRCLE_ALERT, ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT,
-    ICON_ELLIPSIS, ICON_EYE_OFF, ICON_FILE, ICON_FILE_PEN_LINE, ICON_GRIP_VERTICAL,
+    ICON_ELLIPSIS, ICON_EYE_OFF, ICON_FILE, ICON_FILE_PEN_LINE, ICON_FILE_X, ICON_GRIP_VERTICAL,
     ICON_HAND, ICON_IMAGE, ICON_IMAGE_OFF, ICON_LIST_END, ICON_PACKAGE, ICON_PAPERCLIP,
     ICON_PAPER_PLANE, ICON_PENCIL, ICON_PENCIL_RULER, ICON_REPLY,
-    ICON_PLAY, ICON_PLUS, ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS, ICON_SPARKLE,
+    ICON_PLAY, ICON_PLUS, ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS,
     ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
 use super::theme::{ChatTokens, ChatTypography};
@@ -791,7 +791,9 @@ fn render_model_pill(
         .into_any_element()
 }
 
-/// 渲染行内原子 pill（文件 / 技能 / ≥32KB 长粘贴 / 图片），选中时叠加强调描边。
+/// 行内原子 pill（orca `promptPill` Badge）：全圆角、边框、secondary 底、左右 6px、xs medium、muted 色、
+/// 12px 图标；选中 ring-1。文件只写文件名（彩色文件类型图标、悬停完整路径）；技能写名字 + Package 图标；
+/// 长粘贴写「Pasted text」，落盘文件丢了写「Paste not saved」（FileX、虚线、70% 透明）。
 fn render_inline_pill(
     ctx: &InlineTokenContext,
     tokens: ChatTokens,
@@ -799,22 +801,54 @@ fn render_inline_pill(
 ) -> AnyElement {
     let selected = ctx.is_selected();
     let decoded = decode_pill_token_id(ctx.token().id().as_ref());
-    let (icon_shapes, tint) = match decoded {
-        Some(InlinePillKind::File { .. }) => (ICON_FILE, tokens.accent),
-        Some(InlinePillKind::Skill { .. }) => (ICON_SPARKLE, tokens.accent),
-        Some(InlinePillKind::PastedText { .. }) => (ICON_CLIPBOARD, tokens.warning),
-        Some(InlinePillKind::Image { .. }) => (ICON_IMAGE, tokens.accent),
-        None => (ICON_FILE, tokens.text_muted),
-    };
-    let bg = if selected {
-        ui::with_alpha(tokens.accent, 0.24)
-    } else {
-        tokens.pill_bg
-    };
-    let border = if selected {
-        tokens.accent
-    } else {
-        tokens.border_soft
+    let mut unavailable = false;
+    let mut tip: Option<SharedString> = None;
+    let (icon_el, text): (AnyElement, SharedString) = match &decoded {
+        Some(InlinePillKind::File { rel_path }) => {
+            let trimmed = rel_path.trim_end_matches(['/', '\\']);
+            let is_dir = trimmed.len() != rel_path.len();
+            let name = Path::new(trimmed)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(trimmed)
+                .to_string();
+            tip = Some(rel_path.clone().into());
+            let el = if is_dir {
+                mt_ui::icons::FileIcon::folder(false).size(px(12.0)).into_any_element()
+            } else {
+                mt_ui::icons::FileIcon::new(&name, false, false)
+                    .size(px(12.0))
+                    .into_any_element()
+            };
+            (el, name.into())
+        }
+        Some(InlinePillKind::Skill { name }) => (
+            icon(ICON_PACKAGE, 12.0, tokens.text_muted).into_any_element(),
+            name.clone().into(),
+        ),
+        Some(InlinePillKind::PastedText { path, .. }) => {
+            if Path::new(path).is_file() {
+                (
+                    icon(ICON_CLIPBOARD, 12.0, tokens.text_muted).into_any_element(),
+                    t("agentSession", "pastedTextPill").into(),
+                )
+            } else {
+                unavailable = true;
+                tip = Some(t("agentSession", "pasteNotSavedTip").into());
+                (
+                    icon(ICON_FILE_X, 12.0, tokens.text_muted).into_any_element(),
+                    t("agentSession", "pasteNotSaved").into(),
+                )
+            }
+        }
+        Some(InlinePillKind::Image { .. }) => (
+            icon(ICON_IMAGE, 12.0, tokens.text_muted).into_any_element(),
+            ctx.token().label().clone(),
+        ),
+        None => (
+            icon(ICON_FILE, 12.0, tokens.text_muted).into_any_element(),
+            ctx.token().label().clone(),
+        ),
     };
 
     div()
@@ -822,23 +856,25 @@ fn render_inline_pill(
         .flex()
         .items_center()
         .gap(px(4.0))
-        .px(px(5.0))
+        .px(px(6.0))
         .h(ctx.line_height())
         .max_w(ctx.available_width())
-        .rounded(px(5.0))
-        .bg(bg)
+        .rounded_full()
+        .bg(tokens.pill_bg)
         .border_1()
-        .border_color(border)
+        .border_color(if selected {
+            tokens.ring
+        } else {
+            tokens.border_soft
+        })
+        .when(unavailable, |el| el.border_dashed().opacity(0.7))
         .text_size(typo.xs_size())
-        .text_color(tokens.text_strong)
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(tokens.text_muted)
         .cursor_pointer()
-        .child(icon(icon_shapes, 11.0, tint))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(ctx.token().label().clone()),
-        )
+        .when_some(tip, |el, tip| el.tip(tip))
+        .child(div().flex_none().child(icon_el))
+        .child(div().min_w_0().truncate().child(text))
         .into_any_element()
 }
 
@@ -855,11 +891,6 @@ fn render_attachments_bar(
     if view.attachments.is_empty() {
         return None;
     }
-    let image_count = view
-        .attachments
-        .iter()
-        .filter(|a| matches!(a, MessageAttachment::LocalImage { .. }))
-        .count();
     let mut image_ordinal = 0usize;
 
     Some(
@@ -877,7 +908,14 @@ fn render_attachments_bar(
                     MessageAttachment::LocalImage { name, path } => {
                         image_ordinal += 1;
                         let ord = image_ordinal;
-                        let label = if name.is_empty() {
+                        let path_buf = PathBuf::from(path);
+                        let exists = path_buf.is_file();
+                        // 丢了的粘贴图没法「重新附加」，只给移除（orca `NativeChatUnavailableImageChip`）
+                        let pasted = is_pasted_image_path(path);
+                        // 粘贴的图片名写「Pasted image」，不露 `clip-<ms>.png`（orca R2#16）
+                        let label = if pasted {
+                            t("agentSession", "pastedImageName").to_string()
+                        } else if name.is_empty() {
                             Path::new(path)
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -886,10 +924,6 @@ fn render_attachments_bar(
                         } else {
                             name.clone()
                         };
-                        let path_buf = PathBuf::from(path);
-                        let exists = path_buf.is_file();
-                        // 丢了的粘贴图没法「重新附加」，只给移除（orca `NativeChatUnavailableImageChip`）
-                        let pasted = is_pasted_image_path(path);
                         let weak_rm = cx.entity().downgrade();
                         let weak_click = cx.entity().downgrade();
                         let weak_retry = cx.entity().downgrade();
@@ -949,21 +983,20 @@ fn render_attachments_bar(
                             .relative()
                             .flex_none()
                             .child(card)
-                            .when(image_count > 1, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(4.0))
-                                        .bottom(px(4.0))
-                                        .px(px(4.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(ui::with_alpha(gpui::black(), 0.68))
-                                        .text_size(px(9.5))
-                                        .text_color(gpui::white())
-                                        .child(format!("#{ord}")),
-                                )
-                            })
+                            // 每张图都编号（只有 1 张也写 `#1`，与发送时的 `[Image #k]` 对应）：
+                            // 左下距边 2px、全圆角胶囊、background/85 底、3xs、正文色
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(2.0))
+                                    .bottom(px(2.0))
+                                    .px(px(4.0))
+                                    .rounded_full()
+                                    .bg(ui::with_alpha(tokens.canvas_solid, 0.85))
+                                    .text_size(typo.xxs_size() * 0.85)
+                                    .text_color(tokens.text_body)
+                                    .child(format!("#{ord}")),
+                            )
                             .into_any_element()
                     }
                     MessageAttachment::FileMention { display, path } => {

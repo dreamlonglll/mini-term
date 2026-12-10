@@ -303,27 +303,16 @@ pub fn serialize_composer_submission(
                 out.push_str(&name);
             }
             Some(InlinePillKind::PastedText { path, .. }) => {
-                match std::fs::read_to_string(&path) {
-                    Ok(content) if !content.is_empty() => {
-                        if !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        out.push_str(&content);
-                        if !content.ends_with('\n') {
-                            out.push('\n');
-                        }
-                    }
-                    _ => {
-                        if seen_files.insert(path.clone()) {
-                            attachments.push(MessageAttachment::FileMention {
-                                path: path.clone(),
-                                display: tok.label.clone(),
-                            });
-                        }
-                        out.push('@');
-                        out.push_str(&path);
-                    }
+                // 长粘贴作为文件附件交给 agent（只给路径），正文不展开（orca R2#3）：
+                // 用户气泡里不会再出现几十 KB 的整段文本，agent 按需自己去读
+                if seen_files.insert(path.clone()) {
+                    attachments.push(MessageAttachment::FileMention {
+                        path: path.clone(),
+                        display: tok.label.clone(),
+                    });
                 }
+                out.push('@');
+                out.push_str(&path);
             }
             Some(InlinePillKind::Image { path, name }) => {
                 if seen_images.insert(path.clone()) {
@@ -523,6 +512,37 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+/// 「Add to chat」要接到草稿末尾的那段文字（orca `appendQuoteToDraft`）：选区**整段**按 `> 行` 引用，
+/// 空行写成 `>`；与已有内容之间空一行；末尾 `\n\n` 方便接着写。选区全是空白时返回空串。
+pub fn quote_block_for_composer(current: &str, snippet: &str) -> String {
+    let body = snippet.trim_matches(|c: char| c == '\n' || c == '\r');
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    let quoted = body
+        .lines()
+        .map(|l| {
+            let l = l.trim_end();
+            if l.is_empty() {
+                ">".to_string()
+            } else {
+                format!("> {l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sep = if current.trim().is_empty() {
+        ""
+    } else if current.ends_with("\n\n") {
+        ""
+    } else if current.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{sep}{quoted}\n\n")
 }
 
 /// 把一段草稿（文本 + 行内 token）接到另一段后面：两段都非空时用一个空行隔开，后一段的 token
@@ -879,11 +899,18 @@ mod tests {
         let (text, atts) = serialize_composer_submission(raw, &tokens, &[], &dir);
         assert!(text.contains("@src/main.rs"));
         assert!(text.contains("$review"));
-        assert!(text.contains("line1\nline2"));
-        assert_eq!(atts.len(), 1);
+        // 长粘贴只给路径、正文不展开（orca R2#3）
+        let pasted_path = pasted_file.to_string_lossy().into_owned();
+        assert!(!text.contains("line1\nline2"));
+        assert!(text.contains(&format!("@{pasted_path}")));
+        assert_eq!(atts.len(), 2);
         assert!(matches!(
             &atts[0],
             MessageAttachment::FileMention { display, .. } if display == "src/main.rs"
+        ));
+        assert!(matches!(
+            &atts[1],
+            MessageAttachment::FileMention { path, .. } if path == &pasted_path
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -906,5 +933,16 @@ mod tests {
         assert_eq!(ranked[0].basename, "composer.rs");
         assert_eq!(ranked[0].parent_dir, "crates/mt-app/src/agent_session");
         assert!(ranked.iter().any(|e| e.is_dir && e.rel_path == "crates/mt-app/"));
+    }
+
+    #[test]
+    fn add_to_chat_quotes_the_whole_selection() {
+        let sel = "第一行\n\n第三行\n第四行\n五\n六\n七";
+        let block = quote_block_for_composer("", sel);
+        assert_eq!(block, "> 第一行\n>\n> 第三行\n> 第四行\n> 五\n> 六\n> 七\n\n");
+        assert_eq!(quote_block_for_composer("已有", "x"), "\n\n> x\n\n");
+        assert_eq!(quote_block_for_composer("已有\n", "x"), "\n> x\n\n");
+        assert_eq!(quote_block_for_composer("已有\n\n", "x"), "> x\n\n");
+        assert_eq!(quote_block_for_composer("已有", " \n "), "");
     }
 }

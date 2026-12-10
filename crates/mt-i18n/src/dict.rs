@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2583;
+pub const ZH_ENTRY_COUNT: usize = 2591;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2583;
+pub const EN_ENTRY_COUNT: usize = 2591;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -28,6 +28,9 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("approvalReasonPlaceholder", "或告诉 {agent} 改为如何处理…"),
     ("approvePlan", "批准计划"),
     ("attachFile", "附加文件"),
+    ("attachTooLarge", "超过 50 MB，没有附上：{names}。"),
+    ("attachTooMany", "一次最多附加 {max} 个文件。"),
+    ("attachUnreadable", "有文件读取不了，没有附上。"),
     ("branchRequired", "启用 Worktree 时必须填写分支名"),
     ("cancelEdit", "取消"),
     ("cancelReply", "取消回复"),
@@ -83,7 +86,8 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("diffRenamed", "重命名"),
     ("diffTruncated", "差异已截断"),
     ("dismissNotice", "关闭"),
-    ("dropFilesOverlay", "拖放文件或图片以附加到此会话"),
+    ("dropFilesOverlay", "拖放到这里，附加到此会话"),
+    ("dropFilesOverlayHint", "文件以路径形式加入消息，agent 可以自己读取。"),
     ("effortDefault", "默认"),
     ("effortTip", "切换推理强度"),
     ("effortUnavailableHint", "没有推理强度档位"),
@@ -166,9 +170,13 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("openInTerminal", "在终端打开"),
     ("partialDiff", "部分差异"),
     ("pasteImageFailed", "没能读取剪贴板里的图片"),
+    ("pasteNotSaved", "粘贴未保存"),
+    ("pasteNotSavedTip", "这段粘贴没能保存。请重新粘贴或移除它。"),
+    ("pastedImageName", "粘贴的图片"),
     ("pastedImageNotBroughtBack", "这张粘贴的图片没能随草稿一起恢复。请把它移除，仍需要的话重新粘贴。"),
     ("pastedTextLabel", "粘贴文本 · {lines} 行"),
     ("pastedTextName", "粘贴的文本"),
+    ("pastedTextPill", "粘贴的文本"),
     ("pastedTextPreviewTitle", "粘贴文本预览"),
     ("permissionMode", "权限模式"),
     ("planTitle", "执行计划"),
@@ -455,6 +463,9 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("approvalReasonPlaceholder", "Or tell {agent} what to do instead…"),
     ("approvePlan", "Approve plan"),
     ("attachFile", "Attach file"),
+    ("attachTooLarge", "Larger than 50 MB, not attached: {names}."),
+    ("attachTooMany", "Attach {max} or fewer files at a time."),
+    ("attachUnreadable", "Couldn't read the dropped files."),
     ("branchRequired", "Branch name is required when using a worktree"),
     ("cancelEdit", "Cancel"),
     ("cancelReply", "Cancel reply"),
@@ -510,7 +521,8 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("diffRenamed", "Renamed"),
     ("diffTruncated", "Diff truncated"),
     ("dismissNotice", "Dismiss"),
-    ("dropFilesOverlay", "Drop files or images to attach to this session"),
+    ("dropFilesOverlay", "Drop to attach to this chat"),
+    ("dropFilesOverlayHint", "Files are added to your message as paths the agent can read."),
     ("effortDefault", "Default"),
     ("effortTip", "Switch reasoning effort"),
     ("effortUnavailableHint", "No effort levels"),
@@ -593,9 +605,13 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("openInTerminal", "Open in terminal"),
     ("partialDiff", "Partial diff"),
     ("pasteImageFailed", "Couldn't read the image on the clipboard"),
+    ("pasteNotSaved", "Paste not saved"),
+    ("pasteNotSavedTip", "This paste was not saved. Paste it again or remove it."),
+    ("pastedImageName", "Pasted image"),
     ("pastedImageNotBroughtBack", "This pasted image couldn't be brought back with this draft. Remove it, and paste it again if you still need it."),
     ("pastedTextLabel", "Pasted text · {lines} lines"),
     ("pastedTextName", "Pasted text"),
+    ("pastedTextPill", "Pasted text"),
     ("pastedTextPreviewTitle", "Pasted text preview"),
     ("permissionMode", "Permission mode"),
     ("planTitle", "Plan"),

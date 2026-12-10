@@ -87,6 +87,52 @@ impl ComposerNotices {
     }
 }
 
+// ─── 附件数量与大小（orca R2#27） ─────────────────────────────────
+
+/// 一次最多附多少个文件（「Attach 256 or fewer files at a time.」）。
+pub const MAX_ATTACHMENTS_PER_INTAKE: usize = 256;
+/// 单个附件上限 50MB。
+pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+
+/// 一个待附加的文件：`size == None` 表示读不到（不存在 / 没权限）。目录不看大小。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntakeCandidate {
+    pub name: String,
+    pub size: Option<u64>,
+    pub is_dir: bool,
+}
+
+/// 附加计划：收下哪些（下标）、以及要在提示条里说的问题。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntakePlan {
+    pub accepted: Vec<usize>,
+    /// 超过一次上限：整批都不收。
+    pub too_many: bool,
+    pub unreadable: usize,
+    pub too_large: Vec<String>,
+}
+
+/// 按数量 / 可读性 / 大小筛一批拖入、粘贴或选取的文件。
+pub fn plan_attachment_intake(candidates: &[IntakeCandidate]) -> IntakePlan {
+    if candidates.len() > MAX_ATTACHMENTS_PER_INTAKE {
+        return IntakePlan {
+            too_many: true,
+            ..IntakePlan::default()
+        };
+    }
+    let mut plan = IntakePlan::default();
+    for (i, c) in candidates.iter().enumerate() {
+        match c.size {
+            None => plan.unreadable += 1,
+            Some(size) if !c.is_dir && size > MAX_ATTACHMENT_BYTES => {
+                plan.too_large.push(c.name.clone());
+            }
+            Some(_) => plan.accepted.push(i),
+        }
+    }
+    plan
+}
+
 // ─── 隐藏字符 ───────────────────────────────────────────────────
 
 /// 被去掉的隐藏字符种类。
@@ -199,6 +245,40 @@ mod tests {
         assert!(n.dismiss(err2));
         assert!(n.is_empty());
         assert!(!n.on_draft_cleared());
+    }
+
+    #[test]
+    fn attachment_intake_caps_count_size_and_readability() {
+        let ok = |name: &str, size: u64| IntakeCandidate {
+            name: name.into(),
+            size: Some(size),
+            is_dir: false,
+        };
+        let plan = plan_attachment_intake(&[
+            ok("a.txt", 10),
+            IntakeCandidate {
+                name: "gone.txt".into(),
+                size: None,
+                is_dir: false,
+            },
+            ok("big.iso", MAX_ATTACHMENT_BYTES + 1),
+            IntakeCandidate {
+                name: "src".into(),
+                size: Some(u64::MAX),
+                is_dir: true,
+            },
+        ]);
+        assert_eq!(plan.accepted, [0, 3], "目录不看大小");
+        assert_eq!(plan.unreadable, 1);
+        assert_eq!(plan.too_large, ["big.iso"]);
+        assert!(!plan.too_many);
+
+        let many: Vec<IntakeCandidate> = (0..=MAX_ATTACHMENTS_PER_INTAKE)
+            .map(|i| ok(&format!("f{i}"), 1))
+            .collect();
+        let plan = plan_attachment_intake(&many);
+        assert!(plan.too_many);
+        assert!(plan.accepted.is_empty(), "超过上限整批不收");
     }
 
     #[test]

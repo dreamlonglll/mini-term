@@ -1006,16 +1006,6 @@ pub(super) const ICON_IMAGE_OFF: &[Shape] = &[
     tool_lucide_path("M21 15V5a2 2 0 0 0-2-2H9"),
 ];
 
-/// Lucide `hourglass`（长粘贴保存中）。
-pub(super) const ICON_HOURGLASS: &[Shape] = &[
-    tool_lucide_path("M5 22h14"),
-    tool_lucide_path("M5 2h14"),
-    tool_lucide_path(
-        "M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22",
-    ),
-    tool_lucide_path("M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"),
-];
-
 /// 运行头 / 工具行图标（orca `NATIVE_CHAT_TOOL_ICON_NAMES`）。
 pub(super) fn run_category_icon(category: mt_app_core::agent_session::RunCategory) -> &'static [Shape] {
     use mt_app_core::agent_session::RunCategory;
