@@ -1197,6 +1197,20 @@ rl.on('line', (line) => {
         ));
         assert_ne!(failed_snap.status, AgentRunStatus::Connecting);
         assert_ne!(failed_snap.status, AgentRunStatus::Working);
+        // B2：没发出去的回合记投递失败通知（画在气泡下），不是通用错误卡
+        assert!(failed_snap.turns[0].items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice {
+                notice_kind: mt_app_core::agent_session::NoticeKind::SendFailed,
+                ..
+            }
+        )));
+        // 「重试 / 编辑」先把这一回合拿掉、拿回原消息；序号不对或不是投递失败的回合不动
+        assert!(broken_mgr.discard_unsent_turn(&broken.id, 2).is_none());
+        let restored = broken_mgr.discard_unsent_turn(&broken.id, 1).expect("应拿回原消息");
+        assert_eq!(restored.text, "保留我以便重发");
+        assert!(broken_mgr.snapshot(&broken.id).unwrap().turns.is_empty());
+        assert!(broken_mgr.discard_unsent_turn(&broken.id, 1).is_none());
 
         (mgr, broken_mgr)
     });
