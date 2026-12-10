@@ -4937,7 +4937,7 @@ impl ProjectList {
             })
     }
 
-    /// 顶部栏头（严格保持 `ui::PANEL_HEADER_H = 30px`，与右侧工作台页签条底边线齐平）：
+    /// 顶部栏头（严格保持 `ui::PANEL_HEADER_H = 30px`，与右侧文档页工具栏底边线齐平）：
     /// 左侧标题 + 轻量计数胶囊，右侧精炼工具按钮组（筛选 / 全部折叠展开 / `+` 添加菜单）。
     fn render_list_header(
         &self,
@@ -4972,12 +4972,13 @@ impl ProjectList {
 
         div()
             .id("project-list-header")
+            .debug_selector(|| "project-list-header".into())
             .flex()
             .items_center()
             .justify_between()
             .gap(px(6.0))
             .px(px(10.0))
-            // 高度与右侧工作台页签条对齐(见 `ui::PANEL_HEADER_H`),不靠内衬凑
+            // 高度与右侧文档页工具栏对齐(见 `ui::PANEL_HEADER_H`),不靠内衬凑
             .h(px(ui::PANEL_HEADER_H))
             .flex_none()
             .border_b_1()

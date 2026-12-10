@@ -612,8 +612,6 @@ impl FileViewer {
         let view = cx.entity().downgrade();
         Some(
             super::toolbar_outline_button("file-viewer-annotate", t("gitGutter", "annotate"))
-                .flex()
-                .items_center()
                 .gap(px(6.0))
                 .when(on, |el| {
                     el.text_color(ui::accent()).border_color(ui::accent())
