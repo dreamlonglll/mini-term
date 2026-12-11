@@ -4,6 +4,7 @@ import type { CommandSlot } from './commandSlot';
 import type {
   HistoryFailReason,
   MirrorMessage,
+  MobileGuiDriver,
   MobileHistorySession,
   MobileLauncher,
   MobilePane,
@@ -48,6 +49,10 @@ export interface MirrorState extends CommandSlot {
   paneId: string;
   /** 该 pane 的展示名(从列表带入) */
   title: string;
+  /** 会话形态: 'agent' = PC 原生 GUI 会话(无终端视图); 缺省 = 终端会话 */
+  sessionKind?: string;
+  /** GUI 会话驱动标识('claude' / 'codex' / 'agy') */
+  driver?: string;
   /** 已加载的消息,按 seq 升序(重订阅快照与已有消息的合并规则见 `mirrorMerge.ts`) */
   messages: MirrorMessage[];
   /** 是否还有更早历史可分页 */
@@ -135,12 +140,16 @@ export interface RelayStore {
   supportsAttachments: boolean;
   /** 桌面端是否支持提问卡片整组批量作答(含多选与自定义文本) */
   supportsQuestionBatch: boolean;
+  /** 桌面端是否支持 PC 原生 GUI 会话(含审批卡片 / 中断 / 发起 GUI 会话) */
+  supportsAgentSessions: boolean;
   /** 首页分段标签:活跃会话 / 历史会话 */
   homeTab: HomeTab;
   /** 项目列表(全部项目,含没有活跃会话的;来自桌面端快照/增量) */
   projects: MobileProject[];
   /** 可用的 AI 启动器(只有 id 与展示名) */
   launchers: MobileLauncher[];
+  /** 桌面端已探测可用的原生 GUI 会话驱动(Claude / Codex / Antigravity) */
+  guiDrivers: MobileGuiDriver[];
   /** 当前打开的对话镜像;null = 不在镜像页 */
   mirror: MirrorState | null;
   /** 当前打开的项目历史列表;null = 不在历史列表页 */
@@ -166,9 +175,11 @@ export const useRelayStore = create<RelayStore>(() => ({
   supportsInputAssist: false,
   supportsAttachments: false,
   supportsQuestionBatch: false,
+  supportsAgentSessions: false,
   homeTab: 'active',
   projects: [],
   launchers: [],
+  guiDrivers: [],
   mirror: null,
   historyList: null,
   historyPreview: null,
@@ -186,9 +197,11 @@ export function resetDesktopSessionState() {
     supportsInputAssist: false,
     supportsAttachments: false,
     supportsQuestionBatch: false,
+    supportsAgentSessions: false,
     homeTab: 'active',
     projects: [],
     launchers: [],
+    guiDrivers: [],
     mirror: null,
     historyList: null,
     historyPreview: null,

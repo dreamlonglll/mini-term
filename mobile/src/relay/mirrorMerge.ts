@@ -47,7 +47,10 @@ function sameMessage(a: MirrorMessage, b: MirrorMessage): boolean {
     (a.questionId ?? '') === (b.questionId ?? '') &&
     (a.refSeq ?? -1) === (b.refSeq ?? -1) &&
     (a.toolName ?? '') === (b.toolName ?? '') &&
-    (a.toolTarget ?? '') === (b.toolTarget ?? '')
+    (a.toolTarget ?? '') === (b.toolTarget ?? '') &&
+    (a.toolStatus ?? '') === (b.toolStatus ?? '') &&
+    (a.approval?.requestId ?? '') === (b.approval?.requestId ?? '') &&
+    (a.approvalOutcome ?? '') === (b.approvalOutcome ?? '')
   );
 }
 
@@ -122,6 +125,60 @@ export function appendMirrorMessages(
   const last = existing.length > 0 ? existing[existing.length - 1].seq : -1;
   const fresh = normalize(incoming).filter((m) => m.seq > last);
   return fresh.length > 0 ? [...existing, ...fresh] : existing;
+}
+
+/**
+ * 原地更新或按 seq 升序插入(PC 原生 GUI 会话的流式输出与工具状态更新)。
+ *
+ * - 已存在同 seq 且逐字段完全相同 → 沿用旧对象引用(不触发行重渲染);
+ * - 已存在同 seq 但内容/状态变化 → 原地替换该条;
+ * - 不存在的 seq → 按 seq 升序插入/追加;
+ * - 整批没有任何变化 → 返回原数组(引用不变)。
+ */
+export function upsertMirrorMessages(
+  existing: MirrorMessage[],
+  incoming: MirrorMessage[],
+): MirrorMessage[] {
+  const norm = normalize(incoming);
+  if (norm.length === 0) return existing;
+  if (existing.length === 0) return norm;
+
+  const incomingBySeq = new Map<number, MirrorMessage>();
+  for (const m of norm) incomingBySeq.set(m.seq, m);
+
+  let changed = false;
+  const updated: MirrorMessage[] = existing.map((old) => {
+    const next = incomingBySeq.get(old.seq);
+    if (!next) return old;
+    incomingBySeq.delete(old.seq);
+    if (identical(old, next)) return old;
+    changed = true;
+    return next;
+  });
+
+  if (incomingBySeq.size === 0) {
+    return changed ? updated : existing;
+  }
+
+  // 合并剩余的新 seq，保持升序
+  const inserted = [...incomingBySeq.values()].sort((a, b) => a.seq - b.seq);
+  const lastExistingSeq = updated[updated.length - 1].seq;
+  if (inserted[0].seq > lastExistingSeq) {
+    return [...updated, ...inserted];
+  }
+  const merged: MirrorMessage[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < updated.length && j < inserted.length) {
+    if (updated[i].seq < inserted[j].seq) {
+      merged.push(updated[i++]);
+    } else {
+      merged.push(inserted[j++]);
+    }
+  }
+  while (i < updated.length) merged.push(updated[i++]);
+  while (j < inserted.length) merged.push(inserted[j++]);
+  return merged;
 }
 
 /** 分页加载更早:只收 seq 比已有第一条小的,接在头部。 */

@@ -113,6 +113,7 @@ impl StoreEvent {
                 | Self::PaneStatusChanged
                 | Self::PaneSessionChanged
                 | Self::PaneRenamed
+                | Self::AgentSessionsChanged
                 | Self::Config(ConfigSection::MobileRelay)
         )
     }
@@ -487,6 +488,7 @@ mod tests {
                 StoreEvent::PaneStatusChanged,
                 StoreEvent::PaneSessionChanged,
                 StoreEvent::PaneRenamed,
+                StoreEvent::AgentSessionsChanged,
                 StoreEvent::Config(ConfigSection::MobileRelay),
             ]
         );

@@ -343,17 +343,19 @@ class _MirrorScreenState extends State<MirrorScreen> {
     widget.controller.setMirrorViewMode(UiMirrorViewMode.terminal);
   }
 
-  String _receiptText(UiCommandReceipt receipt) {
+  String _receiptText(UiCommandReceipt receipt, {required bool isAgentSession}) {
     final s = widget.controller.strings;
     switch (receipt.kind) {
       case UiReceiptKind.ok:
-        return s.receiptOk;
+        return isAgentSession ? s.agentReceiptOk : s.receiptOk;
       case UiReceiptKind.failed:
         final reason = switch (receipt.failReason) {
           UiCommandFailReason.desktopOffline => 'desktopOffline',
           UiCommandFailReason.paneNotFound => 'paneNotFound',
           UiCommandFailReason.writeFailed => 'writeFailed',
           UiCommandFailReason.questionNotPending => 'questionNotPending',
+          UiCommandFailReason.interactionNotPending => 'interactionNotPending',
+          UiCommandFailReason.notSupported => 'notSupported',
           UiCommandFailReason.attachmentNotReady => 'attachmentNotReady',
           null => null,
         };
@@ -511,6 +513,35 @@ class _MirrorScreenState extends State<MirrorScreen> {
                 answers: answers,
               ),
             ),
+          UiMirrorRowKind.approval => ApprovalCardWidget(
+              row: row,
+              strings: s,
+              canInteract: !mirror.closed && !linkDown && !offline,
+              sending: sending,
+              onReply: (requestId, action, {reason, suggestionPayload}) =>
+                  widget.controller.replyApproval(
+                requestId: requestId,
+                action: action,
+                reason: reason,
+                suggestionPayload: suggestionPayload,
+              ),
+            ),
+          UiMirrorRowKind.approvalResolved => ApprovalResolvedRowWidget(
+              message: row.message!,
+              strings: s,
+            ),
+          UiMirrorRowKind.thinking => ThinkingCardWidget(
+              message: row.message!,
+              strings: s,
+            ),
+          UiMirrorRowKind.plan => PlanCardWidget(
+              message: row.message!,
+              strings: s,
+            ),
+          UiMirrorRowKind.notice => NoticeRowWidget(
+              message: row.message!,
+              strings: s,
+            ),
         },
       );
     }
@@ -587,20 +618,29 @@ class _MirrorScreenState extends State<MirrorScreen> {
         final needsAttention = pane?.needsAttention ?? false;
         final effectiveAttention = status != 'error' && needsAttention;
         final lightKind = paneLightFromState(status, needsAttention);
+        final isAgentSession = mirror.sessionKind == 'agent' ||
+            pane?.sessionKind == 'agent';
+        final canUseTerminal = st.supportsTerminalView && !isAgentSession;
 
         final linkDown = widget.controller.linkDown;
         final offline = widget.controller.desktopOffline;
         final sending = mirror.pendingCommandId != null;
         final disabled = mirror.closed || offline;
         final canSend = !disabled && !linkDown && !sending;
+        final canStopAgent = isAgentSession &&
+            st.supportsAgentSessions &&
+            status == 'ai-working' &&
+            !disabled &&
+            !linkDown;
         final assistEnabled = st.supportsInputAssist && !disabled && !linkDown;
         final attachEnabled = st.supportsAttachments && !disabled;
         final attachments = widget.controller.attachmentsForPane(mirror.paneId);
         final attachWaitingForLink = (linkDown || offline) &&
             attachments.any((a) => a.state == UiAttachmentState.queued);
-        final isTerminal = mirror.viewMode == UiMirrorViewMode.terminal &&
-            st.supportsTerminalView;
+        final isTerminal =
+            canUseTerminal && mirror.viewMode == UiMirrorViewMode.terminal;
 
+        final activeApproval = hasActiveApproval(mirror.rows);
         final answerableQuestion = hasAnswerableQuestion(
           mirror.rows,
           supportsQuestionBatch: st.supportsQuestionBatch,
@@ -612,9 +652,12 @@ class _MirrorScreenState extends State<MirrorScreen> {
           paneStatus: pane?.status ?? (mirror.closed ? 'error' : null),
           needsAttention: needsAttention,
           hasAnswerableQuestion: answerableQuestion,
+          hasActiveApproval: activeApproval,
+          isAgentSession: isAgentSession,
         );
-        final isTerminalGuide = activity == MirrorActivityKind.terminalGuide;
-        final canOpenTerminal = st.supportsTerminalView && !mirror.closed;
+        final isTerminalGuide =
+            activity == MirrorActivityKind.terminalGuide && !isAgentSession;
+        final canOpenTerminal = canUseTerminal && !mirror.closed;
         final showTerminalDot =
             !isTerminal && isTerminalGuide && canOpenTerminal;
         final showEmptyTerminalGuide =
@@ -628,7 +671,9 @@ class _MirrorScreenState extends State<MirrorScreen> {
                 ? s.inputOfflinePlaceholder
                 : linkDown
                     ? s.inputLinkDownPlaceholder
-                    : s.inputPlaceholder;
+                    : (isAgentSession
+                        ? s.agentInputPlaceholder
+                        : s.inputPlaceholder);
 
         return PopScope(
           onPopInvokedWithResult: (didPop, _) {
@@ -658,15 +703,46 @@ class _MirrorScreenState extends State<MirrorScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        mirror.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w600,
-                          color: c.textPrimary,
-                        ),
+                      Row(
+                        children: [
+                          if (isAgentSession) ...[
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: c.accentSoft,
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: c.accent.withValues(alpha: 0.4),
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: Text(
+                                s.guiSessionBadge,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: c.accent,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
+                            child: Text(
+                              mirror.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 2),
                       Row(
@@ -692,7 +768,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
                 ),
               ),
               actions: [
-                if (st.supportsTerminalView)
+                if (canUseTerminal)
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: Center(
@@ -778,7 +854,10 @@ class _MirrorScreenState extends State<MirrorScreen> {
                         if (mirror.receipt != null)
                           _ReceiptBanner(
                             receipt: mirror.receipt!,
-                            text: _receiptText(mirror.receipt!),
+                            text: _receiptText(
+                              mirror.receipt!,
+                              isAgentSession: isAgentSession,
+                            ),
                             onDismiss: widget.controller.clearCommandReceipt,
                           ),
                         const SafeArea(top: false, child: SizedBox.shrink()),
@@ -799,7 +878,7 @@ class _MirrorScreenState extends State<MirrorScreen> {
                             linkDown: linkDown,
                             offline: offline,
                             sending: sending,
-                            supportsTerminalView: st.supportsTerminalView,
+                            supportsTerminalView: canUseTerminal,
                             supportsQuestionBatch: st.supportsQuestionBatch,
                             showEmptyTerminalGuide: showEmptyTerminalGuide,
                           ),
@@ -857,8 +936,9 @@ class _MirrorScreenState extends State<MirrorScreen> {
                       canOpenTerminal: canOpenTerminal,
                       onOpenTerminal: _switchToTerminal,
                     )
-                  // 常规活动提示条（工作中 / 等待作答上方卡片）
-                  else if (activity == MirrorActivityKind.answer ||
+                  // 常规活动提示条（工作中 / 等待审批 / 等待作答上方卡片）
+                  else if (activity == MirrorActivityKind.approval ||
+                      activity == MirrorActivityKind.answer ||
                       activity == MirrorActivityKind.working)
                     Container(
                       width: double.infinity,
@@ -875,22 +955,24 @@ class _MirrorScreenState extends State<MirrorScreen> {
                       child: Row(
                         children: [
                           StatusDot(
-                            kind: activity == MirrorActivityKind.answer
-                                ? PaneLightKind.attention
-                                : PaneLightKind.working,
+                            kind: activity == MirrorActivityKind.working
+                                ? PaneLightKind.working
+                                : PaneLightKind.attention,
                             size: 7,
                           ),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              activity == MirrorActivityKind.answer
-                                  ? s.activityAnswerAbove
-                                  : s.activityWorking,
+                              activity == MirrorActivityKind.approval
+                                  ? s.activityApprovalAbove
+                                  : activity == MirrorActivityKind.answer
+                                      ? s.activityAnswerAbove
+                                      : s.activityWorking,
                               style: TextStyle(
                                 fontSize: 12.5,
-                                color: activity == MirrorActivityKind.answer
-                                    ? c.attention
-                                    : c.textSecondary,
+                                color: activity == MirrorActivityKind.working
+                                    ? c.textSecondary
+                                    : c.attention,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
@@ -936,7 +1018,10 @@ class _MirrorScreenState extends State<MirrorScreen> {
                   if (mirror.receipt != null)
                     _ReceiptBanner(
                       receipt: mirror.receipt!,
-                      text: _receiptText(mirror.receipt!),
+                      text: _receiptText(
+                        mirror.receipt!,
+                        isAgentSession: isAgentSession,
+                      ),
                       onDismiss: widget.controller.clearCommandReceipt,
                     ),
 
@@ -1053,6 +1138,38 @@ class _MirrorScreenState extends State<MirrorScreen> {
                                         ),
                                       ),
                                     ),
+                                    if (canStopAgent) ...[
+                                      const SizedBox(width: 8),
+                                      SizedBox(
+                                        width: 42,
+                                        height: 42,
+                                        child: IconButton.filledTonal(
+                                          tooltip: s.stopTooltip,
+                                          style: IconButton.styleFrom(
+                                            backgroundColor:
+                                                c.error.withValues(alpha: 0.16),
+                                            foregroundColor: c.error,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                              side: BorderSide(
+                                                color: c.error.withValues(
+                                                  alpha: 0.5,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          onPressed: () {
+                                            HapticFeedback.mediumImpact();
+                                            widget.controller.interruptSession();
+                                          },
+                                          icon: const Icon(
+                                            Icons.stop_rounded,
+                                            size: 21,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                     const SizedBox(width: 8),
                                     SizedBox(
                                       width: 42,

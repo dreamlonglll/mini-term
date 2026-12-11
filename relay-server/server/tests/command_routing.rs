@@ -732,3 +732,177 @@ async fn history_and_resume_route_both_ways_and_reject_offline() {
         })
     );
 }
+
+#[tokio::test]
+async fn agent_session_upsert_approval_interrupt_and_start_gui_route_and_reject_offline() {
+    use mt_relay_protocol::{ApprovalAction, MirrorMessage};
+
+    let addr = spawn_relay().await;
+    let mut desktop = desktop_handshake(addr).await;
+    let mut mobile = paired_mobile(addr, &mut desktop).await;
+
+    // 1. 订阅 GUI pane 后 MirrorUpsert 按订阅过滤转发到移动端
+    send_json(
+        &mut mobile,
+        &MobileToRelay::SubscribePane {
+            pane_id: "agent:s1".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::SubscribePane {
+            pane_id: "agent:s1".into(),
+        })
+    );
+    let msg = MirrorMessage {
+        seq: 10_000,
+        source: "assistant".into(),
+        content: "streaming...".into(),
+        ..Default::default()
+    };
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::MirrorUpsert {
+            pane_id: "agent:s1".into(),
+            messages: vec![msg.clone()],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::MirrorUpsert {
+            pane_id: "agent:s1".into(),
+            messages: vec![msg],
+        })
+    );
+
+    // 2. ReplyApproval / InterruptSession / StartGuiSession 正常路由到桌面端
+    send_json(
+        &mut mobile,
+        &MobileToRelay::ReplyApproval {
+            pane_id: "agent:s1".into(),
+            command_id: "ap-1".into(),
+            request_id: "req-1".into(),
+            action: ApprovalAction::AllowOnce,
+            reason: None,
+            suggestion_payload: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::ReplyApproval {
+            pane_id: "agent:s1".into(),
+            command_id: "ap-1".into(),
+            request_id: "req-1".into(),
+            action: ApprovalAction::AllowOnce,
+            reason: None,
+            suggestion_payload: None,
+        })
+    );
+
+    send_json(
+        &mut mobile,
+        &MobileToRelay::InterruptSession {
+            pane_id: "agent:s1".into(),
+            command_id: "int-1".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::InterruptSession {
+            pane_id: "agent:s1".into(),
+            command_id: "int-1".into(),
+        })
+    );
+
+    send_json(
+        &mut mobile,
+        &MobileToRelay::StartGuiSession {
+            request_id: "gui-1".into(),
+            project_id: "p1".into(),
+            driver: "claude".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::StartGuiSession {
+            request_id: "gui-1".into(),
+            project_id: "p1".into(),
+            driver: "claude".into(),
+        })
+    );
+
+    // 3. 桌面端离线时三类新指令均离线即拒
+    desktop.close(None).await.unwrap();
+    drop(desktop);
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::Presence {
+            desktop_online: false,
+            desktop_name: None,
+        })
+    );
+
+    send_json(
+        &mut mobile,
+        &MobileToRelay::ReplyApproval {
+            pane_id: "agent:s1".into(),
+            command_id: "ap-off".into(),
+            request_id: "req-1".into(),
+            action: ApprovalAction::Deny,
+            reason: Some("no".into()),
+            suggestion_payload: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::CommandReceipt {
+            pane_id: "agent:s1".into(),
+            command_id: "ap-off".into(),
+            ok: false,
+            reason: Some(CommandFailReason::DesktopOffline),
+        })
+    );
+
+    send_json(
+        &mut mobile,
+        &MobileToRelay::InterruptSession {
+            pane_id: "agent:s1".into(),
+            command_id: "int-off".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::CommandReceipt {
+            pane_id: "agent:s1".into(),
+            command_id: "int-off".into(),
+            ok: false,
+            reason: Some(CommandFailReason::DesktopOffline),
+        })
+    );
+
+    send_json(
+        &mut mobile,
+        &MobileToRelay::StartGuiSession {
+            request_id: "gui-off".into(),
+            project_id: "p1".into(),
+            driver: "claude".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::StartSessionReceipt {
+            request_id: "gui-off".into(),
+            ok: false,
+            pane_id: None,
+            reason: Some(StartSessionFailReason::DesktopOffline),
+        })
+    );
+}

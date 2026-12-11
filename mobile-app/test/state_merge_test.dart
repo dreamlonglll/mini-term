@@ -17,6 +17,7 @@ UiMirrorRow _row(int key, String content) => UiMirrorRow(
       questionActive: false,
       questionAnswered: false,
       answeredLabels: const [],
+      approvalActive: false,
     );
 
 UiTerminalScreen _screen(int cursorCol) => UiTerminalScreen(
@@ -46,6 +47,7 @@ UiMirrorState _mirror({
       loadingOlder: loadingOlder,
       closed: false,
       hasActiveQuestion: false,
+      hasActiveApproval: false,
       pendingCommandId: 'cmd-1',
       answeredProgress: const {},
       viewMode: UiMirrorViewMode.terminal,
@@ -99,8 +101,10 @@ UiState _state({
       supportsInputAssist: true,
       supportsAttachments: true,
       supportsQuestionBatch: true,
+      supportsAgentSessions: true,
       projects: const [],
       launchers: const [],
+      guiDrivers: const [],
       mirror: mirror,
       historyPreview: historyPreview,
       assist: const UiAssistState(),

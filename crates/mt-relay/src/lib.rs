@@ -69,17 +69,19 @@ pub mod relay;
 mod util;
 
 pub use host::{
-    AiLauncher, HookSessionId, HostTerminalScreen, NoopRelayHost, RelayEvents, RelayHost,
-    RelayProject, TerminalLine, TerminalSpan,
+    AgentAttachment, AiLauncher, ApprovalAction, CommandFailReason, HookSessionId, HostAgentMirror,
+    HostTerminalScreen, MirrorApproval, MirrorApprovalSuggestion, MirrorMessage,
+    MirrorQuestionItem, MirrorQuestionOption, MobileGuiDriver, MobileSkillItem, NoopRelayHost,
+    QuestionAnswerItem, RelayEvents, RelayHost, RelayProject, TerminalLine, TerminalSpan,
 };
 pub use mirror::{
     MIRROR_PAGE_SIZE, MirrorAgent, MirrorParser, agent_has_session_log, history_slice,
 };
 pub use relay::{
     DesktopIdentity, MobileRelayManager, MobileRelayStatusPayload, RenamePanePayload,
-    ResumeSessionPayload, StartSessionPayload, SyncPane, SyncProject, UploadLandError,
-    UploadLanded, UploadLanding, UploadReceivedPayload, can_start_session, check_launcher_command,
-    default_desktop_name, relay_url_needs_tls_warning,
+    ResumeSessionPayload, StartGuiSessionPayload, StartSessionPayload, SyncPane, SyncProject,
+    UploadLandError, UploadLanded, UploadLanding, UploadReceivedPayload, can_start_session,
+    check_launcher_command, default_desktop_name, relay_url_needs_tls_warning,
 };
 
 /// 发起会话失败的**闭集**原因(协议类型)。

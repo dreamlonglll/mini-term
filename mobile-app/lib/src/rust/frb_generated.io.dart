@@ -111,6 +111,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiHistorySession dco_decode_box_autoadd_ui_history_session(dynamic raw);
 
   @protected
+  UiMirrorApproval dco_decode_box_autoadd_ui_mirror_approval(dynamic raw);
+
+  @protected
   UiMirrorMessage dco_decode_box_autoadd_ui_mirror_message(dynamic raw);
 
   @protected
@@ -158,7 +161,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_list_record_string_list_ui_attachment(dynamic raw);
 
   @protected
+  List<UiApprovalAction> dco_decode_list_ui_approval_action(dynamic raw);
+
+  @protected
+  List<UiApprovalSuggestion> dco_decode_list_ui_approval_suggestion(
+    dynamic raw,
+  );
+
+  @protected
   List<UiAttachment> dco_decode_list_ui_attachment(dynamic raw);
+
+  @protected
+  List<UiGuiDriver> dco_decode_list_ui_gui_driver(dynamic raw);
 
   @protected
   List<UiHistorySession> dco_decode_list_ui_history_session(dynamic raw);
@@ -263,6 +277,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiMirrorApproval? dco_decode_opt_box_autoadd_ui_mirror_approval(dynamic raw);
+
+  @protected
   UiMirrorMessage? dco_decode_opt_box_autoadd_ui_mirror_message(dynamic raw);
 
   @protected
@@ -305,6 +322,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_u_8(dynamic raw);
 
   @protected
+  UiApprovalAction dco_decode_ui_approval_action(dynamic raw);
+
+  @protected
+  UiApprovalSuggestion dco_decode_ui_approval_suggestion(dynamic raw);
+
+  @protected
   UiAssistFailReason dco_decode_ui_assist_fail_reason(dynamic raw);
 
   @protected
@@ -332,6 +355,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiFilesAssistState dco_decode_ui_files_assist_state(dynamic raw);
 
   @protected
+  UiGuiDriver dco_decode_ui_gui_driver(dynamic raw);
+
+  @protected
   UiHistoryFailReason dco_decode_ui_history_fail_reason(dynamic raw);
 
   @protected
@@ -345,6 +371,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiLauncher dco_decode_ui_launcher(dynamic raw);
+
+  @protected
+  UiMirrorApproval dco_decode_ui_mirror_approval(dynamic raw);
 
   @protected
   UiMirrorMessage dco_decode_ui_mirror_message(dynamic raw);
@@ -538,6 +567,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiMirrorApproval sse_decode_box_autoadd_ui_mirror_approval(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiMirrorMessage sse_decode_box_autoadd_ui_mirror_message(
     SseDeserializer deserializer,
   );
@@ -599,9 +633,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<UiApprovalAction> sse_decode_list_ui_approval_action(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UiApprovalSuggestion> sse_decode_list_ui_approval_suggestion(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<UiAttachment> sse_decode_list_ui_attachment(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<UiGuiDriver> sse_decode_list_ui_gui_driver(SseDeserializer deserializer);
 
   @protected
   List<UiHistorySession> sse_decode_list_ui_history_session(
@@ -726,6 +773,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiMirrorApproval? sse_decode_opt_box_autoadd_ui_mirror_approval(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiMirrorMessage? sse_decode_opt_box_autoadd_ui_mirror_message(
     SseDeserializer deserializer,
   );
@@ -780,6 +832,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_u_8(SseDeserializer deserializer);
 
   @protected
+  UiApprovalAction sse_decode_ui_approval_action(SseDeserializer deserializer);
+
+  @protected
+  UiApprovalSuggestion sse_decode_ui_approval_suggestion(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiAssistFailReason sse_decode_ui_assist_fail_reason(
     SseDeserializer deserializer,
   );
@@ -819,6 +879,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  UiGuiDriver sse_decode_ui_gui_driver(SseDeserializer deserializer);
+
+  @protected
   UiHistoryFailReason sse_decode_ui_history_fail_reason(
     SseDeserializer deserializer,
   );
@@ -838,6 +901,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiLauncher sse_decode_ui_launcher(SseDeserializer deserializer);
+
+  @protected
+  UiMirrorApproval sse_decode_ui_mirror_approval(SseDeserializer deserializer);
 
   @protected
   UiMirrorMessage sse_decode_ui_mirror_message(SseDeserializer deserializer);
@@ -1061,6 +1127,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_ui_mirror_approval(
+    UiMirrorApproval self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_ui_mirror_message(
     UiMirrorMessage self,
     SseSerializer serializer,
@@ -1136,8 +1208,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_ui_approval_action(
+    List<UiApprovalAction> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_approval_suggestion(
+    List<UiApprovalSuggestion> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_ui_attachment(
     List<UiAttachment> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ui_gui_driver(
+    List<UiGuiDriver> self,
     SseSerializer serializer,
   );
 
@@ -1301,6 +1391,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_ui_mirror_approval(
+    UiMirrorApproval? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_ui_mirror_message(
     UiMirrorMessage? self,
     SseSerializer serializer,
@@ -1364,6 +1460,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_u_8(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_ui_approval_action(
+    UiApprovalAction self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_approval_suggestion(
+    UiApprovalSuggestion self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ui_assist_fail_reason(
     UiAssistFailReason self,
     SseSerializer serializer,
@@ -1412,6 +1520,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_ui_gui_driver(UiGuiDriver self, SseSerializer serializer);
+
+  @protected
   void sse_encode_ui_history_fail_reason(
     UiHistoryFailReason self,
     SseSerializer serializer,
@@ -1437,6 +1548,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ui_launcher(UiLauncher self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ui_mirror_approval(
+    UiMirrorApproval self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_ui_mirror_message(

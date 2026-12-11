@@ -379,8 +379,11 @@ const SHARED_DTOS = [
   'MobilePane',
   'MobileProject',
   'MobileLauncher',
+  'MobileGuiDriver',
   'MobileHistorySession',
   'MirrorMessage',
+  'MirrorApproval',
+  'MirrorApprovalSuggestion',
   'MirrorQuestionItem',
   'MirrorQuestionOption',
   'TerminalLine',
@@ -398,6 +401,7 @@ const SHARED_ENUMS = [
   'AssistFailReason',
   'TerminalKey',
   'UploadFailReason',
+  'ApprovalAction',
 ];
 
 test('中转协议:PROTOCOL_VERSION 在 Rust 与 TS 两侧一致', () => {

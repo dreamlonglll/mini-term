@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use flutter_rust_bridge::frb;
 
 use crate::api::types::{
-    UiHistorySession, UiMirrorViewMode, UiParsedLink, UiQuestionAnswerItem, UiSavedDesktop,
-    UiState, UiTerminalKey, UiUploadFileInput,
+    UiApprovalAction, UiHistorySession, UiMirrorViewMode, UiParsedLink, UiQuestionAnswerItem,
+    UiSavedDesktop, UiState, UiTerminalKey, UiUploadFileInput,
 };
 use crate::client::MobileClientCore;
 use crate::frb_generated::StreamSink;
@@ -152,6 +152,24 @@ impl MobileRelayClient {
             .await
     }
 
+    /// 响应 PC 原生 GUI 会话的挂起审批卡片（工具权限审批 / 计划审批）。
+    pub async fn reply_approval(
+        &self,
+        request_id: String,
+        action: UiApprovalAction,
+        reason: Option<String>,
+        suggestion_payload: Option<String>,
+    ) -> bool {
+        self.core
+            .reply_approval(request_id, action, reason, suggestion_payload)
+            .await
+    }
+
+    /// 停止/打断当前 PC 原生 GUI 会话正在运行的回合。
+    pub async fn interrupt_session(&self) -> bool {
+        self.core.interrupt_session().await
+    }
+
     /// 清除当前指令回执提示。
     #[frb(sync)]
     pub fn clear_command_receipt(&self) {
@@ -183,6 +201,18 @@ impl MobileRelayClient {
     ) -> bool {
         self.core
             .start_ai_session(project_id, project_name, launcher_id)
+            .await
+    }
+
+    /// 在指定项目使用指定驱动新开一个 PC 原生 GUI 会话（Claude Code / Codex / Antigravity）。
+    pub async fn start_gui_session(
+        &self,
+        project_id: String,
+        project_name: String,
+        driver: String,
+    ) -> bool {
+        self.core
+            .start_gui_session(project_id, project_name, driver)
             .await
     }
 

@@ -56,6 +56,32 @@ pub enum LandJob {
     },
 }
 
+/// 按 pane 定位并规划这份附件的落点（兼容终端 PTY pane 与 PC 原生 GUI 会话 pane）。
+pub fn land_job_for_pane(
+    store: &AppStore,
+    pane_id: &str,
+    pty_id: Option<u32>,
+) -> Result<LandJob, UploadLandError> {
+    if let Some(pty_id) = pty_id {
+        return land_job(store, pty_id);
+    }
+    let pane_gone = || UploadLandError {
+        reason: UploadFailReason::PaneNotFound,
+        detail: None,
+    };
+    let sid =
+        mt_app_core::agent_session::AgentSessionId::from_tracker_id(pane_id).ok_or_else(pane_gone)?;
+    let (project_id, _) = store.find_agent_pane(&sid).ok_or_else(pane_gone)?;
+    let project_root = store
+        .project(&project_id)
+        .map(|p| p.path.clone())
+        .ok_or_else(pane_gone)?;
+    Ok(LandJob::Project {
+        project_root,
+        target: PasteTarget::Local,
+    })
+}
+
 /// 按 pane 所属项目与粘贴目标定下这份附件怎么落(读 store,主线程调)。
 ///
 /// pane 已经不在了回 `PaneNotFound`;SSH 项目的连接被删(断链)回 `RemoteFailed`,

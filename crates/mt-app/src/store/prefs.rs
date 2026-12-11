@@ -899,6 +899,12 @@ impl AppStore {
     /// 这里不再叠加任何收敛,否则两处限长会打架。
     pub fn rename_pane_by_id(&mut self, pane_id: &str, title: &str, cx: &mut Context<Self>) {
         if rename_pane_in_states(&mut self.project_states, pane_id, title) {
+            if let Some(sid) = mt_app_core::agent_session::AgentSessionId::from_tracker_id(pane_id)
+                && !title.is_empty()
+            {
+                self.agent_manager.rename_session(&sid, title.to_string());
+                self.sync_agent_summaries();
+            }
             cx.changed(StoreEvent::PaneRenamed);
         }
     }

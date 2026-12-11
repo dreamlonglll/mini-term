@@ -7,7 +7,33 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+
+enum UiApprovalAction {
+  allowOnce,
+  allowForSession,
+  allowWithSuggestion,
+  deny,
+  cancelTurn,
+}
+
+class UiApprovalSuggestion {
+  final String label;
+  final String payloadJson;
+
+  const UiApprovalSuggestion({required this.label, required this.payloadJson});
+
+  @override
+  int get hashCode => label.hashCode ^ payloadJson.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiApprovalSuggestion &&
+          runtimeType == other.runtimeType &&
+          label == other.label &&
+          payloadJson == other.payloadJson;
+}
 
 enum UiAssistFailReason {
   desktopOffline,
@@ -123,6 +149,8 @@ enum UiCommandFailReason {
   paneNotFound,
   writeFailed,
   questionNotPending,
+  interactionNotPending,
+  notSupported,
   attachmentNotReady,
 }
 
@@ -196,6 +224,24 @@ class UiFilesAssistState {
           files == other.files &&
           truncated == other.truncated &&
           error == other.error;
+}
+
+class UiGuiDriver {
+  final String id;
+  final String name;
+
+  const UiGuiDriver({required this.id, required this.name});
+
+  @override
+  int get hashCode => id.hashCode ^ name.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiGuiDriver &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name;
 }
 
 enum UiHistoryFailReason {
@@ -358,6 +404,59 @@ class UiLauncher {
           name == other.name;
 }
 
+class UiMirrorApproval {
+  final String requestId;
+
+  /// `"tool"` | `"plan"`
+  final String approvalKind;
+  final String toolName;
+  final String title;
+  final String detail;
+  final String? path;
+  final String? reason;
+  final List<UiApprovalSuggestion> suggestions;
+  final List<UiApprovalAction> availableDecisions;
+
+  const UiMirrorApproval({
+    required this.requestId,
+    required this.approvalKind,
+    required this.toolName,
+    required this.title,
+    required this.detail,
+    this.path,
+    this.reason,
+    required this.suggestions,
+    required this.availableDecisions,
+  });
+
+  @override
+  int get hashCode =>
+      requestId.hashCode ^
+      approvalKind.hashCode ^
+      toolName.hashCode ^
+      title.hashCode ^
+      detail.hashCode ^
+      path.hashCode ^
+      reason.hashCode ^
+      suggestions.hashCode ^
+      availableDecisions.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiMirrorApproval &&
+          runtimeType == other.runtimeType &&
+          requestId == other.requestId &&
+          approvalKind == other.approvalKind &&
+          toolName == other.toolName &&
+          title == other.title &&
+          detail == other.detail &&
+          path == other.path &&
+          reason == other.reason &&
+          suggestions == other.suggestions &&
+          availableDecisions == other.availableDecisions;
+}
+
 class UiMirrorMessage {
   final PlatformInt64 seq;
   final String source;
@@ -370,6 +469,9 @@ class UiMirrorMessage {
   final List<String> labels;
   final String? toolName;
   final String? toolTarget;
+  final String? toolStatus;
+  final UiMirrorApproval? approval;
+  final String? approvalOutcome;
 
   const UiMirrorMessage({
     required this.seq,
@@ -383,6 +485,9 @@ class UiMirrorMessage {
     required this.labels,
     this.toolName,
     this.toolTarget,
+    this.toolStatus,
+    this.approval,
+    this.approvalOutcome,
   });
 
   @override
@@ -397,7 +502,10 @@ class UiMirrorMessage {
       refSeq.hashCode ^
       labels.hashCode ^
       toolName.hashCode ^
-      toolTarget.hashCode;
+      toolTarget.hashCode ^
+      toolStatus.hashCode ^
+      approval.hashCode ^
+      approvalOutcome.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -414,14 +522,17 @@ class UiMirrorMessage {
           refSeq == other.refSeq &&
           labels == other.labels &&
           toolName == other.toolName &&
-          toolTarget == other.toolTarget;
+          toolTarget == other.toolTarget &&
+          toolStatus == other.toolStatus &&
+          approval == other.approval &&
+          approvalOutcome == other.approvalOutcome;
 }
 
 class UiMirrorRow {
   final PlatformInt64 key;
   final UiMirrorRowKind kind;
 
-  /// `Message` / `Interrupt` / `Question` 时非空。
+  /// `Message` / `Interrupt` / `Question` / `Approval` / `ApprovalResolved` / `Thinking` / `Plan` / `Notice` 时非空。
   final UiMirrorMessage? message;
 
   /// `Tools` 时非空。
@@ -434,6 +545,9 @@ class UiMirrorRow {
   final bool questionAnswered;
   final List<String> answeredLabels;
 
+  /// `Approval` 时是否仍可点击审批。
+  final bool approvalActive;
+
   const UiMirrorRow({
     required this.key,
     required this.kind,
@@ -442,6 +556,7 @@ class UiMirrorRow {
     required this.questionActive,
     required this.questionAnswered,
     required this.answeredLabels,
+    required this.approvalActive,
   });
 
   @override
@@ -452,7 +567,8 @@ class UiMirrorRow {
       tools.hashCode ^
       questionActive.hashCode ^
       questionAnswered.hashCode ^
-      answeredLabels.hashCode;
+      answeredLabels.hashCode ^
+      approvalActive.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -465,14 +581,29 @@ class UiMirrorRow {
           tools == other.tools &&
           questionActive == other.questionActive &&
           questionAnswered == other.questionAnswered &&
-          answeredLabels == other.answeredLabels;
+          answeredLabels == other.answeredLabels &&
+          approvalActive == other.approvalActive;
 }
 
-enum UiMirrorRowKind { message, interrupt, question, tools }
+enum UiMirrorRowKind {
+  message,
+  interrupt,
+  question,
+  approval,
+  approvalResolved,
+  thinking,
+  plan,
+  notice,
+  tools,
+}
 
 class UiMirrorState {
   final String paneId;
   final String title;
+
+  /// `"agent"` = PC 原生 GUI 会话（禁止切换终端）；None = 终端会话。
+  final String? sessionKind;
+  final String? driver;
   final List<UiMirrorRow> rows;
 
   /// 为 true 时 `rows` 被省略为空：与上一份送达 Flutter 的同一 pane 的行完全相同，
@@ -483,6 +614,7 @@ class UiMirrorState {
   final bool loadingOlder;
   final bool closed;
   final bool hasActiveQuestion;
+  final bool hasActiveApproval;
   final String? pendingCommandId;
   final Map<PlatformInt64, int> answeredProgress;
   final UiCommandReceipt? receipt;
@@ -493,6 +625,8 @@ class UiMirrorState {
   const UiMirrorState({
     required this.paneId,
     required this.title,
+    this.sessionKind,
+    this.driver,
     required this.rows,
     required this.rowsUnchanged,
     required this.hasMore,
@@ -500,6 +634,7 @@ class UiMirrorState {
     required this.loadingOlder,
     required this.closed,
     required this.hasActiveQuestion,
+    required this.hasActiveApproval,
     this.pendingCommandId,
     required this.answeredProgress,
     this.receipt,
@@ -512,6 +647,8 @@ class UiMirrorState {
   int get hashCode =>
       paneId.hashCode ^
       title.hashCode ^
+      sessionKind.hashCode ^
+      driver.hashCode ^
       rows.hashCode ^
       rowsUnchanged.hashCode ^
       hasMore.hashCode ^
@@ -519,6 +656,7 @@ class UiMirrorState {
       loadingOlder.hashCode ^
       closed.hashCode ^
       hasActiveQuestion.hashCode ^
+      hasActiveApproval.hashCode ^
       pendingCommandId.hashCode ^
       answeredProgress.hashCode ^
       receipt.hashCode ^
@@ -533,6 +671,8 @@ class UiMirrorState {
           runtimeType == other.runtimeType &&
           paneId == other.paneId &&
           title == other.title &&
+          sessionKind == other.sessionKind &&
+          driver == other.driver &&
           rows == other.rows &&
           rowsUnchanged == other.rowsUnchanged &&
           hasMore == other.hasMore &&
@@ -540,6 +680,7 @@ class UiMirrorState {
           loadingOlder == other.loadingOlder &&
           closed == other.closed &&
           hasActiveQuestion == other.hasActiveQuestion &&
+          hasActiveApproval == other.hasActiveApproval &&
           pendingCommandId == other.pendingCommandId &&
           answeredProgress == other.answeredProgress &&
           receipt == other.receipt &&
@@ -558,11 +699,19 @@ class UiPane {
   final String status;
   final bool needsAttention;
 
+  /// `"agent"` = PC 原生 GUI 会话（不支持切换终端）；None = 终端会话。
+  final String? sessionKind;
+
+  /// GUI 会话驱动标识（`"claude"` / `"codex"` / `"agy"`）。
+  final String? driver;
+
   const UiPane({
     required this.paneId,
     required this.title,
     required this.status,
     required this.needsAttention,
+    this.sessionKind,
+    this.driver,
   });
 
   @override
@@ -570,7 +719,9 @@ class UiPane {
       paneId.hashCode ^
       title.hashCode ^
       status.hashCode ^
-      needsAttention.hashCode;
+      needsAttention.hashCode ^
+      sessionKind.hashCode ^
+      driver.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -580,7 +731,9 @@ class UiPane {
           paneId == other.paneId &&
           title == other.title &&
           status == other.status &&
-          needsAttention == other.needsAttention;
+          needsAttention == other.needsAttention &&
+          sessionKind == other.sessionKind &&
+          driver == other.driver;
 }
 
 /// 一条待发的系统通知。Flutter 按 `seq` 去重，只处理比上次大的。
@@ -769,12 +922,16 @@ class UiQuestionItem {
   final String header;
   final List<UiQuestionOption> options;
   final bool multiSelect;
+  final bool allowOther;
+  final String? placeholder;
 
   const UiQuestionItem({
     required this.question,
     required this.header,
     required this.options,
     required this.multiSelect,
+    required this.allowOther,
+    this.placeholder,
   });
 
   @override
@@ -782,7 +939,9 @@ class UiQuestionItem {
       question.hashCode ^
       header.hashCode ^
       options.hashCode ^
-      multiSelect.hashCode;
+      multiSelect.hashCode ^
+      allowOther.hashCode ^
+      placeholder.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -792,7 +951,9 @@ class UiQuestionItem {
           question == other.question &&
           header == other.header &&
           options == other.options &&
-          multiSelect == other.multiSelect;
+          multiSelect == other.multiSelect &&
+          allowOther == other.allowOther &&
+          placeholder == other.placeholder;
 }
 
 class UiQuestionOption {
@@ -994,8 +1155,10 @@ class UiState {
   final bool supportsInputAssist;
   final bool supportsAttachments;
   final bool supportsQuestionBatch;
+  final bool supportsAgentSessions;
   final List<UiProject> projects;
   final List<UiLauncher> launchers;
+  final List<UiGuiDriver> guiDrivers;
   final UiMirrorState? mirror;
   final UiStartSessionState? starting;
   final UiStartError? startError;
@@ -1025,8 +1188,10 @@ class UiState {
     required this.supportsInputAssist,
     required this.supportsAttachments,
     required this.supportsQuestionBatch,
+    required this.supportsAgentSessions,
     required this.projects,
     required this.launchers,
+    required this.guiDrivers,
     this.mirror,
     this.starting,
     this.startError,
@@ -1055,8 +1220,10 @@ class UiState {
       supportsInputAssist.hashCode ^
       supportsAttachments.hashCode ^
       supportsQuestionBatch.hashCode ^
+      supportsAgentSessions.hashCode ^
       projects.hashCode ^
       launchers.hashCode ^
+      guiDrivers.hashCode ^
       mirror.hashCode ^
       starting.hashCode ^
       startError.hashCode ^
@@ -1087,8 +1254,10 @@ class UiState {
           supportsInputAssist == other.supportsInputAssist &&
           supportsAttachments == other.supportsAttachments &&
           supportsQuestionBatch == other.supportsQuestionBatch &&
+          supportsAgentSessions == other.supportsAgentSessions &&
           projects == other.projects &&
           launchers == other.launchers &&
+          guiDrivers == other.guiDrivers &&
           mirror == other.mirror &&
           starting == other.starting &&
           startError == other.startError &&

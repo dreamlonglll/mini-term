@@ -166,6 +166,7 @@ void main() {
               header: 'Confirm',
               question: 'Deploy now?',
               multiSelect: false,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'Yes', description: 'Proceed'),
                 UiQuestionOption(label: 'No', description: 'Wait'),
@@ -179,6 +180,7 @@ void main() {
         questionActive: true,
         questionAnswered: false,
         answeredLabels: [],
+        approvalActive: false,
       );
 
       await tester.pumpWidget(
@@ -286,6 +288,7 @@ void main() {
               header: 'Mode',
               question: 'Pick one mode',
               multiSelect: false,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'Fast', description: ''),
                 UiQuestionOption(label: 'Safe', description: ''),
@@ -295,6 +298,7 @@ void main() {
               header: 'Modules',
               question: 'Select modules to enable',
               multiSelect: true,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'Auth', description: ''),
                 UiQuestionOption(label: 'Metrics', description: ''),
@@ -308,6 +312,7 @@ void main() {
         questionActive: true,
         questionAnswered: false,
         answeredLabels: [],
+        approvalActive: false,
       );
 
       await tester.pumpWidget(
@@ -399,6 +404,7 @@ void main() {
                 header: '',
                 question: 'Ship it?',
                 multiSelect: false,
+                allowOther: false,
                 options: [
                   UiQuestionOption(label: 'Yes', description: ''),
                   UiQuestionOption(label: 'No', description: ''),
@@ -449,6 +455,7 @@ void main() {
             header: '',
             question: 'Continue?',
             multiSelect: false,
+            allowOther: false,
             options: [
               UiQuestionOption(label: 'Yes', description: ''),
               UiQuestionOption(label: 'No', description: ''),
@@ -490,6 +497,7 @@ void main() {
           header: 'H1',
           question: 'First?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'A', description: ''),
             UiQuestionOption(label: 'B', description: ''),
@@ -500,6 +508,7 @@ void main() {
           header: 'H2',
           question: 'Second?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'C', description: ''),
             UiQuestionOption(label: 'D', description: ''),
@@ -550,6 +559,7 @@ void main() {
           header: 'H1',
           question: 'First?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'A', description: ''),
             UiQuestionOption(label: 'B', description: ''),
@@ -560,6 +570,7 @@ void main() {
           header: 'H2',
           question: 'Second?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'C', description: ''),
             UiQuestionOption(label: 'D', description: ''),
@@ -912,6 +923,7 @@ void main() {
             questionActive: false,
             questionAnswered: false,
             answeredLabels: const [],
+            approvalActive: false,
             tools: const [],
           );
 
@@ -1240,6 +1252,7 @@ UiMirrorRow _questionRow({
     questionActive: true,
     questionAnswered: false,
     answeredLabels: const [],
+    approvalActive: false,
   );
 }
 

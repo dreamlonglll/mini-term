@@ -13,8 +13,8 @@ use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, Global, Subscription, Task, WeakEntity};
 use mt_config::AiLauncher;
 use mt_relay::{
-    MobileRelayManager, ResumeSessionPayload, StartSessionFailReason, StartSessionPayload,
-    UploadReceivedPayload,
+    MobileRelayManager, ResumeSessionPayload, StartGuiSessionPayload, StartSessionFailReason,
+    StartSessionPayload, UploadReceivedPayload,
 };
 
 pub use mt_service::relay::{
@@ -35,6 +35,13 @@ impl Global for GlobalRelay {}
 /// 取全局的中转桥。[`install`] 之前（或纯单测里）返回 `None`。
 pub fn bridge(cx: &App) -> Option<Entity<RelayBridge>> {
     cx.try_global::<GlobalRelay>().map(|g| g.0.clone())
+}
+
+/// 唤醒指定 PC 原生 GUI 会话的移动端实时镜像推送（无中转或未订阅时 no-op）。
+pub fn kick_agent_mirror(pane_id: &str, cx: &App) {
+    if let Some(b) = bridge(cx) {
+        b.read(cx).engine.kick_agent_mirror(pane_id);
+    }
 }
 
 pub struct RelayBridge {
@@ -190,14 +197,69 @@ impl RelayBridge {
         Ok((pane_id, spawned))
     }
 
-    /// 移动端基于历史会话继续对话：已在活跃 pane 运行则直接回执复用该 pane。
-    fn resume_session(&mut self, payload: ResumeSessionPayload, cx: &mut Context<Self>) {
+    /// 移动端发起新 PC 原生 GUI 会话：直接以默认「代我审批」挂到项目后台页签并立刻回执。
+    fn start_gui_session(&mut self, payload: StartGuiSessionPayload, cx: &mut Context<Self>) {
         let request_id = payload.request_id.clone();
-        if let Some((_, live_pane_id, _)) = self
+        let Some(driver) = mt_app_core::agent_session::AgentDriverKind::from_agent_key(&payload.driver)
+        else {
+            self.engine.manager().start_session_result(
+                request_id,
+                false,
+                None,
+                Some(StartSessionFailReason::LauncherNotFound),
+            );
+            return;
+        };
+        let pane_id = self.store.update(cx, |store, cx| {
+            store.append_agent_pane_background(&payload.project_id, driver, cx)
+        });
+        let Some(pane_id) = pane_id else {
+            self.engine.manager().start_session_result(
+                request_id,
+                false,
+                None,
+                Some(StartSessionFailReason::ProjectNotFound),
+            );
+            return;
+        };
+        self.sync_now(cx);
+        let project_name = self
             .store
             .read(cx)
-            .find_live_session_pane(&payload.session_id)
-        {
+            .project(&payload.project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        crate::toast::push_message(
+            crate::notify::ToastKind::MobileSession,
+            payload.project_id,
+            project_name,
+            tr!(
+                "app",
+                "mobileStartSession",
+                launcher = format!("{} · GUI", payload.driver_name)
+            ),
+            cx,
+        );
+        self.engine
+            .manager()
+            .start_session_result(request_id, true, Some(pane_id), None);
+    }
+
+    /// 移动端基于历史会话继续对话：已在活跃终端或 GUI pane 运行则直接回执复用该 pane。
+    fn resume_session(&mut self, payload: ResumeSessionPayload, cx: &mut Context<Self>) {
+        let request_id = payload.request_id.clone();
+        let live_pane_id = {
+            let store = self.store.read(cx);
+            store
+                .find_live_session_pane(&payload.session_id)
+                .map(|(_, pid, _)| pid)
+                .or_else(|| {
+                    store
+                        .find_live_agent_session(&payload.session_id)
+                        .map(|(_, sid, _)| sid.tracker_id())
+                })
+        };
+        if let Some(live_pane_id) = live_pane_id {
             self.engine
                 .manager()
                 .start_session_result(request_id, true, Some(live_pane_id), None);
@@ -314,6 +376,7 @@ impl RelayBridge {
                 });
             }
             RelaySignal::StartSession(payload) => self.start_session(payload, cx),
+            RelaySignal::StartGuiSession(payload) => self.start_gui_session(payload, cx),
             RelaySignal::ResumeSession(payload) => self.resume_session(payload, cx),
             RelaySignal::WritePty { pty_id, data } => {
                 let Some((project_id, pane_id)) = self.store.read(cx).pane_of_pty(pty_id) else {
@@ -331,7 +394,11 @@ impl RelayBridge {
         let manager = self.engine.manager();
         let upload_id = payload.upload_id;
         let staging = payload.local_path;
-        let job = match crate::mobile_attach::land_job(self.store.read(cx), payload.pty_id) {
+        let job = match crate::mobile_attach::land_job_for_pane(
+            self.store.read(cx),
+            &payload.pane_id,
+            payload.pty_id,
+        ) {
             Ok(job) => job,
             Err(err) => {
                 manager.upload_landed(&upload_id, Err(err));
@@ -397,7 +464,6 @@ impl RelayBridge {
                         state
                             .all_panes()
                             .into_iter()
-                            .filter(|pane| !pane.is_agent())
                             .map(|pane| PaneFacet {
                                 id: pane.id.clone(),
                                 // 身份段:远程项目的 pane 叫连接名(与桌面页签一致)
@@ -406,6 +472,12 @@ impl RelayBridge {
                                 pty_id: pane.pty_id,
                                 attention: pane.attention,
                                 done_seq: store.pane_done_count(&pane.id),
+                                session_kind: pane.is_agent().then(|| "agent".to_string()),
+                                driver: if pane.is_agent() {
+                                    pane.detected_agent.clone()
+                                } else {
+                                    None
+                                },
                             })
                             .collect()
                     })
@@ -435,8 +507,12 @@ impl RelayBridge {
 
 /// 建桥、登记全局、按配置建连一次（App 级生命周期，不绑定任何 GUI 窗口）。
 pub fn install(store: Entity<AppStore>, cx: &mut App) -> Entity<RelayBridge> {
-    let ai = store.read(cx).ai();
-    let (engine, mut rx) = RelayEngine::new(ai, clipboard::temp_dir());
+    let (ai, agent_manager) = {
+        let s = store.read(cx);
+        (s.ai(), s.agent_manager())
+    };
+    let (engine, mut rx) =
+        RelayEngine::with_agent_manager(ai, Some(agent_manager), clipboard::temp_dir());
     let manager = engine.manager();
 
     let entity = cx.new(|cx: &mut Context<RelayBridge>| {

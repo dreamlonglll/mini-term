@@ -59,6 +59,9 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   static Future<MobileRelayClient> default_() =>
       RustLib.instance.api.crateApiMobileRelayClientDefault();
 
+  /// 停止/打断当前 PC 原生 GUI 会话正在运行的回合。
+  Future<bool> interruptSession();
+
   /// 上拉加载更早一页历史会话正文。
   void loadOlderHistoryPreview();
 
@@ -106,6 +109,14 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   /// 重命名会话（空串清除自定义名称，不做乐观更新，等待桌面端结构增量回流）。
   Future<bool> renamePane({required String paneId, required String title});
 
+  /// 响应 PC 原生 GUI 会话的挂起审批卡片（工具权限审批 / 计划审批）。
+  Future<bool> replyApproval({
+    required String requestId,
+    required UiApprovalAction action,
+    String? reason,
+    String? suggestionPayload,
+  });
+
   /// `@` 文件引用补全：按查询词检索目标 pane 所属项目的文件相对路径。
   void requestProjectFiles({required String paneId, required String query});
 
@@ -143,6 +154,13 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
     required String projectId,
     required String projectName,
     required String launcherId,
+  });
+
+  /// 在指定项目使用指定驱动新开一个 PC 原生 GUI 会话（Claude Code / Codex / Antigravity）。
+  Future<bool> startGuiSession({
+    required String projectId,
+    required String projectName,
+    required String driver,
   });
 
   /// 订阅不可变状态快照流（立即推送当前状态，此后每次变更推送一份）。

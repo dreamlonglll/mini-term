@@ -28,10 +28,12 @@ bool homeSliceChanged(UiState prev, UiState next) {
       prev.supportsInputAssist != next.supportsInputAssist ||
       prev.supportsAttachments != next.supportsAttachments ||
       prev.supportsQuestionBatch != next.supportsQuestionBatch ||
+      prev.supportsAgentSessions != next.supportsAgentSessions ||
       prev.starting != next.starting ||
       prev.startError != next.startError ||
       !listEquals(prev.savedDesktops, next.savedDesktops) ||
       !listEquals(prev.launchers, next.launchers) ||
+      !listEquals(prev.guiDrivers, next.guiDrivers) ||
       !_projectsEqual(prev.projects, next.projects);
 }
 

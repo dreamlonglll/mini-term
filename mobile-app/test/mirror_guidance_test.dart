@@ -29,6 +29,7 @@ UiMirrorRow _questionRow({
               header: 'Confirm',
               question: 'Proceed?',
               multiSelect: false,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'Yes', description: ''),
                 UiQuestionOption(label: 'No', description: ''),
@@ -41,6 +42,7 @@ UiMirrorRow _questionRow({
     questionActive: active,
     questionAnswered: answered,
     answeredLabels: const [],
+    approvalActive: false,
   );
 }
 
@@ -100,6 +102,7 @@ void main() {
                   header: '',
                   question: 'Free input?',
                   multiSelect: false,
+                  allowOther: false,
                   options: [],
                 ),
               ],
@@ -118,6 +121,7 @@ void main() {
               header: 'Scope',
               question: 'Select modules',
               multiSelect: true,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'A', description: ''),
                 UiQuestionOption(label: 'B', description: ''),
@@ -353,6 +357,7 @@ void main() {
                       header: 'Modules',
                       question: 'Select modules',
                       multiSelect: true,
+                      allowOther: false,
                       options: [
                         UiQuestionOption(label: 'Auth', description: ''),
                         UiQuestionOption(label: 'Metrics', description: ''),
@@ -411,6 +416,89 @@ void main() {
         expect(find.text(s.activityAttentionDesktopHint), findsOneWidget);
         expect(find.text(s.openTerminalAction), findsNothing);
         expect(find.byKey(const ValueKey('terminal-mode-attention-dot')), findsNothing);
+
+        await tearDownTestApp(tester, controller);
+      },
+    );
+
+    testWidgets(
+      'PC GUI session hides terminal switch, never shows terminal guide, renders approval card and stop button',
+      (tester) async {
+        final client = FakeRelayClient();
+        final controller = await pumpTestApp(tester, client: client);
+        final s = controller.strings;
+
+        final approvalRow = UiMirrorRow(
+          key: 20001,
+          kind: UiMirrorRowKind.approval,
+          message: const UiMirrorMessage(
+            seq: 20001,
+            source: 'assistant',
+            content: 'Approve Bash',
+            timestamp: '',
+            kind: 'approval',
+            questions: [],
+            labels: [],
+            toolName: 'Bash',
+            approval: UiMirrorApproval(
+              requestId: 'req-9',
+              approvalKind: 'tool',
+              toolName: 'Bash',
+              title: 'Run tests',
+              detail: 'cargo test',
+              suggestions: [],
+              availableDecisions: [
+                UiApprovalAction.allowOnce,
+                UiApprovalAction.deny,
+              ],
+            ),
+          ),
+          tools: const [],
+          questionActive: false,
+          questionAnswered: false,
+          answeredLabels: const [],
+          approvalActive: true,
+        );
+
+        await pushAndPump(
+          tester,
+          client,
+          connectedState(
+            paneStatus: 'ai-working',
+            needsAttention: true,
+            paneSessionKind: 'agent',
+            paneDriver: 'claude',
+            supportsTerminalView: true,
+            supportsAgentSessions: true,
+            mirror: mirrorState(
+              sessionKind: 'agent',
+              driver: 'claude',
+              hasActiveApproval: true,
+              rows: [approvalRow],
+            ),
+          ),
+          waitRouteTransition: true,
+        );
+
+        // GUI 会话绝不展示终端切换胶囊，也绝不展示终端引导横幅
+        expect(find.text(s.mirrorViewTerminal), findsNothing);
+        expect(find.byKey(const ValueKey('terminal-guide-banner')), findsNothing);
+        expect(find.text(s.guiSessionBadge), findsWidgets);
+
+        // 展示审批卡片并可点击允许一次
+        expect(find.text('Run tests'), findsOneWidget);
+        expect(find.text(s.approvalAllowOnce), findsOneWidget);
+        await tester.tap(find.text(s.approvalAllowOnce));
+        await tester.pump();
+        expect(client.approvalCalls.length, 1);
+        expect(client.approvalCalls.first.$1, 'req-9');
+        expect(client.approvalCalls.first.$2, UiApprovalAction.allowOnce);
+
+        // 工作中提供停止按钮并触发 interruptSession
+        expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.stop_rounded));
+        await tester.pump();
+        expect(client.interruptCalls, 1);
 
         await tearDownTestApp(tester, controller);
       },

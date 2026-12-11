@@ -2,7 +2,8 @@ export const sessions = {
   zh: {
     title: "活跃 AI 会话",
     empty: "当前没有活跃的 AI 会话",
-    emptyHint: "在桌面端 mini-term 的终端里启动 Claude / Codex 后，对应 pane 会实时出现在这里。",
+    emptyHint: "在桌面端 mini-term 的终端或 GUI 对话中启动 Claude / Codex 后，对应会话会实时出现在这里。",
+    guiBadge: "GUI",
     offlineBanner: "桌面端离线",
     pullToRefresh: "下拉刷新",
     releaseToRefresh: "松开即可刷新",
@@ -27,7 +28,8 @@ export const sessions = {
   en: {
     title: "Active AI Sessions",
     empty: "No active AI sessions",
-    emptyHint: "Start Claude / Codex in a desktop mini-term terminal and the pane will appear here in real time.",
+    emptyHint: "Start Claude / Codex in a desktop mini-term terminal or GUI session and it will appear here in real time.",
+    guiBadge: "GUI",
     offlineBanner: "Desktop offline",
     pullToRefresh: "Pull to refresh",
     releaseToRefresh: "Release to refresh",

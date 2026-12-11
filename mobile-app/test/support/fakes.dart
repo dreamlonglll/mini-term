@@ -18,8 +18,35 @@ class FakeRelayClient implements MobileRelayClient {
   final List<String> pairedLinks = [];
   final List<List<UiSavedDesktop>> bootstraps = [];
   final List<UiMirrorViewMode> viewModeCalls = [];
+  final List<(String, UiApprovalAction, String?, String?)> approvalCalls = [];
+  int interruptCalls = 0;
 
   void push(UiState state) => states.add(state);
+
+  @override
+  Future<bool> replyApproval({
+    required String requestId,
+    required UiApprovalAction action,
+    String? reason,
+    String? suggestionPayload,
+  }) async {
+    approvalCalls.add((requestId, action, reason, suggestionPayload));
+    return true;
+  }
+
+  @override
+  Future<bool> interruptSession() async {
+    interruptCalls++;
+    return true;
+  }
+
+  @override
+  Future<bool> startGuiSession({
+    required String projectId,
+    required String projectName,
+    required String driver,
+  }) async =>
+      true;
 
   @override
   void setMirrorViewMode({required UiMirrorViewMode mode}) {
@@ -355,6 +382,7 @@ UiMirrorRow messageRow(int key) => UiMirrorRow(
       questionActive: false,
       questionAnswered: false,
       answeredLabels: const [],
+      approvalActive: false,
     );
 
 UiMirrorRow toolsRow(int key) => UiMirrorRow(
@@ -387,21 +415,27 @@ UiMirrorRow toolsRow(int key) => UiMirrorRow(
       questionActive: false,
       questionAnswered: false,
       answeredLabels: const [],
+      approvalActive: false,
     );
 
 UiMirrorState mirrorState({
   required List<UiMirrorRow> rows,
   bool rowsUnchanged = false,
   String paneId = 'pane-1',
+  String? sessionKind,
+  String? driver,
   bool hasMore = false,
   bool loaded = true,
   bool closed = false,
   bool hasActiveQuestion = false,
+  bool hasActiveApproval = false,
   UiMirrorViewMode viewMode = UiMirrorViewMode.chat,
 }) =>
     UiMirrorState(
       paneId: paneId,
       title: 'Claude',
+      sessionKind: sessionKind,
+      driver: driver,
       rows: rows,
       rowsUnchanged: rowsUnchanged,
       hasMore: hasMore,
@@ -409,6 +443,7 @@ UiMirrorState mirrorState({
       loadingOlder: false,
       closed: closed,
       hasActiveQuestion: hasActiveQuestion,
+      hasActiveApproval: hasActiveApproval,
       // 每次都是新 Map（模拟 FRB 每次推送重新解码）
       answeredProgress: <int, int>{},
       viewMode: viewMode,
@@ -432,9 +467,13 @@ UiAttachment uploadingAttachment(int sentBytes) => UiAttachment(
 UiState connectedState({
   String paneStatus = 'ai-idle',
   bool needsAttention = false,
+  String? paneSessionKind,
+  String? paneDriver,
   bool desktopOnline = true,
   bool supportsTerminalView = false,
   bool supportsQuestionBatch = true,
+  bool supportsAgentSessions = true,
+  List<UiGuiDriver>? guiDrivers,
   UiMirrorState? mirror,
   Map<String, List<UiAttachment>>? attachments,
   UiAssistState? assist,
@@ -457,6 +496,7 @@ UiState connectedState({
     supportsInputAssist: true,
     supportsAttachments: true,
     supportsQuestionBatch: supportsQuestionBatch,
+    supportsAgentSessions: supportsAgentSessions,
     projects: [
       UiProject(
         projectId: 'p1',
@@ -467,6 +507,8 @@ UiState connectedState({
             title: 'Claude',
             status: paneStatus,
             needsAttention: needsAttention,
+            sessionKind: paneSessionKind,
+            driver: paneDriver,
           ),
         ],
         canStartSession: true,
@@ -474,6 +516,7 @@ UiState connectedState({
       ),
     ],
     launchers: [UiLauncher(id: 'l1', name: 'Claude Code')],
+    guiDrivers: guiDrivers ?? const [],
     mirror: mirror,
     assist: assist ?? UiAssistState(files: null, skills: null),
     attachmentsByPane: attachments ?? <String, List<UiAttachment>>{},

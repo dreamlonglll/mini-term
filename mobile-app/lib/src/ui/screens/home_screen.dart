@@ -457,10 +457,12 @@ class _HomeScreenState extends State<HomeScreen> {
         final linkDown = widget.controller.linkDown;
         final hasSupportedProjects =
             st.projects.any((p) => p.canStartSession);
+        final hasStartTargets =
+            st.launchers.isNotEmpty || st.guiDrivers.isNotEmpty;
         final canStart = showMain &&
             !offline &&
             !linkDown &&
-            st.launchers.isNotEmpty &&
+            hasStartTargets &&
             hasSupportedProjects &&
             st.starting == null;
         final String? fabDisabledHint = !showMain ||
@@ -470,7 +472,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ? null
             : offline
                 ? s.fabDisabledOffline
-                : st.launchers.isEmpty
+                : !hasStartTargets
                     ? s.fabDisabledNoLaunchers
                     : s.fabDisabledNoProjects;
 
@@ -1224,15 +1226,46 @@ class _ProjectSessionCard extends StatelessWidget {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                pane.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 15.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.textPrimary,
-                                ),
+                              Row(
+                                children: [
+                                  if (pane.sessionKind == 'agent') ...[
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1.5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: c.accentSoft,
+                                        borderRadius: BorderRadius.circular(5),
+                                        border: Border.all(
+                                          color: c.accent.withValues(alpha: 0.4),
+                                          width: 0.7,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        s.guiSessionBadge,
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                          color: c.accent,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  Expanded(
+                                    child: Text(
+                                      pane.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 15.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                               const SizedBox(height: 3),
                               Text(

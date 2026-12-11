@@ -158,17 +158,21 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
                     status: "ai-working".into(),
                     needs_attention: true,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 }],
             }],
             launchers: vec![MobileLauncher {
                 id: "claude".into(),
                 name: "Claude Code".into(),
             }],
+            gui_drivers: vec![],
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            supports_agent_sessions: true,
         },
     )
     .await;
@@ -218,6 +222,8 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
                         header: "Confirm".into(),
                         question: "Run tests now?".into(),
                         multi_select: false,
+                        allow_other: false,
+                        placeholder: None,
                         options: vec![
                             MirrorQuestionOption {
                                 label: "Yes".into(),
@@ -399,17 +405,21 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
                     status: "ai-working".into(),
                     needs_attention: true,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 }],
             }],
             launchers: vec![MobileLauncher {
                 id: "codex".into(),
                 name: "Codex".into(),
             }],
+            gui_drivers: vec![],
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            supports_agent_sessions: true,
         },
     )
     .await;
@@ -903,6 +913,8 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
                         status: "ai-idle".into(),
                         needs_attention: false,
                         done_seq: 0,
+                        session_kind: None,
+                        driver: None,
                     },
                     MobilePane {
                         pane_id: "pane-resumed".into(),
@@ -910,6 +922,8 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
                         status: "ai-idle".into(),
                         needs_attention: false,
                         done_seq: 0,
+                        session_kind: None,
+                        driver: None,
                     },
                 ],
             }],
@@ -1002,6 +1016,8 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
             status: "ai-idle".into(),
             needs_attention: false,
             done_seq: 0,
+            session_kind: None,
+            driver: None,
         }],
     };
     send_desktop(
@@ -1009,11 +1025,13 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
         &DesktopToRelay::SessionsSnapshot {
             projects: vec![project.clone()],
             launchers: vec![],
+            gui_drivers: vec![],
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            supports_agent_sessions: true,
         },
     )
     .await;
@@ -1074,11 +1092,13 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
         &DesktopToRelay::SessionsSnapshot {
             projects: vec![project],
             launchers: vec![],
+            gui_drivers: vec![],
             supports_history: false,
             supports_terminal_view: false,
             supports_input_assist: true,
             supports_attachments: false,
             supports_question_batch: false,
+            supports_agent_sessions: false,
         },
     )
     .await;
@@ -1199,14 +1219,18 @@ async fn miniterm_deeplink_opens_pane_in_place_and_resume_preserves_inflight_upl
                     status: "ai-idle".into(),
                     needs_attention: true,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 }],
             }],
             launchers: vec![],
+            gui_drivers: vec![],
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            supports_agent_sessions: true,
         },
     )
     .await;

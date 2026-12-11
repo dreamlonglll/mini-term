@@ -591,6 +591,16 @@ class InterruptRowWidget extends StatelessWidget {
   }
 }
 
+Color _toolStatusColor(String? status, AppColors c) {
+  return switch (status) {
+    'running' => c.accent,
+    'waitingApproval' => c.attention,
+    'completed' => c.success,
+    'failed' || 'denied' => c.error,
+    _ => c.textMuted,
+  };
+}
+
 /// 连续工具调用可折叠组。
 class ToolGroupCard extends StatelessWidget {
   const ToolGroupCard({
@@ -640,6 +650,17 @@ class ToolGroupCard extends StatelessWidget {
                         color: c.textMuted,
                       ),
                     ),
+                    if (latest.toolStatus != null) ...[
+                      const SizedBox(width: 4),
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: _toolStatusColor(latest.toolStatus, c),
+                        ),
+                      ),
+                    ],
                     const SizedBox(width: 6),
                     Text(
                       strings.toolsSummary(tools.length),
@@ -689,6 +710,20 @@ class ToolGroupCard extends StatelessWidget {
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          if (m.toolStatus != null) ...[
+                            Padding(
+                              padding: const EdgeInsets.only(top: 5),
+                              child: Container(
+                                width: 6.5,
+                                height: 6.5,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: _toolStatusColor(m.toolStatus, c),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
                           if (name.isNotEmpty) ...[
                             Container(
                               padding: const EdgeInsets.symmetric(
@@ -775,6 +810,7 @@ class QuestionCardWidget extends StatefulWidget {
 
 class _QuestionCardWidgetState extends State<QuestionCardWidget> {
   final Map<int, Set<int>> _selectedByQuestion = {};
+  final Set<int> _otherSelected = {};
   final Map<int, TextEditingController> _customControllers = {};
   bool _submittedDraft = false;
 
@@ -785,6 +821,7 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
     final newMsg = widget.row.message;
     if (oldMsg?.seq != newMsg?.seq || oldMsg?.questionId != newMsg?.questionId) {
       _selectedByQuestion.clear();
+      _otherSelected.clear();
       for (final ctrl in _customControllers.values) {
         ctrl.dispose();
       }
@@ -829,6 +866,14 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
         label == 'Type your answer here';
   }
 
+  bool _isFreeTextQuestion(UiQuestionItem q) =>
+      q.options.isEmpty && q.allowOther;
+
+  bool _hasVirtualOtherOption(UiQuestionItem q) =>
+      q.options.isNotEmpty &&
+      q.allowOther &&
+      !_isCustomFallbackOption(q, q.options.length - 1);
+
   /// 该题当前选中的是会进输入态的兜底项。
   bool _fallbackPicked(int qi, UiQuestionItem q) {
     final chosen = _selectedByQuestion[qi];
@@ -847,6 +892,9 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
   void _toggleOption(int qi, UiQuestionItem q, int oi) {
     HapticFeedback.selectionClick();
     setState(() {
+      if (!q.multiSelect) {
+        _otherSelected.remove(qi);
+      }
       final chosen = _selectedByQuestion.putIfAbsent(qi, () => <int>{});
       if (q.multiSelect) {
         if (!chosen.remove(oi)) {
@@ -860,16 +908,45 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
     });
   }
 
+  void _toggleVirtualOther(int qi, UiQuestionItem q) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (!q.multiSelect) {
+        _selectedByQuestion[qi]?.clear();
+        _otherSelected.add(qi);
+      } else if (!_otherSelected.remove(qi)) {
+        _otherSelected.add(qi);
+      }
+    });
+  }
+
   Future<void> _submit(UiMirrorMessage msg, String questionId) async {
     final questions = msg.questions;
     final answers = <UiQuestionAnswerItem>[];
     for (var qi = 0; qi < questions.length; qi++) {
       final q = questions[qi];
+      if (_isFreeTextQuestion(q)) {
+        final text = _customText(qi);
+        if (text.isEmpty) return;
+        answers.add(
+          UiQuestionAnswerItem(
+            optionIndices: Uint32List(0),
+            customText: text,
+          ),
+        );
+        continue;
+      }
       final chosen = (_selectedByQuestion[qi] ?? const <int>{}).toList()..sort();
-      if (chosen.isEmpty) return;
+      final pickedOther = _otherSelected.contains(qi);
+      if (chosen.isEmpty && !pickedOther) return;
       String? customText;
-      if (!q.multiSelect &&
+      if (pickedOther) {
+        final text = _customText(qi);
+        if (text.isEmpty) return;
+        customText = text;
+      } else if (!q.multiSelect &&
           widget.supportsBatch &&
+          chosen.length == 1 &&
           _isCustomFallbackOption(q, chosen.first)) {
         final text = _customText(qi);
         // 兜底项的自定义回答必填（按钮已据此禁用，这里兜底）
@@ -925,21 +1002,31 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
     final hasBlockedMultiSelect =
         !widget.supportsBatch && msg.questions.any((q) => q.multiSelect);
     var completedCount = 0;
-    // 整组作答时选了兜底项就必须填自定义回答，否则 TUI 停在输入框里
+    // 整组作答时选了兜底项或虚拟「其他」项就必须填自定义回答
     var customMissing = false;
     var legacyCustomBlocked = false;
     for (var qi = 0; qi < total; qi++) {
       final q = msg.questions[qi];
-      if ((_selectedByQuestion[qi]?.isNotEmpty ?? false)) {
-        completedCount++;
-      }
-      if (widget.supportsBatch &&
-          _fallbackPicked(qi, q) &&
-          _customText(qi).isEmpty) {
-        customMissing = true;
-      }
-      if (_legacyFallbackBlocked(qi, q, total)) {
-        legacyCustomBlocked = true;
+      if (_isFreeTextQuestion(q)) {
+        if (_customText(qi).isNotEmpty) {
+          completedCount++;
+        }
+      } else {
+        final pickedOther = _otherSelected.contains(qi);
+        if ((_selectedByQuestion[qi]?.isNotEmpty ?? false) || pickedOther) {
+          completedCount++;
+        }
+        if (pickedOther && _customText(qi).isEmpty) {
+          customMissing = true;
+        }
+        if (widget.supportsBatch &&
+            _fallbackPicked(qi, q) &&
+            _customText(qi).isEmpty) {
+          customMissing = true;
+        }
+        if (_legacyFallbackBlocked(qi, q, total)) {
+          legacyCustomBlocked = true;
+        }
       }
     }
     final allSelected =
@@ -1056,8 +1143,17 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
                     final q = entry.value;
                     final qBlockedMulti = q.multiSelect && !widget.supportsBatch;
                     final qEditable = editable && !qBlockedMulti;
+                    final freeText = _isFreeTextQuestion(q);
+                    final virtualOther = _hasVirtualOtherOption(q);
+                    final pickedOther = _otherSelected.contains(qi);
                     final selectedSet = _selectedByQuestion[qi] ?? const <int>{};
-                    final qAnsweredLocally = selectedSet.isNotEmpty;
+                    final qAnsweredLocally = freeText
+                        ? _customText(qi).isNotEmpty
+                        : selectedSet.isNotEmpty ||
+                            (pickedOther && _customText(qi).isNotEmpty);
+                    final customHint = (q.placeholder?.trim().isNotEmpty ?? false)
+                        ? q.placeholder!.trim()
+                        : s.questionCustomPlaceholder;
 
                     return Padding(
                       padding: EdgeInsets.only(top: qi == 0 ? 0 : 16),
@@ -1140,9 +1236,11 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
                                   borderRadius: BorderRadius.circular(6),
                                 ),
                                 child: Text(
-                                  q.multiSelect
-                                      ? s.questionMultiTag
-                                      : s.questionSingleTag,
+                                  freeText
+                                      ? s.questionTextTag
+                                      : q.multiSelect
+                                          ? s.questionMultiTag
+                                          : s.questionSingleTag,
                                   style: TextStyle(
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w600,
@@ -1165,7 +1263,39 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
                             ),
                           ),
                           const SizedBox(height: 10),
-                          ...q.options.asMap().entries.map((optEntry) {
+                          if (freeText)
+                            TextField(
+                              controller: _controllerFor(qi),
+                              enabled: qEditable,
+                              onChanged: (_) => setState(() {}),
+                              minLines: 1,
+                              maxLines: 4,
+                              textInputAction: TextInputAction.done,
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: c.textPrimary,
+                              ),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                hintText: customHint,
+                                hintStyle: TextStyle(
+                                  fontSize: 13,
+                                  color: c.textMuted,
+                                ),
+                                filled: true,
+                                fillColor: c.bgBase,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: c.borderStrong),
+                                ),
+                              ),
+                            )
+                          else ...[
+                            ...q.options.asMap().entries.map((optEntry) {
                             final oi = optEntry.key;
                             final opt = optEntry.value;
                             final confirmedChosen =
@@ -1332,6 +1462,119 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
                               ),
                             );
                           }),
+                          if (virtualOther && widget.supportsBatch)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Material(
+                                    color: pickedOther
+                                        ? c.accent.withValues(alpha: 0.15)
+                                        : qEditable
+                                            ? c.bgBase
+                                            : c.bgBase.withValues(alpha: 0.55),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(12),
+                                      side: BorderSide(
+                                        color: pickedOther
+                                            ? c.accent
+                                            : qEditable
+                                                ? c.borderStrong
+                                                : c.borderSubtle,
+                                        width: pickedOther ? 1.35 : 0.9,
+                                      ),
+                                    ),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: InkWell(
+                                      onTap: qEditable
+                                          ? () => _toggleVirtualOther(qi, q)
+                                          : null,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 11.5,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              q.multiSelect
+                                                  ? (pickedOther
+                                                      ? Icons.check_box_rounded
+                                                      : Icons
+                                                          .check_box_outline_blank_rounded)
+                                                  : (pickedOther
+                                                      ? Icons.check_circle_rounded
+                                                      : Icons
+                                                          .radio_button_unchecked_rounded),
+                                              size: 20,
+                                              color: pickedOther
+                                                  ? c.accent
+                                                  : qEditable
+                                                      ? c.textMuted
+                                                      : c.borderStrong,
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Text(
+                                                s.questionOtherOptionLabel,
+                                                style: TextStyle(
+                                                  fontSize: 14.5,
+                                                  fontWeight: pickedOther
+                                                      ? FontWeight.w700
+                                                      : FontWeight.w600,
+                                                  color: qEditable || pickedOther
+                                                      ? c.textPrimary
+                                                      : c.textSecondary,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  if (pickedOther) ...[
+                                    const SizedBox(height: 6),
+                                    TextField(
+                                      controller: _controllerFor(qi),
+                                      enabled: qEditable,
+                                      onChanged: (_) => setState(() {}),
+                                      minLines: 1,
+                                      maxLines: 3,
+                                      textInputAction: TextInputAction.done,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        color: c.textPrimary,
+                                      ),
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        hintText: customHint,
+                                        hintStyle: TextStyle(
+                                          fontSize: 13,
+                                          color: c.textMuted,
+                                        ),
+                                        filled: true,
+                                        fillColor: c.bgBase,
+                                        contentPadding:
+                                            const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 10,
+                                        ),
+                                        border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                          borderSide: BorderSide(
+                                            color: c.borderStrong,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
                           if (!widget.readOnly && qBlockedMulti) ...[
                             Row(
                               children: [
@@ -1530,6 +1773,626 @@ class _QuestionCardWidgetState extends State<QuestionCardWidget> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// PC 原生 GUI 会话的工具权限审批 / 计划审批卡片。
+class ApprovalCardWidget extends StatefulWidget {
+  const ApprovalCardWidget({
+    super.key,
+    required this.row,
+    required this.strings,
+    required this.canInteract,
+    required this.sending,
+    required this.onReply,
+    this.readOnly = false,
+  });
+
+  final UiMirrorRow row;
+  final AppStrings strings;
+  final bool canInteract;
+  final bool sending;
+  final Future<bool> Function(
+    String requestId,
+    UiApprovalAction action, {
+    String? reason,
+    String? suggestionPayload,
+  }) onReply;
+  final bool readOnly;
+
+  @override
+  State<ApprovalCardWidget> createState() => _ApprovalCardWidgetState();
+}
+
+class _ApprovalCardWidgetState extends State<ApprovalCardWidget> {
+  final TextEditingController _reasonController = TextEditingController();
+
+  @override
+  void didUpdateWidget(covariant ApprovalCardWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.row.message?.approval?.requestId !=
+        widget.row.message?.approval?.requestId) {
+      _reasonController.clear();
+    }
+  }
+
+  @override
+  void dispose() {
+    _reasonController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final s = widget.strings;
+    final msg = widget.row.message;
+    final approval = msg?.approval;
+    if (msg == null || approval == null) return const SizedBox.shrink();
+
+    final isPlan = approval.approvalKind == 'plan';
+    final active = !widget.readOnly && widget.row.approvalActive;
+    final canAct = active && widget.canInteract && !widget.sending;
+    final time = formatMessageTime(msg.timestamp);
+    final allowed = approval.availableDecisions;
+    bool hasAction(UiApprovalAction a) =>
+        allowed.isEmpty || allowed.contains(a);
+
+    Future<void> trigger(
+      UiApprovalAction action, {
+      String? suggestionPayload,
+    }) async {
+      if (!canAct) return;
+      HapticFeedback.mediumImpact();
+      final text = _reasonController.text.trim();
+      await widget.onReply(
+        approval.requestId,
+        action,
+        reason: action == UiApprovalAction.deny && text.isNotEmpty ? text : null,
+        suggestionPayload: suggestionPayload,
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                isPlan
+                    ? Icons.fact_check_outlined
+                    : Icons.verified_user_outlined,
+                size: 14,
+                color: isPlan ? c.accent : c.attention,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                isPlan ? s.planApprovalBadge : s.approvalBadge,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: isPlan ? c.accent : c.attention,
+                ),
+              ),
+              if (time != null) ...[
+                const SizedBox(width: 8),
+                Text(time, style: TextStyle(fontSize: 11, color: c.textMuted)),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: c.bgSurface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: active
+                    ? (isPlan ? c.accent : c.attention)
+                    : c.borderSubtle,
+                width: active ? 1.3 : 0.9,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (!isPlan && approval.toolName.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.attention.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          approval.toolName,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: c.attention,
+                          ),
+                        ),
+                      ),
+                    Text(
+                      approval.title,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+                if (approval.path != null && approval.path!.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    '${s.approvalTargetLabel}: ${approval.path!}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontFamily: 'monospace',
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ],
+                if (approval.reason != null && approval.reason!.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${s.approvalReasonLabel}: ${approval.reason!}',
+                    style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                  ),
+                ],
+                if (approval.detail.trim().isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: c.codeBg,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: c.borderSubtle),
+                    ),
+                    child: SingleChildScrollView(
+                      child: isPlan
+                          ? MarkdownBody(
+                              data: approval.detail,
+                              selectable: false,
+                              extensionSet: md.ExtensionSet.gitHubFlavored,
+                              styleSheet: MarkdownStyleSheet(
+                                p: TextStyle(
+                                  fontSize: 13.5,
+                                  height: 1.5,
+                                  color: c.textPrimary,
+                                ),
+                              ),
+                            )
+                          : Text(
+                              approval.detail,
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12.2,
+                                height: 1.45,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                    ),
+                  ),
+                ],
+                if (active) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _reasonController,
+                    enabled: canAct,
+                    minLines: 1,
+                    maxLines: 2,
+                    style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: isPlan
+                          ? s.approvalPlanReasonPlaceholder
+                          : s.approvalReasonPlaceholder,
+                      hintStyle: TextStyle(fontSize: 12.5, color: c.textMuted),
+                      filled: true,
+                      fillColor: c.bgBase,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 9,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(color: c.borderStrong),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: isPlan
+                        ? [
+                            FilledButton(
+                              onPressed: canAct
+                                  ? () => trigger(UiApprovalAction.allowOnce)
+                                  : null,
+                              child: Text(s.approvalApprovePlan),
+                            ),
+                            OutlinedButton(
+                              onPressed: canAct
+                                  ? () => trigger(UiApprovalAction.deny)
+                                  : null,
+                              child: Text(s.approvalRevisePlan),
+                            ),
+                            TextButton(
+                              onPressed: canAct
+                                  ? () => trigger(UiApprovalAction.cancelTurn)
+                                  : null,
+                              style: TextButton.styleFrom(
+                                foregroundColor: c.error,
+                              ),
+                              child: Text(s.approvalCancelTurn),
+                            ),
+                          ]
+                        : [
+                            if (hasAction(UiApprovalAction.allowOnce))
+                              FilledButton(
+                                onPressed: canAct
+                                    ? () => trigger(UiApprovalAction.allowOnce)
+                                    : null,
+                                child: Text(s.approvalAllowOnce),
+                              ),
+                            if (hasAction(UiApprovalAction.allowForSession))
+                              FilledButton.tonal(
+                                onPressed: canAct
+                                    ? () => trigger(
+                                          UiApprovalAction.allowForSession,
+                                        )
+                                    : null,
+                                child: Text(s.approvalAllowSession),
+                              ),
+                            ...approval.suggestions.map(
+                              (sug) => OutlinedButton(
+                                onPressed: canAct
+                                    ? () => trigger(
+                                          UiApprovalAction.allowWithSuggestion,
+                                          suggestionPayload: sug.payloadJson,
+                                        )
+                                    : null,
+                                child: Text(sug.label),
+                              ),
+                            ),
+                            if (hasAction(UiApprovalAction.deny))
+                              OutlinedButton(
+                                onPressed: canAct
+                                    ? () => trigger(UiApprovalAction.deny)
+                                    : null,
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: c.error,
+                                  side: BorderSide(
+                                    color: c.error.withValues(alpha: 0.55),
+                                  ),
+                                ),
+                                child: Text(s.approvalDeny),
+                              ),
+                            if (hasAction(UiApprovalAction.cancelTurn))
+                              TextButton(
+                                onPressed: canAct
+                                    ? () => trigger(UiApprovalAction.cancelTurn)
+                                    : null,
+                                child: Text(s.approvalCancelTurn),
+                              ),
+                          ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 已处理的审批记录摘要行。
+class ApprovalResolvedRowWidget extends StatelessWidget {
+  const ApprovalResolvedRowWidget({
+    super.key,
+    required this.message,
+    required this.strings,
+  });
+
+  final UiMirrorMessage message;
+  final AppStrings strings;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final outcome = message.approvalOutcome;
+    final isOk = outcome == 'allowed' ||
+        outcome == 'allowedForSession' ||
+        outcome == 'approved';
+    final isDenied = outcome == 'denied';
+    final badgeColor = isOk
+        ? c.success
+        : isDenied
+            ? c.error
+            : c.textSecondary;
+    final detail = (message.toolTarget?.trim().isNotEmpty ?? false)
+        ? message.toolTarget!.trim()
+        : message.content;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: c.bgSurface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: c.borderSubtle, width: 0.8),
+        ),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: badgeColor.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                strings.approvalResolvedLabel(outcome),
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: badgeColor,
+                ),
+              ),
+            ),
+            if (message.toolName != null && message.toolName!.isNotEmpty) ...[
+              const SizedBox(width: 7),
+              Text(
+                message.toolName!,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                ),
+              ),
+            ],
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                detail,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// PC 原生 GUI 会话的思考过程折叠块。
+class ThinkingCardWidget extends StatefulWidget {
+  const ThinkingCardWidget({
+    super.key,
+    required this.message,
+    required this.strings,
+  });
+
+  final UiMirrorMessage message;
+  final AppStrings strings;
+
+  @override
+  State<ThinkingCardWidget> createState() => _ThinkingCardWidgetState();
+}
+
+class _ThinkingCardWidgetState extends State<ThinkingCardWidget> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final s = widget.strings;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Material(
+        color: c.bgSurface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: c.borderSubtle, width: 0.8),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                child: Row(
+                  children: [
+                    AnimatedRotation(
+                      turns: _expanded ? 0.25 : 0,
+                      duration: const Duration(milliseconds: 160),
+                      child: Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: c.textMuted,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      s.thinkingSummary,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      s.thinkingChars(widget.message.content.length),
+                      style: TextStyle(fontSize: 11.5, color: c.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_expanded)
+              Container(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                decoration: BoxDecoration(
+                  border: Border(
+                    top: BorderSide(color: c.borderSubtle, width: 0.6),
+                  ),
+                ),
+                child: Text(
+                  widget.message.content,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: c.textSecondary,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// PC 原生 GUI 会话的任务计划卡片。
+class PlanCardWidget extends StatelessWidget {
+  const PlanCardWidget({
+    super.key,
+    required this.message,
+    required this.strings,
+  });
+
+  final UiMirrorMessage message;
+  final AppStrings strings;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final time = formatMessageTime(message.timestamp);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.checklist_rounded, size: 14, color: c.accent),
+              const SizedBox(width: 5),
+              Text(
+                strings.planBadge,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: c.accent,
+                ),
+              ),
+              if (time != null) ...[
+                const SizedBox(width: 8),
+                Text(time, style: TextStyle(fontSize: 11, color: c.textMuted)),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: c.accentSoft.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: c.accent.withValues(alpha: 0.35),
+                width: 0.9,
+              ),
+            ),
+            child: MarkdownBody(
+              data: message.content,
+              selectable: false,
+              extensionSet: md.ExtensionSet.gitHubFlavored,
+              styleSheet: MarkdownStyleSheet(
+                p: TextStyle(fontSize: 13.5, height: 1.5, color: c.textPrimary),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// PC 原生 GUI 会话的系统提示 / 独立已答提问摘要。
+class NoticeRowWidget extends StatelessWidget {
+  const NoticeRowWidget({
+    super.key,
+    required this.message,
+    required this.strings,
+  });
+
+  final UiMirrorMessage message;
+  final AppStrings strings;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    final isAnswered = message.kind == 'questionAnswered';
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: c.bgSurface,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: c.borderSubtle, width: 0.8),
+        ),
+        child: Row(
+          children: [
+            if (isAnswered) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: c.success.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  strings.questionAnswered,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: c.success,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 7),
+            ],
+            Expanded(
+              child: Text(
+                message.content,
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -28,7 +28,8 @@ class _StartSessionSheet extends StatefulWidget {
 
 class _StartSessionSheetState extends State<_StartSessionSheet> {
   String? _selectedProjectId;
-  String? _selectedLauncherId;
+  bool _selectedIsGui = false;
+  String? _selectedTargetId;
   final Set<String> _collapsedGroups = {};
   bool _submitting = false;
 
@@ -39,7 +40,13 @@ class _StartSessionSheetState extends State<_StartSessionSheet> {
     final firstSupported =
         st.projects.where((p) => p.canStartSession).firstOrNull;
     _selectedProjectId = firstSupported?.projectId;
-    _selectedLauncherId = st.launchers.firstOrNull?.id;
+    if (st.guiDrivers.isNotEmpty) {
+      _selectedIsGui = true;
+      _selectedTargetId = st.guiDrivers.first.id;
+    } else if (st.launchers.isNotEmpty) {
+      _selectedIsGui = false;
+      _selectedTargetId = st.launchers.first.id;
+    }
   }
 
   Future<void> _submit() async {
@@ -47,16 +54,22 @@ class _StartSessionSheetState extends State<_StartSessionSheet> {
     final project = st.projects
         .where((p) => p.projectId == _selectedProjectId && p.canStartSession)
         .firstOrNull;
-    final launcherId = _selectedLauncherId;
-    if (project == null || launcherId == null || _submitting) return;
+    final targetId = _selectedTargetId;
+    if (project == null || targetId == null || _submitting) return;
 
     setState(() => _submitting = true);
     HapticFeedback.mediumImpact();
-    final ok = await widget.controller.startAiSession(
-      projectId: project.projectId,
-      projectName: project.name,
-      launcherId: launcherId,
-    );
+    final ok = _selectedIsGui
+        ? await widget.controller.startGuiSession(
+            projectId: project.projectId,
+            projectName: project.name,
+            driver: targetId,
+          )
+        : await widget.controller.startAiSession(
+            projectId: project.projectId,
+            projectName: project.name,
+            launcherId: targetId,
+          );
     if (!mounted) return;
     if (ok) {
       Navigator.of(context).pop();
@@ -213,11 +226,12 @@ class _StartSessionSheetState extends State<_StartSessionSheet> {
     final st = widget.controller.state;
     final tree = buildProjectTree(st.projects);
     final hasSupported = st.projects.any((p) => p.canStartSession);
+    final hasAnyTarget = st.guiDrivers.isNotEmpty || st.launchers.isNotEmpty;
     final canSubmit = !_submitting &&
         _selectedProjectId != null &&
-        _selectedLauncherId != null &&
+        _selectedTargetId != null &&
         hasSupported &&
-        st.launchers.isNotEmpty;
+        hasAnyTarget;
 
     return SafeArea(
       top: false,
@@ -258,27 +272,94 @@ class _StartSessionSheetState extends State<_StartSessionSheet> {
                 ),
               ),
               const SizedBox(height: 8),
-              if (st.launchers.isEmpty)
+              if (!hasAnyTarget)
                 Text(
                   s.startNoLaunchers,
                   style: TextStyle(fontSize: 13, color: c.textMuted),
                 )
-              else
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: st.launchers.map((launcher) {
-                    final selected = launcher.id == _selectedLauncherId;
-                    return ChoiceChip(
-                      label: Text(launcher.name),
-                      selected: selected,
-                      onSelected: (_) {
-                        HapticFeedback.selectionClick();
-                        setState(() => _selectedLauncherId = launcher.id);
-                      },
-                    );
-                  }).toList(growable: false),
-                ),
+              else ...[
+                if (st.guiDrivers.isNotEmpty) ...[
+                  Text(
+                    s.startGuiSection,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: c.accent,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    s.startGuiSectionHint,
+                    style: TextStyle(fontSize: 11, color: c.textMuted),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: st.guiDrivers.map((drv) {
+                      final selected =
+                          _selectedIsGui && drv.id == _selectedTargetId;
+                      return ChoiceChip(
+                        avatar: Icon(
+                          Icons.chat_bubble_outline_rounded,
+                          size: 15,
+                          color: selected ? c.accent : c.textSecondary,
+                        ),
+                        label: Text(drv.name),
+                        selected: selected,
+                        onSelected: (_) {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            _selectedIsGui = true;
+                            _selectedTargetId = drv.id;
+                          });
+                        },
+                      );
+                    }).toList(growable: false),
+                  ),
+                  if (st.launchers.isNotEmpty) const SizedBox(height: 12),
+                ],
+                if (st.launchers.isNotEmpty) ...[
+                  Text(
+                    s.startTerminalSection,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    s.startTerminalSectionHint,
+                    style: TextStyle(fontSize: 11, color: c.textMuted),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: st.launchers.map((launcher) {
+                      final selected =
+                          !_selectedIsGui && launcher.id == _selectedTargetId;
+                      return ChoiceChip(
+                        avatar: Icon(
+                          Icons.terminal_rounded,
+                          size: 15,
+                          color: selected ? c.accent : c.textSecondary,
+                        ),
+                        label: Text(launcher.name),
+                        selected: selected,
+                        onSelected: (_) {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            _selectedIsGui = false;
+                            _selectedTargetId = launcher.id;
+                          });
+                        },
+                      );
+                    }).toList(growable: false),
+                  ),
+                ],
+              ],
               const SizedBox(height: 16),
               Text(
                 s.startPickProject,
