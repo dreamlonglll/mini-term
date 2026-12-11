@@ -338,10 +338,20 @@ struct SpeedBarView {
     total: usize,
 }
 
+/// 文件块标题栏的固定高度（像素）：26px 控件 + 上下各 6px 呼吸空间 + 1px 底边线。
+/// 与展开 / 折叠静止态及中栏竖向折叠动画共用唯一真相源，无项目 / 有项目高度严格一致。
+pub(crate) const HEADER_HEIGHT: f32 = 39.0;
+
 pub struct FileTree {
     store: Entity<AppStore>,
     /// 目录行的折叠箭头:只让刚点的那一行转(见 `fold_motion`),按目录路径索引。
     chevrons: crate::fold_motion::FlipTweens,
+    /// 文件块标题栏的折叠箭头（独立于目录 `chevrons`，换项目不清空）。
+    header_chevron: crate::fold_motion::FlipTweens,
+    /// 上一帧看到的文件块折叠态；首帧只记下不播，后续无论点击标题还是外部定位自动展开都同步转箭头。
+    last_panel_collapsed: Option<bool>,
+    /// 中栏竖向收起动画进行中：为 `true` 时暂留正文供裁剪滑出，播完即卸载正文并清空行焦点。
+    keep_body_for_collapse: bool,
     /// 目录展开 / 收起的高度裁剪动画(仅在飞期间存活，静止时保持行列表 1:1 扁平)。
     folds: crate::height_reveal::FoldReveals,
     /// 首次点开还没缓存内容的目录：等异步 `load_dir` 回填那一帧再从 0 起播展开动画。
@@ -651,6 +661,9 @@ impl FileTree {
             watcher,
             watched: HashSet::new(),
             chevrons: crate::fold_motion::FlipTweens::new(mt_ui::motion::CHEVRON_ROTATE),
+            header_chevron: crate::fold_motion::FlipTweens::new(mt_ui::motion::CHEVRON_ROTATE),
+            last_panel_collapsed: None,
+            keep_body_for_collapse: false,
             folds: crate::height_reveal::FoldReveals::new(mt_ui::motion::SECTION_TOGGLE)
                 .with_max_height(640.0),
             pending_expand_anim: HashSet::new(),
@@ -1035,14 +1048,40 @@ impl FileTree {
             .map(mt_remote::connection_fingerprint);
         let project_id = project.map(|p| p.id.as_str()).unwrap_or_default();
         store_render_signature(
-            store.active_project_id.as_deref(),
-            project,
-            fingerprint,
-            store.config(),
+            StoreSignatureInput {
+                active_project_id: store.active_project_id.as_deref(),
+                project,
+                connection_fingerprint: fingerprint,
+                config: store.config(),
+                file_tree_collapsed: store.file_tree_collapsed(),
+            },
             &self.entries,
             &|key| store.is_dir_expanded(project_id, key),
             &|key| store.dir_kind(key),
         )
+    }
+
+    pub(crate) fn keep_body_for_collapse(&self) -> bool {
+        self.keep_body_for_collapse
+    }
+
+    pub(crate) fn set_keep_body_for_collapse(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if self.keep_body_for_collapse == keep {
+            return;
+        }
+        self.keep_body_for_collapse = keep;
+        cx.notify();
+    }
+
+    fn toggle_panel_collapsed(&mut self, cx: &mut Context<Self>) {
+        let next = !self.store.read(cx).file_tree_collapsed();
+        if next {
+            self.reveal = None;
+            self.pending_scroll = None;
+            self.close_speed_search(cx);
+        }
+        self.store
+            .update(cx, |store, cx| store.set_file_tree_collapsed(next, cx));
     }
 
     fn git_io_allowed(&self, cx: &App) -> bool {
@@ -1734,6 +1773,11 @@ impl FileTree {
         self.reveal = None;
         self.pending_scroll = None;
         self.close_speed_search(cx);
+        // 文件块折着时先自动展开，保证定位到的行或就地提示看得见
+        if self.store.read(cx).file_tree_collapsed() {
+            self.store
+                .update(cx, |store, cx| store.set_file_tree_collapsed(false, cx));
+        }
         let Some(root) = self.project_root(cx) else {
             return;
         };
@@ -2705,43 +2749,49 @@ fn rollup_dirs(files: &HashMap<String, String>) -> HashMap<String, String> {
 /// FileTree 自己的状态(`entries`、git 状态、拖放高亮、剪贴板……)变化时它自己 notify。
 ///
 /// 只做哈希,不克隆、不序列化配置;展开态只走可见的那几层(与 `rows` 同一条路)。
-fn store_render_signature(
-    active_project_id: Option<&str>,
-    project: Option<&ProjectConfig>,
+struct StoreSignatureInput<'a> {
+    active_project_id: Option<&'a str>,
+    project: Option<&'a ProjectConfig>,
     connection_fingerprint: Option<u64>,
-    config: &AppConfig,
+    config: &'a AppConfig,
+    file_tree_collapsed: bool,
+}
+
+fn store_render_signature(
+    input: StoreSignatureInput<'_>,
     entries: &HashMap<PathBuf, Vec<FileEntry>>,
     is_expanded: &dyn Fn(&str) -> bool,
     dir_kind: &dyn Fn(&str) -> Option<Option<ProjectKind>>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     // ①
-    active_project_id.hash(&mut h);
-    match project {
+    input.active_project_id.hash(&mut h);
+    input.file_tree_collapsed.hash(&mut h);
+    match input.project {
         Some(p) => {
             true.hash(&mut h);
             p.id.hash(&mut h);
             p.name.hash(&mut h);
             p.path.hash(&mut h);
             p.ssh_connection_id.hash(&mut h);
-            connection_fingerprint.hash(&mut h);
+            input.connection_fingerprint.hash(&mut h);
         }
         None => false.hash(&mut h),
     }
     // ②
-    config.editors.len().hash(&mut h);
-    for editor in &config.editors {
+    input.config.editors.len().hash(&mut h);
+    for editor in &input.config.editors {
         editor.name.hash(&mut h);
     }
-    config.default_editor.hash(&mut h);
+    input.config.default_editor.hash(&mut h);
     // ⑤
-    config.ui_font_size.to_bits().hash(&mut h);
-    config.ui_font_family.hash(&mut h);
-    config.theme.hash(&mut h);
-    config.custom_theme_id.hash(&mut h);
-    config.locale.hash(&mut h);
+    input.config.ui_font_size.to_bits().hash(&mut h);
+    input.config.ui_font_family.hash(&mut h);
+    input.config.theme.hash(&mut h);
+    input.config.custom_theme_id.hash(&mut h);
+    input.config.locale.hash(&mut h);
     // ③④
-    if let Some(p) = project {
+    if let Some(p) = input.project {
         hash_visible_tree(
             entries,
             Path::new(&p.path),
@@ -2962,34 +3012,82 @@ impl Render for FileTree {
             .filter(|name| editors.iter().any(|e| e == name))
             .or_else(|| editors.first().cloned());
 
+        let collapsed = self.store.read(cx).file_tree_collapsed();
+        if let Some(was) = self.last_panel_collapsed
+            && was != collapsed
+        {
+            self.header_chevron
+                .flip_open("panel", !collapsed, crate::fold_motion::OPEN_TURNS);
+        }
+        self.last_panel_collapsed = Some(collapsed);
+        self.header_chevron.drive(window);
+        let hide_body = collapsed && !self.keep_body_for_collapse;
+
         let is_remote = self.is_remote(cx);
+        let title_text = match &project_name {
+            Some(name) => tr!("panels", "filesOf", project = name.clone()),
+            None => t("panels", "files").to_string(),
+        };
+        let header_chevron_turns = self.header_chevron.value_open(
+            "panel",
+            !collapsed,
+            crate::fold_motion::OPEN_TURNS,
+        );
+        // 标题区单独作为可点控件（带折叠箭头与项目名）：点击折叠 / 展开整个文件块；
+        // 右侧工具按钮是它的兄弟节点，点按钮不会误触折叠。
+        let title_toggle = div()
+            .id("file-tree-title-toggle")
+            .debug_selector(|| "file-tree-title-toggle".into())
+            .flex_1()
+            .min_w(px(60.0))
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(4.0))
+            .rounded(px(3.0))
+            .cursor_pointer()
+            .text_size(ui::font_px(11.0))
+            .text_color(ui::text_muted())
+            .hover(|el| el.text_color(ui::text_primary()).bg(ui::border_subtle()))
+            .tip(if collapsed {
+                t("fileTree", "header.expandPanel")
+            } else {
+                t("fileTree", "header.collapsePanel")
+            })
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_panel_collapsed(cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(ui::font_px(9.75))
+                    .child(crate::fold_motion::fold_glyph(header_chevron_turns)),
+            )
+            .child(div().flex_1().min_w(px(0.0)).truncate().child(title_text));
+
         let mut header = div()
             .id("file-tree-header")
+            .debug_selector(|| "file-tree-header".into())
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
             .flex_none()
+            .h(px(HEADER_HEIGHT))
             // 180px 窄栏可能装不下固定 26px 图标。保持按钮尺寸并允许
             // 整条头部横向滚动，所有动作仍可达；宽栏内容未溢出时行为不变。
             .overflow_x_scroll()
-            .px(px(10.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(ui::border_subtle())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(60.0))
-                    .truncate()
-                    .text_size(ui::font_px(11.0))
-                    .text_color(ui::text_muted())
-                    // 有项目时带项目名(`panels.filesOf`),没有就退回纯「文件」
-                    .child(match &project_name {
-                        Some(name) => tr!("panels", "filesOf", project = name.clone()),
-                        None => t("panels", "files").to_string(),
-                    }),
-            );
+            .pl(px(6.0))
+            .pr(px(10.0))
+            .when(!hide_body, |el| {
+                el.border_b_1().border_color(ui::border_subtle())
+            })
+            .child(title_toggle);
 
         if project_name.is_some() {
             let store_for_search = self.store.clone();
@@ -3036,6 +3134,7 @@ impl Render for FileTree {
                     })
                     .child(
                         header_button("file-tree-refresh")
+                            .debug_selector(|| "file-tree-refresh".into())
                             // 远程项目多一句:刷新会重读远程根 `.gitignore`
                             // (原版 `FileTree.tsx` 的 `remote.refreshTitle`)
                             .tip(if is_remote {
@@ -3069,6 +3168,17 @@ impl Render for FileTree {
             );
         }
 
+        if hide_body {
+            self.row_focus.clear();
+            self.focused_row = None;
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(ui::bg_surface())
+                .child(header);
+        }
+
         let Some(project_id) = self.current_project.clone() else {
             return div()
                 .size_full()
@@ -3099,8 +3209,8 @@ impl Render for FileTree {
         // 展开态与 `entries` 缓存的对账:展开着却没列过的目录在这儿补列回来
         // (换项目/面板重建/冷启动都会把缓存清掉,展开状态却是落盘的)。
         // `load_dir` 自带「同目录不重复排队」的闸门 —— 排队的那几帧重复走到这儿
-        // 只多查一次 HashSet
-        {
+        // 只多查一次 HashSet。收起退场动画途中不新发起列目录。
+        if !self.keep_body_for_collapse {
             let mut missing = Vec::new();
             {
                 let store = self.store.read(cx);
@@ -3149,7 +3259,8 @@ impl Render for FileTree {
         }
         // 兑现等着的滚动(键盘移动 / 定位落地)。在飞的折叠动画上面已经清掉,行顶 = 行号 × 行高;
         // 那一行已经不在了(这期间被折叠 / 删掉)就作罢。先滚再铺行:下面窗口化按滚过去的位置铺
-        if let Some(pending) = self.pending_scroll.take()
+        if !self.keep_body_for_collapse
+            && let Some(pending) = self.pending_scroll.take()
             && let Some(ix) = rows.iter().position(|row| row.path == pending.path)
         {
             self.scroll_row_into_view(ix);

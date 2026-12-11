@@ -337,12 +337,21 @@ pub fn layout_migration_fallback(config: &AppConfig, dir: &Path) -> Option<AppCo
     Some(archived)
 }
 
+/// `layout.db` 独有（`AppConfig` 里无镜像字段）的全局布局项。
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct AppliedLayoutGlobals {
+    pub window_geometry: Option<mt_layout::WindowGeometry>,
+    pub terminals_panel_visible: Option<bool>,
+    pub file_tree_collapsed: Option<bool>,
+    pub git_detail_width: Option<f64>,
+}
+
 /// 把库里的布局覆盖进 `config` 的对应字段（内存缓存），并清掉已删项目的残行。
 pub fn apply_layout_db(
     store: &mt_layout::LayoutStore,
     config: &mut AppConfig,
     config_loaded: bool,
-) -> (Option<mt_layout::WindowGeometry>, Option<bool>, Option<f64>) {
+) -> AppliedLayoutGlobals {
     let globals = store.load_globals();
     if globals.layout_sizes.is_some() {
         config.layout_sizes = globals.layout_sizes;
@@ -368,11 +377,12 @@ pub fn apply_layout_db(
         }
     }
 
-    (
-        globals.window.filter(|geo| geo.is_sane()),
-        globals.terminals_panel_visible,
-        globals.git_detail_width.filter(|w| w.is_finite()),
-    )
+    AppliedLayoutGlobals {
+        window_geometry: globals.window.filter(|geo| geo.is_sane()),
+        terminals_panel_visible: globals.terminals_panel_visible,
+        file_tree_collapsed: globals.file_tree_collapsed,
+        git_detail_width: globals.git_detail_width.filter(|w| w.is_finite()),
+    }
 }
 
 #[cfg(test)]

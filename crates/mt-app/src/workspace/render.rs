@@ -82,31 +82,211 @@ impl Workspace {
         middle: &[f64],
         target_w: f32,
         middle_visible: bool,
+        file_tree_collapsed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (bool, gpui::AnyElement, Option<gpui::Div>, f32) {
         let store_for_middle = self.store.clone();
-        // 中间栏是**上下**结构:ProjectList 在上、FileTree 在下(`App.tsx:501-512`
-        // 的 `<Allotment vertical>`,minSize 100/120、无上限,高度落 middleColumnSizes)
-        //
-        // ⚠️ **只给上面那块播种,下面那块留空**(与三栏那组同一手法)。两块都传
-        // `.size()` 的话,两个绝对值之和几乎不可能正好等于容器高,gpui-component
-        // 会在首帧之后 `adjust_to_container_size()` 把它们**按比例**摊回容器高 ——
-        // 存的 300/400 于是被拉成 583/777,「上次拖的高度」永远保不住(实测)。
-        // 留空的那块 `initial_size` 是 `None`,自动吸收差额,上面那块就纹丝不动。
-        let middle_group = self
-            .middle_group(middle)
-            .on_resize(move |state, _window, cx| {
-                let sizes: Vec<f64> = state
+        let now = std::time::Instant::now();
+        let divider_color = cx.theme().border;
+
+        // 下段「文件」块开合的竖向过渡:只在展开/折叠状态真正翻转时起播，首帧直接落终态；
+        // 若整个中栏本身不可见或刚从隐藏切到显示，不叠播竖向动画，直接以终态随中栏滑入。
+        let live_bottom = (!file_tree_collapsed || self.file_tree_collapsed_seen == Some(false))
+            .then(|| {
+                self.middle_state
                     .read(cx)
                     .sizes()
-                    .iter()
-                    .map(|p| f32::from(*p) as f64)
-                    .collect();
-                store_for_middle.update(cx, |store, cx| store.set_middle_column_sizes(sizes, cx));
+                    .get(1)
+                    .copied()
+                    .map(f32::from)
+            })
+            .flatten();
+        let mut need_reseed_middle = false;
+        if let Some(was_collapsed) = self.file_tree_collapsed_seen
+            && was_collapsed != file_tree_collapsed
+        {
+            let expanding = !file_tree_collapsed;
+            let skip_vertical_anim = !middle_visible || self.middle_seen == Some(false);
+            if skip_vertical_anim || !mt_ui::motion::animations_enabled() {
+                self.file_tree_motion = None;
+                if expanding {
+                    need_reseed_middle = true;
+                }
+            } else {
+                let running = self
+                    .file_tree_motion
+                    .as_ref()
+                    .filter(|m| m.progress.running_at(now));
+                let from = running.map_or(0.0, |m| {
+                    motion_kit::reversed_progress(m.progress.value_at(now))
+                });
+                let expanded_h = running.map_or_else(
+                    || {
+                        file_tree_expanded_height(
+                            self.middle_column_height.get(),
+                            middle[0],
+                            middle[1],
+                            if expanding { None } else { live_bottom },
+                        )
+                    },
+                    |m| m.expanded_h,
+                );
+                self.file_tree_motion = Some(FileTreeMotion {
+                    expanding,
+                    expanded_h,
+                    progress: motion_kit::resume_band(from, mt_ui::motion::SECTION_TOGGLE, now),
+                });
+            }
+        }
+        self.file_tree_collapsed_seen = Some(file_tree_collapsed);
+
+        let file_tree_frame = self.file_tree_motion.as_ref().and_then(|m| {
+            m.progress
+                .running_at(now)
+                .then(|| (m.expanding, m.expanded_h, m.progress.value_at(now)))
+        });
+        if file_tree_frame.is_some() {
+            window.request_animation_frame();
+        } else if let Some(finished) = self.file_tree_motion.take()
+            && finished.expanding
+        {
+            need_reseed_middle = true;
+        }
+        if need_reseed_middle {
+            self.middle_state = cx.new(|_| ResizableState::default());
+        }
+
+        // 仅在文件块竖向收起动画途中让 FileTree 暂留正文；静止态零写入，不触发多余重绘。
+        let closing_body = matches!(file_tree_frame, Some((false, _, _)));
+        if self.file_tree.read(cx).keep_body_for_collapse() != closing_body {
+            self.file_tree.update(cx, |tree, cx| {
+                tree.set_keep_body_for_collapse(closing_body, cx);
             });
+        }
+
+        let middle_inner: gpui::AnyElement =
+            if let Some((expanding, expanded_h, progress)) = file_tree_frame {
+                let cur_h = file_tree_animated_height(expanded_h, expanding, progress);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(cached_panel(
+                                &self.project_list,
+                                StyleRefinement::default().size_full(),
+                            )),
+                    )
+                    // 与静止态 `v_resizable` 的 1px handle 同色同位，交接帧零闪烁
+                    .child(div().flex_none().w_full().h(px(1.0)).bg(divider_color))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w_full()
+                            .h(px(cur_h))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w_full()
+                                    .h(px(expanded_h))
+                                    .child(cached_panel(
+                                        &self.file_tree,
+                                        StyleRefinement::default().size_full(),
+                                    ))
+                                    // 收起途中仅拦住标题栏下方正文点击，标题栏保持可点以支持半路掉头展开
+                                    .when(!expanding, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(file_tree::HEADER_HEIGHT))
+                                                .left_0()
+                                                .right_0()
+                                                .bottom_0()
+                                                .occlude(),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            } else if file_tree_collapsed {
+                // 静止折叠态：项目列表吃满上方全部空间，文件块只剩固定高度的标题栏贴底；
+                // 不进 `v_resizable`，既无无意义的拖拽条，也不会覆盖持久化中的 `middleColumnSizes`。
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(cached_panel(
+                                &self.project_list,
+                                StyleRefinement::default().size_full(),
+                            )),
+                    )
+                    .child(div().flex_none().w_full().h(px(1.0)).bg(divider_color))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .h(px(file_tree::HEADER_HEIGHT))
+                            .overflow_hidden()
+                            .child(cached_panel(
+                                &self.file_tree,
+                                StyleRefinement::default().size_full(),
+                            )),
+                    )
+                    .into_any_element()
+            } else {
+                // 中间栏是**上下**结构:ProjectList 在上、FileTree 在下(`App.tsx:501-512`
+                // 的 `<Allotment vertical>`,minSize 100/120、无上限,高度落 middleColumnSizes)
+                //
+                // ⚠️ **只给上面那块播种,下面那块留空**(与三栏那组同一手法)。两块都传
+                // `.size()` 的话,两个绝对值之和几乎不可能正好等于容器高,gpui-component
+                // 会在首帧之后 `adjust_to_container_size()` 把它们**按比例**摊回容器高 ——
+                // 存的 300/400 于是被拉成 583/777,「上次拖的高度」永远保不住(实测)。
+                // 留空的那块 `initial_size` 是 `None`,自动吸收差额,上面那块就纹丝不动。
+                self.middle_group(middle)
+                    .on_resize(move |state, _window, cx| {
+                        let sizes: Vec<f64> = state
+                            .read(cx)
+                            .sizes()
+                            .iter()
+                            .map(|p| f32::from(*p) as f64)
+                            .collect();
+                        store_for_middle
+                            .update(cx, |store, cx| store.set_middle_column_sizes(sizes, cx));
+                    })
+                    .into_any_element()
+            };
+
+        let height_cell = self.middle_column_height.clone();
+        let middle_body = div()
+            .relative()
+            .size_full()
+            .child(middle_inner)
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        height_cell.set(f32::from(bounds.size.height));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+
         // 中栏开合(见 [`MiddleMotion`]):开合途中统一走流内同步推拉轨道,首帧只记下不播
-        let now = std::time::Instant::now();
         if let Some(was) = self.middle_seen
             && was != middle_visible
         {
@@ -147,7 +327,6 @@ impl Workspace {
         }
         if let Some((entering, progress)) = middle_frame {
             let cur_w = middle_visible_width(target_w, entering, progress);
-            let divider_color = cx.theme().border;
             let track = div()
                 .relative()
                 .flex_none()
@@ -161,7 +340,7 @@ impl Workspace {
                         .right_0()
                         .w(px(target_w))
                         .h_full()
-                        .child(middle_group)
+                        .child(middle_body)
                         // 退场途中拦住点击与拖拽
                         .when(!entering, |el| {
                             el.child(div().absolute().inset_0().occlude())
@@ -186,7 +365,7 @@ impl Workspace {
         let occupied = if middle_visible { target_w } else { 0.0 };
         (
             middle_visible,
-            middle_group.into_any_element(),
+            middle_body.into_any_element(),
             None,
             occupied,
         )
@@ -713,6 +892,7 @@ impl Render for Workspace {
             columns,
             middle,
             middle_visible,
+            file_tree_collapsed,
             terminals_visible,
             drawer_width,
             unread,
@@ -735,6 +915,7 @@ impl Render for Workspace {
                 columns,
                 middle,
                 config.middle_column_visible,
+                store.file_tree_collapsed(),
                 store.terminals_panel_visible(),
                 store.right_drawer_width(),
                 store.unread_done_count(),
@@ -877,8 +1058,15 @@ impl Render for Workspace {
         // 「至少留多宽」那条底)。Git diff 吸附栏不算进挤占:它本来就从活动栏一直盖到详情栏,
         // 挤不挤页签区都看不见,算进去反倒让页签区在吸附栏开合时白白重排一次
         let middle_target_w = middle_target_width(columns[0], viewport_w);
-        let (middle_in_layout, middle_content, middle_track, occupied_middle_w) =
-            self.render_middle_column(&middle, middle_target_w, middle_visible, window, cx);
+        let (middle_in_layout, middle_content, middle_track, occupied_middle_w) = self
+            .render_middle_column(
+                &middle,
+                middle_target_w,
+                middle_visible,
+                file_tree_collapsed,
+                window,
+                cx,
+            );
         // 同步正文区「中栏 / 终端区」垂直分隔线的窗口 x 坐标给标题栏，让标题栏里的
         // 「终端」页签左缘与下方竖线对齐（动画逐帧同步，拖拽分栏由下方 on_resize 实时推送）。
         let workbench_divider_x = if middle_track.is_some() {

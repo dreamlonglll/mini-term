@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2740;
+pub const ZH_ENTRY_COUNT: usize = 2742;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2740;
+pub const EN_ENTRY_COUNT: usize = 2742;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -1599,7 +1599,9 @@ static FILE_TREE_ZH: &[(&str, &str)] = &[
     ("empty.retry", "重试"),
     ("empty.selectProject", "选择一个项目"),
     ("header.collapseAll", "全部折叠"),
+    ("header.collapsePanel", "折叠文件块"),
     ("header.editorFallback", "编辑器"),
+    ("header.expandPanel", "展开文件块"),
     ("header.locateActive", "定位当前文件"),
     ("header.openWithEditor", "使用{editor}打开"),
     ("header.refresh", "刷新"),
@@ -1702,7 +1704,9 @@ static FILE_TREE_EN: &[(&str, &str)] = &[
     ("empty.retry", "Retry"),
     ("empty.selectProject", "Select a project"),
     ("header.collapseAll", "Collapse All"),
+    ("header.collapsePanel", "Collapse Files Panel"),
     ("header.editorFallback", "Editor"),
+    ("header.expandPanel", "Expand Files Panel"),
     ("header.locateActive", "Locate Current File"),
     ("header.openWithEditor", "Open with {editor}"),
     ("header.refresh", "Refresh"),

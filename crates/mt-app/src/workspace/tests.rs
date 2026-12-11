@@ -247,3 +247,44 @@ fn 抽屉上限只受窗口限制() {
     );
     assert_eq!(drawer_max_width(200.0), store::RIGHT_DRAWER_MIN_WIDTH);
 }
+
+/// 文件块竖向折叠高度的端点精确，半路掉头从当前位置接着走；目标展开高度优先沿用实测下段高度，
+/// 否则按中栏总高减去已保存上段高度（钳在两块各自最小高度之间）计算。
+#[test]
+fn 文件块竖向折叠高度端点与半路掉头连续() {
+    let header_h = file_tree::HEADER_HEIGHT;
+    assert_eq!(file_tree_animated_height(380.0, false, 0.0), 380.0);
+    assert_eq!(file_tree_animated_height(380.0, false, 1.0), header_h);
+    assert_eq!(file_tree_animated_height(380.0, false, 2.0), header_h);
+    assert_eq!(file_tree_animated_height(380.0, true, 0.0), header_h);
+    assert_eq!(file_tree_animated_height(380.0, true, 1.0), 380.0);
+    assert_eq!(file_tree_animated_height(380.0, true, 2.0), 380.0);
+
+    for expanding in [true, false] {
+        for i in 0..=20 {
+            let p = i as f32 / 20.0;
+            let before = file_tree_animated_height(380.0, expanding, p);
+            let after =
+                file_tree_animated_height(380.0, !expanding, motion_kit::reversed_progress(p));
+            assert!((before - after).abs() < 1e-4, "expanding={expanding} p={p}");
+        }
+    }
+
+    // 刚从展开态点收起时直接沿用 v_resizable 实测的下段高度
+    assert_eq!(
+        file_tree_expanded_height(700.0, 320.0, 380.0, Some(260.0)),
+        260.0
+    );
+    // 从折叠态展开时按中栏总高扣掉上段高度
+    assert_eq!(
+        file_tree_expanded_height(700.0, 320.0, 380.0, None),
+        700.0 - 320.0
+    );
+    // 保存的上段高度超过窗口能留出下段最小高度的上限时，保证下段至少分到 MIDDLE_BOTTOM_MIN_HEIGHT
+    assert_eq!(
+        file_tree_expanded_height(300.0, 260.0, 380.0, None),
+        MIDDLE_BOTTOM_MIN_HEIGHT
+    );
+    // 首帧尚未量出中栏总高时回落到落盘/默认下段高度
+    assert_eq!(file_tree_expanded_height(0.0, 320.0, 380.0, None), 380.0);
+}
