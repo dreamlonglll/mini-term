@@ -3210,6 +3210,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex: 1;
   min-width: 0;
 }
 
