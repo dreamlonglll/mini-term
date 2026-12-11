@@ -1,9 +1,11 @@
 //! PC 原生 GUI 会话（[`AgentSessionManager`]）↔ 移动端中转镜像的纯转换与交互翻译层。
 //!
 //! 零 GPUI 依赖，全部函数均可直接单测：
-//! - [`project_thread_to_mirror`]：将 `AgentThreadState`（回合、条目、挂起审批与提问）投影为
+//! - [`project_thread_to_mirror_with`]：将 `AgentThreadState`（回合、条目、挂起审批与提问）投影为
 //!   按确定性 `seq = turn.seq * 10_000 + ordinal` 严格升序排列的 `Vec<MirrorMessage>`；
 //!   分页从 `agent_sessions.db` 在头部前插老回合时，已有条目的 `seq` 一比特不变，流式输出原地刷新。
+//!   挂起交互卡片的 seq 由调用方跨轮询持有的 [`PendingSeqAllocator`] 按 `request_id` 分配，
+//!   一张卡一个 seq、不复用（见该类型注释）。
 //! - [`build_agent_submission`]：将手机上传落盘的附件按扩展名组装为 `LocalImage` / `FileMention`。
 //! - [`translate_approval_decision`] / [`translate_question_answers`]：把移动端审批与提问草稿
 //!   精确翻译为 `InteractionReply`。
@@ -31,6 +33,45 @@ pub const TURN_SEQ_STRIDE: u64 = 10_000;
 
 /// 挂起交互在回合尾部之后分配的起始偏移。
 const PENDING_INTERACTION_OFFSET: u64 = 9_000;
+
+/// 挂起交互可用的 seq 槽位数（`9_000..10_000`），不越进下一个回合的步长。
+const PENDING_SLOT_COUNT: u64 = TURN_SEQ_STRIDE - PENDING_INTERACTION_OFFSET;
+
+/// 挂起交互卡片的镜像 seq 分配器。每个 GUI 会话一份，由中转宿主跨轮询持有。
+///
+/// 手机端按卡片 `seq` 记录已答题数（PWA 与原生 App 的 `answeredProgress`），所以同一份镜像里，
+/// 一个 seq 只能属于一张卡。以前按挂起列表下标分配：同一回合里答完第一张提问卡后，第二张卡
+/// 落到同一个 seq，手机把第一张卡的进度算到它头上，一直卡在「已提交，等待确认…」。
+///
+/// 改为按 `request_id` 记住它第一次出现时分到的序号。序号在会话内单调递增、不回收，
+/// 所以仍挂着的卡不会因为别的卡先被处理而挪位，也不会顶到已处理卡用过的 seq 上。
+#[derive(Debug, Default)]
+pub struct PendingSeqAllocator {
+    next: u64,
+    assigned: HashMap<String, u64>,
+}
+
+impl PendingSeqAllocator {
+    /// 按挂起列表顺序给出各交互的序号。已不再挂起的登记一并摘掉，但它们的序号不回收。
+    fn ordinals(&mut self, pending: &[PendingInteraction]) -> Vec<u64> {
+        self.assigned
+            .retain(|id, _| pending.iter().any(|p| p.request_id() == id));
+        let mut out = Vec::with_capacity(pending.len());
+        for p in pending {
+            let ordinal = match self.assigned.get(p.request_id()) {
+                Some(&ordinal) => ordinal,
+                None => {
+                    let ordinal = self.next;
+                    self.next += 1;
+                    self.assigned.insert(p.request_id().to_string(), ordinal);
+                    ordinal
+                }
+            };
+            out.push(ordinal);
+        }
+        out
+    }
+}
 
 /// 工具目标摘要单行字符上限（与终端镜像 `crates/mt-relay/src/mirror.rs` 一致）。
 const MAX_TOOL_TARGET_CHARS: usize = 160;
@@ -72,8 +113,18 @@ pub fn to_mobile_gui_drivers(drivers: &[AgentDriverKind]) -> Vec<MobileGuiDriver
         .collect()
 }
 
-/// 将 `AgentThreadState` 投影为移动端对话镜像消息流。
+/// 将 `AgentThreadState` 投影为移动端对话镜像消息流。挂起卡片按列表下标取 seq，只适合一次性投影；
+/// 跨轮询推送镜像要用 [`project_thread_to_mirror_with`]。
 pub fn project_thread_to_mirror(state: &AgentThreadState) -> Vec<MirrorMessage> {
+    project_thread_to_mirror_with(state, &mut PendingSeqAllocator::default())
+}
+
+/// 将 `AgentThreadState` 投影为移动端对话镜像消息流。挂起交互卡片的 seq 由 `pending_seqs` 分配；
+/// 同一会话的每次投影都要传同一个分配器。
+pub fn project_thread_to_mirror_with(
+    state: &AgentThreadState,
+    pending_seqs: &mut PendingSeqAllocator,
+) -> Vec<MirrorMessage> {
     let mut out = Vec::new();
 
     for turn in &state.turns {
@@ -386,9 +437,11 @@ pub fn project_thread_to_mirror(state: &AgentThreadState) -> Vec<MirrorMessage> 
         .saturating_mul(TURN_SEQ_STRIDE)
         .saturating_add(PENDING_INTERACTION_OFFSET);
     let updated_ts = format_timestamp_ms(state.updated_at_ms);
+    let ordinals = pending_seqs.ordinals(&state.pending_interactions);
+    let pending_start = out.len();
 
-    for (idx, pending) in state.pending_interactions.iter().enumerate() {
-        let seq = pending_base.saturating_add(idx as u64);
+    for (pending, ordinal) in state.pending_interactions.iter().zip(ordinals) {
+        let seq = pending_base.saturating_add(ordinal % PENDING_SLOT_COUNT);
         match pending {
             PendingInteraction::ToolApproval {
                 request_id,
@@ -537,6 +590,8 @@ pub fn project_thread_to_mirror(state: &AgentThreadState) -> Vec<MirrorMessage> 
             }
         }
     }
+    // 序号按到达顺序递增，本来就是升序；只有单会话累计上千次交互、序号回绕时才需要重排
+    out[pending_start..].sort_by_key(|m| m.seq);
 
     out
 }
@@ -850,6 +905,108 @@ mod tests {
         assert_eq!(ap.detail, "cargo test");
         assert_eq!(ap.available_decisions, vec!["allowOnce", "deny"]);
         assert_eq!(ap.suggestions.len(), 1);
+    }
+
+    fn pending_question(request_id: &str) -> PendingInteraction {
+        PendingInteraction::UserQuestion {
+            request_id: request_id.into(),
+            tool_use_id: None,
+            questions: vec![InteractiveQuestion {
+                key: "q".into(),
+                question: "选哪个？".into(),
+                options: vec![
+                    InteractiveQuestionOption {
+                        label: "A".into(),
+                        description: String::new(),
+                        preview: None,
+                    },
+                    InteractiveQuestionOption {
+                        label: "B".into(),
+                        description: String::new(),
+                        preview: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn card_seq(msgs: &[MirrorMessage], request_id: &str) -> u64 {
+        msgs.iter()
+            .find(|m| {
+                m.question_id.as_deref() == Some(request_id)
+                    || m.approval
+                        .as_ref()
+                        .is_some_and(|a| a.request_id == request_id)
+            })
+            .map(|m| m.seq)
+            .unwrap_or_else(|| panic!("没有找到挂起卡片 {request_id}"))
+    }
+
+    #[test]
+    fn 同一回合第二张提问卡不复用第一张卡的_seq() {
+        let mut alloc = PendingSeqAllocator::default();
+        let mut st = sample_thread();
+
+        st.pending_interactions.push(pending_question("q-1"));
+        let first = card_seq(&project_thread_to_mirror_with(&st, &mut alloc), "q-1");
+        // 轮询期间仍挂着：seq 不动
+        assert_eq!(
+            card_seq(&project_thread_to_mirror_with(&st, &mut alloc), "q-1"),
+            first
+        );
+
+        // 答完第一张卡（不一定留决策记录，Codex 就不留），同一回合里又来一张
+        st.pending_interactions.clear();
+        st.pending_interactions.push(pending_question("q-2"));
+        let msgs = project_thread_to_mirror_with(&st, &mut alloc);
+        let second = card_seq(&msgs, "q-2");
+        assert_ne!(
+            second, first,
+            "第二张卡复用了第一张卡的 seq，手机会把旧的已答进度算到它头上"
+        );
+        assert!(second > first);
+        assert!(msgs.windows(2).all(|w| w[0].seq < w[1].seq));
+    }
+
+    #[test]
+    fn 先处理后到的卡_先到的卡不挪位也不顶到已处理卡的_seq() {
+        let mut alloc = PendingSeqAllocator::default();
+        let mut st = sample_thread();
+        st.pending_interactions.push(pending_question("q-a"));
+        st.pending_interactions.push(pending_question("q-b"));
+        let msgs = project_thread_to_mirror_with(&st, &mut alloc);
+        let (a, b) = (card_seq(&msgs, "q-a"), card_seq(&msgs, "q-b"));
+        assert!(a < b);
+
+        // 手机先答了后到的 q-b
+        st.pending_interactions.retain(|p| p.request_id() != "q-b");
+        let msgs = project_thread_to_mirror_with(&st, &mut alloc);
+        assert_eq!(card_seq(&msgs, "q-a"), a);
+
+        // 再来一张新卡：既不撞 q-a，也不复用 q-b 用过的 seq
+        st.pending_interactions.push(pending_question("q-c"));
+        let msgs = project_thread_to_mirror_with(&st, &mut alloc);
+        let c = card_seq(&msgs, "q-c");
+        assert_eq!(card_seq(&msgs, "q-a"), a);
+        assert!(c != a && c != b);
+        assert!(msgs.windows(2).all(|w| w[0].seq < w[1].seq));
+    }
+
+    #[test]
+    fn 挂起卡片_seq_回绕后仍严格升序且不越进下一回合() {
+        let mut alloc = PendingSeqAllocator {
+            next: PENDING_SLOT_COUNT - 1,
+            ..Default::default()
+        };
+        let mut st = sample_thread();
+        st.pending_interactions
+            .push(pending_question("q-last-slot"));
+        st.pending_interactions.push(pending_question("q-wrapped"));
+        let msgs = project_thread_to_mirror_with(&st, &mut alloc);
+        assert!(msgs.windows(2).all(|w| w[0].seq < w[1].seq));
+        let next_turn_base = (st.turns.last().unwrap().seq + 2) * TURN_SEQ_STRIDE;
+        assert!(msgs.iter().all(|m| m.seq < next_turn_base));
     }
 
     #[test]
