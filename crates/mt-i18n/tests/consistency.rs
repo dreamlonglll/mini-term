@@ -429,8 +429,8 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 预览版发版前 E2E 修复：缺图查看器里的「正在加载图片…」占位 `agentSession.imageLoading`（+1）→ 2728。
 /// B9 技能加载状态（R1#24）：补全菜单的 `agentSession.skills{Loading,Checking,LoadFailed,Retry}`（+4）
 /// → 2732；`noMatchingCommand` / `noMatchingSkill` 照 orca 改文案不改键。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2732;
-
+/// B9 输入框图片 chip（R1#18）：`agentSession.{imageChipLabel,imageChipRemoved}`（+2）→ 2734。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2734;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

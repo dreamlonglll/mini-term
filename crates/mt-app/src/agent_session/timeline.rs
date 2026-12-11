@@ -34,10 +34,11 @@ use mt_app_core::agent_session::{
     classify_chat_image_src, clipboard_line_endings, collect_subagent_summaries,
     completed_plan_steps, diff_plan_steps, escape_single_tildes, extract_candidate_file_paths,
     fork_context_floor, format_run_duration_secs, format_tool_duration, format_turn_elapsed,
-    is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index, parse_compaction_sizes,
-    retry_status_parts, run_category, run_shared_category, split_standalone_images,
-    split_streaming_images, split_turn_work_and_answer, subagent_group_header, tool_line_label,
-    tool_run_headline, turn_offers_fork,
+    is_ask_tool_name, linkify_verified_file_paths, local_image_count, new_rows_insert_index,
+    parse_compaction_sizes, retry_status_parts, run_category, run_shared_category,
+    split_standalone_images, split_streaming_images, split_turn_work_and_answer,
+    subagent_group_header, tool_line_label, tool_run_headline, turn_offers_fork,
+    without_sent_image_prompt_markers,
 };
 
 use crate::file_viewer::sanitize_session_markdown;
@@ -1204,7 +1205,8 @@ fn active_turn_activity(
     TurnActivity::plain(t("agentSession", "statusWorking"), false)
 }
 
-/// 用户气泡行（投影时把 Markdown 清洗好，渲染时不再解析）。
+/// 用户气泡行（投影时把 Markdown 清洗好，渲染时不再解析）。这次发送写进去的 `[Image #k]` 不画
+/// （图片已经在文字上方），复制 / 回复 / 大纲也不带（orca `withoutSentImagePromptMarkers`）。
 fn user_bubble_row(
     turn: &mt_app_core::agent_session::AgentTurn,
     id: &str,
@@ -1214,6 +1216,7 @@ fn user_bubble_row(
     can_rewind: bool,
     send_failed: Option<String>,
 ) -> TimelineRow {
+    let text = without_sent_image_prompt_markers(text, local_image_count(attachments));
     TimelineRow::UserBubble {
         key: format!("user-{}-{id}", turn.seq),
         id: id.to_string(),
@@ -1221,7 +1224,7 @@ fn user_bubble_row(
         turn_seq: turn.seq,
         can_rewind,
         text: text.to_string(),
-        content: SharedString::from(sanitize_session_markdown(&escape_single_tildes(text))),
+        content: SharedString::from(sanitize_session_markdown(&escape_single_tildes(&text))),
         attachments: attachments.to_vec(),
         reply_to: reply_to.cloned(),
         timestamp_ms: turn.started_at_ms,

@@ -7,7 +7,10 @@
 //! - 保存是「比较后写入」：编辑期间这条被发走 / 删掉了，或内容被别处改过，都不写，交给调用方
 //!   把编辑内容退回输入框（「…Your edit is in the chat box.」）。
 
-use super::model::{AgentRunStatus, AgentThreadState, ComposerSubmission, QueuedPrompt};
+use super::image_refs::{local_image_count, renumber_sent_image_prompt_markers};
+use super::model::{
+    AgentRunStatus, AgentThreadState, ComposerSubmission, MessageAttachment, QueuedPrompt,
+};
 
 /// 保存排队消息编辑的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +64,8 @@ impl AgentThreadState {
     }
 
     /// 「Send all」：把整个队列按顺序合成一条取出（正文空行隔开、附件按序去重、回复引用取第一条
-    /// 带引用的），队列清空、暂停解除。发不了或不足两条时什么都不动、返回 `None`。
+    /// 带引用的），队列清空、暂停解除。每条正文里的 `[Image #k]` 改成它的图在合并后的序号
+    /// （orca `remapSentImagePromptMarkers`）。发不了或不足两条时什么都不动、返回 `None`。
     pub fn take_all_queued_merged(&mut self) -> Option<ComposerSubmission> {
         if self.queued_prompts.len() < 2 || self.send_all_block().is_some() {
             return None;
@@ -73,14 +77,22 @@ impl AgentThreadState {
         let mut texts: Vec<String> = Vec::new();
         for item in items {
             let sub = item.submission;
-            let text = sub.text.trim();
-            if !text.is_empty() {
-                texts.push(text.to_string());
-            }
+            let mut positions: Vec<usize> = Vec::new();
             for att in sub.attachments {
-                if !merged.attachments.contains(&att) {
-                    merged.attachments.push(att);
+                let at = match merged.attachments.iter().position(|a| a == &att) {
+                    Some(at) => at,
+                    None => {
+                        merged.attachments.push(att);
+                        merged.attachments.len() - 1
+                    }
+                };
+                if matches!(merged.attachments[at], MessageAttachment::LocalImage { .. }) {
+                    positions.push(local_image_count(&merged.attachments[..=at]));
                 }
+            }
+            let text = renumber_sent_image_prompt_markers(sub.text.trim(), &positions);
+            if !text.is_empty() {
+                texts.push(text);
             }
             if merged.reply_to.is_none() {
                 merged.reply_to = sub.reply_to;
@@ -274,6 +286,38 @@ mod tests {
         // 只剩一条时不合并
         st.enqueue_prompt(sub("solo"));
         assert!(st.take_all_queued_merged().is_none());
+    }
+
+    /// Send all 合并带图的排队消息：后面那条的 `[Image #k]` 改成它的图在合并后的序号，
+    /// 两条都带的同一张图只发一次、两边的标记都指向它（R1#18）。
+    #[test]
+    fn send_all_renumbers_each_messages_image_markers() {
+        let img = |p: &str| MessageAttachment::LocalImage {
+            path: p.into(),
+            name: String::new(),
+        };
+        let file = MessageAttachment::FileMention {
+            path: "/w/a.rs".into(),
+            display: "a.rs".into(),
+        };
+        let mut st = state();
+        st.enqueue_prompt(ComposerSubmission {
+            text: "[Image #1] 第一张".into(),
+            attachments: vec![file.clone(), img("/a.png")],
+            ..Default::default()
+        });
+        st.enqueue_prompt(ComposerSubmission {
+            text: "[Image #1] 和 [Image #2] 对比，`[Image #1]` 原样".into(),
+            attachments: vec![img("/b.png"), img("/a.png")],
+            ..Default::default()
+        });
+        st.status = AgentRunStatus::Idle;
+        let merged = st.take_all_queued_merged().expect("idle queue merges");
+        assert_eq!(
+            merged.text,
+            "[Image #1] 第一张\n\n[Image #2] 和 [Image #1] 对比，`[Image #1]` 原样"
+        );
+        assert_eq!(merged.attachments, vec![file, img("/a.png"), img("/b.png")]);
     }
 
     #[test]

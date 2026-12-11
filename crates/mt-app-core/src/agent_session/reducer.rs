@@ -8,6 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::tree::PaneStatus;
 
 use super::composer_logic::infer_model_context_window;
+use super::image_refs::{local_image_count, strip_sent_image_prompt_markers};
 use super::model::*;
 use super::thread_goal::{
     ThreadGoal, ThreadGoalStatus, goal_check_summary_text, parse_claude_goal_check,
@@ -233,6 +234,15 @@ pub fn derive_auto_title(text: &str) -> Option<String> {
         out.push('…');
     }
     Some(out)
+}
+
+/// 用户消息生成的默认标题：先去掉这次发送写进去的 `[Image #k]`——标题说的是问了什么，标记只是
+/// 图片的位置（orca `structured-agent-session-first-prompt.ts`）。
+fn auto_title_of(text: &str, attachments: &[MessageAttachment]) -> Option<String> {
+    derive_auto_title(&strip_sent_image_prompt_markers(
+        text,
+        local_image_count(attachments),
+    ))
 }
 
 /// 将一条 `DriverEvent` 归并进 `state`。
@@ -470,7 +480,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                             .any(|it| matches!(it, TimelineItem::UserMessage { .. }));
                         if !has_user {
                             if !state.custom_title
-                                && let Some(t) = derive_auto_title(&sub.text)
+                                && let Some(t) = auto_title_of(&sub.text, &sub.attachments)
                             {
                                 state.title = t;
                             }
@@ -495,7 +505,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 if let Some(sub) = user_submission {
                     if !state.custom_title
                         && state.turns.is_empty()
-                        && let Some(t) = derive_auto_title(&sub.text)
+                        && let Some(t) = auto_title_of(&sub.text, &sub.attachments)
                     {
                         state.title = t;
                     }
@@ -1927,8 +1937,10 @@ fn should_adopt_driver_history(
 fn first_user_title(turns: &[AgentTurn]) -> Option<String> {
     for turn in turns {
         for item in &turn.items {
-            if let TimelineItem::UserMessage { text, .. } = item
-                && let Some(t) = derive_auto_title(text)
+            if let TimelineItem::UserMessage {
+                text, attachments, ..
+            } = item
+                && let Some(t) = auto_title_of(text, attachments)
             {
                 return Some(t);
             }
@@ -2378,6 +2390,37 @@ mod tests {
             t.id = placeholder.into();
             assert_eq!(t.fork_anchor(AgentDriverKind::CodexAppServer), None);
         }
+    }
+
+    /// 标题说的是问了什么：这次发送写进去的 `[Image #k]` 不进标题；只发了图时标题不动（R1#18）。
+    #[test]
+    fn auto_title_skips_this_sends_image_markers() {
+        let start = |st: &mut AgentThreadState, text: &str| {
+            reduce_event(
+                st,
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: text.into(),
+                        attachments: vec![MessageAttachment::LocalImage {
+                            path: "/a.png".into(),
+                            name: "a.png".into(),
+                        }],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+            );
+        };
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        start(&mut st, "[Image #1] 看看这个报错");
+        assert_eq!(st.title, "看看这个报错");
+
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        let untitled = st.title.clone();
+        start(&mut st, "[Image #1]");
+        assert_eq!(st.title, untitled);
     }
 
     #[test]

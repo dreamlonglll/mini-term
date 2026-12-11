@@ -15,6 +15,7 @@ pub mod diff_rows;
 pub mod fork;
 pub mod history_find;
 pub mod host_commands;
+pub mod image_refs;
 pub mod link_actions;
 pub mod markdown_line_edits;
 pub mod math_markup;
@@ -50,6 +51,7 @@ pub use diff_rows::*;
 pub use fork::*;
 pub use history_find::*;
 pub use host_commands::*;
+pub use image_refs::*;
 pub use link_actions::*;
 pub use markdown_line_edits::{
     MarkdownKey, MarkdownTextChange, MarkdownTextEdit, apply_markdown_text_edit, markdown_key_edit,
