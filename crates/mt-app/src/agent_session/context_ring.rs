@@ -43,8 +43,10 @@ pub(super) fn progress_bar_color(critical: bool, tokens: ChatTokens) -> Hsla {
 }
 
 /// 渲染 28px 上下文环触发按钮（供放入 Composer 控件行右侧）；缺窗口或未知态时隐藏。
+/// `probe` 是详情浮卡开合动画记按钮位置的探针（`popover_motion`），铺在按钮里。
 pub(super) fn render_context_ring_button(
     state: &AgentThreadState,
+    probe: impl IntoElement,
     tokens: ChatTokens,
     cx: &mut Context<AgentSessionView>,
 ) -> Option<AnyElement> {
@@ -58,6 +60,7 @@ pub(super) fn render_context_ring_button(
         div()
             .id("agent-context-ring-btn")
             .debug_selector(|| "agent-context-ring-btn".into())
+            .relative()
             .size(px(28.0))
             .flex_none()
             .rounded(px(6.0))
@@ -84,6 +87,7 @@ pub(super) fn render_context_ring_button(
                 }),
             )
             .child(render_ring_canvas(ratio, has_usage, track_color, active_color))
+            .child(probe)
             .into_any_element(),
     )
 }
@@ -168,11 +172,8 @@ pub(super) fn render_context_popover(
             .w(px(288.0))
             .max_w_full()
             .p(px(16.0))
-            .rounded(px(10.0))
-            .bg(tokens.popover_bg)
+            // 圆角 10 / 底色 / 边框色 / 阴影由开合动画按插值矩形画（`popover_motion`），这里只留边框宽
             .border_1()
-            .border_color(tokens.border_card)
-            .shadow_md()
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 this.on_context_popover_hover(*hovered, cx);
             }))
