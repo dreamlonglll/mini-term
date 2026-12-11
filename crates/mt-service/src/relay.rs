@@ -200,6 +200,8 @@ struct HostImpl {
     ai: AiBridge,
     agent_manager: Option<Arc<AgentSessionManager>>,
     tx: UnboundedSender<RelaySignal>,
+    /// 各 GUI 会话（键是 pane id）挂起卡片的镜像 seq 分配器，跨轮询持有才能让一张卡一个 seq。
+    agent_pending_seqs: Mutex<HashMap<String, relay_agent::PendingSeqAllocator>>,
 }
 
 impl RelayHost for HostImpl {
@@ -317,10 +319,18 @@ impl RelayHost for HostImpl {
     fn agent_mirror(&self, pane_id: &str) -> Option<HostAgentMirror> {
         let mgr = self.agent_manager.as_ref()?;
         let sid = AgentSessionId::from_tracker_id(pane_id)?;
-        let snap = mgr.snapshot(&sid)?;
+        let Some(snap) = mgr.snapshot(&sid) else {
+            // 会话已关：分配器跟着丢掉
+            self.agent_pending_seqs.lock().remove(pane_id);
+            return None;
+        };
         let revision = mgr.session_revision(&sid);
         let has_older_in_db = snap.has_older_turns;
-        let messages = relay_agent::project_thread_to_mirror(&snap);
+        let messages = {
+            let mut seqs = self.agent_pending_seqs.lock();
+            let alloc = seqs.entry(pane_id.to_string()).or_default();
+            relay_agent::project_thread_to_mirror_with(&snap, alloc)
+        };
         Some(HostAgentMirror {
             revision,
             messages,
@@ -542,6 +552,7 @@ impl RelayEngine {
             ai,
             agent_manager,
             tx: tx.clone(),
+            agent_pending_seqs: Mutex::new(HashMap::new()),
         });
         let events: Arc<dyn RelayEvents> = Arc::new(EventsImpl { tx });
         let manager = build_relay_manager(host, events);

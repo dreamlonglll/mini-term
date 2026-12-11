@@ -3233,6 +3233,9 @@ body {
   background: rgba(224, 92, 92, 0.28);
 }
 
+/* max-width / min-width:与 .mirror-msg-body 同理。外层 .mirror-msg 是 align-items:flex-start
+   的纵向 flex,卡片宽度按内容取 fit-content —— 计划正文里不可断的长行内代码会把卡片撑出屏幕,
+   按钮落到视口外点不到。夹到父宽,长内容在卡内折行(pre 在卡内自己横滚) */
 .approval-card {
   display: flex;
   flex-direction: column;
@@ -3241,6 +3244,9 @@ body {
   border-radius: 12px;
   background: var(--bg-surface, #202024);
   border: 1px solid rgba(224, 169, 60, 0.55);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .approval-card.is-plan {
@@ -3316,6 +3322,8 @@ body {
   max-height: 280px;
   overflow-y: auto;
   font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .approval-actions {
@@ -3462,12 +3470,17 @@ body {
   color: var(--text-secondary);
 }
 
+/* 夹到父宽的理由同 .approval-card */
 .plan-card {
   padding: 10px 12px;
   border-radius: 10px;
   background: rgba(74, 158, 255, 0.07);
   border: 1px solid rgba(74, 158, 255, 0.28);
   font-size: 13px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
 }
 
 .tool-status-dot {
