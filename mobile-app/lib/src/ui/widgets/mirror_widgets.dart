@@ -1968,13 +1968,7 @@ class _ApprovalCardWidgetState extends State<ApprovalCardWidget> {
                               data: approval.detail,
                               selectable: false,
                               extensionSet: md.ExtensionSet.gitHubFlavored,
-                              styleSheet: MarkdownStyleSheet(
-                                p: TextStyle(
-                                  fontSize: 13.5,
-                                  height: 1.5,
-                                  color: c.textPrimary,
-                                ),
-                              ),
+                              styleSheet: _planMarkdownStyleSheet(c),
                             )
                           : Text(
                               approval.detail,
@@ -2319,10 +2313,10 @@ class PlanCardWidget extends StatelessWidget {
           Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: c.accentSoft.withValues(alpha: 0.45),
+              color: c.accent.withValues(alpha: 0.09),
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
-                color: c.accent.withValues(alpha: 0.35),
+                color: c.accent.withValues(alpha: 0.32),
                 width: 0.9,
               ),
             ),
@@ -2330,15 +2324,48 @@ class PlanCardWidget extends StatelessWidget {
               data: message.content,
               selectable: false,
               extensionSet: md.ExtensionSet.gitHubFlavored,
-              styleSheet: MarkdownStyleSheet(
-                p: TextStyle(fontSize: 13.5, height: 1.5, color: c.textPrimary),
-              ),
+              styleSheet: _planMarkdownStyleSheet(c),
             ),
           ),
         ],
       ),
     );
   }
+}
+
+MarkdownStyleSheet _planMarkdownStyleSheet(AppColors c) {
+  return MarkdownStyleSheet(
+    p: TextStyle(fontSize: 13.5, height: 1.5, color: c.textPrimary),
+    h1: TextStyle(
+      fontSize: 16,
+      fontWeight: FontWeight.w700,
+      color: c.textPrimary,
+    ),
+    h2: TextStyle(
+      fontSize: 15,
+      fontWeight: FontWeight.w700,
+      color: c.textPrimary,
+    ),
+    h3: TextStyle(
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+      color: c.textPrimary,
+    ),
+    strong: TextStyle(fontWeight: FontWeight.w700, color: c.textPrimary),
+    em: TextStyle(fontStyle: FontStyle.italic, color: c.textPrimary),
+    listBullet: TextStyle(fontSize: 13.5, color: c.textSecondary),
+    code: TextStyle(
+      fontFamily: 'monospace',
+      fontSize: 12.5,
+      color: c.accent,
+      backgroundColor: c.codeBg,
+    ),
+    blockquote: TextStyle(fontSize: 13, height: 1.45, color: c.textSecondary),
+    blockquoteDecoration: BoxDecoration(
+      color: c.bgBase.withValues(alpha: 0.6),
+      border: Border(left: BorderSide(color: c.borderStrong, width: 2.5)),
+    ),
+  );
 }
 
 /// PC 原生 GUI 会话的系统提示 / 独立已答提问摘要。
