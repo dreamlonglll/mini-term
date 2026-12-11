@@ -501,7 +501,8 @@ pub fn show_new_terminal_menu(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let entries = new_terminal_menu_entries(data, on_shell, on_gui_driver, on_launcher, reopen_item);
+    let entries =
+        new_terminal_menu_entries(data, on_shell, on_gui_driver, on_launcher, reopen_item);
     menu::show_with(position, entries, new_terminal_menu_options(), window, cx);
 }
 
@@ -1285,7 +1286,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 方案a胶囊菜单渲染三段并支持单击直开gui驱动(cx: &mut gpui::TestAppContext) {
+    fn 方案a胶囊菜单渲染三段并支持单击直开gui驱动(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use std::cell::RefCell;
 
         struct MenuHost {

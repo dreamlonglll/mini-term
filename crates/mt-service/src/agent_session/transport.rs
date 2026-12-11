@@ -71,7 +71,9 @@ pub(crate) fn find_executable_in(
 
     let direct = Path::new(program);
     if direct.components().count() > 1 {
-        return direct.is_file().then(|| classify_path(direct.to_path_buf()));
+        return direct
+            .is_file()
+            .then(|| classify_path(direct.to_path_buf()));
     }
 
     #[cfg(windows)]

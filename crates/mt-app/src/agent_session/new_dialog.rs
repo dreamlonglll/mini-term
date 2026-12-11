@@ -101,9 +101,7 @@ pub fn open_default_gui_session(
         let s = store.read(cx);
         let pid = project_id.or_else(|| s.active_project_id.clone());
         let project = pid.and_then(|id| s.project(&id).cloned());
-        let is_remote = project
-            .as_ref()
-            .is_some_and(|p| s.is_remote_project(&p.id));
+        let is_remote = project.as_ref().is_some_and(|p| s.is_remote_project(&p.id));
         let driver = (!is_remote).then(|| s.preferred_gui_driver()).flatten();
         if !is_remote {
             s.refresh_available_gui_drivers();

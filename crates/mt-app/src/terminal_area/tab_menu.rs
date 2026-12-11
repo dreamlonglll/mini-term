@@ -69,11 +69,7 @@ pub(super) fn tab_menu_actions(
 
 /// 「重新打开已关闭的终端」菜单项（页签右键菜单用）：栈空时置灰而不是抽掉
 /// （菜单条目固定，肌肉记忆才稳）；有可重开的时补一行说明。
-fn reopen_closed_menu_item(
-    store: &Entity<AppStore>,
-    project_id: &str,
-    cx: &App,
-) -> MenuEntry {
+fn reopen_closed_menu_item(store: &Entity<AppStore>, project_id: &str, cx: &App) -> MenuEntry {
     let next = store.read(cx).next_closed_label(project_id);
     let store = store.clone();
     let pid = project_id.to_string();
