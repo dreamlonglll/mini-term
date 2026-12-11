@@ -1,7 +1,8 @@
 //! 输入框下方的订阅额度状态条（Claude 5h / 7d、Codex 5h / 7d / 30d、AGY 5h / 7d）。
 //!
 //! 仅在驱动已回报有效订阅额度时渲染；无数据时返回 `None` 不占任何布局高度。
-//! 视觉保持克制：小号等宽百分比 + 4px 细进度条 + 宽屏附带紧凑重置时间，悬停展示完整明细。
+//! 视觉保持克制：小号等宽百分比 + 4px 细进度条 + 宽屏附带紧凑重置时间，悬停展示完整明细；
+//! 不加底框（背景图开着也一样），直接平铺在输入框下方。
 
 use chrono::{DateTime, Local};
 use gpui::{
@@ -233,13 +234,8 @@ pub(super) fn render_subscription_quota_bar(
         .gap_x(px(12.0))
         .gap_y(px(3.0))
         .text_size(typo.xxs_size())
-        .when(tokens.has_bg_art, |el| {
-            el.px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(8.0))
-                .bg(tokens.card_bg)
-        })
-        .when(!tokens.has_bg_art, |el| el.px(px(10.0)))
+        // 不加底框：背景图开 / 关都直接平铺在输入框下方，只留与卡片内边距对齐的水平留白
+        .px(px(10.0))
         .tip(tooltip)
         .child(
             div()
