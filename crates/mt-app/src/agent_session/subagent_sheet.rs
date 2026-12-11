@@ -322,12 +322,7 @@ impl AgentSessionView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(subagent_icon_with_badge(
-                        &format!("sheet-{sub_id}"),
-                        working,
-                        failed,
-                        tokens,
-                    ))
+                    .child(subagent_icon_with_badge(working, failed, tokens))
                     .child(title_button)
                     .children(role_chip)
                     .child(div().flex_1())
@@ -565,7 +560,6 @@ impl AgentSessionView {
                         .hover(move |s| s.bg(tokens.hover_bg))
                         .text_size(typo.xs_size())
                         .child(subagent_icon_with_badge(
-                            &format!("switch-{}", other.id),
                             is_working(other.status),
                             matches!(other.status, ToolStatus::Failed | ToolStatus::Denied),
                             tokens,

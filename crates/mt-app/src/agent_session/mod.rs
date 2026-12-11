@@ -105,11 +105,13 @@ mod interaction;
 mod link_menu;
 mod markdown_keys;
 mod math;
+mod md_memo;
 mod message_rows;
 mod new_dialog;
 #[cfg(test)]
 mod prerelease_fix_tests;
 mod prompt_suggestion;
+mod pulse;
 mod queue_room;
 mod rail;
 mod roster;

@@ -34,8 +34,14 @@ use crate::ui;
 
 use super::AgentSessionView;
 use super::icons::{ICON_SEARCH, icon};
+use super::pulse::breathe;
 use super::theme::{ChatTokens, ChatTypography};
 use super::timeline::TimelineRow;
+
+/// 待发消息刻度的呼吸（1s 一个周期，透明度在 0.35 与 1 之间起伏，gpui `pulsating_between` 的曲线）。
+fn rail_pending_curve(phase: f32) -> f32 {
+    gpui::pulsating_between(0.35, 1.0)(phase)
+}
 
 /// 列表面板顶上筛选栏占的高（`m-2` 上边距 + 输入框）。
 const FILTER_BAR_PX: f32 = 38.0;
@@ -795,15 +801,8 @@ impl AgentSessionView {
                     .rounded_full()
                     .bg(ui::with_alpha(fg, alpha));
                 let mark: AnyElement = if pending {
-                    use gpui::{Animation, AnimationExt as _};
-                    mark.with_animation(
-                        SharedString::from(format!("rail-pulse-{id}")),
-                        Animation::new(Duration::from_millis(1000))
-                            .repeat()
-                            .with_easing(gpui::pulsating_between(0.35, 1.0)),
-                        |el, delta| el.opacity(delta),
-                    )
-                    .into_any_element()
+                    breathe(mark, Duration::from_millis(1000), rail_pending_curve)
+                        .into_any_element()
                 } else {
                     mark.into_any_element()
                 };
