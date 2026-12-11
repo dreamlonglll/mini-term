@@ -151,7 +151,7 @@ Goal（R5#7 R1#45）、输入框实时 Markdown 与行键（R1#40 R1#41）、提
 | B4 输入框 | 发送 / 停止合一与 Ctrl 改形、Interrupt & send、控件行分级收缩、模型弹层与 effort 滑块、权限四档与 Plan 独立、补全菜单全套、宿主斜杠命令、提示条、隐藏字符、回复条、排队卡全套（原地编辑、拖动重排、跨重启保留）、行内 pill、长粘贴只给路径、附件筛选、拖放遮罩、IME、新会话首条消息、Codex `availableDecisions`；E2E 修复 11 项（含悬停即崩、Claude 跳过权限参数） | R1#32 / R2#26 ↑↓ 按逻辑行判（视觉行不公开，GPUI 限制）；R1#36 挡发原因只有缺图；R1#43 宿主命令只做 model / effort / plan / default（B5 / B7 又补了 fork / goal / side / btw）；R2#6 Add to chat 只在右键菜单（正文没有选区事件，GPUI 限制）；R2#9 / R2#11 / R2#16 / R2#21 / R2#28 排队卡与图片 chip 细节 | R1#11 Fast / serviceTier（驱动无数据）；R1#18 图片 chip 与编辑器 token 联动、R1#26 `@` 工作区索引、R2#17 粘贴等待态 / HEIC、R2#24 图片标注（工作量）；R1#24 技能目录刷新 / 失败重试、R1#44 选项写入回执与回滚、R2#12 / R2#13 单条排队失败重试（服务层无接口） |
 | B5 分叉 / 图片 / 历史 | Fork 全套（原生 + portable、checkpoint 复制、Forked from 分隔线、`/fork`）、历史分页加载条、PageUp 分帧、NEW 分隔线、重启还原激活页签、文件路径链接（行列号、目录、推理正文、Markdown 相对链接）、正文图片与网络图片闸卡、图片查看器画廊 / 复制 / 下载、Mermaid | R3#37 链接操作菜单、R3#22 缺图标签、R3#20 流式中图片（三项在 B6b 补，见下） | R5#30 历史窗口与回到实时（B6b 补）；R3#23 第二阶段批注（工作量，约 orca 4000 行）；R3#46 助手回复里的图片块（驱动无数据）；回到底部后裁剪历史（工作量） |
 | B6 导航 / 查找 / 子代理 / 后台任务 | 消息导航 rail（含全史大纲）、会话内逐字查找（键位跟随「在当前终端中查找」）、子代理全屏 sheet（Claude `stop_task`）、后台任务名册 | 查找只搜已载入且显示出来的行（整段历史查找在 B6b）；非 Markdown 行整行着色；sheet 不自动跟随（B6b 已修）；名册是简化卡，只有 Claude 能单独停（Codex / agy 驱动无数据） | — |
-| B7 编辑器与扩展渲染 | Markdown 行键、Goal 与 Goal 模式（Codex 宿主管 / Claude、agy 走自带 `/goal`）、Codex 异步提问卡、`/side` `/btw` 侧聊、提示建议（Claude / Codex）、数学公式（`latex-rust`） | 提示建议不分是否有人在看；侧聊是普通分屏格，没有 orca 的侧聊放置记忆；数学不认 `\(…\)` / `\[…\]`（工作量） | R1#40 输入框实时 Markdown（GPUI 限制：`AutoGrow` 输入框没有区间样式接口，方案写在 `b7-progress.md`） |
+| B7 编辑器与扩展渲染 | Markdown 行键、Goal 与 Goal 模式（Codex 宿主管 / Claude、agy 走自带 `/goal`）、Codex 异步提问卡、`/side` `/btw` 侧聊、提示建议（Claude / Codex）、数学公式（`latex-rust`） | 侧聊是普通分屏格，没有 orca 的侧聊放置记忆；数学不认 `\(…\)` / `\[…\]`（工作量） | R1#40 输入框实时 Markdown（GPUI 限制：`AutoGrow` 输入框没有区间样式接口，方案写在 `b7-progress.md`） |
 | B8 收尾 | i18n 收口（`Turn #{seq} Diff`、重启收尾提示、服务层写死中文的时间线提示，+16 条 → 2703）；AGENTS.md「GUI AI 会话」一节与 crate 表；`docs/features*.md` 独立小节与 README 一行；设置页「宽度」「运行中按 Enter」分段按钮修挤；测试计数 59 目标 / 4901 例 | i18n 仍有未挪的文案（见下） | — |
 
 ### E2E 记档表的去向
@@ -162,7 +162,8 @@ Goal（R5#7 R1#45）、输入框实时 Markdown 与行键（R1#40 R1#41）、提
 
 ### 进行中 / 遗留到以后
 
-- **B6b（`feat/gui-session-b6b`，未合入本分支）**：已提交 R5#30 只读历史窗口与回到实时 + 整段历史查找、R3#37 链接动作菜单、R3#22 / R3#20 缺图与流式图片、R1#9 旧模型折叠、R1#51 输入卡闪一次、R1#48 / R2#25 草稿未保存图标与重试、rail 点刻度落点与 sheet 贴底跟随。合入后以它的进度文档为准，并回头核对 `docs/features*.md` 的「已知限制」。
+- **B6b（`feat/gui-session-b6b`）已于 12-11 合入（`40063c6a`）**，随 v1.14.22-pre 发布：R5#30 只读历史窗口与回到实时 + 整段历史查找、R3#37 链接动作菜单、R3#22 / R3#20 缺图与流式图片、R1#9 旧模型折叠、R1#51 输入卡闪一次、R1#48 / R2#25 草稿未保存图标与重试、rail 点刻度落点与 sheet 贴底跟随。细节以 `b6b-progress.md` 为准。
+- **B7 合入后补的一项**：提示建议只给正显示着的会话生成（`bf6882e6`，照 orca `suggestionReaders`）。
 - **i18n 剩余**（落盘数据或协议文本，挪进字典要么改 core 依赖、要么让旧库里的文字跟着语言变，留给以后）：`mt-app-core` 归约器落盘的 `{agent} 进程异常退出 (exit=N)` / `进程意外终止`、`N goal checks`、`Request for X cancelled` / `Plan review cancelled` / `Question cancelled`、`Rate limited · Retry …`（活动行实际走 `rate_limit_retry`，此句只是兜底）、默认标题 `{agent} 会话`；`mt-service` 的审批回执 `Allowed / Denied / Cancelled turn at …`（`timeline.rs` 靠前缀嗅探 Denied，改文案要连判定一起改）、Codex / Claude / agy 审批请求的原始 `title`（`请求执行命令` 等，卡片标题由 `approval_title` 另算，只在通知等处可见）、`transport.rs` 的「无法启动 {program}」。
 - **大件**：图片标注（R3#23 二阶段）、助手图片块（R3#46）、输入框实时 Markdown（R1#40，等上游给 `AutoGrow` 开 `InputHighlighter`）、Codex / agy 的单独停止子代理与后台任务、Fast / serviceTier 选项、技能目录按需刷新。
 - **记档不修**：弹层没有碰撞检测 / 翻转、按钮不可聚焦（模型 pill / 排队把手的键盘操作）、代码块悬停组——都等 GPUI 侧接口。
