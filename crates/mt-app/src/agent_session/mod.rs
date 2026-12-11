@@ -217,8 +217,8 @@ const DRAFT_SAVE_CHECK: Duration = Duration::from_millis(400);
 const DRAFT_SAVE_RETRY: Duration = Duration::from_secs(5);
 /// 上下文环悬停打开延迟（§5.6：150ms 防滑过误闪）。
 const CONTEXT_HOVER_OPEN_DELAY: Duration = Duration::from_millis(150);
-/// 上下文环鼠标移出关闭宽限期（允许鼠标移入浮卡）。
-const CONTEXT_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(120);
+/// 上下文环鼠标移出关闭宽限期（允许鼠标移入浮卡，对齐 orca `HOVER_CLOSE_DELAY_MS = 100`）。
+const CONTEXT_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(100);
 /// 停止按钮防双击间隔（§5.6：350ms）。
 const STOP_DEBOUNCE_WINDOW: Duration = Duration::from_millis(350);
 
@@ -2276,11 +2276,21 @@ impl AgentSessionView {
         cx.notify();
     }
 
-    pub(super) fn toggle_context_popover(&mut self, cx: &mut Context<Self>) {
-        let next = !self.context_popover_open;
+    /// 点击上下文环打开详情浮卡：只打开不切换（避免悬停刚打开时随手点一下误关）。
+    pub(super) fn open_context_popover(&mut self, cx: &mut Context<Self>) {
         self.close_all_popovers();
-        self.context_popover_open = next;
+        self.context_popover_open = true;
         cx.notify();
+    }
+
+    /// 关闭上下文详情浮卡并取消挂起的悬停定时器（右键菜单 / 外部关闭用）。
+    pub(super) fn close_context_popover(&mut self, cx: &mut Context<Self>) {
+        let changed = self.context_popover_open || self.context_hover_task.is_some();
+        self.context_popover_open = false;
+        self.context_hover_task = None;
+        if changed {
+            cx.notify();
+        }
     }
 
     pub(super) fn on_context_ring_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
@@ -3254,6 +3264,8 @@ impl AgentSessionView {
         // Esc 严格优先级链（§5.6）：
         // 1) 关闭补全菜单 → 2) 关闭查找条 → 3) 关闭模型/模式/外观/预览/回退浮层 → 4) 取消排队编辑 → 5) 清除回复引用 → 6) 运行中打断
         if ks.key.as_str() == "escape" {
+            // 取消挂起的上下文环 150ms 悬停打开定时器，防止按 Esc 后突然弹出浮卡
+            self.context_hover_task = None;
             if let Some(popup) = self.completion.take() {
                 self.dismissed_trigger_key = Some(popup.trigger_key);
                 cx.stop_propagation();
@@ -3445,6 +3457,7 @@ impl AgentSessionView {
             return;
         }
         if ks.key.as_str() == "escape" {
+            self.context_hover_task = None;
             if self.subagent_sheet_escape(window, cx) {
                 cx.stop_propagation();
                 return;
@@ -5581,6 +5594,14 @@ impl Render for AgentSessionView {
                 ))
                 .into_any_element();
         };
+
+        // 上下文用量失效（压缩 / 清空 / 切模型）时同步归零浮卡与悬停态，避免下次有数据时误弹出
+        if state.usage.context_usage_summary().is_none() {
+            self.context_popover_open = false;
+            self.context_ring_hovered = false;
+            self.context_popover_hovered = false;
+            self.context_hover_task = None;
+        }
 
         // 占位文案（orca `nativeChatComposerPlaceholder`）：运行中不变；停止中发出的消息排进
         // 队列，写「停止后排队」（排队消息的原地编辑框自带「Edit message」）。Goal 模式等
@@ -10599,5 +10620,178 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert!(!view.read_with(&*vcx, |v, cx| v.scroller_state.read(cx).shows_jump_button()));
+    }
+
+    /// 上下文窗口圆环与浮卡对齐 orca：
+    /// - 未知窗口 / Unknown 态隐藏环（不按模型名瞎猜）；
+    /// - 颜色仅中性弱色与 >=90% 红色两档（无 75% 琥珀档）；
+    /// - 权威报告支持 >100% 不钳位读数、分类明细与按需加载分区；
+    /// - 悬停 150ms 打开 / 移出 100ms 关闭、点击只打开不切换、右键关闭、Esc 取消挂起悬停、
+    ///   收到 Unknown 自动归零浮卡态。
+    #[gpui::test]
+    fn context_ring_and_popover_parity_with_orca(cx: &mut gpui::TestAppContext) {
+        use mt_app_core::agent_session::{ContextUsageCategory, ContextUsageUpdate, DriverEvent};
+
+        let (view, vcx, _store, mgr, id) = b1_view(cx);
+        let tokens = theme::ChatTokens::resolve_with(false, 100);
+
+        // 1. 颜色仅两档：非临界为中性弱色，临界为红
+        assert_eq!(context_ring::ring_color(false, tokens), tokens.text_muted);
+        assert_eq!(context_ring::ring_color(true, tokens), tokens.error);
+        assert_eq!(
+            context_ring::progress_bar_color(false, tokens),
+            tokens.text_strong
+        );
+        assert_eq!(context_ring::progress_bar_color(true, tokens), tokens.error);
+
+        // 2. 即使设置了模型名但缺少真实窗口，也不猜窗口 → 隐藏圆环
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![
+                DriverEvent::ModelChanged("claude-opus-4-6".into()),
+                DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Estimate {
+                    used_tokens: 40_000,
+                    window_tokens: None,
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("agent-context-ring-btn").is_none(),
+            "缺少窗口事实时不应猜测窗口渲染圆环"
+        );
+
+        // 3. 权威报告（含 >100%、counted + deferred 分类）→ 渲染圆环与 288px 浮卡
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Report {
+                used_tokens: 210_000,
+                window_tokens: 200_000,
+                percentage: Some(105),
+                categories: vec![
+                    ContextUsageCategory {
+                        name: "Messages".into(),
+                        tokens: 180_000,
+                        deferred: false,
+                    },
+                    ContextUsageCategory {
+                        name: "System prompt".into(),
+                        tokens: 30_000,
+                        deferred: false,
+                    },
+                    ContextUsageCategory {
+                        name: "MCP tools".into(),
+                        tokens: 15_000,
+                        deferred: true,
+                    },
+                ],
+                auto_compact_at: Some(165_000),
+            })],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        let ring_bounds = vcx
+            .debug_bounds("agent-context-ring-btn")
+            .expect("有权威报告后应渲染 28px 圆环按钮");
+        assert!((ring_bounds.size.width - px(28.0)).abs() < px(0.5));
+        assert!((ring_bounds.size.height - px(28.0)).abs() < px(0.5));
+
+        // 4. 悬停不足 150ms 时按 Esc 取消挂起的悬停打开
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.on_context_ring_hover(true, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(80));
+        vcx.run_until_parked();
+        assert!(!view.read_with(&*vcx, |v, _| v.context_popover_open));
+
+        vcx.update(|window, cx| {
+            let esc = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            view.update(cx, |v, cx| v.handle_composer_key_down(&esc, window, cx));
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        assert!(
+            !view.read_with(&*vcx, |v, _| v.context_popover_open),
+            "Esc 应取消尚未触发的 150ms 悬停打开定时器"
+        );
+
+        // 5. 悬停满 150ms 展开 → 点击只打开不切换 → 移出 100ms 关闭
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.on_context_ring_hover(false, cx));
+            view.update(cx, |v, cx| v.on_context_ring_hover(true, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(160));
+        vcx.run_until_parked();
+        assert!(view.read_with(&*vcx, |v, _| v.context_popover_open));
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            // 再次点击（open_context_popover）保持打开不误关
+            view.update(cx, |v, cx| v.open_context_popover(cx));
+        });
+        assert!(
+            view.read_with(&*vcx, |v, _| v.context_popover_open),
+            "点击上下文环只打开不切换"
+        );
+        let pop_bounds = vcx
+            .debug_bounds("agent-context-popover")
+            .expect("展开后应渲染上下文详情浮卡");
+        assert!((pop_bounds.size.width - px(288.0)).abs() < px(1.0));
+
+        // 移出后 50ms 仍开着，满 100ms 后关闭
+        vcx.update(|_window, cx| {
+            view.update(cx, |v, cx| v.on_context_ring_hover(false, cx));
+        });
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        vcx.run_until_parked();
+        assert!(view.read_with(&*vcx, |v, _| v.context_popover_open));
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(70));
+        vcx.run_until_parked();
+        assert!(
+            !view.read_with(&*vcx, |v, _| v.context_popover_open),
+            "移出满 100ms 应关闭浮卡"
+        );
+
+        // 6. 打开后右键关闭；再次打开后收到 Unknown，下一帧自动归零浮卡态且隐藏圆环
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_context_popover(cx));
+            assert!(view.read(cx).context_popover_open);
+            view.update(cx, |v, cx| v.close_context_popover(cx));
+            assert!(!view.read(cx).context_popover_open);
+            view.update(cx, |v, cx| v.open_context_popover(cx));
+            let _ = window.draw(cx);
+        });
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
+                clear_window: false,
+            })],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(!view.read_with(&*vcx, |v, _| v.context_popover_open));
+        assert!(vcx.debug_bounds("agent-context-ring-btn").is_none());
     }
 }

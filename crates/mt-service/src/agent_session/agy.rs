@@ -24,9 +24,10 @@ use base64::Engine as _;
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
-    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply, MessageAttachment,
-    ModelOption, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
-    SlashCommandOption, ToolStatus, TurnOutcome, build_unified_file_patch, format_effort_label,
+    ContextUsageUpdate, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff,
+    InteractionReply, MessageAttachment, ModelOption, NoticeKind, NoticeLevel, PendingInteraction,
+    PermissionMode, PlanStep, PlanStepStatus, SkillOption, SlashCommandOption, ToolStatus,
+    TurnOutcome, build_unified_file_patch, format_effort_label,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -59,6 +60,9 @@ struct AcpSessionStreamState {
     thinking_started_ms: Option<i64>,
     active_text_id: Option<String>,
     tool_started_at: HashMap<String, i64>,
+    /// 正在执行上下文压缩（对齐 orca `ANTIGRAVITY_ACP_DIALECT.compactionUsageIsStale = true`：
+    /// 压缩期间 `usage_update` 带的是压缩摘要调用的压缩前总量，必须忽略）。
+    compacting: bool,
 }
 
 impl AcpSessionStreamState {
@@ -67,6 +71,7 @@ impl AcpSessionStreamState {
         self.thinking_started_ms = None;
         self.active_text_id = None;
         self.tool_started_at.clear();
+        self.compacting = false;
     }
 
     fn next_thinking_id(&mut self) -> String {
@@ -666,7 +671,13 @@ impl AgyAcpPool {
         submission: &ComposerSubmission,
     ) -> Result<()> {
         let proc_arc = self.ensure_process(cwd).await?;
+        let is_compact_turn = is_acp_compact_command(&submission.text);
         proc_arc.reset_turn_stream(session_id);
+        if is_compact_turn
+            && let Some(st) = proc_arc.stream_states.lock().get_mut(session_id)
+        {
+            st.compacting = true;
+        }
         let prompt = encode_acp_prompt_blocks(submission);
         let (_req_id, rx) = proc_arc
             .send_request_rx(
@@ -683,14 +694,21 @@ impl AgyAcpPool {
         tokio::spawn(async move {
             let outcome_res = rx.await;
             proc_bg.finish_open_thinking(&sid_bg);
+            let was_compacting = proc_bg
+                .stream_states
+                .lock()
+                .get_mut(&sid_bg)
+                .map(|st| std::mem::replace(&mut st.compacting, false))
+                .unwrap_or(false)
+                || is_compact_turn;
             let now_ms = chrono::Utc::now().timestamp_millis();
 
             match outcome_res {
                 Ok(Ok(val)) => {
-                    if let Some(usage) = val.get("usage")
-                        && let Some(ev) = parse_acp_usage_event(usage)
-                    {
-                        proc_bg.emit_to(&sid_bg, ev);
+                    if let Some(usage) = val.get("usage") {
+                        for ev in parse_acp_usage_events(usage, was_compacting) {
+                            proc_bg.emit_to(&sid_bg, ev);
+                        }
                     }
 
                     let stop_reason = val
@@ -701,6 +719,15 @@ impl AgyAcpPool {
                         "cancelled" | "canceled" => TurnOutcome::Interrupted,
                         _ => TurnOutcome::Completed,
                     };
+                    if was_compacting && outcome == TurnOutcome::Completed {
+                        // 压缩回合结束：压缩前计数已作废，置 Unknown 等下一次真实响应重报
+                        proc_bg.emit_to(
+                            &sid_bg,
+                            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
+                                clear_window: false,
+                            }),
+                        );
+                    }
                     proc_bg.emit_to(
                         &sid_bg,
                         DriverEvent::TurnCompleted {
@@ -1481,16 +1508,51 @@ fn parse_acp_session_update(
             .and_then(Value::as_str)
             .map(|m| vec![DriverEvent::ModeChanged(PermissionMode::from_acp_mode(m))])
             .unwrap_or_default(),
+        "compaction_update" => {
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            match status {
+                "in_progress" => {
+                    stream.compacting = true;
+                    vec![DriverEvent::Compacting { active: true }]
+                }
+                "completed" => {
+                    stream.compacting = false;
+                    vec![
+                        DriverEvent::Compacting { active: false },
+                        DriverEvent::StructuredNotice {
+                            level: NoticeLevel::Info,
+                            kind: NoticeKind::ContextCompacted,
+                            text: "Context compacted".to_string(),
+                            details: None,
+                            action: None,
+                        },
+                        DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
+                            clear_window: false,
+                        }),
+                    ]
+                }
+                "failed" | "cancelled" | "canceled" => {
+                    stream.compacting = false;
+                    vec![DriverEvent::Compacting { active: false }]
+                }
+                _ => Vec::new(),
+            }
+        }
         "usage_update" | "token_usage" | "usage" => {
             let usage_obj = update.get("usage").unwrap_or(update);
-            parse_acp_usage_event(usage_obj).into_iter().collect()
+            parse_acp_usage_events(usage_obj, stream.compacting)
         }
         _ => Vec::new(),
     }
 }
 
-/// D7：从 ACP `usage` 载荷中提取输入/输出/缓存/上下文已用量与上下文窗口大小。
-fn parse_acp_usage_event(usage: &Value) -> Option<DriverEvent> {
+fn is_acp_compact_command(text: &str) -> bool {
+    matches!(text.split_whitespace().next(), Some("/compact"))
+}
+
+/// D7：从 ACP `usage` 载荷中提取 token 统计与上下文窗口估算（对齐 orca `acpWindowUsage` +
+/// `ANTIGRAVITY_ACP_DIALECT.compactionUsageIsStale`：压缩期间丢弃 stale `used`，只保留有效窗口）。
+fn parse_acp_usage_events(usage: &Value, compacting: bool) -> Vec<DriverEvent> {
     let input_tokens = usage
         .get("inputTokens")
         .or_else(|| usage.get("input_tokens"))
@@ -1510,6 +1572,7 @@ fn parse_acp_usage_event(usage: &Value) -> Option<DriverEvent> {
         .or_else(|| usage.get("totalContextTokens"))
         .or_else(|| usage.get("used"))
         .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
         .or_else(|| {
             let sum = input_tokens.unwrap_or(0) + cache_read_tokens.unwrap_or(0);
             (sum > 0).then_some(sum)
@@ -1519,24 +1582,40 @@ fn parse_acp_usage_event(usage: &Value) -> Option<DriverEvent> {
         .or_else(|| usage.get("maxContextTokens"))
         .or_else(|| usage.get("modelContextWindow"))
         .or_else(|| usage.get("size"))
-        .and_then(Value::as_u64);
-    if input_tokens.is_none()
-        && output_tokens.is_none()
-        && cache_read_tokens.is_none()
-        && context_used_tokens.is_none()
-        && context_window_tokens.is_none()
-    {
-        return None;
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+
+    let mut out = Vec::new();
+    if input_tokens.is_some() || output_tokens.is_some() || cache_read_tokens.is_some() {
+        out.push(DriverEvent::UsageUpdated {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            turn_cost_usd: None,
+            total_cost_usd: None,
+            context_used_tokens: None,
+            context_window_tokens: None,
+        });
     }
-    Some(DriverEvent::UsageUpdated {
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        turn_cost_usd: None,
-        total_cost_usd: None,
-        context_used_tokens,
-        context_window_tokens,
-    })
+    if compacting {
+        if let Some(window_tokens) = context_window_tokens {
+            out.push(DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::WindowOnly { window_tokens },
+            ));
+        }
+    } else if let Some(used_tokens) = context_used_tokens {
+        out.push(DriverEvent::ContextUsageUpdated(
+            ContextUsageUpdate::Estimate {
+                used_tokens,
+                window_tokens: context_window_tokens,
+            },
+        ));
+    } else if let Some(window_tokens) = context_window_tokens {
+        out.push(DriverEvent::ContextUsageUpdated(
+            ContextUsageUpdate::WindowOnly { window_tokens },
+        ));
+    }
+    out
 }
 
 fn extract_acp_content_text(content: Option<&Value>) -> String {
@@ -1792,5 +1871,60 @@ mod tests {
             _ => unreachable!(),
         };
         assert_ne!(text1_id, text2_id);
+    }
+
+    #[test]
+    fn agy_drops_stale_usage_during_compaction_and_resets_after_completion() {
+        let mut st = AcpSessionStreamState::default();
+
+        // 正常 usage_update → Estimate
+        let normal = parse_acp_session_update(
+            &json!({ "sessionUpdate": "usage_update", "used": 85_000, "size": 1_000_000 }),
+            &mut st,
+        );
+        assert_eq!(
+            normal,
+            vec![DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::Estimate {
+                    used_tokens: 85_000,
+                    window_tokens: Some(1_000_000),
+                }
+            )]
+        );
+
+        // 进入压缩期：丢弃压缩前 stale used，仅保留 window
+        let start = parse_acp_session_update(
+            &json!({ "sessionUpdate": "compaction_update", "status": "in_progress" }),
+            &mut st,
+        );
+        assert!(matches!(
+            start.as_slice(),
+            [DriverEvent::Compacting { active: true }]
+        ));
+        let during = parse_acp_session_update(
+            &json!({ "sessionUpdate": "usage_update", "used": 180_000, "size": 1_000_000 }),
+            &mut st,
+        );
+        assert_eq!(
+            during,
+            vec![DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::WindowOnly {
+                    window_tokens: 1_000_000,
+                }
+            )]
+        );
+
+        // 压缩完成：清为 Unknown 等下一轮真实响应
+        let done = parse_acp_session_update(
+            &json!({ "sessionUpdate": "compaction_update", "status": "completed" }),
+            &mut st,
+        );
+        assert!(done.iter().any(|e| matches!(
+            e,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
+                clear_window: false
+            })
+        )));
+        assert!(!st.compacting);
     }
 }

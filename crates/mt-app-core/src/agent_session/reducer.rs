@@ -7,7 +7,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::tree::PaneStatus;
 
-use super::composer_logic::infer_model_context_window;
+use super::context_usage::{ContextUsageKind, ContextUsageUpdate, models_effectively_equal};
+use super::fork::is_context_clear_command;
 use super::image_refs::{local_image_count, strip_sent_image_prompt_markers};
 use super::model::*;
 use super::thread_goal::{
@@ -316,6 +317,11 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 adopt_cli_session_id(state, sid);
             }
             if let Some(m) = model.filter(|s| !s.is_empty()) {
+                if let Some(prev) = state.model.as_deref()
+                    && !models_effectively_equal(prev, &m)
+                {
+                    state.usage.clear_context(true);
+                }
                 state.model = Some(m);
             }
             if let Some(ef) = effort.filter(|s| !s.is_empty()) {
@@ -374,6 +380,11 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             permission_mode,
         } => {
             if let Some(m) = model.filter(|s| !s.is_empty()) {
+                if let Some(prev) = state.model.as_deref()
+                    && !models_effectively_equal(prev, &m)
+                {
+                    state.usage.clear_context(true);
+                }
                 state.model = Some(m);
             }
             if let Some(models) = models
@@ -492,6 +503,15 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 t.status == TurnStatus::InProgress
                     && (t.id == turn_id || t.id.starts_with("optimistic-"))
             });
+
+            let clears_claude_context = state.driver == AgentDriverKind::ClaudeStream
+                && user_submission
+                    .as_ref()
+                    .is_some_and(|sub| is_context_clear_command(&sub.text));
+            if clears_claude_context {
+                state.usage.clear_context(false);
+                effects.persist_delta.thread_meta = true;
+            }
 
             if reuse_last {
                 if let Some(last) = state.turns.last_mut() {
@@ -999,6 +1019,11 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
         }
         DriverEvent::ModelChanged(model) => {
+            if let Some(prev) = state.model.as_deref()
+                && !models_effectively_equal(prev, &model)
+            {
+                state.usage.clear_context(true);
+            }
             state.model = Some(model);
             sync_efforts_from_active_model(state);
             effects.structural_changed = true;
@@ -1031,21 +1056,15 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             }
             if let Some(v) = context_used_tokens.filter(|&n| n > 0) {
                 state.usage.context_used_tokens = Some(v);
-            } else if state.usage.context_used_tokens.is_none()
-                && (input_tokens.is_some() || cache_read_tokens.is_some())
-            {
-                let derived = input_tokens.unwrap_or(0) + cache_read_tokens.unwrap_or(0);
-                if derived > 0 {
-                    state.usage.context_used_tokens = Some(derived);
-                }
+                state.usage.context_usage_kind = Some(ContextUsageKind::Estimate);
+                state.usage.context_percentage = None;
+                state.usage.context_categories.clear();
             }
             if let Some(win) = context_window_tokens.filter(|&n| n > 0) {
+                if state.usage.context_window_tokens != Some(win) {
+                    state.usage.context_percentage = None;
+                }
                 state.usage.context_window_tokens = Some(win);
-            } else if state.usage.context_window_tokens.is_none()
-                && state.usage.context_used_tokens.is_some()
-            {
-                state.usage.context_window_tokens =
-                    infer_model_context_window(state.model.as_deref());
             }
             if let Some(v) = total_cost_usd {
                 state.usage.total_cost_usd = v;
@@ -1056,6 +1075,63 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 && let Some(turn) = state.turns.last_mut()
             {
                 turn.cost_usd = Some(c);
+            }
+            effects.content_changed = true;
+            effects.persist_delta.thread_meta = true;
+        }
+        DriverEvent::ContextUsageUpdated(update) => {
+            match update {
+                ContextUsageUpdate::Report {
+                    used_tokens,
+                    window_tokens,
+                    percentage,
+                    categories,
+                    auto_compact_at,
+                } => {
+                    if window_tokens > 0 {
+                        state.usage.context_used_tokens = Some(used_tokens);
+                        state.usage.context_window_tokens = Some(window_tokens);
+                        state.usage.context_usage_kind = Some(ContextUsageKind::Report);
+                        state.usage.context_percentage = percentage;
+                        state.usage.context_categories = categories;
+                        state.usage.context_auto_compact_at = auto_compact_at;
+                    } else {
+                        state.usage.clear_context(true);
+                    }
+                }
+                ContextUsageUpdate::Estimate {
+                    used_tokens,
+                    window_tokens,
+                } => {
+                    if used_tokens > 0 {
+                        state.usage.context_used_tokens = Some(used_tokens);
+                        state.usage.context_usage_kind = Some(ContextUsageKind::Estimate);
+                        state.usage.context_percentage = None;
+                        state.usage.context_categories.clear();
+                    }
+                    if let Some(win) = window_tokens.filter(|&n| n > 0) {
+                        state.usage.context_window_tokens = Some(win);
+                    }
+                }
+                ContextUsageUpdate::WindowOnly { window_tokens } => {
+                    if window_tokens > 0 {
+                        if state.usage.context_window_tokens != Some(window_tokens) {
+                            state.usage.context_percentage = None;
+                        }
+                        state.usage.context_window_tokens = Some(window_tokens);
+                    }
+                }
+                ContextUsageUpdate::Percentage { percentage } => {
+                    state.usage.context_used_tokens = None;
+                    state.usage.context_window_tokens = None;
+                    state.usage.context_usage_kind = Some(ContextUsageKind::Percentage);
+                    state.usage.context_percentage = Some(percentage.max(0));
+                    state.usage.context_categories.clear();
+                    state.usage.context_auto_compact_at = None;
+                }
+                ContextUsageUpdate::Unknown { clear_window } => {
+                    state.usage.clear_context(clear_window);
+                }
             }
             effects.content_changed = true;
             effects.persist_delta.thread_meta = true;
@@ -1087,6 +1163,10 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             details,
             action,
         } => {
+            if kind == NoticeKind::ContextCleared {
+                state.usage.clear_context(false);
+                effects.persist_delta.thread_meta = true;
+            }
             let (turn, created) = notice_turn(state);
             let seq = turn.seq;
             if created {
@@ -4033,5 +4113,93 @@ mod tests {
         assert_eq!(st.thread_goal, None);
         let fx = reduce_event(&mut st, DriverEvent::ThreadGoalUpdated { goal: None });
         assert!(!fx.structural_changed, "没变化不重绘");
+    }
+
+    #[test]
+    fn context_usage_state_machine_handles_estimate_report_clear_and_model_switch() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        st.model = Some("claude-sonnet-4-5".into());
+
+        // 1. 没有可信窗口时，Estimate 不靠模型名猜窗口，summary 返回 None
+        reduce_event(
+            &mut st,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Estimate {
+                used_tokens: 30_000,
+                window_tokens: None,
+            }),
+        );
+        assert_eq!(st.usage.context_used_tokens, Some(30_000));
+        assert_eq!(st.usage.context_window_tokens, None);
+        assert!(st.usage.context_usage_summary().is_none());
+
+        // 2. WindowOnly 到达后即可组合 Estimate 产出估算百分比
+        reduce_event(
+            &mut st,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::WindowOnly {
+                window_tokens: 200_000,
+            }),
+        );
+        let est = st.usage.context_usage_summary().expect("estimate summary");
+        assert_eq!(est.percentage, 15);
+        assert!(est.estimated);
+        assert!(!est.critical);
+
+        // 3. Report 到达后升级为权威报告（含类别明细、未钳位百分比）
+        reduce_event(
+            &mut st,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Report {
+                used_tokens: 210_000,
+                window_tokens: 200_000,
+                percentage: Some(105),
+                categories: vec![super::super::context_usage::ContextUsageCategory {
+                    name: "Messages".into(),
+                    tokens: 180_000,
+                    deferred: false,
+                }],
+                auto_compact_at: Some(167_000),
+            }),
+        );
+        let rep = st.usage.context_usage_summary().expect("report summary");
+        assert_eq!(rep.percentage, 105);
+        assert!(!rep.estimated);
+        assert!(rep.critical);
+        assert_eq!(rep.counted_rows.len(), 1);
+
+        // 4. ContextCleared 只清用量、保留窗口，环立刻隐藏
+        reduce_event(
+            &mut st,
+            DriverEvent::StructuredNotice {
+                level: NoticeLevel::Info,
+                kind: NoticeKind::ContextCleared,
+                text: "Context cleared".into(),
+                details: None,
+                action: None,
+            },
+        );
+        assert!(st.usage.context_usage_summary().is_none());
+        assert_eq!(st.usage.context_window_tokens, Some(200_000));
+
+        // 5. 同模型 ModelChanged 不清窗口；切换为不同模型则连同窗口一并清空
+        reduce_event(&mut st, DriverEvent::ModelChanged("claude-sonnet-4-5".into()));
+        assert_eq!(st.usage.context_window_tokens, Some(200_000));
+        reduce_event(&mut st, DriverEvent::ModelChanged("claude-opus-4-6[1m]".into()));
+        assert_eq!(st.usage.context_window_tokens, None);
+        assert!(st.usage.context_usage_summary().is_none());
+
+        // 6. Claude 发 /clear 回合时立即清空已用上下文
+        reduce_event(
+            &mut st,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Report {
+                used_tokens: 50_000,
+                window_tokens: 1_000_000,
+                percentage: Some(5),
+                categories: vec![],
+                auto_compact_at: None,
+            }),
+        );
+        assert!(st.usage.context_usage_summary().is_some());
+        reduce_event(&mut st, started("/clear", 5_000));
+        assert!(st.usage.context_usage_summary().is_none());
+        assert_eq!(st.usage.context_window_tokens, Some(1_000_000));
     }
 }

@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2732;
+pub const ZH_ENTRY_COUNT: usize = 2729;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2732;
+pub const EN_ENTRY_COUNT: usize = 2729;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -59,15 +59,12 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("composerPlaceholderEdit", "编辑消息"),
     ("composerPlaceholderQueueAfterStop", "输入消息，在停止后排队运行"),
     ("connectingSession", "正在连接会话…"),
-    ("contextCacheLabel", "缓存读取"),
     ("contextCleared", "上下文已清空"),
     ("contextCompacted", "上下文已压缩"),
     ("contextCopied", "已复制上下文"),
-    ("contextCostLabel", "累计费用"),
-    ("contextInputLabel", "输入"),
-    ("contextOutputLabel", "输出"),
-    ("contextUsageTitle", "上下文窗口用量"),
-    ("contextUsedOf", "{used} / {window}"),
+    ("contextDeferredNote", "按需加载，不计入已用总量。"),
+    ("contextEstimatedNote", "根据上次响应估算。"),
+    ("contextUsageTitle", "上下文"),
     ("continueRun", "继续"),
     ("copied", "已复制"),
     ("copyCode", "复制代码"),
@@ -619,15 +616,12 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("composerPlaceholderEdit", "Edit message"),
     ("composerPlaceholderQueueAfterStop", "Queue a message to run after the stop"),
     ("connectingSession", "Connecting session…"),
-    ("contextCacheLabel", "Cache read"),
     ("contextCleared", "Context cleared"),
     ("contextCompacted", "Context compacted"),
     ("contextCopied", "Context copied"),
-    ("contextCostLabel", "Total cost"),
-    ("contextInputLabel", "Input"),
-    ("contextOutputLabel", "Output"),
-    ("contextUsageTitle", "Context window"),
-    ("contextUsedOf", "{used} / {window}"),
+    ("contextDeferredNote", "Loaded on demand. Not counted in the used total."),
+    ("contextEstimatedNote", "Estimated from the last response."),
+    ("contextUsageTitle", "Context"),
     ("continueRun", "Continue"),
     ("copied", "Copied"),
     ("copyCode", "Copy code"),
