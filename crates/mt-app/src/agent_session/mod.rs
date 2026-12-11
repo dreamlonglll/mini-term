@@ -83,6 +83,8 @@ mod b6b_tests;
 #[cfg(test)]
 mod b7_tests;
 #[cfg(test)]
+mod b9_e2e_fix_tests;
+#[cfg(test)]
 mod b9_image_chip_tests;
 #[cfg(test)]
 mod b9_queue_tests;

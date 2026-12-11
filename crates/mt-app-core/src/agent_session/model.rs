@@ -1678,6 +1678,12 @@ pub enum TurnOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DriverEvent {
     Connecting,
+    /// 拉起 / 握手没成（CLI 起不来、initialize 超时等）：从「连接中」落到错误态。只收状态，
+    /// 不往时间线里放东西 —— 怎么告诉用户由发起连接的那条路决定（发消息的收成投递失败，
+    /// 后台热连的放一条「连接失败」通知）。
+    ConnectFailed {
+        message: String,
+    },
     /// 宿主已下发中断指令、等待底层进程收尾（§5.5）。
     Stopping,
     Initialized {

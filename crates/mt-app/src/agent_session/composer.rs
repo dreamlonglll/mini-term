@@ -1216,6 +1216,11 @@ fn render_attachments_bar(
                                 ))
                             })
                             .on_remove(move |_, window, cx| {
+                                // × 浮在卡片右上角、与整卡点击层是兄弟：gpui 的命中不互相遮挡，
+                                // 圆心落在卡片内时两个都收到点击。× 画在上层、先收到，就地截住，
+                                // 不然删图的同时还会打开查看器（B9 E2E；orca 的 × 与缩略图按钮是
+                                // 兄弟节点，点击本来就不会传到缩略图上）
+                                cx.stop_propagation();
                                 let _ = weak_rm.update(cx, |this, cx| {
                                     this.remove_attachment(aidx, window, cx);
                                 });

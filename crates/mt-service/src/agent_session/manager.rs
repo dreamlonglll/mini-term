@@ -463,23 +463,7 @@ impl AgentSessionManager {
         self.refresh_skills(&id);
 
         if req.warm_connect {
-            let mgr = Arc::clone(self);
-            let sid = id.clone();
-            self.runtime.spawn(async move {
-                if let Err(err) = mgr.ensure_connected(&sid).await {
-                    mgr.apply_driver_event(
-                        &sid,
-                        DriverEvent::Notice {
-                            level: NoticeLevel::Error,
-                            text: mt_i18n::tr!(
-                                "agentSession",
-                                "noticeConnectFailed",
-                                err = format!("{err:#}")
-                            ),
-                        },
-                    );
-                }
-            });
+            self.connect_in_background(&id);
         }
 
         state
@@ -555,11 +539,7 @@ impl AgentSessionManager {
         self.refresh_skills(&id);
 
         // 后台热连以拉取完整模型/命令表（Codex 顺带通过 thread/resume 刷新历史）
-        let mgr = Arc::clone(self);
-        let sid = id.clone();
-        self.runtime.spawn(async move {
-            let _ = mgr.ensure_connected(&sid).await;
-        });
+        self.connect_in_background(&id);
 
         state
     }
@@ -682,23 +662,7 @@ impl AgentSessionManager {
         self.emit_structural(&fork_id, &project_id, None);
         self.refresh_skills(&fork_id);
 
-        let mgr = Arc::clone(self);
-        let sid = fork_id.clone();
-        self.runtime.spawn(async move {
-            if let Err(err) = mgr.ensure_connected(&sid).await {
-                mgr.apply_driver_event(
-                    &sid,
-                    DriverEvent::Notice {
-                        level: NoticeLevel::Error,
-                        text: mt_i18n::tr!(
-                            "agentSession",
-                            "noticeConnectFailed",
-                            err = format!("{err:#}")
-                        ),
-                    },
-                );
-            }
-        });
+        self.connect_in_background(&fork_id);
         Ok(state)
     }
 
@@ -1243,7 +1207,7 @@ impl AgentSessionManager {
         });
     }
 
-    /// 重试最后一条用户消息（供通知条 `Retry` 一键动作调用）。
+    /// 重试最后一条用户消息（供通知条 `Retry` 一键动作调用）；还没发过消息时重新连接。
     pub fn retry_last_turn(self: &Arc<Self>, id: &AgentSessionId) -> SubmissionRoute {
         let Some(slot) = self.sessions.read().get(id).cloned() else {
             return SubmissionRoute::Dropped;
@@ -1269,7 +1233,17 @@ impl AgentSessionManager {
         };
         match last_user {
             Some(sub) => self.send_submission(id, sub),
-            None => SubmissionRoute::Dropped,
+            // 一条消息都还没发过（新建 / 分叉会话后台握手失败的那条通知）：「重试」就是重新连接
+            None => {
+                let busy = matches!(
+                    slot.state.read().status,
+                    AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+                );
+                if !busy {
+                    self.connect_in_background(id);
+                }
+                SubmissionRoute::Dropped
+            }
         }
     }
 
@@ -2515,7 +2489,7 @@ impl AgentSessionManager {
             // 从截断点 fork 失败（锚点已失效、CLI 不支持等）：退回全新上下文，并在时间线里说清楚
             Err(err) if fork_at.is_some() => {
                 tracing::warn!(session = %id, error = %format!("{err:#}"), "从截断点续接失败，改开新上下文");
-                let (handle, events) = self
+                let fresh = self
                     .attach_driver(
                         driver,
                         slot.ephemeral,
@@ -2528,7 +2502,14 @@ impl AgentSessionManager {
                         mode,
                         drv_tx.clone(),
                     )
-                    .await?;
+                    .await;
+                let (handle, events) = match fresh {
+                    Ok(attached) => attached,
+                    Err(err) => {
+                        self.settle_connect_failure(id, &err);
+                        return Err(err);
+                    }
+                };
                 let notice = if forking_from_source {
                     // 分叉会话退回 portable：不再重试 native 分叉，第一条消息把继承的历史交过去
                     let patch = {
@@ -2560,7 +2541,10 @@ impl AgentSessionManager {
                 };
                 (handle, events, Some(notice))
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                self.settle_connect_failure(id, &err);
+                return Err(err);
+            }
         };
         drop(drv_tx);
         // 提示建议（R1#42，orca `readyClaudePromptSuggestionPause`）：initialize 已答复，按「要不要」
@@ -2588,6 +2572,39 @@ impl AgentSessionManager {
         }
 
         Ok(())
+    }
+
+    /// 拉起 / 握手失败：把会话从「连接中」收回来（错误态），不然它会一直转圈、连接中排进队的
+    /// 消息也一直排着。怎么告诉用户由调用方决定。
+    fn settle_connect_failure(self: &Arc<Self>, id: &AgentSessionId, err: &anyhow::Error) {
+        self.apply_driver_event(
+            id,
+            DriverEvent::ConnectFailed {
+                message: format!("{err:#}"),
+            },
+        );
+    }
+
+    /// 后台连接（新建 / 续接 / 分叉会话的热连，连接失败通知上的「重试」）：连不上就在时间线里
+    /// 放一条带「重试」的「连接失败」通知（orca 启动失败提示「Chat could not be started.」+ Retry）。
+    pub fn connect_in_background(self: &Arc<Self>, id: &AgentSessionId) {
+        let mgr = Arc::clone(self);
+        let sid = id.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = mgr.ensure_connected(&sid).await {
+                mgr.apply_driver_event(
+                    &sid,
+                    DriverEvent::Notice {
+                        level: NoticeLevel::Error,
+                        text: mt_i18n::tr!(
+                            "agentSession",
+                            "noticeConnectFailed",
+                            err = format!("{err:#}")
+                        ),
+                    },
+                );
+            }
+        });
     }
 
     /// 按驱动种类连接底层会话，返回驱动句柄与连上后要归约的事件（历史回灌、`Initialized`）。
@@ -3432,5 +3449,126 @@ mod tab_order_tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), n);
+    }
+}
+
+#[cfg(test)]
+mod connect_failure_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// CLI 路径指向一个不存在的文件：拉起当场失败，不碰真 CLI。
+    fn open_with_missing_cli() -> Arc<AgentSessionManager> {
+        let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
+        let missing = std::env::temp_dir().join("mt-b9-e2e-no-such-claude.exe");
+        AgentSessionManager::from_parts(
+            db,
+            DriverBinaryConfig {
+                claude_path: Some(missing),
+                ..DriverBinaryConfig::default()
+            },
+            crate::terminal_session::runtime_handle(),
+            random_checkpoint_ns(),
+        )
+    }
+
+    fn wait_for(
+        mgr: &Arc<AgentSessionManager>,
+        id: &AgentSessionId,
+        what: &str,
+        cond: impl Fn(&AgentThreadState) -> bool,
+    ) -> AgentThreadState {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = mgr.snapshot(id).unwrap();
+            if cond(&snap) {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等不到「{what}」：状态 {:?}，回合 {:?}",
+                snap.status,
+                snap.turns
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn notices(st: &AgentThreadState) -> Vec<(NoticeKind, String)> {
+        st.turns
+            .iter()
+            .flat_map(|t| &t.items)
+            .filter_map(|it| match it {
+                TimelineItem::SystemNotice {
+                    notice_kind, text, ..
+                } => Some((*notice_kind, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn running(st: &AgentThreadState) -> bool {
+        matches!(
+            st.status,
+            AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
+        ) || st.turns.iter().any(|t| t.status == TurnStatus::InProgress)
+    }
+
+    /// B9 E2E：新建会话后台握手失败后，时间线一直挂着「运行中」+「正在发送给 Claude Code…」
+    /// （用户一条消息都没发）。现在：落到错误态、失败通知不开进行中回合；通知上的「重试」重新连接；
+    /// 真发消息再失败收成投递失败，不挂着。
+    #[test]
+    fn 新建会话后台握手失败_收成错误态_重试重新连接_发消息失败收成投递失败() {
+        let mgr = open_with_missing_cli();
+        let id = mgr
+            .create_session(CreateSessionRequest {
+                project_id: "p1".into(),
+                driver: AgentDriverKind::ClaudeStream,
+                cwd: std::env::temp_dir(),
+                worktree_branch: None,
+                model: None,
+                effort: None,
+                permission_mode: PermissionMode::Manual,
+                warm_connect: true,
+                ephemeral: true,
+            })
+            .id;
+
+        let snap = wait_for(&mgr, &id, "连接失败通知", |s| !notices(s).is_empty());
+        assert_eq!(snap.status, AgentRunStatus::Error, "不再挂着连接中");
+        assert!(!running(&snap), "没有在跑的回合：{:?}", snap.turns);
+        assert_eq!(notices(&snap).len(), 1);
+
+        // 通知上的「重试」：没发过消息，就是重新连接；还连不上就再报一次
+        assert_eq!(mgr.retry_last_turn(&id), SubmissionRoute::Dropped);
+        let snap = wait_for(&mgr, &id, "第二条连接失败通知", |s| {
+            notices(s).len() == 2
+        });
+        assert_eq!(snap.status, AgentRunStatus::Error);
+        assert!(!running(&snap));
+
+        // 真发一条：连不上收成投递失败（气泡下可重试 / 编辑），不挂着
+        assert_eq!(
+            mgr.send_submission(
+                &id,
+                ComposerSubmission {
+                    text: "在吗".into(),
+                    ..ComposerSubmission::default()
+                }
+            ),
+            SubmissionRoute::Sent
+        );
+        let snap = wait_for(&mgr, &id, "投递失败", |s| {
+            s.turns
+                .last()
+                .is_some_and(|t| t.status == TurnStatus::Failed)
+        });
+        assert!(!running(&snap), "状态 {:?}", snap.status);
+        assert!(
+            notices(&snap)
+                .iter()
+                .any(|(kind, _)| *kind == NoticeKind::SendFailed)
+        );
+        assert_eq!(snap.title, "在吗", "只挂着通知的回合不挡首条消息起标题");
     }
 }

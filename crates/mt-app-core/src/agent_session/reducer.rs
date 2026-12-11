@@ -267,6 +267,31 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             state.last_error = None;
             effects.structural_changed = true;
         }
+        DriverEvent::ConnectFailed { message } => {
+            // 连不上就别再挂着「连接中」：此前没有任何事件把它收回来，新建会话后台握手失败后
+            // 一直转圈、发的消息一直排着（B9 E2E）。乐观回合不在这里收（发消息那条路随后
+            // 另有 `TurnCompleted` 把它收成投递失败）
+            if matches!(
+                state.status,
+                AgentRunStatus::Connecting | AgentRunStatus::Stopping
+            ) {
+                clear_transient_activity(state);
+                state.status = AgentRunStatus::Error;
+                state.last_error = Some(AgentErrorInfo {
+                    code: CONNECT_FAILED_CODE.to_string(),
+                    message,
+                    auth_required: false,
+                });
+                // 连接中排进队的消息一条也没发出去：停住等用户处理（与回合失败同口径），
+                // 不在之后某次连上时悄悄发走
+                if !state.queued_prompts.is_empty() {
+                    state.queue_paused = true;
+                }
+                effects.structural_changed = true;
+                effects.content_changed = true;
+                effects.persist_delta.thread_meta = true;
+            }
+        }
         DriverEvent::Stopping => {
             if matches!(
                 state.status,
@@ -503,8 +528,9 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 let seq = state.turns.last().map(|t| t.seq + 1).unwrap_or(1);
                 let mut items = Vec::new();
                 if let Some(sub) = user_submission {
+                    // 只挂着通知的回合（后台握手失败的「连接失败」）不算问过：首条消息照样起标题
                     if !state.custom_title
-                        && state.turns.is_empty()
+                        && !has_user_message(&state.turns)
                         && let Some(t) = auto_title_of(&sub.text, &sub.attachments)
                     {
                         state.title = t;
@@ -1036,7 +1062,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
         }
         DriverEvent::Notice { level, text } => {
             let (kind, action) = classify_notice_from_text(level, &text);
-            let (turn, created) = ensure_active_turn(state);
+            let (turn, created) = notice_turn(state);
             let seq = turn.seq;
             if created {
                 effects.persist_delta.mark_turn(seq);
@@ -1061,7 +1087,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             details,
             action,
         } => {
-            let (turn, created) = ensure_active_turn(state);
+            let (turn, created) = notice_turn(state);
             let seq = turn.seq;
             if created {
                 effects.persist_delta.mark_turn(seq);
@@ -1406,7 +1432,7 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 message: message.clone(),
                 auth_required: true,
             });
-            let (turn, created) = ensure_active_turn(state);
+            let (turn, created) = notice_turn(state);
             let seq = turn.seq;
             if created {
                 effects.persist_delta.mark_turn(seq);
@@ -1650,6 +1676,38 @@ fn ensure_active_turn(state: &mut AgentThreadState) -> (&mut AgentTurn, bool) {
     (state.turns.last_mut().expect("turns non-empty"), created)
 }
 
+/// 放一条通知（错误 / 提醒 / 事件行）的回合：有回合就挂在最后一个上；一个回合都还没有
+/// （新建会话后台握手失败、握手时就报鉴权失效等）时另起一个**已收尾**的回合承载它。用户没发过
+/// 消息、也没有谁在等这一回合，画成进行中就会挂着「运行中」与「正在发送给 …」一直转，重启后
+/// 还会被当成中断回合补一条「继续」（B9 E2E；orca 的启动失败同样不算在跑）。
+fn notice_turn(state: &mut AgentThreadState) -> (&mut AgentTurn, bool) {
+    if !state.turns.is_empty() {
+        return ensure_active_turn(state);
+    }
+    let at = state.updated_at_ms;
+    state.turns.push(AgentTurn {
+        id: "turn-1".to_string(),
+        seq: 1,
+        status: TurnStatus::Completed,
+        started_at_ms: at,
+        completed_at_ms: Some(at),
+        items: Vec::new(),
+        turn_diff: None,
+        cost_usd: None,
+        cli_anchor: None,
+    });
+    (state.turns.last_mut().expect("turns non-empty"), true)
+}
+
+/// 时间线里有没有用户发过的消息。
+fn has_user_message(turns: &[AgentTurn]) -> bool {
+    turns.iter().any(|t| {
+        t.items
+            .iter()
+            .any(|it| matches!(it, TimelineItem::UserMessage { .. }))
+    })
+}
+
 /// 往当前回合末尾加一条普通 Info 事件行（`NoticeKind::Generic`、无动作，时间线画成可展开详情的
 /// 事件行）。
 fn push_info_event(
@@ -1658,7 +1716,7 @@ fn push_info_event(
     details: Option<String>,
     effects: &mut ReduceEffects,
 ) {
-    let (turn, created) = ensure_active_turn(state);
+    let (turn, created) = notice_turn(state);
     let seq = turn.seq;
     if created {
         effects.persist_delta.mark_turn(seq);
@@ -1759,6 +1817,9 @@ fn settle_goal_on_turn_end(
 /// 发送失败（连接 / 握手没成，消息没到 CLI）的错误码，`TurnCompleted` 带它时推
 /// `NoticeKind::SendFailed`。mt-service 的乐观回合失败路径用同一个常量。
 pub const SEND_FAILED_CODE: &str = "send_failed";
+
+/// 拉起 / 握手失败（[`DriverEvent::ConnectFailed`]）落进 `last_error` 的错误码。
+pub const CONNECT_FAILED_CODE: &str = "connect_failed";
 
 /// 活动行悬停提示里原始重试消息的上限（orca `MAX_RAW_MESSAGE_LENGTH`）。
 const RETRY_RAW_MESSAGE_MAX: usize = 280;
@@ -2255,6 +2316,105 @@ mod tests {
         let mut empty = new_state(AgentDriverKind::AgyAcp);
         reduce_event(&mut empty, DriverEvent::Connecting);
         assert!(!reduce_event(&mut empty, initialized()).flush_queue);
+    }
+
+    /// B9 E2E：新建会话后台握手失败。以前没有事件把「连接中」收回来，失败通知又另起了一个
+    /// **进行中**的回合 —— 时间线挂着「运行中」+「正在发送给 Claude Code…」一直转，用户其实一条
+    /// 消息都没发。现在：落到错误态、连接中排进队的消息停住；通知放进已收尾的回合；之后真发
+    /// 消息另起回合，标题照样按首条消息起。
+    #[test]
+    fn connect_failure_settles_status_and_its_notice_does_not_open_a_running_turn() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        reduce_event(&mut st, DriverEvent::Connecting);
+        st.enqueue_prompt(ComposerSubmission {
+            text: "连接中发的".into(),
+            ..ComposerSubmission::default()
+        });
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::ConnectFailed {
+                message: "claude control_request 超时".into(),
+            },
+        );
+        assert_eq!(st.status, AgentRunStatus::Error, "不再挂着连接中");
+        assert_eq!(
+            st.last_error.as_ref().map(|e| e.code.as_str()),
+            Some(CONNECT_FAILED_CODE)
+        );
+        assert!(st.queue_paused, "连接中排进队的消息停住，不悄悄发走");
+        assert!(fx.persist_delta.thread_meta);
+        assert!(st.turns.is_empty(), "只收状态，不往时间线里放东西");
+
+        reduce_event(
+            &mut st,
+            DriverEvent::Notice {
+                level: NoticeLevel::Error,
+                text: "连接失败：启动 Claude Code 失败".into(),
+            },
+        );
+        assert_eq!(st.turns.len(), 1);
+        let holder = &st.turns[0];
+        assert_ne!(
+            holder.status,
+            TurnStatus::InProgress,
+            "没人发过消息，承载通知的回合不算在跑"
+        );
+        assert_eq!(holder.completed_at_ms, Some(holder.started_at_ms));
+        assert!(matches!(
+            holder.items.as_slice(),
+            [TimelineItem::SystemNotice {
+                action: Some(NoticeAction::Retry),
+                ..
+            }]
+        ));
+
+        // 真发消息：另起一个回合（不复用承载通知的那个），标题按首条消息起
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnStarted {
+                turn_id: "optimistic-2".into(),
+                user_submission: Some(ComposerSubmission {
+                    text: "帮我看看这个仓库".into(),
+                    ..ComposerSubmission::default()
+                }),
+                now_ms: 2000,
+            },
+        );
+        assert_eq!(st.turns.len(), 2);
+        assert_eq!(st.turns[1].status, TurnStatus::InProgress);
+        assert_eq!(
+            st.status,
+            AgentRunStatus::Connecting,
+            "错误态发消息照常热醒"
+        );
+        assert_eq!(st.title, "帮我看看这个仓库");
+
+        // 已经连上 / 空闲时来的迟到失败不改状态
+        let mut idle = new_state(AgentDriverKind::ClaudeStream);
+        idle.status = AgentRunStatus::Idle;
+        reduce_event(
+            &mut idle,
+            DriverEvent::ConnectFailed {
+                message: "late".into(),
+            },
+        );
+        assert_eq!(idle.status, AgentRunStatus::Idle);
+        assert!(idle.last_error.is_none());
+    }
+
+    /// 握手时就报鉴权失效（还没有回合）：登录卡同样放进已收尾的回合，不画成在跑。
+    #[test]
+    fn auth_expired_before_any_turn_does_not_open_a_running_turn() {
+        let mut st = new_state(AgentDriverKind::CodexAppServer);
+        reduce_event(
+            &mut st,
+            DriverEvent::AuthExpired {
+                message: "unauthorized".into(),
+            },
+        );
+        assert_eq!(st.status, AgentRunStatus::Error);
+        assert_eq!(st.turns.len(), 1);
+        assert_ne!(st.turns[0].status, TurnStatus::InProgress);
     }
 
     /// B5 E2E：要完全访问被拒、出了警告之后改回别的档，警告就地改成说明（降为 Info，不带动作）；
