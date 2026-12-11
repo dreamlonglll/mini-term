@@ -38,6 +38,28 @@ pub fn open_gui_session(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    open_gui_session_with(
+        project_id,
+        driver,
+        anchor_pane_id,
+        new_panel,
+        true,
+        window,
+        cx,
+    )
+}
+
+/// [`open_gui_session`] 的本体。`warm_connect = false` 只给单测用：热连会真去拉起本机的
+/// CLI 进程（装了 codex 的开发机上就是一个真的 `codex app-server`）。
+fn open_gui_session_with(
+    project_id: Option<String>,
+    driver: AgentDriverKind,
+    anchor_pane_id: Option<String>,
+    new_panel: bool,
+    warm_connect: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let store = AppStore::global(cx);
     let project = {
         let s = store.read(cx);
@@ -70,7 +92,7 @@ pub fn open_gui_session(
         model: None,
         effort: None,
         permission_mode: DEFAULT_NEW_SESSION_PERMISSION_MODE,
-        warm_connect: true,
+        warm_connect,
         ephemeral: false,
     });
     store.update(cx, |store, cx| {
@@ -168,6 +190,9 @@ mod tests {
             }
         }
 
+        // 会话管理器的后台活（技能扫描等）在 tokio 线程上完成后经事件泵唤醒前台任务；
+        // 不放开，TestScheduler 会判「不确定」，测试结束后才到的唤醒还会让整个单测进程 abort
+        cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
         cx.update(crate::toast::init);
 
@@ -190,12 +215,14 @@ mod tests {
         cx.update(|cx| AppStore::set_global(store.clone(), cx));
         let (_view, vcx) = cx.add_window_view(|_, _| EmptyView);
 
-        // 本地项目直开 Codex：默认代我审批、无 worktree、并记住最近使用的驱动
+        // 本地项目直开 Codex：默认代我审批、无 worktree、并记住最近使用的驱动。
+        // 不热连（见 open_gui_session_with），免得单测真去拉起本机的 codex
         let opened = vcx.update(|window, cx| {
-            open_gui_session(
+            open_gui_session_with(
                 Some("local-1".into()),
                 AgentDriverKind::CodexAppServer,
                 None,
+                false,
                 false,
                 window,
                 cx,
