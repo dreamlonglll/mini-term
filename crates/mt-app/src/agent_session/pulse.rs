@@ -1,11 +1,15 @@
 //! GUI 会话里的永续动画：转圈、透明度呼吸、扫光文字。
 //!
-//! 相位一律取 [`mt_ui::motion::pulse_phase`] 的低频泵（前台 10fps、失焦 2fps、最小化停泵），
+//! 相位一律取 `mt_ui::motion` 的低频泵（最小化停泵、失焦 2fps），
 //! **不用 `with_animation(..).repeat()` 与 gpui-component 的 `ShimmerText`**：这两条路只要挂在
 //! 树上就每帧 `request_animation_frame`，gpui-fast 把它落成 `cx.notify(当前视图)` —— 一颗 8px
 //! 的转圈就让整个 `AgentSessionView`（时间线可见行、输入框、刻度栏）按屏幕刷新率重建，AI 跑
-//! 多久就满帧多久；「等你作答」那一行更是你离开多久就满帧多久。流式输出期间视图本来就按 33ms
-//! 刷新，相位搭这班车，看上去与从前无差。守门测试 `永续动画不走逐帧重绘` 扫整个 `src/`。
+//! 多久就满帧多久；「等你作答」那一行更是你离开多久就满帧多久。守门测试 `永续动画不走逐帧重绘`
+//! 扫整个 `src/`。
+//!
+//! 前台分两档：转圈走 [`mt_ui::motion::pulse_phase`]（10fps，读得出「在转」就够）；呼吸与扫光走
+//! [`mt_ui::motion::pulse_phase_smooth`]（跟随设置页「前台帧率」，默认 30fps、封顶 60）——
+//! 10fps 下 2s 的呼吸只有 20 个台阶、扫光每拍跳出字宽的 7%，一眼看得出一顿一顿。
 //!
 //! 动画总开关（`terminalAnimations`）的口径与 `with_animation` 一致：gpui 那道闸 = `!总开关`
 //! （见 `crate::motion`），关掉时呼吸 / 扫光停在 `with_animation` 会停的那一帧（相位 0）；
@@ -88,7 +92,7 @@ pub(super) fn breathe<E: IntoElement + Styled + 'static>(
 impl<E: IntoElement + Styled + 'static> RenderOnce for Breathe<E> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let phase = breathe_phase(cx.reduce_motion(), || {
-            mt_ui::motion::pulse_phase(self.period, window, cx)
+            mt_ui::motion::pulse_phase_smooth(self.period, window, cx)
         });
         self.el.opacity((self.curve)(phase))
     }
@@ -133,7 +137,7 @@ impl RenderOnce for ShimmerLabel {
                 .child(StyledText::new(self.text))
                 .into_any_element();
         }
-        let phase = mt_ui::motion::pulse_phase(SHIMMER_PERIOD, window, cx);
+        let phase = mt_ui::motion::pulse_phase_smooth(SHIMMER_PERIOD, window, cx);
         let theme = cx.theme();
         let colors = theme.semantic_tokens().colors;
         container

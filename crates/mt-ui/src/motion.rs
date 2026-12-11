@@ -74,7 +74,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, App, EntityId, Subscription, Window, WindowVisibility};
@@ -188,10 +189,50 @@ fn spin_period_with(base: Duration, reduced: bool, enabled: bool) -> Duration {
 // (实测同尺寸下单帧 CPU 是 notify 路的 ~4.6 倍);notify 只弄脏登记过的
 // view,其余面板照走缓存 —— 与上游 `request_animation_frame` 的
 // 「notify 当前 view」同一语义,只是节拍从每帧换成了低频定时。
+//
+// **顺滑档**([`pulse_phase_smooth`]):10fps 对转圈够用(读的是「在转」),对
+// 透明度呼吸、横扫的流光亮带不够 —— 2s 的周期只有 20 个台阶,流光每拍跳出
+// 文字宽度的 7%,一眼看得出一顿一顿。这类动画登记成顺滑档:只要前台可见窗口里
+// 有顺滑动画,泵就按 [`set_smooth_pulse_fps`] 给的帧率(跟随设置页的「前台
+// 帧率」,默认 30、封顶 60)走,而且这些快拍**只 notify 登记了顺滑动画的
+// view**;其余 view(项目树、标签页上的转圈灯)仍按 [`PULSE_TICK`] 刷。后台、
+// 最小化两档口径不变。顺滑动画一离开树,下一拍就退回 10fps。
 
 /// 前台保底节拍毫秒数:100ms(10fps)。AI 思考中无输出时 spinner 靠它步进。
 const PULSE_TICK_MS: u64 = 100;
 const PULSE_TICK: Duration = Duration::from_millis(PULSE_TICK_MS);
+
+/// 顺滑档的缺省帧率:与 `mt-app::redraw` 的前台缺省 30fps 一致。
+pub const DEFAULT_SMOOTH_PULSE_FPS: u32 = 30;
+
+/// 顺滑档帧率的取值区间。下限与普通档同为 10fps;上限 60 —— 呼吸 / 流光在 60fps
+/// 以上肉眼无差,而每一拍都是整个会话视图的一次重建。
+pub const SMOOTH_PULSE_FPS: RangeInclusive<u32> = 10..=60;
+
+static SMOOTH_FPS: AtomicU32 = AtomicU32::new(DEFAULT_SMOOTH_PULSE_FPS);
+
+/// 设顺滑档帧率(宿主跟着设置页的「前台帧率」下发,越界钳进 [`SMOOTH_PULSE_FPS`])。
+/// 下一拍起生效,不必重启泵。
+pub fn set_smooth_pulse_fps(fps: u32) {
+    SMOOTH_FPS.store(clamp_smooth_fps(fps), Ordering::Relaxed);
+}
+
+fn clamp_smooth_fps(fps: u32) -> u32 {
+    fps.clamp(*SMOOTH_PULSE_FPS.start(), *SMOOTH_PULSE_FPS.end())
+}
+
+/// 顺滑档一拍的时长。
+fn smooth_tick() -> Duration {
+    smooth_tick_of(SMOOTH_FPS.load(Ordering::Relaxed))
+}
+
+fn smooth_tick_of(fps: u32) -> Duration {
+    Duration::from_micros(1_000_000 / u64::from(clamp_smooth_fps(fps)))
+}
+
+/// 判「到没到拍」时的宽限:定时器醒得比约定早几毫秒、或顺滑档 3 拍(99ms)凑一个
+/// 100ms 普通拍时,不至于整整错过一拍。
+const PULSE_SLACK: Duration = Duration::from_millis(10);
 
 /// 后台每几拍刷一次(5 × 100ms = 500ms)。后台窗口上的 spinner 只是「还活着」
 /// 的信号,2fps 足够传达,代价是前台满帧档的 1/30。
@@ -240,25 +281,56 @@ impl PhaseClock {
     }
 }
 
+/// 泵一觉睡多久。按快慢排序:要换到更快的一档时换一代任务接管(见 [`pulse_phase`]),
+/// 不等慢档那一觉睡完。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum PulseSleep {
+    /// 前台有顺滑动画:[`smooth_tick`]。
+    Smooth,
+    /// 前台只有普通动画:[`PULSE_TICK`]。
+    #[default]
+    Normal,
+    /// 只剩后台可见窗口:[`PULSE_INACTIVE_TICK`]。
+    Slow,
+}
+
+impl PulseSleep {
+    fn delay(self) -> Duration {
+        match self {
+            Self::Smooth => smooth_tick(),
+            Self::Normal => PULSE_TICK,
+            Self::Slow => PULSE_INACTIVE_TICK,
+        }
+    }
+}
+
+/// 距上次刷新够不够一拍(`None` = 还没刷过,算到拍)。
+fn pulse_due(last: Option<Instant>, now: Instant, period: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) + PULSE_SLACK >= period)
+}
+
 /// 保底泵本体。状态全在主线程,`thread_local` 零通知 —— 与全局闸同款朴素做法。
 #[derive(Default)]
 struct PulsePump {
     /// 泵在跑吗。同一时刻只有最新 `generation` 的任务有效。
     running: bool,
-    /// 任务代号:从 500ms 后台慢睡切回前台时递增,旧任务醒来自退。
+    /// 任务代号:换到更快的一档时递增,旧任务醒来自退。
     generation: u64,
-    /// 当前运行中的任务是不是正睡在 500ms 后台慢档。
-    slow_sleep: bool,
-    /// 第几拍(100ms 档)。后台窗口按 [`PULSE_INACTIVE_EVERY`] 的整数拍刷新。
-    tick: u64,
+    /// 当前运行中的任务睡的是哪一档。
+    sleep: PulseSleep,
+    /// 上次按普通档([`PULSE_TICK`])刷前台窗口的时刻。顺滑档的快拍之间按它凑普通拍。
+    last_normal: Option<Instant>,
+    /// 上次按后台档([`PULSE_INACTIVE_TICK`])刷后台窗口的时刻。
+    last_inactive: Option<Instant>,
     windows: Vec<PulseWindow>,
 }
 
 struct PulseWindow {
     handle: AnyWindowHandle,
-    /// 自上次泵触发以来,窗口里登记过动画的 view(= [`pulse_phase`] 的调用方)。
-    /// 触发即取走;一轮下来还是空的,说明动画都卸载了,该摘除这个窗口。
-    views: Vec<EntityId>,
+    /// 自上次泵触发以来,窗口里登记过动画的 view(= [`pulse_phase`] 的调用方),
+    /// 第二项 = 它登记过顺滑档。触发即取走;一轮下来还是空的,说明动画都卸载了,
+    /// 该摘除这个窗口。
+    views: Vec<(EntityId, bool)>,
     /// 本窗口的连续相位时钟:同窗内所有同周期指示灯共用,天然同相且切焦点不跳。
     clock: PhaseClock,
     /// 可见性订阅。**一 drop 就退订**,所以必须存住;窗口被摘除时随之失效,
@@ -271,7 +343,9 @@ struct PulseWindow {
 enum PulseAction {
     /// 到拍且上轮有登记:notify 登记过的 view,开始新一轮观察。
     Refresh,
-    /// 后台窗口还没到它的拍:什么都不做,登记记录保留。
+    /// 前台窗口没到普通拍,但有顺滑动画:只 notify 登记了顺滑档的 view,其余登记留着。
+    RefreshSmooth,
+    /// 还没到这扇窗口的拍:什么都不做,登记记录保留。
     Wait,
     /// 窗口不可见:一帧都不画,登记原样留着,而且**不替这条泵续命** ——
     /// 全部窗口都在睡就连定时器一起收摊,恢复由订阅叫醒。
@@ -280,35 +354,56 @@ enum PulseAction {
     Drop,
 }
 
+/// `normal_due` / `inactive_due`:这一拍够不够前台普通档 / 后台档的一拍;
+/// `painted` / `smooth_painted`:上轮有没有 view 登记过(顺滑档的)动画。
 fn pulse_action(
     window_visible: bool,
     window_active: bool,
+    normal_due: bool,
     inactive_due: bool,
     painted: bool,
+    smooth_painted: bool,
 ) -> PulseAction {
     // 可见性先判:最小化的窗口连「该不该摘」都不该下结论 —— 它只是没人看,
     // 不代表动画从树上消失了
     if !window_visible {
         return PulseAction::Sleep;
     }
-    if !(window_active || inactive_due) {
-        return PulseAction::Wait;
-    }
-    if painted {
-        PulseAction::Refresh
+    let due = if window_active {
+        normal_due
     } else {
-        PulseAction::Drop
+        inactive_due
+    };
+    if due {
+        if painted {
+            PulseAction::Refresh
+        } else {
+            PulseAction::Drop
+        }
+    } else if window_active && smooth_painted {
+        // 没到普通拍不下「摘不摘」的结论:观察窗口以普通拍为界
+        PulseAction::RefreshSmooth
+    } else {
+        PulseAction::Wait
     }
 }
 
-/// 决定下一拍睡多久:`None` = 停泵;有前台活跃窗睡 100ms;全为后台可见窗直接睡 500ms。
-fn next_pulse_delay(has_windows: bool, any_awake: bool, any_active: bool) -> Option<Duration> {
+/// 决定下一拍睡哪一档:`None` = 停泵;前台有顺滑动画走顺滑档;有前台活跃窗走普通档;
+/// 全为后台可见窗直接睡满后台档。
+fn next_pulse_sleep(
+    has_windows: bool,
+    any_awake: bool,
+    any_active: bool,
+    any_smooth: bool,
+) -> Option<PulseSleep> {
     if !has_windows || !any_awake {
         None
+    } else if any_active && any_smooth {
+        Some(PulseSleep::Smooth)
     } else if any_active {
-        Some(PULSE_TICK)
+        Some(PulseSleep::Normal)
     } else {
-        Some(PULSE_INACTIVE_TICK)
+        Some(PulseSleep::Slow)
     }
 }
 
@@ -331,7 +426,7 @@ fn on_pulse_visibility(visibility: WindowVisibility, window: &mut Window, cx: &m
         let views = std::mem::take(&mut entry.views);
         // 延迟到当前回调返回后再 drop Subscription,避免在订阅分派中重入退订
         cx.defer(move |_| drop(entry));
-        for view in views {
+        for (view, _) in views {
             cx.notify(view);
         }
     }
@@ -352,15 +447,14 @@ fn phase_of(elapsed: Duration, period: Duration) -> f32 {
     phase_of_ms(elapsed.as_secs_f64() * 1000.0, period)
 }
 
-fn spawn_pulse_loop(generation: u64, initial_delay: Duration, cx: &mut App) {
+fn spawn_pulse_loop(generation: u64, initial: PulseSleep, cx: &mut App) {
     // gpui 的 `AsyncApp::update` 不会失败:App 退出时这个任务连同循环一起被丢弃。
     cx.spawn(async move |cx| {
-        let mut delay = initial_delay;
+        let mut sleep = initial;
         loop {
-            cx.background_executor().timer(delay).await;
-            let slept_slow = delay >= PULSE_INACTIVE_TICK;
-            match cx.update(|cx| pulse_tick(generation, slept_slow, cx)) {
-                Some(next) => delay = next,
+            cx.background_executor().timer(sleep.delay()).await;
+            match cx.update(|cx| pulse_tick(generation, cx)) {
+                Some(next) => sleep = next,
                 None => return,
             }
         }
@@ -377,6 +471,17 @@ fn spawn_pulse_loop(generation: u64, initial_delay: Duration, cx: &mut App) {
 /// 减弱动效的口径由调用方把住(旋转过 [`spin_period`]、闪烁过 [`blinks`]),
 /// 本函数不做判断 —— 谁都不挂树,泵自然就停。
 pub fn pulse_phase(period: Duration, window: &Window, cx: &mut App) -> f32 {
+    register_pulse(period, false, window, cx)
+}
+
+/// [`pulse_phase`] 的顺滑档:前台按 [`set_smooth_pulse_fps`] 的帧率步进(默认 30fps),
+/// 给透明度呼吸、流光扫过这类「一顿一顿就看得出来」的连续动画用。转圈灯别用它 ——
+/// 10fps 读得出「在转」就够了,每一拍都是调用方整个 view 的一次重建。
+pub fn pulse_phase_smooth(period: Duration, window: &Window, cx: &mut App) -> f32 {
+    register_pulse(period, true, window, cx)
+}
+
+fn register_pulse(period: Duration, smooth: bool, window: &Window, cx: &mut App) -> f32 {
     let active = window.is_window_active();
     let handle = window.window_handle();
     let view = window.current_view();
@@ -409,37 +514,31 @@ pub fn pulse_phase(period: Duration, window: &Window, cx: &mut App) -> f32 {
             .iter_mut()
             .find(|w| w.handle.window_id() == id)
             .expect("上面要么找到了要么刚 push 进去");
-        if !entry.views.contains(&view) {
-            entry.views.push(view);
+        match entry.views.iter_mut().find(|(v, _)| *v == view) {
+            Some((_, was_smooth)) => *was_smooth |= smooth,
+            None => entry.views.push((view, smooth)),
         }
         let accum_ms = entry.clock.advance(now, active);
         // 不可见时不起泵:登记留着,恢复可见由订阅叫醒。
-        // 已在跑但处于 500ms 后台慢睡档而现在出现了前台活跃窗口:换一代 100ms 任务接管。
-        let spawn_args = if !visible {
+        // 已在跑但睡在更慢的一档(后台 500ms / 普通 100ms)而现在要更快的一档:
+        // 换一代任务接管,不等旧的那一觉睡完。
+        let want = match (active, smooth) {
+            (true, true) => PulseSleep::Smooth,
+            (true, false) => PulseSleep::Normal,
+            (false, _) => PulseSleep::Slow,
+        };
+        let spawn_args = if !visible || (pump.running && want >= pump.sleep) {
             None
-        } else if !pump.running {
+        } else {
             pump.running = true;
             pump.generation = pump.generation.wrapping_add(1);
-            pump.slow_sleep = !active;
-            Some((
-                pump.generation,
-                if active {
-                    PULSE_TICK
-                } else {
-                    PULSE_INACTIVE_TICK
-                },
-            ))
-        } else if active && pump.slow_sleep {
-            pump.generation = pump.generation.wrapping_add(1);
-            pump.slow_sleep = false;
-            Some((pump.generation, PULSE_TICK))
-        } else {
-            None
+            pump.sleep = want;
+            Some((pump.generation, want))
         };
         (spawn_args, accum_ms)
     });
-    if let Some((generation, delay)) = spawn_args {
-        spawn_pulse_loop(generation, delay, cx);
+    if let Some((generation, sleep)) = spawn_args {
+        spawn_pulse_loop(generation, sleep, cx);
     }
     phase_of_ms(accum_ms, period)
 }
@@ -449,25 +548,33 @@ pub fn pulse_phase(period: Duration, window: &Window, cx: &mut App) -> f32 {
 /// 停泵有两条路:窗口全摘光(动画都卸载了),或**所有窗口都不可见**
 /// ([`PulseAction::Sleep`])—— 后者是「最小化就一帧不画」那条,
 /// 连定时器都不留,恢复由 [`on_pulse_visibility`] 接手。
-fn pulse_tick(generation: u64, slept_slow: bool, cx: &mut App) -> Option<Duration> {
-    let (stale, inactive_due, entries) = PULSE.with(|pump| {
+fn pulse_tick(generation: u64, cx: &mut App) -> Option<PulseSleep> {
+    let now = Instant::now();
+    let (stale, normal_due, inactive_due, entries) = PULSE.with(|pump| {
         let mut pump = pump.borrow_mut();
         if !pump.running || pump.generation != generation {
-            return (true, false, Vec::new());
+            return (true, false, false, Vec::new());
         }
-        let inactive_due = if slept_slow {
-            pump.tick = 0;
-            true
-        } else {
-            pump.tick = pump.tick.wrapping_add(1);
-            pump.tick % PULSE_INACTIVE_EVERY == 0
-        };
-        let entries: Vec<(AnyWindowHandle, bool)> = pump
+        let normal_due = pulse_due(pump.last_normal, now, PULSE_TICK);
+        if normal_due {
+            pump.last_normal = Some(now);
+        }
+        let inactive_due = pulse_due(pump.last_inactive, now, PULSE_INACTIVE_TICK);
+        if inactive_due {
+            pump.last_inactive = Some(now);
+        }
+        let entries: Vec<(AnyWindowHandle, bool, bool)> = pump
             .windows
             .iter()
-            .map(|w| (w.handle, !w.views.is_empty()))
+            .map(|w| {
+                (
+                    w.handle,
+                    !w.views.is_empty(),
+                    w.views.iter().any(|(_, smooth)| *smooth),
+                )
+            })
             .collect();
-        (false, inactive_due, entries)
+        (false, normal_due, inactive_due, entries)
     });
     if stale {
         return None;
@@ -476,42 +583,65 @@ fn pulse_tick(generation: u64, slept_slow: bool, cx: &mut App) -> Option<Duratio
     // 有没有还活着的可见窗口。全睡了或全摘光就没必要再留定时器空转
     let mut any_awake = false;
     let mut any_active = false;
-    for (handle, painted) in entries {
+    // 前台窗口这一拍刷了顺滑档的 view:它们若还在树上,渲染时会重新登记,下一拍接着快拍
+    let mut any_smooth = false;
+    for (handle, painted, smooth_painted) in entries {
         // 窗口已关按 Drop 处理 —— 弱引用失效是正常生命周期
         let (action, active) = handle
             .update(cx, |_, window, _| {
                 let visible = window.is_visible();
                 let active = window.is_window_active();
                 (
-                    pulse_action(visible, active, inactive_due, painted),
+                    pulse_action(
+                        visible,
+                        active,
+                        normal_due,
+                        inactive_due,
+                        painted,
+                        smooth_painted,
+                    ),
                     visible && active,
                 )
             })
             .unwrap_or((PulseAction::Drop, false));
-        if matches!(action, PulseAction::Refresh | PulseAction::Wait) {
+        if matches!(
+            action,
+            PulseAction::Refresh | PulseAction::RefreshSmooth | PulseAction::Wait
+        ) {
             any_awake = true;
             any_active |= active;
+        }
+        if active
+            && smooth_painted
+            && matches!(action, PulseAction::Refresh | PulseAction::RefreshSmooth)
+        {
+            any_smooth = true;
         }
         let views = PULSE.with(|pump| {
             let mut pump = pump.borrow_mut();
             let id = handle.window_id();
+            if action == PulseAction::Drop {
+                pump.windows.retain(|w| w.handle.window_id() != id);
+                return Vec::new();
+            }
+            let Some(w) = pump.windows.iter_mut().find(|w| w.handle.window_id() == id) else {
+                return Vec::new();
+            };
             match action {
-                PulseAction::Refresh => pump
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.handle.window_id() == id)
-                    .map(|w| std::mem::take(&mut w.views))
-                    .unwrap_or_default(),
-                // Sleep 与 Wait 一样什么都不动 —— 区别只在它不给泵续命
-                PulseAction::Wait | PulseAction::Sleep => Vec::new(),
-                PulseAction::Drop => {
-                    pump.windows.retain(|w| w.handle.window_id() != id);
-                    Vec::new()
+                PulseAction::Refresh => std::mem::take(&mut w.views),
+                PulseAction::RefreshSmooth => {
+                    let (smooth, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut w.views)
+                        .into_iter()
+                        .partition(|(_, smooth)| *smooth);
+                    w.views = rest;
+                    smooth
                 }
+                // Sleep 与 Wait 一样什么都不动 —— 区别只在它不给泵续命
+                PulseAction::Wait | PulseAction::Sleep | PulseAction::Drop => Vec::new(),
             }
         });
         // notify 已释放的 view 是无害 no-op(观察者表里查无此人)
-        for view in views {
+        for (view, _) in views {
             cx.notify(view);
         }
     }
@@ -521,14 +651,14 @@ fn pulse_tick(generation: u64, slept_slow: bool, cx: &mut App) -> Option<Duratio
         if pump.generation != generation {
             return None;
         }
-        match next_pulse_delay(!pump.windows.is_empty(), any_awake, any_active) {
-            Some(delay) => {
-                pump.slow_sleep = delay >= PULSE_INACTIVE_TICK;
-                Some(delay)
+        match next_pulse_sleep(!pump.windows.is_empty(), any_awake, any_active, any_smooth) {
+            Some(sleep) => {
+                pump.sleep = sleep;
+                Some(sleep)
             }
             None => {
                 pump.running = false;
-                pump.slow_sleep = false;
+                pump.sleep = PulseSleep::default();
                 None
             }
         }
@@ -1117,31 +1247,81 @@ mod tests {
 
     #[test]
     fn 保底泵一拍的处置口径() {
-        // 前台:每拍都到,登记过就刷、没登记就摘
-        assert_eq!(pulse_action(true, true, false, true), PulseAction::Refresh);
-        assert_eq!(pulse_action(true, true, false, false), PulseAction::Drop);
+        // 参数:可见, 前台, 普通拍到了, 后台拍到了, 有登记, 有顺滑登记
+        // 前台到普通拍:登记过就刷、没登记就摘
+        assert_eq!(
+            pulse_action(true, true, true, false, true, false),
+            PulseAction::Refresh
+        );
+        assert_eq!(
+            pulse_action(true, true, true, false, false, false),
+            PulseAction::Drop
+        );
         // 后台没到拍:一律等,**不许**因 painted=false 提前摘 ——
         // 它的观察窗口以「刷新」为界,还没刷过下一次就没资格下结论
-        assert_eq!(pulse_action(true, false, false, true), PulseAction::Wait);
-        assert_eq!(pulse_action(true, false, false, false), PulseAction::Wait);
+        assert_eq!(
+            pulse_action(true, false, true, false, true, false),
+            PulseAction::Wait
+        );
+        assert_eq!(
+            pulse_action(true, false, true, false, false, false),
+            PulseAction::Wait
+        );
         // 后台到拍:与前台同口径
-        assert_eq!(pulse_action(true, false, true, true), PulseAction::Refresh);
-        assert_eq!(pulse_action(true, false, true, false), PulseAction::Drop);
+        assert_eq!(
+            pulse_action(true, false, false, true, true, false),
+            PulseAction::Refresh
+        );
+        assert_eq!(
+            pulse_action(true, false, false, true, false, false),
+            PulseAction::Drop
+        );
+    }
+
+    /// 顺滑档的快拍:前台没到普通拍时只刷顺滑档的 view;没有顺滑登记就等,不下「摘」的结论。
+    /// 后台窗口不吃快拍(后台一律 2fps)。
+    #[test]
+    fn 顺滑档快拍只刷顺滑登记且不据此摘窗口() {
+        assert_eq!(
+            pulse_action(true, true, false, false, true, true),
+            PulseAction::RefreshSmooth
+        );
+        assert_eq!(
+            pulse_action(true, true, false, false, true, false),
+            PulseAction::Wait,
+            "只有普通登记:等普通拍"
+        );
+        assert_eq!(
+            pulse_action(true, true, false, false, false, false),
+            PulseAction::Wait,
+            "没到普通拍不摘"
+        );
+        assert_eq!(
+            pulse_action(true, false, false, false, true, true),
+            PulseAction::Wait,
+            "后台窗口不吃快拍"
+        );
+        // 到了普通拍:整窗刷(顺滑与普通的一起)
+        assert_eq!(
+            pulse_action(true, true, true, false, true, true),
+            PulseAction::Refresh
+        );
     }
 
     #[test]
     fn 不可见的窗口一帧都不画也不被摘() {
-        // 最小化压倒其余三个判据:既不刷(没人看)也不摘(动画并没从树上消失)
-        for (active, due, painted) in [
-            (true, true, true),
-            (true, false, false),
-            (false, true, true),
-            (false, false, false),
+        // 最小化压倒其余判据:既不刷(没人看)也不摘(动画并没从树上消失)
+        for (active, normal_due, inactive_due, painted, smooth) in [
+            (true, true, true, true, true),
+            (true, false, false, false, false),
+            (true, false, false, true, true),
+            (false, true, true, true, false),
+            (false, false, false, false, false),
         ] {
             assert_eq!(
-                pulse_action(false, active, due, painted),
+                pulse_action(false, active, normal_due, inactive_due, painted, smooth),
                 PulseAction::Sleep,
-                "active={active} due={due} painted={painted}"
+                "active={active} normal_due={normal_due} inactive_due={inactive_due} painted={painted} smooth={smooth}"
             );
         }
     }
@@ -1185,18 +1365,81 @@ mod tests {
 
     #[test]
     fn 保底泵按前后台动态决定睡眠间隔() {
-        assert_eq!(next_pulse_delay(false, false, false), None);
-        assert_eq!(next_pulse_delay(true, false, false), None, "全不可见即停泵");
+        assert_eq!(next_pulse_sleep(false, false, false, false), None);
         assert_eq!(
-            next_pulse_delay(true, true, false),
-            Some(PULSE_INACTIVE_TICK),
+            next_pulse_sleep(true, false, false, false),
+            None,
+            "全不可见即停泵"
+        );
+        assert_eq!(
+            next_pulse_sleep(true, true, false, false),
+            Some(PulseSleep::Slow),
             "全后台可见直接睡满 500ms"
         );
         assert_eq!(
-            next_pulse_delay(true, true, true),
-            Some(PULSE_TICK),
+            next_pulse_sleep(true, true, true, false),
+            Some(PulseSleep::Normal),
             "有前台活跃窗口维持 100ms"
         );
+        assert_eq!(
+            next_pulse_sleep(true, true, true, true),
+            Some(PulseSleep::Smooth),
+            "前台有顺滑动画走顺滑档"
+        );
+        assert_eq!(
+            next_pulse_sleep(true, true, false, true),
+            Some(PulseSleep::Slow),
+            "顺滑只看前台"
+        );
+        assert_eq!(PulseSleep::Normal.delay(), PULSE_TICK);
+        assert_eq!(PulseSleep::Slow.delay(), PULSE_INACTIVE_TICK);
+        // 排序 = 快慢:要换到更快的一档才换一代任务
+        assert!(PulseSleep::Smooth < PulseSleep::Normal);
+        assert!(PulseSleep::Normal < PulseSleep::Slow);
+    }
+
+    #[test]
+    fn 顺滑档帧率钳在区间里且比普通档快() {
+        assert_eq!(clamp_smooth_fps(0), 10);
+        assert_eq!(clamp_smooth_fps(240), 60, "60fps 以上肉眼无差");
+        assert_eq!(clamp_smooth_fps(45), 45);
+        assert_eq!(
+            smooth_tick_of(DEFAULT_SMOOTH_PULSE_FPS),
+            Duration::from_micros(33_333)
+        );
+        assert_eq!(smooth_tick_of(240), Duration::from_micros(16_666));
+        assert!(smooth_tick_of(DEFAULT_SMOOTH_PULSE_FPS) < PULSE_TICK);
+        // 下限与普通档同速:不会比普通档还慢
+        assert!(smooth_tick_of(1) <= PULSE_TICK);
+    }
+
+    #[test]
+    fn 到拍判定带宽限_顺滑档三拍凑一个普通拍() {
+        let t0 = Instant::now();
+        assert!(pulse_due(None, t0, PULSE_TICK), "没刷过算到拍");
+        assert!(!pulse_due(
+            Some(t0),
+            t0 + Duration::from_millis(33),
+            PULSE_TICK
+        ));
+        assert!(!pulse_due(
+            Some(t0),
+            t0 + Duration::from_millis(66),
+            PULSE_TICK
+        ));
+        assert!(
+            pulse_due(Some(t0), t0 + Duration::from_millis(99), PULSE_TICK),
+            "33ms × 3 = 99ms 也算一个普通拍"
+        );
+        assert!(
+            pulse_due(Some(t0), t0 + Duration::from_millis(95), PULSE_TICK),
+            "定时器早醒几毫秒不错过"
+        );
+        assert!(pulse_due(
+            Some(t0),
+            t0 + Duration::from_millis(500),
+            PULSE_INACTIVE_TICK
+        ));
     }
 
     #[test]
