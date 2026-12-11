@@ -15,7 +15,8 @@ use std::sync::Arc;
 use gpui::Context;
 use mt_app_core::agent_session::{
     AgentRunStatus, AgentThreadState, AgentTurn, MessageAttachment, TimelineItem,
-    assistant_reply_prose, rail_message_preview,
+    assistant_reply_prose, local_image_count, rail_message_preview,
+    without_sent_image_prompt_markers,
 };
 
 use super::rail::RailItem;
@@ -78,11 +79,13 @@ fn live_rail_items(state: &AgentThreadState) -> Vec<RailItem> {
                 ..
             } = item
             {
+                // 大纲与气泡同一口径：不带这次发送写进去的 `[Image #k]`
+                let words = without_sent_image_prompt_markers(text, local_image_count(attachments));
                 out.push(RailItem {
                     message_id: format!("{}-{id}", turn.seq),
                     row_ix: None,
                     turn_seq: turn.seq,
-                    text: rail_message_preview(text),
+                    text: rail_message_preview(&words),
                     has_images: attachments
                         .iter()
                         .any(|a| matches!(a, MessageAttachment::LocalImage { .. })),

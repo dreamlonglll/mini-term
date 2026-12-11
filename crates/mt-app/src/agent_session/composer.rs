@@ -11,6 +11,7 @@
 //! - 权限下拉（288px、左对齐、↑↓ / 首字母 / Enter，描述放 tooltip）。
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, Axis, ClickEvent, Context, Focusable as _, InteractiveElement, IntoElement,
@@ -30,7 +31,8 @@ use mt_app_core::agent_session::{
     ModelPickerRow, ModelPillLabel, PermissionMode, PrimaryButton, SendAllBlock, SteerPreview,
     ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint, composer_send_state,
     decode_pill_token_id, effort_short_label, effort_slider_key_target, fit_composer_toolbar,
-    is_pasted_image_path, model_pill_label, steer_chord_preview, steer_preview_interrupts,
+    image_row, is_pasted_image_path, model_pill_label, steer_chord_preview,
+    steer_preview_interrupts,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -46,6 +48,7 @@ use super::icons::{
     ICON_PAPERCLIP, ICON_PENCIL, ICON_PENCIL_RULER, ICON_PLAY, ICON_PLUS, ICON_REPLY,
     ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS, ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
+use super::image_chips::image_chip_face;
 use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup, ComposerNavKey};
 
@@ -377,11 +380,14 @@ pub(super) fn render_composer(
         .visible_prompt_suggestion(state, cx)
         .map(|_| super::prompt_suggestion::render_prompt_suggestion_badge(tokens, typo, cx));
 
-    // Textarea 挂载原子 InlineToken 渲染与点击回调
+    // Textarea 挂载原子 InlineToken 渲染与点击回调；图片 chip 的编号跟此刻的缩略图行走
     let view_weak_click = cx.entity().downgrade();
+    let image_row: Rc<[String]> = image_row(&view.attachments).into();
     let textarea_el = Textarea::new(&view.composer_input)
         .appearance(false)
-        .token(move |ctx: &InlineTokenContext, _window, _cx| render_inline_pill(ctx, tokens, typo))
+        .token(move |ctx: &InlineTokenContext, _window, _cx| {
+            render_inline_pill(ctx, tokens, typo, &image_row)
+        })
         .on_token_click(move |ev, window, cx| {
             let _ = view_weak_click.update(cx, |this, cx| {
                 this.on_inline_token_clicked(ev, window, cx);
@@ -1040,14 +1046,18 @@ fn render_model_pill(
 
 /// 行内原子 pill（orca `promptPill` Badge）：全圆角、边框、secondary 底、左右 6px、xs medium、muted 色、
 /// 12px 图标；选中 ring-1。文件只写文件名（彩色文件类型图标、悬停完整路径）；技能写名字 + Package 图标；
-/// 长粘贴写「Pasted text」，落盘文件丢了写「Paste not saved」（FileX、虚线、70% 透明）。
+/// 长粘贴写「Pasted text」，落盘文件丢了写「Paste not saved」（FileX、虚线、70% 透明）；图片 chip 写
+/// 「Image #N」（N 是它的图在缩略图行 `image_row` 里的位置），图不在行里了写「Image removed」（ImageOff，
+/// 不点击、不悬停提示，orca `NativeChatImageReferencePill`）。
 fn render_inline_pill(
     ctx: &InlineTokenContext,
     tokens: ChatTokens,
     typo: ChatTypography,
+    image_row: &[String],
 ) -> AnyElement {
     let selected = ctx.is_selected();
     let decoded = decode_pill_token_id(ctx.token().id().as_ref());
+    let clickable = !matches!(decoded, Some(InlinePillKind::Image { .. }));
     let mut unavailable = false;
     let mut tip: Option<SharedString> = None;
     let (icon_el, text): (AnyElement, SharedString) = match &decoded {
@@ -1090,10 +1100,13 @@ fn render_inline_pill(
                 )
             }
         }
-        Some(InlinePillKind::Image { .. }) => (
-            icon(ICON_IMAGE, 12.0, tokens.text_muted).into_any_element(),
-            ctx.token().label().clone(),
-        ),
+        Some(InlinePillKind::Image { path, .. }) => {
+            let (shape, text) = image_chip_face(path, image_row);
+            (
+                icon(shape, 12.0, tokens.text_muted).into_any_element(),
+                text,
+            )
+        }
         None => (
             icon(ICON_FILE, 12.0, tokens.text_muted).into_any_element(),
             ctx.token().label().clone(),
@@ -1120,7 +1133,7 @@ fn render_inline_pill(
         .text_size(typo.xs_size())
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(tokens.text_muted)
-        .cursor_pointer()
+        .when(clickable, |el| el.cursor_pointer())
         .when_some(tip, |el, tip| el.tip(tip))
         .child(div().flex_none().child(icon_el))
         .child(div().min_w_0().truncate().child(text))
@@ -1202,9 +1215,9 @@ fn render_attachments_bar(
                                     name = label.as_str()
                                 ))
                             })
-                            .on_remove(move |_, _window, cx| {
+                            .on_remove(move |_, window, cx| {
                                 let _ = weak_rm.update(cx, |this, cx| {
-                                    this.remove_attachment(aidx, cx);
+                                    this.remove_attachment(aidx, window, cx);
                                 });
                             });
 
@@ -1276,8 +1289,8 @@ fn render_attachments_bar(
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(tokens.hover_bg))
                                     .child(icon(ICON_CLOSE, 10.5, tokens.text_muted))
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.remove_attachment(aidx, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_attachment(aidx, window, cx);
                                     })),
                             )
                             .into_any_element()

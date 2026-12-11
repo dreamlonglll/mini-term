@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2728;
+pub const ZH_ENTRY_COUNT: usize = 2730;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2728;
+pub const EN_ENTRY_COUNT: usize = 2730;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -156,6 +156,8 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("hostModelNotFound", "找不到模型「{name}」"),
     ("hostModelUnsupported", "这个 agent 不支持切换模型"),
     ("imageActionFailed", "图片操作失败：{error}"),
+    ("imageChipLabel", "图片 #{number}"),
+    ("imageChipRemoved", "图片已移除"),
     ("imageCopiedPng", "已复制为 PNG"),
     ("imageFallbackName", "图片"),
     ("imageLoading", "正在加载图片…"),
@@ -719,6 +721,8 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("hostModelNotFound", "No model matches \"{name}\""),
     ("hostModelUnsupported", "This agent can't switch models"),
     ("imageActionFailed", "Couldn't finish that: {error}"),
+    ("imageChipLabel", "Image #{number}"),
+    ("imageChipRemoved", "Image removed"),
     ("imageCopiedPng", "Copied as PNG"),
     ("imageFallbackName", "Image"),
     ("imageLoading", "Loading image…"),
