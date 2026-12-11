@@ -11,6 +11,7 @@
 //! - 权限下拉（288px、左对齐、↑↓ / 首字母 / Enter，描述放 tooltip）。
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, Axis, ClickEvent, Context, Focusable as _, InteractiveElement, IntoElement,
@@ -30,7 +31,8 @@ use mt_app_core::agent_session::{
     ModelPickerRow, ModelPillLabel, PermissionMode, PrimaryButton, SendAllBlock, SteerPreview,
     ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint, composer_send_state,
     decode_pill_token_id, effort_short_label, effort_slider_key_target, fit_composer_toolbar,
-    is_pasted_image_path, model_pill_label, steer_chord_preview, steer_preview_interrupts,
+    image_row, is_pasted_image_path, model_pill_label, steer_chord_preview,
+    steer_preview_interrupts,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -46,6 +48,7 @@ use super::icons::{
     ICON_PAPERCLIP, ICON_PENCIL, ICON_PENCIL_RULER, ICON_PLAY, ICON_PLUS, ICON_REPLY,
     ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS, ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
+use super::image_chips::image_chip_face;
 use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup, ComposerNavKey};
 
@@ -377,11 +380,14 @@ pub(super) fn render_composer(
         .visible_prompt_suggestion(state, cx)
         .map(|_| super::prompt_suggestion::render_prompt_suggestion_badge(tokens, typo, cx));
 
-    // Textarea 挂载原子 InlineToken 渲染与点击回调
+    // Textarea 挂载原子 InlineToken 渲染与点击回调；图片 chip 的编号跟此刻的缩略图行走
     let view_weak_click = cx.entity().downgrade();
+    let image_row: Rc<[String]> = image_row(&view.attachments).into();
     let textarea_el = Textarea::new(&view.composer_input)
         .appearance(false)
-        .token(move |ctx: &InlineTokenContext, _window, _cx| render_inline_pill(ctx, tokens, typo))
+        .token(move |ctx: &InlineTokenContext, _window, _cx| {
+            render_inline_pill(ctx, tokens, typo, &image_row)
+        })
         .on_token_click(move |ev, window, cx| {
             let _ = view_weak_click.update(cx, |this, cx| {
                 this.on_inline_token_clicked(ev, window, cx);
@@ -1040,14 +1046,18 @@ fn render_model_pill(
 
 /// 行内原子 pill（orca `promptPill` Badge）：全圆角、边框、secondary 底、左右 6px、xs medium、muted 色、
 /// 12px 图标；选中 ring-1。文件只写文件名（彩色文件类型图标、悬停完整路径）；技能写名字 + Package 图标；
-/// 长粘贴写「Pasted text」，落盘文件丢了写「Paste not saved」（FileX、虚线、70% 透明）。
+/// 长粘贴写「Pasted text」，落盘文件丢了写「Paste not saved」（FileX、虚线、70% 透明）；图片 chip 写
+/// 「Image #N」（N 是它的图在缩略图行 `image_row` 里的位置），图不在行里了写「Image removed」（ImageOff，
+/// 不点击、不悬停提示，orca `NativeChatImageReferencePill`）。
 fn render_inline_pill(
     ctx: &InlineTokenContext,
     tokens: ChatTokens,
     typo: ChatTypography,
+    image_row: &[String],
 ) -> AnyElement {
     let selected = ctx.is_selected();
     let decoded = decode_pill_token_id(ctx.token().id().as_ref());
+    let clickable = !matches!(decoded, Some(InlinePillKind::Image { .. }));
     let mut unavailable = false;
     let mut tip: Option<SharedString> = None;
     let (icon_el, text): (AnyElement, SharedString) = match &decoded {
@@ -1090,10 +1100,13 @@ fn render_inline_pill(
                 )
             }
         }
-        Some(InlinePillKind::Image { .. }) => (
-            icon(ICON_IMAGE, 12.0, tokens.text_muted).into_any_element(),
-            ctx.token().label().clone(),
-        ),
+        Some(InlinePillKind::Image { path, .. }) => {
+            let (shape, text) = image_chip_face(path, image_row);
+            (
+                icon(shape, 12.0, tokens.text_muted).into_any_element(),
+                text,
+            )
+        }
         None => (
             icon(ICON_FILE, 12.0, tokens.text_muted).into_any_element(),
             ctx.token().label().clone(),
@@ -1120,7 +1133,7 @@ fn render_inline_pill(
         .text_size(typo.xs_size())
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(tokens.text_muted)
-        .cursor_pointer()
+        .when(clickable, |el| el.cursor_pointer())
         .when_some(tip, |el, tip| el.tip(tip))
         .child(div().flex_none().child(icon_el))
         .child(div().min_w_0().truncate().child(text))
@@ -1202,9 +1215,9 @@ fn render_attachments_bar(
                                     name = label.as_str()
                                 ))
                             })
-                            .on_remove(move |_, _window, cx| {
+                            .on_remove(move |_, window, cx| {
                                 let _ = weak_rm.update(cx, |this, cx| {
-                                    this.remove_attachment(aidx, cx);
+                                    this.remove_attachment(aidx, window, cx);
                                 });
                             });
 
@@ -1276,8 +1289,8 @@ fn render_attachments_bar(
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(tokens.hover_bg))
                                     .child(icon(ICON_CLOSE, 10.5, tokens.text_muted))
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.remove_attachment(aidx, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_attachment(aidx, window, cx);
                                     })),
                             )
                             .into_any_element()
@@ -1318,21 +1331,10 @@ impl QueuedDrag {
     }
 }
 
-/// 排队卡显示几行（orca `QueuedMessages` 的行数上限）：默认 6；输入框上方有交互卡时 3；
-/// 面板矮于 660px 时 1。
-fn queue_visible_rows(card_shown: bool, pane_height_px: f32) -> usize {
-    if pane_height_px > 0.0 && pane_height_px < 660.0 {
-        1
-    } else if card_shown {
-        3
-    } else {
-        6
-    }
-}
-
 /// 排队卡（orca `NativeChatQueuedMessages`）：卡头 32px（展开写 Queued / Paused，折叠写 N queued），
 /// 暂停时 Clear all + Resume，≥2 条时 Send all；每行 ListEnd 图标（悬停换拖拽把手）+ 单行正文 +
-/// 悬停才出的编辑 / 删除 + 常驻「立即发送」三态钮；编辑在卡片那一行里原地进行。
+/// 悬停才出的编辑 / 删除 + 常驻「立即发送」三态钮；编辑在卡片那一行里原地进行。行数上限与
+/// dock 放不下时自动折起见 `queue_room`（R2#21）。
 fn render_queued_card(
     view: &AgentSessionView,
     state: &AgentThreadState,
@@ -1346,17 +1348,11 @@ fn render_queued_card(
     let count = state.queued_prompts.len();
     let paused = state.queue_paused;
     let editing_id = view.editing_queued.as_ref().map(|(qid, _)| *qid);
-    // dock 放不下时先折起排队列表（orca dock-fit 首档）；正在原地编辑的那条不折
-    let collapsed = (view.queued_collapsed || view.queue_folded_by_fit) && editing_id.is_none();
+    // 用户折起，或 dock 放不下时被折起（手动展开过 / 正在编辑 / 焦点在列表里的不折）
+    let room = view.queue_room.frame;
+    let collapsed = !room.list_shown;
     let gutter_x = composer_gutter_x(view.panel_width_px);
-    let card_shown = !state.pending_interactions.is_empty();
-    let max_rows = queue_visible_rows(card_shown, view.dock_pane_height());
-    let shown_rows = if view.queue_show_all || editing_id.is_some() {
-        count
-    } else {
-        count.min(max_rows)
-    };
-    let hidden_rows = count - shown_rows;
+    let shown_rows = room.rows.shown.min(count);
     let send_all_block = (count >= 2 && !paused).then(|| state.send_all_block());
     let session: SharedString = state.id.0.clone().into();
 
@@ -1380,6 +1376,7 @@ fn render_queued_card(
         .child(
             div()
                 .id("agent-queue-toggle")
+                .debug_selector(|| "agent-queue-toggle".into())
                 .h(px(24.0))
                 .min_w_0()
                 .px(px(4.0))
@@ -1525,9 +1522,12 @@ fn render_queued_card(
             }
         })
         .collect::<Vec<_>>();
-    let more_toggle = (hidden_rows > 0 || (view.queue_show_all && count > max_rows)).then(|| {
+    // 「+N more / Show less」：只在封顶（有提问卡 / 面板矮）且有超出时出，编辑时不出
+    let show_all = view.queue_room.room.show_all();
+    let more_toggle = room.rows.offers_more.then(|| {
         div()
             .id("agent-queue-more")
+            .debug_selector(|| "agent-queue-more".into())
             .mx(px(4.0))
             .mb(px(4.0))
             .h(px(22.0))
@@ -1539,13 +1539,17 @@ fn render_queued_card(
             .text_color(tokens.text_muted)
             .cursor_pointer()
             .hover(move |s| s.bg(tokens.hover_bg))
-            .child(if hidden_rows > 0 {
-                SharedString::from(tr!("agentSession", "queueMoreRows", count = hidden_rows))
-            } else {
+            .child(if show_all {
                 SharedString::from(t("agentSession", "queueShowLess"))
+            } else {
+                SharedString::from(tr!(
+                    "agentSession",
+                    "queueMoreRows",
+                    count = room.rows.hidden
+                ))
             })
             .on_click(cx.listener(|this, _, _window, cx| {
-                this.queue_show_all = !this.queue_show_all;
+                this.queue_room.room.toggle_show_all();
                 cx.notify();
             }))
     });
@@ -1563,19 +1567,31 @@ fn render_queued_card(
         .child(header)
         .children(send_all_reason);
     if !collapsed {
-        card = card
-            .child(
-                div()
-                    .id("agent-queue-list")
-                    .max_h(px(if editing_id.is_some() { 288.0 } else { 160.0 }))
-                    .overflow_y_scroll()
-                    .px(px(4.0))
-                    .pb(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            )
-            .children(more_toggle);
+        // 列表与「+N more」包在一个焦点句柄里：点进来焦点就在列表里，dock 不再把它折起
+        card = card.child(
+            div()
+                .track_focus(&view.queue_room.list_focus)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("agent-queue-list")
+                        .debug_selector(|| "agent-queue-list".into())
+                        .track_scroll(&view.queue_room.list_scroll)
+                        .max_h(px(
+                            mt_app_core::agent_session::queue_room::queue_list_max_px(
+                                editing_id.is_some(),
+                            ),
+                        ))
+                        .overflow_y_scroll()
+                        .px(px(4.0))
+                        .pb(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .children(more_toggle),
+        );
     }
     if let Some(w) = typo.max_width_px {
         card = card.max_w(px(w));
@@ -1949,15 +1965,6 @@ fn render_completion_popup(
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let has_skills = view
-        .snapshot(cx)
-        .is_some_and(|st| !st.available_skills.is_empty());
-    let empty_text = match popup.kind {
-        CompletionKind::File => t("agentSession", "noMatchingFile"),
-        CompletionKind::Command if has_skills => t("agentSession", "noMatchingCommandOrSkill"),
-        CompletionKind::Command => t("agentSession", "noMatchingCommand"),
-        CompletionKind::Skill => t("agentSession", "noMatchingSkill"),
-    };
     let mono = crate::pane_preview::preview_style(view.store.read(cx)).font_family;
     let show_headers = super::completion_shows_group_headers(popup);
 
@@ -1972,7 +1979,8 @@ fn render_completion_popup(
     };
 
     let mut rows: Vec<AnyElement> = Vec::new();
-    if popup.items.is_empty() {
+    // `/` 与 `$` 菜单的加载状态与空文案排在条目之后（`skills_menu`，R1#24）
+    if popup.items.is_empty() && popup.kind == CompletionKind::File {
         if popup.loading {
             rows.push(status_row(
                 t("agentSession", "loadingFiles").into(),
@@ -1984,7 +1992,10 @@ fn render_completion_popup(
                 tokens.error,
             ));
         } else {
-            rows.push(status_row(empty_text.into(), tokens.text_muted));
+            rows.push(status_row(
+                t("agentSession", "noMatchingFile").into(),
+                tokens.text_muted,
+            ));
         }
     }
     let mut last_group: Option<CompletionGroup> = None;
@@ -1998,18 +2009,9 @@ fn render_completion_popup(
                 CompletionGroup::Commands => t("agentSession", "completionGroupCommands"),
                 _ => t("agentSession", "completionGroupSkills"),
             };
-            // 2xs、semibold、大写、字距 0.05em、`px-2 pt-1.5 pb-1`
-            rows.push(
-                div()
-                    .px(px(8.0))
-                    .pt(px(6.0))
-                    .pb(px(4.0))
-                    .text_size(typo.xxs_size())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(tokens.text_subtle)
-                    .child(label.to_uppercase())
-                    .into_any_element(),
-            );
+            rows.push(super::skills_menu::completion_group_heading(
+                label, tokens, typo,
+            ));
         }
         let selected = idx == popup.selected;
         let row = div()
@@ -2137,6 +2139,13 @@ fn render_completion_popup(
         };
         rows.push(row.into_any_element());
     }
+    rows.extend(super::skills_menu::render_skill_menu_rows(
+        popup,
+        show_headers,
+        tokens,
+        typo,
+        cx,
+    ));
 
     let mut column = div().w_full();
     if let Some(w) = typo.max_width_px {

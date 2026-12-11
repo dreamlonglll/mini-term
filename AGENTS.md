@@ -263,6 +263,8 @@ GPUI 侧踩过的坑（视图层都有守门测试或注释，改之前先看）
 - **Input / Textarea 的动作先吃键**：↑ ↓ Tab Enter Esc 等绑成组件动作，处理完不冒泡，冒泡阶段的 `on_key_down` 收不到——输入卡、rail 列表、查找条一律在**捕获阶段**截（`capture_action` / 捕获阶段 key_down）。同理 gpui 先分发键位动作再分发 key_down：和全局键位同键的会话内快捷键（如 `Ctrl+F` 查找）要在聊天根节点 `on_action` 接，否则被 Workspace 的终端动作吞掉。
 - **`window.use_asset` 等只能在排版 / 绘制阶段调**（它取 `current_view()`，事件回调里没有在画的视图会 panic）：图片 / Mermaid / 数学公式都在元素的排版绘制路径里取，事件回调只记状态再 `cx.notify()`。另：视图自己的监听器跑在它的 `update` 里，回头 `view.read` 会双重借用 panic（面板右键菜单为此改成按会话 ID 构造）。
 - 新依赖 `latex-rust ~2.1.1`（仅 mt-app，`default-features = false, features = ["std"]`）：LaTeX → SVG 再交 gpui `SvgRenderer`，内嵌 STIX Two Math 字体约 819 KB；钉 2.1.x 是因为 3.x 要 rustc 1.99。
+- **永续动画不许 `with_animation(..).repeat()`**（连同内部就是它的 gpui-component `ShimmerText` / `Spinner`）：它每帧 `request_animation_frame` = `cx.notify(AgentSessionView)`，一颗转圈就让整个会话视图按屏幕刷新率重建、AI 跑多久满帧多久。转圈 / 呼吸 / 扫光用 `agent_session/pulse.rs`（相位取 `mt_ui::motion::pulse_phase` 低频泵），守门单测 `永续动画不走逐帧重绘` 扫全 `src/`。
+- **行投影里的 Markdown 清洗走 `agent_session/md_memo.rs`**：投影流式时每 33ms 整段重跑，`sanitize_session_markdown` 是一次完整 GFM 解析，直接调会让旧回合每次重新解析（100 条回复 ≈ 18~28ms / 次）。定稿文本用 `session_markdown(text, true)` / `PathLinks::linkify`，流式中的那条传 `false`。
 
 ### 会话记录扫描范围（设置 →「会话记录」）
 

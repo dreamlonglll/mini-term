@@ -82,6 +82,12 @@ mod b5_e2e_fix_tests;
 mod b6b_tests;
 #[cfg(test)]
 mod b7_tests;
+#[cfg(test)]
+mod b9_image_chip_tests;
+#[cfg(test)]
+mod b9_queue_tests;
+#[cfg(test)]
+mod b9_skills_tests;
 mod chained_scroll;
 mod chat_images;
 mod code_block;
@@ -94,19 +100,24 @@ mod find;
 mod goal;
 mod history_window;
 mod icons;
+mod image_chips;
 mod interaction;
 mod link_menu;
 mod markdown_keys;
 mod math;
+mod md_memo;
 mod message_rows;
 mod new_dialog;
 #[cfg(test)]
 mod prerelease_fix_tests;
 mod prompt_suggestion;
+mod pulse;
+mod queue_room;
 mod rail;
 mod roster;
 mod scroller;
 mod side_chat;
+mod skills_menu;
 mod subagent_sheet;
 mod theme;
 mod timeline;
@@ -275,6 +286,8 @@ pub(super) struct CompletionPopup {
     pub selected: usize,
     pub loading: bool,
     pub error: Option<String>,
+    /// `/` 与 `$` 菜单里技能目录的状态行与空文案（R1#24，见 `skills_menu`）。
+    pub skill_menu: mt_app_core::agent_session::SkillMenuLayout,
 }
 
 /// 单个 GUI Agent Session 页签视图实体。
@@ -301,6 +314,8 @@ pub struct AgentSessionView {
     pub(super) completion: Option<CompletionPopup>,
     /// 补全列表的滚动句柄：键盘移动高亮时把那一行滚进视野（R1#31）。
     pub(super) completion_scroll: ScrollHandle,
+    /// 补全菜单里技能状态行的显隐计时（R1#24，见 `skills_menu`）。
+    skill_menu_state: skills_menu::SkillMenuState,
     /// 输入卡上方的提示条（粘贴失败 / 隐藏字符 / 宿主命令错误等，R1#34）。
     pub(super) composer_notices: ComposerNotices,
     dismissed_trigger_key: Option<String>,
@@ -321,9 +336,8 @@ pub struct AgentSessionView {
     reply_quote: Option<ReplyQuote>,
     /// ⚙ 按钮上一帧的窗口坐标（下拉菜单按它右对齐，orca `align="end"`）。
     settings_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub(super) queued_collapsed: bool,
-    /// dock 分级收缩折起了排队列表（不改用户自己的折叠态，回到放得下时自动展开）。
-    pub(super) queue_folded_by_fit: bool,
+    /// 排队卡的折叠 / 行数上限 / dock 放不下时自动折起（R2#21，见 `queue_room`）。
+    queue_room: queue_room::QueueRoomView,
     /// dock 分级收缩状态机与本帧测量（见 [`Self::observe_dock_fit`]）。
     dock_fit: DockFitState,
     dock_probe: Rc<Cell<DockProbe>>,
@@ -336,8 +350,6 @@ pub struct AgentSessionView {
     pub(super) queue_edit_input: Entity<TextareaState>,
     /// 原地编辑保存不了的原因（右对齐一行，如「Commands can't be saved in a queued message.」）。
     pub(super) queue_edit_error: Option<&'static str>,
-    /// 排队卡「+N more」展开了全部行。
-    pub(super) queue_show_all: bool,
     pub(super) model_popover_open: bool,
     pub(super) model_search_input: Entity<InputState>,
     /// Effort 分档滑块自己的焦点：点一下滑块即聚焦，之后方向键 / Home / End / PageUp / PageDown
@@ -649,6 +661,7 @@ impl AgentSessionView {
             interaction_card,
             completion: None,
             completion_scroll: ScrollHandle::new(),
+            skill_menu_state: Default::default(),
             composer_notices: ComposerNotices::default(),
             dismissed_trigger_key: None,
             completion_last_mouse_pos: None,
@@ -666,15 +679,13 @@ impl AgentSessionView {
             copy_reset_task: None,
             reply_quote: initial_reply_quote,
             settings_btn_bounds: Rc::new(Cell::new(Bounds::default())),
-            queued_collapsed: false,
-            queue_folded_by_fit: false,
+            queue_room: queue_room::QueueRoomView::new(cx),
             dock_fit: DockFitState::default(),
             dock_probe: Rc::new(Cell::new(DockProbe::default())),
             card_was_shown: false,
             editing_queued: None,
             queue_edit_input,
             queue_edit_error: None,
-            queue_show_all: false,
             model_popover_open: false,
             model_search_input,
             effort_slider_focus: cx.focus_handle().tab_stop(true),
@@ -939,6 +950,8 @@ impl AgentSessionView {
         }
         if self.completion.is_some() {
             self.refresh_completion(window, cx);
+            // 时间线没变时上面不重画；技能目录 / 加载状态变了菜单得跟上（R1#24）
+            cx.notify();
         }
     }
 
@@ -1626,15 +1639,8 @@ impl AgentSessionView {
         let Some(submission) = mgr.discard_unsent_turn(&self.id, turn_seq) else {
             return;
         };
-        self.attachments = submission.attachments;
         self.reply_quote = submission.reply_to;
-        self.suppress_history_exit = true;
-        self.composer_input.update(cx, |inp, cx| {
-            let end = submission.text.len();
-            inp.set_value(submission.text, window, cx);
-            inp.set_selected_range(end..end, cx);
-        });
-        self.suppress_history_exit = false;
+        self.restore_message_to_composer(&submission.text, submission.attachments, window, cx);
         self.schedule_draft_save(cx);
         self.refresh_rows_now(cx);
         self.focus_composer(window, cx);
@@ -1816,16 +1822,14 @@ impl AgentSessionView {
                         // 回到此处清空了排队区（含编辑租约）：输入框换成回填内容，编辑态一并结束
                         this.editing_queued = None;
                         this.queue_edit_error = None;
-                        this.attachments = res.restored_attachments;
                         this.reply_quote = res.restored_reply_to;
                         this.new_divider = None;
-                        this.suppress_history_exit = true;
-                        this.composer_input.update(cx, |inp, cx| {
-                            let end = res.restored_text.len();
-                            inp.set_value(res.restored_text, window, cx);
-                            inp.set_selected_range(end..end, cx);
-                        });
-                        this.suppress_history_exit = false;
+                        this.restore_message_to_composer(
+                            &res.restored_text,
+                            res.restored_attachments,
+                            window,
+                            cx,
+                        );
                         this.schedule_draft_save(cx);
                         this.refresh_rows_now(cx);
                         this.focus_composer(window, cx);
@@ -2567,7 +2571,8 @@ impl AgentSessionView {
     }
 
     pub(super) fn toggle_queued_collapsed(&mut self, cx: &mut Context<Self>) {
-        self.queued_collapsed = !self.queued_collapsed;
+        let fit_folded = self.queue_room.frame.fit_folded;
+        self.queue_room.room.toggle(fit_folded);
         cx.notify();
     }
 
@@ -2676,7 +2681,8 @@ impl AgentSessionView {
     }
 
     /// 编辑没能写回（那条已发走 / 删除 / 被改过）：编辑内容接在主输入框草稿后面，这条原有的
-    /// 附件并进附件区，回复引用在草稿没有引用时带上——什么都不丢。
+    /// 附件并进附件区（编辑内容里的 `[Image #k]` 还原成指向它们的 chip），回复引用在草稿没有
+    /// 引用时带上——什么都不丢。
     fn return_queue_edit_to_composer(
         &mut self,
         edit_text: &str,
@@ -2685,12 +2691,15 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         let current = self.collect_current_draft(cx);
-        let (text, tokens) = append_draft_text(&current.text, &current.tokens, edit_text, &[]);
         for att in &original.attachments {
             if !self.attachments.contains(att) {
                 self.attachments.push(att.clone());
             }
         }
+        let (edit_text, edit_tokens) =
+            self.returned_text_with_chips(edit_text, &original.attachments);
+        let (text, tokens) =
+            append_draft_text(&current.text, &current.tokens, &edit_text, &edit_tokens);
         if self.reply_quote.is_none() {
             self.reply_quote = original.reply_to.clone();
         }
@@ -2810,14 +2819,6 @@ impl AgentSessionView {
         self.return_focus_after_queue_op(window, cx);
     }
 
-    pub(super) fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.attachments.len() {
-            self.attachments.remove(index);
-            self.schedule_draft_save(cx);
-            cx.notify();
-        }
-    }
-
     /// 点开一张本地图片（输入框附件 / 消息缩略图 / 图片胶囊）：同一组里的其它图片进画廊。
     pub(super) fn open_image_preview(
         &mut self,
@@ -2880,19 +2881,13 @@ impl AgentSessionView {
                     path: normalized.to_string_lossy().into_owned(),
                     name,
                 };
-                if index < this.attachments.len() {
-                    this.attachments[index] = att;
-                } else {
-                    this.attachments.push(att);
-                }
-                this.schedule_draft_save(cx);
+                this.replace_image_attachment(index, att, window, cx);
                 this.focus_composer(window, cx);
-                cx.notify();
             });
         }));
     }
 
-    /// 点击输入框内原子 `InlineToken` 徽标：文件打开编辑页、长粘贴弹出全文预览、图片弹出大图预览。
+    /// 点击输入框内原子 `InlineToken` 徽标：文件打开编辑页、长粘贴弹出全文预览。
     pub(super) fn on_inline_token_clicked(
         &mut self,
         ev: &InlineTokenClickEvent,
@@ -2924,10 +2919,8 @@ impl AgentSessionView {
                 self.pasted_preview = Some((path, line_count, content));
                 cx.notify();
             }
-            InlinePillKind::Image { path, name } => {
-                self.open_image_preview(vec![(PathBuf::from(path), name)], 0, window, cx);
-            }
-            InlinePillKind::Skill { .. } => {}
+            // 图片 chip 没有点击动作（点一下只选中它，orca `NativeChatImageReferencePill`）
+            InlinePillKind::Image { .. } | InlinePillKind::Skill { .. } => {}
         }
     }
 
@@ -2990,9 +2983,7 @@ impl AgentSessionView {
                     .and_then(|s| s.to_str())
                     .unwrap_or("image.png")
                     .to_string();
-                self.push_image_attachment(kept, name);
-                self.schedule_draft_save(cx);
-                cx.notify();
+                self.attach_images_with_chips(vec![(kept, name)], window, cx);
                 return true;
             }
             // 位图读不出来、但还有文字：照常贴文字（往下走），不报图片错误
@@ -3133,8 +3124,9 @@ impl AgentSessionView {
         });
     }
 
-    /// 拖入 / 粘贴 / 选取的文件：图片进缩略图行，其他文件（含目录）作为行内文件 pill 插到光标处
-    /// （orca `insertFileReferences`，R2#15 / R1#19）。先按数量 / 可读性 / 大小筛（R2#27），问题报在提示条里。
+    /// 拖入 / 粘贴 / 选取的文件：图片进缩略图行并在光标处插「Image #N」chip（R1#18），其他文件
+    /// （含目录）作为行内文件 pill 插到光标处（orca `insertFileReferences`，R2#15 / R1#19）。先按数量 /
+    /// 可读性 / 大小筛（R2#27），问题报在提示条里。
     pub(crate) fn attach_external_paths(
         &mut self,
         paths: &[PathBuf],
@@ -3185,6 +3177,8 @@ impl AgentSessionView {
             self.push_composer_notice(ComposerNoticeKind::Attachment, problems.join(" "), cx);
         }
 
+        let mut images: Vec<(PathBuf, String)> = Vec::new();
+        let mut files: Vec<usize> = Vec::new();
         for idx in plan.accepted {
             let p = &paths[idx];
             let candidate = &candidates[idx];
@@ -3199,9 +3193,17 @@ impl AgentSessionView {
                 } else {
                     candidate.name.clone()
                 };
-                self.push_image_attachment(normalized, name);
-                continue;
+                images.push((normalized, name));
+            } else {
+                files.push(idx);
             }
+        }
+        // 先附图片（缩略图 + 光标处的「Image #N」chip），再插文件引用（orca 的
+        // `appendImageAttachments` 在 `insertFileReferences` 之前）
+        self.attach_images_with_chips(images, window, cx);
+        for idx in files {
+            let p = &paths[idx];
+            let candidate = &candidates[idx];
             // 工作区里的用相对路径，外面的用绝对路径；目录带结尾 `/`
             let mut rel_path = p
                 .strip_prefix(&cwd)
@@ -3474,9 +3476,12 @@ impl AgentSessionView {
             return;
         }
 
-        // 以下只在焦点停在时间线 / 根节点上（没有任何输入框持有按键）时生效
+        // 以下只在焦点停在时间线 / 根节点 / 排队列表上（没有任何输入框持有按键）时生效
         let transcript_focused = self.timeline_focus.is_focused(window);
-        if !(transcript_focused || self.focus_handle.is_focused(window)) {
+        if !(transcript_focused
+            || self.focus_handle.is_focused(window)
+            || self.queue_list_focused(window))
+        {
             return;
         }
         let other_modifier = ks.modifiers.control
@@ -3775,6 +3780,7 @@ impl AgentSessionView {
             .completion
             .as_ref()
             .is_none_or(|p| p.trigger_key != trigger_key || p.selected != selected);
+        let prev_trigger_key = self.completion.take().map(|p| p.trigger_key);
         self.completion = Some(CompletionPopup {
             kind,
             trigger_start_byte: trigger.range_start,
@@ -3785,7 +3791,10 @@ impl AgentSessionView {
             selected,
             loading,
             error,
+            skill_menu: Default::default(),
         });
+        // R1#24：新打开的 `/` `$` 菜单重扫技能目录，排出状态行与空文案
+        self.sync_skill_menu(prev_trigger_key.as_deref(), cx);
         if changed_selection {
             self.scroll_completion_to_selected();
         }
@@ -5385,8 +5394,7 @@ impl AgentSessionView {
                 })
             })
             .hash(&mut h);
-        self.queued_collapsed.hash(&mut h);
-        self.queue_show_all.hash(&mut h);
+        self.queue_room.hash_fit_signature(&mut h);
         self.editing_queued.as_ref().map(|(id, _)| *id).hash(&mut h);
         self.queue_edit_input
             .read(cx)
@@ -5636,11 +5644,10 @@ impl Render for AgentSessionView {
 
         // ── dock 分级收缩（本帧按上一帧量出的档位排版）──
         let fit_level = self.dock_fit.level();
-        self.queue_folded_by_fit = fit_level.folds_queue() && self.editing_queued.is_none();
+        // 排队卡：行数上限、折不折（用户手动展开 / 正在编辑 / 焦点在列表里时不折）
+        let queue_can_fold = self.sync_queue_room(&state, fit_level, typo, window, cx);
         let fit_applies = DockFitApplies {
-            queue: !state.queued_prompts.is_empty()
-                && !self.queued_collapsed
-                && self.editing_queued.is_none(),
+            queue: queue_can_fold,
             composer_cap: false,
             card: card_shown && !self.interaction_card.collapsed,
         };
@@ -6312,12 +6319,14 @@ pub(super) fn completion_child_index(popup: &CompletionPopup, item_idx: usize) -
 }
 
 /// 只有 `/` 菜单里命令与技能同时在场才画分组标题（orca：`$` 与普通会话的 `@` 不画）。
+/// 技能的状态行（加载中 / 失败，R1#24）也算技能在场：它画在 Skills 标题下。
 pub(super) fn completion_shows_group_headers(popup: &CompletionPopup) -> bool {
     popup.kind == CompletionKind::Command
-        && popup
-            .items
-            .iter()
-            .any(|it| it.group == Some(CompletionGroup::Skills))
+        && (popup.skill_menu.status_row.is_some()
+            || popup
+                .items
+                .iter()
+                .any(|it| it.group == Some(CompletionGroup::Skills)))
         && popup
             .items
             .iter()
@@ -6679,7 +6688,8 @@ mod tests {
         });
         visual_cx.run_until_parked();
 
-        // 1. 剪贴板写入 ExternalPaths 图片文件并派发 Paste action → 挂为 LocalImage，输入框仍空
+        // 1. 剪贴板写入 ExternalPaths 图片文件并派发 Paste action → 挂为 LocalImage，输入框里只多
+        //    一个「Image #1」chip（R1#18），不插路径文字
         visual_cx.update(|window, cx| {
             cx.write_to_clipboard(ClipboardItem {
                 entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
@@ -6701,9 +6711,9 @@ mod tests {
             &atts[0],
             MessageAttachment::LocalImage { name, .. } if name == "clip-check.png"
         ));
-        assert!(
-            text_after_img.is_empty(),
-            "拦截图片粘贴后不应向输入框插入文字"
+        assert_eq!(
+            text_after_img, "[Image #1] ",
+            "拦截图片粘贴后只插 chip，不向输入框插入路径文字"
         );
 
         // 2. 剪贴板写入普通文本并派发 Paste action → 放行给 Textarea 正常粘贴
@@ -6720,7 +6730,10 @@ mod tests {
             )
         });
         assert_eq!(atts_after_text.len(), 1, "普通文本不应误加附件");
-        assert_eq!(text_after_text, "hello world", "普通文本粘贴应放行进输入框");
+        assert_eq!(
+            text_after_text, "[Image #1] hello world",
+            "普通文本粘贴应放行进输入框"
+        );
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }
@@ -9303,7 +9316,11 @@ mod tests {
                 v.composer_input.read(cx).value().to_string(),
             )
         });
-        assert_eq!(text, "看这张图", "混合剪贴板里的文字也要贴进输入框");
+        // 文字之后是图片的「Image #1」chip（R1#18），与文字隔一个空格
+        assert_eq!(
+            text, "看这张图 [Image #1] ",
+            "混合剪贴板里的文字也要贴进输入框"
+        );
         assert_eq!(atts.len(), 1, "混合剪贴板里的位图也要附上");
         let MessageAttachment::LocalImage { path: kept, .. } = &atts[0] else {
             panic!("应附为本地图片");
@@ -9337,7 +9354,7 @@ mod tests {
             )
         });
         assert_eq!(atts.len(), 1, "一次粘贴只附一张图");
-        assert_eq!(text, "看这张图", "一次粘贴只插一遍文字");
+        assert_eq!(text, "看这张图 [Image #1] ", "一次粘贴只插一遍文字");
 
         // 2. 图片文件已不在：挡住发送，草稿原样留着
         let gone = agent_paste_dir().join("mt-paste-gone-for-test.png");
@@ -9351,7 +9368,10 @@ mod tests {
                 }];
                 v.submit_composer(false, window, cx);
                 assert_eq!(v.attachments.len(), 1, "被挡下时附件不清");
-                assert_eq!(v.composer_input.read(cx).value().as_ref(), "看这张图");
+                assert_eq!(
+                    v.composer_input.read(cx).value().as_ref(),
+                    "看这张图 [Image #1] "
+                );
             });
             // 缺图卡（粘贴图：只给移除）照常绘制
             let _ = window.draw(cx);

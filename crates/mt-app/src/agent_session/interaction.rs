@@ -23,9 +23,7 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
     div, prelude::FluentBuilder as _, px, relative,
 };
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::spinner::Spinner;
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_app_core::agent_session::{
     AgentDriverKind, ApprovalDecision, ApprovalDetail, ApprovalOption, ApprovalOptionLook,
@@ -48,6 +46,7 @@ use super::icons::{
     ICON_CLOSE, ICON_MESSAGE_MORE, ICON_MESSAGE_QUESTION, ICON_PENCIL, ICON_SHIELD_CHECK,
     ICON_SHIELD_MINUS, ICON_SHIELD_QUESTION, ICON_SHIELD_X, ICON_SQUARE_TERMINAL, icon,
 };
+use super::pulse::{breathe, pulse_curve};
 use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, AgentViewEvent, DockCardPart};
 
@@ -1498,9 +1497,7 @@ fn option_button(
             el.cursor_pointer()
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         })
-        .when(sending, |el| {
-            el.child(Spinner::new().with_size(px(14.0)).color(fg))
-        })
+        .when(sending, |el| el.child(ui::spinner(px(14.0), fg)))
         .child(label)
         .when(enter_hint, |el| {
             el.child(
@@ -2442,105 +2439,101 @@ fn render_question_card(
     };
     let confirm_disabled = is_submitting || confirm_blocked;
     let text_13 = px(typo.ui_px * 13.0 / 14.0);
-    let footer =
-        div()
-            .debug_selector(|| "agent-card-footer".into())
-            .flex_none()
-            .w_full()
-            .child(view.dock_card_probe(DockCardPart::Pinned))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(14.0))
-            .pt(px(12.0))
-            .pb(px(14.0))
-            .when(step > 0, |el| {
-                el.child(
-                    div()
-                        .id("question-back")
-                        .flex_none()
-                        .h(px(32.0))
-                        .px(px(12.0))
-                        .rounded(px(8.0))
-                        .flex()
-                        .items_center()
-                        .text_size(text_13)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_muted)
-                        .when(is_submitting, |el| el.opacity(0.5))
-                        .when(!is_submitting, |el| {
-                            el.cursor_pointer()
-                                .hover(move |s| s.bg(tokens.chip_bg).text_color(tokens.text_strong))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_question_step(step - 1, window, cx);
-                                }))
-                        })
-                        .child(t("agentSession", "promptQuestionBack")),
-                )
-            })
-            .child(div().flex_1())
-            .child(
+    let footer = div()
+        .debug_selector(|| "agent-card-footer".into())
+        .flex_none()
+        .w_full()
+        .child(view.dock_card_probe(DockCardPart::Pinned))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .pt(px(12.0))
+        .pb(px(14.0))
+        .when(step > 0, |el| {
+            el.child(
                 div()
-                    .id("question-confirm")
+                    .id("question-back")
                     .flex_none()
                     .h(px(32.0))
-                    .min_w(px(92.0))
-                    .px(px(14.0))
+                    .px(px(12.0))
                     .rounded(px(8.0))
-                    .border_1()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .whitespace_nowrap()
                     .text_size(text_13)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(confirm_answered, |el| {
-                        el.border_color(tokens.accent)
-                            .bg(tokens.accent)
-                            .text_color(tokens.primary_fg)
-                            .when(!confirm_disabled, |el| {
-                                el.hover(move |s| s.bg(tokens.primary_hover))
-                            })
-                    })
-                    .when(!confirm_answered, |el| {
-                        el.border_color(tokens.question_option_border)
-                            .text_color(tokens.text_strong)
-                            .when(!confirm_disabled, |el| {
-                                el.hover(move |s| s.bg(tokens.chip_bg))
-                            })
-                    })
-                    .when(is_submitting, |el| {
-                        el.child(
-                            div()
-                                .mr(px(6.0))
-                                .child(Spinner::new().with_size(px(14.0)).color(
-                                    if confirm_answered {
-                                        tokens.primary_fg
-                                    } else {
-                                        tokens.text_strong
-                                    },
-                                )),
-                        )
-                    })
-                    .child(confirm_text)
-                    .when(enter_hint, |el| {
-                        el.child(
-                            div()
-                                .ml(px(6.0))
-                                .text_size(px(typo.xxs_px))
-                                .font_weight(FontWeight::MEDIUM)
-                                .opacity(0.7)
-                                .child("↵"),
-                        )
-                    })
-                    .when(confirm_disabled, |el| el.opacity(0.5))
-                    .when(!confirm_disabled, |el| {
+                    .text_color(tokens.text_muted)
+                    .when(is_submitting, |el| el.opacity(0.5))
+                    .when(!is_submitting, |el| {
                         el.cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_question(false, window, cx);
+                            .hover(move |s| s.bg(tokens.chip_bg).text_color(tokens.text_strong))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_question_step(step - 1, window, cx);
                             }))
-                    }),
-            );
+                    })
+                    .child(t("agentSession", "promptQuestionBack")),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("question-confirm")
+                .flex_none()
+                .h(px(32.0))
+                .min_w(px(92.0))
+                .px(px(14.0))
+                .rounded(px(8.0))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .text_size(text_13)
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(confirm_answered, |el| {
+                    el.border_color(tokens.accent)
+                        .bg(tokens.accent)
+                        .text_color(tokens.primary_fg)
+                        .when(!confirm_disabled, |el| {
+                            el.hover(move |s| s.bg(tokens.primary_hover))
+                        })
+                })
+                .when(!confirm_answered, |el| {
+                    el.border_color(tokens.question_option_border)
+                        .text_color(tokens.text_strong)
+                        .when(!confirm_disabled, |el| {
+                            el.hover(move |s| s.bg(tokens.chip_bg))
+                        })
+                })
+                .when(is_submitting, |el| {
+                    el.child(div().mr(px(6.0)).child(ui::spinner(
+                        px(14.0),
+                        if confirm_answered {
+                            tokens.primary_fg
+                        } else {
+                            tokens.text_strong
+                        },
+                    )))
+                })
+                .child(confirm_text)
+                .when(enter_hint, |el| {
+                    el.child(
+                        div()
+                            .ml(px(6.0))
+                            .text_size(px(typo.xxs_px))
+                            .font_weight(FontWeight::MEDIUM)
+                            .opacity(0.7)
+                            .child("↵"),
+                    )
+                })
+                .when(confirm_disabled, |el| el.opacity(0.5))
+                .when(!confirm_disabled, |el| {
+                    el.cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_question(false, window, cx);
+                        }))
+                }),
+        );
 
     // dock 收缩时正文保底：有选项留住第一个选项瓦片（orca `data-native-chat-dock-floor-first-item`），
     // 只有手填框时留两行
@@ -3049,16 +3042,7 @@ fn ask_row(
     let group = SharedString::from(format!("{key}-group"));
     let label_el = div().flex_none().child(label);
     let label_el: AnyElement = if pending {
-        label_el
-            .with_animation(
-                SharedString::from(format!("{key}-pulse")),
-                Animation::new(Duration::from_millis(2000)).repeat(),
-                |el, delta| {
-                    let wave = (delta * std::f32::consts::TAU).cos();
-                    el.opacity(0.75 + 0.25 * wave)
-                },
-            )
-            .into_any_element()
+        breathe(label_el, Duration::from_millis(2000), pulse_curve).into_any_element()
     } else {
         label_el.into_any_element()
     };

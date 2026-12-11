@@ -286,12 +286,9 @@ impl AgentSessionView {
         .filter(|&ms| ms > 0)
         .map(|ms| format_tool_duration(ms as u64));
         let glyph: AnyElement = match entry.kind {
-            RosterKind::Subagent => subagent_icon_with_badge(
-                &format!("roster-{}", entry.id),
-                live,
-                entry.state == RosterState::Failed,
-                tokens,
-            ),
+            RosterKind::Subagent => {
+                subagent_icon_with_badge(live, entry.state == RosterState::Failed, tokens)
+            }
             RosterKind::Command => icon(ICON_TERMINAL, 14.0, faint).into_any_element(),
             RosterKind::Monitor => icon(ICON_EYE, 14.0, faint).into_any_element(),
             RosterKind::Workflow | RosterKind::Other => {

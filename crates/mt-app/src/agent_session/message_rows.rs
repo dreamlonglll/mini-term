@@ -20,12 +20,11 @@ use std::time::Duration;
 
 use chrono::TimeZone as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Entity, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rems,
+    AnyElement, App, ClipboardItem, Entity, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, StyledImage as _, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, relative, rems,
 };
-use gpui_component::shimmer::ShimmerText;
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, CompactionSizes, MessageAttachment,
     MessageTimeLabel, NoticeAction, NoticeKind, NoticeLevel, ReplyQuote, TurnStatus,
@@ -45,6 +44,7 @@ use super::icons::{
     ICON_GIT_FORK, ICON_IMAGE, ICON_INFO, ICON_LOADER, ICON_MINIMIZE, ICON_PENCIL, ICON_PLAY,
     ICON_REPLY, ICON_REWIND, ICON_ROTATE_CCW, ICON_SCROLL_TOP, ICON_TRIANGLE_ALERT, icon,
 };
+use super::pulse::{shimmer_label, spin_icon};
 use super::theme::{ChatTokens, ChatTypography};
 use super::timeline::{
     AssistantActions, MessageMenuTarget, RowEnv, RowSegment, centered, disclosure_chevron,
@@ -649,13 +649,12 @@ fn render_fork_action(
             .items_center()
             .justify_center()
             .tip(tip)
-            .child(
-                icon(ICON_LOADER, CONTROL_ICON_PX, tokens.text_subtle).with_animation(
-                    "agent-fork-spin",
-                    Animation::new(Duration::from_millis(900)).repeat(),
-                    |el, delta| el.rotation(delta),
-                ),
-            )
+            .child(spin_icon(
+                ICON_LOADER,
+                CONTROL_ICON_PX,
+                tokens.text_subtle,
+                Duration::from_millis(900),
+            ))
             .into_any_element();
     }
     let btn = control_btn(id, ICON_GIT_FORK, tip, tokens.text_subtle, tokens);
@@ -1493,15 +1492,9 @@ pub(super) fn render_turn_status_bar(
 
 // ─────────────────────────────── 活动行 ───────────────────────────────
 
-/// 16px 转圈（orca `LoadingSpinner`）。
-fn spinner(anim_key: &str, size: f32, color: Hsla) -> AnyElement {
-    icon(ICON_LOADER, size, color)
-        .with_animation(
-            SharedString::from(format!("spin-{anim_key}")),
-            Animation::new(Duration::from_millis(1000)).repeat(),
-            |el, delta| el.rotation(delta),
-        )
-        .into_any_element()
+/// 16px 转圈（orca `LoadingSpinner`，1s 一圈）。
+fn spinner(size: f32, color: Hsla) -> AnyElement {
+    spin_icon(ICON_LOADER, size, color, Duration::from_millis(1000)).into_any_element()
 }
 
 /// 运行中回合底部的活动行（orca `NativeChatTurnActivityLine`）：16px 转圈 + 正文色文案；
@@ -1548,7 +1541,7 @@ pub(super) fn render_activity_line(
                 .gap(px(6.0))
                 .text_size(typo.ui_size())
                 .line_height(relative(1.6))
-                .child(spinner(key, 16.0, tokens.text_subtle))
+                .child(spinner(16.0, tokens.text_subtle))
                 .child(text),
         ),
     )
@@ -1628,8 +1621,7 @@ pub(super) fn render_compaction_row(
             .unwrap_or_default()
     );
     let label_el: AnyElement = if state == CompactionState::Running {
-        ShimmerText::new(text)
-            .id(SharedString::from(format!("compaction-shimmer-{key}")))
+        shimmer_label(text)
             .text_size(typo.xs_size())
             .text_color(fg)
             .into_any_element()
@@ -2070,10 +2062,7 @@ pub(super) fn render_reasoning_entry(
     let has_text = !text.trim().is_empty();
     let group = SharedString::from(format!("reasoning-{entry_id}"));
     let title: AnyElement = if !finished {
-        ShimmerText::new(t("agentSession", "reasoningLive"))
-            .id(SharedString::from(format!(
-                "think-shimmer-{entry_id}-{row_ix}"
-            )))
+        shimmer_label(t("agentSession", "reasoningLive"))
             .text_size(typo.ui_size())
             .text_color(faint)
             .into_any_element()

@@ -32,15 +32,14 @@ use mt_app_core::agent_session::{
     TOOL_OUTPUT_PREVIEW_CHARS, TimelineItem, ToolCategory, ToolLineInput, ToolLineLabel,
     ToolStatus, TurnDiffAggregate, TurnDiffRef, TurnStatus, WebSearchResult, aggregate_turn_diffs,
     classify_chat_image_src, clipboard_line_endings, collect_subagent_summaries,
-    completed_plan_steps, diff_plan_steps, escape_single_tildes, extract_candidate_file_paths,
-    fork_context_floor, format_run_duration_secs, format_tool_duration, format_turn_elapsed,
-    is_ask_tool_name, linkify_verified_file_paths, new_rows_insert_index, parse_compaction_sizes,
-    retry_status_parts, run_category, run_shared_category, split_standalone_images,
-    split_streaming_images, split_turn_work_and_answer, subagent_group_header, tool_line_label,
-    tool_run_headline, turn_offers_fork,
+    completed_plan_steps, diff_plan_steps, extract_candidate_file_paths, fork_context_floor,
+    format_run_duration_secs, format_tool_duration, format_turn_elapsed, is_ask_tool_name,
+    local_image_count, new_rows_insert_index, parse_compaction_sizes, retry_status_parts,
+    run_category, run_shared_category, split_standalone_images, split_streaming_images,
+    split_turn_work_and_answer, subagent_group_header, tool_line_label, tool_run_headline,
+    turn_offers_fork, without_sent_image_prompt_markers,
 };
 
-use crate::file_viewer::sanitize_session_markdown;
 use crate::i18n::{t, tr};
 use crate::menu::{self, MenuEntry, MenuItem};
 use crate::ui;
@@ -54,12 +53,14 @@ use super::icons::{
     ICON_TASK_SKIPPED, icon, run_category_icon, tool_category_icon,
 };
 use super::interaction::{render_awaiting_input_row, render_interaction_record};
+use super::md_memo::{PathLinks, session_markdown};
 use super::message_rows::{
     CompactionState, MessageStyles, compaction_sizes_text, render_activity_line,
     render_assistant_message, render_compaction_row, render_divider_row, render_forked_from_row,
     render_info_event_notice, render_notice_row, render_reasoning_entry, render_turn_status_bar,
     render_user_bubble,
 };
+use super::pulse::{breathe, pulse_curve, spin_icon};
 use super::theme::{ChatTokens, ChatTypography};
 use super::tool_words::{
     plan_delta_text, run_call_counts_text, run_headline_text, subagent_group_headline,
@@ -467,6 +468,8 @@ pub(super) fn project_rows_with_options(
         }
     });
     let fork_through = state.forked_from.as_ref().map(|o| o.through_seq);
+    // 正文清洗与路径链接按原文记住结果（见 `md_memo`）：旧回合不必每次重新解析
+    let links = PathLinks::new(opts.verified_file_paths);
     if let (Some(row), Some(through)) = (forked_from_row.as_ref(), fork_through)
         && state.turns.first().is_none_or(|t| t.seq > through)
     {
@@ -622,7 +625,7 @@ pub(super) fn project_rows_with_options(
                     seg_items,
                     emitted_agent_in_turn,
                 ) {
-                    link_finished_reasoning(&mut row, opts.verified_file_paths);
+                    link_finished_reasoning(&mut row, &links);
                     rows.push(row);
                     emitted_agent_in_turn = true;
                     // 只有停在末尾的进行中摘要才顶替底部活动行；后面已经在出正文时活动行照常
@@ -685,10 +688,10 @@ pub(super) fn project_rows_with_options(
                     ..
                 } if !markdown.trim().is_empty() => {
                     // 整段一行：跨段的引用式链接定义、松散列表不再被拆块切断（R3#47 / #14）
-                    let sanitized = sanitize_session_markdown(&escape_single_tildes(markdown));
+                    let sanitized = session_markdown(markdown, *finished);
                     // 文件路径链接只在定稿后加：流式期间改写前文会让淡入退化成整段直出
                     let content = if *finished {
-                        linkify_verified_file_paths(&sanitized, opts.verified_file_paths)
+                        links.linkify(&sanitized).unwrap_or(sanitized)
                     } else {
                         sanitized
                     };
@@ -703,14 +706,12 @@ pub(super) fn project_rows_with_options(
                     } else {
                         split_streaming_images(markdown)
                     }
-                    .map(|segs| {
-                        row_segments(segs, &state.cwd, opts.verified_file_paths, *finished)
-                    });
+                    .map(|segs| row_segments(segs, &state.cwd, &links, *finished));
                     rows.push(TimelineRow::AssistantMessage {
                         key: format!("md-{}-{id}", turn.seq),
                         message_id: format!("{}-{id}", turn.seq),
                         turn_seq: turn.seq,
-                        content: SharedString::from(content),
+                        content,
                         raw_markdown: markdown.clone(),
                         finished: *finished,
                         actions,
@@ -988,24 +989,24 @@ pub(super) fn project_subagent_rows(
     })
 }
 
-/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化），定稿后再加路径链接（`linkify`，
-/// 流式期间改写前文会让淡入退化成整段直出），图片按来源分类。
+/// 切开的正文 → 渲染段：文字照旧清洗（图片退 alt、HTML 惰化），定稿后再加路径链接（流式期间
+/// 改写前文会让淡入退化成整段直出），图片按来源分类。定稿的段清洗 / 链接结果走备忘（`md_memo`）。
 fn row_segments(
     segments: Vec<MessageSegment>,
     cwd: &Path,
-    verified: &HashMap<String, String>,
-    linkify: bool,
+    links: &PathLinks<'_>,
+    finished: bool,
 ) -> Vec<RowSegment> {
     segments
         .into_iter()
         .map(|seg| match seg {
             MessageSegment::Text(text) => {
-                let sanitized = sanitize_session_markdown(&escape_single_tildes(&text));
-                RowSegment::Markdown(SharedString::from(if linkify {
-                    linkify_verified_file_paths(&sanitized, verified)
+                let sanitized = session_markdown(&text, finished);
+                RowSegment::Markdown(if finished {
+                    links.linkify(&sanitized).unwrap_or(sanitized)
                 } else {
                     sanitized
-                }))
+                })
             }
             MessageSegment::Mermaid { code, fence } => RowSegment::Mermaid {
                 code: std::sync::Arc::from(code),
@@ -1026,10 +1027,7 @@ fn row_segments(
 }
 
 /// 定稿的推理正文里已核实存在的文件路径改写成链接（存进 `linked`，查找仍按原文）。
-fn link_finished_reasoning(row: &mut TimelineRow, verified: &HashMap<String, String>) {
-    if verified.is_empty() {
-        return;
-    }
+fn link_finished_reasoning(row: &mut TimelineRow, links: &PathLinks<'_>) {
     let TimelineRow::WorkLog { entries, .. } = row else {
         return;
     };
@@ -1040,11 +1038,10 @@ fn link_finished_reasoning(row: &mut TimelineRow, verified: &HashMap<String, Str
             finished: true,
             ..
         } = entry
+            && let Some(out) = links.linkify(text)
+            && out.as_ref() != text.as_str()
         {
-            let out = linkify_verified_file_paths(text, verified);
-            if out != *text {
-                *linked = Some(out);
-            }
+            *linked = Some(out.to_string());
         }
     }
 }
@@ -1204,7 +1201,8 @@ fn active_turn_activity(
     TurnActivity::plain(t("agentSession", "statusWorking"), false)
 }
 
-/// 用户气泡行（投影时把 Markdown 清洗好，渲染时不再解析）。
+/// 用户气泡行（投影时把 Markdown 清洗好，渲染时不再解析）。这次发送写进去的 `[Image #k]` 不画
+/// （图片已经在文字上方），复制 / 回复 / 大纲也不带（orca `withoutSentImagePromptMarkers`）。
 fn user_bubble_row(
     turn: &mt_app_core::agent_session::AgentTurn,
     id: &str,
@@ -1214,6 +1212,7 @@ fn user_bubble_row(
     can_rewind: bool,
     send_failed: Option<String>,
 ) -> TimelineRow {
+    let text = without_sent_image_prompt_markers(text, local_image_count(attachments));
     TimelineRow::UserBubble {
         key: format!("user-{}-{id}", turn.seq),
         id: id.to_string(),
@@ -1221,7 +1220,7 @@ fn user_bubble_row(
         turn_seq: turn.seq,
         can_rewind,
         text: text.to_string(),
-        content: SharedString::from(sanitize_session_markdown(&escape_single_tildes(text))),
+        content: session_markdown(&text, true),
         attachments: attachments.to_vec(),
         reply_to: reply_to.cloned(),
         timestamp_ms: turn.started_at_ms,
@@ -2234,17 +2233,9 @@ pub(super) fn disclosure_chevron(
         .into_any_element()
 }
 
-/// orca `animate-pulse`：2s 一个周期，透明度在 1 与 0.5 之间起伏。
-fn pulse<E: IntoElement + gpui::Styled + 'static>(el: E, anim_key: String) -> AnyElement {
-    el.with_animation(
-        SharedString::from(anim_key),
-        Animation::new(Duration::from_millis(2000)).repeat(),
-        |el, delta| {
-            let wave = (delta * std::f32::consts::TAU).cos();
-            el.opacity(0.75 + 0.25 * wave)
-        },
-    )
-    .into_any_element()
+/// orca `animate-pulse`：2s 一个周期，透明度在 1 与 0.5 之间起伏（低频泵驱动，见 `super::pulse`）。
+fn pulse<E: IntoElement + gpui::Styled + 'static>(el: E) -> AnyElement {
+    breathe(el, Duration::from_millis(2000), pulse_curve).into_any_element()
 }
 
 fn task_status_icon(status: PlanStepStatus) -> &'static [mt_ui::icons::Shape] {
@@ -2544,7 +2535,6 @@ fn render_work_log(
                 .flex_none()
                 .max_w(relative(0.72))
                 .text_color(tokens.text_body),
-            format!("run-pulse-{key}"),
         )
     } else {
         sentence
@@ -2727,7 +2717,6 @@ fn render_subagent_summary_row(
                     .text_size(typo.body_size())
                     .text_color(faint)
                     .child(subagent_icon_with_badge(
-                        &format!("grp-{key}"),
                         header.is_working(),
                         header.failed > 0 && !header.is_working(),
                         tokens,
@@ -2791,7 +2780,6 @@ fn render_subagent_summary_row(
 
 /// Bot 14px + 右下角徽标：运行中转圈、失败红 ✕。
 pub(super) fn subagent_icon_with_badge(
-    anim_key: &str,
     working: bool,
     failed: bool,
     tokens: ChatTokens,
@@ -2811,10 +2799,11 @@ pub(super) fn subagent_icon_with_badge(
                     .size(px(8.0))
                     .rounded_full()
                     .bg(tokens.card_bg)
-                    .child(icon(ICON_LOADER, 8.0, faint).with_animation(
-                        SharedString::from(format!("sub-spin-{anim_key}")),
-                        Animation::new(Duration::from_millis(1000)).repeat(),
-                        |el, delta| el.rotation(delta),
+                    .child(spin_icon(
+                        ICON_LOADER,
+                        8.0,
+                        faint,
+                        Duration::from_millis(1000),
                     )),
             )
         })
@@ -2892,7 +2881,7 @@ fn render_subagent_event_row(
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .text_size(typo.body_size())
-                .child(subagent_icon_with_badge(&sub.id, working, failed, tokens))
+                .child(subagent_icon_with_badge(working, failed, tokens))
                 .child(
                     div()
                         .id(SharedString::from(format!("sub-row-name-{}-{ix}", sub.id)))
@@ -4479,5 +4468,78 @@ mod tests {
             dark.canvas_bg.a <= 0.10,
             "画布不能叠乘实心砖块遮住终端区底层"
         );
+    }
+
+    /// 流式时投影每 33ms 跑一遍：旧回合定稿的正文不能每次重新清洗（一次完整 GFM 解析），
+    /// 只有正在长的那条每次现算（它也不进备忘）。
+    #[test]
+    fn 重复投影不重新清洗定稿正文() {
+        use super::super::md_memo;
+        let mut st = AgentThreadState::new(
+            AgentSessionId("memo".into()),
+            "p1".into(),
+            AgentDriverKind::ClaudeStream,
+            PathBuf::from(r"D:\Git\mini-term"),
+            None,
+            1000,
+        );
+        let user = |id: &str, text: &str| TimelineItem::UserMessage {
+            id: id.into(),
+            text: text.into(),
+            attachments: vec![],
+            reply_to: None,
+        };
+        let reply = |id: &str, text: &str, finished: bool| TimelineItem::AssistantText {
+            id: id.into(),
+            markdown: text.into(),
+            finished,
+            parent_tool_use_id: None,
+        };
+        st.turns.push(AgentTurn {
+            id: "t1".into(),
+            seq: 1,
+            status: TurnStatus::Completed,
+            started_at_ms: 1000,
+            completed_at_ms: Some(2000),
+            items: vec![
+                user("u1", "备忘测试：第一问 <kbd>x</kbd>"),
+                reply("a1", "备忘测试：**第一答** ![图](a.png)", true),
+            ],
+            ..Default::default()
+        });
+        st.turns.push(AgentTurn {
+            id: "t2".into(),
+            seq: 2,
+            status: TurnStatus::InProgress,
+            started_at_ms: 3000,
+            items: vec![
+                user("u2", "备忘测试：第二问"),
+                reply("a2", "备忘测试：还在长的第二答 **", false),
+            ],
+            ..Default::default()
+        });
+
+        let before = md_memo::computed_count();
+        let first = project_rows(&st, &HashSet::new(), 4000);
+        assert_eq!(
+            md_memo::computed_count() - before,
+            3,
+            "首次投影：两条用户消息 + 一条定稿回复各算一次，流式那条不进备忘"
+        );
+
+        let before = md_memo::computed_count();
+        let second = project_rows(&st, &HashSet::new(), 4000);
+        assert_eq!(md_memo::computed_count(), before, "第二次投影全部命中");
+        assert_eq!(first, second, "命中备忘的结果与重算的一样");
+
+        // 第二答定稿：只多算这一条
+        if let TimelineItem::AssistantText { finished, .. } = &mut st.turns[1].items[1] {
+            *finished = true;
+        }
+        st.turns[1].status = TurnStatus::Completed;
+        st.turns[1].completed_at_ms = Some(5000);
+        let before = md_memo::computed_count();
+        let _ = project_rows(&st, &HashSet::new(), 6000);
+        assert_eq!(md_memo::computed_count() - before, 1);
     }
 }

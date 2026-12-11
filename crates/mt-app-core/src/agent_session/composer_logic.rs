@@ -1,13 +1,18 @@
 //! Composer 完整纯逻辑（§5.6 + D7）：
 //! - 发送语义判定（Enter / Shift+Enter / Ctrl+Enter / Ctrl+Shift+Enter × 运行态 × `enter_to_queue` 配置）；
 //! - ↑ / ↓ 历史消息取回（从时间线用户消息推导，连续去重，改动即退出）；
-//! - 行内 pill（`@文件` / `$技能` / `≥32KB 长粘贴` / `图片引用`）的 token id 编解码与提交序列化；
+//! - 行内 pill（`@文件` / `$技能` / `≥32KB 长粘贴` / `图片 chip`）的 token id 编解码与提交序列化
+//!   （图片 chip 的编号 / 删改 / 标记见 [`super::image_refs`]）；
 //! - 文件补全排序（结合最近打开 + 目录项 `/` + 前 20 + 文件名/目录拆分）；
 //! - 上下文窗口推断（协议未回报时的模型级兜底）与紧凑 token 格式化。
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
+use super::image_refs::{
+    image_prompt_marker, image_row, image_row_number, local_image_count,
+    strip_sent_image_prompt_markers,
+};
 use super::model::{AgentTurn, DraftInlineToken, MessageAttachment, TimelineItem};
 
 /// 粘贴文本超过该字节阈值（32 KiB）时转为临时文件 + 「Pasted text」行内 pill（§5.6）。
@@ -70,33 +75,18 @@ pub fn resolve_composer_enter_action(
 
 // ─── 2. ↑ / ↓ 历史取回（从时间线推导，连续去重） ─────────────────────
 
-/// 去掉历史文本里的 `[Image #k]` 图片占位（取回的是文字，图片不跟着回来，orca `sent-prompt-history`）。
-fn strip_image_placeholders(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find("[Image #") {
-        let after = &rest[pos + "[Image #".len()..];
-        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits > 0 && after[digits..].starts_with(']') {
-            out.push_str(&rest[..pos]);
-            rest = &after[digits + 1..];
-        } else {
-            out.push_str(&rest[..pos + 1]);
-            rest = &rest[pos + 1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// 从时间线回合中按「最近 → 最早」提取用户发过的非空消息文本，连续重复压缩为一条（§5.6）；
-/// 去掉 `[Image #k]` 占位。
+/// 去掉这次发送写进去的 `[Image #k]` 标记（取回的是文字，图片不跟着回来，orca
+/// `native-chat-sent-prompt-history.ts` 的 `stripSentImagePromptMarkers`）。
 pub fn extract_user_message_history(turns: &[AgentTurn]) -> Vec<String> {
     let mut history: Vec<String> = Vec::new();
     for turn in turns.iter().rev() {
         for item in turn.items.iter().rev() {
-            if let TimelineItem::UserMessage { text, .. } = item {
-                let cleaned = strip_image_placeholders(text);
+            if let TimelineItem::UserMessage {
+                text, attachments, ..
+            } = item
+            {
+                let cleaned = strip_sent_image_prompt_markers(text, local_image_count(attachments));
                 let trimmed = cleaned.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -266,7 +256,8 @@ pub fn decode_pill_token_id(id: &str) -> Option<InlinePillKind> {
 /// - `file:` token 保留 `@rel_path` 文本并补齐去重后的 `MessageAttachment::FileMention`；
 /// - `skill:` token 规整为 `$name`（兼容 Claude/Codex/Agy 统一派发链路）；
 /// - `paste:` token 将落盘的临时长文本内容展开回正文中（若读盘失败则回落为 `@path` 文件引用）；
-/// - `img:` token 补齐去重后的 `MessageAttachment::LocalImage`。
+/// - `img:` token（图片 chip）换成 `[Image #k]`：k 是它的图在缩略图行（显式附件里的图片，驱动按
+///   同一顺序送图）里的序号；图已经移走的 chip 什么都不写（orca `imageReferencesToPromptMarkers`）。
 pub fn serialize_composer_submission(
     raw_text: &str,
     tokens: &[DraftInlineToken],
@@ -281,13 +272,7 @@ pub fn serialize_composer_submission(
             _ => None,
         })
         .collect();
-    let mut seen_images: HashSet<String> = attachments
-        .iter()
-        .filter_map(|a| match a {
-            MessageAttachment::LocalImage { path, .. } => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
+    let images = image_row(explicit_attachments);
 
     // 按起始字节升序遍历合法 token 区间并重建发送文本
     let mut sorted_tokens: Vec<&DraftInlineToken> = tokens
@@ -343,15 +328,10 @@ pub fn serialize_composer_submission(
                 out.push('@');
                 out.push_str(&path);
             }
-            Some(InlinePillKind::Image { path, name }) => {
-                if seen_images.insert(path.clone()) {
-                    attachments.push(MessageAttachment::LocalImage {
-                        path,
-                        name: name.clone(),
-                    });
+            Some(InlinePillKind::Image { path, .. }) => {
+                if let Some(number) = image_row_number(&images, &path) {
+                    out.push_str(&image_prompt_marker(number));
                 }
-                // 图片已经通过结构化附件通道发送，文本中仅保留简短占位或省略
-                out.push_str(&tok.text);
             }
             None => {
                 out.push_str(&raw_text[tok.start..tok.end]);
@@ -877,18 +857,6 @@ mod tests {
         assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some("third"));
         assert_eq!(cursor.navigate_down(&turns, true).as_deref(), Some(""));
         assert!(!cursor.is_active());
-    }
-
-    #[test]
-    fn history_strips_image_placeholders() {
-        assert_eq!(
-            strip_image_placeholders("看 [Image #1] 和 [Image #12]"),
-            "看  和 "
-        );
-        assert_eq!(
-            strip_image_placeholders("[Image #x] [Image #"),
-            "[Image #x] [Image #"
-        );
     }
 
     #[test]
