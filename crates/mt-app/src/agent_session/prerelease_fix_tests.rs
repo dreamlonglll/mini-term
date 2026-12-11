@@ -200,6 +200,8 @@ fn 旧回复的悬停操作行不盖住紧跟着的系统提示(cx: &mut gpui::T
 /// 语言拼好的旧串，再「选一次当前语言」（配置里还没记语言时照常走完切换流程），看它被重拼。
 #[gpui::test]
 fn 切语言后_gui_会话页签名按新语言重拼(cx: &mut gpui::TestAppContext) {
+    // 建会话会在 tokio 线程上扫技能、扫完经事件泵唤醒前台任务，不放开 TestScheduler 判「不确定」
+    cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
     let mgr = store.read_with(cx, |s, _| s.agent_manager());
