@@ -39,6 +39,8 @@ impl SettingsView {
                 ui::ghost_button("sound-preview", t("settings", "aiNotification.preview"))
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         let path = this.store.read(cx).config().ai_completion_sound_path.clone();
+                        // 与 AI 提醒的响铃同一个 `[alert]` 前缀：试听也是一声，排查时别被它误导
+                        tracing::info!("[alert] 响铃 kind=试听 source=settings");
                         crate::notify::play_sound(path.as_deref());
                     })),
             )
