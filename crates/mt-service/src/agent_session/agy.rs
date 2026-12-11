@@ -962,9 +962,7 @@ impl AgyAcpPool {
         let proc_arc = self.ensure_process(cwd).await?;
         let is_compact_turn = is_acp_compact_command(&submission.text);
         proc_arc.reset_turn_stream(session_id);
-        if is_compact_turn
-            && let Some(st) = proc_arc.stream_states.lock().get_mut(session_id)
-        {
+        if is_compact_turn && let Some(st) = proc_arc.stream_states.lock().get_mut(session_id) {
             st.compacting = true;
         }
         let prompt = encode_acp_prompt_blocks(submission);
@@ -1358,10 +1356,7 @@ pub(crate) fn parse_agy_usage_json(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let desc = grp
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let desc = grp.get("description").and_then(Value::as_str).unwrap_or("");
         let model_hints = parse_agy_model_hints(desc);
         let Some(buckets) = grp.get("buckets").and_then(Value::as_array) else {
             continue;
@@ -1385,10 +1380,7 @@ pub(crate) fn parse_agy_usage_json(
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| format!("bucket-{bidx}"));
-            let window_raw = bucket
-                .get("window")
-                .and_then(Value::as_str)
-                .unwrap_or(&id);
+            let window_raw = bucket.get("window").and_then(Value::as_str).unwrap_or(&id);
             let (label, duration_mins) = agy_window_label_and_mins(window_raw);
             let resets_at_secs = bucket
                 .get("reset_time")
@@ -1809,8 +1801,8 @@ fn parse_acp_permission_request(
         );
     // ACP 的 ToolKind 没有 mcp 分类，`agy acp` 会把 `call_mcp_tool` 也标成 `kind: "execute"`。
     // 只在明确是 shell 工具，或未具名/携带命令参数的 execute 时归为 Command，避免 MCP 误报「运行命令？」。
-    let is_command =
-        is_shell_tool || (kind == "execute" && !is_mcp_tool && (has_command_arg || raw_name.is_none()));
+    let is_command = is_shell_tool
+        || (kind == "execute" && !is_mcp_tool && (has_command_arg || raw_name.is_none()));
 
     let mut display_tool_name = base_name.to_string();
     let mut session_allow_key = None;
@@ -1867,8 +1859,8 @@ fn parse_acp_permission_request(
             server: server.unwrap_or("").to_ascii_lowercase(),
             tool: effective_tool.to_ascii_lowercase(),
         });
-        let has_non_empty_args = mcp_args
-            .is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty()));
+        let has_non_empty_args =
+            mcp_args.is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty()));
         let input_json = if has_non_empty_args {
             mcp_args
                 .and_then(|v| serde_json::to_string_pretty(v).ok())
@@ -2022,11 +2014,7 @@ fn extract_schema_options(container: &Value) -> Vec<(String, String, String)> {
                     let const_val = item
                         .get("const")
                         .and_then(schema_value_to_string)
-                        .or_else(|| {
-                            item.get("title")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                        })?;
+                        .or_else(|| item.get("title").and_then(Value::as_str).map(String::from))?;
                     let label = item
                         .get("title")
                         .and_then(Value::as_str)
@@ -2326,7 +2314,11 @@ fn encode_acp_elicitation_result(
     }
     let mut content = serde_json::Map::new();
     for field in fields {
-        let Some(raw) = answers.get(&field.key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        let Some(raw) = answers
+            .get(&field.key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         match &field.kind {
@@ -2403,7 +2395,8 @@ fn encode_acp_elicitation_result(
                     } else if let Some(Value::Array(arr)) = content.get_mut(&field.key) {
                         arr.push(Value::String(custom));
                     } else {
-                        content.insert(field.key.clone(), Value::Array(vec![Value::String(custom)]));
+                        content
+                            .insert(field.key.clone(), Value::Array(vec![Value::String(custom)]));
                     }
                 }
             }
@@ -3311,7 +3304,11 @@ mod tests {
         let (sid, fields, interaction) =
             parse_acp_elicitation_request("req-qa", &params).expect("parsed elicitation");
         assert_eq!(sid, "sess-qa");
-        assert_eq!(fields.len(), 2, "q*_other 伴随字段应折叠为 allow_other，不单列成题");
+        assert_eq!(
+            fields.len(),
+            2,
+            "q*_other 伴随字段应折叠为 allow_other，不单列成题"
+        );
         let PendingInteraction::UserQuestion {
             request_id,
             tool_use_id,

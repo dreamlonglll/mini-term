@@ -148,9 +148,7 @@ pub fn project_thread_to_mirror_with(
                     ..
                 } => {
                     let mut parts = Vec::new();
-                    if let Some(quote) = reply_to
-                        .as_ref()
-                        .filter(|q| !q.excerpt.trim().is_empty())
+                    if let Some(quote) = reply_to.as_ref().filter(|q| !q.excerpt.trim().is_empty())
                     {
                         parts.push(format!("> {}", truncate_single_line(&quote.excerpt, 120)));
                     }
@@ -195,11 +193,7 @@ pub fn project_thread_to_mirror_with(
                         });
                     }
                 }
-                TimelineItem::Thinking {
-                    text,
-                    finished,
-                    ..
-                } => {
+                TimelineItem::Thinking { text, finished, .. } => {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() || !finished {
                         out.push(MirrorMessage {
@@ -866,24 +860,25 @@ mod tests {
     #[test]
     fn projects_turns_and_pending_approvals_with_stable_seqs() {
         let mut st = sample_thread();
-        st.pending_interactions.push(PendingInteraction::ToolApproval {
-            request_id: "req-1".into(),
-            tool_use_id: Some("tu-1".into()),
-            tool_name: "Bash".into(),
-            title: "Run tests".into(),
-            detail: ApprovalDetail::Command {
-                command: "cargo test".into(),
-                cwd: Some("/repo".into()),
-                reason: Some("Need verification".into()),
-            },
-            suggestions: vec![ApprovalSuggestion {
-                label: "Allow Bash".into(),
-                payload_json: r#"{"mode":"auto"}"#.into(),
-            }],
-            decision_reason: None,
-            blocked_path: None,
-            available_decisions: vec!["accept".into(), "decline".into()],
-        });
+        st.pending_interactions
+            .push(PendingInteraction::ToolApproval {
+                request_id: "req-1".into(),
+                tool_use_id: Some("tu-1".into()),
+                tool_name: "Bash".into(),
+                title: "Run tests".into(),
+                detail: ApprovalDetail::Command {
+                    command: "cargo test".into(),
+                    cwd: Some("/repo".into()),
+                    reason: Some("Need verification".into()),
+                },
+                suggestions: vec![ApprovalSuggestion {
+                    label: "Allow Bash".into(),
+                    payload_json: r#"{"mode":"auto"}"#.into(),
+                }],
+                decision_reason: None,
+                blocked_path: None,
+                available_decisions: vec!["accept".into(), "decline".into()],
+            });
 
         let msgs = project_thread_to_mirror(&st);
         // 子代理内部思考已被跳过，共 5 条主线 + 1 条挂起审批

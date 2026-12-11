@@ -86,7 +86,12 @@ pub(super) fn render_context_ring_button(
                     this.close_context_popover(cx);
                 }),
             )
-            .child(render_ring_canvas(ratio, has_usage, track_color, active_color))
+            .child(render_ring_canvas(
+                ratio,
+                has_usage,
+                track_color,
+                active_color,
+            ))
             .child(probe)
             .into_any_element(),
     )
@@ -105,8 +110,8 @@ fn render_ring_canvas(
             let cx_f = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
             let cy_f = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
             let stroke_w = px(2.0);
-            let r = (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) * 0.5 - 1.0)
-                .max(2.0);
+            let r =
+                (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) * 0.5 - 1.0).max(2.0);
 
             // 底环：360° 完整圆周
             if let Some(track) = build_arc_path(cx_f, cy_f, r, 1.0, stroke_w) {
@@ -286,15 +291,11 @@ fn render_context_summary_body(
         )
         // 计入总量的分类明细（按 tokens 降序，百分比保留 1 位小数）
         .when(!summary.counted_rows.is_empty(), |el| {
-            el.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(summary.counted_rows.iter().map(|row| {
-                        category_row(row, row.format_percentage(), tokens.text_body, tokens, typo)
-                    })),
-            )
+            el.child(div().flex().flex_col().gap(px(6.0)).children(
+                summary.counted_rows.iter().map(|row| {
+                    category_row(row, row.format_percentage(), tokens.text_body, tokens, typo)
+                }),
+            ))
         })
         // 按需加载（deferred）独立分区：展示紧凑 token 数，不计入已用总量
         .when(!summary.deferred_rows.is_empty(), |el| {

@@ -69,8 +69,8 @@ pub fn land_job_for_pane(
         reason: UploadFailReason::PaneNotFound,
         detail: None,
     };
-    let sid =
-        mt_app_core::agent_session::AgentSessionId::from_tracker_id(pane_id).ok_or_else(pane_gone)?;
+    let sid = mt_app_core::agent_session::AgentSessionId::from_tracker_id(pane_id)
+        .ok_or_else(pane_gone)?;
     let (project_id, _) = store.find_agent_pane(&sid).ok_or_else(pane_gone)?;
     let project_root = store
         .project(&project_id)

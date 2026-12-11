@@ -161,7 +161,9 @@ fn file_tree_expanded_height(
         let top = (saved_top as f32).clamp(MIDDLE_TOP_MIN_HEIGHT, max_top);
         return (middle_h - top).max(min_h);
     }
-    (saved_bottom as f32).max(MIDDLE_BOTTOM_MIN_HEIGHT).max(min_h)
+    (saved_bottom as f32)
+        .max(MIDDLE_BOTTOM_MIN_HEIGHT)
+        .max(min_h)
 }
 
 /// 文件块竖向折叠 / 展开这一帧的可视高度（像素）：收起从 `expanded_h` 收到

@@ -791,10 +791,7 @@ pub enum RelayToDesktop {
         suggestion_payload: Option<String>,
     },
     /// 移动端打断/停止正在执行的会话回合(转发自移动端),回执复用 CommandReceipt。
-    InterruptSession {
-        pane_id: String,
-        command_id: String,
-    },
+    InterruptSession { pane_id: String, command_id: String },
     /// 移动端在指定项目发起新的 PC 原生 GUI 会话(转发自移动端),回执复用 StartSessionReceipt。
     StartGuiSession {
         request_id: String,
@@ -936,10 +933,7 @@ pub enum MobileToRelay {
         suggestion_payload: Option<String>,
     },
     /// 停止/打断当前执行中的 AI 回合(回执复用 CommandReceipt)。
-    InterruptSession {
-        pane_id: String,
-        command_id: String,
-    },
+    InterruptSession { pane_id: String, command_id: String },
     /// 在指定项目新建一个 PC 原生 GUI AI 会话(回执复用 StartSessionReceipt)。
     StartGuiSession {
         request_id: String,
@@ -2146,7 +2140,10 @@ mod tests {
         let ujson = serde_json::to_string(&upsert).unwrap();
         assert!(ujson.contains(r#""type":"mirrorUpsert""#), "{ujson}");
         assert!(ujson.contains(r#""approvalKind":"tool""#), "{ujson}");
-        assert_eq!(serde_json::from_str::<DesktopToRelay>(&ujson).unwrap(), upsert);
+        assert_eq!(
+            serde_json::from_str::<DesktopToRelay>(&ujson).unwrap(),
+            upsert
+        );
 
         let reply = MobileToRelay::ReplyApproval {
             pane_id: "agent:abc".into(),
@@ -2158,9 +2155,15 @@ mod tests {
         };
         let rjson = serde_json::to_string(&reply).unwrap();
         assert!(rjson.contains(r#""type":"replyApproval""#), "{rjson}");
-        assert!(rjson.contains(r#""action":"allowWithSuggestion""#), "{rjson}");
+        assert!(
+            rjson.contains(r#""action":"allowWithSuggestion""#),
+            "{rjson}"
+        );
         assert!(!rjson.contains("reason"), "{rjson}");
-        assert_eq!(serde_json::from_str::<MobileToRelay>(&rjson).unwrap(), reply);
+        assert_eq!(
+            serde_json::from_str::<MobileToRelay>(&rjson).unwrap(),
+            reply
+        );
 
         let interrupt = MobileToRelay::InterruptSession {
             pane_id: "agent:abc".into(),

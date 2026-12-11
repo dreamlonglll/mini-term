@@ -218,9 +218,7 @@ impl SubscriptionQuota {
                 && let Some(g) = non_empty.iter().find(|g| {
                     let id = g.id.to_ascii_lowercase();
                     let label = g.label.as_deref().unwrap_or("").to_ascii_lowercase();
-                    id.contains("3p")
-                        || label.contains("claude")
-                        || label.contains("gpt")
+                    id.contains("3p") || label.contains("claude") || label.contains("gpt")
                 })
             {
                 return Some(g);

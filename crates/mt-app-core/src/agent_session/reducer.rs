@@ -4198,9 +4198,15 @@ mod tests {
         assert_eq!(st.usage.context_window_tokens, Some(200_000));
 
         // 5. 同模型 ModelChanged 不清窗口；切换为不同模型则连同窗口一并清空
-        reduce_event(&mut st, DriverEvent::ModelChanged("claude-sonnet-4-5".into()));
+        reduce_event(
+            &mut st,
+            DriverEvent::ModelChanged("claude-sonnet-4-5".into()),
+        );
         assert_eq!(st.usage.context_window_tokens, Some(200_000));
-        reduce_event(&mut st, DriverEvent::ModelChanged("claude-opus-4-6[1m]".into()));
+        reduce_event(
+            &mut st,
+            DriverEvent::ModelChanged("claude-opus-4-6[1m]".into()),
+        );
         assert_eq!(st.usage.context_window_tokens, None);
         assert!(st.usage.context_usage_summary().is_none());
 

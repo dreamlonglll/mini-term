@@ -172,16 +172,10 @@ impl Workspace {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .child(cached_panel(
-                                &self.project_list,
-                                StyleRefinement::default().size_full(),
-                            )),
-                    )
+                    .child(div().flex_1().min_h(px(0.0)).w_full().child(cached_panel(
+                        &self.project_list,
+                        StyleRefinement::default().size_full(),
+                    )))
                     // 与静止态 `v_resizable` 的 1px handle 同色同位，交接帧零闪烁
                     .child(div().flex_none().w_full().h(px(1.0)).bg(divider_color))
                     .child(
@@ -224,16 +218,10 @@ impl Workspace {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .child(cached_panel(
-                                &self.project_list,
-                                StyleRefinement::default().size_full(),
-                            )),
-                    )
+                    .child(div().flex_1().min_h(px(0.0)).w_full().child(cached_panel(
+                        &self.project_list,
+                        StyleRefinement::default().size_full(),
+                    )))
                     .child(div().flex_none().w_full().h(px(1.0)).bg(divider_color))
                     .child(
                         div()
@@ -271,20 +259,16 @@ impl Workspace {
             };
 
         let height_cell = self.middle_column_height.clone();
-        let middle_body = div()
-            .relative()
-            .size_full()
-            .child(middle_inner)
-            .child(
-                gpui::canvas(
-                    move |bounds, _, _| {
-                        height_cell.set(f32::from(bounds.size.height));
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            );
+        let middle_body = div().relative().size_full().child(middle_inner).child(
+            gpui::canvas(
+                move |bounds, _, _| {
+                    height_cell.set(f32::from(bounds.size.height));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        );
 
         // 中栏开合(见 [`MiddleMotion`]):开合途中统一走流内同步推拉轨道,首帧只记下不播
         if let Some(was) = self.middle_seen

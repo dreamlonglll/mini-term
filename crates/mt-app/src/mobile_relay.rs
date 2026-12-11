@@ -200,7 +200,8 @@ impl RelayBridge {
     /// 移动端发起新 PC 原生 GUI 会话：直接以默认「代我审批」挂到项目后台页签并立刻回执。
     fn start_gui_session(&mut self, payload: StartGuiSessionPayload, cx: &mut Context<Self>) {
         let request_id = payload.request_id.clone();
-        let Some(driver) = mt_app_core::agent_session::AgentDriverKind::from_agent_key(&payload.driver)
+        let Some(driver) =
+            mt_app_core::agent_session::AgentDriverKind::from_agent_key(&payload.driver)
         else {
             self.engine.manager().start_session_result(
                 request_id,

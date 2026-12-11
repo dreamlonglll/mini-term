@@ -910,11 +910,13 @@ pub(crate) fn parse_codex_rate_limits_response(
 
     if let Some(by_id) = val.get("rateLimitsByLimitId").and_then(Value::as_object) {
         let mut keys: Vec<&String> = by_id.keys().collect();
-        keys.sort_by(|a, b| match (a.as_str() == "codex", b.as_str() == "codex") {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.cmp(b),
-        });
+        keys.sort_by(
+            |a, b| match (a.as_str() == "codex", b.as_str() == "codex") {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.cmp(b),
+            },
+        );
         for key in keys {
             if let Some(snap) = by_id.get(key) {
                 let (plan, grp) = parse_codex_snapshot(snap, key);
@@ -2660,11 +2662,10 @@ mod sandbox_policy_tests {
             &compactions,
         )
         .unwrap();
-        assert!(
-            !done
-                .iter()
-                .any(|e| matches!(e, DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown { .. })))
-        );
+        assert!(!done.iter().any(|e| matches!(
+            e,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown { .. })
+        )));
         let details = done.iter().find_map(|e| match e {
             DriverEvent::StructuredNotice {
                 kind: NoticeKind::ContextCompacted,

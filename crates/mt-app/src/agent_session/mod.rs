@@ -10673,29 +10673,31 @@ mod tests {
         // 3. 权威报告（含 >100%、counted + deferred 分类）→ 渲染圆环与 288px 浮卡
         mgr.apply_driver_events_batch(
             &id,
-            vec![DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Report {
-                used_tokens: 210_000,
-                window_tokens: 200_000,
-                percentage: Some(105),
-                categories: vec![
-                    ContextUsageCategory {
-                        name: "Messages".into(),
-                        tokens: 180_000,
-                        deferred: false,
-                    },
-                    ContextUsageCategory {
-                        name: "System prompt".into(),
-                        tokens: 30_000,
-                        deferred: false,
-                    },
-                    ContextUsageCategory {
-                        name: "MCP tools".into(),
-                        tokens: 15_000,
-                        deferred: true,
-                    },
-                ],
-                auto_compact_at: Some(165_000),
-            })],
+            vec![DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::Report {
+                    used_tokens: 210_000,
+                    window_tokens: 200_000,
+                    percentage: Some(105),
+                    categories: vec![
+                        ContextUsageCategory {
+                            name: "Messages".into(),
+                            tokens: 180_000,
+                            deferred: false,
+                        },
+                        ContextUsageCategory {
+                            name: "System prompt".into(),
+                            tokens: 30_000,
+                            deferred: false,
+                        },
+                        ContextUsageCategory {
+                            name: "MCP tools".into(),
+                            tokens: 15_000,
+                            deferred: true,
+                        },
+                    ],
+                    auto_compact_at: Some(165_000),
+                },
+            )],
         );
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| v.refresh_rows_now(cx));
@@ -10787,9 +10789,11 @@ mod tests {
         });
         mgr.apply_driver_events_batch(
             &id,
-            vec![DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
-                clear_window: false,
-            })],
+            vec![DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::Unknown {
+                    clear_window: false,
+                },
+            )],
         );
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| v.refresh_rows_now(cx));

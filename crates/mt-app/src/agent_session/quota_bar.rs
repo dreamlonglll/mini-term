@@ -103,7 +103,12 @@ pub(super) fn build_quota_tooltip(
         .unwrap_or_else(|| t("agentSession", "quotaBarTitle"));
     lines.push(heading.to_string());
 
-    let multi_group = quota.groups.iter().filter(|g| !g.windows.is_empty()).count() > 1;
+    let multi_group = quota
+        .groups
+        .iter()
+        .filter(|g| !g.windows.is_empty())
+        .count()
+        > 1;
     // 当前模型命中的分组排在最前，其余分组紧随其后，便于悬停一眼扫全
     let mut ordered_groups: Vec<&QuotaGroup> = Vec::with_capacity(quota.groups.len());
     ordered_groups.push(active_group);
@@ -140,7 +145,12 @@ pub(super) fn render_subscription_quota_bar(
 
     let now = Local::now();
     let show_reset = card_width_px >= SHOW_INLINE_RESET_MIN_WIDTH_PX;
-    let multi_group = quota.groups.iter().filter(|g| !g.windows.is_empty()).count() > 1;
+    let multi_group = quota
+        .groups
+        .iter()
+        .filter(|g| !g.windows.is_empty())
+        .count()
+        > 1;
     let group_tag = (multi_group && card_width_px >= SHOW_GROUP_TAG_MIN_WIDTH_PX)
         .then(|| {
             group
@@ -167,7 +177,10 @@ pub(super) fn render_subscription_quota_bar(
             pct = win.used_percent_rounded()
         );
         let reset_clock = show_reset
-            .then(|| win.resets_at_secs.and_then(|ts| format_quota_reset_clock(ts, now)))
+            .then(|| {
+                win.resets_at_secs
+                    .and_then(|ts| format_quota_reset_clock(ts, now))
+            })
             .flatten();
 
         div()
@@ -238,12 +251,7 @@ pub(super) fn render_subscription_quota_bar(
                 .children(items),
         )
         .when_some(group_tag, |el, label| {
-            el.child(
-                div()
-                    .flex_none()
-                    .text_color(tokens.text_hint)
-                    .child(label),
-            )
+            el.child(div().flex_none().text_color(tokens.text_hint).child(label))
         });
 
     Some(div().w_full().pt(px(6.0)).child(inner).into_any_element())
@@ -399,9 +407,7 @@ mod tests {
                 QuotaGroup {
                     id: "claude-and-gpt-models".into(),
                     label: Some("Claude and GPT models".into()),
-                    model_hints: parse_agy_model_hints(
-                        "Models within this group: Claude Opus 5.5",
-                    ),
+                    model_hints: parse_agy_model_hints("Models within this group: Claude Opus 5.5"),
                     windows: vec![QuotaWindow {
                         id: "3p-5h".into(),
                         label: "5h".into(),

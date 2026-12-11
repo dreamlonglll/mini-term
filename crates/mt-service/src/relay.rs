@@ -1585,7 +1585,11 @@ mod tests {
         let mut ai_ids = HashSet::new();
         let snap = build_snapshot(&projects, &panes, &mut ai_ids);
         assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].panes.len(), 2, "普通空闲 shell 不进快照，两个 GUI 会话都进");
+        assert_eq!(
+            snap[0].panes.len(),
+            2,
+            "普通空闲 shell 不进快照，两个 GUI 会话都进"
+        );
         assert_eq!(snap[0].panes[0].pane_id, "agent-1");
         assert_eq!(snap[0].panes[0].status, "ai-idle");
         assert_eq!(snap[0].panes[0].session_kind.as_deref(), Some("agent"));

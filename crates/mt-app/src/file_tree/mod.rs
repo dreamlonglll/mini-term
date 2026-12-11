@@ -3028,11 +3028,9 @@ impl Render for FileTree {
             Some(name) => tr!("panels", "filesOf", project = name.clone()),
             None => t("panels", "files").to_string(),
         };
-        let header_chevron_turns = self.header_chevron.value_open(
-            "panel",
-            !collapsed,
-            crate::fold_motion::OPEN_TURNS,
-        );
+        let header_chevron_turns =
+            self.header_chevron
+                .value_open("panel", !collapsed, crate::fold_motion::OPEN_TURNS);
         // 标题区单独作为可点控件（带折叠箭头与项目名）：点击折叠 / 展开整个文件块；
         // 右侧工具按钮是它的兄弟节点，点按钮不会误触折叠。
         let title_toggle = div()

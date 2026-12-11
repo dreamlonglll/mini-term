@@ -2230,7 +2230,11 @@ fn handle_start_gui_session(
     driver: String,
 ) {
     let Some(project) = manager.host.project(&project_id) else {
-        manager.send_start_receipt(request_id, None, Some(StartSessionFailReason::ProjectNotFound));
+        manager.send_start_receipt(
+            request_id,
+            None,
+            Some(StartSessionFailReason::ProjectNotFound),
+        );
         return;
     };
     if !can_start_session(&project.path, project.ssh_connection_id.as_deref()) {

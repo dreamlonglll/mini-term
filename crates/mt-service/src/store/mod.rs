@@ -289,11 +289,7 @@ impl AlertOrigin {
     /// 响的是哪一种。成因属于待确认类就是「待确认」，否则是「完成」：与
     /// `DoneTracker::apply` 的两个分支同一判据（完成只认无成因或 `Stop`，两类不相交）。
     pub fn kind_label(&self) -> &'static str {
-        if self
-            .cause
-            .as_deref()
-            .is_some_and(mt_ai::is_attention_cause)
-        {
+        if self.cause.as_deref().is_some_and(mt_ai::is_attention_cause) {
             "待确认"
         } else {
             "完成"

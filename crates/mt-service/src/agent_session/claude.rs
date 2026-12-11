@@ -363,11 +363,7 @@ impl ClaudeSessionProcess {
         self.send_control_with_timeout(request, CTRL_TIMEOUT).await
     }
 
-    async fn send_control_with_timeout(
-        &self,
-        request: Value,
-        timeout: Duration,
-    ) -> Result<Value> {
+    async fn send_control_with_timeout(&self, request: Value, timeout: Duration) -> Result<Value> {
         let req_id = format!("mt_{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending_ctrl.lock().insert(req_id.clone(), tx);
@@ -2165,13 +2161,21 @@ pub(crate) fn parse_claude_rate_limit_quota(
                 .get("status")
                 .and_then(Value::as_str)
                 .map(parse_claude_quota_status)
-                .or_else(|| (top_type == Some(key.as_str())).then_some(top_status).flatten())
+                .or_else(|| {
+                    (top_type == Some(key.as_str()))
+                        .then_some(top_status)
+                        .flatten()
+                })
                 .unwrap_or(QuotaWindowStatus::Normal);
             let resets_at_secs = entry
                 .get("resetsAt")
                 .or_else(|| entry.get("resets_at"))
                 .and_then(parse_timestamp_secs)
-                .or_else(|| (top_type == Some(key.as_str())).then_some(top_resets).flatten());
+                .or_else(|| {
+                    (top_type == Some(key.as_str()))
+                        .then_some(top_resets)
+                        .flatten()
+                });
             windows.push(QuotaWindow {
                 id: key.clone(),
                 label: claude_window_short_label(key),

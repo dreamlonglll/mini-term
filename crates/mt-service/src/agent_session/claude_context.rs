@@ -321,9 +321,12 @@ impl ClaudeContextTracker {
                 effective_window,
             ))
         } else {
-            report
-                .raw_percentage
-                .or_else(|| Some(rounded_context_percentage(report.used_tokens, effective_window)))
+            report.raw_percentage.or_else(|| {
+                Some(rounded_context_percentage(
+                    report.used_tokens,
+                    effective_window,
+                ))
+            })
         };
 
         vec![ContextUsageUpdate::Report {
@@ -511,8 +514,8 @@ pub(crate) fn parse_claude_context_report(val: &Value) -> Option<ClaudeContextRe
     let obj = val.as_object()?;
     let model = valid_model_id(obj.get("model").and_then(Value::as_str))?;
     let used_tokens = nonneg_count(obj.get("totalTokens"))?;
-    let raw_window_tokens = positive_count(obj.get("rawMaxTokens"))
-        .or_else(|| positive_count(obj.get("maxTokens")))?;
+    let raw_window_tokens =
+        positive_count(obj.get("rawMaxTokens")).or_else(|| positive_count(obj.get("maxTokens")))?;
 
     let mut categories = Vec::new();
     if let Some(rows) = obj.get("categories").and_then(Value::as_array) {
@@ -536,12 +539,12 @@ pub(crate) fn parse_claude_context_report(val: &Value) -> Option<ClaudeContextRe
         }
     }
 
-    let auto_compact_at =
-        if obj.get("isAutoCompactEnabled").and_then(Value::as_bool) == Some(true) {
-            nonneg_count(obj.get("autoCompactThreshold"))
-        } else {
-            None
-        };
+    let auto_compact_at = if obj.get("isAutoCompactEnabled").and_then(Value::as_bool) == Some(true)
+    {
+        nonneg_count(obj.get("autoCompactThreshold"))
+    } else {
+        None
+    };
 
     let raw_percentage = obj
         .get("percentage")
@@ -593,7 +596,10 @@ mod tests {
 
     #[test]
     fn hint_only_accepts_explicit_1m_suffix() {
-        assert_eq!(claude_context_window_hint("claude-opus-4-6[1m]"), Some(1_000_000));
+        assert_eq!(
+            claude_context_window_hint("claude-opus-4-6[1m]"),
+            Some(1_000_000)
+        );
         assert_eq!(claude_context_window_hint("sonnet[1M]"), Some(1_000_000));
         assert_eq!(claude_context_window_hint("claude-opus-4-6"), None);
         assert_eq!(claude_context_window_hint("claude-sonnet-4-5"), None);
@@ -603,7 +609,9 @@ mod tests {
     fn mid_turn_version_gate_matches_orca() {
         assert!(!claude_checks_context_without_queueing("2.1.303"));
         assert!(claude_checks_context_without_queueing("2.1.304"));
-        assert!(claude_checks_context_without_queueing("2.1.340 (Claude Code)"));
+        assert!(claude_checks_context_without_queueing(
+            "2.1.340 (Claude Code)"
+        ));
         assert!(!claude_checks_context_without_queueing("invalid"));
     }
 
@@ -696,7 +704,10 @@ mod tests {
         let o1 = tracker.on_assistant_response(Some("claude-sonnet-4-6"), 25_000);
         assert!(matches!(
             o1.updates.as_slice(),
-            [ContextUsageUpdate::Estimate { used_tokens: 25_000, window_tokens: None }]
+            [ContextUsageUpdate::Estimate {
+                used_tokens: 25_000,
+                window_tokens: None
+            }]
         ));
         let req1 = o1.request_report.expect("should ask mid-turn");
 

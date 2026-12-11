@@ -38,9 +38,16 @@ fn same_message(a: &MirrorMessage, b: &MirrorMessage) -> bool {
         && a.tool_name.as_deref().unwrap_or("") == b.tool_name.as_deref().unwrap_or("")
         && a.tool_target.as_deref().unwrap_or("") == b.tool_target.as_deref().unwrap_or("")
         && a.tool_status.as_deref().unwrap_or("") == b.tool_status.as_deref().unwrap_or("")
-        && a.approval.as_ref().map(|x| x.request_id.as_str()).unwrap_or("")
-            == b.approval.as_ref().map(|x| x.request_id.as_str()).unwrap_or("")
-        && a.approval_outcome.as_deref().unwrap_or("") == b.approval_outcome.as_deref().unwrap_or("")
+        && a.approval
+            .as_ref()
+            .map(|x| x.request_id.as_str())
+            .unwrap_or("")
+            == b.approval
+                .as_ref()
+                .map(|x| x.request_id.as_str())
+                .unwrap_or("")
+        && a.approval_outcome.as_deref().unwrap_or("")
+            == b.approval_outcome.as_deref().unwrap_or("")
 }
 
 pub fn merge_mirror_snapshot(
@@ -137,8 +144,7 @@ pub fn upsert_mirror_messages(
         *existing = norm;
         return true;
     }
-    let mut by_seq: BTreeMap<u64, MirrorMessage> =
-        norm.into_iter().map(|m| (m.seq, m)).collect();
+    let mut by_seq: BTreeMap<u64, MirrorMessage> = norm.into_iter().map(|m| (m.seq, m)).collect();
     let mut changed = false;
     for slot in existing.iter_mut() {
         if let Some(next) = by_seq.remove(&slot.seq) {
@@ -152,7 +158,10 @@ pub fn upsert_mirror_messages(
         return changed;
     }
     let remaining: Vec<MirrorMessage> = by_seq.into_values().collect();
-    if existing.last().is_none_or(|last| remaining[0].seq > last.seq) {
+    if existing
+        .last()
+        .is_none_or(|last| remaining[0].seq > last.seq)
+    {
         existing.extend(remaining);
         return true;
     }
@@ -257,7 +266,10 @@ mod tests {
 
     #[test]
     fn upsert_updates_in_place_and_inserts_sorted() {
-        let mut msgs = vec![msg(10_000, "assistant", "hel"), msg(10_002, "assistant", "end")];
+        let mut msgs = vec![
+            msg(10_000, "assistant", "hel"),
+            msg(10_002, "assistant", "end"),
+        ];
         assert!(!upsert_mirror_messages(
             &mut msgs,
             vec![msg(10_000, "assistant", "hel")]

@@ -2254,7 +2254,9 @@ fn 端到端_折叠态触发定位自动展开文件块(cx: &mut gpui::TestAppCo
 
     // 触发定位：自动展开文件块并显示目标文件
     cx.update(|_, cx| {
-        tree.update(cx, |tree, cx| tree.begin_reveal("p1", target_canon.clone(), cx));
+        tree.update(cx, |tree, cx| {
+            tree.begin_reveal("p1", target_canon.clone(), cx)
+        });
     });
     cx.run_until_parked();
     cx.update(|window, _| window.refresh());
