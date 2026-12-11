@@ -110,6 +110,7 @@ mod math;
 mod md_memo;
 mod message_rows;
 mod new_dialog;
+mod popover_motion;
 #[cfg(test)]
 mod prerelease_fix_tests;
 mod prompt_suggestion;
@@ -382,6 +383,8 @@ pub struct AgentSessionView {
     context_ring_hovered: bool,
     context_popover_hovered: bool,
     pub(super) context_popover_open: bool,
+    /// 上面四个弹层（模型 / 权限 / 「…」/ 上下文环）的开合动画与触发钮位置（`popover_motion`）。
+    popover_motion: popover_motion::ComposerPopoverMotion,
     context_hover_task: Option<Task<()>>,
     history_cursor: ComposerHistoryCursor,
     /// ↑↓ 取回写进输入框的那段文字：输入框的 Change 事件是异步送达的，靠它认出「这是取回、不是
@@ -707,6 +710,7 @@ impl AgentSessionView {
             context_ring_hovered: false,
             context_popover_hovered: false,
             context_popover_open: false,
+            popover_motion: Default::default(),
             context_hover_task: None,
             history_cursor: ComposerHistoryCursor::default(),
             history_recalled_text: None,

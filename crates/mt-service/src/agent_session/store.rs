@@ -19,16 +19,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentRunStatus, AgentSessionId, AgentThreadState, AgentTurn, ComposerDraft,
-    ForkOrigin, HistoryFindEntry, MessageAttachment, PendingRewind, PermissionMode, PersistDelta,
-    RailOutlineEntry, ThreadUsageSummary, TimelineItem, ToolStatus, TurnDiffRef, TurnStatus,
-    apply_thread_extras, assistant_reply_prose, count_turn_matches, encode_thread_extras,
-    estimate_turn_visual_rows, rail_message_preview,
+    DriverSessionPreset, ForkOrigin, HistoryFindEntry, MessageAttachment, PendingRewind,
+    PermissionMode, PersistDelta, RailOutlineEntry, ThreadUsageSummary, TimelineItem, ToolStatus,
+    TurnDiffRef, TurnStatus, apply_thread_extras, assistant_reply_prose, count_turn_matches,
+    encode_thread_extras, estimate_turn_visual_rows, rail_message_preview,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DB_FILE_NAME: &str = "agent_sessions.db";
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
 const SCHEMA: &str = "
@@ -95,6 +95,15 @@ CREATE TABLE IF NOT EXISTS agent_drafts (
     thread_id     TEXT PRIMARY KEY REFERENCES agent_threads(id) ON DELETE CASCADE,
     draft_json    TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
+);
+
+-- v8：每家驱动最后一次的会话配置，新建会话时沿用（`DriverSessionPreset`）
+CREATE TABLE IF NOT EXISTS agent_driver_presets (
+    driver           TEXT PRIMARY KEY,
+    model            TEXT,
+    reasoning_effort TEXT,
+    permission_mode  TEXT,
+    updated_at_ms    INTEGER NOT NULL
 );
 ";
 
@@ -956,6 +965,67 @@ impl AgentSessionDb {
         )?;
         Ok(())
     }
+
+    /// 记下某家驱动最后一次的会话配置（整行覆盖）。
+    pub fn save_driver_preset(
+        &self,
+        driver: AgentDriverKind,
+        preset: &DriverSessionPreset,
+        updated_at_ms: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO agent_driver_presets
+                (driver, model, reasoning_effort, permission_mode, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(driver) DO UPDATE SET
+                model = excluded.model,
+                reasoning_effort = excluded.reasoning_effort,
+                permission_mode = excluded.permission_mode,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                driver.key(),
+                preset.model,
+                preset.effort,
+                preset.permission_mode.map(permission_mode_to_db),
+                updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 读出各家驱动最后一次的会话配置。认不出的驱动行跳过；权限档按 [`permission_mode_from_db`]
+    /// 宽容解析（更新版本写下的未知档按最保守的请求审批读）。
+    pub fn load_driver_presets(&self) -> Result<HashMap<AgentDriverKind, DriverSessionPreset>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT driver, model, reasoning_effort, permission_mode FROM agent_driver_presets",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (driver, model, effort, mode) = row?;
+            let Some(driver) = AgentDriverKind::from_agent_key(&driver) else {
+                continue;
+            };
+            out.insert(
+                driver,
+                DriverSessionPreset {
+                    model,
+                    effort,
+                    permission_mode: mode.as_deref().map(permission_mode_from_db),
+                },
+            );
+        }
+        Ok(out)
+    }
 }
 
 enum PersistCmd {
@@ -976,6 +1046,11 @@ enum PersistCmd {
     },
     DeleteDraft {
         id: AgentSessionId,
+    },
+    SaveDriverPreset {
+        driver: AgentDriverKind,
+        preset: DriverSessionPreset,
+        updated_at_ms: i64,
     },
     Flush(mpsc::Sender<()>),
     Shutdown(mpsc::Sender<()>),
@@ -1035,6 +1110,19 @@ impl AgentPersistWriter {
 
     pub fn delete_draft(&self, id: AgentSessionId) {
         let _ = self.tx.send(PersistCmd::DeleteDraft { id });
+    }
+
+    pub fn save_driver_preset(
+        &self,
+        driver: AgentDriverKind,
+        preset: DriverSessionPreset,
+        updated_at_ms: i64,
+    ) {
+        let _ = self.tx.send(PersistCmd::SaveDriverPreset {
+            driver,
+            preset,
+            updated_at_ms,
+        });
     }
 
     /// 阻塞等待所有此前入队的补丁刷入 SQLite（供退出收尾与单测使用）。
@@ -1158,6 +1246,16 @@ fn run_writer_loop(
                 }
                 // 草稿清空了：没有「没存进去的内容」可提示
                 draft_failures.lock().remove(&id);
+            }
+            PersistCmd::SaveDriverPreset {
+                driver,
+                preset,
+                updated_at_ms,
+            } => {
+                // 与会话补丁无关，不必先刷 pending
+                if let Err(err) = db.save_driver_preset(driver, &preset, updated_at_ms) {
+                    tracing::warn!(error = %err, "保存 agent_driver_presets 失败");
+                }
             }
             PersistCmd::Flush(ack) => {
                 flush_pending(&mut pending, &mut deadline);
@@ -1783,6 +1881,63 @@ mod tests {
             permission_mode_from_db("someFutureMode"),
             PermissionMode::Manual,
             "更新版本写下的未知档按最保守的请求审批读"
+        );
+    }
+
+    /// v8：每家驱动最后一次的会话配置随库往返、整行覆盖；认不出的驱动行跳过、未知权限档按请求审批读。
+    #[test]
+    fn driver_presets_roundtrip_and_tolerate_unknown_rows() {
+        let db = AgentSessionDb::open_in_memory().unwrap();
+        assert!(db.load_driver_presets().unwrap().is_empty());
+
+        let claude = DriverSessionPreset {
+            model: Some("opus".into()),
+            effort: Some("xhigh".into()),
+            permission_mode: Some(PermissionMode::Auto),
+        };
+        db.save_driver_preset(AgentDriverKind::ClaudeStream, &claude, 1)
+            .unwrap();
+        db.save_driver_preset(
+            AgentDriverKind::CodexAppServer,
+            &DriverSessionPreset::default(),
+            1,
+        )
+        .unwrap();
+        let loaded = db.load_driver_presets().unwrap();
+        assert_eq!(loaded.get(&AgentDriverKind::ClaudeStream), Some(&claude));
+        assert_eq!(
+            loaded.get(&AgentDriverKind::CodexAppServer),
+            Some(&DriverSessionPreset::default())
+        );
+
+        let claude2 = DriverSessionPreset {
+            model: Some("sonnet".into()),
+            effort: None,
+            permission_mode: Some(PermissionMode::FullAccess),
+        };
+        db.save_driver_preset(AgentDriverKind::ClaudeStream, &claude2, 2)
+            .unwrap();
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO agent_driver_presets (driver, model, permission_mode, updated_at_ms)
+                 VALUES ('someFutureAgent', 'x', 'auto', 3)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_driver_presets (driver, permission_mode, updated_at_ms)
+                 VALUES ('agy', 'someFutureMode', 3)",
+                [],
+            )
+            .unwrap();
+        }
+        let loaded = db.load_driver_presets().unwrap();
+        assert_eq!(loaded.len(), 3, "认不出的驱动行跳过");
+        assert_eq!(loaded.get(&AgentDriverKind::ClaudeStream), Some(&claude2));
+        assert_eq!(
+            loaded[&AgentDriverKind::AgyAcp].permission_mode,
+            Some(PermissionMode::Manual)
         );
     }
 

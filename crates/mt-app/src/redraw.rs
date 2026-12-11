@@ -383,7 +383,11 @@ fn spawn_pump(generation: u64, cx: &mut App) {
 /// PTY 输出起泵之前。
 ///
 /// 当场生效:泵在跑就换一条按新节拍走的,不等旧节拍那一觉睡完。
+///
+/// 前台帧率顺带下发给永续动画的顺滑档(`mt_ui::motion::set_smooth_pulse_fps`,GUI 会话的
+/// 呼吸 / 扫光,封顶 60fps):用户在这里定的就是「前台愿意花多少帧」。
 pub fn set_frame_rates(foreground_fps: u32, background_fps: u32, cx: &mut App) {
+    mt_ui::motion::set_smooth_pulse_fps(foreground_fps);
     let restart = PUMP.with(|pump| {
         pump.borrow_mut()
             .schedule

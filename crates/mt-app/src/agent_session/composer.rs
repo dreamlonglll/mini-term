@@ -8,7 +8,8 @@
 //! - 排队卡（`N queued` 可折叠、暂停横幅 + Resume / Clear all、重排 / 编辑 / 立即发送 / 删除）；
 //! - `@` / `/` / `$` 补全浮层；行内不可编辑原子 pill（`InlineToken`）；附件缩略图区；
 //! - 模型弹层（384px、右对齐、多词搜索、↑↓ / Enter、选完不关）+ effort 轨道滑块；
-//! - 权限下拉（288px、左对齐、↑↓ / 首字母 / Enter，描述放 tooltip）。
+//! - 权限下拉（288px、左对齐、↑↓ / 首字母 / Enter，描述放 tooltip）；
+//! - 模型 / 权限 / 「…」/ 上下文环四个弹层从各自的触发钮长出来、关闭时反向收回（`popover_motion`）。
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -51,6 +52,7 @@ use super::icons::{
     ICON_SHIELD_ALERT, ICON_SHIELD_CHECK, ICON_SLIDERS, ICON_STOP, ICON_TRASH, ICON_X, icon,
 };
 use super::image_chips::image_chip_face;
+use super::popover_motion::ComposerPopover;
 use super::theme::{ChatTokens, ChatTypography};
 use super::{AgentSessionView, CompletionGroup, CompletionKind, CompletionPopup, ComposerNavKey};
 
@@ -197,6 +199,7 @@ pub(super) fn render_composer(
     };
     let queued_bar = render_queued_card(view, state, tokens, typo, cx);
     if !input_visible {
+        view.popover_motion.dismiss();
         return div()
             .flex_none()
             .w_full()
@@ -250,7 +253,12 @@ pub(super) fn render_composer(
     };
     let in_plan = state.permission_mode == PermissionMode::Plan;
     let plan_w = 8.0 + 12.0 + 4.0 + measure_text(window, t("agentSession", "modePlan"), xs) + 8.0;
-    let context_ring_el = render_context_ring_button(state, tokens, cx);
+    let context_ring_el = render_context_ring_button(
+        state,
+        view.popover_motion.probe(ComposerPopover::Context),
+        tokens,
+        cx,
+    );
     let mut left = vec![
         ToolbarControl {
             id: "attach",
@@ -346,37 +354,59 @@ pub(super) fn render_composer(
         } else {
             ATTACH_BUTTON_PX + 2.0
         };
-    let active_popover: Option<AnyElement> = if view.model_popover_open {
-        Some(anchor_popover(
-            render_model_effort_popover(view, state, tokens, typo, cx),
-            PopoverAlign::End(card_inset),
-            gutter_x,
-            typo,
-        ))
+    // 开关仍是四个布尔位（同一时刻至多一个为真）；开合动画按它们推进，关掉的那张反向播完才卸下
+    let has_context_ring = context_ring_el.is_some();
+    let wanted_popover = if view.model_popover_open {
+        Some(ComposerPopover::Model)
     } else if view.mode_popover_open {
-        Some(anchor_popover(
-            render_mode_popover(view, state, tokens, typo, cx),
-            PopoverAlign::Start(if fit.hides("permissions") {
-                card_inset
-            } else {
-                permission_inset
-            }),
-            gutter_x,
-            typo,
-        ))
+        Some(ComposerPopover::Mode)
     } else if view.more_controls_open {
-        Some(anchor_popover(
-            render_more_controls_popover(state, &fit, tokens, typo, cx),
-            PopoverAlign::Start(card_inset),
-            gutter_x,
-            typo,
-        ))
-    } else if view.context_popover_open {
-        render_context_popover(state, tokens, typo, cx)
-            .map(|card| anchor_popover(card, PopoverAlign::End(card_inset), gutter_x, typo))
+        Some(ComposerPopover::More)
+    } else if view.context_popover_open && has_context_ring {
+        Some(ComposerPopover::Context)
     } else {
         None
     };
+    let popover_frame = view.popover_motion.frame(wanted_popover, window);
+    // 打开那一帧读的是上一帧的触发钮位置，读完再清掉这一帧不画的那几颗
+    view.popover_motion.forget_triggers(|kind| match kind {
+        ComposerPopover::Model => true,
+        ComposerPopover::Mode => !fit.hides("permissions"),
+        ComposerPopover::More => !fit.hidden.is_empty(),
+        ComposerPopover::Context => has_context_ring && !fit.hides("context"),
+    });
+    let active_popover: Option<AnyElement> = popover_frame.and_then(|frame| {
+        let (card, align) = match frame.kind {
+            ComposerPopover::Model => (
+                render_model_effort_popover(view, state, tokens, typo, cx),
+                PopoverAlign::End(card_inset),
+            ),
+            ComposerPopover::Mode => (
+                render_mode_popover(view, state, tokens, typo, cx),
+                PopoverAlign::Start(if fit.hides("permissions") {
+                    card_inset
+                } else {
+                    permission_inset
+                }),
+            ),
+            // 退场途中控件行重新分档、已没有收起来的控件：空卡不必再收一遍
+            ComposerPopover::More if !frame.interactive && fit.hidden.is_empty() => return None,
+            ComposerPopover::More => (
+                render_more_controls_popover(state, &fit, tokens, typo, cx),
+                PopoverAlign::Start(card_inset),
+            ),
+            ComposerPopover::Context => (
+                render_context_popover(state, tokens, typo, cx)?,
+                PopoverAlign::End(card_inset),
+            ),
+        };
+        Some(anchor_popover(
+            frame.wrap(card, tokens),
+            align,
+            gutter_x,
+            typo,
+        ))
+    });
 
     let attachments_bar = render_attachments_bar(view, tokens, typo, cx);
     // 提示建议（R1#42）显示着：编辑区右上角给一个 Tab 键帽
@@ -420,6 +450,7 @@ pub(super) fn render_composer(
             el.child(
                 div()
                     .id("agent-more-controls-btn")
+                    .relative()
                     .size(px(COMPACT_CONTROL_PX))
                     .flex_none()
                     .rounded(px(6.0))
@@ -431,6 +462,7 @@ pub(super) fn render_composer(
                     .hover(move |s| s.bg(tokens.hover_bg))
                     .tip(t("agentSession", "moreControlsTip"))
                     .child(icon(ICON_ELLIPSIS, 14.0, tokens.text_muted))
+                    .child(view.popover_motion.probe(ComposerPopover::More))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _window, cx| {
@@ -815,6 +847,7 @@ fn render_permission_button(
     };
     div()
         .id("agent-mode-picker")
+        .relative()
         .size(px(PERMISSION_BUTTON_PX))
         .flex_none()
         .rounded(px(6.0))
@@ -826,6 +859,7 @@ fn render_permission_button(
         .hover(move |s| s.bg(tokens.hover_bg))
         .tip(tip)
         .child(icon(permission_mode_icon(shown), 14.0, icon_color))
+        .child(view.popover_motion.probe(ComposerPopover::Mode))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -1005,6 +1039,7 @@ fn render_model_pill(
     };
     div()
         .id("agent-model-effort-picker")
+        .relative()
         .h(px(24.0))
         .min_w_0()
         .max_w(px(MODEL_PILL_MAX_PX))
@@ -1039,6 +1074,7 @@ fn render_model_pill(
             })
             .child(icon(ICON_CHEVRON_DOWN, 12.0, tokens.text_subtle))
         })
+        .child(view.popover_motion.probe(ComposerPopover::Model))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -2548,11 +2584,8 @@ fn render_model_effort_popover(
         // 右对齐的弹层左侧伸出面板被裁掉（B5 E2E）
         .max_w_full()
         .p(px(4.0))
-        .rounded(px(8.0))
-        .bg(tokens.popover_bg)
+        // 圆角 / 底色 / 边框色 / 阴影由开合动画按插值矩形画（`popover_motion`），这里只留边框宽
         .border_1()
-        .border_color(tokens.border_card)
-        .shadow_md()
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -2821,11 +2854,8 @@ fn render_mode_popover(
         // 窄面板夹到输入列可用宽度内（同「…」弹层）
         .max_w_full()
         .p(px(4.0))
-        .rounded(px(8.0))
-        .bg(tokens.popover_bg)
+        // 圆角 / 底色 / 边框色 / 阴影由开合动画按插值矩形画（`popover_motion`），这里只留边框宽
         .border_1()
-        .border_color(tokens.border_card)
-        .shadow_md()
         .flex()
         .flex_col()
         .gap(px(1.0))
@@ -2940,11 +2970,8 @@ fn render_more_controls_popover(
         // 至少别比面板还宽、被右侧裁掉）
         .max_w_full()
         .p(px(4.0))
-        .rounded(px(8.0))
-        .bg(tokens.popover_bg)
+        // 圆角 / 底色 / 边框色 / 阴影由开合动画按插值矩形画（`popover_motion`），这里只留边框宽
         .border_1()
-        .border_color(tokens.border_card)
-        .shadow_md()
         .flex()
         .flex_col()
         .gap(px(1.0))
