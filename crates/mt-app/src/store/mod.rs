@@ -204,6 +204,8 @@ pub struct AppStore {
 
     /// 无 GPUI 的结构化 GUI Agent Session 服务运行时（Codex 池化 + Claude stream-json）。
     agent_manager: Arc<AgentSessionManager>,
+    /// 最近一次打开 GUI 会话用的驱动（纯运行时，供 `Ctrl+Shift+N` 优先沿用）。
+    last_gui_driver: Option<mt_app_core::agent_session::AgentDriverKind>,
     /// 已打开 GUI 会话的轻量摘要表（零分配服务于标题、状态同步与去重）。
     agent_summaries: HashMap<AgentSessionId, AgentTabSummary>,
     /// 已打开 GUI 会话的视图实体表（与 `terminals` 同级：拖放/分屏/最大化时不重建视图）。
@@ -415,6 +417,7 @@ impl AppStore {
             done: DoneTracker::default(),
             window_focused: true,
             agent_manager,
+            last_gui_driver: None,
             agent_summaries: HashMap::new(),
             agent_views: HashMap::new(),
             agent_subs: HashMap::new(),

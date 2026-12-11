@@ -23,9 +23,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use mt_app_core::agent_session::AgentDriverKind;
 use parking_lot::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use super::manager::DriverBinaryConfig;
 
 /// 单条 JSONL 消息字节上限（32 MiB）。
 pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -50,27 +53,31 @@ pub fn resolve_executable(program: &str, override_path: Option<&Path>) -> Resolv
     resolve_executable_in(program, override_path, std::env::var_os("PATH").as_deref())
 }
 
-/// 同 [`resolve_executable`]，但在给定的 `PATH` 里查找（子进程实际拿到的那份）。
-fn resolve_executable_in(
+/// 在给定 `PATH` 与固定安装位置里探测目标 CLI 是否存在；找不到返回 `None`。
+///
+/// 与 [`resolve_executable_in`] 共用同一套查找规则，区别只在两点：
+/// - 显式 `override_path` 必须真实落盘（`is_file()`）才算可用；
+/// - 找不到时返回 `None`，不回落裸程序名。
+pub(crate) fn find_executable_in(
     program: &str,
     override_path: Option<&Path>,
     path_var: Option<&OsStr>,
-) -> ResolvedProgram {
+) -> Option<ResolvedProgram> {
     if let Some(p) = override_path
         && !p.as_os_str().is_empty()
     {
-        return classify_path(p.to_path_buf());
+        return p.is_file().then(|| classify_path(p.to_path_buf()));
     }
 
     let direct = Path::new(program);
-    if direct.components().count() > 1 && direct.is_file() {
-        return classify_path(direct.to_path_buf());
+    if direct.components().count() > 1 {
+        return direct.is_file().then(|| classify_path(direct.to_path_buf()));
     }
 
     #[cfg(windows)]
     {
         if let Some(found) = path_var.and_then(|p| search_windows_path(program, p)) {
-            return found;
+            return Some(found);
         }
         // 常见用户本地目录补充探测（部分环境启动 PATH 尚未刷新）
         if let Some(home) = dirs::home_dir() {
@@ -79,7 +86,7 @@ fn resolve_executable_in(
                 .join("bin")
                 .join(format!("{program}.exe"));
             if local_bin.is_file() {
-                return ResolvedProgram::Direct(local_bin);
+                return Some(ResolvedProgram::Direct(local_bin));
             }
         }
         if program.eq_ignore_ascii_case("codex")
@@ -92,7 +99,7 @@ fn resolve_executable_in(
                 .join("bin")
                 .join("codex.exe");
             if candidate.is_file() {
-                return ResolvedProgram::Direct(candidate);
+                return Some(ResolvedProgram::Direct(candidate));
             }
         }
         if program.eq_ignore_ascii_case("agy")
@@ -100,7 +107,7 @@ fn resolve_executable_in(
         {
             let candidate = local_app.join("agy").join("bin").join("agy.exe");
             if candidate.is_file() {
-                return ResolvedProgram::Direct(candidate);
+                return Some(ResolvedProgram::Direct(candidate));
             }
         }
     }
@@ -111,19 +118,72 @@ fn resolve_executable_in(
             for dir in std::env::split_paths(path_var) {
                 let candidate = dir.join(program);
                 if candidate.is_file() {
-                    return ResolvedProgram::Direct(candidate);
+                    return Some(ResolvedProgram::Direct(candidate));
                 }
             }
         }
         if let Some(home) = dirs::home_dir() {
             let local_bin = home.join(".local").join("bin").join(program);
             if local_bin.is_file() {
-                return ResolvedProgram::Direct(local_bin);
+                return Some(ResolvedProgram::Direct(local_bin));
             }
         }
     }
 
-    ResolvedProgram::Direct(PathBuf::from(program))
+    None
+}
+
+/// 同 [`resolve_executable`]，但在给定的 `PATH` 里查找（子进程实际拿到的那份）。
+fn resolve_executable_in(
+    program: &str,
+    override_path: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> ResolvedProgram {
+    if let Some(p) = override_path
+        && !p.as_os_str().is_empty()
+    {
+        return classify_path(p.to_path_buf());
+    }
+    find_executable_in(program, None, path_var)
+        .unwrap_or_else(|| ResolvedProgram::Direct(PathBuf::from(program)))
+}
+
+fn driver_override_path(driver: AgentDriverKind, binaries: &DriverBinaryConfig) -> Option<&Path> {
+    match driver {
+        AgentDriverKind::ClaudeStream => binaries.claude_path.as_deref(),
+        AgentDriverKind::CodexAppServer => binaries.codex_path.as_deref(),
+        AgentDriverKind::AgyAcp => binaries.agy_path.as_deref(),
+    }
+}
+
+/// 在给定 `PATH` 下按展示顺序探测可用的 GUI 驱动列表。
+pub fn probe_available_drivers_in(
+    binaries: &DriverBinaryConfig,
+    path_var: Option<&OsStr>,
+) -> Vec<AgentDriverKind> {
+    AgentDriverKind::ALL
+        .into_iter()
+        .filter(|&driver| {
+            find_executable_in(
+                driver.cli_program(),
+                driver_override_path(driver, binaries),
+                path_var,
+            )
+            .is_some()
+        })
+        .collect()
+}
+
+/// 按与真启动一致的终端基础环境（`mt_pty::terminal_base_env`）探测本机可用的 GUI 驱动列表。
+///
+/// 含注册表读取与目录 stat，应在后台线程调用，不要阻塞 UI 线程。
+pub fn probe_available_drivers(binaries: &DriverBinaryConfig) -> Vec<AgentDriverKind> {
+    let base_env = mt_pty::terminal_base_env();
+    let base_path = env_lookup(&base_env, "PATH").map(OsString::from);
+    probe_available_drivers_in(
+        binaries,
+        base_path.as_deref().or(std::env::var_os("PATH").as_deref()),
+    )
 }
 
 fn classify_path(path: PathBuf) -> ResolvedProgram {
@@ -492,6 +552,39 @@ mod tests {
         assert_eq!(
             resolve_executable("mt-fake-cli", None),
             ResolvedProgram::Direct(PathBuf::from("mt-fake-cli"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_executable_returns_none_when_missing_and_checks_override_file() {
+        let dir = std::env::temp_dir().join(format!("mt-transport-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join(if cfg!(windows) {
+            "fake-claude.exe"
+        } else {
+            "fake-claude"
+        });
+        std::fs::write(&existing, b"").unwrap();
+        let missing = dir.join("no-such-binary");
+
+        // 显式覆写路径只有真实落盘才判可用
+        assert!(find_executable_in("claude", Some(&existing), None).is_some());
+        assert!(find_executable_in("claude", Some(&missing), None).is_none());
+        // 不存在的程序在空 PATH 下返回 None（不回落裸名）
+        let empty_path = OsString::new();
+        assert!(find_executable_in("mt-definitely-missing-cli", None, Some(&empty_path)).is_none());
+
+        // 探测驱动列表严格按 override 存在性判定并保持展示序
+        let binaries = DriverBinaryConfig {
+            claude_path: Some(existing.clone()),
+            codex_path: Some(missing.clone()),
+            agy_path: Some(existing),
+        };
+        assert_eq!(
+            probe_available_drivers_in(&binaries, Some(&empty_path)),
+            vec![AgentDriverKind::ClaudeStream, AgentDriverKind::AgyAcp]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

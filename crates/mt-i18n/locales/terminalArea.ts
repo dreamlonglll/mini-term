@@ -10,7 +10,9 @@ export const terminalArea = {
     renamePanel: "重命名面板",
     closePanel: "关闭面板",
     aiLaunchers: "AI 启动器",
+    guiSessions: "AI 会话 (GUI)",
     manageLaunchers: "管理启动器…",
+    manageShort: "管理…",
   },
   en: {
     terminal: "Terminal",
@@ -23,6 +25,8 @@ export const terminalArea = {
     renamePanel: "Rename panel",
     closePanel: "Close panel",
     aiLaunchers: "AI Launchers",
+    guiSessions: "AI Sessions (GUI)",
     manageLaunchers: "Manage launchers…",
+    manageShort: "Manage…",
   },
 } as const;

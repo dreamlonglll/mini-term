@@ -852,8 +852,8 @@ pub(super) const ICON_FILE_TEXT: &[Shape] = &[
     tool_lucide_path("M16 17H8"),
 ];
 
-/// Lucide `rotate-ccw`（投递失败行「重试」）。
-pub(super) const ICON_ROTATE_CCW: &[Shape] = &[
+/// Lucide `rotate-ccw`（投递失败行「重试」、重开已关闭终端）。
+pub(crate) const ICON_ROTATE_CCW: &[Shape] = &[
     tool_lucide_path("M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"),
     tool_lucide_path("M3 3v5h5"),
 ];

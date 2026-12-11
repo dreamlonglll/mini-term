@@ -139,6 +139,7 @@ use gpui::{
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use mt_ui::motion::{MENU_IN, OVERLAY_OUT};
+use mt_ui::tooltip::TooltipExt as _;
 
 use crate::overlay;
 use crate::overlay_motion::{Presence, RevealOrigin, chrome_style, reveal_box};
@@ -225,6 +226,8 @@ pub struct MenuItem {
     /// Git 面板的仓库下拉里,仓库名取的是目录叶子名,monorepo 里
     /// `services/api`、`legacy/api` 会排出好几个一模一样的「api」。
     detail: Option<SharedString>,
+    /// 悬停提示(不撑高行高,用于需要补充说明但保持单行紧凑的菜单项)。
+    tooltip: Option<SharedString>,
     /// 右侧那串弱化的快捷键提示,**只展示不参与匹配**(与原版同)。
     shortcut: Option<SharedString>,
     danger: bool,
@@ -245,6 +248,7 @@ impl MenuItem {
             label: label.into(),
             icon: None,
             detail: None,
+            tooltip: None,
             shortcut: None,
             danger: false,
             disabled: false,
@@ -289,6 +293,13 @@ impl MenuItem {
     /// 通用的说明位铺满整个菜单。
     pub fn detail(mut self, text: impl Into<SharedString>) -> Self {
         self.detail = Some(text.into());
+        self
+    }
+
+    /// 悬停提示文案(空串不挂)。
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        self.tooltip = (!text.is_empty()).then_some(text);
         self
     }
 
@@ -1447,6 +1458,7 @@ impl ContextMenu {
                     }
                 }))
             })
+            .when_some(item.tooltip.clone(), |el, tip| el.tip(tip))
             .child(render_label(
                 &item.label,
                 item.detail.as_deref(),

@@ -17,3 +17,4 @@ pub use manager::{
     SubmissionRoute,
 };
 pub use store::{AgentSessionDb, TurnsPage, WriteStats};
+pub use transport::{probe_available_drivers, probe_available_drivers_in};

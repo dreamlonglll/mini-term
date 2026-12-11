@@ -67,11 +67,9 @@ pub(super) fn tab_menu_actions(
     actions
 }
 
-/// 「重新打开已关闭的终端」菜单项:页签右键与页签栏「+」的菜单(连同空态页那颗按钮的)
-/// 共用这一份。栈空时置灰而不是抽掉(菜单条目固定,肌肉记忆才稳);有可重开的时补一行
-/// 说明:要重开的是哪个,以及**原进程回不来** —— 它是新开一个同 shell、同目录的终端,
-/// 不是撤销关闭。
-pub(crate) fn reopen_closed_menu_item(
+/// 「重新打开已关闭的终端」菜单项（页签右键菜单用）：栈空时置灰而不是抽掉
+/// （菜单条目固定，肌肉记忆才稳）；有可重开的时补一行说明。
+fn reopen_closed_menu_item(
     store: &Entity<AppStore>,
     project_id: &str,
     cx: &App,
@@ -93,6 +91,39 @@ pub(crate) fn reopen_closed_menu_item(
             .into(),
         None => item.into(),
     }
+}
+
+/// `+` 紧凑胶囊菜单底部用的单行版「重新打开」：
+/// 把目标名收进标题（「重新打开 pwsh」）、把「原进程不会恢复」放进悬停提示，不撑成两行。
+pub(crate) fn reopen_closed_compact_item(
+    store: &Entity<AppStore>,
+    project_id: &str,
+    cx: &App,
+) -> MenuEntry {
+    let next = store.read(cx).next_closed_label(project_id);
+    let store = store.clone();
+    let pid = project_id.to_string();
+    let label = match &next {
+        Some(name) => tr!("paneGroup", "reopenClosedCompact", label = name),
+        None => t("paneGroup", "reopenClosed").to_string(),
+    };
+    let mut item = MenuItem::new(label)
+        .icon(|_, _| {
+            VectorIcon::new(crate::agent_session::ICON_ROTATE_CCW, px(13.0))
+                .ink(ui::text_muted())
+                .into_any_element()
+        })
+        .shortcut(crate::hotkeys::hotkey_label("reopenClosed"))
+        .disabled(next.is_none())
+        .on_click(move |window, cx| {
+            store.update(cx, |store, cx| {
+                store.reopen_closed_pane(&pid, window, cx);
+            });
+        });
+    if next.is_some() {
+        item = item.tooltip(t("paneGroup", "reopenClosedNote"));
+    }
+    item.into()
 }
 
 /// 「最大化 / 还原」这一项现在是什么样:`None` = 用不上(置灰,标「最大化」);

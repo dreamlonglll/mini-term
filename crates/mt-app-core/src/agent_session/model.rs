@@ -52,6 +52,9 @@ pub enum AgentDriverKind {
 }
 
 impl AgentDriverKind {
+    /// 全部结构化 GUI 驱动，按界面展示顺序排列。
+    pub const ALL: [Self; 3] = [Self::ClaudeStream, Self::CodexAppServer, Self::AgyAcp];
+
     /// 供持久化与 `mt_ai::AgentKind` 对齐的短键名。
     pub fn key(self) -> &'static str {
         match self {
@@ -59,6 +62,11 @@ impl AgentDriverKind {
             Self::ClaudeStream => "claude",
             Self::AgyAcp => "agy",
         }
+    }
+
+    /// 对应底层 CLI 的可执行程序名（与 `transport::spawn_stdio_process` 一致）。
+    pub fn cli_program(self) -> &'static str {
+        self.key()
     }
 
     /// 界面展示名。

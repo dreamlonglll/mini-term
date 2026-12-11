@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2734;
+pub const ZH_ENTRY_COUNT: usize = 2729;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2734;
+pub const EN_ENTRY_COUNT: usize = 2729;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -35,7 +35,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("attachTooLarge", "超过 50 MB，没有附上：{names}。"),
     ("attachTooMany", "一次最多附加 {max} 个文件。"),
     ("attachUnreadable", "有文件读取不了，没有附上。"),
-    ("branchRequired", "启用 Worktree 时必须填写分支名"),
     ("cancelEdit", "取消"),
     ("cancelReply", "取消回复"),
     ("cancelTurn", "取消本轮"),
@@ -78,7 +77,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("copyMessage", "复制"),
     ("copyMessageFull", "复制消息"),
     ("copySessionId", "复制会话 ID"),
-    ("createButton", "开始会话"),
     ("decreaseFontSize", "减小字体大小"),
     ("defaultModel", "默认模型"),
     ("deny", "拒绝"),
@@ -219,9 +217,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("moreControlsTip", "更多聊天控件"),
     ("moreModelsWithCount", "更多模型（{total}）"),
     ("newMessagesDivider", "NEW"),
-    ("newSessionFirstMessage", "首条消息（可选，创建后立即发出）"),
-    ("newSessionTip", "新建 AI GUI 会话"),
-    ("newSessionTitle", "新建 AI 会话"),
+    ("noAvailableGuiDriver", "未检测到可用的 AI GUI 驱动（Claude Code / Codex / Antigravity）"),
     ("noChatContext", "没有可用的聊天上下文"),
     ("noMatchingCommand", "没有匹配的命令"),
     ("noMatchingCommandOrSkill", "没有匹配的命令或技能"),
@@ -448,7 +444,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("saveEdit", "保存修改"),
     ("scrollMessageToTop", "滚动到消息开头"),
     ("searchModelsPlaceholder", "搜索模型…"),
-    ("selectDriver", "AI 驱动"),
     ("send", "发送"),
     ("sendAndKeepPlanning", "发送并继续规划"),
     ("sendingToAgent", "正在发送给 {agent}…"),
@@ -510,7 +505,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("subagentStateWorkingCount", "{count} 个工作中"),
     ("subagentTokens", "{amount} 个 token"),
     ("subagentUnnamed", "子代理"),
-    ("targetProject", "目标项目"),
     ("taskChangeAdded", "已添加 {task}"),
     ("taskChangeFailed", "失败：{task}"),
     ("taskChangeFinished", "已完成 {task}"),
@@ -569,7 +563,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("turnWorkingFor", "运行中 {duration}"),
     ("unwrapLines", "取消换行"),
     ("updateCli", "升级 CLI"),
-    ("useWorktree", "在新建 Git Worktree 中隔离运行"),
     ("viewTurnDiff", "查看本轮变更"),
     ("waitingApproval", "等待审批…"),
     ("waitingQuestion", "等待你的回答…"),
@@ -581,8 +574,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("workLogThinking", "思考过程"),
     ("workLogWorked", "已执行"),
     ("workLogWorking", "正在执行"),
-    ("worktreeBranchHint", "输入新分支名，如 feat/gui-session"),
-    ("worktreeCreateFailed", "创建 Worktree 失败：{err}"),
     ("wrapLines", "自动换行"),
 ];
 #[rustfmt::skip]
@@ -604,7 +595,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("attachTooLarge", "Larger than 50 MB, not attached: {names}."),
     ("attachTooMany", "Attach {max} or fewer files at a time."),
     ("attachUnreadable", "Couldn't read the dropped files."),
-    ("branchRequired", "Branch name is required when using a worktree"),
     ("cancelEdit", "Cancel"),
     ("cancelReply", "Cancel reply"),
     ("cancelTurn", "Cancel turn"),
@@ -647,7 +637,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("copyMessage", "Copy"),
     ("copyMessageFull", "Copy message"),
     ("copySessionId", "Copy Session ID"),
-    ("createButton", "Start session"),
     ("decreaseFontSize", "Decrease font size"),
     ("defaultModel", "Default model"),
     ("deny", "Deny"),
@@ -788,9 +777,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("moreControlsTip", "More chat controls"),
     ("moreModelsWithCount", "More models ({total})"),
     ("newMessagesDivider", "NEW"),
-    ("newSessionFirstMessage", "First message (optional, sent right after creating)"),
-    ("newSessionTip", "New AI GUI session"),
-    ("newSessionTitle", "New AI Session"),
+    ("noAvailableGuiDriver", "No available AI GUI driver detected (Claude Code / Codex / Antigravity)"),
     ("noChatContext", "No chat context is available."),
     ("noMatchingCommand", "No matching commands"),
     ("noMatchingCommandOrSkill", "No matching commands or skills"),
@@ -1017,7 +1004,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("saveEdit", "Save"),
     ("scrollMessageToTop", "Scroll to top of message"),
     ("searchModelsPlaceholder", "Search models…"),
-    ("selectDriver", "AI driver"),
     ("send", "Send"),
     ("sendAndKeepPlanning", "Send and keep planning"),
     ("sendingToAgent", "Sending to {agent}…"),
@@ -1079,7 +1065,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("subagentStateWorkingCount", "{count} working"),
     ("subagentTokens", "{amount} tokens"),
     ("subagentUnnamed", "Subagent"),
-    ("targetProject", "Target project"),
     ("taskChangeAdded", "Added {task}"),
     ("taskChangeFailed", "Failed {task}"),
     ("taskChangeFinished", "Completed {task}"),
@@ -1138,7 +1123,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("turnWorkingFor", "Working for {duration}"),
     ("unwrapLines", "No wrap"),
     ("updateCli", "Update CLI"),
-    ("useWorktree", "Isolate in a new Git worktree"),
     ("viewTurnDiff", "View diff"),
     ("waitingApproval", "Waiting for approval…"),
     ("waitingQuestion", "Waiting for answer…"),
@@ -1150,8 +1134,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("workLogThinking", "Thought"),
     ("workLogWorked", "Worked"),
     ("workLogWorking", "Working"),
-    ("worktreeBranchHint", "New branch name, e.g. feat/gui-session"),
-    ("worktreeCreateFailed", "Failed to create worktree: {err}"),
     ("wrapLines", "Wrap"),
 ];
 
@@ -3602,7 +3584,9 @@ static PANE_GROUP_ZH: &[(&str, &str)] = &[
     ("rename", "重命名"),
     ("renameTerminal", "重命名终端"),
     ("reopenClosed", "重新打开已关闭的终端"),
+    ("reopenClosedCompact", "重新打开 {label}"),
     ("reopenClosedDetail", "{label} · 按原 shell 与目录新开，原进程不会恢复"),
+    ("reopenClosedNote", "按原 shell 与目录新开，原进程不会恢复"),
     ("restart", "重新启动"),
     ("restartHint", "按 Enter 重新启动"),
     ("restore", "还原"),
@@ -3653,7 +3637,9 @@ static PANE_GROUP_EN: &[(&str, &str)] = &[
     ("rename", "Rename"),
     ("renameTerminal", "Rename Terminal"),
     ("reopenClosed", "Reopen closed terminal"),
+    ("reopenClosedCompact", "Reopen {label}"),
     ("reopenClosedDetail", "{label} · starts fresh with the same shell and folder; the old process is gone"),
+    ("reopenClosedNote", "Starts fresh with the same shell and folder; the old process is gone"),
     ("restart", "Restart"),
     ("restartHint", "Press Enter to restart"),
     ("restore", "Restore"),
@@ -5401,7 +5387,9 @@ static TERMINAL_AREA_ZH: &[(&str, &str)] = &[
     ("closePanel", "关闭面板"),
     ("emptyHint", "也可以按"),
     ("emptyTitle", "「{project}」还没有打开终端"),
+    ("guiSessions", "AI 会话 (GUI)"),
     ("manageLaunchers", "管理启动器…"),
+    ("manageShort", "管理…"),
     ("newPanel", "新建终端面板"),
     ("newTerminal", "新建终端"),
     ("panelN", "面板 {n}"),
@@ -5415,7 +5403,9 @@ static TERMINAL_AREA_EN: &[(&str, &str)] = &[
     ("closePanel", "Close panel"),
     ("emptyHint", "or press"),
     ("emptyTitle", "No terminal open in \"{project}\""),
+    ("guiSessions", "AI Sessions (GUI)"),
     ("manageLaunchers", "Manage launchers…"),
+    ("manageShort", "Manage…"),
     ("newPanel", "New terminal panel"),
     ("newTerminal", "New Terminal"),
     ("panelN", "Panel {n}"),

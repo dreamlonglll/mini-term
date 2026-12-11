@@ -430,7 +430,12 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// B9 技能加载状态（R1#24）：补全菜单的 `agentSession.skills{Loading,Checking,LoadFailed,Retry}`（+4）
 /// → 2732；`noMatchingCommand` / `noMatchingSkill` 照 orca 改文案不改键。
 /// B9 输入框图片 chip（R1#18）：`agentSession.{imageChipLabel,imageChipRemoved}`（+2）→ 2734。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2734;
+/// GUI AI 入口合并进 `+` 胶囊分组菜单并下线多余的新建弹窗：新增 `terminalArea.{guiSessions,manageShort}`、
+/// `paneGroup.{reopenClosedCompact,reopenClosedNote}`、`agentSession.noAvailableGuiDriver`（+5），
+/// 回收下线弹窗与页签星芒钮专用键 `agentSession.{branchRequired,createButton,newSessionFirstMessage,
+/// newSessionTip,newSessionTitle,selectDriver,targetProject,useWorktree,worktreeBranchHint,
+/// worktreeCreateFailed}`（−10）→ 2729。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2729;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

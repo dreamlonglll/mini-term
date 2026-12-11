@@ -127,10 +127,10 @@ mod tool_words;
 
 pub use composer::COMPOSER_CONTEXT;
 use goal::goal_mode_available;
-pub(crate) use icons::ICON_SPARKLE;
+pub(crate) use icons::{ICON_ROTATE_CCW, ICON_SPARKLE};
 pub use interaction::{APPROVAL_CARD_CONTEXT, QUESTION_LINE_CONTEXT};
 use mt_app_core::agent_session::{is_bare_goal_command, parse_side_chat_command};
-pub use new_dialog::{open_new_session_dialog, open_new_session_dialog_at};
+pub use new_dialog::{driver_vendor, open_default_gui_session, open_gui_session};
 
 actions!(
     agent_session,

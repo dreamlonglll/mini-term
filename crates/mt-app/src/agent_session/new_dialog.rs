@@ -1,315 +1,43 @@
-//! 新建 GUI Agent Session 弹窗（选择 Claude Code / Codex / Antigravity、权限模式与可选独立 Git Worktree）。
+//! GUI Agent Session 直开入口（点击驱动胶囊或按快捷键直接新开页签，不再经新建弹窗）。
+//!
+//! 默认权限档固定为 [`PermissionMode::Auto`]（「代我审批」），工作目录直接取项目根，
+//! 进页签后底部工具栏随时可切权限 / 模型 / 推理强度 / Plan。
 
 use std::path::PathBuf;
 
-use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
-};
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use mt_app_core::agent_session::{AgentDriverKind, ComposerSubmission, PermissionMode};
+use gpui::{App, Window};
+use mt_app_core::agent_session::{AgentDriverKind, PermissionMode};
 use mt_service::agent_session::CreateSessionRequest;
-use mt_ui::icons::{AiVendor, BrandIcon};
+use mt_ui::icons::AiVendor;
 
-use crate::git::worktree::sanitize_branch_for_dir;
-use crate::i18n::{t, tr};
+use crate::i18n::t;
 use crate::notify::ToastKind;
-use crate::prompt::{DIALOG_W, confirm_footer, dialog_title, open_guarded};
 use crate::store::AppStore;
 use crate::toast;
-use crate::ui;
 
-use super::composer::permission_mode_label;
+/// 新建 GUI 会话的默认权限模式（「代我审批」）。
+pub const DEFAULT_NEW_SESSION_PERMISSION_MODE: PermissionMode = PermissionMode::Auto;
 
-const DIALOG_KIND: &str = "new-agent-session";
-
-struct NewAgentSessionForm {
-    project_id: String,
-    project_name: String,
-    project_path: PathBuf,
-    driver: AgentDriverKind,
-    mode: PermissionMode,
-    use_worktree: bool,
-    branch_input: Entity<InputState>,
-    /// 首条消息（orca 新建会话面板里嵌的 launch prompt 输入框：1 行起、最多 6 行），可留空。
-    prompt_input: Entity<TextareaState>,
-    error: Option<String>,
-    busy: bool,
-}
-
-impl NewAgentSessionForm {
-    /// 换 agent 时，新 agent 没有的权限档（如 agy 没有完全访问）回落到「请求审批」。
-    fn set_driver(&mut self, driver: AgentDriverKind) {
-        self.driver = driver;
-        if self.mode != PermissionMode::Plan
-            && !PermissionMode::modes_for(driver).contains(&self.mode)
-        {
-            self.mode = PermissionMode::Manual;
-        }
+/// GUI 驱动对应的品牌图标枚举。
+pub fn driver_vendor(driver: AgentDriverKind) -> AiVendor {
+    match driver {
+        AgentDriverKind::ClaudeStream => AiVendor::Claude,
+        AgentDriverKind::CodexAppServer => AiVendor::OpenAi,
+        AgentDriverKind::AgyAcp => AiVendor::Agy,
     }
 }
 
-impl Render for NewAgentSessionForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .text_size(ui::font_px(12.5))
-            // 目标项目提示
-            .child(
-                div()
-                    .text_size(ui::font_px(11.5))
-                    .text_color(ui::text_muted())
-                    .child(format!(
-                        "{}: {}",
-                        t("agentSession", "targetProject"),
-                        self.project_name
-                    )),
-            )
-            // 选择 AI 引擎
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_color(ui::text_secondary())
-                            .child(t("agentSession", "selectDriver")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .child(driver_pill(
-                                "drv-claude",
-                                AiVendor::Claude,
-                                "Claude Code",
-                                self.driver == AgentDriverKind::ClaudeStream,
-                                cx.listener(|this, _, _window, cx| {
-                                    this.set_driver(AgentDriverKind::ClaudeStream);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(driver_pill(
-                                "drv-codex",
-                                AiVendor::OpenAi,
-                                "Codex",
-                                self.driver == AgentDriverKind::CodexAppServer,
-                                cx.listener(|this, _, _window, cx| {
-                                    this.set_driver(AgentDriverKind::CodexAppServer);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(driver_pill(
-                                "drv-agy",
-                                AiVendor::Agy,
-                                "Antigravity (agy)",
-                                self.driver == AgentDriverKind::AgyAcp,
-                                cx.listener(|this, _, _window, cx| {
-                                    this.set_driver(AgentDriverKind::AgyAcp);
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            // 选择权限模式
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_color(ui::text_secondary())
-                            .child(t("agentSession", "permissionMode")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            // 权限档按 agent 区分（orca 每家可选的档不同）；Plan 独立于权限，另列一项
-                            .children(
-                                PermissionMode::modes_for(self.driver)
-                                    .iter()
-                                    .chain(std::iter::once(&PermissionMode::Plan))
-                                    .map(|&mode| {
-                                        choice_pill(
-                                            SharedString::from(format!("pm-{mode:?}")),
-                                            permission_mode_label(mode),
-                                            self.mode == mode,
-                                            cx.listener(move |this, _, _window, cx| {
-                                                this.mode = mode;
-                                                cx.notify();
-                                            }),
-                                        )
-                                    }),
-                            ),
-                    ),
-            )
-            // 可选独立 Git Worktree 隔离
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("agent-wt-toggle")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .text_color(ui::text_primary())
-                            .child(if self.use_worktree { "☑" } else { "☐" })
-                            .child(t("agentSession", "useWorktree"))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.use_worktree = !this.use_worktree;
-                                this.error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.use_worktree, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(ui::font_px(11.0))
-                                        .text_color(ui::text_muted())
-                                        .child(t("agentSession", "worktreeBranchHint")),
-                                )
-                                .child(Input::new(&self.branch_input)),
-                        )
-                    }),
-            )
-            // 首条消息（可选）：创建后立即作为第一条消息发出
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_color(ui::text_secondary())
-                            .child(t("agentSession", "newSessionFirstMessage")),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(ui::border_subtle())
-                            .bg(ui::bg_surface())
-                            .child(Textarea::new(&self.prompt_input).appearance(false)),
-                    ),
-            )
-            .when_some(self.error.as_ref(), |el, err| {
-                el.child(
-                    div()
-                        .text_size(ui::font_px(11.5))
-                        .text_color(ui::color_error())
-                        .child(err.clone()),
-                )
-            })
-    }
-}
-
-fn driver_pill(
-    id: impl Into<SharedString>,
-    vendor: AiVendor,
-    label: &'static str,
-    selected: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
-        .bg(if selected {
-            ui::accent_subtle()
-        } else {
-            ui::bg_surface()
-        })
-        .border_1()
-        .border_color(if selected {
-            ui::accent()
-        } else {
-            ui::border_subtle()
-        })
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .text_size(ui::font_px(12.0))
-        .text_color(if selected {
-            ui::accent()
-        } else {
-            ui::text_secondary()
-        })
-        .cursor_pointer()
-        .hover(|s| s.border_color(ui::accent()))
-        .child(
-            BrandIcon::new(Some(vendor))
-                .size(px(14.0))
-                .color(if selected {
-                    ui::accent()
-                } else {
-                    ui::text_primary()
-                }),
-        )
-        .child(label)
-        .on_click(on_click)
-}
-
-fn choice_pill(
-    id: impl Into<SharedString>,
-    label: &str,
-    active: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(5.0))
-        .border_1()
-        .cursor_pointer()
-        .when(active, |el| {
-            el.bg(ui::accent_subtle())
-                .border_color(ui::accent())
-                .text_color(ui::accent())
-        })
-        .when(!active, |el| {
-            el.bg(ui::bg_surface())
-                .border_color(ui::border_subtle())
-                .text_color(ui::text_secondary())
-                .hover(|s| s.border_color(ui::border_strong()))
-        })
-        .text_size(ui::font_px(12.0))
-        .child(label.to_string())
-        .on_click(on_click)
-}
-
-/// 打开「新建 GUI AI 会话」弹窗；对不支持的 SSH 远程项目弹提示不打开。
-pub fn open_new_session_dialog(project_id: Option<String>, window: &mut Window, cx: &mut App) {
-    open_new_session_dialog_at(project_id, None, false, window, cx);
-}
-
-/// 打开「新建 GUI AI 会话」弹窗，可指定锚点 pane（落在指定分屏叶子的 tab 栏）或新建项目级面板。
-pub fn open_new_session_dialog_at(
+/// 按指定驱动直接新开一个 GUI Agent 会话页签或面板。
+///
+/// 远程 SSH 项目暂不支持，弹提示返回 `false`。
+pub fn open_gui_session(
     project_id: Option<String>,
+    driver: AgentDriverKind,
     anchor_pane_id: Option<String>,
     new_panel: bool,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> bool {
     let store = AppStore::global(cx);
     let project = {
         let s = store.read(cx);
@@ -317,7 +45,7 @@ pub fn open_new_session_dialog_at(
         pid.and_then(|id| s.project(&id).cloned())
     };
     let Some(project) = project else {
-        return;
+        return false;
     };
 
     if store.read(cx).is_remote_project(&project.id) {
@@ -328,182 +56,25 @@ pub fn open_new_session_dialog_at(
             t("agentSession", "remoteNotSupportedYet").to_string(),
             cx,
         );
-        return;
+        return false;
     }
 
     let project_id = project.id.clone();
-    let project_name = project.name.clone();
-    let project_path = PathBuf::from(&project.path);
-
-    let default_branch = format!("agent/{}", chrono::Local::now().format("%m%d-%H%M"));
-    let branch_input = cx.new(|cx| {
-        let mut st = InputState::new(window, cx);
-        st.set_value(default_branch, window, cx);
-        st
-    });
-
-    let prompt_input = cx.new(|cx| {
-        TextareaState::new(window, cx)
-            .auto_grow(1, 6)
-            .placeholder(t("agentSession", "composerPlaceholder"))
-    });
-    let form = cx.new(|_| NewAgentSessionForm {
-        project_id,
-        project_name,
-        project_path,
-        driver: AgentDriverKind::ClaudeStream,
-        mode: PermissionMode::Manual,
-        use_worktree: false,
-        branch_input,
-        prompt_input,
-        error: None,
-        busy: false,
-    });
-
-    let form_ok = form.clone();
-    open_guarded(DIALOG_KIND, window, cx, move |dialog, _window, _cx| {
-        let form_render = form.clone();
-        let form_confirm = form_ok.clone();
-        let anchor_ok = anchor_pane_id.clone();
-        dialog
-            .w(px(DIALOG_W + 40.0))
-            .title(dialog_title(
-                DIALOG_KIND,
-                t("agentSession", "newSessionTitle"),
-            ))
-            .child(form_render)
-            .footer(confirm_footer(
-                t("agentSession", "createButton"),
-                Some(t("prompt", "cancel")),
-            ))
-            .on_ok(move |_, window, cx| {
-                let (pid, pname, ppath, driver, mode, use_wt, branch_raw, busy, first) = {
-                    let f = form_confirm.read(cx);
-                    let first = f.prompt_input.read(cx).value().trim().to_string();
-                    (
-                        f.project_id.clone(),
-                        f.project_name.clone(),
-                        f.project_path.clone(),
-                        f.driver,
-                        f.mode,
-                        f.use_worktree,
-                        f.branch_input.read(cx).value().trim().to_string(),
-                        f.busy,
-                        (!first.is_empty()).then_some(first),
-                    )
-                };
-                if busy {
-                    return false;
-                }
-
-                if !use_wt {
-                    launch_gui_session(
-                        pid,
-                        driver,
-                        ppath,
-                        None,
-                        mode,
-                        first,
-                        anchor_ok.clone(),
-                        new_panel,
-                        window,
-                        cx,
-                    );
-                    return true;
-                }
-
-                if branch_raw.is_empty() {
-                    form_confirm.update(cx, |f, cx| {
-                        f.error = Some(t("agentSession", "branchRequired").to_string());
-                        cx.notify();
-                    });
-                    return false;
-                }
-
-                form_confirm.update(cx, |f, cx| {
-                    f.busy = true;
-                    f.error = None;
-                    cx.notify();
-                });
-
-                let dir_slug = sanitize_branch_for_dir(&branch_raw);
-                let parent = ppath.parent().unwrap_or(&ppath);
-                let base_name = ppath.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-                let wt_path = parent.join(format!("{base_name}-{dir_slug}"));
-                let wt_path_str = wt_path.to_string_lossy().into_owned();
-                let branch_for_bg = branch_raw.clone();
-
-                let bg = cx.background_executor().spawn(async move {
-                    mt_project::git::add_worktree(&ppath, &wt_path_str, &branch_for_bg, true, None)
-                });
-                let anchor_bg = anchor_ok.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        let res = bg.await;
-                        let _ = cx.update(|window, cx| match res {
-                            Ok(_) => {
-                                launch_gui_session(
-                                    pid,
-                                    driver,
-                                    wt_path,
-                                    Some(branch_raw),
-                                    mode,
-                                    first,
-                                    anchor_bg,
-                                    new_panel,
-                                    window,
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                toast::push_message(
-                                    ToastKind::Error,
-                                    pid,
-                                    pname,
-                                    tr!(
-                                        "agentSession",
-                                        "worktreeCreateFailed",
-                                        err = format!("{err:#}")
-                                    ),
-                                    cx,
-                                );
-                            }
-                        });
-                    })
-                    .detach();
-                true
-            })
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn launch_gui_session(
-    project_id: String,
-    driver: AgentDriverKind,
-    cwd: PathBuf,
-    worktree_branch: Option<String>,
-    permission_mode: PermissionMode,
-    first_message: Option<String>,
-    anchor_pane_id: Option<String>,
-    new_panel: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let store = AppStore::global(cx);
+    let cwd = PathBuf::from(&project.path);
     let mgr = store.read(cx).agent_manager();
     let created = mgr.create_session(CreateSessionRequest {
         project_id: project_id.clone(),
         driver,
         cwd,
-        worktree_branch,
+        worktree_branch: None,
         model: None,
         effort: None,
-        permission_mode,
+        permission_mode: DEFAULT_NEW_SESSION_PERMISSION_MODE,
         warm_connect: true,
         ephemeral: false,
     });
-    let session_id = created.id.clone();
     store.update(cx, |store, cx| {
+        store.note_gui_driver_used(driver);
         if new_panel {
             store.open_agent_panel(&project_id, created.id, window, cx);
         } else {
@@ -511,14 +82,154 @@ fn launch_gui_session(
         }
     });
     crate::workbench_area::activate_terminal_page(window, cx);
-    // 首条消息：页签开好后立刻发出（还没连上时管理器先排队、连上后发）
-    if let Some(text) = first_message {
-        mgr.send_submission(
-            &session_id,
-            ComposerSubmission {
-                text,
-                ..ComposerSubmission::default()
-            },
+    true
+}
+
+/// 用当前首选的可用 GUI 驱动直接新开会话（供 `Ctrl+Shift+N` 快捷键使用）。
+///
+/// 优先沿用最近打开过的可用驱动，否则取本机探测到的第一个可用驱动；
+/// 远程项目或本机未检测到任何可用 CLI 时弹提示。
+pub fn open_default_gui_session(
+    project_id: Option<String>,
+    anchor_pane_id: Option<String>,
+    new_panel: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let store = AppStore::global(cx);
+    let (project, is_remote, driver) = {
+        let s = store.read(cx);
+        let pid = project_id.or_else(|| s.active_project_id.clone());
+        let project = pid.and_then(|id| s.project(&id).cloned());
+        let is_remote = project
+            .as_ref()
+            .is_some_and(|p| s.is_remote_project(&p.id));
+        let driver = (!is_remote).then(|| s.preferred_gui_driver()).flatten();
+        if !is_remote {
+            s.refresh_available_gui_drivers();
+        }
+        (project, is_remote, driver)
+    };
+    let Some(project) = project else {
+        return false;
+    };
+    if is_remote {
+        toast::push_message(
+            ToastKind::Info,
+            project.id.clone(),
+            project.name.clone(),
+            t("agentSession", "remoteNotSupportedYet").to_string(),
+            cx,
+        );
+        return false;
+    }
+    let Some(driver) = driver else {
+        toast::push_message(
+            ToastKind::Info,
+            project.id.clone(),
+            project.name.clone(),
+            t("agentSession", "noAvailableGuiDriver").to_string(),
+            cx,
+        );
+        return false;
+    };
+    open_gui_session(
+        Some(project.id),
+        driver,
+        anchor_pane_id,
+        new_panel,
+        window,
+        cx,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_gui_session_defaults_to_auto_approval_and_is_supported_by_all_drivers() {
+        assert_eq!(DEFAULT_NEW_SESSION_PERMISSION_MODE, PermissionMode::Auto);
+        for driver in AgentDriverKind::ALL {
+            assert!(
+                PermissionMode::modes_for(driver).contains(&DEFAULT_NEW_SESSION_PERMISSION_MODE),
+                "{driver:?} 必须支持默认权限档 Auto"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn open_gui_session_defaults_to_auto_and_remembers_last_driver(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Context, IntoElement, Render, div};
+        use mt_config::{AppConfig, ProjectConfig};
+
+        struct EmptyView;
+        impl Render for EmptyView {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(crate::toast::init);
+
+        let mut cfg = AppConfig::default();
+        cfg.projects.push(ProjectConfig::new(
+            "local-1",
+            "demo",
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        ));
+        let mut remote = ProjectConfig::new("remote-1", "remote", "/srv/app");
+        remote.ssh_connection_id = Some("ssh-1".into());
+        cfg.projects.push(remote);
+        let store = cx.new(|cx| AppStore::git_test_store(cfg, cx));
+        store.update(cx, |s, _| {
+            s.agent_manager().set_available_drivers(vec![
+                AgentDriverKind::ClaudeStream,
+                AgentDriverKind::CodexAppServer,
+            ]);
+        });
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let (_view, vcx) = cx.add_window_view(|_, _| EmptyView);
+
+        // 本地项目直开 Codex：默认代我审批、无 worktree、并记住最近使用的驱动
+        let opened = vcx.update(|window, cx| {
+            open_gui_session(
+                Some("local-1".into()),
+                AgentDriverKind::CodexAppServer,
+                None,
+                false,
+                window,
+                cx,
+            )
+        });
+        assert!(opened);
+
+        let (snaps, preferred) = vcx.update(|_, cx| {
+            let s = store.read(cx);
+            (s.agent_manager().all_snapshots(), s.preferred_gui_driver())
+        });
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].driver, AgentDriverKind::CodexAppServer);
+        assert_eq!(snaps[0].permission_mode, PermissionMode::Auto);
+        assert_eq!(snaps[0].worktree_branch, None);
+        assert_eq!(preferred, Some(AgentDriverKind::CodexAppServer));
+
+        // 远程 SSH 项目被拒且不创建会话
+        let opened_remote = vcx.update(|window, cx| {
+            open_gui_session(
+                Some("remote-1".into()),
+                AgentDriverKind::ClaudeStream,
+                None,
+                false,
+                window,
+                cx,
+            )
+        });
+        assert!(!opened_remote);
+        assert_eq!(
+            vcx.update(|_, cx| store.read(cx).agent_manager().all_snapshots().len()),
+            1
         );
     }
 }

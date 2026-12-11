@@ -19,7 +19,7 @@ impl Workspace {
         });
     }
 
-    /// 新建非终端 GUI Agent Session（Ctrl+Shift+N）。
+    /// 新建非终端 GUI Agent Session（Ctrl+Shift+N）：按首选可用驱动直开（默认代我审批）。
     pub(super) fn on_new_agent_session(
         &mut self,
         _: &NewAgentSession,
@@ -30,7 +30,7 @@ impl Workspace {
             return;
         }
         let anchor = self.target_pane(cx).map(|(_, pane)| pane);
-        crate::agent_session::open_new_session_dialog_at(None, anchor, false, window, cx);
+        crate::agent_session::open_default_gui_session(None, anchor, false, window, cx);
     }
 
     /// Ctrl+Shift+W = 关**整组**(原版 `closePane` 调的是 `closeLeaf`),

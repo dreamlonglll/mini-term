@@ -49,7 +49,9 @@ export const paneGroup = {
     closeSomeMessage: "确定要关闭这 {count} 个终端吗？",
     closeSomeAiMessage: "要关闭的 {total} 个终端中有 {count} 个正在运行 AI 对话，关闭后对话将被终止，确定继续吗？",
     reopenClosed: "重新打开已关闭的终端",
+    reopenClosedCompact: "重新打开 {label}",
     reopenClosedDetail: "{label} · 按原 shell 与目录新开，原进程不会恢复",
+    reopenClosedNote: "按原 shell 与目录新开，原进程不会恢复",
   },
   en: {
     closeAiTitle: "Close AI Session",
@@ -101,6 +103,8 @@ export const paneGroup = {
     closeSomeMessage: "Close these {count} terminals?",
     closeSomeAiMessage: "{count} of the {total} terminals to close are running AI sessions. Closing will terminate them. Continue?",
     reopenClosed: "Reopen closed terminal",
+    reopenClosedCompact: "Reopen {label}",
     reopenClosedDetail: "{label} · starts fresh with the same shell and folder; the old process is gone",
+    reopenClosedNote: "Starts fresh with the same shell and folder; the old process is gone",
   },
 } as const;

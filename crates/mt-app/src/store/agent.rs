@@ -59,6 +59,32 @@ impl AppStore {
         Arc::clone(&self.agent_manager)
     }
 
+    /// 读取本机可用的 GUI Agent 驱动列表（缓存，按展示顺序）。
+    pub fn available_gui_drivers(&self) -> Vec<AgentDriverKind> {
+        self.agent_manager.available_drivers()
+    }
+
+    /// 在后台静默刷新可用 GUI Agent 驱动缓存（不阻塞 UI 线程）。
+    pub fn refresh_available_gui_drivers(&self) {
+        self.agent_manager.refresh_available_drivers();
+    }
+
+    /// 选择快捷键直开 GUI 会话时优先使用的驱动：沿用最近打开过的可用驱动，否则取第一个可用项。
+    pub fn preferred_gui_driver(&self) -> Option<AgentDriverKind> {
+        let available = self.available_gui_drivers();
+        if let Some(last) = self.last_gui_driver
+            && available.contains(&last)
+        {
+            return Some(last);
+        }
+        available.into_iter().next()
+    }
+
+    /// 记下用户最近打开的 GUI 驱动，供后续快捷键沿用。
+    pub fn note_gui_driver_used(&mut self, driver: AgentDriverKind) {
+        self.last_gui_driver = Some(driver);
+    }
+
     pub fn agent_view(&self, id: &AgentSessionId) -> Option<&Entity<AgentSessionView>> {
         self.agent_views.get(id)
     }

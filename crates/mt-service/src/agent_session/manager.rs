@@ -225,6 +225,12 @@ pub struct AgentSessionManager {
     codex_unread_suggestion_turns: parking_lot::Mutex<HashMap<AgentSessionId, String>>,
     /// 技能扫描的实现与时限（R1#24，测试可换成假扫描）。
     skill_scan_config: RwLock<skills_catalog::SkillScanConfig>,
+    /// 本机探测到的可用 GUI 驱动缓存（`None` = 尚未探测）。
+    available_drivers: Arc<RwLock<Option<Vec<AgentDriverKind>>>>,
+    /// 后台正在探测可用驱动（防止连点 `+` 堆积阻塞任务）。
+    drivers_probing: Arc<AtomicBool>,
+    /// 是否启用真实本机 CLI 探测（生产 `open` 为 true，内存测试为 false 避免受宿主机 PATH 干扰）。
+    auto_probe_drivers: bool,
 }
 
 impl AgentSessionManager {
@@ -232,19 +238,22 @@ impl AgentSessionManager {
     pub fn open(data_dir: &Path, binaries: DriverBinaryConfig) -> Arc<Self> {
         let db = Arc::new(AgentSessionDb::open_or_fallback(data_dir));
         let runtime = crate::terminal_session::runtime_handle();
-        Self::from_parts(
+        let mgr = Self::from_parts(
             db,
             binaries,
             runtime,
             CheckpointNamespace::for_data_dir(data_dir),
-        )
+            true,
+        );
+        mgr.refresh_available_drivers();
+        mgr
     }
 
     /// 测试/只读入口：使用内存 SQLite 库并复跑在共享 tokio 运行时上（调用方无需依赖 `tokio`）。
     pub fn open_in_memory_shared(binaries: DriverBinaryConfig) -> Arc<Self> {
         let db = Arc::new(AgentSessionDb::open_in_memory().expect("in-memory sqlite"));
         let runtime = crate::terminal_session::runtime_handle();
-        Self::from_parts(db, binaries, runtime, random_checkpoint_ns())
+        Self::from_parts(db, binaries, runtime, random_checkpoint_ns(), false)
     }
 
     /// 无头测试入口：使用内存 SQLite 库与调用方提供的 tokio 运行时句柄。
@@ -255,6 +264,7 @@ impl AgentSessionManager {
             binaries,
             runtime,
             random_checkpoint_ns(),
+            false,
         ))
     }
 
@@ -263,6 +273,7 @@ impl AgentSessionManager {
         binaries: DriverBinaryConfig,
         runtime: Handle,
         checkpoint_ns: CheckpointNamespace,
+        auto_probe_drivers: bool,
     ) -> Arc<Self> {
         let persist = AgentPersistWriter::spawn(Arc::clone(&db));
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -285,6 +296,9 @@ impl AgentSessionManager {
             prompt_suggestion_readers: RwLock::new(HashSet::new()),
             codex_unread_suggestion_turns: parking_lot::Mutex::new(HashMap::new()),
             skill_scan_config: RwLock::default(),
+            available_drivers: Arc::new(RwLock::new(None)),
+            drivers_probing: Arc::new(AtomicBool::new(false)),
+            auto_probe_drivers,
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -389,6 +403,58 @@ impl AgentSessionManager {
             .set_binary_override(binaries.codex_path.clone());
         self.agy_pool.set_binary_override(binaries.agy_path.clone());
         *self.binaries.write() = binaries;
+        if self.auto_probe_drivers {
+            self.refresh_available_drivers();
+        }
+    }
+
+    /// 读取本机可用的 GUI 驱动列表（按展示序缓存）。
+    ///
+    /// 生产实例在启动时即异步探测；若极早被调用时尚未完成，同步补探一次避免首次点击读空。
+    /// 内存测试实例默认不扫宿主机 PATH，除非测试通过 [`Self::set_available_drivers`] 注入。
+    pub fn available_drivers(&self) -> Vec<AgentDriverKind> {
+        if let Some(cached) = self.available_drivers.read().as_ref() {
+            return cached.clone();
+        }
+        if !self.auto_probe_drivers {
+            return Vec::new();
+        }
+        let bins = self.binaries.read().clone();
+        let detected = super::transport::probe_available_drivers(&bins);
+        *self.available_drivers.write() = Some(detected.clone());
+        detected
+    }
+
+    /// 异步在后台刷新本机可用的 GUI 驱动缓存（已有在途探测时跳过，不阻塞调用线程）。
+    pub fn refresh_available_drivers(&self) {
+        if !self.auto_probe_drivers {
+            return;
+        }
+        if self
+            .drivers_probing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let bins = self.binaries.read().clone();
+        let cache = Arc::clone(&self.available_drivers);
+        let probing = Arc::clone(&self.drivers_probing);
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                super::transport::probe_available_drivers(&bins)
+            })
+            .await;
+            if let Ok(detected) = res {
+                *cache.write() = Some(detected);
+            }
+            probing.store(false, Ordering::Release);
+        });
+    }
+
+    /// 直接写入可用驱动列表（供单测构造确定场景）。
+    pub fn set_available_drivers(&self, drivers: Vec<AgentDriverKind>) {
+        *self.available_drivers.write() = Some(drivers);
     }
 
     /// 读取单个会话的完整快照（供 GPUI 渲染）。
@@ -3385,6 +3451,7 @@ mod tab_order_tests {
             DriverBinaryConfig::default(),
             crate::terminal_session::runtime_handle(),
             random_checkpoint_ns(),
+            false,
         )
     }
 
@@ -3469,6 +3536,7 @@ mod connect_failure_tests {
             },
             crate::terminal_session::runtime_handle(),
             random_checkpoint_ns(),
+            false,
         )
     }
 
