@@ -68,8 +68,8 @@ pub use prompt_suggestion::*;
 pub use prompts::*;
 pub use queue::{QueuedEditOutcome, SendAllBlock};
 pub use reducer::{
-    PersistDelta, ReduceEffects, SEND_FAILED_CODE, StatusChangeNotice, classify_error_notice,
-    classify_tool_category, coalesce_driver_events, effective_notice_action,
+    CONNECT_FAILED_CODE, PersistDelta, ReduceEffects, SEND_FAILED_CODE, StatusChangeNotice,
+    classify_error_notice, classify_tool_category, coalesce_driver_events, effective_notice_action,
     reconcile_interrupted_on_load, reduce_event, reduce_events_batch,
 };
 pub use row_diff::{KeyedRow, RowDiff, diff_keyed_rows};
