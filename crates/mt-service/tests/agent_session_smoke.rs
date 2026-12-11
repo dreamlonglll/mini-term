@@ -4615,3 +4615,669 @@ rl.on('close', () => process.exit(0));
     });
     let _ = fs::remove_dir_all(&dir);
 }
+
+const MOCK_AGY_MCP_APPROVAL_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let sessSeq = 1;
+let permSeq = 1;
+const sessions = new Map();
+const pendingPerms = new Map();
+
+function buildConfigOptions(st) {
+  return [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: st.model,
+      options: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }
+      ]
+    },
+    {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: st.mode,
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'accept-edits', name: 'Accept edits' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan' }
+      ]
+    }
+  ];
+}
+
+function sendNextStep(ctx) {
+  const step = ctx.steps[ctx.idx];
+  if (!step) {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: ctx.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `completed:${ctx.approved}` }
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      id: ctx.promptRpcId,
+      result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } }
+    });
+    return;
+  }
+  const pid = `mcp-perm-${permSeq++}`;
+  pendingPerms.set(pid, { ctx, step });
+  send({
+    jsonrpc: '2.0',
+    id: pid,
+    method: 'session/request_permission',
+    params: {
+      sessionId: ctx.sessionId,
+      toolCall: {
+        toolCallId: `call_${pid}`,
+        name: 'call_mcp_tool',
+        kind: 'execute',
+        title: `MCP Tool ${step.tool}`,
+        rawInput: {
+          ServerName: step.server,
+          ToolName: step.tool,
+          Arguments: { path: step.path }
+        }
+      },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' }
+      ]
+    }
+  });
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    if (!msg.params?.clientCapabilities?.elicitation?.form) {
+      process.stderr.write('MISSING elicitation.form CAPABILITY\n');
+      process.exit(97);
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: 'Mock Agy MCP', version: '1.5.29' } }
+    });
+  } else if (msg.method === 'session/new') {
+    const sid = `agy-mcp-${sessSeq++}`;
+    const st = { model: 'gemini-4-neon', mode: 'default' };
+    sessions.set(sid, st);
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: sid, configOptions: buildConfigOptions(st) }
+    });
+  } else if (msg.method === 'session/set_config_option') {
+    const { sessionId, configId, value } = msg.params;
+    const st = sessions.get(sessionId);
+    if (st) {
+      if (configId === 'model') st.model = value;
+      if (configId === 'mode') st.mode = value;
+    }
+    const cfg = buildConfigOptions(st);
+    send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: cfg } });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: cfg } }
+    });
+  } else if (msg.method === 'session/prompt') {
+    const text = msg.params?.prompt?.find((b) => b.type === 'text')?.text || '';
+    if (text === 'ask-qa') {
+      const eid = `elicit-${permSeq++}`;
+      pendingPerms.set(eid, {
+        kind: 'elicit',
+        sessionId: msg.params.sessionId,
+        promptRpcId: msg.id
+      });
+      send({
+        jsonrpc: '2.0',
+        id: eid,
+        method: 'elicitation/create',
+        params: {
+          sessionId: msg.params.sessionId,
+          toolCallId: `call_${eid}`,
+          mode: 'form',
+          message: 'The agent has 2 questions.',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              q1: {
+                type: 'string',
+                title: '清理范围',
+                oneOf: [
+                  { const: '1', title: '(Recommended) 仅清理增量缓存' },
+                  { const: '2', title: '清空整个 target' }
+                ]
+              },
+              q1_other: { type: 'string', title: 'Other' },
+              q2: {
+                type: 'array',
+                title: '保留哪些目录',
+                items: {
+                  anyOf: [
+                    { const: '1', title: 'deps' },
+                    { const: '2', title: 'wt-mgui' }
+                  ]
+                }
+              },
+              q2_other: { type: 'string', title: 'Other' }
+            }
+          }
+        }
+      });
+      return;
+    }
+    const ctx = {
+      sessionId: msg.params.sessionId,
+      promptRpcId: msg.id,
+      idx: 0,
+      approved: 0,
+      steps: [
+        { server: 'ai-memory', tool: 'memory_read_page', path: 'a.md' },
+        { server: 'ai-memory', tool: 'memory_read_page', path: 'b.md' },
+        { server: 'ai-memory', tool: 'memory_delete_page', path: 'c.md' }
+      ]
+    };
+    sendNextStep(ctx);
+  } else if (msg.id && msg.result && pendingPerms.has(msg.id)) {
+    const entry = pendingPerms.get(msg.id);
+    pendingPerms.delete(msg.id);
+    if (entry.kind === 'elicit') {
+      const res = msg.result;
+      if (res?.action === 'accept') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: entry.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `qa:${JSON.stringify(res.content)}` }
+            }
+          }
+        });
+        send({
+          jsonrpc: '2.0',
+          id: entry.promptRpcId,
+          result: { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 12 } }
+        });
+      } else {
+        send({
+          jsonrpc: '2.0',
+          id: entry.promptRpcId,
+          result: { stopReason: 'cancelled' }
+        });
+      }
+      return;
+    }
+    const { ctx } = entry;
+    if (msg.result?.outcome?.outcome === 'cancelled') {
+      send({
+        jsonrpc: '2.0',
+        id: ctx.promptRpcId,
+        result: { stopReason: 'cancelled' }
+      });
+      return;
+    }
+    if (msg.result?.outcome?.outcome === 'selected' && msg.result?.outcome?.optionId === 'allow') {
+      ctx.approved++;
+    }
+    ctx.idx++;
+    sendNextStep(ctx);
+  } else if (msg.method === 'session/close') {
+    sessions.delete(msg.params.sessionId);
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// 端到端回归：
+/// 1. `agy acp` 仅提供 `allow_once`/`reject_once` 时，MCP 工具点一次「本会话允许」后同工具后续自动放行，
+///    但同 server 下的其他 MCP 工具仍会询问；且卡片按 Generic 渲染、不再误判为 Command；
+/// 2. `FullAccess` 按会话隔离自动放行，切模型不丢 `FullAccess`，切进 `Plan` 立即停止自动放行，
+///    同进程里的 `Manual` 会话不受影响。
+#[test]
+fn agy_mcp_session_allow_and_full_access_isolation_smoke() {
+    use mt_app_core::agent_session::ApprovalDetail;
+
+    let dir = make_temp_dir("agy-mcp-approval-smoke");
+    let agy_bin = write_node_mock_bin(&dir, "mock-agy-mcp", MOCK_AGY_MCP_APPROVAL_JS);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: None,
+                agy_path: Some(agy_bin),
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        // ── 场景 1：Auto 模式下的 MCP 卡片分类与「本会话允许」精确匹配 ──
+        let s1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Auto,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        mgr.send_submission_async(
+            &s1.id,
+            ComposerSubmission {
+                text: "mcp-repeat".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 第 1 次 memory_read_page 弹窗：必须是 Generic（不是 Command），且带 acceptForSession
+        let req1 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s1.id)
+                    && let Some(PendingInteraction::ToolApproval {
+                        request_id,
+                        tool_name,
+                        detail,
+                        available_decisions,
+                        ..
+                    }) = snap.pending_interactions.first()
+                {
+                    return (
+                        request_id.clone(),
+                        tool_name.clone(),
+                        detail.clone(),
+                        available_decisions.clone(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected first MCP permission prompt");
+        assert_eq!(req1.1, "ai-memory / memory_read_page");
+        assert!(matches!(req1.2, ApprovalDetail::Generic { .. }));
+        assert!(req1.3.iter().any(|d| d == "acceptForSession"));
+
+        // 点「本会话允许」：第 2 次 memory_read_page 应自动放行，直接跳到第 3 次 memory_delete_page
+        mgr.reply_interaction_async(
+            &s1.id,
+            InteractionReply::Approval {
+                request_id: req1.0,
+                decision: ApprovalDecision::AllowForSession,
+            },
+        )
+        .await
+        .unwrap();
+
+        let req3 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s1.id)
+                    && let Some(PendingInteraction::ToolApproval {
+                        request_id,
+                        tool_name,
+                        ..
+                    }) = snap.pending_interactions.first()
+                {
+                    return (request_id.clone(), tool_name.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected prompt for different MCP tool memory_delete_page");
+        assert_eq!(
+            req3.1, "ai-memory / memory_delete_page",
+            "第二次 memory_read_page 应自动放行，只为不同工具 memory_delete_page 弹窗"
+        );
+
+        mgr.reply_interaction_async(
+            &s1.id,
+            InteractionReply::Approval {
+                request_id: req3.0,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap1 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s1.id).unwrap();
+                if st.status == AgentRunStatus::Idle {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("s1 turn should complete");
+        assert!(
+            snap1
+                .turns
+                .last()
+                .unwrap()
+                .items
+                .iter()
+                .any(|it| matches!(it, TimelineItem::AssistantText { markdown, .. } if markdown.contains("completed:3"))),
+            "3 次 MCP 调用都应执行通过"
+        );
+
+        // ── 场景 2：FullAccess 按会话隔离、切模型不丢、进 Plan 立即停用 ──
+        let s2 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::FullAccess,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.ensure_connected(&s2.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            mgr.snapshot(&s2.id).unwrap().permission_mode,
+            PermissionMode::FullAccess,
+            "握手后应保持完全访问，不被服务端回报的 auto 冲掉"
+        );
+
+        // 切模型后仍保持 FullAccess
+        mgr.set_model(&s2.id, "gemini-4-hydrogen".into());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = mgr.snapshot(&s2.id).unwrap();
+                if st.model.as_deref() == Some("gemini-4-hydrogen") {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("model switch should finish");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            mgr.snapshot(&s2.id).unwrap().permission_mode,
+            PermissionMode::FullAccess,
+            "切模型后 config_option_update 不应把完全访问冲回 Auto"
+        );
+
+        // FullAccess 会话发消息：3 次 MCP 审批全部静默自动放行
+        mgr.send_submission_async(
+            &s2.id,
+            ComposerSubmission {
+                text: "mcp-repeat".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let snap2 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s2.id).unwrap();
+                if st.status == AgentRunStatus::Idle {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("FullAccess turn should auto-approve all MCP calls");
+        assert!(snap2.pending_interactions.is_empty());
+        assert!(
+            snap2
+                .turns
+                .last()
+                .unwrap()
+                .items
+                .iter()
+                .any(|it| matches!(it, TimelineItem::AssistantText { markdown, .. } if markdown.contains("completed:3")))
+        );
+
+        // 同进程里的 Manual 会话 s3 绝不被 s2 的 FullAccess 污染
+        let s3 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.send_submission_async(
+            &s3.id,
+            ComposerSubmission {
+                text: "mcp-repeat".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let s3_perm = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s3.id)
+                    && let Some(PendingInteraction::ToolApproval { request_id, .. }) =
+                        snap.pending_interactions.first()
+                {
+                    return request_id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Manual session must still prompt even when sibling session is FullAccess");
+        mgr.reply_interaction_async(
+            &s3.id,
+            InteractionReply::Approval {
+                request_id: s3_perm,
+                decision: ApprovalDecision::CancelTurn,
+            },
+        )
+        .await
+        .unwrap();
+
+        // s2 切进 Plan 后立即停止自动放行，切回 FullAccess 后恢复自动放行
+        mgr.set_permission_mode(&s2.id, PermissionMode::Plan);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            mgr.snapshot(&s2.id).unwrap().permission_mode,
+            PermissionMode::Plan
+        );
+        mgr.send_submission_async(
+            &s2.id,
+            ComposerSubmission {
+                text: "mcp-repeat".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let s2_plan_perm = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s2.id)
+                    && let Some(PendingInteraction::ToolApproval { request_id, .. }) =
+                        snap.pending_interactions.first()
+                {
+                    return request_id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Plan mode must not auto-approve");
+        mgr.reply_interaction_async(
+            &s2.id,
+            InteractionReply::Approval {
+                request_id: s2_plan_perm,
+                decision: ApprovalDecision::CancelTurn,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mgr.snapshot(&s2.id).unwrap().status == AgentRunStatus::Idle {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Plan turn should settle");
+
+        mgr.set_permission_mode(&s2.id, PermissionMode::FullAccess);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            mgr.snapshot(&s2.id).unwrap().permission_mode,
+            PermissionMode::FullAccess
+        );
+        mgr.send_submission_async(
+            &s2.id,
+            ComposerSubmission {
+                text: "mcp-repeat".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let snap2_again = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s2.id).unwrap();
+                if st.status == AgentRunStatus::Idle && st.turns.len() == 3 {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("FullAccess restored should auto-approve again");
+        assert!(snap2_again.pending_interactions.is_empty());
+
+        // ── 场景 3：即使处于 FullAccess，elicitation/create QA 提问卡仍会弹出并正常提交回传 ──
+        mgr.send_submission_async(
+            &s2.id,
+            ComposerSubmission {
+                text: "ask-qa".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        let qa_req = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s2.id)
+                    && let Some(PendingInteraction::UserQuestion {
+                        request_id,
+                        questions,
+                        ..
+                    }) = snap.pending_interactions.first()
+                {
+                    return (request_id.clone(), questions.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("FullAccess session must still surface elicitation/create QA card");
+        assert_eq!(qa_req.1.len(), 2);
+        assert_eq!(qa_req.1[0].question, "清理范围");
+        assert!(qa_req.1[0].allow_other);
+        assert_eq!(qa_req.1[1].question, "保留哪些目录");
+        assert!(qa_req.1[1].multi_select);
+
+        let mut qa_answers = std::collections::HashMap::new();
+        qa_answers.insert("q1".into(), "(Recommended) 仅清理增量缓存".into());
+        qa_answers.insert("q2".into(), "deps, wt-mgui, custom-dir".into());
+        mgr.reply_interaction_async(
+            &s2.id,
+            InteractionReply::QuestionAnswers {
+                request_id: qa_req.0,
+                answers: qa_answers,
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap2_qa = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s2.id).unwrap();
+                if st.status == AgentRunStatus::Idle && st.turns.len() == 4 {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("QA turn should complete with encoded answers");
+        let qa_reply_text = snap2_qa
+            .turns
+            .last()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|it| match it {
+                TimelineItem::AssistantText { markdown, .. } => Some(markdown.as_str()),
+                _ => None,
+            })
+            .expect("expected assistant reply");
+        assert!(
+            qa_reply_text.contains(r#""q1":"1""#)
+                && qa_reply_text.contains(r#""q2":["1","2"]"#)
+                && qa_reply_text.contains(r#""q2_other":"custom-dir""#),
+            "unexpected elicitation response payload: {qa_reply_text}"
+        );
+
+        mgr.close_tab(&s1.id);
+        mgr.close_tab(&s2.id);
+        mgr.close_tab(&s3.id);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}

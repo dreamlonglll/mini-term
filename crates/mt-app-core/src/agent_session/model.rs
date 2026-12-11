@@ -165,8 +165,14 @@ impl PermissionMode {
                 Self::FullAccess,
             ],
             AgentDriverKind::CodexAppServer => &[Self::Manual, Self::Auto, Self::FullAccess],
-            // agy 的 ACP `mode` 只有 default / accept-edits / auto / plan，没有完全放行
-            AgentDriverKind::AgyAcp => &[Self::Manual, Self::AcceptEdits, Self::Auto],
+            // agy 的 ACP 线缆模式只有 default / accept-edits / auto / plan；
+            // FullAccess 底层传 auto，并由宿主按会话自动放行仍升级上来的审批请求
+            AgentDriverKind::AgyAcp => &[
+                Self::Manual,
+                Self::AcceptEdits,
+                Self::Auto,
+                Self::FullAccess,
+            ],
         }
     }
 
@@ -225,7 +231,8 @@ impl PermissionMode {
     }
 
     /// ACP `mode` 配置项线缆取值（实测 `agy acp`: `default` / `accept-edits` / `auto` / `plan`）。
-    /// agy 没有完全放行，`FullAccess` 退到 `auto`（选择器里本来也不列）。
+    /// ACP 协议本身没有完全放行档：`FullAccess` 下传 `"auto"`，再由宿主 `AgyAcpProcess` 对该会话
+    /// 自动放行仍升级上来的 `session/request_permission`。
     pub fn as_acp_mode(self) -> &'static str {
         match self {
             Self::Manual => "default",
