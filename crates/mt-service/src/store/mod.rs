@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use mt_app_core::tree::{PaneState, ProjectPanel, SplitNode, StatusLight};
+use mt_app_core::tree::{PaneState, PaneStatus, ProjectPanel, SplitNode, StatusLight};
 use mt_config::AppConfig;
 use mt_i18n::tr;
 
@@ -253,6 +253,72 @@ pub struct PendingAlert {
     pub sound_path: Option<String>,
     /// 要推的远程通知（`plan.remote` 有值时由 store 拼好：配置快照 + 文案 + 手机端链接）。
     pub remote: Option<RemoteAlert>,
+    /// 这次提醒的来历，响铃时落进日志（见 [`AlertOrigin`]）。
+    pub origin: AlertOrigin,
+}
+
+/// 提醒来自哪条路。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertSource {
+    /// 终端 pane：hook / OSC 7501 / 输入检测降级路径上报的状态变化。
+    Terminal { pty_id: u32 },
+    /// 原生 GUI AI 会话（`AgentSessionManager` 的状态通知）。
+    AgentSession,
+}
+
+/// 一次提醒是哪个 pane、因为哪次状态变化触发的。
+///
+/// 只用于日志：响铃时由 mt-app 的 `deliver_app_alert` 记一行 `[alert]`。几声提示音挨得太近时，
+/// 用户会听成「莫名其妙的一连串」，靠这一行对上每声的来源。它不参与任何判定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertOrigin {
+    pub source: AlertSource,
+    /// 完成账本里的 pane 键：终端 pane id，或 GUI 会话的 `agent:<uuid>`。
+    pub pane_id: String,
+    /// 哪家 AI：终端取 hook 上报的、退到 pane 上认出的；GUI 取驱动名。
+    pub agent: Option<String>,
+    pub old_status: PaneStatus,
+    pub new_status: PaneStatus,
+    /// 变化前黄灯亮没亮（待确认只在它没亮时才响）。
+    pub old_attention: bool,
+    /// 成因（hook 事件名等）。终端降级路径与 GUI 会话不带成因的迁移为 `None`。
+    pub cause: Option<String>,
+}
+
+impl AlertOrigin {
+    /// 响的是哪一种。成因属于待确认类就是「待确认」，否则是「完成」：与
+    /// `DoneTracker::apply` 的两个分支同一判据（完成只认无成因或 `Stop`，两类不相交）。
+    pub fn kind_label(&self) -> &'static str {
+        if self
+            .cause
+            .as_deref()
+            .is_some_and(mt_ai::is_attention_cause)
+        {
+            "待确认"
+        } else {
+            "完成"
+        }
+    }
+}
+
+impl std::fmt::Display for AlertOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "kind={} ", self.kind_label())?;
+        match self.source {
+            AlertSource::Terminal { pty_id } => write!(f, "source=terminal pty_id={pty_id} ")?,
+            AlertSource::AgentSession => f.write_str("source=gui ")?,
+        }
+        write!(
+            f,
+            "pane={} agent={} status={}->{} attention_before={} cause={}",
+            self.pane_id,
+            self.agent.as_deref().unwrap_or("-"),
+            self.old_status.as_str(),
+            self.new_status.as_str(),
+            self.old_attention,
+            self.cause.as_deref().unwrap_or("-"),
+        )
+    }
 }
 
 /// 启动时持久化层的降级：本次运行哪些改动存不下来，以及原因。
@@ -388,6 +454,52 @@ pub fn apply_layout_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn origin(source: AlertSource, cause: Option<&str>) -> AlertOrigin {
+        AlertOrigin {
+            source,
+            pane_id: "pane-1".into(),
+            agent: Some("claude-code".into()),
+            old_status: PaneStatus::AiWorking,
+            new_status: PaneStatus::AiIdle,
+            old_attention: false,
+            cause: cause.map(str::to_string),
+        }
+    }
+
+    /// 响铃日志一行写全来源、迁移与成因：排查连串提示音全靠 grep 这几个字段。
+    #[test]
+    fn 响铃来历按字段拼成一行() {
+        let terminal = origin(AlertSource::Terminal { pty_id: 5 }, Some("Stop"));
+        assert_eq!(
+            terminal.to_string(),
+            "kind=完成 source=terminal pty_id=5 pane=pane-1 agent=claude-code \
+             status=ai-working->ai-idle attention_before=false cause=Stop"
+        );
+
+        // GUI 会话、不带成因、拿不到 agent：缺的字段写 `-`，不留空
+        let mut gui = origin(AlertSource::AgentSession, None);
+        gui.pane_id = "agent:abc".into();
+        gui.agent = None;
+        assert_eq!(
+            gui.to_string(),
+            "kind=完成 source=gui pane=agent:abc agent=- \
+             status=ai-working->ai-idle attention_before=false cause=-"
+        );
+    }
+
+    /// 「待确认」与「完成」放同一个声音，日志里得分得清：判据与 DoneTracker 的两个分支一致。
+    #[test]
+    fn 响铃种类按成因区分完成与待确认() {
+        for cause in ["PermissionRequest", "Elicitation", "StopFailure"] {
+            let o = origin(AlertSource::Terminal { pty_id: 1 }, Some(cause));
+            assert_eq!(o.kind_label(), "待确认", "{cause}");
+        }
+        for cause in [None, Some("Stop")] {
+            let o = origin(AlertSource::AgentSession, cause);
+            assert_eq!(o.kind_label(), "完成", "{cause:?}");
+        }
+    }
 
     #[test]
     fn 只读状态的提示正文按降级路数拼() {

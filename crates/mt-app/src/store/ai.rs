@@ -20,7 +20,7 @@ use super::pure::{
     AiProjects, DoneScope, PendingFork, TitleBarLight, collect_ai_projects,
     compute_title_bar_light, find_pane_of_pty, push_lineage_edge, resolve_fork_edge,
 };
-use super::{AppStore, PendingAlert, ProjectState, StoreEvent};
+use super::{AlertOrigin, AlertSource, AppStore, PendingAlert, ProjectState, StoreEvent};
 
 impl AppStore {
     // === AI 任务标记(⚑)===
@@ -483,6 +483,17 @@ impl AppStore {
                     project_id: owner,
                     sound_path: self.config.ai_completion_sound_path.clone(),
                     remote,
+                    origin: AlertOrigin {
+                        source: AlertSource::Terminal {
+                            pty_id: change.pty_id,
+                        },
+                        pane_id,
+                        agent,
+                        old_status,
+                        new_status: status,
+                        old_attention,
+                        cause: change.cause,
+                    },
                 })
             }
             AiEvent::Session(identity) => {

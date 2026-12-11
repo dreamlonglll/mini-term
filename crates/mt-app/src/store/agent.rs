@@ -17,7 +17,7 @@ use crate::notify::StatusTransition;
 use crate::tree::{AiSessionRef, PaneState, PaneStatus, ProjectPanel, SplitNode, StatusLight};
 
 use super::events::StoreChanged;
-use super::{AppStore, PendingAlert, StoreEvent};
+use super::{AlertOrigin, AlertSource, AppStore, PendingAlert, StoreEvent};
 
 /// `AppStore` 缓存的单个 GUI 会话轻量摘要（供页签标题、状态同步与 `SessionPanel` 去重查询）。
 #[derive(Clone, Debug)]
@@ -717,6 +717,15 @@ impl AppStore {
                     project_id: ev.project_id.clone(),
                     sound_path: self.config.ai_completion_sound_path.clone(),
                     remote,
+                    origin: AlertOrigin {
+                        source: AlertSource::AgentSession,
+                        pane_id: tracker_id,
+                        agent: agent_label,
+                        old_status: notice.old_status,
+                        new_status: notice.new_status,
+                        old_attention: notice.old_attention,
+                        cause: notice.cause.map(str::to_string),
+                    },
                 });
             }
         }

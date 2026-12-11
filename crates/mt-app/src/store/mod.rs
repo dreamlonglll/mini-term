@@ -85,7 +85,8 @@ pub use agent::AgentTabSummary;
 pub use events::{ConfigSection, StoreEvent};
 pub use layout::{GIT_DETAIL_MAX_WIDTH, GIT_DETAIL_MIN_WIDTH, RIGHT_DRAWER_MIN_WIDTH};
 pub use mt_service::store::{
-    PendingAlert, ProjectState, ReadOnlyState, SshAssocOutcome, UsagePrefs,
+    AlertOrigin, AlertSource, PendingAlert, ProjectState, ReadOnlyState, SshAssocOutcome,
+    UsagePrefs,
 };
 pub use projects::worktree_dismiss_key;
 pub use ssh::SshSaveError;
