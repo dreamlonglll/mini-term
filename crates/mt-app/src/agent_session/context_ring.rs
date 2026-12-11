@@ -195,6 +195,7 @@ pub(super) fn render_context_embedded(
         div()
             .id("agent-context-embedded")
             .w_full()
+            .overflow_hidden()
             .mt(px(4.0))
             .pt(px(10.0))
             .px(px(10.0))
@@ -218,6 +219,7 @@ fn render_context_summary_body(
 
     let readout = match (summary.used_tokens, summary.window_tokens) {
         (Some(used), Some(window)) => ui::mono(div())
+            .flex_none()
             .flex()
             .items_baseline()
             .gap(px(4.0))
@@ -230,6 +232,7 @@ fn render_context_summary_body(
             .child(div().text_color(tokens.text_hint).child("·"))
             .child(div().text_color(pct_color).child(pct_label)),
         _ => ui::mono(div())
+            .flex_none()
             .text_size(typo.xs_size())
             .text_color(pct_color)
             .child(pct_label),
@@ -240,7 +243,7 @@ fn render_context_summary_body(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        // 标题行 + 6px 进度条
+        // 标题行 + 6px 进度条（窄面板收进「…」时允许标题与读数优雅折行，避免右缘裁切）
         .child(
             div()
                 .flex()
@@ -248,10 +251,13 @@ fn render_context_summary_body(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .w_full()
                         .flex()
+                        .flex_wrap()
                         .items_baseline()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap_x(px(8.0))
+                        .gap_y(px(2.0))
                         .child(
                             div()
                                 .text_size(typo.xs_size())
