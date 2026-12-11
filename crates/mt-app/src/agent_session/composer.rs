@@ -1949,15 +1949,6 @@ fn render_completion_popup(
     typo: ChatTypography,
     cx: &mut Context<AgentSessionView>,
 ) -> AnyElement {
-    let has_skills = view
-        .snapshot(cx)
-        .is_some_and(|st| !st.available_skills.is_empty());
-    let empty_text = match popup.kind {
-        CompletionKind::File => t("agentSession", "noMatchingFile"),
-        CompletionKind::Command if has_skills => t("agentSession", "noMatchingCommandOrSkill"),
-        CompletionKind::Command => t("agentSession", "noMatchingCommand"),
-        CompletionKind::Skill => t("agentSession", "noMatchingSkill"),
-    };
     let mono = crate::pane_preview::preview_style(view.store.read(cx)).font_family;
     let show_headers = super::completion_shows_group_headers(popup);
 
@@ -1972,7 +1963,8 @@ fn render_completion_popup(
     };
 
     let mut rows: Vec<AnyElement> = Vec::new();
-    if popup.items.is_empty() {
+    // `/` 与 `$` 菜单的加载状态与空文案排在条目之后（`skills_menu`，R1#24）
+    if popup.items.is_empty() && popup.kind == CompletionKind::File {
         if popup.loading {
             rows.push(status_row(
                 t("agentSession", "loadingFiles").into(),
@@ -1984,7 +1976,10 @@ fn render_completion_popup(
                 tokens.error,
             ));
         } else {
-            rows.push(status_row(empty_text.into(), tokens.text_muted));
+            rows.push(status_row(
+                t("agentSession", "noMatchingFile").into(),
+                tokens.text_muted,
+            ));
         }
     }
     let mut last_group: Option<CompletionGroup> = None;
@@ -1998,18 +1993,9 @@ fn render_completion_popup(
                 CompletionGroup::Commands => t("agentSession", "completionGroupCommands"),
                 _ => t("agentSession", "completionGroupSkills"),
             };
-            // 2xs、semibold、大写、字距 0.05em、`px-2 pt-1.5 pb-1`
-            rows.push(
-                div()
-                    .px(px(8.0))
-                    .pt(px(6.0))
-                    .pb(px(4.0))
-                    .text_size(typo.xxs_size())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(tokens.text_subtle)
-                    .child(label.to_uppercase())
-                    .into_any_element(),
-            );
+            rows.push(super::skills_menu::completion_group_heading(
+                label, tokens, typo,
+            ));
         }
         let selected = idx == popup.selected;
         let row = div()
@@ -2137,6 +2123,13 @@ fn render_completion_popup(
         };
         rows.push(row.into_any_element());
     }
+    rows.extend(super::skills_menu::render_skill_menu_rows(
+        popup,
+        show_headers,
+        tokens,
+        typo,
+        cx,
+    ));
 
     let mut column = div().w_full();
     if let Some(w) = typo.max_width_px {

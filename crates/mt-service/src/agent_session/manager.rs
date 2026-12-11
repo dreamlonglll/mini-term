@@ -9,14 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
-use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
     DriverEvent, ForkMode, ForkOrigin, HistoryFindEntry, InteractionRecord, InteractionReply,
     MessageAttachment, NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode,
     PlanRecordOutcome, QuestionRecordAnswer, QueuedEditOutcome, RailOutlineEntry, ReplyQuote,
-    SkillOption, StatusChangeNotice, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
+    StatusChangeNotice, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
     build_fork_catch_up_prompt, collect_edit_touched_paths, fork_mode, inherit_turns_for_fork,
     is_skill_reload_command, reconcile_interrupted_on_load, reduce_events_batch,
     with_history_catch_up,
@@ -35,6 +34,9 @@ use super::store::{AgentPersistWriter, AgentSessionDb, ThreadWritePatch, TurnsPa
 mod async_questions;
 mod goal;
 mod prompt_suggestions;
+mod skills_catalog;
+
+pub use skills_catalog::{SKILL_SCAN_TIMEOUT, SkillScanner};
 
 /// 按用户消息「回到此处（Rewind）」的返回结果，供 UI 回填主输入框并展示提示。
 #[derive(Clone, Debug, Default)]
@@ -167,6 +169,8 @@ struct SessionSlot {
     /// （`system/status`）会把会话的 `permission_mode` 改成退到的那档，所以意图单独记在这里；
     /// 之后再选别的档就作废，拉起进程时消费。只在内存里（重启应用后按落库的实时档启动）。
     full_access_on_launch: AtomicBool,
+    /// 技能目录的扫描进度（R1#24，见 `skills_catalog`）。只在内存里。
+    skill_scan: parking_lot::Mutex<mt_app_core::agent_session::SkillCatalogScan>,
 }
 
 impl SessionSlot {
@@ -181,6 +185,7 @@ impl SessionSlot {
             active_checkpoint: RwLock::new(None),
             pump_abort: parking_lot::Mutex::new(None),
             full_access_on_launch: AtomicBool::new(false),
+            skill_scan: parking_lot::Mutex::default(),
         }
     }
 
@@ -218,6 +223,8 @@ pub struct AgentSessionManager {
     prompt_suggestion_readers: RwLock<HashSet<AgentSessionId>>,
     /// Codex：没人看时正常结束的回合（orca `unreadTurnId`），读者回来时补问一次。
     codex_unread_suggestion_turns: parking_lot::Mutex<HashMap<AgentSessionId, String>>,
+    /// 技能扫描的实现与时限（R1#24，测试可换成假扫描）。
+    skill_scan_config: RwLock<skills_catalog::SkillScanConfig>,
 }
 
 impl AgentSessionManager {
@@ -277,6 +284,7 @@ impl AgentSessionManager {
             prompt_suggestions: AtomicBool::new(true),
             prompt_suggestion_readers: RwLock::new(HashSet::new()),
             codex_unread_suggestion_turns: parking_lot::Mutex::new(HashMap::new()),
+            skill_scan_config: RwLock::default(),
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -374,44 +382,6 @@ impl AgentSessionManager {
                 .await;
             });
         }
-    }
-
-    /// 在后台线程池刷新指定会话工作区的本地 Skills 清单（冷态也可即时提供 `/` 与 `$` 补全）。
-    pub fn refresh_skills(self: &Arc<Self>, id: &AgentSessionId) {
-        let Some(slot) = self.sessions.read().get(id).cloned() else {
-            return;
-        };
-        let (driver, cwd) = {
-            let st = slot.state.read();
-            (st.driver, st.cwd.clone())
-        };
-        let kind = match driver {
-            AgentDriverKind::ClaudeStream => AgentKind::Claude,
-            AgentDriverKind::CodexAppServer => AgentKind::Codex,
-            AgentDriverKind::AgyAcp => AgentKind::Agy,
-        };
-        let mgr = Arc::clone(self);
-        let sid = id.clone();
-        self.runtime.spawn(async move {
-            let discovered: Vec<SkillOption> = tokio::task::spawn_blocking(move || {
-                mt_ai::skills::discover_skills(&cwd, Some(kind))
-                    .iter()
-                    .map(SkillOption::from_discovered)
-                    .collect()
-            })
-            .await
-            .unwrap_or_default();
-
-            // 仅在扫描非空，或当前非 Codex（Codex 可能已有 `skills/list` 拉回的列表）时覆盖
-            let should_apply = if !discovered.is_empty() {
-                true
-            } else {
-                driver != AgentDriverKind::CodexAppServer
-            };
-            if should_apply {
-                mgr.apply_driver_event(&sid, DriverEvent::SkillsUpdated(discovered));
-            }
-        });
     }
 
     pub fn update_binaries(&self, binaries: DriverBinaryConfig) {
@@ -710,6 +680,7 @@ impl AgentSessionManager {
         ));
         self.sessions.write().insert(fork_id.clone(), new_slot);
         self.emit_structural(&fork_id, &project_id, None);
+        self.refresh_skills(&fork_id);
 
         let mgr = Arc::clone(self);
         let sid = fork_id.clone();

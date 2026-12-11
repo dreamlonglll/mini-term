@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2728;
+pub const ZH_ENTRY_COUNT: usize = 2732;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2728;
+pub const EN_ENTRY_COUNT: usize = 2732;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -221,11 +221,11 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("newSessionTip", "新建 AI GUI 会话"),
     ("newSessionTitle", "新建 AI 会话"),
     ("noChatContext", "没有可用的聊天上下文"),
-    ("noMatchingCommand", "未找到匹配的命令或技能"),
+    ("noMatchingCommand", "没有匹配的命令"),
     ("noMatchingCommandOrSkill", "没有匹配的命令或技能"),
     ("noMatchingFile", "未找到匹配的项目文件"),
     ("noMatchingModels", "没有匹配的模型"),
-    ("noMatchingSkill", "未找到可用技能，试试输入 / 浏览命令"),
+    ("noMatchingSkill", "没有匹配的技能"),
     ("noModelsYet", "等待会话连接后获取模型列表"),
     ("noticeCodexLoginFailed", "发起 Codex 登录失败：{err}"),
     ("noticeCodexLoginStarted", "已发起 Codex 登录流程，请在浏览器中完成授权。"),
@@ -460,6 +460,10 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("skillSourcePersonal", "个人"),
     ("skillSourcePlugin", "插件"),
     ("skillSourceProject", "项目"),
+    ("skillsChecking", "正在检查新技能…"),
+    ("skillsLoadFailed", "没能加载技能"),
+    ("skillsLoading", "正在加载技能…"),
+    ("skillsRetry", "重试"),
     ("slashCommands", "斜杠命令"),
     ("slashDefaultDesc", "退出计划模式"),
     ("slashEffortDesc", "切换推理强度"),
@@ -784,11 +788,11 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("newSessionTip", "New AI GUI session"),
     ("newSessionTitle", "New AI Session"),
     ("noChatContext", "No chat context is available."),
-    ("noMatchingCommand", "No matching command or skill"),
+    ("noMatchingCommand", "No matching commands"),
     ("noMatchingCommandOrSkill", "No matching commands or skills"),
     ("noMatchingFile", "No matching files"),
     ("noMatchingModels", "No models match your search."),
-    ("noMatchingSkill", "No skills found. Try / to browse commands."),
+    ("noMatchingSkill", "No matching skills"),
     ("noModelsYet", "Models load once the session connects"),
     ("noticeCodexLoginFailed", "Couldn't start Codex sign-in: {err}"),
     ("noticeCodexLoginStarted", "Codex sign-in started. Finish authorizing in your browser."),
@@ -1023,6 +1027,10 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("skillSourcePersonal", "Personal"),
     ("skillSourcePlugin", "Plugin"),
     ("skillSourceProject", "Project"),
+    ("skillsChecking", "Checking for new skills…"),
+    ("skillsLoadFailed", "Couldn't load skills"),
+    ("skillsLoading", "Loading skills…"),
+    ("skillsRetry", "Retry"),
     ("slashCommands", "Slash commands"),
     ("slashDefaultDesc", "Leave plan mode"),
     ("slashEffortDesc", "Change reasoning effort"),

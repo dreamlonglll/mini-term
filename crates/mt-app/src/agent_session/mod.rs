@@ -82,6 +82,8 @@ mod b5_e2e_fix_tests;
 mod b6b_tests;
 #[cfg(test)]
 mod b7_tests;
+#[cfg(test)]
+mod b9_skills_tests;
 mod chained_scroll;
 mod chat_images;
 mod code_block;
@@ -107,6 +109,7 @@ mod rail;
 mod roster;
 mod scroller;
 mod side_chat;
+mod skills_menu;
 mod subagent_sheet;
 mod theme;
 mod timeline;
@@ -275,6 +278,8 @@ pub(super) struct CompletionPopup {
     pub selected: usize,
     pub loading: bool,
     pub error: Option<String>,
+    /// `/` 与 `$` 菜单里技能目录的状态行与空文案（R1#24，见 `skills_menu`）。
+    pub skill_menu: mt_app_core::agent_session::SkillMenuLayout,
 }
 
 /// 单个 GUI Agent Session 页签视图实体。
@@ -301,6 +306,8 @@ pub struct AgentSessionView {
     pub(super) completion: Option<CompletionPopup>,
     /// 补全列表的滚动句柄：键盘移动高亮时把那一行滚进视野（R1#31）。
     pub(super) completion_scroll: ScrollHandle,
+    /// 补全菜单里技能状态行的显隐计时（R1#24，见 `skills_menu`）。
+    skill_menu_state: skills_menu::SkillMenuState,
     /// 输入卡上方的提示条（粘贴失败 / 隐藏字符 / 宿主命令错误等，R1#34）。
     pub(super) composer_notices: ComposerNotices,
     dismissed_trigger_key: Option<String>,
@@ -649,6 +656,7 @@ impl AgentSessionView {
             interaction_card,
             completion: None,
             completion_scroll: ScrollHandle::new(),
+            skill_menu_state: Default::default(),
             composer_notices: ComposerNotices::default(),
             dismissed_trigger_key: None,
             completion_last_mouse_pos: None,
@@ -939,6 +947,8 @@ impl AgentSessionView {
         }
         if self.completion.is_some() {
             self.refresh_completion(window, cx);
+            // 时间线没变时上面不重画；技能目录 / 加载状态变了菜单得跟上（R1#24）
+            cx.notify();
         }
     }
 
@@ -3775,6 +3785,7 @@ impl AgentSessionView {
             .completion
             .as_ref()
             .is_none_or(|p| p.trigger_key != trigger_key || p.selected != selected);
+        let prev_trigger_key = self.completion.take().map(|p| p.trigger_key);
         self.completion = Some(CompletionPopup {
             kind,
             trigger_start_byte: trigger.range_start,
@@ -3785,7 +3796,10 @@ impl AgentSessionView {
             selected,
             loading,
             error,
+            skill_menu: Default::default(),
         });
+        // R1#24：新打开的 `/` `$` 菜单重扫技能目录，排出状态行与空文案
+        self.sync_skill_menu(prev_trigger_key.as_deref(), cx);
         if changed_selection {
             self.scroll_completion_to_selected();
         }
@@ -6312,12 +6326,14 @@ pub(super) fn completion_child_index(popup: &CompletionPopup, item_idx: usize) -
 }
 
 /// 只有 `/` 菜单里命令与技能同时在场才画分组标题（orca：`$` 与普通会话的 `@` 不画）。
+/// 技能的状态行（加载中 / 失败，R1#24）也算技能在场：它画在 Skills 标题下。
 pub(super) fn completion_shows_group_headers(popup: &CompletionPopup) -> bool {
     popup.kind == CompletionKind::Command
-        && popup
-            .items
-            .iter()
-            .any(|it| it.group == Some(CompletionGroup::Skills))
+        && (popup.skill_menu.status_row.is_some()
+            || popup
+                .items
+                .iter()
+                .any(|it| it.group == Some(CompletionGroup::Skills)))
         && popup
             .items
             .iter()
