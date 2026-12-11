@@ -18,16 +18,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
-    AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ComposerSubmission,
-    DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
-    InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeKind,
-    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, QuotaGroup,
-    QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption, SubscriptionQuota,
-    TimelineItem, ToolCallMeta, ToolStatus, TurnDiffRef, TurnOutcome, TurnStatus,
-    classify_error_notice, classify_tool_category, format_effort_label,
-    format_window_duration_mins, normalize_codex_skill_mentions,
-    normalize_patch_for_diff_viewer, parse_codex_async_questions, parse_codex_thread_goal,
-    parse_retry_attempt_ratio, retry_is_server_busy,
+    AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, CompactionSizes,
+    ComposerSubmission, ContextUsageUpdate, DiffChangeKind, DriverEvent, EffortOption,
+    InlineFileDiff, InteractionReply, InteractiveQuestion, InteractiveQuestionOption,
+    MessageAttachment, ModelOption, NoticeKind, NoticeLevel, PendingInteraction, PermissionMode,
+    PlanStep, PlanStepStatus, QuotaGroup, QuotaWindow, QuotaWindowStatus, SkillOption,
+    SlashCommandOption, SubscriptionQuota, TimelineItem, ToolCallMeta, ToolStatus, TurnDiffRef,
+    TurnOutcome, TurnStatus, classify_error_notice, classify_tool_category,
+    compaction_details_json, format_effort_label, format_window_duration_mins,
+    normalize_codex_skill_mentions, normalize_patch_for_diff_viewer, parse_codex_async_questions,
+    parse_codex_thread_goal, parse_retry_attempt_ratio, retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -40,6 +40,15 @@ mod goal;
 mod prompt_suggestion;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 按 `thread_id` 追踪 Codex 上下文用量与压缩期前后大小（对齐 orca `CodexJournalCompactions`）。
+#[derive(Default)]
+struct CodexCompactionState {
+    /// 最近一次观测到的 `(last_used_tokens, total_spent_tokens)`。
+    last_usage: Option<(u64, Option<u64>)>,
+    /// 压缩进行中记录的 `(before, after)`；压缩完成前 Codex 会发一条不增加累计 spend 的重报，记作 `after`。
+    running: Option<(Option<u64>, Option<u64>)>,
+}
 
 /// 单个正在运行的共享 `codex app-server` 实例。
 struct CodexProcess {
@@ -55,6 +64,7 @@ struct CodexProcess {
     /// 账户级最新订阅额度快照（来自 `account/rateLimits/read` 与稀疏 `account/rateLimits/updated` 合并）。
     cached_quota: Mutex<Option<SubscriptionQuota>>,
     tool_started_at: Mutex<HashMap<String, i64>>,
+    compactions: Mutex<HashMap<String, CodexCompactionState>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     /// 这个进程不认识 `thread/sample`（Codex 0.164 之前）：不再问它要提示建议。
@@ -89,6 +99,7 @@ impl CodexProcess {
             cached_skills: Mutex::new(Vec::new()),
             cached_quota: Mutex::new(None),
             tool_started_at: Mutex::new(HashMap::new()),
+            compactions: Mutex::new(HashMap::new()),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
             sample_unsupported: AtomicBool::new(false),
@@ -286,6 +297,7 @@ impl CodexProcess {
 
     fn unsubscribe(&self, thread_id: &str) {
         self.subscribers.lock().remove(thread_id);
+        self.compactions.lock().remove(thread_id);
     }
 
     async fn shutdown(&self) {
@@ -376,9 +388,12 @@ impl CodexProcess {
         }
 
         // 4. 线程级服务端单向通知
-        if let Some((thread_id, events)) =
-            parse_notification(method, &params, &self.tool_started_at)
-        {
+        if let Some((thread_id, events)) = parse_notification_with_compactions(
+            method,
+            &params,
+            &self.tool_started_at,
+            &self.compactions,
+        ) {
             for ev in events {
                 self.emit_to(&thread_id, ev);
             }
@@ -1351,10 +1366,21 @@ fn parse_server_request(
     }
 }
 
+#[cfg(test)]
 fn parse_notification(
     method: &str,
     params: &Value,
     tool_started_at: &Mutex<HashMap<String, i64>>,
+) -> Option<(String, Vec<DriverEvent>)> {
+    let compactions = Mutex::new(HashMap::new());
+    parse_notification_with_compactions(method, params, tool_started_at, &compactions)
+}
+
+fn parse_notification_with_compactions(
+    method: &str,
+    params: &Value,
+    tool_started_at: &Mutex<HashMap<String, i64>>,
+    compactions: &Mutex<HashMap<String, CodexCompactionState>>,
 ) -> Option<(String, Vec<DriverEvent>)> {
     let thread_id = params
         .get("threadId")
@@ -1433,11 +1459,21 @@ fn parse_notification(
         }
         "item/started" => {
             let item = params.get("item")?;
+            if item.get("type").and_then(Value::as_str) == Some("contextCompaction") {
+                let mut map = compactions.lock();
+                let st = map.entry(thread_id.clone()).or_default();
+                let before = st.last_usage.map(|(u, _)| u);
+                st.running = Some((before, None));
+            }
             parse_codex_item_event(item, false, now_ms, tool_started_at)
         }
         "item/completed" => {
             let item = params.get("item")?;
-            parse_codex_item_event(item, true, now_ms, tool_started_at)
+            if item.get("type").and_then(Value::as_str) == Some("contextCompaction") {
+                codex_finish_compaction(&thread_id, compactions)
+            } else {
+                parse_codex_item_event(item, true, now_ms, tool_started_at)
+            }
         }
         "turn/plan/updated" => {
             let steps = params
@@ -1493,40 +1529,82 @@ fn parse_notification(
                 .get("cachedInputTokens")
                 .or_else(|| total.get("cached_input_tokens"))
                 .and_then(Value::as_u64);
+            let total_spent = total
+                .get("totalTokens")
+                .or_else(|| total.get("total_tokens"))
+                .and_then(Value::as_u64);
             let context_window_tokens = usage
                 .get("modelContextWindow")
                 .or_else(|| usage.get("contextWindow"))
                 .or_else(|| usage.get("maxContextTokens"))
                 .or_else(|| params.get("modelContextWindow"))
-                .and_then(Value::as_u64);
-            let context_used_tokens = last
-                .and_then(|l| {
-                    l.get("totalTokens")
-                        .or_else(|| l.get("total_tokens"))
-                        .and_then(Value::as_u64)
-                        .or_else(|| {
-                            let inp = l.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-                            let cached = l
-                                .get("cachedInputTokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let sum = inp + cached;
-                            (sum > 0).then_some(sum)
-                        })
-                })
-                .or_else(|| {
-                    let sum = input_tokens.unwrap_or(0) + cache_read_tokens.unwrap_or(0);
-                    (sum > 0).then_some(sum)
+                .and_then(Value::as_u64)
+                .filter(|&w| w > 0);
+            // 对齐 orca `readCodexContextUsage`：只看 `last.totalTokens`（单次请求上下文长度，
+            // 压缩后也会更新）；绝不回退到 `total` 的整线程累计计费消耗，0 也视为无测量。
+            let context_used_tokens = last.and_then(|l| {
+                l.get("totalTokens")
+                    .or_else(|| l.get("total_tokens"))
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n > 0)
+                    .or_else(|| {
+                        let inp = l.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+                        let cached = l
+                            .get("cachedInputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let sum = inp + cached;
+                        (sum > 0).then_some(sum)
+                    })
+            });
+
+            let mut out = Vec::new();
+            if input_tokens.is_some() || output_tokens.is_some() || cache_read_tokens.is_some() {
+                out.push(DriverEvent::UsageUpdated {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    turn_cost_usd: None,
+                    total_cost_usd: None,
+                    context_used_tokens: None,
+                    context_window_tokens: None,
                 });
-            vec![DriverEvent::UsageUpdated {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                turn_cost_usd: None,
-                total_cost_usd: None,
-                context_used_tokens,
-                context_window_tokens,
-            }]
+            }
+            if let Some(used_tokens) = context_used_tokens {
+                let is_compaction_summary_spend = {
+                    let mut map = compactions.lock();
+                    let st = map.entry(thread_id.clone()).or_default();
+                    let prev_spent = st.last_usage.and_then(|(_, s)| s);
+                    let mut summary_spend = false;
+                    if let Some((_, ref mut after)) = st.running {
+                        // 压缩期间，累计 spend 变化 = 压缩总结请求本身（不作压缩后上下文大小）；
+                        // 累计 spend 不变 = Codex 压缩完后免费重报的新上下文大小
+                        if prev_spent.is_some() && prev_spent != total_spent {
+                            *after = None;
+                            summary_spend = true;
+                        } else {
+                            *after = Some(used_tokens);
+                        }
+                    }
+                    st.last_usage = Some((used_tokens, total_spent));
+                    summary_spend
+                };
+                if !is_compaction_summary_spend {
+                    let update = match context_window_tokens {
+                        Some(window_tokens) => ContextUsageUpdate::Report {
+                            used_tokens,
+                            window_tokens,
+                            percentage: None,
+                            categories: Vec::new(),
+                            auto_compact_at: None,
+                        },
+                        // 缺少窗口时显式置空，防拿新模型读数除以旧窗口
+                        None => ContextUsageUpdate::Unknown { clear_window: true },
+                    };
+                    out.push(DriverEvent::ContextUsageUpdated(update));
+                }
+            }
+            out
         }
         "serverRequest/resolved" => {
             let request_id = params
@@ -1566,10 +1644,7 @@ fn parse_notification(
                 server_busy: false,
             }]
         }
-        "thread/compacted" => vec![
-            DriverEvent::Compacting { active: false },
-            codex_compaction_notice(),
-        ],
+        "thread/compacted" => codex_finish_compaction(&thread_id, compactions),
         // 会话目标（R5#7）：读不懂的状态（更新的 Codex）整条忽略，不当成清掉
         "thread/goal/updated" => vec![DriverEvent::ThreadGoalUpdated {
             goal: Some(parse_codex_thread_goal(params.get("goal")?)?),
@@ -1664,13 +1739,37 @@ fn parse_notification(
 }
 
 /// Codex 压缩完成的分隔行（`thread/compacted` 或 `contextCompaction` 条目收尾；两者都来时
-/// reducer 只留一条）。Codex 不报压缩前后的 token 数，分隔行只有文字。
-fn codex_compaction_notice() -> DriverEvent {
+/// reducer 只留一条），顺带附上压缩期间捕捉到的前后 token 数；若未捕捉到压缩后新用量则清空旧百分比。
+fn codex_finish_compaction(
+    thread_id: &str,
+    compactions: &Mutex<HashMap<String, CodexCompactionState>>,
+) -> Vec<DriverEvent> {
+    let running = compactions
+        .lock()
+        .get_mut(thread_id)
+        .and_then(|st| st.running.take());
+    let (before, after) = running.unwrap_or((None, None));
+    let details = compaction_details_json(CompactionSizes { before, after });
+    let mut out = vec![
+        DriverEvent::Compacting { active: false },
+        codex_compaction_notice(details),
+    ];
+    if running.is_some() && after.is_none() {
+        out.push(DriverEvent::ContextUsageUpdated(
+            ContextUsageUpdate::Unknown {
+                clear_window: false,
+            },
+        ));
+    }
+    out
+}
+
+fn codex_compaction_notice(details: Option<String>) -> DriverEvent {
     DriverEvent::StructuredNotice {
         level: NoticeLevel::Info,
         kind: NoticeKind::ContextCompacted,
         text: "Context compacted".to_string(),
-        details: None,
+        details,
         action: None,
     }
 }
@@ -1734,7 +1833,7 @@ fn parse_codex_item_event(
             if completed {
                 vec![
                     DriverEvent::Compacting { active: false },
-                    codex_compaction_notice(),
+                    codex_compaction_notice(None),
                 ]
             } else {
                 vec![DriverEvent::Compacting { active: true }]
@@ -2409,6 +2508,178 @@ mod sandbox_policy_tests {
         let models = parse_model_list(&v);
         assert!(models[0].is_default);
         assert!(!models[1].is_default);
+    }
+
+    #[test]
+    fn codex_token_usage_ignores_cumulative_total_and_clears_when_window_missing() {
+        let started = Mutex::new(HashMap::new());
+        let compactions = Mutex::new(HashMap::new());
+
+        // 没有 last 时，不拿 total 累计消耗当上下文用量
+        let (_, evs_no_last) = parse_notification_with_compactions(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th-1",
+                "tokenUsage": {
+                    "total": { "inputTokens": 500_000, "cachedInputTokens": 400_000, "totalTokens": 900_000 },
+                    "modelContextWindow": 272_000
+                }
+            }),
+            &started,
+            &compactions,
+        )
+        .unwrap();
+        assert!(
+            !evs_no_last
+                .iter()
+                .any(|e| matches!(e, DriverEvent::ContextUsageUpdated(_))),
+            "缺 last 时不应把 total 累计当上下文大小: {evs_no_last:?}"
+        );
+
+        // last 有效但缺 modelContextWindow 时显式发 Unknown { clear_window: true }
+        let (_, evs_no_win) = parse_notification_with_compactions(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 50_000 },
+                    "last": { "totalTokens": 48_000 }
+                }
+            }),
+            &started,
+            &compactions,
+        )
+        .unwrap();
+        assert!(evs_no_win.iter().any(|e| matches!(
+            e,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown { clear_window: true })
+        )));
+
+        // 正常报出 Report
+        let (_, evs_ok) = parse_notification_with_compactions(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 120_000 },
+                    "last": { "totalTokens": 80_000 },
+                    "modelContextWindow": 272_000
+                }
+            }),
+            &started,
+            &compactions,
+        )
+        .unwrap();
+        assert!(evs_ok.iter().any(|e| matches!(
+            e,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Report {
+                used_tokens: 80_000,
+                window_tokens: 272_000,
+                percentage: None,
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn codex_compaction_distinguishes_summary_spend_from_post_compaction_report() {
+        let started = Mutex::new(HashMap::new());
+        let compactions = Mutex::new(HashMap::new());
+
+        // 压缩前读数：80k / 272k，累计 spend = 120k
+        let _ = parse_notification_with_compactions(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 120_000 },
+                    "last": { "totalTokens": 80_000 },
+                    "modelContextWindow": 272_000
+                }
+            }),
+            &started,
+            &compactions,
+        );
+        // 开始压缩
+        let _ = parse_notification_with_compactions(
+            "item/started",
+            &json!({ "threadId": "th-1", "item": { "type": "contextCompaction", "id": "cmp-1" } }),
+            &started,
+            &compactions,
+        );
+        // 压缩总结调用（spend 从 120k → 210k）：不应污染上下文环
+        let (_, during_summary) = parse_notification_with_compactions(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 210_000 },
+                    "last": { "totalTokens": 90_000 },
+                    "modelContextWindow": 272_000
+                }
+            }),
+            &started,
+            &compactions,
+        )
+        .unwrap_or_else(|| ("th-1".into(), vec![]));
+        assert!(
+            !during_summary
+                .iter()
+                .any(|e| matches!(e, DriverEvent::ContextUsageUpdated(_)))
+        );
+
+        // 压缩后免费重报（spend 仍是 210k）：更新为 18k / 272k
+        let (_, post_report) = parse_notification_with_compactions(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "th-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 210_000 },
+                    "last": { "totalTokens": 18_000 },
+                    "modelContextWindow": 272_000
+                }
+            }),
+            &started,
+            &compactions,
+        )
+        .unwrap();
+        assert!(post_report.iter().any(|e| matches!(
+            e,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Report {
+                used_tokens: 18_000,
+                window_tokens: 272_000,
+                ..
+            })
+        )));
+
+        // 完成压缩：保留新 Report，不发 Unknown，且分隔行带 before=80k / after=18k
+        let (_, done) = parse_notification_with_compactions(
+            "item/completed",
+            &json!({ "threadId": "th-1", "item": { "type": "contextCompaction", "id": "cmp-1" } }),
+            &started,
+            &compactions,
+        )
+        .unwrap();
+        assert!(
+            !done
+                .iter()
+                .any(|e| matches!(e, DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown { .. })))
+        );
+        let details = done.iter().find_map(|e| match e {
+            DriverEvent::StructuredNotice {
+                kind: NoticeKind::ContextCompacted,
+                details,
+                ..
+            } => details.as_deref(),
+            _ => None,
+        });
+        assert_eq!(
+            mt_app_core::agent_session::parse_compaction_sizes(details),
+            CompactionSizes {
+                before: Some(80_000),
+                after: Some(18_000),
+            }
+        );
     }
 
     #[test]

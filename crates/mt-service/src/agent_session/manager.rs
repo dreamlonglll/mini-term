@@ -2229,6 +2229,7 @@ impl AgentSessionManager {
             st.rate_limit_banner = None;
             st.rate_limit_retry = None;
             st.compacting = false;
+            st.usage.clear_context(false);
             st.last_error = None;
             st.status = AgentRunStatus::Detached;
             st.pending_rewind = Some(pending);

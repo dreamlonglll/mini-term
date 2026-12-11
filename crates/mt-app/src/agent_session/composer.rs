@@ -39,7 +39,9 @@ use mt_ui::tooltip::TooltipExt as _;
 use crate::i18n::{t, tr};
 use crate::ui;
 
-use super::context_ring::{render_context_popover, render_context_ring_button};
+use super::context_ring::{
+    render_context_embedded, render_context_popover, render_context_ring_button,
+};
 use super::icons::{
     ICON_ARROW_UP, ICON_ARROW_UP_RIGHT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_CIRCLE_ALERT, ICON_CIRCLE_STOP, ICON_CLIPBOARD, ICON_CLOSE, ICON_CORNER_DOWN_RIGHT,
@@ -66,8 +68,8 @@ const ATTACH_BUTTON_PX: f32 = 32.0;
 const PERMISSION_BUTTON_PX: f32 = 28.0;
 /// 「…」更多控件按钮、compact 档的模型 pill / Plan 芯片（h-6 的方形）。
 const COMPACT_CONTROL_PX: f32 = 24.0;
-/// 上下文环按钮。
-const CONTEXT_RING_PX: f32 = 26.0;
+/// 上下文环按钮（orca `size-7` = 28px）。
+const CONTEXT_RING_PX: f32 = 28.0;
 /// 模型 pill 最大宽（`max-w-64`）。
 const MODEL_PILL_MAX_PX: f32 = 256.0;
 /// 输入卡的边框 + `p-1.5` 内边距（控件行可用宽度要扣掉）。
@@ -2927,7 +2929,7 @@ fn render_more_controls_popover(
     let shown = shown_permission_mode(state);
     let context_summary = fit
         .hides("context")
-        .then(|| render_context_popover(state, tokens, typo, cx))
+        .then(|| render_context_embedded(state, tokens, typo))
         .flatten();
     div()
         .id("agent-more-controls-popover")

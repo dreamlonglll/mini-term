@@ -428,23 +428,56 @@ pub struct ThreadUsageSummary {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub total_cost_usd: f64,
-    /// D7：当前会话已占用的上下文 token 数（最新一次请求或回合统计）。
+    /// D7：当前会话已占用的上下文 token 数（最新一次请求或权威报告）。
     #[serde(default)]
     pub context_used_tokens: Option<u64>,
-    /// D7：当前模型的上下文窗口上限（tokens；驱动上报优先，缺省按模型名兜底推断）。
+    /// D7：当前模型的上下文窗口上限（tokens；来自驱动报告或生效的自动压缩窗口）。
     #[serde(default)]
     pub context_window_tokens: Option<u64>,
+    /// 当前上下文读数来源（`report` / `estimate` / `percentage`）；`None` 兼容旧记录或表示已清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage_kind: Option<super::context_usage::ContextUsageKind>,
+    /// provider 直接报出的未钳位百分比（生效窗口未被本地收窄时优先采用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_percentage: Option<i32>,
+    /// 权威报告附带的按类别上下文占比（Claude `get_context_usage`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_categories: Vec<super::context_usage::ContextUsageCategory>,
+    /// CLI 报告的自动压缩阈值（供诊断/未来扩展，不改变已落盘的 `context_window_tokens`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_auto_compact_at: Option<u64>,
 }
 
 impl ThreadUsageSummary {
-    /// 计算上下文使用比例 `[0.0, 1.0+]`，缺少任一项或上限为 0 时返回 `None`。
+    /// 计算上下文使用比例 `[0.0, 1.0+]`，缺少任一项、已置空或上限为 0 时返回 `None`。
     pub fn context_usage_ratio(&self) -> Option<f32> {
+        if self.context_usage_kind == Some(super::context_usage::ContextUsageKind::Unknown) {
+            return None;
+        }
         let used = self.context_used_tokens?;
         let window = self.context_window_tokens?;
         if window == 0 {
             return None;
         }
         Some((used as f64 / window as f64) as f32)
+    }
+
+    /// 汇总用于上下文环与详情浮卡的完整只读视图。
+    pub fn context_usage_summary(&self) -> Option<super::context_usage::ContextUsageSummary> {
+        super::context_usage::summarize_context_usage(self)
+    }
+
+    /// 显式清空当前上下文读数（压缩 / 清空 / 切模型 / 回退后避免残留旧百分比）。
+    /// `clear_window = true` 时连同窗口上限一起清掉。
+    pub fn clear_context(&mut self, clear_window: bool) {
+        self.context_used_tokens = None;
+        self.context_usage_kind = None;
+        self.context_percentage = None;
+        self.context_categories.clear();
+        self.context_auto_compact_at = None;
+        if clear_window {
+            self.context_window_tokens = None;
+        }
     }
 }
 
@@ -1830,6 +1863,8 @@ pub enum DriverEvent {
         /// D7：当前模型上下文窗口大小（tokens）。
         context_window_tokens: Option<u64>,
     },
+    /// 结构化上下文窗口用量状态机事件（对齐 orca `AgentSessionContextUsage`）。
+    ContextUsageUpdated(super::context_usage::ContextUsageUpdate),
     Notice {
         level: NoticeLevel,
         text: String,

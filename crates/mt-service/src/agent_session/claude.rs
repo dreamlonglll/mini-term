@@ -10,7 +10,7 @@
 //! 5. **严禁使用 `--bare`**：否则会跳过 OAuth/Keychain 破坏订阅登录态；必须移除 `MINITERM_PTY_ID`。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -36,10 +36,14 @@ use serde_json::{Value, json};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use super::claude_autocompact::{normalize_model, resolve_autocompact_window};
+use super::claude_context::{
+    ClaudeContextTracker, ContextReportRequest, ContextTrackerOutput, parse_claude_context_report,
+};
 use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
 
 const CTRL_TIMEOUT: Duration = Duration::from_secs(20);
+/// `get_context_usage` 控制请求超时（对齐 orca `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS = 5_000`）。
+const CONTEXT_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 单个正在运行的 `claude` 会话进程。
 pub struct ClaudeSessionProcess {
@@ -61,6 +65,10 @@ pub struct ClaudeSessionProcess {
     /// 上次告诉这个进程的暂停态（orca `ClaudePromptSuggestionPause.paused`；新进程不暂停）。异步锁
     /// 顺带把几次同步串起来，见 [`Self::sync_prompt_suggestions_paused`]。
     suggestions_paused: AsyncMutex<bool>,
+    /// 上下文窗口用量状态机（主线估算、模型切换防污染、`get_context_usage` 竞态锁、自动压缩窗口覆盖）。
+    context: Arc<Mutex<ClaudeContextTracker>>,
+    /// 向 manager 发送事件的通道（供 `set_model` 与异步 `get_context_usage` 回写事件）。
+    event_tx: mpsc::UnboundedSender<DriverEvent>,
     /// 握手回报的订阅档位（如 `"Claude Max"`），附在额度快照上供 tooltip 展示。
     plan_label: Mutex<Option<String>>,
     /// 已收到过实时 `rate_limit_event`：避免较慢返回的初始 `get_usage` 覆盖更新的实时额度。
@@ -179,6 +187,11 @@ impl ClaudeSessionProcess {
         let graceful = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
 
+        let mut initial_context = ClaudeContextTracker::with_cwd(Some(cwd.to_path_buf()));
+        if let Some(m) = model.filter(|s| !s.is_empty()) {
+            initial_context.on_launch_model(m);
+        }
+
         let proc_arc = Arc::new(Self {
             stdin,
             req_seq: AtomicU64::new(1),
@@ -190,6 +203,8 @@ impl ClaudeSessionProcess {
             launched_full_access: permission_mode == PermissionMode::FullAccess,
             prompt_suggestions,
             suggestions_paused: AsyncMutex::new(false),
+            context: Arc::new(Mutex::new(initial_context)),
+            event_tx: tx.clone(),
             plan_label: Mutex::new(None),
             saw_rate_limit_event: AtomicBool::new(false),
         });
@@ -199,11 +214,9 @@ impl ClaudeSessionProcess {
         let mut child = transport.child;
         let reader_proc = Arc::clone(&proc_arc);
         let event_tx = tx.clone();
-        let parser_cwd = cwd.to_path_buf();
         tokio::spawn(async move {
             let mut line_buf = Vec::with_capacity(8192);
             let mut stream_state = ClaudeStreamParser::default();
-            stream_state.autocompact.cwd = Some(parser_cwd);
 
             loop {
                 match read_jsonl_line(&mut reader, &mut line_buf).await {
@@ -379,6 +392,67 @@ impl ClaudeSessionProcess {
         }
     }
 
+    /// 请求 CLI 返回 `/context` 分类明细与权威占用（`detail: "summary"`，5s 超时；老 CLI 不支持时静默忽略）。
+    async fn fetch_context_usage(&self) -> Result<Value> {
+        self.send_control_with_timeout(
+            json!({
+                "subtype": "get_context_usage",
+                "detail": "summary",
+            }),
+            CONTEXT_USAGE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// 推送上下文状态机产出的事件；若需要拉取权威报告则异步发起 `get_context_usage`。
+    fn emit_context_output(
+        self: &Arc<Self>,
+        out: ContextTrackerOutput,
+        tx: &mpsc::UnboundedSender<DriverEvent>,
+    ) {
+        for update in out.updates {
+            let _ = tx.send(DriverEvent::ContextUsageUpdated(update));
+        }
+        if let Some(req) = out.request_report {
+            self.spawn_context_report_request(req, tx.clone());
+        }
+    }
+
+    fn spawn_context_report_request(
+        self: &Arc<Self>,
+        req: ContextReportRequest,
+        tx: mpsc::UnboundedSender<DriverEvent>,
+    ) {
+        if !self.is_alive() {
+            return;
+        }
+        let proc_arc = Arc::clone(self);
+        tokio::spawn(async move {
+            match proc_arc.fetch_context_usage().await {
+                Ok(val) => {
+                    let Some(report) = parse_claude_context_report(&val) else {
+                        tracing::debug!(
+                            target: "mt_service::claude",
+                            "get_context_usage 返回体未包含有效上下文报告"
+                        );
+                        return;
+                    };
+                    let updates = proc_arc.context.lock().on_report(report, req);
+                    for update in updates {
+                        let _ = tx.send(DriverEvent::ContextUsageUpdated(update));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        target: "mt_service::claude",
+                        error = %err,
+                        "get_context_usage 未成（旧 CLI 不支持或已关闭）"
+                    );
+                }
+            }
+        });
+    }
+
     pub async fn send_user_message(
         &self,
         submission: &ComposerSubmission,
@@ -473,14 +547,18 @@ impl ClaudeSessionProcess {
     }
 
     /// 运行中实时切换 Claude 模型（实测 `claude.exe` `control_request { subtype: "set_model" }` 返回解析后的模型名）。
-    pub async fn set_model(&self, model: &str) -> Result<Option<String>> {
+    pub async fn set_model(self: &Arc<Self>, model: &str) -> Result<Option<String>> {
         let res = self
             .send_control(json!({
                 "subtype": "set_model",
                 "model": model,
             }))
             .await?;
-        Ok(res.get("model").and_then(Value::as_str).map(String::from))
+        let resolved = res.get("model").and_then(Value::as_str).map(String::from);
+        let applied = resolved.as_deref().unwrap_or(model);
+        let out = self.context.lock().on_model_switched(applied);
+        self.emit_context_output(out, &self.event_tx);
+        Ok(resolved)
     }
 
     /// 运行中实时切换 Claude 推理强度（经 `apply_flag_settings` 下发 `effortLevel`）。
@@ -622,7 +700,7 @@ impl ClaudeSessionProcess {
     }
 
     fn handle_inbound(
-        &self,
+        self: &Arc<Self>,
         msg: Value,
         stream_state: &mut ClaudeStreamParser,
         tx: &mpsc::UnboundedSender<DriverEvent>,
@@ -683,6 +761,12 @@ impl ClaudeSessionProcess {
                     let _ = tx.send(DriverEvent::PromptSuggestion(suggestion));
                 }
             }
+            "conversation_reset" => {
+                if msg.get("parent_tool_use_id").is_none() {
+                    let out = self.context.lock().on_conversation_reset();
+                    self.emit_context_output(out, tx);
+                }
+            }
             "system" => {
                 let sub = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
                 // 子代理任务帧（task_started / task_progress / task_notification）带实时用量，
@@ -697,8 +781,9 @@ impl ClaudeSessionProcess {
                             .and_then(Value::as_str)
                             .map(String::from);
                         let model = msg.get("model").and_then(Value::as_str).map(String::from);
-                        if let Some(m) = model.as_deref() {
-                            stream_state.autocompact.observe_model(m);
+                        let cli_ver = msg.get("claude_code_version").and_then(Value::as_str);
+                        if msg.get("parent_tool_use_id").is_none() {
+                            self.context.lock().on_init(model.as_deref(), cli_ver);
                         }
                         let mode = msg
                             .get("permissionMode")
@@ -741,11 +826,20 @@ impl ClaudeSessionProcess {
                         let _ = tx.send(DriverEvent::Compacting { active: true });
                     }
                     "compact_boundary" | "context_compacted" => {
-                        // 压缩收尾：活动行退出「Compacting context…」，时间线留一条居中分隔行
+                        // 压缩收尾：活动行退出「Compacting context…」，时间线留一条居中分隔行，
+                        // 并立即重置上下文用量且请求压缩后的权威报告
                         let _ = tx.send(DriverEvent::Compacting { active: false });
                         let _ = tx.send(claude_compaction_notice(&msg));
+                        if msg.get("parent_tool_use_id").is_none() {
+                            let out = self.context.lock().on_compact_boundary();
+                            self.emit_context_output(out, tx);
+                        }
                     }
                     "clear" | "context_cleared" | "session_cleared" => {
+                        if msg.get("parent_tool_use_id").is_none() {
+                            let out = self.context.lock().on_conversation_reset();
+                            self.emit_context_output(out, tx);
+                        }
                         let _ = tx.send(DriverEvent::StructuredNotice {
                             level: NoticeLevel::Info,
                             kind: NoticeKind::ContextCleared,
@@ -871,39 +965,42 @@ impl ClaudeSessionProcess {
                 {
                     stream_state.last_main_assistant_uuid = Some(uuid.to_string());
                 }
-                // 主线 assistant 的 `message.model` 跟得上运行中 `set_model` 切换的模型
-                if parent_id.is_none()
-                    && let Some(m) = msg
+                // 单次主线 API 调用的 usage = 这一刻的上下文估算；子代理那份是子代理自己的上下文，
+                // 不能拿来覆盖主线
+                if parent_id.is_none() {
+                    let response_model = msg
                         .get("message")
                         .and_then(|m| m.get("model"))
-                        .and_then(Value::as_str)
-                {
-                    stream_state.autocompact.observe_model(m);
-                }
-                // 单次 API 调用的 usage = 这一刻的上下文大小，上下文环只认它；子代理那份是
-                // 子代理自己的上下文，不能拿来覆盖主线
-                if parent_id.is_none()
-                    && let Some(usage) = msg.get("message").and_then(|m| m.get("usage"))
-                {
-                    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
-                    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-                    let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
-                    let cache_create = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_u64);
-                    let ctx_used = input_tokens.unwrap_or(0)
-                        + cache_read.unwrap_or(0)
-                        + cache_create.unwrap_or(0);
-                    if ctx_used > 0 || output_tokens.is_some() {
-                        let _ = tx.send(DriverEvent::UsageUpdated {
-                            input_tokens,
-                            output_tokens,
-                            cache_read_tokens: cache_read,
-                            turn_cost_usd: None,
-                            total_cost_usd: None,
-                            context_used_tokens: (ctx_used > 0).then_some(ctx_used),
-                            context_window_tokens: stream_state.autocompact.effective(),
-                        });
+                        .and_then(Value::as_str);
+                    if let Some(usage) = msg.get("message").and_then(|m| m.get("usage")) {
+                        let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+                        let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+                        let cache_read =
+                            usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                        let cache_create = usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64);
+                        let ctx_used = input_tokens.unwrap_or(0)
+                            + cache_read.unwrap_or(0)
+                            + cache_create.unwrap_or(0);
+                        if ctx_used > 0 {
+                            let out = self
+                                .context
+                                .lock()
+                                .on_assistant_response(response_model, ctx_used);
+                            self.emit_context_output(out, tx);
+                        }
+                        if ctx_used > 0 || output_tokens.is_some() {
+                            let _ = tx.send(DriverEvent::UsageUpdated {
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens: cache_read,
+                                turn_cost_usd: None,
+                                total_cost_usd: None,
+                                context_used_tokens: None,
+                                context_window_tokens: None,
+                            });
+                        }
                     }
                 }
                 if let Some(blocks) = msg
@@ -1001,32 +1098,14 @@ impl ClaudeSessionProcess {
                     (TurnOutcome::Completed, None)
                 };
 
-                let model_context_window = msg
-                    .get("modelUsage")
-                    .and_then(Value::as_object)
-                    .and_then(|map| {
-                        map.values()
-                            .filter_map(|v| {
-                                v.get("contextWindow")
-                                    .or_else(|| v.get("context_window"))
-                                    .and_then(Value::as_u64)
-                            })
-                            .filter(|&w| w > 0)
-                            .max()
-                    });
-                // 上下文环的分母是用户设的自动压缩窗口（封顶到模型窗口），没设才是模型窗口
-                if model_context_window.is_some() {
-                    stream_state.autocompact.model_window = model_context_window;
+                if msg.get("parent_tool_use_id").is_none() {
+                    let out = self.context.lock().on_result(&msg);
+                    self.emit_context_output(out, tx);
                 }
-                let context_window_tokens = stream_state
-                    .autocompact
-                    .effective()
-                    .or(model_context_window);
 
                 if let Some(usage) = msg.get("usage") {
                     // `result.usage` 是整个回合所有 API 调用的累计（实测：多轮工具调用后缓存读取
-                    // 累到 1.0M），只当本回合 token 统计，不当上下文大小——那个以主线 assistant
-                    // 最后一次调用的 usage 为准
+                    // 累到 1.0M），只当本回合 token 统计，不当上下文大小
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
                     let cache_read_tokens =
@@ -1038,9 +1117,9 @@ impl ClaudeSessionProcess {
                         turn_cost_usd: cost_usd,
                         total_cost_usd: cost_usd,
                         context_used_tokens: None,
-                        context_window_tokens,
+                        context_window_tokens: None,
                     });
-                } else if context_window_tokens.is_some() || cost_usd.is_some() {
+                } else if cost_usd.is_some() {
                     let _ = tx.send(DriverEvent::UsageUpdated {
                         input_tokens: None,
                         output_tokens: None,
@@ -1048,7 +1127,7 @@ impl ClaudeSessionProcess {
                         turn_cost_usd: cost_usd,
                         total_cost_usd: cost_usd,
                         context_used_tokens: None,
-                        context_window_tokens,
+                        context_window_tokens: None,
                     });
                 }
 
@@ -1303,8 +1382,6 @@ struct ClaudeStreamParser {
     saw_user_interrupt: bool,
     /// 本回合最后一条主线（非子代理）assistant transcript 条目的 `uuid`。
     last_main_assistant_uuid: Option<String>,
-    /// 跨回合保留：主线模型的自动压缩窗口。
-    autocompact: AutoCompactState,
     /// 跨回合保留：已发起、还没收到 `task_notification` 的后台子代理（Task / Agent 调用 id）。
     /// 调用本身立刻回「Async agent launched」，真正的回答、状态与耗时随通知才到。
     background_agents: HashSet<String>,
@@ -1316,37 +1393,6 @@ struct ClaudeStreamParser {
     /// 单测钉住的时钟（毫秒）；`None` 走系统时间。
     #[cfg(test)]
     clock_ms: Option<i64>,
-}
-
-/// 主线模型的自动压缩窗口：按「进程 × 模型」解析一次（CLI 也只在启动时读 `modelSettings`），
-/// 再用 CLI 上报的模型窗口封顶。`cwd` 为空（单测直接构造解析器）时不读任何设置文件。
-#[derive(Default)]
-struct AutoCompactState {
-    cwd: Option<PathBuf>,
-    model: Option<String>,
-    window: Option<u64>,
-    model_window: Option<u64>,
-}
-
-impl AutoCompactState {
-    fn observe_model(&mut self, raw: &str) {
-        let Some(cwd) = self.cwd.as_deref() else {
-            return;
-        };
-        let model = normalize_model(raw);
-        // `<synthetic>` 是 CLI 自己合成的消息（API 报错 / 中断），不代表换了模型
-        if model.is_empty() || model.starts_with('<') || self.model.as_deref() == Some(&model) {
-            return;
-        }
-        self.window = resolve_autocompact_window(cwd, &model);
-        self.model = Some(model);
-        self.model_window = None;
-    }
-
-    fn effective(&self) -> Option<u64> {
-        let window = self.window?;
-        Some(self.model_window.map_or(window, |mw| window.min(mw)))
-    }
 }
 
 impl ClaudeStreamParser {

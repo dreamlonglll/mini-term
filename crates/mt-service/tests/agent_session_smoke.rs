@@ -4296,3 +4296,322 @@ rl.on('close', () => process.exit(0));
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 端到端验证 Claude `get_context_usage({ detail: "summary" })` 权威报告、
+/// `autoCompactWindow` 优先收窄并重算百分比、分类明细（counted / deferred）、
+/// `compact_boundary` 压缩后刷新以及切换模型后立即清空上下文用量。
+#[test]
+fn claude_get_context_usage_categories_autocompact_compaction_and_model_switch_smoke() {
+    use mt_app_core::agent_session::ContextUsageKind;
+
+    const MOCK_CLAUDE_CONTEXT_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let compacted = false;
+let currentModel = 'claude-opus-5-5';
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request?.subtype;
+    if (sub === 'initialize') {
+      send({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: msg.request_id,
+          response: {
+            models: [
+              { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus' },
+              { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet' }
+            ],
+            commands: [],
+            current_permission_mode: 'default'
+          }
+        }
+      });
+    } else if (sub === 'get_context_usage') {
+      if (msg.request?.detail !== 'summary') {
+        process.exit(91);
+      }
+      // 切到 sonnet 后模拟不支持或拒绝返回，验证前端保持清空不残留旧模型数据
+      if (currentModel === 'claude-sonnet-5-5') {
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: msg.request_id,
+            error: 'unavailable after switch'
+          }
+        });
+        return;
+      }
+      const response = compacted
+        ? {
+            model: currentModel,
+            totalTokens: 18000,
+            rawMaxTokens: 200000,
+            maxTokens: 200000,
+            percentage: 9,
+            categories: [
+              { name: 'Messages', tokens: 12000 },
+              { name: 'System prompt', tokens: 6000 },
+              { name: 'MCP tools', tokens: 12000, isDeferred: true }
+            ]
+          }
+        : {
+            model: currentModel,
+            totalTokens: 75000,
+            rawMaxTokens: 200000,
+            maxTokens: 200000,
+            percentage: 38,
+            isAutoCompactEnabled: true,
+            autoCompactThreshold: 165000,
+            categories: [
+              { name: 'System prompt', tokens: 15000 },
+              { name: 'Messages', tokens: 50000 },
+              { name: 'Memory files', tokens: 10000 },
+              { name: 'Empty bucket', tokens: 0 },
+              { name: 'MCP tools', tokens: 12000, isDeferred: true }
+            ]
+          };
+      send({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: msg.request_id,
+          response
+        }
+      });
+    } else if (sub === 'set_model') {
+      currentModel = msg.request.model === 'sonnet' ? 'claude-sonnet-5-5' : 'claude-opus-5-5';
+      send({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: msg.request_id,
+          response: { model: currentModel }
+        }
+      });
+    }
+  } else if (msg.type === 'user') {
+    const rawContent = msg.message?.content;
+    const text = typeof rawContent === 'string'
+      ? rawContent
+      : (Array.isArray(rawContent) ? rawContent.map((b) => b.text || '').join('') : '');
+    send({
+      type: 'system',
+      subtype: 'init',
+      session_id: 'claude-ctx-1',
+      model: currentModel,
+      claude_code_version: '2.1.310',
+      permissionMode: 'default'
+    });
+    if (text.includes('trigger-compact')) {
+      compacted = true;
+      send({ type: 'system', subtype: 'status', status: 'compacting' });
+      send({
+        type: 'system',
+        subtype: 'compact_boundary',
+        compact_metadata: { pre_tokens: 75000, post_tokens: 18000 }
+      });
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        total_cost_usd: 0.02,
+        usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 17000 },
+        modelUsage: { [currentModel]: { contextWindow: 200000 } }
+      });
+    } else {
+      send({
+        type: 'assistant',
+        message: {
+          model: currentModel,
+          content: [{ type: 'text', text: 'Done!' }],
+          usage: {
+            input_tokens: 5000,
+            output_tokens: 400,
+            cache_read_input_tokens: 68000,
+            cache_creation_input_tokens: 2000
+          }
+        }
+      });
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        total_cost_usd: 0.01,
+        usage: {
+          input_tokens: 5000,
+          output_tokens: 400,
+          cache_read_input_tokens: 68000,
+          cache_creation_input_tokens: 2000
+        },
+        // 故意夹带一个 1M 辅助模型：不能按 .max() 错认成 1M
+        modelUsage: {
+          'claude-helper-1m': { contextWindow: 1000000 },
+          [currentModel]: { contextWindow: 200000 }
+        }
+      });
+    }
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+    let dir = make_temp_dir("claude-ctx-smoke");
+    let claude_bin = write_node_mock_bin(&dir, "mock-claude-ctx", MOCK_CLAUDE_CONTEXT_JS);
+    // 项目级 autoCompactWindow = 150000：优先于 200000 原始窗口，且应重算 percentage = 75000/150000 = 50%
+    fs::create_dir_all(dir.join(".claude")).unwrap();
+    fs::write(
+        dir.join(".claude").join("settings.local.json"),
+        r#"{ "modelSettings": { "claude-opus-5-5": { "autoCompactWindow": 150000 } } }"#,
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(claude_bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        let s1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p-ctx".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        mgr.send_submission_async(
+            &s1.id,
+            ComposerSubmission {
+                text: "first turn".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 等 get_context_usage 权威报告落盘（Report + categories）
+        let snap1 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s1.id).unwrap();
+                if st.status == AgentRunStatus::Idle
+                    && st.usage.context_usage_kind == Some(ContextUsageKind::Report)
+                    && !st.usage.context_categories.is_empty()
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected Claude get_context_usage Report");
+
+        let summary1 = snap1.usage.context_usage_summary().expect("summary1");
+        assert_eq!(summary1.used_tokens, Some(75_000));
+        assert_eq!(summary1.window_tokens, Some(150_000));
+        assert_eq!(
+            summary1.percentage, 50,
+            "autoCompactWindow 收窄后应按 75k/150k 重算为 50%，而非 CLI 原报 38%"
+        );
+        assert!(!summary1.estimated);
+        assert_eq!(
+            summary1
+                .counted_rows
+                .iter()
+                .map(|r| (r.name.as_str(), r.tokens))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Messages", 50_000),
+                ("System prompt", 15_000),
+                ("Memory files", 10_000),
+            ]
+        );
+        assert_eq!(summary1.deferred_rows.len(), 1);
+        assert_eq!(summary1.deferred_rows[0].name, "MCP tools");
+        assert_eq!(summary1.deferred_rows[0].tokens, 12_000);
+
+        // 第二轮触发 compact_boundary：刷新为压缩后的 18k/150k = 12%
+        mgr.send_submission_async(
+            &s1.id,
+            ComposerSubmission {
+                text: "trigger-compact".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let snap2 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s1.id).unwrap();
+                if st.status == AgentRunStatus::Idle
+                    && st.usage.context_usage_kind == Some(ContextUsageKind::Report)
+                    && st.usage.context_used_tokens == Some(18_000)
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected post-compaction Report");
+
+        let summary2 = snap2.usage.context_usage_summary().expect("summary2");
+        assert_eq!(summary2.used_tokens, Some(18_000));
+        assert_eq!(summary2.window_tokens, Some(150_000));
+        assert_eq!(summary2.percentage, 12);
+
+        // 切换模型：立即清空陈旧上下文用量（隐藏圆环）
+        mgr.set_model(&s1.id, "sonnet".into());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s1.id).unwrap();
+                if st.model.as_deref() == Some("sonnet")
+                    && st.usage.context_usage_summary().is_none()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected context usage cleared after model switch");
+
+        // 等待异步 set_model + get_context_usage(error) 往返收尾后，仍保持清空
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let snap3 = mgr.snapshot(&s1.id).unwrap();
+        assert!(snap3.usage.context_usage_summary().is_none());
+        assert_eq!(snap3.usage.context_used_tokens, None);
+        assert_eq!(snap3.usage.context_window_tokens, None);
+        assert!(snap3.usage.context_categories.is_empty());
+
+        mgr.close_tab(&s1.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
