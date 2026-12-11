@@ -622,10 +622,10 @@ impl MobileRelayManager {
 
     /// 桌面端 GUI 会话内容/交互有变动时调用：立即唤醒正在订阅该 GUI 会话的推送任务。
     pub fn kick_agent_mirror(&self, pane_id: &str) {
-        if let Some(sub) = self.mirror_subs.lock().get(pane_id) {
-            if sub.is_agent {
-                sub.kick.notify_one();
-            }
+        if let Some(sub) = self.mirror_subs.lock().get(pane_id)
+            && sub.is_agent
+        {
+            sub.kick.notify_one();
         }
     }
 
@@ -2876,18 +2876,18 @@ fn handle_request_project_skills(
         return;
     }
 
-    if manager.pane_is_agent.lock().contains(&pane_id) {
-        if let Some((prefix, skills)) = manager.host.agent_project_skills(&pane_id) {
-            let _ = manager.send(DesktopToRelay::ProjectSkills {
-                request_id,
-                pane_id,
-                ok: true,
-                prefix,
-                skills,
-                reason: None,
-            });
-            return;
-        }
+    // 先取出布尔值再进 let-chain：不把 pane_is_agent 的锁带进块体（块里还要回调宿主、发消息）。
+    let is_agent = manager.pane_is_agent.lock().contains(&pane_id);
+    if is_agent && let Some((prefix, skills)) = manager.host.agent_project_skills(&pane_id) {
+        let _ = manager.send(DesktopToRelay::ProjectSkills {
+            request_id,
+            pane_id,
+            ok: true,
+            prefix,
+            skills,
+            reason: None,
+        });
+        return;
     }
 
     let pty_id = manager.pane_ptys.lock().get(&pane_id).copied();
@@ -5926,11 +5926,11 @@ mod tests {
             AgentMirrorDiff::Snapshot
         );
         assert_eq!(
-            diff_agent_mirror(&[m1.clone()], &[m1.clone()]),
+            diff_agent_mirror(std::slice::from_ref(&m1), std::slice::from_ref(&m1)),
             AgentMirrorDiff::NoChange
         );
         assert_eq!(
-            diff_agent_mirror(&[m1.clone()], &[m1.clone(), m2.clone()]),
+            diff_agent_mirror(std::slice::from_ref(&m1), &[m1.clone(), m2.clone()]),
             AgentMirrorDiff::Append(vec![m2.clone()])
         );
         // 流式原地变长 → Upsert
@@ -5955,10 +5955,13 @@ mod tests {
 
     #[test]
     fn agent_pane_rejects_terminal_and_routes_commands_approval_and_interrupt() {
+        /// 记录一次审批回调：(pane_id, request_id, 动作, 拒绝理由)。
+        type ApprovalCall = (String, String, ApprovalAction, Option<String>);
+
         #[derive(Default)]
         struct AgentHost {
             sent: Mutex<Vec<(String, String, usize)>>,
-            approvals: Mutex<Vec<(String, String, ApprovalAction, Option<String>)>>,
+            approvals: Mutex<Vec<ApprovalCall>>,
             interrupts: Mutex<Vec<String>>,
             started_gui: Mutex<Vec<StartGuiSessionPayload>>,
         }
