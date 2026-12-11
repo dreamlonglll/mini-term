@@ -159,20 +159,29 @@ mod tests {
 
     #[test]
     fn 驱动不支持的权限档退回默认档() {
-        let preset = DriverSessionPreset {
+        let accept_edits = DriverSessionPreset {
+            permission_mode: Some(PermissionMode::AcceptEdits),
+            ..DriverSessionPreset::default()
+        };
+        assert_eq!(
+            accept_edits
+                .new_session_defaults(AgentDriverKind::CodexAppServer)
+                .permission_mode,
+            DEFAULT_NEW_SESSION_PERMISSION_MODE,
+            "codex 没有接受编辑档"
+        );
+        let full = DriverSessionPreset {
             permission_mode: Some(PermissionMode::FullAccess),
             ..DriverSessionPreset::default()
         };
         assert_eq!(
-            preset
-                .new_session_defaults(AgentDriverKind::AgyAcp)
+            full.new_session_defaults(AgentDriverKind::AgyAcp)
                 .permission_mode,
-            DEFAULT_NEW_SESSION_PERMISSION_MODE,
-            "agy 没有完全访问"
+            PermissionMode::FullAccess,
+            "agy 已开放完全访问"
         );
         assert_eq!(
-            preset
-                .new_session_defaults(AgentDriverKind::CodexAppServer)
+            full.new_session_defaults(AgentDriverKind::CodexAppServer)
                 .permission_mode,
             PermissionMode::FullAccess
         );

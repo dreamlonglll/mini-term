@@ -1612,11 +1612,7 @@ impl AgentSessionManager {
                 ActiveDriverHandle::Agy { session_id } => {
                     let acp_sid = session_id.clone();
                     drop(guard);
-                    match mgr
-                        .agy_pool
-                        .set_config_option(&cwd, &acp_sid, "mode", mode.as_acp_mode())
-                        .await
-                    {
+                    match mgr.agy_pool.set_permission_mode(&cwd, &acp_sid, mode).await {
                         Ok(cfg) => {
                             mgr.apply_driver_event(
                                 &sid,
@@ -3380,7 +3376,13 @@ fn build_interaction_record(
                 ApprovalDetail::FileChange { path, reason, .. } => {
                     (non_blank(Some(path)), reason.as_deref())
                 }
-                ApprovalDetail::Generic { description, .. } => (non_blank(Some(description)), None),
+                ApprovalDetail::Generic {
+                    description,
+                    input_json,
+                } => (
+                    non_blank(Some(description)).or_else(|| non_blank(Some(input_json))),
+                    None,
+                ),
             };
             Some(InteractionRecord::Approval {
                 tone,

@@ -13,7 +13,7 @@
 //! 5. **环境隔离**：经 `transport::spawn_stdio_process` 强制清除 `MINITERM_PTY_ID`，Windows 下挂载
 //!    `CREATE_NO_WINDOW` + Job Object。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -25,10 +25,11 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
     ContextUsageUpdate, DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff,
-    InteractionReply, MessageAttachment, ModelOption, NoticeKind, NoticeLevel, PendingInteraction,
-    PermissionMode, PlanStep, PlanStepStatus, QuotaGroup, QuotaWindow, QuotaWindowStatus,
-    SkillOption, SlashCommandOption, SubscriptionQuota, ToolStatus, TurnOutcome,
-    build_unified_file_patch, format_effort_label, parse_agy_model_hints,
+    InteractionReply, InteractiveQuestion, InteractiveQuestionOption, MessageAttachment,
+    ModelOption, NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep,
+    PlanStepStatus, QuotaGroup, QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption,
+    SubscriptionQuota, ToolStatus, TurnOutcome, build_unified_file_patch, format_effort_label,
+    parse_agy_model_hints, question_option_label,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -46,9 +47,50 @@ struct AcpPermissionOption {
     kind: String,
 }
 
+/// 宿主侧「本会话允许」的精确匹配键（ACP 服务端未提供 `allow_always` 时由宿主按会话兜底）。
+///
+/// 不对 shell 命令（`run_command` 等）提供通配键，避免把单条命令的授权静默扩大成任意命令放行。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AcpSessionAllowKey {
+    /// 单个 MCP 工具：按 `(server, tool)` 精确匹配，避免允许读工具连带放行写/删工具。
+    McpTool { server: String, tool: String },
+    /// 具名非 shell 工具（如文件编辑 / 浏览器 / 具名集成）。
+    Tool(String),
+}
+
 struct PendingAcpPermission {
+    session_id: String,
     raw_id: Value,
     options: Vec<AcpPermissionOption>,
+    session_allow_key: Option<AcpSessionAllowKey>,
+}
+
+#[derive(Clone, Debug)]
+enum AcpElicitationFieldKind {
+    SingleSelect {
+        /// `(const_value, display_label)`
+        options: Vec<(String, String)>,
+        other_key: Option<String>,
+    },
+    MultiSelect {
+        /// `(const_value, display_label)`
+        options: Vec<(String, String)>,
+        other_key: Option<String>,
+    },
+    Boolean,
+    Text,
+}
+
+#[derive(Clone, Debug)]
+struct AcpElicitationField {
+    key: String,
+    kind: AcpElicitationFieldKind,
+}
+
+struct PendingAcpElicitation {
+    session_id: String,
+    raw_id: Value,
+    fields: Vec<AcpElicitationField>,
 }
 
 /// 每个 ACP 会话的流式分段状态：用于把无 block id 的连续 chunk 归并为时间线条目，
@@ -145,9 +187,15 @@ struct AgyAcpProcess {
     next_id: AtomicI64,
     pending_rpc: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingAcpPermission>>>,
+    pending_elicitations: Arc<Mutex<HashMap<String, PendingAcpElicitation>>>,
     subscribers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DriverEvent>>>>,
     stream_states: Arc<Mutex<HashMap<String, AcpSessionStreamState>>>,
     cached_commands: Arc<Mutex<HashMap<String, Vec<SlashCommandOption>>>>,
+    /// 当前处于「完全访问」（`PermissionMode::FullAccess`）的 ACP `sessionId` 集合。
+    /// 按会话隔离：只对该集合里的会话自动放行仍升级上来的 `session/request_permission`。
+    full_access_sessions: Arc<Mutex<HashSet<String>>>,
+    /// 各会话已点击「本会话允许」的工具规则（服务端只给 `allow_once` 时由宿主兜底生效）。
+    session_allowed_rules: Arc<Mutex<HashMap<String, HashSet<AcpSessionAllowKey>>>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 }
@@ -162,11 +210,17 @@ impl AgyAcpProcess {
             Arc::new(Mutex::new(HashMap::new()));
         let pending_permissions: Arc<Mutex<HashMap<String, PendingAcpPermission>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_elicitations: Arc<Mutex<HashMap<String, PendingAcpElicitation>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let subscribers: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DriverEvent>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let stream_states: Arc<Mutex<HashMap<String, AcpSessionStreamState>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let cached_commands: Arc<Mutex<HashMap<String, Vec<SlashCommandOption>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let full_access_sessions: Arc<Mutex<HashSet<String>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let session_allowed_rules: Arc<Mutex<HashMap<String, HashSet<AcpSessionAllowKey>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let graceful = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
@@ -176,9 +230,12 @@ impl AgyAcpProcess {
             next_id: AtomicI64::new(1),
             pending_rpc: Arc::clone(&pending_rpc),
             pending_permissions: Arc::clone(&pending_permissions),
+            pending_elicitations: Arc::clone(&pending_elicitations),
             subscribers: Arc::clone(&subscribers),
             stream_states: Arc::clone(&stream_states),
             cached_commands: Arc::clone(&cached_commands),
+            full_access_sessions: Arc::clone(&full_access_sessions),
+            session_allowed_rules: Arc::clone(&session_allowed_rules),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
         });
@@ -225,6 +282,9 @@ impl AgyAcpProcess {
                 let _ = tx.send(Err(anyhow!("agy acp 进程已关闭")));
             }
             reader_proc.pending_permissions.lock().clear();
+            reader_proc.pending_elicitations.lock().clear();
+            reader_proc.full_access_sessions.lock().clear();
+            reader_proc.session_allowed_rules.lock().clear();
 
             let subs: Vec<_> = reader_proc.subscribers.lock().values().cloned().collect();
             for tx in subs {
@@ -247,7 +307,10 @@ impl AgyAcpProcess {
                             "readTextFile": false,
                             "writeTextFile": false
                         },
-                        "terminal": false
+                        "terminal": false,
+                        "elicitation": {
+                            "form": {}
+                        }
                     },
                     "clientInfo": {
                         "name": "mini-term",
@@ -335,6 +398,20 @@ impl AgyAcpProcess {
         .await
     }
 
+    async fn respond_elicitation(&self, request_id: &str, result: Value) -> Result<()> {
+        let pending = self
+            .pending_elicitations
+            .lock()
+            .remove(request_id)
+            .ok_or_else(|| anyhow!("提问请求已不存在或已回复: {request_id}"))?;
+        self.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": pending.raw_id,
+            "result": result,
+        }))
+        .await
+    }
+
     fn subscribe(&self, session_id: &str, tx: mpsc::UnboundedSender<DriverEvent>) {
         self.subscribers.lock().insert(session_id.to_string(), tx);
         self.stream_states
@@ -347,6 +424,63 @@ impl AgyAcpProcess {
         self.subscribers.lock().remove(session_id);
         self.stream_states.lock().remove(session_id);
         self.cached_commands.lock().remove(session_id);
+        self.full_access_sessions.lock().remove(session_id);
+        self.session_allowed_rules.lock().remove(session_id);
+        self.pending_permissions
+            .lock()
+            .retain(|_, p| p.session_id != session_id);
+        self.pending_elicitations
+            .lock()
+            .retain(|_, p| p.session_id != session_id);
+    }
+
+    fn set_session_full_access(&self, session_id: &str, enabled: bool) -> bool {
+        let mut set = self.full_access_sessions.lock();
+        let prev = set.contains(session_id);
+        if enabled {
+            set.insert(session_id.to_string());
+        } else {
+            set.remove(session_id);
+        }
+        prev
+    }
+
+    fn is_session_full_access(&self, session_id: &str) -> bool {
+        self.full_access_sessions.lock().contains(session_id)
+    }
+
+    fn remember_session_allow(&self, session_id: &str, key: AcpSessionAllowKey) {
+        self.session_allowed_rules
+            .lock()
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(key);
+    }
+
+    fn is_session_rule_allowed(&self, session_id: &str, key: &AcpSessionAllowKey) -> bool {
+        self.session_allowed_rules
+            .lock()
+            .get(session_id)
+            .is_some_and(|rules| rules.contains(key))
+    }
+
+    /// 把服务端回报的 ACP `mode` 按本会话的「完全访问」状态归一：
+    /// - 处于完全访问且服务端回报 `Auto` → 保持 `FullAccess`（避免切模型/配置更新把 UI 刷回 Auto）；
+    /// - 服务端明确切到 `Plan` / `Manual` / `AcceptEdits` → 自动退出完全访问（避免 Plan 被误放行）。
+    fn adjust_reported_mode(
+        &self,
+        session_id: &str,
+        mode: Option<PermissionMode>,
+    ) -> Option<PermissionMode> {
+        let reported = mode?;
+        let mut set = self.full_access_sessions.lock();
+        if set.contains(session_id) {
+            if reported == PermissionMode::Auto {
+                return Some(PermissionMode::FullAccess);
+            }
+            set.remove(session_id);
+        }
+        Some(reported)
     }
 
     fn reset_turn_stream(&self, session_id: &str) {
@@ -405,12 +539,82 @@ impl AgyAcpProcess {
             let raw_id = msg.get("id").cloned().unwrap_or(Value::Null);
             let req_id_str = raw_id_to_string(&raw_id);
             if method == "session/request_permission"
-                && let Some((session_id, options, interaction)) =
+                && let Some((session_id, options, session_allow_key, interaction)) =
                     parse_acp_permission_request(&req_id_str, &params)
             {
-                self.pending_permissions
-                    .lock()
-                    .insert(req_id_str, PendingAcpPermission { raw_id, options });
+                let auto_reason = if self.is_session_full_access(&session_id) {
+                    Some("full_access")
+                } else if session_allow_key
+                    .as_ref()
+                    .is_some_and(|key| self.is_session_rule_allowed(&session_id, key))
+                {
+                    Some("session_allow_rule")
+                } else {
+                    None
+                };
+                if let Some(reason) = auto_reason
+                    && let Some(opt_id) = find_auto_allow_option(&options)
+                {
+                    let tool_label = match &interaction {
+                        PendingInteraction::ToolApproval { tool_name, .. } => tool_name.as_str(),
+                        _ => "tool",
+                    };
+                    tracing::debug!(
+                        target: "mt_service::agy",
+                        session_id = %session_id,
+                        tool = %tool_label,
+                        reason,
+                        option_id = %opt_id,
+                        "自动放行 agy acp 权限请求"
+                    );
+                    let stdin = Arc::clone(&self.stdin);
+                    tokio::spawn(async move {
+                        let mut guard = stdin.lock().await;
+                        if let Some(s) = guard.as_mut() {
+                            let _ = write_jsonl_line(
+                                s,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": raw_id,
+                                    "result": {
+                                        "outcome": {
+                                            "outcome": "selected",
+                                            "optionId": opt_id,
+                                        }
+                                    }
+                                }),
+                            )
+                            .await;
+                        }
+                    });
+                    return;
+                }
+
+                self.pending_permissions.lock().insert(
+                    req_id_str,
+                    PendingAcpPermission {
+                        session_id: session_id.clone(),
+                        raw_id,
+                        options,
+                        session_allow_key,
+                    },
+                );
+                self.emit_to(&session_id, DriverEvent::InteractionRequested(interaction));
+                return;
+            }
+
+            if method == "elicitation/create"
+                && let Some((session_id, fields, interaction)) =
+                    parse_acp_elicitation_request(&req_id_str, &params)
+            {
+                self.pending_elicitations.lock().insert(
+                    req_id_str,
+                    PendingAcpElicitation {
+                        session_id: session_id.clone(),
+                        raw_id,
+                        fields,
+                    },
+                );
                 self.emit_to(&session_id, DriverEvent::InteractionRequested(interaction));
                 return;
             }
@@ -452,11 +656,32 @@ impl AgyAcpProcess {
                 parse_acp_session_update(update, st)
             };
             for ev in events {
-                if let DriverEvent::CommandsUpdated(cmds) = &ev {
-                    self.cached_commands
-                        .lock()
-                        .insert(session_id.to_string(), cmds.clone());
-                }
+                let ev = match ev {
+                    DriverEvent::CommandsUpdated(cmds) => {
+                        self.cached_commands
+                            .lock()
+                            .insert(session_id.to_string(), cmds.clone());
+                        DriverEvent::CommandsUpdated(cmds)
+                    }
+                    DriverEvent::ConfigOptionsUpdated {
+                        model,
+                        effort,
+                        models,
+                        efforts,
+                        permission_mode,
+                    } => DriverEvent::ConfigOptionsUpdated {
+                        model,
+                        effort,
+                        models,
+                        efforts,
+                        permission_mode: self.adjust_reported_mode(session_id, permission_mode),
+                    },
+                    DriverEvent::ModeChanged(mode) => DriverEvent::ModeChanged(
+                        self.adjust_reported_mode(session_id, Some(mode))
+                            .unwrap_or(mode),
+                    ),
+                    other => other,
+                };
                 self.emit_to(session_id, ev);
             }
         }
@@ -621,7 +846,41 @@ impl AgyAcpPool {
 
         let mut cfg = parse_acp_session_config(&res);
 
-        // 若调用方指定了期望的模型 / 推理强度 / 权限模式，趁握手结束前立即同步生效
+        // 若调用方指定了期望的权限模式 / 模型 / 推理强度，趁握手结束前立即同步生效。
+        // 权限模式优先同步：后续切模型/强度时服务端回推的 configOptions 才会带着最终 mode，
+        // 不会把 FullAccess 误判回旧的 default。
+        let want_full_access = desired_mode == PermissionMode::FullAccess;
+        let desired_acp_mode = desired_mode.as_acp_mode();
+        let target_wire_mode = PermissionMode::from_acp_mode(desired_acp_mode);
+        proc_arc.set_session_full_access(&session_id, want_full_access);
+        if cfg.permission_mode != Some(target_wire_mode) {
+            match proc_arc
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "mode",
+                        "value": desired_acp_mode,
+                    }),
+                    CTRL_RPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(updated) => cfg.merge_from(parse_acp_config_options_value(&updated)),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mt_service::agy",
+                        session_id = %session_id,
+                        desired_mode = %desired_acp_mode,
+                        error = %err,
+                        "agy acp 握手同步权限模式失败"
+                    );
+                    if want_full_access && cfg.permission_mode != Some(PermissionMode::Auto) {
+                        proc_arc.set_session_full_access(&session_id, false);
+                    }
+                }
+            }
+        }
         if let Some(m) = desired_model.filter(|s| !s.trim().is_empty())
             && cfg.model.as_deref() != Some(m)
             && let Ok(updated) = proc_arc
@@ -660,21 +919,7 @@ impl AgyAcpPool {
                 cfg.merge_from(parse_acp_config_options_value(&updated));
             }
         }
-        if cfg.permission_mode != Some(desired_mode)
-            && let Ok(updated) = proc_arc
-                .request(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": session_id,
-                        "configId": "mode",
-                        "value": desired_mode.as_acp_mode(),
-                    }),
-                    CTRL_RPC_TIMEOUT,
-                )
-                .await
-        {
-            cfg.merge_from(parse_acp_config_options_value(&updated));
-        }
+        cfg.permission_mode = proc_arc.adjust_reported_mode(&session_id, cfg.permission_mode);
 
         let commands = proc_arc
             .cached_commands
@@ -857,10 +1102,48 @@ impl AgyAcpPool {
                 CTRL_RPC_TIMEOUT,
             )
             .await?;
-        Ok(parse_acp_config_options_value(&res))
+        let mut cfg = parse_acp_config_options_value(&res);
+        cfg.permission_mode = proc_arc.adjust_reported_mode(session_id, cfg.permission_mode);
+        Ok(cfg)
     }
 
-    /// 回复 `session/request_permission` 双向审批请求。
+    /// 切换会话权限模式（支持按会话隔离的「完全访问」实时热切，底层下发 ACP `mode`）。
+    pub async fn set_permission_mode(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        mode: PermissionMode,
+    ) -> Result<AcpParsedConfig> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        let prev_full_access =
+            proc_arc.set_session_full_access(session_id, mode == PermissionMode::FullAccess);
+        let res = proc_arc
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": "mode",
+                    "value": mode.as_acp_mode(),
+                }),
+                CTRL_RPC_TIMEOUT,
+            )
+            .await;
+        match res {
+            Ok(val) => {
+                let mut cfg = parse_acp_config_options_value(&val);
+                cfg.permission_mode = proc_arc
+                    .adjust_reported_mode(session_id, cfg.permission_mode)
+                    .or(Some(mode));
+                Ok(cfg)
+            }
+            Err(err) => {
+                proc_arc.set_session_full_access(session_id, prev_full_access);
+                Err(err)
+            }
+        }
+    }
+
+    /// 回复 `session/request_permission` 双向审批或 `elicitation/create` 提问表单。
     pub async fn reply_interaction(&self, cwd: &Path, reply: &InteractionReply) -> Result<()> {
         let proc_arc = self.ensure_process(cwd).await?;
         match reply {
@@ -868,16 +1151,54 @@ impl AgyAcpPool {
                 request_id,
                 decision,
             } => {
-                let options = proc_arc
+                // 提问卡点 ✕ / Esc / Skip 时 UI 也走 `Approval { CancelTurn }`，优先按提问表单取消回包
+                let is_elicitation = proc_arc
+                    .pending_elicitations
+                    .lock()
+                    .contains_key(request_id);
+                if is_elicitation {
+                    let action = match decision {
+                        ApprovalDecision::Deny { .. } => "decline",
+                        _ => "cancel",
+                    };
+                    return proc_arc
+                        .respond_elicitation(request_id, json!({ "action": action }))
+                        .await;
+                }
+                let (session_id, options, session_allow_key) = proc_arc
                     .pending_permissions
                     .lock()
                     .get(request_id)
-                    .map(|p| p.options.clone())
+                    .map(|p| {
+                        (
+                            p.session_id.clone(),
+                            p.options.clone(),
+                            p.session_allow_key.clone(),
+                        )
+                    })
                     .unwrap_or_default();
+                // 点「本会话允许」时在写回 RPC 前登记规则，避免下一条并发/紧邻的 MCP 调用抢跑弹窗
+                if matches!(decision, ApprovalDecision::AllowForSession)
+                    && let Some(key) = session_allow_key
+                {
+                    proc_arc.remember_session_allow(&session_id, key);
+                }
                 let outcome = resolve_permission_outcome(&options, decision);
                 proc_arc.respond_permission(request_id, outcome).await
             }
-            InteractionReply::QuestionAnswers { request_id, .. } => {
+            InteractionReply::QuestionAnswers {
+                request_id,
+                answers,
+            } => {
+                let fields = proc_arc
+                    .pending_elicitations
+                    .lock()
+                    .get(request_id)
+                    .map(|p| p.fields.clone());
+                if let Some(fields) = fields {
+                    let result = encode_acp_elicitation_result(&fields, answers);
+                    return proc_arc.respond_elicitation(request_id, result).await;
+                }
                 proc_arc
                     .respond_permission(request_id, json!({ "outcome": "cancelled" }))
                     .await
@@ -1355,39 +1676,146 @@ fn parse_select_entry(v: &Value) -> Option<(String, String, Option<String>)> {
     Some((value, name, desc))
 }
 
+/// 从 `agy acp` 的 MCP 工具调用入参提取 `(server_name, tool_name, arguments)`。
+fn extract_acp_mcp_info<'a>(
+    raw_name: &str,
+    input: &'a Value,
+) -> Option<(Option<&'a str>, Option<&'a str>, Option<&'a Value>)> {
+    let lower = raw_name.to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "call_mcp_tool" | "list_resources" | "read_resource"
+    ) {
+        return None;
+    }
+    let server = input
+        .get("ServerName")
+        .or_else(|| input.get("server_name"))
+        .or_else(|| input.get("serverName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tool = input
+        .get("ToolName")
+        .or_else(|| input.get("tool_name"))
+        .or_else(|| input.get("toolName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let args = input
+        .get("Arguments")
+        .or_else(|| input.get("arguments"))
+        .filter(|v| !v.is_null());
+    if server.is_none() && tool.is_none() {
+        return None;
+    }
+    Some((server, tool, args))
+}
+
+fn find_auto_allow_option(options: &[AcpPermissionOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|o| o.kind == "allow_once")
+        .or_else(|| options.iter().find(|o| o.kind == "allow_always"))
+        .map(|o| o.option_id.clone())
+}
+
+fn acp_available_decisions(
+    options: &[AcpPermissionOption],
+    has_host_session_allow: bool,
+) -> Vec<String> {
+    let has_allow_once = options.iter().any(|o| o.kind == "allow_once");
+    let has_allow_always = options.iter().any(|o| o.kind == "allow_always");
+    let has_reject = options
+        .iter()
+        .any(|o| matches!(o.kind.as_str(), "reject_once" | "reject_always"));
+
+    let mut out = Vec::new();
+    if has_allow_once || has_allow_always {
+        out.push("accept".to_string());
+    }
+    if has_allow_always || (has_allow_once && has_host_session_allow) {
+        out.push("acceptForSession".to_string());
+    }
+    if has_reject {
+        out.push("decline".to_string());
+    }
+    out
+}
+
 fn parse_acp_permission_request(
     req_id: &str,
     params: &Value,
-) -> Option<(String, Vec<AcpPermissionOption>, PendingInteraction)> {
+) -> Option<(
+    String,
+    Vec<AcpPermissionOption>,
+    Option<AcpSessionAllowKey>,
+    PendingInteraction,
+)> {
     let session_id = params.get("sessionId").and_then(Value::as_str)?.to_string();
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let tool_use_id = tool_call
         .get("toolCallId")
         .and_then(Value::as_str)
         .map(String::from);
-    let name = tool_call
+    let raw_name = tool_call
         .get("name")
         .and_then(Value::as_str)
-        .or_else(|| tool_call.get("kind").and_then(Value::as_str))
-        .unwrap_or("tool")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+    let base_name = raw_name
+        .or_else(|| (!kind.trim().is_empty()).then_some(kind))
+        .unwrap_or("tool");
     let title = tool_call
         .get("title")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
-        .unwrap_or_else(|| format!("请求使用 {name}"));
-    let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+        .unwrap_or_else(|| format!("请求使用 {base_name}"));
     let input = tool_call
         .get("rawInput")
         .or_else(|| tool_call.get("args"))
         .unwrap_or(&Value::Null);
 
-    let detail = if kind == "execute"
+    let name_lower = base_name.to_ascii_lowercase();
+    let is_shell_tool = matches!(
+        name_lower.as_str(),
+        "run_command"
+            | "bash"
+            | "shell"
+            | "powershell"
+            | "commandexecution"
+            | "exec_command"
+            | "execcommand"
+    );
+    let has_command_arg = input
+        .get("CommandLine")
+        .or_else(|| input.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_mcp_tool = matches!(
+        name_lower.as_str(),
+        "call_mcp_tool" | "list_resources" | "read_resource"
+    ) || name_lower.starts_with("mcp__");
+    let is_file_tool = matches!(kind, "edit" | "delete")
         || matches!(
-            name.to_ascii_lowercase().as_str(),
-            "run_command" | "bash" | "shell" | "powershell"
-        ) {
+            name_lower.as_str(),
+            "edit_file"
+                | "write_file"
+                | "write_to_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+        );
+    // ACP 的 ToolKind 没有 mcp 分类，`agy acp` 会把 `call_mcp_tool` 也标成 `kind: "execute"`。
+    // 只在明确是 shell 工具，或未具名/携带命令参数的 execute 时归为 Command，避免 MCP 误报「运行命令？」。
+    let is_command =
+        is_shell_tool || (kind == "execute" && !is_mcp_tool && (has_command_arg || raw_name.is_none()));
+
+    let mut display_tool_name = base_name.to_string();
+    let mut session_allow_key = None;
+
+    let detail = if is_command {
         let command = input
             .get("CommandLine")
             .or_else(|| input.get("command"))
@@ -1409,12 +1837,10 @@ fn parse_acp_permission_request(
             cwd,
             reason,
         }
-    } else if matches!(kind, "edit" | "delete")
-        || matches!(
-            name.to_ascii_lowercase().as_str(),
-            "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content"
-        )
-    {
+    } else if is_file_tool {
+        if raw_name.is_some() {
+            session_allow_key = Some(AcpSessionAllowKey::Tool(name_lower.clone()));
+        }
         let path = input
             .get("Path")
             .or_else(|| input.get("TargetFile"))
@@ -1431,7 +1857,40 @@ fn parse_acp_permission_request(
             preview,
             reason: None,
         }
+    } else if let Some((server, mcp_tool, mcp_args)) = extract_acp_mcp_info(base_name, input) {
+        let effective_tool = mcp_tool.unwrap_or(base_name);
+        display_tool_name = match server {
+            Some(srv) => format!("{srv} / {effective_tool}"),
+            None => effective_tool.to_string(),
+        };
+        session_allow_key = Some(AcpSessionAllowKey::McpTool {
+            server: server.unwrap_or("").to_ascii_lowercase(),
+            tool: effective_tool.to_ascii_lowercase(),
+        });
+        let has_non_empty_args = mcp_args
+            .is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty()));
+        let input_json = if has_non_empty_args {
+            mcp_args
+                .and_then(|v| serde_json::to_string_pretty(v).ok())
+                .unwrap_or_default()
+        } else if mcp_tool.is_none() && !input.is_null() {
+            serde_json::to_string_pretty(input).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let description = if has_non_empty_args {
+            String::new()
+        } else {
+            title.clone()
+        };
+        ApprovalDetail::Generic {
+            description,
+            input_json,
+        }
     } else {
+        if raw_name.is_some() {
+            session_allow_key = Some(AcpSessionAllowKey::Tool(name_lower.clone()));
+        }
         ApprovalDetail::Generic {
             description: title.clone(),
             input_json: if input.is_null() {
@@ -1466,6 +1925,7 @@ fn parse_acp_permission_request(
     // allow_always 由卡上的「Allow for this session」选中（`resolve_permission_outcome`），
     // 不再另出一个同义的建议按钮
     let suggestions: Vec<ApprovalSuggestion> = Vec::new();
+    let available_decisions = acp_available_decisions(&options, session_allow_key.is_some());
 
     let decision_reason = tool_call
         .get("reason")
@@ -1483,16 +1943,16 @@ fn parse_acp_permission_request(
     let interaction = PendingInteraction::ToolApproval {
         request_id: req_id.to_string(),
         tool_use_id,
-        tool_name: name,
+        tool_name: display_tool_name,
         title,
         detail,
         suggestions,
         decision_reason,
         blocked_path,
-        available_decisions: Vec::new(),
+        available_decisions,
     };
 
-    Some((session_id, options, interaction))
+    Some((session_id, options, session_allow_key, interaction))
 }
 
 fn resolve_permission_outcome(
@@ -1541,6 +2001,426 @@ fn resolve_permission_outcome(
         }
         ApprovalDecision::CancelTurn => json!({ "outcome": "cancelled" }),
     }
+}
+
+fn schema_value_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// 从 JSON Schema 属性对象（或数组的 `items`）提取 `(const_value, label, description)` 选项列表。
+fn extract_schema_options(container: &Value) -> Vec<(String, String, String)> {
+    for key in ["oneOf", "anyOf"] {
+        if let Some(arr) = container.get(key).and_then(Value::as_array) {
+            let opts: Vec<_> = arr
+                .iter()
+                .filter_map(|item| {
+                    let const_val = item
+                        .get("const")
+                        .and_then(schema_value_to_string)
+                        .or_else(|| {
+                            item.get("title")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                        })?;
+                    let label = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| const_val.clone());
+                    let desc = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Some((const_val, label, desc))
+                })
+                .collect();
+            if !opts.is_empty() {
+                return opts;
+            }
+        }
+    }
+    if let Some(arr) = container.get("enum").and_then(Value::as_array) {
+        let names = container.get("enumNames").and_then(Value::as_array);
+        return arr
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let const_val = schema_value_to_string(item)?;
+                let label = names
+                    .and_then(|ns| ns.get(i))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| const_val.clone());
+                Some((const_val, label, String::new()))
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn schema_has_options(prop: &Value) -> bool {
+    if !extract_schema_options(prop).is_empty() {
+        return true;
+    }
+    prop.get("items")
+        .is_some_and(|items| !extract_schema_options(items).is_empty())
+}
+
+fn elicitation_key_sort_tuple(key: &str) -> (u8, u64, &str) {
+    if let Some(rest) = key.strip_prefix('q')
+        && !rest.is_empty()
+        && let Ok(n) = rest.parse::<u64>()
+    {
+        return (0, n, key);
+    }
+    (1, 0, key)
+}
+
+/// 解析 ACP `elicitation/create`（`mode: "form"`，如 `agy` 的 `ask_question` 工具）。
+///
+/// 实测 `Antigravity ACP Server 1.5.29` 会把每道题编成 `qN`（`oneOf` 单选或 `array/items.anyOf` 多选）
+/// 外加配对的自由文本伴随字段 `qN_other`，这里把配对的 `*_other` 折叠成 `allow_other = true` 而不是
+/// 拆成第二道题，并保留 `const` 映射表供作答回传。
+fn parse_acp_elicitation_request(
+    req_id: &str,
+    params: &Value,
+) -> Option<(String, Vec<AcpElicitationField>, PendingInteraction)> {
+    if let Some(mode) = params.get("mode").and_then(Value::as_str)
+        && mode != "form"
+    {
+        return None;
+    }
+    let session_id = params.get("sessionId").and_then(Value::as_str)?.to_string();
+    let tool_use_id = params
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let schema = params.get("requestedSchema")?;
+    let props = schema.get("properties").and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+
+    let required_keys: HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    // 识别 `q1` + `q1_other` 这种自由文本伴随字段，归并进主问题的「其他」手填框
+    let mut companion_other_for: HashMap<&str, String> = HashMap::new();
+    let mut skipped_companions: HashSet<&str> = HashSet::new();
+    for (k, v) in props {
+        if let Some(base) = k.strip_suffix("_other")
+            && let Some(base_prop) = props.get(base)
+            && schema_has_options(base_prop)
+            && v.get("type").and_then(Value::as_str) == Some("string")
+            && !schema_has_options(v)
+        {
+            companion_other_for.insert(base, k.clone());
+            skipped_companions.insert(k.as_str());
+        }
+    }
+
+    let mut primary_keys: Vec<&str> = props
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !skipped_companions.contains(*k))
+        .collect();
+    primary_keys.sort_by_key(|k| elicitation_key_sort_tuple(k));
+
+    let fallback_message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut fields = Vec::new();
+    let mut questions = Vec::new();
+    let total_primary = primary_keys.len();
+
+    for key in primary_keys {
+        let Some(prop) = props.get(key) else {
+            continue;
+        };
+        let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+        let title = prop
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let desc = prop
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let question_text = title
+            .or(desc)
+            .or_else(|| (total_primary == 1).then_some(fallback_message).flatten())
+            .unwrap_or(key)
+            .to_string();
+        let required = required_keys.contains(key);
+        let other_key = companion_other_for.get(key).cloned();
+
+        match prop_type {
+            "array" => {
+                let raw_opts = prop
+                    .get("items")
+                    .map(extract_schema_options)
+                    .unwrap_or_default();
+                let options: Vec<InteractiveQuestionOption> = raw_opts
+                    .iter()
+                    .map(|(_, label, d)| InteractiveQuestionOption {
+                        label: label.clone(),
+                        description: d.clone(),
+                        preview: None,
+                    })
+                    .collect();
+                let option_map = raw_opts
+                    .into_iter()
+                    .map(|(c, label, _)| (c, label))
+                    .collect();
+                let allow_other = other_key.is_some() || options.is_empty();
+                fields.push(AcpElicitationField {
+                    key: key.to_string(),
+                    kind: AcpElicitationFieldKind::MultiSelect {
+                        options: option_map,
+                        other_key,
+                    },
+                });
+                questions.push(InteractiveQuestion {
+                    key: key.to_string(),
+                    header: String::new(),
+                    question: question_text,
+                    multi_select: true,
+                    options,
+                    allow_other,
+                    required,
+                    ..Default::default()
+                });
+            }
+            "boolean" => {
+                fields.push(AcpElicitationField {
+                    key: key.to_string(),
+                    kind: AcpElicitationFieldKind::Boolean,
+                });
+                questions.push(InteractiveQuestion {
+                    key: key.to_string(),
+                    header: String::new(),
+                    question: question_text,
+                    multi_select: false,
+                    options: vec![
+                        InteractiveQuestionOption {
+                            label: "Yes".into(),
+                            description: String::new(),
+                            preview: None,
+                        },
+                        InteractiveQuestionOption {
+                            label: "No".into(),
+                            description: String::new(),
+                            preview: None,
+                        },
+                    ],
+                    allow_other: false,
+                    required,
+                    ..Default::default()
+                });
+            }
+            _ => {
+                let raw_opts = extract_schema_options(prop);
+                if !raw_opts.is_empty() {
+                    let options: Vec<InteractiveQuestionOption> = raw_opts
+                        .iter()
+                        .map(|(_, label, d)| InteractiveQuestionOption {
+                            label: label.clone(),
+                            description: d.clone(),
+                            preview: None,
+                        })
+                        .collect();
+                    let option_map = raw_opts
+                        .into_iter()
+                        .map(|(c, label, _)| (c, label))
+                        .collect();
+                    let allow_other = other_key.is_some();
+                    fields.push(AcpElicitationField {
+                        key: key.to_string(),
+                        kind: AcpElicitationFieldKind::SingleSelect {
+                            options: option_map,
+                            other_key,
+                        },
+                    });
+                    questions.push(InteractiveQuestion {
+                        key: key.to_string(),
+                        header: String::new(),
+                        question: question_text,
+                        multi_select: false,
+                        options,
+                        allow_other,
+                        required,
+                        ..Default::default()
+                    });
+                } else {
+                    let is_secret = prop.get("format").and_then(Value::as_str) == Some("password");
+                    fields.push(AcpElicitationField {
+                        key: key.to_string(),
+                        kind: AcpElicitationFieldKind::Text,
+                    });
+                    questions.push(InteractiveQuestion {
+                        key: key.to_string(),
+                        header: String::new(),
+                        question: question_text,
+                        multi_select: false,
+                        options: Vec::new(),
+                        allow_other: true,
+                        is_secret,
+                        required,
+                        placeholder: desc
+                            .filter(|d| title.is_some() && *d != title.unwrap_or(""))
+                            .map(String::from),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    if questions.is_empty() {
+        return None;
+    }
+    let interaction = PendingInteraction::UserQuestion {
+        request_id: req_id.to_string(),
+        tool_use_id,
+        questions,
+    };
+    Some((session_id, fields, interaction))
+}
+
+fn match_option_const<'a>(options: &'a [(String, String)], answer: &str) -> Option<&'a str> {
+    let trimmed = answer.trim();
+    options
+        .iter()
+        .find(|(const_val, label)| {
+            let label_t = label.trim();
+            trimmed == label_t
+                || trimmed == const_val
+                || trimmed == question_option_label(label_t).0
+        })
+        .map(|(const_val, _)| const_val.as_str())
+}
+
+/// 将 UI 表单答案（`question.key -> 逗号拼接的标签与手填文本`）编码回 ACP `elicitation/create` 响应。
+fn encode_acp_elicitation_result(
+    fields: &[AcpElicitationField],
+    answers: &HashMap<String, String>,
+) -> Value {
+    if answers.is_empty() {
+        return json!({ "action": "cancel" });
+    }
+    let mut content = serde_json::Map::new();
+    for field in fields {
+        let Some(raw) = answers.get(&field.key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match &field.kind {
+            AcpElicitationFieldKind::SingleSelect { options, other_key } => {
+                if let Some(const_val) = match_option_const(options, raw) {
+                    content.insert(field.key.clone(), Value::String(const_val.to_string()));
+                } else if let Some(ok) = other_key {
+                    content.insert(ok.clone(), Value::String(raw.to_string()));
+                } else {
+                    content.insert(field.key.clone(), Value::String(raw.to_string()));
+                }
+            }
+            AcpElicitationFieldKind::MultiSelect { options, other_key } => {
+                // `QuestionForm::answer_text` 按选项升序拼 `", "`，末段可选跟手填文本；
+                // 按序做前缀匹配，选项文案自身含 `", "` 时也不会误拆。
+                let mut remaining = raw;
+                let mut picked: Vec<Value> = Vec::new();
+                for (const_val, label) in options {
+                    let label_t = label.trim();
+                    if label_t.is_empty() {
+                        continue;
+                    }
+                    let stripped = remaining.strip_prefix(label_t).or_else(|| {
+                        let clean = question_option_label(label_t).0;
+                        (clean != label_t)
+                            .then(|| remaining.strip_prefix(clean))
+                            .flatten()
+                    });
+                    if let Some(rest) = stripped {
+                        if rest.is_empty() {
+                            picked.push(Value::String(const_val.clone()));
+                            remaining = "";
+                            break;
+                        } else if let Some(after) = rest.strip_prefix(", ") {
+                            picked.push(Value::String(const_val.clone()));
+                            remaining = after.trim_start();
+                        }
+                    }
+                }
+                // 兼容乱序逗号分隔答案（如移动端回传）
+                let mut custom_parts: Vec<String> = Vec::new();
+                if !remaining.is_empty() {
+                    if let Some(const_val) = match_option_const(options, remaining) {
+                        let v = Value::String(const_val.to_string());
+                        if !picked.contains(&v) {
+                            picked.push(v);
+                        }
+                    } else if picked.is_empty() {
+                        for part in remaining.split(", ") {
+                            let p = part.trim();
+                            if p.is_empty() {
+                                continue;
+                            }
+                            if let Some(const_val) = match_option_const(options, p) {
+                                let v = Value::String(const_val.to_string());
+                                if !picked.contains(&v) {
+                                    picked.push(v);
+                                }
+                            } else {
+                                custom_parts.push(p.to_string());
+                            }
+                        }
+                    } else {
+                        custom_parts.push(remaining.to_string());
+                    }
+                }
+                let custom = custom_parts.join(", ");
+                if !picked.is_empty() {
+                    content.insert(field.key.clone(), Value::Array(picked));
+                }
+                if !custom.is_empty() {
+                    if let Some(ok) = other_key {
+                        content.insert(ok.clone(), Value::String(custom));
+                    } else if let Some(Value::Array(arr)) = content.get_mut(&field.key) {
+                        arr.push(Value::String(custom));
+                    } else {
+                        content.insert(field.key.clone(), Value::Array(vec![Value::String(custom)]));
+                    }
+                }
+            }
+            AcpElicitationFieldKind::Boolean => {
+                let lower = raw.to_ascii_lowercase();
+                let val = matches!(lower.as_str(), "yes" | "true" | "1" | "是");
+                content.insert(field.key.clone(), Value::Bool(val));
+            }
+            AcpElicitationFieldKind::Text => {
+                content.insert(field.key.clone(), Value::String(raw.to_string()));
+            }
+        }
+    }
+    json!({
+        "action": "accept",
+        "content": Value::Object(content),
+    })
 }
 
 fn parse_acp_session_update(
@@ -2236,5 +3116,257 @@ mod tests {
         assert_eq!(third.windows[0].used_percent_rounded(), 10);
         assert_eq!(third.windows[1].label, "7d");
         assert_eq!(third.windows[1].used_percent_rounded(), 0);
+    }
+
+    #[test]
+    fn parse_acp_permission_request_mcp_tool_uses_generic_detail_and_scoped_allow_key() {
+        use mt_app_core::agent_session::{AgentDriverKind, ApprovalTitle, approval_title};
+
+        let params = json!({
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "call_1",
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "title": "MCP Tool memory_read_page",
+                "rawInput": {
+                    "ServerName": "ai-memory",
+                    "ToolName": "memory_read_page",
+                    "Arguments": {
+                        "path": "_rules/disk-space.md",
+                        "workspace": "default"
+                    }
+                }
+            },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]
+        });
+
+        let (sid, opts, key, interaction) =
+            parse_acp_permission_request("1", &params).expect("parsed");
+        assert_eq!(sid, "sess-1");
+        assert_eq!(opts.len(), 2);
+        assert_eq!(
+            key,
+            Some(AcpSessionAllowKey::McpTool {
+                server: "ai-memory".into(),
+                tool: "memory_read_page".into(),
+            })
+        );
+        let PendingInteraction::ToolApproval {
+            tool_name,
+            detail,
+            available_decisions,
+            ..
+        } = interaction
+        else {
+            panic!("expected ToolApproval");
+        };
+        assert_eq!(tool_name, "ai-memory / memory_read_page");
+        assert_eq!(
+            available_decisions,
+            vec!["accept", "acceptForSession", "decline"]
+        );
+        match &detail {
+            ApprovalDetail::Generic {
+                description,
+                input_json,
+            } => {
+                assert!(description.is_empty());
+                assert!(input_json.contains("_rules/disk-space.md"));
+            }
+            other => panic!("MCP tool should use Generic detail, got {other:?}"),
+        }
+        assert_eq!(
+            approval_title(AgentDriverKind::AgyAcp, &tool_name, &detail, false),
+            ApprovalTitle::AllowTool("ai-memory / memory_read_page".into())
+        );
+    }
+
+    #[test]
+    fn parse_acp_permission_request_shell_command_respects_allow_always_availability() {
+        let base_tool = json!({
+            "toolCallId": "call_cmd",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "echo ok",
+            "rawInput": { "CommandLine": "echo ok" }
+        });
+
+        let once_only = json!({
+            "sessionId": "sess-1",
+            "toolCall": base_tool,
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]
+        });
+        let (_, _, key, interaction) =
+            parse_acp_permission_request("1", &once_only).expect("parsed");
+        assert_eq!(key, None, "shell 命令不建通配宿主规则");
+        let PendingInteraction::ToolApproval {
+            detail,
+            available_decisions,
+            ..
+        } = interaction
+        else {
+            panic!("expected ToolApproval");
+        };
+        assert!(matches!(detail, ApprovalDetail::Command { command, .. } if command == "echo ok"));
+        assert_eq!(available_decisions, vec!["accept", "decline"]);
+
+        let with_always = json!({
+            "sessionId": "sess-1",
+            "toolCall": base_tool,
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "always", "name": "Always", "kind": "allow_always" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]
+        });
+        let (_, _, _, interaction2) =
+            parse_acp_permission_request("2", &with_always).expect("parsed");
+        let PendingInteraction::ToolApproval {
+            available_decisions: dec2,
+            ..
+        } = interaction2
+        else {
+            panic!("expected ToolApproval");
+        };
+        assert_eq!(dec2, vec!["accept", "acceptForSession", "decline"]);
+    }
+
+    #[test]
+    fn parse_acp_permission_request_named_execute_tool_without_command_uses_generic() {
+        let params = json!({
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "call_b",
+                "name": "browser_open",
+                "kind": "execute",
+                "title": "Open https://example.com",
+                "rawInput": { "url": "https://example.com" }
+            },
+            "options": [
+                { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+            ]
+        });
+        let (_, _, key, interaction) = parse_acp_permission_request("3", &params).expect("parsed");
+        assert_eq!(key, Some(AcpSessionAllowKey::Tool("browser_open".into())));
+        let PendingInteraction::ToolApproval {
+            tool_name, detail, ..
+        } = interaction
+        else {
+            panic!("expected ToolApproval");
+        };
+        assert_eq!(tool_name, "browser_open");
+        assert!(matches!(detail, ApprovalDetail::Generic { .. }));
+    }
+
+    #[test]
+    fn parse_and_encode_acp_elicitation_ask_question_roundtrip() {
+        let params = json!({
+            "sessionId": "sess-qa",
+            "toolCallId": "call_qa_1",
+            "mode": "form",
+            "message": "The agent has 2 questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick a color",
+                        "oneOf": [
+                            { "const": "1", "title": "(Recommended) Red, bright" },
+                            { "const": "2", "title": "Blue" }
+                        ]
+                    },
+                    "q1_other": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Optional free-form answer to: Pick a color"
+                    },
+                    "q2": {
+                        "type": "array",
+                        "title": "Pick fruits",
+                        "items": {
+                            "anyOf": [
+                                { "const": "1", "title": "Apple, fresh" },
+                                { "const": "2", "title": "Banana" }
+                            ]
+                        }
+                    },
+                    "q2_other": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Optional free-form answer to: Pick fruits"
+                    }
+                }
+            }
+        });
+
+        let (sid, fields, interaction) =
+            parse_acp_elicitation_request("req-qa", &params).expect("parsed elicitation");
+        assert_eq!(sid, "sess-qa");
+        assert_eq!(fields.len(), 2, "q*_other 伴随字段应折叠为 allow_other，不单列成题");
+        let PendingInteraction::UserQuestion {
+            request_id,
+            tool_use_id,
+            questions,
+        } = interaction
+        else {
+            panic!("expected UserQuestion");
+        };
+        assert_eq!(request_id, "req-qa");
+        assert_eq!(tool_use_id.as_deref(), Some("call_qa_1"));
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].key, "q1");
+        assert_eq!(questions[0].question, "Pick a color");
+        assert!(!questions[0].multi_select);
+        assert!(questions[0].allow_other);
+        assert_eq!(questions[0].options.len(), 2);
+        assert_eq!(questions[1].key, "q2");
+        assert!(questions[1].multi_select);
+        assert!(questions[1].allow_other);
+
+        // 选项含 `", "` 且同时手填「其他」时，单选只填 q1（不误填 q1_other），多选精确还原 const + q2_other
+        let mut answers = HashMap::new();
+        answers.insert("q1".into(), "(Recommended) Red, bright".into());
+        answers.insert("q2".into(), "Apple, fresh, Banana, Mango".into());
+        let encoded = encode_acp_elicitation_result(&fields, &answers);
+        assert_eq!(
+            encoded,
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1": "1",
+                    "q2": ["1", "2"],
+                    "q2_other": "Mango"
+                }
+            })
+        );
+
+        // 单选改为手填自定义文本 → 写入 q1_other，不写 q1
+        let mut custom_answers = HashMap::new();
+        custom_answers.insert("q1".into(), "Green".into());
+        let encoded_custom = encode_acp_elicitation_result(&fields, &custom_answers);
+        assert_eq!(
+            encoded_custom,
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1_other": "Green"
+                }
+            })
+        );
+
+        // 空答案走 cancel
+        assert_eq!(
+            encode_acp_elicitation_result(&fields, &HashMap::new()),
+            json!({ "action": "cancel" })
+        );
     }
 }

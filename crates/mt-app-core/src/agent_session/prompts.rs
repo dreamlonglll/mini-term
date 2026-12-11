@@ -59,21 +59,25 @@ pub fn approval_options(driver: AgentDriverKind, plan: bool) -> Vec<ApprovalOpti
     options
 }
 
-/// 带请求声明的审批选项（orca `codexApprovalOptions`）：Codex 请求声明了 `availableDecisions`
-/// 时只列声明的那几项、按声明顺序（accept → Allow、acceptForSession → Allow for this session、
-/// decline → Deny、cancel → Stop）；没声明或一项都不认得时回落固定集合。其他 agent 忽略声明。
+/// 带请求声明的审批选项（orca `codexApprovalOptions` + ACP 选项过滤）：Codex / Agy 请求声明了
+/// `availableDecisions` 时只列声明的那几项、按声明顺序（accept → Allow、acceptForSession →
+/// Allow for this session、decline → Deny、cancel → Stop）；没声明或一项都不认得时回落固定集合。
+/// Claude 忽略声明。
 pub fn approval_options_for(
     driver: AgentDriverKind,
     available_decisions: &[String],
 ) -> Vec<ApprovalOption> {
-    if driver == AgentDriverKind::CodexAppServer {
+    if matches!(
+        driver,
+        AgentDriverKind::CodexAppServer | AgentDriverKind::AgyAcp
+    ) {
         let offered: Vec<ApprovalOption> = available_decisions
             .iter()
             .filter_map(|d| match d.as_str() {
                 "accept" => Some(ApprovalOption::Allow),
                 "acceptForSession" => Some(ApprovalOption::AllowForSession),
                 "decline" => Some(ApprovalOption::Deny),
-                "cancel" => Some(ApprovalOption::Stop),
+                "cancel" if driver == AgentDriverKind::CodexAppServer => Some(ApprovalOption::Stop),
                 _ => None,
             })
             .fold(Vec::new(), |mut acc, opt| {
@@ -288,25 +292,44 @@ pub fn approval_record_tool(tool: &str) -> ApprovalRecordTool {
     }
 }
 
-/// 拆分选项标签末尾的「(Recommended)」（大小写不敏感；兼容中文「（推荐）」），答案仍用完整标签。
+/// 拆分选项标签首尾的「(Recommended)」（大小写不敏感；兼容中文「（推荐）」），答案仍用完整标签。
+/// Claude 常写在末尾（`"Tabs (Recommended)"`），agy 的 `ask_question` 常写在开头（`"(Recommended) Red"`）。
 pub fn question_option_label(label: &str) -> (&str, bool) {
-    let trimmed = label.trim_end();
+    let trimmed_end = label.trim_end();
     for suffix in ["（推荐）", "(推荐)"] {
-        if let Some(shown) = trimmed.strip_suffix(suffix) {
+        if let Some(shown) = trimmed_end.strip_suffix(suffix) {
             let shown = shown.trim_end();
             if !shown.is_empty() {
                 return (shown, true);
             }
         }
     }
-    const SUFFIX: &str = "(recommended)";
-    if trimmed.len() >= SUFFIX.len() {
-        let cut = trimmed.len() - SUFFIX.len();
-        if trimmed.is_char_boundary(cut) && trimmed[cut..].eq_ignore_ascii_case(SUFFIX) {
-            let shown = trimmed[..cut].trim_end();
+    const TAG: &str = "(recommended)";
+    if trimmed_end.len() >= TAG.len() {
+        let cut = trimmed_end.len() - TAG.len();
+        if trimmed_end.is_char_boundary(cut) && trimmed_end[cut..].eq_ignore_ascii_case(TAG) {
+            let shown = trimmed_end[..cut].trim_end();
             if !shown.is_empty() {
                 return (shown, true);
             }
+        }
+    }
+    let trimmed_start = label.trim_start();
+    for prefix in ["（推荐）", "(推荐)"] {
+        if let Some(shown) = trimmed_start.strip_prefix(prefix) {
+            let shown = shown.trim_start();
+            if !shown.is_empty() {
+                return (shown, true);
+            }
+        }
+    }
+    if trimmed_start.len() >= TAG.len()
+        && trimmed_start.is_char_boundary(TAG.len())
+        && trimmed_start[..TAG.len()].eq_ignore_ascii_case(TAG)
+    {
+        let shown = trimmed_start[TAG.len()..].trim_start();
+        if !shown.is_empty() {
+            return (shown, true);
         }
     }
     (label, false)
@@ -590,7 +613,27 @@ mod tests {
             approval_options_for(AgentDriverKind::CodexAppServer, &decl(&["weird"])).len(),
             4
         );
-        // 其他 agent 忽略声明
+        // agy 也按 availableDecisions 过滤（例如只给 allow_once/reject_once 的命令不虚列「本会话允许」）
+        assert_eq!(
+            approval_options_for(AgentDriverKind::AgyAcp, &decl(&["accept", "decline"])),
+            vec![ApprovalOption::Allow, ApprovalOption::Deny]
+        );
+        assert_eq!(
+            approval_options_for(
+                AgentDriverKind::AgyAcp,
+                &decl(&["accept", "acceptForSession", "decline"])
+            ),
+            vec![
+                ApprovalOption::Allow,
+                ApprovalOption::AllowForSession,
+                ApprovalOption::Deny
+            ]
+        );
+        assert_eq!(
+            approval_options_for(AgentDriverKind::AgyAcp, &[]),
+            approval_options(AgentDriverKind::AgyAcp, false)
+        );
+        // Claude 忽略声明
         assert_eq!(
             approval_options_for(AgentDriverKind::ClaudeStream, &decl(&["accept"])),
             approval_options(AgentDriverKind::ClaudeStream, false)
@@ -761,6 +804,8 @@ mod tests {
     fn recommended_后缀拆分() {
         assert_eq!(question_option_label("Tabs (Recommended)"), ("Tabs", true));
         assert_eq!(question_option_label("Tabs (recommended)"), ("Tabs", true));
+        assert_eq!(question_option_label("(Recommended) Red"), ("Red", true));
+        assert_eq!(question_option_label("（推荐）稳妥"), ("稳妥", true));
         assert_eq!(question_option_label("稳妥（推荐）"), ("稳妥", true));
         assert_eq!(
             question_option_label("(Recommended)"),
