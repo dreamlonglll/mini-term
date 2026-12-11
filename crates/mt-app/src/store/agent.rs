@@ -413,7 +413,8 @@ impl AppStore {
         Some(pane_id)
     }
 
-    /// 移动端发起新 PC 原生 GUI 会话时挂后台 pane：默认「代我审批」并后台预热握手，
+    /// 移动端发起新 PC 原生 GUI 会话时挂后台 pane：与桌面新开一样沿用这家驱动最后一次的
+    /// 模型 / 强度 / 权限档（没切过就是「代我审批」）并后台预热握手，
     /// 不切项目、不激活、不抢桌面焦点（与 `append_pane_background` 同一口径）。
     pub fn append_agent_pane_background(
         &mut self,
@@ -422,14 +423,15 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let project = self.project(project_id)?.clone();
+        let defaults = self.agent_manager.new_session_defaults(driver);
         let req = mt_service::agent_session::CreateSessionRequest {
             project_id: project.id.clone(),
             driver,
             cwd: std::path::PathBuf::from(&project.path),
             worktree_branch: None,
-            model: None,
-            effort: None,
-            permission_mode: mt_app_core::agent_session::PermissionMode::Auto,
+            model: defaults.model,
+            effort: defaults.effort,
+            permission_mode: defaults.permission_mode,
             warm_connect: true,
             ephemeral: false,
         };

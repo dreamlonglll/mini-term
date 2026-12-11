@@ -1,12 +1,14 @@
 //! GUI Agent Session 直开入口（点击驱动胶囊或按快捷键直接新开页签，不再经新建弹窗）。
 //!
-//! 默认权限档固定为 [`PermissionMode::Auto`]（「代我审批」），工作目录直接取项目根，
-//! 进页签后底部工具栏随时可切权限 / 模型 / 推理强度 / Plan。
+//! 新会话沿用这家驱动最后一次的模型 / 推理强度 / 权限档（用户在任一同驱动会话里最后切到的那套，
+//! 见 `AgentSessionManager::new_session_defaults`）；没切过时模型与强度交给 CLI 默认、权限档取
+//! [`mt_app_core::agent_session::DEFAULT_NEW_SESSION_PERMISSION_MODE`]（「代我审批」）。
+//! 工作目录直接取项目根，进页签后底部工具栏随时可切权限 / 模型 / 推理强度 / Plan。
 
 use std::path::PathBuf;
 
 use gpui::{App, Window};
-use mt_app_core::agent_session::{AgentDriverKind, PermissionMode};
+use mt_app_core::agent_session::AgentDriverKind;
 use mt_service::agent_session::CreateSessionRequest;
 use mt_ui::icons::AiVendor;
 
@@ -14,9 +16,6 @@ use crate::i18n::t;
 use crate::notify::ToastKind;
 use crate::store::AppStore;
 use crate::toast;
-
-/// 新建 GUI 会话的默认权限模式（「代我审批」）。
-pub const DEFAULT_NEW_SESSION_PERMISSION_MODE: PermissionMode = PermissionMode::Auto;
 
 /// GUI 驱动对应的品牌图标枚举。
 pub fn driver_vendor(driver: AgentDriverKind) -> AiVendor {
@@ -84,14 +83,15 @@ fn open_gui_session_with(
     let project_id = project.id.clone();
     let cwd = PathBuf::from(&project.path);
     let mgr = store.read(cx).agent_manager();
+    let defaults = mgr.new_session_defaults(driver);
     let created = mgr.create_session(CreateSessionRequest {
         project_id: project_id.clone(),
         driver,
         cwd,
         worktree_branch: None,
-        model: None,
-        effort: None,
-        permission_mode: DEFAULT_NEW_SESSION_PERMISSION_MODE,
+        model: defaults.model,
+        effort: defaults.effort,
+        permission_mode: defaults.permission_mode,
         warm_connect,
         ephemeral: false,
     });
@@ -166,6 +166,7 @@ pub fn open_default_gui_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mt_app_core::agent_session::{DEFAULT_NEW_SESSION_PERMISSION_MODE, PermissionMode};
 
     #[test]
     fn new_gui_session_defaults_to_auto_approval_and_is_supported_by_all_drivers() {
@@ -179,7 +180,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn open_gui_session_defaults_to_auto_and_remembers_last_driver(cx: &mut gpui::TestAppContext) {
+    fn open_gui_session_defaults_to_auto_and_inherits_last_driver_and_preset(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use gpui::{AppContext as _, Context, IntoElement, Render, div};
         use mt_config::{AppConfig, ProjectConfig};
 
@@ -240,6 +243,42 @@ mod tests {
         assert_eq!(snaps[0].worktree_branch, None);
         assert_eq!(preferred, Some(AgentDriverKind::CodexAppServer));
 
+        // 在这个会话里切了模型 / 强度 / 权限档：再开 Codex 沿用这一套，开 Claude 不受影响
+        let first = snaps[0].id.clone();
+        vcx.update(|_, cx| {
+            let mgr = store.read(cx).agent_manager();
+            mgr.set_model(&first, "gpt-5.5".into());
+            mgr.set_effort(&first, "xhigh".into());
+            mgr.set_plan_base_mode(&first, PermissionMode::FullAccess);
+        });
+        for driver in [
+            AgentDriverKind::CodexAppServer,
+            AgentDriverKind::ClaudeStream,
+        ] {
+            let opened = vcx.update(|window, cx| {
+                open_gui_session_with(
+                    Some("local-1".into()),
+                    driver,
+                    None,
+                    false,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            assert!(opened);
+        }
+        let snaps = vcx.update(|_, cx| store.read(cx).agent_manager().all_snapshots());
+        assert_eq!(snaps.len(), 3);
+        assert_eq!(snaps[1].driver, AgentDriverKind::CodexAppServer);
+        assert_eq!(snaps[1].model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(snaps[1].reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(snaps[1].permission_mode, PermissionMode::FullAccess);
+        assert_eq!(snaps[2].driver, AgentDriverKind::ClaudeStream);
+        assert_eq!(snaps[2].model, None);
+        assert_eq!(snaps[2].reasoning_effort, None);
+        assert_eq!(snaps[2].permission_mode, PermissionMode::Auto);
+
         // 远程 SSH 项目被拒且不创建会话
         let opened_remote = vcx.update(|window, cx| {
             open_gui_session(
@@ -254,7 +293,7 @@ mod tests {
         assert!(!opened_remote);
         assert_eq!(
             vcx.update(|_, cx| store.read(cx).agent_manager().all_snapshots().len()),
-            1
+            3
         );
     }
 }

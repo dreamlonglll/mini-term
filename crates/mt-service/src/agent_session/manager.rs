@@ -12,13 +12,13 @@ use anyhow::{Context, Result, anyhow};
 use mt_app_core::agent_session::{
     AgentDriverKind, AgentErrorInfo, AgentRunStatus, AgentSessionId, AgentThreadState,
     ApprovalDecision, ApprovalDetail, ApprovalRecordTone, ComposerDraft, ComposerSubmission,
-    DriverEvent, ForkMode, ForkOrigin, HistoryFindEntry, InteractionRecord, InteractionReply,
-    MessageAttachment, NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode,
-    PlanRecordOutcome, QuestionRecordAnswer, QueuedEditOutcome, RailOutlineEntry, ReplyQuote,
-    StatusChangeNotice, SubscriptionQuota, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
-    build_fork_catch_up_prompt, collect_edit_touched_paths, fork_mode, inherit_turns_for_fork,
-    is_skill_reload_command, reconcile_interrupted_on_load, reduce_events_batch,
-    with_history_catch_up,
+    DriverEvent, DriverSessionPreset, ForkMode, ForkOrigin, HistoryFindEntry, InteractionRecord,
+    InteractionReply, MessageAttachment, NewSessionDefaults, NoticeKind, NoticeLevel,
+    PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
+    QueuedEditOutcome, RailOutlineEntry, ReplyQuote, StatusChangeNotice, SubscriptionQuota,
+    TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus, build_fork_catch_up_prompt,
+    collect_edit_touched_paths, fork_mode, inherit_turns_for_fork, is_skill_reload_command,
+    reconcile_interrupted_on_load, reduce_events_batch, with_history_catch_up,
 };
 use mt_project::git::{CheckpointNamespace, CheckpointPhase};
 use parking_lot::RwLock;
@@ -233,6 +233,9 @@ pub struct AgentSessionManager {
     auto_probe_drivers: bool,
     /// 各驱动最新一份账户级订阅额度（纯内存态，跨同驱动多页签共享与同步）。
     driver_quotas: RwLock<HashMap<AgentDriverKind, SubscriptionQuota>>,
+    /// 各驱动最后一次的会话配置（模型 / 强度 / 权限档），新建会话时沿用（与
+    /// `agent_driver_presets` 表双写，见 [`Self::new_session_defaults`]）。
+    driver_presets: RwLock<HashMap<AgentDriverKind, DriverSessionPreset>>,
 }
 
 impl AgentSessionManager {
@@ -278,6 +281,10 @@ impl AgentSessionManager {
         auto_probe_drivers: bool,
     ) -> Arc<Self> {
         let persist = AgentPersistWriter::spawn(Arc::clone(&db));
+        let driver_presets = db.load_driver_presets().unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "读取各驱动最后一次的会话配置失败");
+            HashMap::new()
+        });
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let codex_pool = Arc::new(CodexServerPool::new(binaries.codex_path.clone()));
         let agy_pool = Arc::new(AgyAcpPool::new(binaries.agy_path.clone()));
@@ -302,6 +309,7 @@ impl AgentSessionManager {
             drivers_probing: Arc::new(AtomicBool::new(false)),
             auto_probe_drivers,
             driver_quotas: RwLock::new(HashMap::new()),
+            driver_presets: RwLock::new(driver_presets),
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -499,6 +507,43 @@ impl AgentSessionManager {
             }
         }
         None
+    }
+
+    /// 新开 `driver` 会话的起步配置：这家驱动最后一次的模型 / 强度 / 权限档（没记过就是 CLI 默认
+    /// 模型与强度 + 「代我审批」）。宿主据此填 [`CreateSessionRequest`]。
+    pub fn new_session_defaults(&self, driver: AgentDriverKind) -> NewSessionDefaults {
+        self.driver_presets
+            .read()
+            .get(&driver)
+            .cloned()
+            .unwrap_or_default()
+            .new_session_defaults(driver)
+    }
+
+    /// 用户刚在 `id` 这个会话里切了模型 / 强度 / 权限档：把它此刻的整套配置记成这家驱动的预设。
+    fn remember_driver_preset(&self, id: &AgentSessionId) {
+        let Some(slot) = self.sessions.read().get(id).cloned() else {
+            return;
+        };
+        let (driver, next) = {
+            let st = slot.state.read();
+            let prev = self
+                .driver_presets
+                .read()
+                .get(&st.driver)
+                .cloned()
+                .unwrap_or_default();
+            (st.driver, prev.updated_from(&st))
+        };
+        {
+            let mut presets = self.driver_presets.write();
+            if presets.get(&driver) == Some(&next) {
+                return;
+            }
+            presets.insert(driver, next.clone());
+        }
+        self.persist
+            .save_driver_preset(driver, next, chrono::Utc::now().timestamp_millis());
     }
 
     /// 新建一个 GUI 会话页签并落盘。
@@ -1460,6 +1505,9 @@ impl AgentSessionManager {
 
     /// Plan 模式期间改权限档：只记下退出 Plan 后回到的那一档（不下发给 CLI —— CLI 此刻仍在
     /// Plan，退出 Plan 时 `set_permission_mode` 才把它带过去）。不在 Plan 时直接切档。
+    ///
+    /// 这是权限选择器的入口（用户选档），选完记成这家驱动的预设，新会话沿用；进出 Plan 走
+    /// [`Self::set_permission_mode`]，不记。
     pub fn set_plan_base_mode(self: &Arc<Self>, id: &AgentSessionId, mode: PermissionMode) {
         let in_plan = self
             .snapshot(id)
@@ -1469,6 +1517,7 @@ impl AgentSessionManager {
         } else {
             self.set_permission_mode(id, mode);
         }
+        self.remember_driver_preset(id);
     }
 
     /// 动态切换权限模式（Claude / Agy 立即下发协议控制请求，Codex 下一回合起生效）。
@@ -1601,8 +1650,10 @@ impl AgentSessionManager {
     }
 
     /// 动态切换模型（Claude 走 `control_request: set_model`，Agy 走 `session/set_config_option`，Codex 下一回合起生效）。
+    /// 切完记成这家驱动的预设，新会话沿用。
     pub fn set_model(self: &Arc<Self>, id: &AgentSessionId, model: String) {
         self.apply_driver_event(id, DriverEvent::ModelChanged(model.clone()));
+        self.remember_driver_preset(id);
         let mgr = Arc::clone(self);
         let sid = id.clone();
         self.runtime.spawn(async move {
@@ -1668,8 +1719,10 @@ impl AgentSessionManager {
     }
 
     /// 动态切换推理强度（Agy 走 `thought_level`，Claude 走 `apply_flag_settings(effortLevel)`，Codex 下一回合 `turn/start.effort` 生效）。
+    /// 切完记成这家驱动的预设，新会话沿用。
     pub fn set_effort(self: &Arc<Self>, id: &AgentSessionId, effort: String) {
         self.apply_driver_event(id, DriverEvent::EffortChanged(Some(effort.clone())));
+        self.remember_driver_preset(id);
         let mgr = Arc::clone(self);
         let sid = id.clone();
         self.runtime.spawn(async move {
@@ -2712,10 +2765,16 @@ impl AgentSessionManager {
                         turns: res.history_turns,
                     });
                 }
+                // 新线程：`thread/start` 回报的是 config.toml 的默认强度，会话自己带了强度（新会话
+                // 沿用的上次配置）时以会话的为准 —— Codex 的强度本来就是逐回合 `turn/start.effort` 下发的
+                let effort = match resume_id {
+                    None => codex_start_effort(effort, res.effort),
+                    Some(_) => res.effort,
+                };
                 events.push(DriverEvent::Initialized {
                     cli_session_id: Some(res.thread_id.clone()),
                     model: res.model,
-                    effort: res.effort,
+                    effort,
                     permission_mode: res.permission_mode,
                     models: res.models,
                     efforts: Vec::new(),
@@ -3085,6 +3144,15 @@ fn claude_permission_mode_label(mode: PermissionMode) -> &'static str {
         PermissionMode::FullAccess => "modeFullAccess",
     };
     mt_i18n::t("agentSession", key)
+}
+
+/// Codex 新线程握手后会话的推理强度：会话自己带了就用自己的，否则用 `thread/start` 回报的默认。
+fn codex_start_effort(session: Option<&str>, reported: Option<String>) -> Option<String> {
+    session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(reported)
 }
 
 /// 内存库 / 无头测试用的随机 checkpoint 命名空间（不与任何真实数据目录的命名空间相撞）。
@@ -3638,6 +3706,136 @@ mod tab_order_tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), n);
+    }
+}
+
+#[cfg(test)]
+mod driver_preset_tests {
+    use super::*;
+
+    fn open(db: &Arc<AgentSessionDb>) -> Arc<AgentSessionManager> {
+        AgentSessionManager::from_parts(
+            Arc::clone(db),
+            DriverBinaryConfig::default(),
+            crate::terminal_session::runtime_handle(),
+            random_checkpoint_ns(),
+            false,
+        )
+    }
+
+    fn create(mgr: &Arc<AgentSessionManager>, driver: AgentDriverKind) -> AgentSessionId {
+        let d = mgr.new_session_defaults(driver);
+        mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: d.model,
+            effort: d.effort,
+            permission_mode: d.permission_mode,
+            warm_connect: false,
+            ephemeral: false,
+        })
+        .id
+    }
+
+    fn defaults(
+        model: Option<&str>,
+        effort: Option<&str>,
+        permission_mode: PermissionMode,
+    ) -> NewSessionDefaults {
+        NewSessionDefaults {
+            model: model.map(String::from),
+            effort: effort.map(String::from),
+            permission_mode,
+        }
+    }
+
+    /// 用户的例子：上次 Claude Code 用的是 opus + xhigh + 代我审批，新开 Claude 会话就按这套起步；
+    /// 别家驱动不受影响；重启（重新打开同一个库）后照样沿用。
+    #[test]
+    fn 新会话沿用这家驱动最后一次的模型强度与权限档_重启后仍在() {
+        let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
+        let mgr = open(&db);
+        let fresh = defaults(None, None, PermissionMode::Auto);
+        assert_eq!(
+            mgr.new_session_defaults(AgentDriverKind::ClaudeStream),
+            fresh
+        );
+
+        let s1 = create(&mgr, AgentDriverKind::ClaudeStream);
+        mgr.set_plan_base_mode(&s1, PermissionMode::AcceptEdits);
+        mgr.set_model(&s1, "opus".into());
+        mgr.set_effort(&s1, "xhigh".into());
+        mgr.set_plan_base_mode(&s1, PermissionMode::Auto);
+        let want = defaults(Some("opus"), Some("xhigh"), PermissionMode::Auto);
+        assert_eq!(
+            mgr.new_session_defaults(AgentDriverKind::ClaudeStream),
+            want
+        );
+        assert_eq!(
+            mgr.new_session_defaults(AgentDriverKind::CodexAppServer),
+            fresh,
+            "别家驱动不受影响"
+        );
+
+        let s2 = create(&mgr, AgentDriverKind::ClaudeStream);
+        let snap = mgr.snapshot(&s2).unwrap();
+        assert_eq!(snap.model.as_deref(), Some("opus"));
+        assert_eq!(snap.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(snap.permission_mode, PermissionMode::Auto);
+
+        mgr.flush_persistence();
+        drop(mgr);
+        let mgr = open(&db);
+        assert_eq!(
+            mgr.new_session_defaults(AgentDriverKind::ClaudeStream),
+            want
+        );
+    }
+
+    /// 进出 Plan 不算选权限档；Plan 期间在权限下拉里改的档（退出后回到的那档）才记。
+    #[test]
+    fn 进出_plan_不改预设_plan_期间选的档记成预设() {
+        let db = Arc::new(AgentSessionDb::open_in_memory().unwrap());
+        let mgr = open(&db);
+        let s = create(&mgr, AgentDriverKind::CodexAppServer);
+        mgr.set_plan_base_mode(&s, PermissionMode::Manual);
+        mgr.set_permission_mode(&s, PermissionMode::Plan);
+        assert_eq!(
+            mgr.new_session_defaults(AgentDriverKind::CodexAppServer)
+                .permission_mode,
+            PermissionMode::Manual
+        );
+
+        mgr.set_plan_base_mode(&s, PermissionMode::FullAccess);
+        assert_eq!(
+            mgr.snapshot(&s).unwrap().permission_mode,
+            PermissionMode::Plan,
+            "Plan 期间选档不退出 Plan"
+        );
+        assert_eq!(
+            mgr.new_session_defaults(AgentDriverKind::CodexAppServer)
+                .permission_mode,
+            PermissionMode::FullAccess
+        );
+    }
+
+    #[test]
+    fn codex_新线程以会话自带的强度为准_没带才用回报的默认() {
+        assert_eq!(
+            codex_start_effort(Some("xhigh"), Some("medium".into())).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            codex_start_effort(None, Some("medium".into())).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            codex_start_effort(Some(" "), Some("medium".into())).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(codex_start_effort(None, None), None);
     }
 }
 
