@@ -887,6 +887,8 @@ fn handle_desktop_message(
             supports_input_assist,
             supports_attachments,
             supports_question_batch,
+            gui_drivers,
+            supports_agent_sessions,
         } => {
             if let Some(mobile) = inner
                 .rooms
@@ -901,6 +903,8 @@ fn handle_desktop_message(
                     supports_input_assist,
                     supports_attachments,
                     supports_question_batch,
+                    gui_drivers,
+                    supports_agent_sessions,
                 });
             }
         }
@@ -942,6 +946,15 @@ fn handle_desktop_message(
                 if room.subscriptions.contains(&pane_id) {
                     if let Some(mobile) = room.mobile.as_ref() {
                         mobile.send_json(&RelayToMobile::MirrorAppend { pane_id, messages });
+                    }
+                }
+            }
+        }
+        DesktopToRelay::MirrorUpsert { pane_id, messages } => {
+            if let Some(room) = inner.rooms.get(desktop_id) {
+                if room.subscriptions.contains(&pane_id) {
+                    if let Some(mobile) = room.mobile.as_ref() {
+                        mobile.send_json(&RelayToMobile::MirrorUpsert { pane_id, messages });
                     }
                 }
             }
@@ -1842,6 +1855,61 @@ fn handle_mobile_message(
             .desktop
             .is_some()
             .then_some(RelayToDesktop::UploadCancel { upload_id }),
+        // 审批回复:与移动端指令同通道,桌面端离线即拒
+        MobileToRelay::ReplyApproval {
+            pane_id,
+            command_id,
+            request_id,
+            action,
+            reason,
+            suggestion_payload,
+        } => {
+            if room.desktop.is_some() {
+                Some(RelayToDesktop::ReplyApproval {
+                    pane_id,
+                    command_id,
+                    request_id,
+                    action,
+                    reason,
+                    suggestion_payload,
+                })
+            } else {
+                reject_command_offline(room, "reply approval", pane_id, command_id);
+                None
+            }
+        }
+        // 停止/中断会话回合:与移动端指令同通道,桌面端离线即拒
+        MobileToRelay::InterruptSession {
+            pane_id,
+            command_id,
+        } => {
+            if room.desktop.is_some() {
+                Some(RelayToDesktop::InterruptSession {
+                    pane_id,
+                    command_id,
+                })
+            } else {
+                reject_command_offline(room, "interrupt session", pane_id, command_id);
+                None
+            }
+        }
+        // 发起新 PC GUI 会话:与 StartAiSession 同回执通道,桌面端离线即拒
+        MobileToRelay::StartGuiSession {
+            request_id,
+            project_id,
+            driver,
+        } => {
+            if room.desktop.is_some() {
+                Some(RelayToDesktop::StartGuiSession {
+                    request_id,
+                    project_id,
+                    driver,
+                })
+            } else {
+                reject_start_offline(room, "start gui session", request_id);
+                None
+            }
+        }
     };
     if let (Some(msg), Some(desktop)) = (forward, room.desktop.as_ref()) {
         desktop.send_json(&msg);

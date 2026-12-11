@@ -151,6 +151,8 @@ fn sample_projects() -> Vec<MobileProject> {
                 needs_attention: false,
                 // 非 0:中转「反序列化→再序列化」转发时同样守着完成计数不被吃掉
                 done_seq: 2,
+                session_kind: None,
+                driver: None,
             }],
             can_start_session: true,
             // 带分组的项目:中转是「反序列化→再序列化」转发的,这里同时守着 groupPath 不被吃掉
@@ -278,6 +280,8 @@ async fn snapshot_and_delta_are_routed_to_mobile() {
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            gui_drivers: vec![],
+            supports_agent_sessions: true,
         },
     )
     .await;
@@ -291,6 +295,8 @@ async fn snapshot_and_delta_are_routed_to_mobile() {
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            gui_drivers: vec![],
+            supports_agent_sessions: true,
         })
     );
 
@@ -328,6 +334,8 @@ async fn sessions_messages_without_mobile_are_dropped() {
             supports_input_assist: false,
             supports_attachments: false,
             supports_question_batch: false,
+            gui_drivers: vec![],
+            supports_agent_sessions: false,
         },
     )
     .await;

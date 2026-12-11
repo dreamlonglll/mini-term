@@ -151,7 +151,7 @@ function openPaneLink(paneId: string) {
   if (!pane) return;
   if (mirror?.paneId === pane.paneId && !mirror.closed) return;
   if (mirror) closeMirror();
-  openMirror(pane.paneId, pane.title);
+  openMirror(pane.paneId, pane.title, pane.sessionKind, pane.driver);
 }
 
 /** 查找本标签页当前应使用的重连凭证。 */
@@ -366,22 +366,44 @@ function connect(auth: {
         const supportsInputAssist = msg.supportsInputAssist === true;
         const supportsAttachments = msg.supportsAttachments === true;
         const supportsQuestionBatch = msg.supportsQuestionBatch === true;
-        useRelayStore.setState((prev) => ({
-          projects: msg.projects,
-          launchers: msg.launchers ?? [],
-          supportsHistory,
-          supportsTerminalView,
-          supportsInputAssist,
-          supportsAttachments,
-          supportsQuestionBatch,
-          // 旧桌面端不支持历史:避免停在不可用的历史 tab
-          homeTab: supportsHistory ? prev.homeTab : 'active',
-          // 若重连到了不支持终端视图的旧桌面端，自动回退回对话视图
-          mirror:
-            prev.mirror && !supportsTerminalView && prev.mirror.viewMode === 'terminal'
-              ? { ...prev.mirror, viewMode: 'chat' }
-              : prev.mirror,
-        }));
+        const supportsAgentSessions = msg.supportsAgentSessions === true;
+        useRelayStore.setState((prev) => {
+          let nextMirror = prev.mirror;
+          if (nextMirror) {
+            const matched = findPane(msg.projects, nextMirror.paneId);
+            const sessionKind = matched?.sessionKind ?? nextMirror.sessionKind;
+            const driver = matched?.driver ?? nextMirror.driver;
+            const forceChat =
+              (!supportsTerminalView || sessionKind === 'agent') &&
+              nextMirror.viewMode === 'terminal';
+            if (
+              sessionKind !== nextMirror.sessionKind ||
+              driver !== nextMirror.driver ||
+              forceChat
+            ) {
+              nextMirror = {
+                ...nextMirror,
+                sessionKind,
+                driver,
+                viewMode: forceChat ? 'chat' : nextMirror.viewMode,
+              };
+            }
+          }
+          return {
+            projects: msg.projects,
+            launchers: msg.launchers ?? [],
+            guiDrivers: msg.guiDrivers ?? [],
+            supportsHistory,
+            supportsTerminalView,
+            supportsInputAssist,
+            supportsAttachments,
+            supportsQuestionBatch,
+            supportsAgentSessions,
+            // 旧桌面端不支持历史:避免停在不可用的历史 tab
+            homeTab: supportsHistory ? prev.homeTab : 'active',
+            mirror: nextMirror,
+          };
+        });
         snapshotReady = true;
         // 全量快照 = 桌面端刚连上中转(或应本连接的握手请求回发):它那边的镜像与终端订阅
         // 此时是空的(断线即撤),正在看的会话要重新订阅一次,桌面端会回发最新快照。
@@ -389,7 +411,11 @@ function connect(auth: {
         const { mirror } = useRelayStore.getState();
         if (mirror && !mirror.closed) {
           sendToRelay({ type: 'subscribePane', paneId: mirror.paneId });
-          if (supportsTerminalView && mirror.viewMode === 'terminal') {
+          if (
+            supportsTerminalView &&
+            mirror.sessionKind !== 'agent' &&
+            mirror.viewMode === 'terminal'
+          ) {
             sendToRelay({ type: 'subscribeTerminal', paneId: mirror.paneId });
           }
         }
@@ -426,6 +452,7 @@ function connect(auth: {
       }
       case 'mirrorSnapshot':
       case 'mirrorAppend':
+      case 'mirrorUpsert':
       case 'mirrorHistory':
       case 'paneClosed':
       case 'terminalScreen':

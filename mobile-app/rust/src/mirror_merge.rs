@@ -37,6 +37,10 @@ fn same_message(a: &MirrorMessage, b: &MirrorMessage) -> bool {
         && a.ref_seq == b.ref_seq
         && a.tool_name.as_deref().unwrap_or("") == b.tool_name.as_deref().unwrap_or("")
         && a.tool_target.as_deref().unwrap_or("") == b.tool_target.as_deref().unwrap_or("")
+        && a.tool_status.as_deref().unwrap_or("") == b.tool_status.as_deref().unwrap_or("")
+        && a.approval.as_ref().map(|x| x.request_id.as_str()).unwrap_or("")
+            == b.approval.as_ref().map(|x| x.request_id.as_str()).unwrap_or("")
+        && a.approval_outcome.as_deref().unwrap_or("") == b.approval_outcome.as_deref().unwrap_or("")
 }
 
 pub fn merge_mirror_snapshot(
@@ -119,6 +123,57 @@ pub fn append_mirror_messages(
     true
 }
 
+/// 原地更新或按 seq 升序插入（PC 原生 GUI 会话的流式输出与工具状态更新）。
+/// 返回是否实际发生了变更。
+pub fn upsert_mirror_messages(
+    existing: &mut Vec<MirrorMessage>,
+    incoming: Vec<MirrorMessage>,
+) -> bool {
+    let norm = normalize(incoming);
+    if norm.is_empty() {
+        return false;
+    }
+    if existing.is_empty() {
+        *existing = norm;
+        return true;
+    }
+    let mut by_seq: BTreeMap<u64, MirrorMessage> =
+        norm.into_iter().map(|m| (m.seq, m)).collect();
+    let mut changed = false;
+    for slot in existing.iter_mut() {
+        if let Some(next) = by_seq.remove(&slot.seq) {
+            if *slot != next {
+                *slot = next;
+                changed = true;
+            }
+        }
+    }
+    if by_seq.is_empty() {
+        return changed;
+    }
+    let remaining: Vec<MirrorMessage> = by_seq.into_values().collect();
+    if existing.last().is_none_or(|last| remaining[0].seq > last.seq) {
+        existing.extend(remaining);
+        return true;
+    }
+    let mut merged = Vec::with_capacity(existing.len() + remaining.len());
+    let mut i = 0;
+    let mut j = 0;
+    while i < existing.len() && j < remaining.len() {
+        if existing[i].seq < remaining[j].seq {
+            merged.push(existing[i].clone());
+            i += 1;
+        } else {
+            merged.push(remaining[j].clone());
+            j += 1;
+        }
+    }
+    merged.extend(existing[i..].iter().cloned());
+    merged.extend(remaining[j..].iter().cloned());
+    *existing = merged;
+    true
+}
+
 /// 分页加载更早消息：只接收 seq 严格小于当前首条 seq 的消息，拼在头部。
 pub fn prepend_older_mirror_messages(
     existing: &mut Vec<MirrorMessage>,
@@ -198,5 +253,25 @@ mod tests {
         ));
         let seqs: Vec<u64> = msgs.iter().map(|m| m.seq).collect();
         assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn upsert_updates_in_place_and_inserts_sorted() {
+        let mut msgs = vec![msg(10_000, "assistant", "hel"), msg(10_002, "assistant", "end")];
+        assert!(!upsert_mirror_messages(
+            &mut msgs,
+            vec![msg(10_000, "assistant", "hel")]
+        ));
+        assert!(upsert_mirror_messages(
+            &mut msgs,
+            vec![
+                msg(10_000, "assistant", "hello"),
+                msg(10_001, "assistant", "mid"),
+                msg(10_003, "assistant", "tail"),
+            ]
+        ));
+        let seqs: Vec<u64> = msgs.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![10_000, 10_001, 10_002, 10_003]);
+        assert_eq!(msgs[0].content, "hello");
     }
 }

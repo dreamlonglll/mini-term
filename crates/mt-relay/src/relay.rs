@@ -10,15 +10,17 @@ use std::time::{Duration, Instant, SystemTime};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
 use mt_ai::AgentKind;
 use mt_core::path_key::windows_eq_key;
 use mt_relay_protocol::{
-    AssistFailReason, CommandFailReason, DesktopRejectReason, DesktopToRelay, HistoryFailReason,
-    MirrorMessage, MobileHistorySession, MobileLauncher, MobilePane, MobileProject,
-    PROTOCOL_VERSION, QuestionAnswerItem, RelayToDesktop, StartSessionFailReason, TerminalKey,
+    ApprovalAction, AssistFailReason, CommandFailReason, DesktopRejectReason, DesktopToRelay,
+    HistoryFailReason, MirrorMessage, MobileHistorySession, MobileLauncher, MobilePane,
+    MobileProject, PROTOCOL_VERSION, QuestionAnswerItem, RelayToDesktop, StartSessionFailReason,
+    TerminalKey,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -40,6 +42,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 镜像会话文件轮询间隔。
 const MIRROR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// GUI 会话流式镜像的合并节流窗口（收到变更唤醒后等一小拍再投影，防 60Hz 流式刷爆中转）。
+const AGENT_MIRROR_COALESCE: Duration = Duration::from_millis(120);
+
+/// GUI 会话镜像的兜底轮询间隔（防偶发漏唤醒，revision 不变时零开销跳过）。
+const AGENT_MIRROR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 终端视图快照轮询间隔的最快档（只查 `AtomicU64` 代数，有变化才锁 grid 推送）。
 /// 画面持续在变时按 [`TerminalPacer`] 逐级放慢到 [`TERMINAL_POLL_STEADY`] /
@@ -137,6 +145,12 @@ pub struct SyncPane {
     /// 累计完成次数(原生移动端「任务完成」通知的信号),原样透传给移动端
     #[serde(default)]
     pub done_seq: u64,
+    /// 会话宿主种类: `"agent"` = PC 原生 GUI 会话(不支持切终端);缺省 = 终端会话
+    #[serde(default)]
+    pub session_kind: Option<String>,
+    /// GUI 会话底层驱动标识(`"claude"` | `"codex"` | `"agy"`)
+    #[serde(default)]
+    pub driver: Option<String>,
 }
 
 /// 一个镜像绑定的运行态:解析器 + 绑定文件与读取游标(偏移 + 续读锚)。
@@ -253,6 +267,12 @@ struct MirrorSub {
     cancel_tx: watch::Sender<bool>,
     messages: Arc<Mutex<Vec<MirrorMessage>>>,
     runtime: Arc<Mutex<Option<MirrorRuntime>>>,
+    /// 是否为 PC 原生 GUI 会话镜像（决定分页是否按需从 `agent_sessions.db` 拉取更早回合）
+    is_agent: bool,
+    /// GUI 会话持久化库中是否仍有未载入内存的更早回合
+    has_older_in_db: Arc<AtomicBool>,
+    /// 宿主事件到达时即时唤醒 GUI 会话镜像推送任务
+    kick: Arc<Notify>,
 }
 
 /// 一个被订阅 pane 的终端视图推送:取消句柄 + 「回最快档」的催促(见
@@ -457,6 +477,10 @@ pub struct MobileRelayManager {
     pane_is_ssh: Mutex<HashMap<String, bool>>,
     /// pane → PTY id(移动端指令写穿与终端视图快照目标)
     pane_ptys: Mutex<HashMap<String, u32>>,
+    /// 属于 PC 原生 GUI 会话的 pane 集合（无 PTY，不支持终端视图，走 AgentSessionManager 桥接）
+    pane_is_agent: Mutex<HashSet<String>>,
+    /// GUI 会话 pane → 底层驱动键名（供技能扫描回落用）
+    pane_drivers: Mutex<HashMap<String, String>>,
     /// 已订阅镜像的 pane 集合
     mirror_subs: Mutex<HashMap<String, MirrorSub>>,
     /// 已订阅终端屏幕快照流的 pane 集合
@@ -497,6 +521,8 @@ impl MobileRelayManager {
             pane_paths: Mutex::new(HashMap::new()),
             pane_is_ssh: Mutex::new(HashMap::new()),
             pane_ptys: Mutex::new(HashMap::new()),
+            pane_is_agent: Mutex::new(HashSet::new()),
+            pane_drivers: Mutex::new(HashMap::new()),
             mirror_subs: Mutex::new(HashMap::new()),
             terminal_subs: Mutex::new(HashMap::new()),
             history_preview_cache: Mutex::new(None),
@@ -589,9 +615,18 @@ impl MobileRelayManager {
         self.send(DesktopToRelay::ResetPairing)
     }
 
-    /// 启动器配置变化后重发一次全量快照(不为启动器单开增量消息)。
+    /// 启动器或可用 GUI 驱动名单变化后重发一次全量快照(不为启动器单开增量消息)。
     pub fn launchers_changed(&self) {
         self.send_snapshot();
+    }
+
+    /// 桌面端 GUI 会话内容/交互有变动时调用：立即唤醒正在订阅该 GUI 会话的推送任务。
+    pub fn kick_agent_mirror(&self, pane_id: &str) {
+        if let Some(sub) = self.mirror_subs.lock().get(pane_id) {
+            if sub.is_agent {
+                sub.kick.notify_one();
+            }
+        }
     }
 
     /// 接收上层 store 喂入的项目全量状态:组装增量推给中转,存下新状态,
@@ -600,6 +635,8 @@ impl MobileRelayManager {
         let mut pane_paths: HashMap<String, String> = HashMap::new();
         let mut pane_is_ssh: HashMap<String, bool> = HashMap::new();
         let mut pane_ptys: HashMap<String, u32> = HashMap::new();
+        let mut pane_is_agent: HashSet<String> = HashSet::new();
+        let mut pane_drivers: HashMap<String, String> = HashMap::new();
         for p in &projects {
             let is_ssh = p.ssh_connection_id.is_some();
             for pane in &p.panes {
@@ -608,9 +645,17 @@ impl MobileRelayManager {
                 if let Some(pty_id) = pane.pty_id {
                     pane_ptys.insert(pane.pane_id.clone(), pty_id);
                 }
+                if pane.session_kind.as_deref() == Some("agent") {
+                    pane_is_agent.insert(pane.pane_id.clone());
+                }
+                if let Some(driver) = pane.driver.as_ref() {
+                    pane_drivers.insert(pane.pane_id.clone(), driver.clone());
+                }
             }
         }
         *self.pane_ptys.lock() = pane_ptys;
+        *self.pane_is_agent.lock() = pane_is_agent;
+        *self.pane_drivers.lock() = pane_drivers;
 
         // 订阅中（对话镜像或终端视图）的 pane 已不在活跃集合 → 撤订并通知 PaneClosed
         let mut gone_set: HashSet<String> = {
@@ -654,6 +699,8 @@ impl MobileRelayManager {
                         status: x.status,
                         needs_attention: x.needs_attention,
                         done_seq: x.done_seq,
+                        session_kind: x.session_kind,
+                        driver: x.driver,
                     })
                     .collect(),
             })
@@ -1130,18 +1177,53 @@ impl MobileRelayManager {
     }
 
     /// 分页取数:从订阅的消息缓存里取 seq < before_seq 的最近一页并回发。
-    fn send_mirror_history(&self, pane_id: &str, before_seq: u64) {
-        let slice = {
+    /// GUI 会话在内存触顶且持久化库仍有更早回合时，异步补载一页后再切片返回。
+    fn send_mirror_history(self: &Arc<Self>, pane_id: &str, before_seq: u64) {
+        let (slice, needs_db_load, messages_arc, has_older_arc) = {
             let subs = self.mirror_subs.lock();
             let Some(sub) = subs.get(pane_id) else { return };
             let messages = sub.messages.lock();
-            history_slice(&messages, Some(before_seq), MIRROR_PAGE_SIZE)
+            let (page, has_more_in_mem) =
+                history_slice(&messages, Some(before_seq), MIRROR_PAGE_SIZE);
+            let db_more = sub.has_older_in_db.load(Ordering::Acquire);
+            let needs_load = sub.is_agent && !has_more_in_mem && db_more;
+            (
+                (page, has_more_in_mem || db_more),
+                needs_load,
+                sub.messages.clone(),
+                sub.has_older_in_db.clone(),
+            )
         };
-        let (messages, has_more) = slice;
-        let _ = self.send(DesktopToRelay::MirrorHistory {
-            pane_id: pane_id.into(),
-            messages,
-            has_more,
+        if !needs_db_load {
+            let (messages, has_more) = slice;
+            let _ = self.send(DesktopToRelay::MirrorHistory {
+                pane_id: pane_id.into(),
+                messages,
+                has_more,
+            });
+            return;
+        }
+        let mgr = Arc::clone(self);
+        let pid = pane_id.to_string();
+        self.spawn(async move {
+            let host = Arc::clone(&mgr.host);
+            let pid_load = pid.clone();
+            let _ = tokio::task::spawn_blocking(move || host.agent_load_older(&pid_load)).await;
+            if let Some(mut snap) = mgr.host.agent_mirror(&pid) {
+                mgr.relabel_mobile_sources(&pid, &mut snap.messages, RelabelScope::History);
+                has_older_arc.store(snap.has_older_in_db, Ordering::Release);
+                *messages_arc.lock() = snap.messages;
+            }
+            let (messages, has_more_in_mem) = {
+                let locked = messages_arc.lock();
+                history_slice(&locked, Some(before_seq), MIRROR_PAGE_SIZE)
+            };
+            let has_more = has_more_in_mem || has_older_arc.load(Ordering::Acquire);
+            let _ = mgr.send(DesktopToRelay::MirrorHistory {
+                pane_id: pid,
+                messages,
+                has_more,
+            });
         });
     }
 
@@ -1158,6 +1240,7 @@ impl MobileRelayManager {
                 name: l.name,
             })
             .collect();
+        let gui_drivers = self.host.gui_drivers();
         let _ = self.send(DesktopToRelay::SessionsSnapshot {
             projects,
             launchers,
@@ -1166,6 +1249,8 @@ impl MobileRelayManager {
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            gui_drivers,
+            supports_agent_sessions: true,
         });
     }
 
@@ -1198,7 +1283,7 @@ impl MobileRelayManager {
         }
     }
 
-    /// 建立镜像订阅:绑定 pane 所属项目的最新会话文件,启动轮询任务。
+    /// 建立镜像订阅:终端 pane 走会话文件轮询,PC 原生 GUI 会话走内存实时事件流推送。
     /// 重复订阅先撤旧再建新(移动端重连后重订阅拿到新快照)。
     fn subscribe_pane(self: &Arc<Self>, pane_id: String) {
         self.unsubscribe_pane(&pane_id);
@@ -1208,18 +1293,31 @@ impl MobileRelayManager {
             return;
         };
 
+        let is_agent = self.pane_is_agent.lock().contains(&pane_id);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let messages = Arc::new(Mutex::new(Vec::new()));
         let runtime = Arc::new(Mutex::new(None));
+        let has_older_in_db = Arc::new(AtomicBool::new(false));
+        let kick = Arc::new(Notify::new());
         self.mirror_subs.lock().insert(
             pane_id.clone(),
             MirrorSub {
                 cancel_tx,
                 messages: messages.clone(),
                 runtime: runtime.clone(),
+                is_agent,
+                has_older_in_db: has_older_in_db.clone(),
+                kick: kick.clone(),
             },
         );
         let manager = Arc::clone(self);
+        if is_agent {
+            self.spawn(async move {
+                agent_mirror_task(manager, pane_id, messages, has_older_in_db, kick, cancel_rx)
+                    .await;
+            });
+            return;
+        }
         let job = Arc::new(MirrorJob {
             pane_id,
             project_path,
@@ -1231,10 +1329,13 @@ impl MobileRelayManager {
         });
     }
 
-    /// 建立终端屏幕快照订阅：仅允许订阅当前活跃 AI 会话集合内的 pane（守住 ADR 0002）。
-    /// 重复订阅先撤旧再建新，保证手机切换/重连后立即收到最新首屏快照。
+    /// 建立终端屏幕快照订阅：仅允许订阅当前活跃终端 AI pane（守住 ADR 0002）。
+    /// PC 原生 GUI 会话没有 PTY，直接忽略订阅（不发 PaneClosed，避免误关对话页）。
     fn subscribe_terminal(self: &Arc<Self>, pane_id: String) {
         self.unsubscribe_terminal(&pane_id);
+        if self.pane_is_agent.lock().contains(&pane_id) {
+            return;
+        }
         if !self.pane_paths.lock().contains_key(&pane_id) {
             let _ = self.send(DesktopToRelay::PaneClosed { pane_id });
             return;
@@ -1608,6 +1709,31 @@ fn handle_relay_message(manager: &Arc<MobileRelayManager>, text: &str) {
             request_id,
             pane_id,
         }) => handle_request_project_skills(manager, request_id, pane_id),
+        Ok(RelayToDesktop::ReplyApproval {
+            pane_id,
+            command_id,
+            request_id,
+            action,
+            reason,
+            suggestion_payload,
+        }) => handle_reply_approval(
+            manager,
+            pane_id,
+            command_id,
+            request_id,
+            action,
+            reason,
+            suggestion_payload,
+        ),
+        Ok(RelayToDesktop::InterruptSession {
+            pane_id,
+            command_id,
+        }) => handle_interrupt_session(manager, pane_id, command_id),
+        Ok(RelayToDesktop::StartGuiSession {
+            request_id,
+            project_id,
+            driver,
+        }) => handle_start_gui_session(manager, request_id, project_id, driver),
         Ok(_) => {}
         Err(_) => tracing::warn!("[mobile-relay] unparseable relay message (ignored)"),
     }
@@ -1651,6 +1777,18 @@ pub struct StartSessionPayload {
     pub shell_name: Option<String>,
     /// 要写入 PTY 的启动命令
     pub command: String,
+}
+
+/// [`RelayEvents::start_gui_session`] 的载荷：校验通过后交给上层新建 PC 原生 GUI 会话。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartGuiSessionPayload {
+    pub request_id: String,
+    pub project_id: String,
+    /// 规范驱动键名: `"claude"` | `"codex"` | `"agy"`
+    pub driver: String,
+    /// 展示名(桌面端通知文案用)
+    pub driver_name: String,
 }
 
 /// [`RelayEvents::resume_session`] 的载荷:历史会话校验与 cwd 反查完成后交给上层执行。
@@ -2084,6 +2222,112 @@ fn resolve_launcher(
 /// 再动手,否则紧挨着到的两条会交错成「正文A 正文B \r \r」。接龙(换上自己的完成
 /// 信号、拿走上一条的)在这里同步做,连接循环又是逐条处理消息,队序即到达序。
 /// 附件的整体校验也在轮到这条时才做(见 [`MobileRelayManager::write_mobile_command`])。
+/// 移动端发起新 PC 原生 GUI 会话：校验项目存在、支持发起且驱动在本机可用后交宿主创建。
+fn handle_start_gui_session(
+    manager: &Arc<MobileRelayManager>,
+    request_id: String,
+    project_id: String,
+    driver: String,
+) {
+    let Some(project) = manager.host.project(&project_id) else {
+        manager.send_start_receipt(request_id, None, Some(StartSessionFailReason::ProjectNotFound));
+        return;
+    };
+    if !can_start_session(&project.path, project.ssh_connection_id.as_deref()) {
+        manager.send_start_receipt(request_id, None, Some(StartSessionFailReason::NotSupported));
+        return;
+    }
+    let drivers = manager.host.gui_drivers();
+    let Some(found) = drivers.into_iter().find(|d| d.id == driver) else {
+        manager.send_start_receipt(
+            request_id,
+            None,
+            Some(StartSessionFailReason::LauncherNotFound),
+        );
+        return;
+    };
+    manager.events.start_gui_session(StartGuiSessionPayload {
+        request_id,
+        project_id,
+        driver: found.id,
+        driver_name: found.name,
+    });
+}
+
+/// 移动端响应 PC 原生 GUI 会话的工具权限审批或计划审批，回执复用 CommandReceipt。
+fn handle_reply_approval(
+    manager: &Arc<MobileRelayManager>,
+    pane_id: String,
+    command_id: String,
+    request_id: String,
+    action: ApprovalAction,
+    reason: Option<String>,
+    suggestion_payload: Option<String>,
+) {
+    if !manager.pane_is_agent.lock().contains(&pane_id) {
+        let err = if manager.pane_paths.lock().contains_key(&pane_id) {
+            CommandFailReason::NotSupported
+        } else {
+            CommandFailReason::PaneNotFound
+        };
+        manager.send_command_receipt(pane_id, command_id, Err(err));
+        return;
+    }
+    let rx = match manager.host.agent_reply_approval(
+        &pane_id,
+        request_id,
+        action,
+        reason,
+        suggestion_payload,
+    ) {
+        Ok(rx) => rx,
+        Err(reason) => {
+            manager.send_command_receipt(pane_id, command_id, Err(reason));
+            return;
+        }
+    };
+    let task_manager = Arc::clone(manager);
+    manager.spawn(async move {
+        let result = match rx.await {
+            Ok(res) => res,
+            Err(_) => Err(CommandFailReason::WriteFailed),
+        };
+        if result.is_ok() {
+            task_manager.kick_agent_mirror(&pane_id);
+        }
+        task_manager.send_command_receipt(pane_id, command_id, result);
+    });
+}
+
+/// 移动端打断/停止正在执行的会话回合：GUI 会话调宿主 `agent_interrupt`，终端会话写 Escape。
+fn handle_interrupt_session(
+    manager: &Arc<MobileRelayManager>,
+    pane_id: String,
+    command_id: String,
+) {
+    let result = if manager.pane_is_agent.lock().contains(&pane_id) {
+        let res = manager.host.agent_interrupt(&pane_id);
+        if res.is_ok() {
+            manager.kick_agent_mirror(&pane_id);
+        }
+        res
+    } else if let Some(pty_id) = manager.pane_ptys.lock().get(&pane_id).copied() {
+        let app_cursor = manager.host.app_cursor_mode(pty_id);
+        let bytes = assist::encode_terminal_key(TerminalKey::Escape, app_cursor);
+        let res = manager
+            .host
+            .write_terminal_key(pty_id, bytes.to_string())
+            .map_err(|_| CommandFailReason::WriteFailed);
+        if res.is_ok() {
+            manager.kick_terminal(&pane_id);
+        }
+        res
+    } else {
+        Err(CommandFailReason::PaneNotFound)
+    };
+    manager.send_command_receipt(pane_id, command_id, result);
+}
+
 fn handle_mobile_command(
     manager: &Arc<MobileRelayManager>,
     pane_id: String,
@@ -2091,6 +2335,26 @@ fn handle_mobile_command(
     text: String,
     attachments: Vec<String>,
 ) {
+    if manager.pane_is_agent.lock().contains(&pane_id) {
+        let claimed = if attachments.is_empty() {
+            Ok(Vec::new())
+        } else {
+            manager.claim_agent_attachments(&pane_id, &attachments)
+        };
+        let result = claimed.and_then(|files| {
+            manager
+                .host
+                .agent_send_command(&pane_id, text.clone(), files)
+        });
+        if result.is_ok() {
+            if !text.trim().is_empty() {
+                manager.record_mobile_cmd(&pane_id, &text);
+            }
+            manager.kick_agent_mirror(&pane_id);
+        }
+        manager.send_command_receipt(pane_id, command_id, result);
+        return;
+    }
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let prev = manager.command_tail.lock().replace(done_rx);
     let task_manager = Arc::clone(manager);
@@ -2222,6 +2486,30 @@ fn handle_answer_question_batch(
     question_id: String,
     answers: Vec<QuestionAnswerItem>,
 ) {
+    if manager.pane_is_agent.lock().contains(&pane_id) {
+        let rx = match manager
+            .host
+            .agent_answer_questions(&pane_id, question_id, answers)
+        {
+            Ok(rx) => rx,
+            Err(reason) => {
+                manager.send_command_receipt(pane_id, command_id, Err(reason));
+                return;
+            }
+        };
+        let task_manager = Arc::clone(manager);
+        manager.spawn(async move {
+            let result = match rx.await {
+                Ok(res) => res,
+                Err(_) => Err(CommandFailReason::WriteFailed),
+            };
+            if result.is_ok() {
+                task_manager.kick_agent_mirror(&pane_id);
+            }
+            task_manager.send_command_receipt(pane_id, command_id, result);
+        });
+        return;
+    }
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let prev = manager.command_tail.lock().replace(done_rx);
     let task_manager = Arc::clone(manager);
@@ -2458,6 +2746,10 @@ fn handle_send_terminal_key(
     command_id: String,
     key: TerminalKey,
 ) {
+    if manager.pane_is_agent.lock().contains(&pane_id) {
+        manager.send_command_receipt(pane_id, command_id, Err(CommandFailReason::NotSupported));
+        return;
+    }
     let result = match manager.pane_ptys.lock().get(&pane_id).copied() {
         Some(pty_id) => {
             let app_cursor = manager.host.app_cursor_mode(pty_id);
@@ -2580,16 +2872,31 @@ fn handle_request_project_skills(
         return;
     }
 
+    if manager.pane_is_agent.lock().contains(&pane_id) {
+        if let Some((prefix, skills)) = manager.host.agent_project_skills(&pane_id) {
+            let _ = manager.send(DesktopToRelay::ProjectSkills {
+                request_id,
+                pane_id,
+                ok: true,
+                prefix,
+                skills,
+                reason: None,
+            });
+            return;
+        }
+    }
+
     let pty_id = manager.pane_ptys.lock().get(&pane_id).copied();
     let tracker_agent = pty_id.and_then(|id| manager.host.ai_session_agent(id));
     let hook_agent = pty_id
         .and_then(|id| manager.known_session(id))
         .and_then(|s| s.agent);
+    let gui_driver = manager.pane_drivers.lock().get(&pane_id).cloned();
     // Codex 的 SessionStart hook 会被误推断成 claude-code，输入检测已识别为 codex 时以其为准
     let agent = if tracker_agent.as_deref().and_then(AgentKind::parse) == Some(AgentKind::Codex) {
         tracker_agent
     } else {
-        hook_agent.or(tracker_agent)
+        hook_agent.or(tracker_agent).or(gui_driver)
     };
 
     let mgr = Arc::clone(manager);
@@ -2657,6 +2964,165 @@ async fn mirror_task(
         tokio::select! {
             _ = tokio::time::sleep(MIRROR_POLL_INTERVAL) => {}
             _ = cancel_rx.changed() => return,
+        }
+    }
+}
+
+/// 比较 PC 原生 GUI 会话前后两份完整镜像消息，决定发 `MirrorAppend` / `MirrorUpsert` / `MirrorSnapshot`
+/// 或无变化 (`None`)。
+///
+/// 规则：
+/// - `prev` 仅看 `seq >= prev_first` 之后的区间：如果宿主因 `agent_load_older` 在头部前插了老回合，
+///   不发 `MirrorSnapshot` 覆盖手机当前位置（老回合走 `MirrorHistory` 回传），只比较原有起点之后的增量变化；
+/// - 若任一旧 `seq` 被删除（rewind 截断、挂起审批卡已处理移除等），发 `MirrorSnapshot` 精确收敛；
+/// - 若只有尾部新增且旧条完全未变 → `MirrorAppend`；
+/// - 若只有少量旧条原地更新（流式打字、工具状态切换）或叠加尾部新增（总数 ≤ 16）→ `MirrorUpsert`；
+/// - 否则 → `MirrorSnapshot`。
+#[derive(Debug, PartialEq)]
+enum AgentMirrorDiff {
+    NoChange,
+    Append(Vec<MirrorMessage>),
+    Upsert(Vec<MirrorMessage>),
+    Snapshot,
+}
+
+fn diff_agent_mirror(prev: &[MirrorMessage], next: &[MirrorMessage]) -> AgentMirrorDiff {
+    if prev.is_empty() {
+        return if next.is_empty() {
+            AgentMirrorDiff::NoChange
+        } else {
+            AgentMirrorDiff::Snapshot
+        };
+    }
+    let prev_first = prev[0].seq;
+    let next_start = next.partition_point(|m| m.seq < prev_first);
+    let next_tail = &next[next_start..];
+    if next_tail.len() < prev.len() {
+        return AgentMirrorDiff::Snapshot;
+    }
+
+    let mut next_by_seq: HashMap<u64, &MirrorMessage> = HashMap::with_capacity(next_tail.len());
+    for m in next_tail {
+        next_by_seq.insert(m.seq, m);
+    }
+
+    let mut mutated: Vec<MirrorMessage> = Vec::new();
+    for old in prev {
+        match next_by_seq.get(&old.seq) {
+            Some(cur) if **cur == *old => {}
+            Some(cur) => mutated.push((*cur).clone()),
+            // 有旧条被移除（如挂起审批卡被解决或 rewind 截断）→ 用快照收敛
+            None => return AgentMirrorDiff::Snapshot,
+        }
+    }
+
+    let prev_last = prev[prev.len() - 1].seq;
+    let mut appended: Vec<MirrorMessage> = Vec::new();
+    for m in next_tail {
+        if m.seq > prev_last {
+            appended.push(m.clone());
+        } else if !prev.iter().any(|o| o.seq == m.seq) {
+            // 在旧区间中间插进了新 seq → 用快照保持严格顺序与一致性
+            return AgentMirrorDiff::Snapshot;
+        }
+    }
+
+    if mutated.is_empty() && appended.is_empty() {
+        return AgentMirrorDiff::NoChange;
+    }
+    if mutated.is_empty() {
+        return AgentMirrorDiff::Append(appended);
+    }
+    mutated.extend(appended);
+    if mutated.len() <= 16 {
+        AgentMirrorDiff::Upsert(mutated)
+    } else {
+        AgentMirrorDiff::Snapshot
+    }
+}
+
+/// PC 原生 GUI 会话的实时镜像推送任务：直接消费内存 `AgentSessionManager` 投影，
+/// 首屏推 `MirrorSnapshot`，后续流式变化按 `AGENT_MIRROR_COALESCE` 合并后推 `MirrorAppend` / `MirrorUpsert` / `MirrorSnapshot`。
+async fn agent_mirror_task(
+    manager: Arc<MobileRelayManager>,
+    pane_id: String,
+    messages_arc: Arc<Mutex<Vec<MirrorMessage>>>,
+    has_older_arc: Arc<AtomicBool>,
+    kick: Arc<Notify>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut last_revision: Option<u64> = None;
+    let mut sent_initial = false;
+
+    loop {
+        let cur_rev = manager.host.agent_revision(&pane_id);
+        let should_pull = !sent_initial || cur_rev.is_none() || cur_rev != last_revision;
+        if should_pull {
+            if let Some(mut snap) = manager.host.agent_mirror(&pane_id) {
+                manager.relabel_mobile_sources(&pane_id, &mut snap.messages, RelabelScope::History);
+                last_revision = Some(snap.revision);
+                has_older_arc.store(snap.has_older_in_db, Ordering::Release);
+
+                if !sent_initial {
+                    sent_initial = true;
+                    let (page, slice_more) = history_slice(&snap.messages, None, MIRROR_PAGE_SIZE);
+                    *messages_arc.lock() = snap.messages;
+                    let _ = manager.send(DesktopToRelay::MirrorSnapshot {
+                        pane_id: pane_id.clone(),
+                        messages: page,
+                        has_more: slice_more || snap.has_older_in_db,
+                    });
+                } else {
+                    let prev = messages_arc.lock().clone();
+                    let diff = diff_agent_mirror(&prev, &snap.messages);
+                    *messages_arc.lock() = snap.messages;
+                    match diff {
+                        AgentMirrorDiff::NoChange => {}
+                        AgentMirrorDiff::Append(msgs) => {
+                            let _ = manager.send(DesktopToRelay::MirrorAppend {
+                                pane_id: pane_id.clone(),
+                                messages: msgs,
+                            });
+                        }
+                        AgentMirrorDiff::Upsert(msgs) => {
+                            let _ = manager.send(DesktopToRelay::MirrorUpsert {
+                                pane_id: pane_id.clone(),
+                                messages: msgs,
+                            });
+                        }
+                        AgentMirrorDiff::Snapshot => {
+                            let locked = messages_arc.lock();
+                            let (page, slice_more) = history_slice(&locked, None, MIRROR_PAGE_SIZE);
+                            let has_more = slice_more || snap.has_older_in_db;
+                            drop(locked);
+                            let _ = manager.send(DesktopToRelay::MirrorSnapshot {
+                                pane_id: pane_id.clone(),
+                                messages: page,
+                                has_more,
+                            });
+                        }
+                    }
+                }
+            } else if !sent_initial {
+                sent_initial = true;
+                let _ = manager.send(DesktopToRelay::MirrorSnapshot {
+                    pane_id: pane_id.clone(),
+                    messages: Vec::new(),
+                    has_more: false,
+                });
+            }
+        }
+
+        let kicked = tokio::select! {
+            _ = kick.notified() => true,
+            _ = tokio::time::sleep(AGENT_MIRROR_POLL_INTERVAL) => false,
+            _ = cancel_rx.changed() => return,
+        };
+        if kicked {
+            tokio::select! {
+                _ = tokio::time::sleep(AGENT_MIRROR_COALESCE) => {}
+                _ = cancel_rx.changed() => return,
+            }
         }
     }
 }
@@ -2923,6 +3389,8 @@ mod tests {
                     status: (*status).into(),
                     needs_attention: false,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 })
                 .collect(),
             can_start_session: true,
@@ -4696,6 +5164,8 @@ mod tests {
                     pty_id: Some(42),
                     needs_attention: false,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 }],
             },
             SyncProject {
@@ -4711,6 +5181,8 @@ mod tests {
                     pty_id: Some(43),
                     needs_attention: false,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 }],
             },
         ]);
@@ -5013,6 +5485,8 @@ mod tests {
                 pty_id: Some(42),
                 needs_attention: false,
                 done_seq: 0,
+                session_kind: None,
+                driver: None,
             }],
         }]);
         // 丢弃 SessionsDelta
@@ -5087,6 +5561,8 @@ mod tests {
                 pty_id: Some(99),
                 needs_attention: true,
                 done_seq: 0,
+                session_kind: None,
+                driver: None,
             }],
         }]);
         let _ = rx.try_recv();
@@ -5107,6 +5583,9 @@ mod tests {
                     path: transcript.clone(),
                     cursor,
                 }))),
+                is_agent: false,
+                has_older_in_db: Arc::new(AtomicBool::new(false)),
+                kick: Arc::new(Notify::new()),
             },
         );
 
@@ -5200,6 +5679,8 @@ mod tests {
                 pty_id: Some(77),
                 needs_attention: true,
                 done_seq: 0,
+                session_kind: None,
+                driver: None,
             }],
         }]);
         let _ = rx.try_recv();
@@ -5219,6 +5700,9 @@ mod tests {
                 cancel_tx,
                 messages: messages.clone(),
                 runtime: runtime.clone(),
+                is_agent: false,
+                has_older_in_db: Arc::new(AtomicBool::new(false)),
+                kick: Arc::new(Notify::new()),
             },
         );
 
@@ -5319,6 +5803,9 @@ mod tests {
                     path: transcript,
                     cursor,
                 }))),
+                is_agent: false,
+                has_older_in_db: Arc::new(AtomicBool::new(false)),
+                kick: Arc::new(Notify::new()),
             },
         );
         dir
@@ -5404,5 +5891,271 @@ mod tests {
             drop(registry);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    fn make_text_msg(seq: u64, content: &str) -> MirrorMessage {
+        MirrorMessage {
+            seq,
+            content: content.into(),
+            timestamp: "2026-12-11T00:00:00Z".into(),
+            source: "assistant".into(),
+            kind: None,
+            question_id: None,
+            questions: Vec::new(),
+            ref_seq: None,
+            labels: Vec::new(),
+            tool_name: None,
+            tool_target: None,
+            tool_status: None,
+            approval: None,
+            approval_outcome: None,
+        }
+    }
+
+    #[test]
+    fn diff_agent_mirror_classifies_no_change_append_upsert_and_snapshot() {
+        let m1 = make_text_msg(10_000, "hello");
+        let m2 = make_text_msg(10_001, "world");
+        assert_eq!(diff_agent_mirror(&[], &[]), AgentMirrorDiff::NoChange);
+        assert_eq!(
+            diff_agent_mirror(&[], std::slice::from_ref(&m1)),
+            AgentMirrorDiff::Snapshot
+        );
+        assert_eq!(
+            diff_agent_mirror(&[m1.clone()], &[m1.clone()]),
+            AgentMirrorDiff::NoChange
+        );
+        assert_eq!(
+            diff_agent_mirror(&[m1.clone()], &[m1.clone(), m2.clone()]),
+            AgentMirrorDiff::Append(vec![m2.clone()])
+        );
+        // 流式原地变长 → Upsert
+        let mut m2_grow = m2.clone();
+        m2_grow.content = "world!".into();
+        assert_eq!(
+            diff_agent_mirror(&[m1.clone(), m2.clone()], &[m1.clone(), m2_grow.clone()]),
+            AgentMirrorDiff::Upsert(vec![m2_grow.clone()])
+        );
+        // 头部前插更早回合（seq < prev[0].seq）时，不影响已有区间的增量判定
+        let m0 = make_text_msg(1, "older");
+        assert_eq!(
+            diff_agent_mirror(&[m1.clone(), m2.clone()], &[m0, m1.clone(), m2.clone()]),
+            AgentMirrorDiff::NoChange
+        );
+        // 挂起审批卡被移除 → Snapshot 精确收敛
+        assert_eq!(
+            diff_agent_mirror(&[m1.clone(), m2], &[m1]),
+            AgentMirrorDiff::Snapshot
+        );
+    }
+
+    #[test]
+    fn agent_pane_rejects_terminal_and_routes_commands_approval_and_interrupt() {
+        #[derive(Default)]
+        struct AgentHost {
+            sent: Mutex<Vec<(String, String, usize)>>,
+            approvals: Mutex<Vec<(String, String, ApprovalAction, Option<String>)>>,
+            interrupts: Mutex<Vec<String>>,
+            started_gui: Mutex<Vec<StartGuiSessionPayload>>,
+        }
+        impl RelayHost for AgentHost {
+            fn launchers(&self) -> Vec<crate::host::AiLauncher> {
+                Vec::new()
+            }
+            fn project(&self, project_id: &str) -> Option<crate::host::RelayProject> {
+                if project_id == "proj-1" {
+                    Some(crate::host::RelayProject {
+                        path: r"D:\demo".into(),
+                        ssh_connection_id: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            fn write_pty(&self, _pty_id: u32, _data: String) -> Result<(), String> {
+                Err("agent pane has no pty".into())
+            }
+            fn hook_session(&self, _pty_id: u32) -> Option<crate::host::HookSessionId> {
+                None
+            }
+            fn ai_session_agent(&self, _pty_id: u32) -> Option<String> {
+                None
+            }
+            fn ai_session_started_at(&self, _pty_id: u32) -> Option<SystemTime> {
+                None
+            }
+            fn gui_drivers(&self) -> Vec<mt_relay_protocol::MobileGuiDriver> {
+                vec![mt_relay_protocol::MobileGuiDriver {
+                    id: "claude".into(),
+                    name: "Claude Code".into(),
+                }]
+            }
+            fn agent_send_command(
+                &self,
+                pane_id: &str,
+                text: String,
+                attachments: Vec<crate::host::AgentAttachment>,
+            ) -> Result<(), CommandFailReason> {
+                self.sent
+                    .lock()
+                    .push((pane_id.into(), text, attachments.len()));
+                Ok(())
+            }
+            fn agent_reply_approval(
+                &self,
+                pane_id: &str,
+                request_id: String,
+                action: ApprovalAction,
+                reason: Option<String>,
+                _suggestion_payload: Option<String>,
+            ) -> Result<
+                tokio::sync::oneshot::Receiver<Result<(), CommandFailReason>>,
+                CommandFailReason,
+            > {
+                self.approvals
+                    .lock()
+                    .push((pane_id.into(), request_id, action, reason));
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(Ok(()));
+                Ok(rx)
+            }
+            fn agent_interrupt(&self, pane_id: &str) -> Result<(), CommandFailReason> {
+                self.interrupts.lock().push(pane_id.into());
+                Ok(())
+            }
+        }
+        impl RelayEvents for AgentHost {
+            fn status_changed(&self, _: MobileRelayStatusPayload) {}
+            fn pairing_code(&self, _: String) {}
+            fn rename_pane(&self, _: RenamePanePayload) {}
+            fn start_session(&self, _: StartSessionPayload) {}
+            fn start_gui_session(&self, payload: StartGuiSessionPayload) {
+                self.started_gui.lock().push(payload);
+            }
+            fn resume_session(&self, _: ResumeSessionPayload) {}
+        }
+
+        let host = Arc::new(AgentHost::default());
+        let manager = Arc::new(MobileRelayManager::new(
+            host.clone() as Arc<dyn RelayHost>,
+            host.clone() as Arc<dyn RelayEvents>,
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel::<DesktopToRelay>();
+        *manager.outbound.lock() = Some(tx);
+
+        // 注入一个 GUI pane（无 PTY）
+        manager.update_sessions(vec![SyncProject {
+            project_id: "proj-1".into(),
+            name: "Demo".into(),
+            path: r"D:\demo".into(),
+            ssh_connection_id: None,
+            group_path: Vec::new(),
+            panes: vec![SyncPane {
+                pane_id: "agent-pane-1".into(),
+                title: "GUI Claude".into(),
+                status: "ai-idle".into(),
+                pty_id: None,
+                needs_attention: false,
+                done_seq: 0,
+                session_kind: Some("agent".into()),
+                driver: Some("claude".into()),
+            }],
+        }]);
+        let _ = rx.try_recv();
+
+        // 1. 终端订阅直接忽略，终端按键返回 NotSupported
+        manager.subscribe_terminal("agent-pane-1".into());
+        assert!(manager.terminal_subs.lock().is_empty());
+        handle_send_terminal_key(
+            &manager,
+            "agent-pane-1".into(),
+            "k1".into(),
+            TerminalKey::Enter,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            DesktopToRelay::CommandReceipt {
+                pane_id: "agent-pane-1".into(),
+                command_id: "k1".into(),
+                ok: false,
+                reason: Some(CommandFailReason::NotSupported),
+            }
+        );
+
+        // 2. MobileCommand 直接交给 agent_send_command
+        handle_mobile_command(
+            &manager,
+            "agent-pane-1".into(),
+            "c1".into(),
+            "hello gui".into(),
+            Vec::new(),
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap(),
+            DesktopToRelay::CommandReceipt {
+                pane_id: "agent-pane-1".into(),
+                command_id: "c1".into(),
+                ok: true,
+                reason: None,
+            }
+        );
+        assert_eq!(
+            host.sent.lock().as_slice(),
+            &[("agent-pane-1".to_string(), "hello gui".to_string(), 0)]
+        );
+
+        // 3. ReplyApproval 路由到 agent_reply_approval
+        handle_reply_approval(
+            &manager,
+            "agent-pane-1".into(),
+            "a1".into(),
+            "req-42".into(),
+            ApprovalAction::AllowOnce,
+            None,
+            None,
+        );
+        assert_eq!(
+            rx.blocking_recv().unwrap(),
+            DesktopToRelay::CommandReceipt {
+                pane_id: "agent-pane-1".into(),
+                command_id: "a1".into(),
+                ok: true,
+                reason: None,
+            }
+        );
+        assert_eq!(host.approvals.lock().len(), 1);
+        assert_eq!(host.approvals.lock()[0].1, "req-42");
+
+        // 4. InterruptSession 路由到 agent_interrupt
+        handle_interrupt_session(&manager, "agent-pane-1".into(), "i1".into());
+        assert_eq!(
+            rx.blocking_recv().unwrap(),
+            DesktopToRelay::CommandReceipt {
+                pane_id: "agent-pane-1".into(),
+                command_id: "i1".into(),
+                ok: true,
+                reason: None,
+            }
+        );
+        assert_eq!(
+            host.interrupts.lock().as_slice(),
+            &["agent-pane-1".to_string()]
+        );
+
+        // 5. StartGuiSession 校验驱动后触发事件
+        handle_start_gui_session(&manager, "g1".into(), "proj-1".into(), "claude".into());
+        assert_eq!(host.started_gui.lock().len(), 1);
+        assert_eq!(host.started_gui.lock()[0].driver, "claude");
+        // 未声明的驱动拒绝
+        handle_start_gui_session(&manager, "g2".into(), "proj-1".into(), "unknown".into());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            DesktopToRelay::StartSessionReceipt {
+                request_id: "g2".into(),
+                ok: false,
+                pane_id: None,
+                reason: Some(StartSessionFailReason::LauncherNotFound),
+            }
+        );
     }
 }

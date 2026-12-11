@@ -96,6 +96,8 @@ fn sync_project(panes: &[(&str, u32)]) -> SyncProject {
                 pty_id: Some(*pty),
                 needs_attention: false,
                 done_seq: 0,
+                session_kind: None,
+                driver: None,
             })
             .collect(),
     }
@@ -867,7 +869,7 @@ fn deferred_landing_waits_for_host_receipt() {
             payload.pane_id.as_str(),
             payload.pty_id
         ),
-        ("fail", "pane-1", 7)
+        ("fail", "pane-1", Some(7))
     );
     assert!(payload.local_path.starts_with(&fx.dir) && payload.local_path.exists());
     fx.manager.upload_landed(

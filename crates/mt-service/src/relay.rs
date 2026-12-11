@@ -20,21 +20,26 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use mt_app_core::agent_session::{AgentSessionId, InteractionReply, PendingInteraction};
 use mt_app_core::ai::AiBridge;
 use mt_app_core::tree::{PaneState, PaneStatus};
 use mt_config::{AiLauncher, AppConfig, ProjectConfig};
 use mt_relay::host::{
-    HookSessionId, HostTerminalScreen, RelayEvents, RelayHost, RelayProject, TerminalLine,
-    TerminalSpan,
+    AgentAttachment, ApprovalAction, CommandFailReason, HookSessionId, HostAgentMirror,
+    HostTerminalScreen, MobileGuiDriver, MobileSkillItem, QuestionAnswerItem, RelayEvents,
+    RelayHost, RelayProject, TerminalLine, TerminalSpan,
 };
 use mt_relay::{
     DesktopIdentity, MobileRelayManager, MobileRelayStatusPayload, RenamePanePayload,
-    ResumeSessionPayload, StartSessionPayload, SyncPane, SyncProject, UploadFailReason,
-    UploadLandError, UploadLanding, UploadReceivedPayload,
+    ResumeSessionPayload, StartGuiSessionPayload, StartSessionPayload, SyncPane, SyncProject,
+    UploadFailReason, UploadLandError, UploadLanding, UploadReceivedPayload,
 };
 use mt_terminal::TerminalEmulator;
 use mt_terminal::alacritty_terminal::term::TermMode;
 use parking_lot::Mutex;
+
+use crate::agent_session::AgentSessionManager;
+use crate::relay_agent;
 
 /// 结构同步的去抖(原版 `mobileSessionSync.ts:101` 的 150ms)。
 ///
@@ -58,6 +63,8 @@ pub enum RelaySignal {
     RenamePane(RenamePanePayload),
     /// 移动端发起新 AI 会话(原 `mobile-start-session`),校验已通过。
     StartSession(StartSessionPayload),
+    /// 移动端发起新 PC 原生 GUI AI 会话,校验已通过。
+    StartGuiSession(StartGuiSessionPayload),
     /// 移动端恢复历史会话:校验与 cwd 反查已通过。
     ResumeSession(ResumeSessionPayload),
     /// 移动端指令的写穿请求(`RelayHost::write_pty` 的宿主落点)。
@@ -139,6 +146,14 @@ pub fn collect_active_sessions<'a>(
     pane_sessions: &mut HashMap<u32, HookSessionId>,
 ) {
     for pane in panes {
+        if pane.is_agent() {
+            if let Some(session) = pane.ai_session.as_ref() {
+                live_sessions
+                    .entry(session.session_id.clone())
+                    .or_insert_with(|| pane.id.clone());
+            }
+            continue;
+        }
         if let (Some(pty_id), Some(session)) = (pane.pty_id, pane.ai_session.as_ref())
             && matches!(pane.status, PaneStatus::AiWorking | PaneStatus::AiIdle)
         {
@@ -183,6 +198,7 @@ pub fn to_relay_project(p: &ProjectConfig) -> RelayProject {
 struct HostImpl {
     mirror: Arc<Mutex<HostMirror>>,
     ai: AiBridge,
+    agent_manager: Option<Arc<AgentSessionManager>>,
     tx: UnboundedSender<RelaySignal>,
 }
 
@@ -283,6 +299,163 @@ impl RelayHost for HostImpl {
     fn app_cursor_mode(&self, pty_id: u32) -> bool {
         app_cursor_mode_of(&self.mirror, pty_id)
     }
+
+    fn gui_drivers(&self) -> Vec<MobileGuiDriver> {
+        let Some(mgr) = self.agent_manager.as_ref() else {
+            return Vec::new();
+        };
+        relay_agent::to_mobile_gui_drivers(&mgr.available_drivers())
+    }
+
+    fn agent_revision(&self, pane_id: &str) -> Option<u64> {
+        let mgr = self.agent_manager.as_ref()?;
+        let sid = AgentSessionId::from_tracker_id(pane_id)?;
+        let rev = mgr.session_revision(&sid);
+        (rev > 0).then_some(rev)
+    }
+
+    fn agent_mirror(&self, pane_id: &str) -> Option<HostAgentMirror> {
+        let mgr = self.agent_manager.as_ref()?;
+        let sid = AgentSessionId::from_tracker_id(pane_id)?;
+        let snap = mgr.snapshot(&sid)?;
+        let revision = mgr.session_revision(&sid);
+        let has_older_in_db = snap.has_older_turns;
+        let messages = relay_agent::project_thread_to_mirror(&snap);
+        Some(HostAgentMirror {
+            revision,
+            messages,
+            has_older_in_db,
+        })
+    }
+
+    fn agent_load_older(&self, pane_id: &str) -> bool {
+        let Some(mgr) = self.agent_manager.as_ref() else {
+            return false;
+        };
+        let Some(sid) = AgentSessionId::from_tracker_id(pane_id) else {
+            return false;
+        };
+        mgr.load_older_turns(&sid, 200)
+            .map(|page| !page.turns.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn agent_send_command(
+        &self,
+        pane_id: &str,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+    ) -> Result<(), CommandFailReason> {
+        let mgr = self
+            .agent_manager
+            .as_ref()
+            .ok_or(CommandFailReason::NotSupported)?;
+        let sid =
+            AgentSessionId::from_tracker_id(pane_id).ok_or(CommandFailReason::PaneNotFound)?;
+        let submission = relay_agent::build_agent_submission(text, attachments);
+        if submission.is_blank() {
+            return Err(CommandFailReason::WriteFailed);
+        }
+        match mgr.send_submission(&sid, submission) {
+            crate::agent_session::SubmissionRoute::Dropped => Err(CommandFailReason::PaneNotFound),
+            _ => Ok(()),
+        }
+    }
+
+    fn agent_reply_approval(
+        &self,
+        pane_id: &str,
+        request_id: String,
+        action: ApprovalAction,
+        reason: Option<String>,
+        suggestion_payload: Option<String>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), CommandFailReason>>, CommandFailReason>
+    {
+        let mgr = self
+            .agent_manager
+            .as_ref()
+            .cloned()
+            .ok_or(CommandFailReason::NotSupported)?;
+        let sid =
+            AgentSessionId::from_tracker_id(pane_id).ok_or(CommandFailReason::PaneNotFound)?;
+        let snap = mgr.snapshot(&sid).ok_or(CommandFailReason::PaneNotFound)?;
+        let is_pending_approval = snap.pending_interactions.iter().any(|p| {
+            matches!(
+                p,
+                PendingInteraction::ToolApproval { request_id: rid, .. }
+                | PendingInteraction::PlanApproval { request_id: rid, .. }
+                if rid == &request_id
+            )
+        });
+        if !is_pending_approval {
+            return Err(CommandFailReason::InteractionNotPending);
+        }
+        let decision =
+            relay_agent::translate_approval_decision(action, reason, suggestion_payload)?;
+        let reply = InteractionReply::Approval {
+            request_id,
+            decision,
+        };
+        let ack_rx = mgr.reply_interaction_with_ack(&sid, reply);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mapped = match ack_rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) | Err(_) => Err(CommandFailReason::WriteFailed),
+            };
+            let _ = tx.send(mapped);
+        });
+        Ok(rx)
+    }
+
+    fn agent_answer_questions(
+        &self,
+        pane_id: &str,
+        request_id: String,
+        answers: Vec<QuestionAnswerItem>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), CommandFailReason>>, CommandFailReason>
+    {
+        let mgr = self
+            .agent_manager
+            .as_ref()
+            .cloned()
+            .ok_or(CommandFailReason::NotSupported)?;
+        let sid =
+            AgentSessionId::from_tracker_id(pane_id).ok_or(CommandFailReason::PaneNotFound)?;
+        let snap = mgr.snapshot(&sid).ok_or(CommandFailReason::PaneNotFound)?;
+        let reply = relay_agent::build_question_reply(&snap, &request_id, &answers)?;
+        let ack_rx = mgr.reply_interaction_with_ack(&sid, reply);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mapped = match ack_rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) | Err(_) => Err(CommandFailReason::WriteFailed),
+            };
+            let _ = tx.send(mapped);
+        });
+        Ok(rx)
+    }
+
+    fn agent_interrupt(&self, pane_id: &str) -> Result<(), CommandFailReason> {
+        let mgr = self
+            .agent_manager
+            .as_ref()
+            .ok_or(CommandFailReason::NotSupported)?;
+        let sid =
+            AgentSessionId::from_tracker_id(pane_id).ok_or(CommandFailReason::PaneNotFound)?;
+        if !mgr.session_exists(&sid) {
+            return Err(CommandFailReason::PaneNotFound);
+        }
+        mgr.interrupt(&sid);
+        Ok(())
+    }
+
+    fn agent_project_skills(&self, pane_id: &str) -> Option<(String, Vec<MobileSkillItem>)> {
+        let mgr = self.agent_manager.as_ref()?;
+        let sid = AgentSessionId::from_tracker_id(pane_id)?;
+        let snap = mgr.snapshot(&sid)?;
+        relay_agent::agent_skills_payload(&snap)
+    }
 }
 
 struct EventsImpl {
@@ -301,6 +474,11 @@ impl RelayEvents for EventsImpl {
     }
     fn start_session(&self, payload: StartSessionPayload) {
         let _ = self.tx.unbounded_send(RelaySignal::StartSession(payload));
+    }
+    fn start_gui_session(&self, payload: StartGuiSessionPayload) {
+        let _ = self
+            .tx
+            .unbounded_send(RelaySignal::StartGuiSession(payload));
     }
     fn resume_session(&self, payload: ResumeSessionPayload) {
         let _ = self.tx.unbounded_send(RelaySignal::ResumeSession(payload));
@@ -346,13 +524,23 @@ pub struct RelayEngine {
 }
 
 impl RelayEngine {
-    /// 构建引擎与跨线程信号接收端。
+    /// 构建引擎与跨线程信号接收端（不含 GUI 会话管理器，供纯终端单测用）。
     pub fn new(ai: AiBridge, upload_dir: PathBuf) -> (Self, UnboundedReceiver<RelaySignal>) {
+        Self::with_agent_manager(ai, None, upload_dir)
+    }
+
+    /// 构建引擎并注入 [`AgentSessionManager`]，使 PC 原生 GUI 会话支持手机端实时对话与审批闭环。
+    pub fn with_agent_manager(
+        ai: AiBridge,
+        agent_manager: Option<Arc<AgentSessionManager>>,
+        upload_dir: PathBuf,
+    ) -> (Self, UnboundedReceiver<RelaySignal>) {
         let (tx, rx) = mpsc::unbounded::<RelaySignal>();
         let mirror = Arc::new(Mutex::new(HostMirror::default()));
         let host: Arc<dyn RelayHost> = Arc::new(HostImpl {
             mirror: mirror.clone(),
             ai,
+            agent_manager,
             tx: tx.clone(),
         });
         let events: Arc<dyn RelayEvents> = Arc::new(EventsImpl { tx });
@@ -401,9 +589,14 @@ impl RelayEngine {
         self.manager.apply(url, key, identity);
     }
 
-    /// 通知中转重发启动器名单。
+    /// 通知中转重发启动器与可用 GUI 驱动名单。
     pub fn launchers_changed(&self) {
         self.manager.launchers_changed();
+    }
+
+    /// 唤醒正在订阅指定 GUI 会话的实时推送任务。
+    pub fn kick_agent_mirror(&self, pane_id: &str) {
+        self.manager.kick_agent_mirror(pane_id);
     }
 }
 
@@ -432,6 +625,10 @@ pub struct PaneFacet {
     pub attention: bool,
     /// 累计完成次数,原生移动端据此发「任务完成」通知
     pub done_seq: u64,
+    /// 会话宿主种类: `Some("agent")` = PC 原生 GUI 会话;`None` = 终端会话
+    pub session_kind: Option<String>,
+    /// GUI 会话底层驱动键名(`"claude"` | `"codex"` | `"agy"`)
+    pub driver: Option<String>,
 }
 
 /// 组装好的一条 pane。**自带 `PartialEq`**:内容去重直接比结构。
@@ -445,6 +642,8 @@ pub struct SnapPane {
     pub needs_attention: bool,
     /// 同上:完成计数变化也得打破去重
     pub done_seq: u64,
+    pub session_kind: Option<String>,
+    pub driver: Option<String>,
 }
 
 /// 组装好的一条项目。
@@ -477,6 +676,8 @@ impl From<SnapProject> for SyncProject {
                     pty_id: x.pty_id,
                     needs_attention: x.needs_attention,
                     done_seq: x.done_seq,
+                    session_kind: x.session_kind,
+                    driver: x.driver,
                 })
                 .collect(),
         }
@@ -561,19 +762,30 @@ pub fn build_snapshot(
     for project in projects {
         let mut snap_panes = Vec::new();
         for pane in panes.get(&project.id).map(Vec::as_slice).unwrap_or(&[]) {
-            let is_ai = matches!(pane.status, PaneStatus::AiWorking | PaneStatus::AiIdle);
+            let is_agent_gui = pane.session_kind.as_deref() == Some("agent");
+            let is_ai =
+                is_agent_gui || matches!(pane.status, PaneStatus::AiWorking | PaneStatus::AiIdle);
             let is_ai_error = pane.status == PaneStatus::Error && ai_pane_ids.contains(&pane.id);
             if !is_ai && !is_ai_error {
                 continue;
             }
             next_ai.insert(pane.id.clone());
+            // PC 原生 GUI 会话冷态(Detached → PaneStatus::Idle)在线上统一映射为 "ai-idle",
+            // 供手机端直接展示待机态并随时发消息唤醒
+            let wire_status = if is_agent_gui && pane.status == PaneStatus::Idle {
+                PaneStatus::AiIdle.as_str()
+            } else {
+                pane.status.as_str()
+            };
             snap_panes.push(SnapPane {
                 pane_id: pane.id.clone(),
                 title: pane.title.clone(),
-                status: pane.status.as_str().to_string(),
+                status: wire_status.to_string(),
                 pty_id: pane.pty_id,
                 needs_attention: pane.attention,
                 done_seq: pane.done_seq,
+                session_kind: pane.session_kind.clone(),
+                driver: pane.driver.clone(),
             });
         }
         out.push(SnapProject {
@@ -772,6 +984,8 @@ mod tests {
             pty_id: pty,
             attention: false,
             done_seq: 0,
+            session_kind: None,
+            driver: None,
         }
     }
 
@@ -816,7 +1030,7 @@ mod tests {
         let payload = UploadReceivedPayload {
             upload_id: "u1".into(),
             pane_id: "pane-1".into(),
-            pty_id: 7,
+            pty_id: Some(7),
             local_path: std::path::PathBuf::from(r"C:\Temp\a.png"),
         };
         assert_eq!(
@@ -1328,5 +1542,70 @@ mod tests {
 
         let manager = build_relay_manager(Arc::new(mt_relay::NoopRelayHost), Arc::new(NoopEvents));
         assert_eq!(manager.current_status().status, "disconnected");
+    }
+
+    #[test]
+    fn gui_会话冷态与工作态都进快照且标明类型() {
+        let projects = vec![ProjectFacet {
+            id: "a".into(),
+            name: "A".into(),
+            path: "D:/A".into(),
+            ssh_connection_id: None,
+            group_path: vec![],
+        }];
+        let mut agent_idle = pane("agent-1", PaneStatus::Idle, None);
+        agent_idle.session_kind = Some("agent".into());
+        agent_idle.driver = Some("claude".into());
+
+        let mut agent_working = pane("agent-2", PaneStatus::AiWorking, None);
+        agent_working.session_kind = Some("agent".into());
+        agent_working.driver = Some("codex".into());
+        agent_working.attention = true;
+
+        let mut panes = HashMap::new();
+        panes.insert(
+            "a".to_string(),
+            vec![
+                pane("shell-1", PaneStatus::Idle, Some(1)),
+                agent_idle,
+                agent_working,
+            ],
+        );
+        let mut ai_ids = HashSet::new();
+        let snap = build_snapshot(&projects, &panes, &mut ai_ids);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].panes.len(), 2, "普通空闲 shell 不进快照，两个 GUI 会话都进");
+        assert_eq!(snap[0].panes[0].pane_id, "agent-1");
+        assert_eq!(snap[0].panes[0].status, "ai-idle");
+        assert_eq!(snap[0].panes[0].session_kind.as_deref(), Some("agent"));
+        assert_eq!(snap[0].panes[0].driver.as_deref(), Some("claude"));
+        assert_eq!(snap[0].panes[1].pane_id, "agent-2");
+        assert_eq!(snap[0].panes[1].status, "ai-working");
+        assert!(snap[0].panes[1].needs_attention);
+        assert_eq!(snap[0].panes[1].driver.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn 活跃会话身份映射包含_gui_会话() {
+        let mut agent_pane = PaneState::new_agent(
+            mt_app_core::agent_session::AgentSessionId("agent-tab-1".into()),
+            Some("claude"),
+            "GUI Claude",
+            None,
+        );
+        agent_pane.status = PaneStatus::Idle;
+        agent_pane.ai_session = Some(AiSessionRef {
+            agent: Some("claude".into()),
+            session_id: "sid-agent-1".into(),
+            cwd: None,
+        });
+        let mut live = HashMap::new();
+        let mut by_pty = HashMap::new();
+        collect_active_sessions(std::iter::once(&agent_pane), &mut live, &mut by_pty);
+        assert_eq!(
+            live.get("sid-agent-1").map(String::as_str),
+            Some("agent:agent-tab-1")
+        );
+        assert!(by_pty.is_empty(), "GUI 会话没有 PTY");
     }
 }

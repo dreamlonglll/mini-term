@@ -10,28 +10,29 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use mt_relay_protocol::{
-    AssistFailReason, HistoryFailReason, MirrorMessage, MobileLauncher, MobilePane, MobileProject,
-    MobileRejectReason, MobileToRelay, QuestionAnswerItem, RelayToMobile, StartSessionFailReason,
-    PROTOCOL_VERSION,
+    AssistFailReason, HistoryFailReason, MirrorMessage, MobileGuiDriver, MobileLauncher,
+    MobilePane, MobileProject, MobileRejectReason, MobileToRelay, QuestionAnswerItem,
+    RelayToMobile, StartSessionFailReason, PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::api::types::{
-    UiAssistFailReason, UiAssistState, UiFilesAssistState, UiHistoryFailReason, UiHistoryListState,
-    UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode, UiPaneAlert,
-    UiPaneAlertKind, UiPhase, UiProjectFile, UiQuestionAnswerItem, UiRejectReason, UiSavedDesktop,
-    UiSkillItem, UiSkillsAssistState, UiStartError, UiStartMode, UiStartSessionState, UiState,
-    UiTerminalKey, UiTerminalScreen, UiUploadFileInput,
+    UiApprovalAction, UiAssistFailReason, UiAssistState, UiFilesAssistState, UiHistoryFailReason,
+    UiHistoryListState, UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode,
+    UiPaneAlert, UiPaneAlertKind, UiPhase, UiProjectFile, UiQuestionAnswerItem, UiRejectReason,
+    UiSavedDesktop, UiSkillItem, UiSkillsAssistState, UiStartError, UiStartMode,
+    UiStartSessionState, UiState, UiTerminalKey, UiTerminalScreen, UiUploadFileInput,
 };
 use crate::command_slot::{
     CommandReceiptStatus, CommandReceiptView, CommandSlot, CommandUnknownCause,
 };
 use crate::mirror_merge::{
     append_mirror_messages, merge_mirror_snapshot, prepend_older_mirror_messages,
+    upsert_mirror_messages,
 };
-use crate::mirror_rows::{build_mirror_rows, has_active_question};
+use crate::mirror_rows::{build_mirror_rows, has_active_approval, has_active_question};
 use crate::pairing::{desktop_storage_key, pane_open_link, parse_pairing_link, DEFAULT_DESKTOP_ID};
 use crate::pane_alerts::{DetectedAlert, PaneAlertKind, PaneAlertTracker};
 use crate::upload::{read_chunk_base64, UploadEffect, UploadManager, UPLOAD_ACK_TIMEOUT_SECS};
@@ -115,6 +116,8 @@ struct LegacyAnswerBatch {
 struct InternalMirror {
     pane_id: String,
     title: String,
+    session_kind: Option<String>,
+    driver: Option<String>,
     messages: Vec<MirrorMessage>,
     has_more: bool,
     loaded: bool,
@@ -125,6 +128,7 @@ struct InternalMirror {
     terminal_screen: Option<UiTerminalScreen>,
     terminal_loaded: bool,
     pending_terminal_key_ids: HashSet<String>,
+    pending_interrupt_ids: HashSet<String>,
     pending_legacy_batch: Option<LegacyAnswerBatch>,
 }
 
@@ -227,6 +231,16 @@ enum ActorCmd {
         answers: Vec<UiQuestionAnswerItem>,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    ReplyApproval {
+        request_id: String,
+        action: UiApprovalAction,
+        reason: Option<String>,
+        suggestion_payload: Option<String>,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    InterruptSession {
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     ClearCommandReceipt,
     SetMirrorViewMode {
         mode: UiMirrorViewMode,
@@ -244,6 +258,12 @@ enum ActorCmd {
         project_id: String,
         project_name: String,
         launcher_id: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    StartGuiSession {
+        project_id: String,
+        project_name: String,
+        driver: String,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     ResumeAiSession {
@@ -366,8 +386,10 @@ struct ActorState {
     supports_input_assist: bool,
     supports_attachments: bool,
     supports_question_batch: bool,
+    supports_agent_sessions: bool,
     projects: Vec<MobileProject>,
     launchers: Vec<MobileLauncher>,
+    gui_drivers: Vec<MobileGuiDriver>,
 
     mirror: Option<InternalMirror>,
     starting: Option<InternalStart>,
@@ -419,8 +441,10 @@ impl ActorState {
             supports_input_assist: false,
             supports_attachments: false,
             supports_question_batch: false,
+            supports_agent_sessions: false,
             projects: Vec::new(),
             launchers: Vec::new(),
+            gui_drivers: Vec::new(),
             mirror: None,
             starting: None,
             start_error: None,
@@ -549,8 +573,10 @@ impl ActorState {
         self.supports_input_assist = false;
         self.supports_attachments = false;
         self.supports_question_batch = false;
+        self.supports_agent_sessions = false;
         self.projects.clear();
         self.launchers.clear();
+        self.gui_drivers.clear();
         self.mirror = None;
         self.starting = None;
         self.start_error = None;
@@ -779,6 +805,7 @@ impl ActorState {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
                     mirror.pending_terminal_key_ids.clear();
+                    mirror.pending_interrupt_ids.clear();
                     mirror.pending_legacy_batch = None;
                 }
                 self.fail_pending_assist_offline();
@@ -798,6 +825,7 @@ impl ActorState {
         let mirror = self.mirror.as_ref().map(|m| {
             let built = build_mirror_rows(&m.messages);
             let active_q = has_active_question(&built);
+            let active_approval = has_active_approval(&built);
             let rows = built.iter().map(Into::into).collect();
             let answered_progress = m
                 .slot
@@ -808,6 +836,8 @@ impl ActorState {
             UiMirrorState {
                 pane_id: m.pane_id.clone(),
                 title: m.title.clone(),
+                session_kind: m.session_kind.clone(),
+                driver: m.driver.clone(),
                 rows,
                 // 核心快照恒带完整行；只有 FRB 出口（`api::subscribe_state`）会省略未变的行
                 rows_unchanged: false,
@@ -816,6 +846,7 @@ impl ActorState {
                 loading_older: m.loading_older,
                 closed: m.closed,
                 has_active_question: active_q,
+                has_active_approval: active_approval,
                 pending_command_id: m.slot.pending_command_id.clone(),
                 answered_progress,
                 receipt: m.slot.receipt.as_ref().map(Into::into),
@@ -885,8 +916,10 @@ impl ActorState {
             supports_input_assist: self.supports_input_assist,
             supports_attachments: self.supports_attachments,
             supports_question_batch: self.supports_question_batch,
+            supports_agent_sessions: self.supports_agent_sessions,
             projects: self.projects.iter().map(Into::into).collect(),
             launchers: self.launchers.iter().map(Into::into).collect(),
+            gui_drivers: self.gui_drivers.iter().map(Into::into).collect(),
             mirror,
             starting: self.starting.as_ref().map(|s| UiStartSessionState {
                 request_id: s.request_id.clone(),
@@ -1074,6 +1107,7 @@ impl ActorState {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.reset_for_new_link();
                     mirror.pending_terminal_key_ids.clear();
+                    mirror.pending_interrupt_ids.clear();
                     mirror.pending_legacy_batch = None;
                 }
 
@@ -1193,25 +1227,37 @@ impl ActorState {
             RelayToMobile::SessionsSnapshot {
                 projects,
                 launchers,
+                gui_drivers,
                 supports_history,
                 supports_terminal_view,
                 supports_input_assist,
                 supports_attachments,
                 supports_question_batch,
+                supports_agent_sessions,
             } => {
                 self.projects = projects;
                 self.launchers = launchers;
+                self.gui_drivers = gui_drivers;
                 self.supports_history = supports_history;
                 self.supports_terminal_view = supports_terminal_view;
                 self.supports_input_assist = supports_input_assist;
                 self.supports_attachments = supports_attachments;
                 self.supports_question_batch = supports_question_batch;
+                self.supports_agent_sessions = supports_agent_sessions;
                 self.observe_pane_alerts(true);
 
-                // 若重连到了不支持终端视图的旧桌面端，自动回退回对话视图，避免退出时误发退订。
-                if !self.supports_terminal_view {
+                // 同步当前打开镜像的会话形态；若是 PC GUI 会话或重连到了旧桌面，强制回退到对话视图。
+                if let Some(pane_id) = self.mirror.as_ref().map(|m| m.pane_id.clone()) {
+                    let matched = self.find_pane(&pane_id).cloned();
                     if let Some(mirror) = &mut self.mirror {
-                        if mirror.view_mode == UiMirrorViewMode::Terminal {
+                        if let Some(p) = matched {
+                            mirror.session_kind = p.session_kind;
+                            mirror.driver = p.driver;
+                        }
+                        if (!self.supports_terminal_view
+                            || mirror.session_kind.as_deref() == Some("agent"))
+                            && mirror.view_mode == UiMirrorViewMode::Terminal
+                        {
                             mirror.view_mode = UiMirrorViewMode::Chat;
                             mirror.terminal_screen = None;
                             mirror.terminal_loaded = false;
@@ -1227,6 +1273,7 @@ impl ActorState {
                         });
                         if mirror.view_mode == UiMirrorViewMode::Terminal
                             && self.supports_terminal_view
+                            && mirror.session_kind.as_deref() != Some("agent")
                         {
                             self.send_ws(MobileToRelay::SubscribeTerminal {
                                 pane_id: mirror.pane_id.clone(),
@@ -1311,6 +1358,16 @@ impl ActorState {
                 }
             }
 
+            RelayToMobile::MirrorUpsert { pane_id, messages } => {
+                if let Some(mirror) = &mut self.mirror {
+                    if mirror.pane_id == pane_id
+                        && upsert_mirror_messages(&mut mirror.messages, messages)
+                    {
+                        self.emit();
+                    }
+                }
+            }
+
             RelayToMobile::MirrorHistory {
                 pane_id,
                 messages,
@@ -1348,7 +1405,9 @@ impl ActorState {
                 let mut next_legacy: Option<(String, u64, String, u32, u32)> = None;
                 if let Some(mirror) = &mut self.mirror {
                     if mirror.pane_id == pane_id {
-                        if mirror.pending_terminal_key_ids.remove(&command_id) {
+                        if mirror.pending_terminal_key_ids.remove(&command_id)
+                            || mirror.pending_interrupt_ids.remove(&command_id)
+                        {
                             if !ok {
                                 mirror.slot.receipt = Some(CommandReceiptView {
                                     command_id,
@@ -1597,12 +1656,21 @@ impl ActorState {
     }
 
     fn on_projects_changed(&mut self) {
-        // 同步镜像页标题
+        // 同步镜像页标题与会话形态
         if let Some(pane_id) = self.mirror.as_ref().map(|m| m.pane_id.clone()) {
-            if let Some(new_title) = self.find_pane(&pane_id).map(|p| p.title.clone()) {
+            if let Some(pane) = self.find_pane(&pane_id).cloned() {
                 if let Some(mirror) = &mut self.mirror {
-                    if mirror.title != new_title {
-                        mirror.title = new_title;
+                    if mirror.title != pane.title {
+                        mirror.title = pane.title;
+                    }
+                    mirror.session_kind = pane.session_kind;
+                    mirror.driver = pane.driver;
+                    if mirror.session_kind.as_deref() == Some("agent")
+                        && mirror.view_mode == UiMirrorViewMode::Terminal
+                    {
+                        mirror.view_mode = UiMirrorViewMode::Chat;
+                        mirror.terminal_screen = None;
+                        mirror.terminal_loaded = false;
                     }
                 }
             }
@@ -1645,9 +1713,12 @@ impl ActorState {
             });
         }
         self.reset_assist_state();
+        let pane_meta = self.find_pane(&pane_id).cloned();
         self.mirror = Some(InternalMirror {
             pane_id: pane_id.clone(),
             title,
+            session_kind: pane_meta.as_ref().and_then(|p| p.session_kind.clone()),
+            driver: pane_meta.as_ref().and_then(|p| p.driver.clone()),
             messages: Vec::new(),
             has_more: false,
             loaded: false,
@@ -1658,6 +1729,7 @@ impl ActorState {
             terminal_screen: None,
             terminal_loaded: false,
             pending_terminal_key_ids: HashSet::new(),
+            pending_interrupt_ids: HashSet::new(),
             pending_legacy_batch: None,
         });
         if self.phase == UiPhase::Connected {
@@ -2144,6 +2216,76 @@ impl ActorState {
                 }
             }
 
+            ActorCmd::ReplyApproval {
+                request_id,
+                action,
+                reason,
+                suggestion_payload,
+                reply,
+            } => {
+                if !self.mirror_ready()
+                    || request_id.trim().is_empty()
+                    || self
+                        .mirror
+                        .as_ref()
+                        .is_none_or(|m| m.slot.pending_command_id.is_some())
+                {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let command_id = Uuid::new_v4().to_string();
+                let pane_id = {
+                    let mirror = self.mirror.as_mut().unwrap();
+                    mirror.slot.begin(command_id.clone(), None);
+                    mirror.pane_id.clone()
+                };
+                let cleaned_reason = reason.and_then(|r| {
+                    let t = r.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                });
+                let ok = self.send_ws(MobileToRelay::ReplyApproval {
+                    pane_id,
+                    command_id: command_id.clone(),
+                    request_id,
+                    action: action.into(),
+                    reason: cleaned_reason,
+                    suggestion_payload,
+                });
+                if ok {
+                    self.arm_command_timeout(command_id);
+                } else if let Some(mirror) = &mut self.mirror {
+                    mirror.slot.expire(CommandUnknownCause::Disconnected, None);
+                }
+                self.emit();
+                let _ = reply.send(ok);
+            }
+
+            ActorCmd::InterruptSession { reply } => {
+                if !self.mirror_ready()
+                    || self
+                        .mirror
+                        .as_ref()
+                        .is_none_or(|m| m.session_kind.as_deref() != Some("agent"))
+                {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let command_id = Uuid::new_v4().to_string();
+                let pane_id = {
+                    let mirror = self.mirror.as_mut().unwrap();
+                    if mirror.pending_interrupt_ids.len() > 64 {
+                        mirror.pending_interrupt_ids.clear();
+                    }
+                    mirror.pending_interrupt_ids.insert(command_id.clone());
+                    mirror.pane_id.clone()
+                };
+                let ok = self.send_ws(MobileToRelay::InterruptSession {
+                    pane_id,
+                    command_id,
+                });
+                let _ = reply.send(ok);
+            }
+
             ActorCmd::ClearCommandReceipt => {
                 if let Some(mirror) = &mut self.mirror {
                     if mirror.slot.receipt.take().is_some() {
@@ -2156,7 +2298,10 @@ impl ActorState {
                 let Some(mirror) = &mut self.mirror else {
                     return true;
                 };
-                if mode == UiMirrorViewMode::Terminal && !self.supports_terminal_view {
+                if mode == UiMirrorViewMode::Terminal
+                    && (!self.supports_terminal_view
+                        || mirror.session_kind.as_deref() == Some("agent"))
+                {
                     return true;
                 }
                 if mirror.view_mode == mode {
@@ -2177,7 +2322,12 @@ impl ActorState {
             }
 
             ActorCmd::SendTerminalKey { key, reply } => {
-                if !self.mirror_ready() {
+                if !self.mirror_ready()
+                    || self
+                        .mirror
+                        .as_ref()
+                        .is_some_and(|m| m.session_kind.as_deref() == Some("agent"))
+                {
                     let _ = reply.send(false);
                     return true;
                 }
@@ -2240,6 +2390,38 @@ impl ActorState {
                     request_id: request_id.clone(),
                     project_id,
                     launcher_id,
+                });
+                self.arm_start_timeout(request_id);
+                self.emit();
+                let _ = reply.send(true);
+            }
+
+            ActorCmd::StartGuiSession {
+                project_id,
+                project_name,
+                driver,
+                reply,
+            } => {
+                if self.starting.is_some()
+                    || self.phase != UiPhase::Connected
+                    || self.desktop_online == Some(false)
+                {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let request_id = Uuid::new_v4().to_string();
+                self.starting = Some(InternalStart {
+                    request_id: request_id.clone(),
+                    mode: UiStartMode::Start,
+                    project_name,
+                    pane_id: None,
+                    resume_session_id: None,
+                });
+                self.start_error = None;
+                self.send_ws(MobileToRelay::StartGuiSession {
+                    request_id: request_id.clone(),
+                    project_id,
+                    driver,
                 });
                 self.arm_start_timeout(request_id);
                 self.emit();
@@ -2589,6 +2771,7 @@ impl ActorState {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.slot.expire(CommandUnknownCause::Disconnected, None);
                     mirror.pending_terminal_key_ids.clear();
+                    mirror.pending_interrupt_ids.clear();
                     mirror.pending_legacy_batch = None;
                 }
                 self.fail_pending_assist_offline();
@@ -3039,6 +3222,42 @@ impl MobileClientCore {
         rx.await.unwrap_or(false)
     }
 
+    pub async fn reply_approval(
+        &self,
+        request_id: String,
+        action: UiApprovalAction,
+        reason: Option<String>,
+        suggestion_payload: Option<String>,
+    ) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::ReplyApproval {
+                request_id,
+                action,
+                reason,
+                suggestion_payload,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    pub async fn interrupt_session(&self) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::InterruptSession { reply: tx })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
     pub fn clear_command_receipt(&self) {
         let _ = self.cmd_tx.send(ActorCmd::ClearCommandReceipt);
     }
@@ -3088,6 +3307,28 @@ impl MobileClientCore {
                 project_id,
                 project_name,
                 launcher_id,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    pub async fn start_gui_session(
+        &self,
+        project_id: String,
+        project_name: String,
+        driver: String,
+    ) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::StartGuiSession {
+                project_id,
+                project_name,
+                driver,
                 reply: tx,
             })
             .is_err()
@@ -3296,16 +3537,20 @@ mod tests {
                     status: "ai-idle".into(),
                     needs_attention: false,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 }],
                 can_start_session: true,
                 group_path: Vec::new(),
             }],
             launchers: Vec::new(),
+            gui_drivers: Vec::new(),
             supports_history: true,
             supports_terminal_view: true,
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            supports_agent_sessions: true,
         }
     }
 
@@ -3319,6 +3564,8 @@ mod tests {
                 status: "ai-idle".into(),
                 needs_attention: attention,
                 done_seq,
+                session_kind: None,
+                driver: None,
             }],
             can_start_session: true,
             group_path: Vec::new(),
@@ -3389,11 +3636,13 @@ mod tests {
             RelayToMobile::SessionsSnapshot {
                 projects: vec![alert_project("pane-9", true, 7)],
                 launchers: Vec::new(),
+                gui_drivers: Vec::new(),
                 supports_history: true,
                 supports_terminal_view: true,
                 supports_input_assist: true,
                 supports_attachments: true,
                 supports_question_batch: true,
+                supports_agent_sessions: true,
             },
         );
         assert_eq!(state.snapshot().alerts.last().map(|a| a.seq), Some(2));
@@ -3930,5 +4179,141 @@ mod tests {
                 .get(&3),
             Some(&2)
         );
+    }
+
+    #[tokio::test]
+    async fn agent_session_blocks_terminal_supports_upsert_approval_interrupt_and_start() {
+        let (mut state, mut out) = connected_actor("desk-a", &[]);
+        let id = conn_id(&state);
+        state.handle_ws_message(
+            id,
+            RelayToMobile::SessionsSnapshot {
+                projects: vec![MobileProject {
+                    project_id: "proj".into(),
+                    name: "mini-term".into(),
+                    panes: vec![MobilePane {
+                        pane_id: "agent:s1".into(),
+                        title: "GUI Claude".into(),
+                        status: "ai-working".into(),
+                        needs_attention: true,
+                        done_seq: 0,
+                        session_kind: Some("agent".into()),
+                        driver: Some("claude".into()),
+                    }],
+                    can_start_session: true,
+                    group_path: Vec::new(),
+                }],
+                launchers: Vec::new(),
+                gui_drivers: vec![MobileGuiDriver {
+                    id: "claude".into(),
+                    name: "Claude Code".into(),
+                }],
+                supports_history: true,
+                supports_terminal_view: true,
+                supports_input_assist: true,
+                supports_attachments: true,
+                supports_question_batch: true,
+                supports_agent_sessions: true,
+            },
+        );
+        assert_eq!(state.snapshot().gui_drivers.len(), 1);
+        assert!(state.snapshot().supports_agent_sessions);
+
+        // 打开 GUI 会话镜像：不允许切到终端视图，不允许发终端按键
+        state.handle_cmd(ActorCmd::OpenMirror {
+            pane_id: "agent:s1".into(),
+            title: "GUI Claude".into(),
+        });
+        let _ = drain(&mut out);
+        state.handle_cmd(ActorCmd::SetMirrorViewMode {
+            mode: UiMirrorViewMode::Terminal,
+        });
+        assert_eq!(
+            state.snapshot().mirror.unwrap().view_mode,
+            UiMirrorViewMode::Chat
+        );
+        assert!(drain(&mut out).is_empty(), "GUI 会话不发 SubscribeTerminal");
+
+        let (key_tx, key_rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::SendTerminalKey {
+            key: UiTerminalKey::Enter,
+            reply: key_tx,
+        });
+        assert!(!key_rx.await.unwrap());
+
+        // MirrorUpsert 原地更新流式内容
+        state.handle_ws_message(
+            id,
+            RelayToMobile::MirrorSnapshot {
+                pane_id: "agent:s1".into(),
+                messages: vec![MirrorMessage {
+                    seq: 10_000,
+                    source: "assistant".into(),
+                    content: "hel".into(),
+                    ..Default::default()
+                }],
+                has_more: false,
+            },
+        );
+        state.handle_ws_message(
+            id,
+            RelayToMobile::MirrorUpsert {
+                pane_id: "agent:s1".into(),
+                messages: vec![MirrorMessage {
+                    seq: 10_000,
+                    source: "assistant".into(),
+                    content: "hello".into(),
+                    ..Default::default()
+                }],
+            },
+        );
+        assert_eq!(
+            state.snapshot().mirror.unwrap().rows[0]
+                .message
+                .as_ref()
+                .unwrap()
+                .content,
+            "hello"
+        );
+
+        // ReplyApproval / InterruptSession / StartGuiSession
+        let (app_tx, app_rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::ReplyApproval {
+            request_id: "req-1".into(),
+            action: UiApprovalAction::AllowOnce,
+            reason: None,
+            suggestion_payload: None,
+            reply: app_tx,
+        });
+        assert!(app_rx.await.unwrap());
+        let sent = drain(&mut out);
+        assert!(matches!(
+            sent[0],
+            MobileToRelay::ReplyApproval {
+                ref request_id,
+                ..
+            } if request_id == "req-1"
+        ));
+
+        let (int_tx, int_rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::InterruptSession { reply: int_tx });
+        assert!(int_rx.await.unwrap());
+        assert!(matches!(
+            drain(&mut out)[0],
+            MobileToRelay::InterruptSession { .. }
+        ));
+
+        let (gui_tx, gui_rx) = tokio::sync::oneshot::channel();
+        state.handle_cmd(ActorCmd::StartGuiSession {
+            project_id: "proj".into(),
+            project_name: "mini-term".into(),
+            driver: "claude".into(),
+            reply: gui_tx,
+        });
+        assert!(gui_rx.await.unwrap());
+        assert!(matches!(
+            drain(&mut out)[0],
+            MobileToRelay::StartGuiSession { ref driver, .. } if driver == "claude"
+        ));
     }
 }

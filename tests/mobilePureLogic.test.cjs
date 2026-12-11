@@ -1072,3 +1072,99 @@ test('对话引导判定:resolveMirrorActivity 在待确认且无可用问答时
   assert.equal(resolveMirrorActivity({ ...base, paneStatus: 'ai-working' }), 'working');
   assert.equal(resolveMirrorActivity(base), null);
 });
+
+test('GUI 会话:upsertMirrorMessages 原地更新/升序插入并保持未变项引用', { skip }, async () => {
+  const { upsertMirrorMessages } = await load('relay/mirrorMerge.ts');
+  const m1 = msg(10000, { content: 'hi' });
+  const m2 = msg(10001, { content: 'hel', toolStatus: 'running' });
+  const list = [m1, m2];
+
+  // 完全相同不产生新数组
+  assert.equal(upsertMirrorMessages(list, [{ ...m2 }]), list);
+
+  // 原地流式更新 m2 且尾部追加 m3：m1 保持原引用
+  const m2Next = msg(10001, { content: 'hello', toolStatus: 'completed' });
+  const m3 = msg(10002, { content: 'done' });
+  const updated = upsertMirrorMessages(list, [m2Next, m3]);
+  assert.equal(updated.length, 3);
+  assert.equal(updated[0], m1, '未变条目保留原引用');
+  assert.equal(updated[1].content, 'hello');
+  assert.equal(updated[1].toolStatus, 'completed');
+  assert.equal(updated[2].seq, 10002);
+});
+
+test('GUI 会话:审批卡片、纯填空题与绝不进入 terminalGuide', { skip }, async () => {
+  const { buildMirrorRows, hasActiveApproval, hasAnswerableQuestion, resolveMirrorActivity } =
+    await load('mirrorRows.ts');
+
+  const approvalMsg = msg(20001, {
+    kind: 'approval',
+    approval: {
+      requestId: 'req-1',
+      approvalKind: 'tool',
+      toolName: 'Bash',
+      title: 'Run tests',
+      detail: 'cargo test',
+      suggestions: [],
+      availableDecisions: ['allowOnce', 'deny'],
+    },
+  });
+  const rows = buildMirrorRows(
+    [
+      msg(10000, { kind: 'thinking', content: 'step 1' }),
+      msg(10001, { kind: 'plan', content: '- [ ] do it' }),
+      approvalMsg,
+    ],
+    [],
+  );
+  assert.equal(rows.map((r) => r.kind).join(','), 'thinking,plan,approval');
+  assert.equal(hasActiveApproval(rows), true);
+
+  const freeTextQ = buildMirrorRows(
+    [
+      questionMsg(30001, {
+        questions: [
+          {
+            header: 'Token',
+            question: 'Paste token',
+            multiSelect: false,
+            allowOther: true,
+            options: [],
+          },
+        ],
+      }),
+    ],
+    [],
+  );
+  assert.equal(hasAnswerableQuestion(freeTextQ, true), true);
+  assert.equal(hasAnswerableQuestion(freeTextQ, false), false);
+
+  // GUI 会话即使 needsAttention 为 true 且没有卡片，也绝不返回 terminalGuide
+  assert.equal(
+    resolveMirrorActivity({
+      loaded: true,
+      closed: false,
+      desktopOffline: false,
+      paneStatus: 'ai-idle',
+      needsAttention: true,
+      hasAnswerableQuestion: false,
+      hasActiveApproval: false,
+      isAgentSession: true,
+    }),
+    null,
+  );
+  // 有挂起审批卡时优先返回 approval
+  assert.equal(
+    resolveMirrorActivity({
+      loaded: true,
+      closed: false,
+      desktopOffline: false,
+      paneStatus: 'ai-working',
+      needsAttention: true,
+      hasAnswerableQuestion: false,
+      hasActiveApproval: true,
+      isAgentSession: true,
+    }),
+    'approval',
+  );
+});

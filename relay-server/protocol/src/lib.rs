@@ -39,6 +39,13 @@ pub struct MobilePane {
     /// 加字段向后兼容:旧桌面端不发 / 旧中转转发时丢掉 → 恒为 0,移动端只是收不到完成通知。
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub done_seq: u64,
+    /// 会话宿主种类: `"agent"` = 桌面原生 GUI 会话(无终端可切换);缺省 / `"terminal"` = 终端会话。
+    /// 加字段向后兼容:旧桌面端 / 旧中转不发 → 缺省按终端会话处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<String>,
+    /// GUI 会话底层驱动标识(`"claude"` | `"codex"` | `"agy"`),终端会话缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -77,6 +84,27 @@ pub struct MobileLauncher {
     pub name: String,
 }
 
+/// 移动端可见的桌面可用 GUI 会话驱动(本机已探测到的 CLI,如 Claude Code / Codex / Antigravity)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileGuiDriver {
+    /// 规范驱动键: `"claude"` | `"codex"` | `"agy"`
+    pub id: String,
+    /// 展示名: `"Claude Code"` | `"Codex"` | `"Antigravity"`
+    pub name: String,
+}
+
+/// 移动端对 GUI 会话挂起审批卡片的决策动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalAction {
+    AllowOnce,
+    AllowForSession,
+    AllowWithSuggestion,
+    Deny,
+    CancelTurn,
+}
+
 /// 移动端指令发送失败的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +121,10 @@ pub enum CommandFailReason {
     /// 指令引用的附件不可用:上传标识未知 / 尚未就绪 / 属于别的 pane / 已取消。
     /// 桌面端在写 PTY 之前整体校验,任一附件不可用则整条指令不写。
     AttachmentNotReady,
+    /// 审批或提问交互已不在挂起状态(已在桌面端处理 / 会话已重连 / 回合已结束)。
+    InteractionNotPending,
+    /// 当前会话类型不支持此操作(例如对 PC GUI 会话发送终端应急按键)。
+    NotSupported,
 }
 
 /// 移动端发起新 AI 会话或恢复历史会话失败的原因。
@@ -323,6 +355,53 @@ pub struct MirrorMessage {
     /// kind = "tool" 时的一行目标摘要(文件路径 / 命令首行 / 搜索词…),可缺省
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_target: Option<String>,
+    /// kind = "tool" 时的工具实时状态("running" | "waitingApproval" | "completed" | "failed" | "denied" | "interrupted")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_status: Option<String>,
+    /// kind = "approval" 时的结构化审批卡片载荷(工具权限审批或计划审批)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<MirrorApproval>,
+    /// kind = "approvalResolved" 时的审批结果("allowed" | "allowedForSession" | "denied" | "cancelled" | "approved" | "keepPlanning")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_outcome: Option<String>,
+}
+
+/// 审批请求附带的协议进阶放行建议(如 Claude setMode / Codex execpolicy)。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorApprovalSuggestion {
+    pub label: String,
+    /// 桌面端原样消费的序列化载荷
+    pub payload_json: String,
+}
+
+/// GUI 会话挂起中的工具权限审批或计划审批卡片。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorApproval {
+    /// 挂起交互的稳定唯一标识,回复审批时带回对账
+    pub request_id: String,
+    /// 审批种类: `"tool"`(工具权限审批)| `"plan"`(计划审批)
+    pub approval_kind: String,
+    /// 工具名(计划审批时为 `"Plan"`)
+    pub tool_name: String,
+    /// 审批标题 / 摘要
+    pub title: String,
+    /// 命令正文 / 文件差异预览 / 计划 Markdown 正文
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// 涉及的文件或目录路径
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 驱动给出的拦截或审批原因
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 协议建议的进阶放行策略列表
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<MirrorApprovalSuggestion>,
+    /// 协议声明的可选决策白名单(空 = 默认全套按钮可用)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_decisions: Vec<String>,
 }
 
 /// agent 提问的一道题。
@@ -338,6 +417,12 @@ pub struct MirrorQuestionItem {
     /// 否则回退到终端视图作答
     #[serde(default)]
     pub multi_select: bool,
+    /// GUI 会话提问是否允许填写选项之外的自定义回答(无选项的纯填空题恒为 true)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_other: bool,
+    /// 自定义手填框占位文案(缺省由前端使用本地化默认文案)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 
 /// agent 提问的一个选项。
@@ -410,6 +495,12 @@ pub enum DesktopToRelay {
         /// 桌面端是否支持「提问卡片整组批量作答(含多选与自定义文本)」(旧桌面端 / 旧中转缺省 false)。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_question_batch: bool,
+        /// 本机探测到的可用 GUI 会话驱动名单(供手机端 `+` 直接发起 PC GUI 会话)。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gui_drivers: Vec<MobileGuiDriver>,
+        /// 桌面端是否支持「PC 原生 GUI 会话」(实时流式更新、审批卡片回复、停止回合与发起 GUI 会话)。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_agent_sessions: bool,
     },
     /// 活跃 AI 会话结构增量:整项目 upsert + 项目移除。
     SessionsDelta {
@@ -425,6 +516,11 @@ pub enum DesktopToRelay {
     },
     /// 对话镜像增量:新出现的消息(桌面输入/AI 回复实时回流)。
     MirrorAppend {
+        pane_id: String,
+        messages: Vec<MirrorMessage>,
+    },
+    /// 对话镜像原地更新/追加:按 seq 覆盖已有条目或追加新条目(用于 GUI 会话流式输出与工具状态实时刷新)。
+    MirrorUpsert {
         pane_id: String,
         messages: Vec<MirrorMessage>,
     },
@@ -683,6 +779,28 @@ pub enum RelayToDesktop {
     /// 取消上传(转发自移动端):无回执。未随指令发出过的附件连文件一并删掉;
     /// 已发出过的只摘掉登记,文件留给 agent 继续读(由临时目录的 24h 清理收尾)。
     UploadCancel { upload_id: String },
+    /// 移动端响应 GUI 会话的工具权限审批或计划审批(转发自移动端),回执复用 CommandReceipt。
+    ReplyApproval {
+        pane_id: String,
+        command_id: String,
+        request_id: String,
+        action: ApprovalAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestion_payload: Option<String>,
+    },
+    /// 移动端打断/停止正在执行的会话回合(转发自移动端),回执复用 CommandReceipt。
+    InterruptSession {
+        pane_id: String,
+        command_id: String,
+    },
+    /// 移动端在指定项目发起新的 PC 原生 GUI 会话(转发自移动端),回执复用 StartSessionReceipt。
+    StartGuiSession {
+        request_id: String,
+        project_id: String,
+        driver: String,
+    },
 }
 
 /// 移动端 → 中转
@@ -806,6 +924,28 @@ pub enum MobileToRelay {
     },
     /// 取消上传(删除附件卡片时发送),无回执。
     UploadCancel { upload_id: String },
+    /// 响应 GUI 会话的工具权限审批或计划审批(回执复用 CommandReceipt)。
+    ReplyApproval {
+        pane_id: String,
+        command_id: String,
+        request_id: String,
+        action: ApprovalAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestion_payload: Option<String>,
+    },
+    /// 停止/打断当前执行中的 AI 回合(回执复用 CommandReceipt)。
+    InterruptSession {
+        pane_id: String,
+        command_id: String,
+    },
+    /// 在指定项目新建一个 PC 原生 GUI AI 会话(回执复用 StartSessionReceipt)。
+    StartGuiSession {
+        request_id: String,
+        project_id: String,
+        driver: String,
+    },
 }
 
 /// 中转 → 移动端
@@ -855,6 +995,12 @@ pub enum RelayToMobile {
         /// 桌面端是否支持「提问卡片整组批量作答(含多选与自定义文本)」(旧桌面端 / 旧中转缺省 false)。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_question_batch: bool,
+        /// 本机探测到的可用 GUI 会话驱动名单(旧桌面端 / 旧中转缺省为空)。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gui_drivers: Vec<MobileGuiDriver>,
+        /// 桌面端是否支持「PC 原生 GUI 会话」(旧桌面端 / 旧中转缺省 false)。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_agent_sessions: bool,
     },
     /// 活跃 AI 会话结构增量(转发自桌面端)。
     SessionsDelta {
@@ -869,6 +1015,11 @@ pub enum RelayToMobile {
     },
     /// 对话镜像增量(转发自桌面端;仅已订阅 pane)。
     MirrorAppend {
+        pane_id: String,
+        messages: Vec<MirrorMessage>,
+    },
+    /// 对话镜像原地更新/追加(转发自桌面端;仅已订阅 pane)。
+    MirrorUpsert {
         pane_id: String,
         messages: Vec<MirrorMessage>,
     },
@@ -1219,6 +1370,8 @@ mod tests {
                 status: "ai-working".into(),
                 needs_attention: false,
                 done_seq: 0,
+                session_kind: None,
+                driver: None,
             }],
             can_start_session: true,
             group_path: vec!["工作".into(), "后端".into()],
@@ -1238,10 +1391,20 @@ mod tests {
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            gui_drivers: vec![MobileGuiDriver {
+                id: "claude".into(),
+                name: "Claude Code".into(),
+            }],
+            supports_agent_sessions: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""supportsAttachments":true"#), "{json}");
         assert!(json.contains(r#""supportsQuestionBatch":true"#), "{json}");
+        assert!(json.contains(r#""supportsAgentSessions":true"#), "{json}");
+        assert!(
+            json.contains(r#""guiDrivers":[{"id":"claude","name":"Claude Code"}]"#),
+            "{json}"
+        );
         assert!(
             json.contains(r#""projectId":"p1""#)
                 && json.contains(r#""paneId":"pane-1""#)
@@ -1277,6 +1440,8 @@ mod tests {
             supports_input_assist: false,
             supports_attachments: false,
             supports_question_batch: false,
+            gui_drivers: vec![],
+            supports_agent_sessions: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""panes":[]"#) && json.contains(r#""canStartSession":false"#), "{json}");
@@ -1287,6 +1452,8 @@ mod tests {
         assert!(!json.contains("supportsInputAssist"), "{json}");
         assert!(!json.contains("supportsAttachments"), "{json}");
         assert!(!json.contains("supportsQuestionBatch"), "{json}");
+        assert!(!json.contains("guiDrivers"), "{json}");
+        assert!(!json.contains("supportsAgentSessions"), "{json}");
         assert_eq!(serde_json::from_str::<RelayToMobile>(&json).unwrap(), msg);
 
         // 旧桌面端发来的不带新能力位的快照按 false 解析
@@ -1301,6 +1468,8 @@ mod tests {
                 supports_input_assist: false,
                 supports_attachments: false,
                 supports_question_batch: false,
+                gui_drivers: vec![],
+                supports_agent_sessions: false,
             }
         );
     }
@@ -1767,12 +1936,17 @@ mod tests {
                     description: "稳".into(),
                 }],
                 multi_select: false,
+                allow_other: false,
+                placeholder: None,
             }],
             question_id: Some("toolu_q1".into()),
             ref_seq: None,
             labels: Vec::new(),
             tool_name: None,
             tool_target: None,
+            tool_status: None,
+            approval: None,
+            approval_outcome: None,
         };
         let json = serde_json::to_string(&card).unwrap();
         assert!(
@@ -1879,6 +2053,8 @@ mod tests {
             status: "ai-working".into(),
             needs_attention: false,
             done_seq: 0,
+            session_kind: None,
+            driver: None,
         };
         let json = serde_json::to_string(&calm).unwrap();
         assert!(!json.contains("needsAttention"), "{json}");
@@ -1905,6 +2081,8 @@ mod tests {
             status: "ai-idle".into(),
             needs_attention: false,
             done_seq: 0,
+            session_kind: None,
+            driver: None,
         };
         let json = serde_json::to_string(&fresh).unwrap();
         assert!(!json.contains("doneSeq"), "{json}");
@@ -1920,6 +2098,88 @@ mod tests {
         let legacy = r#"{"paneId":"p1","title":"claude","status":"ai-idle","needsAttention":true}"#;
         let pane: MobilePane = serde_json::from_str(legacy).unwrap();
         assert_eq!(pane.done_seq, 0);
+        assert_eq!(pane.session_kind, None);
+        assert_eq!(pane.driver, None);
+    }
+
+    #[test]
+    fn agent_session_messages_and_approval_round_trip() {
+        let pane = MobilePane {
+            pane_id: "agent:abc".into(),
+            title: "Claude Code".into(),
+            status: "ai-idle".into(),
+            needs_attention: true,
+            done_seq: 1,
+            session_kind: Some("agent".into()),
+            driver: Some("claude".into()),
+        };
+        let pjson = serde_json::to_string(&pane).unwrap();
+        assert!(pjson.contains(r#""sessionKind":"agent""#), "{pjson}");
+        assert!(pjson.contains(r#""driver":"claude""#), "{pjson}");
+        assert_eq!(serde_json::from_str::<MobilePane>(&pjson).unwrap(), pane);
+
+        let upsert = DesktopToRelay::MirrorUpsert {
+            pane_id: "agent:abc".into(),
+            messages: vec![MirrorMessage {
+                seq: 7,
+                source: "assistant".into(),
+                content: "Approve Bash".into(),
+                timestamp: "2026-12-11T05:00:00Z".into(),
+                kind: Some("approval".into()),
+                approval: Some(MirrorApproval {
+                    request_id: "req-42".into(),
+                    approval_kind: "tool".into(),
+                    tool_name: "Bash".into(),
+                    title: "Run cargo test".into(),
+                    detail: "cargo test --workspace".into(),
+                    path: Some("/repo".into()),
+                    reason: Some("Shell command".into()),
+                    suggestions: vec![MirrorApprovalSuggestion {
+                        label: "Allow Bash".into(),
+                        payload_json: r#"{"type":"setMode"}"#.into(),
+                    }],
+                    available_decisions: vec!["allowOnce".into(), "deny".into()],
+                }),
+                ..Default::default()
+            }],
+        };
+        let ujson = serde_json::to_string(&upsert).unwrap();
+        assert!(ujson.contains(r#""type":"mirrorUpsert""#), "{ujson}");
+        assert!(ujson.contains(r#""approvalKind":"tool""#), "{ujson}");
+        assert_eq!(serde_json::from_str::<DesktopToRelay>(&ujson).unwrap(), upsert);
+
+        let reply = MobileToRelay::ReplyApproval {
+            pane_id: "agent:abc".into(),
+            command_id: "c1".into(),
+            request_id: "req-42".into(),
+            action: ApprovalAction::AllowWithSuggestion,
+            reason: None,
+            suggestion_payload: Some(r#"{"type":"setMode"}"#.into()),
+        };
+        let rjson = serde_json::to_string(&reply).unwrap();
+        assert!(rjson.contains(r#""type":"replyApproval""#), "{rjson}");
+        assert!(rjson.contains(r#""action":"allowWithSuggestion""#), "{rjson}");
+        assert!(!rjson.contains("reason"), "{rjson}");
+        assert_eq!(serde_json::from_str::<MobileToRelay>(&rjson).unwrap(), reply);
+
+        let interrupt = MobileToRelay::InterruptSession {
+            pane_id: "agent:abc".into(),
+            command_id: "c2".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&interrupt).unwrap(),
+            r#"{"type":"interruptSession","paneId":"agent:abc","commandId":"c2"}"#
+        );
+
+        let start_gui = MobileToRelay::StartGuiSession {
+            request_id: "r1".into(),
+            project_id: "p1".into(),
+            driver: "claude".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&start_gui).unwrap(),
+            r#"{"type":"startGuiSession","requestId":"r1","projectId":"p1","driver":"claude"}"#
+        );
     }
 
     #[test]

@@ -16,12 +16,39 @@
 //!
 //! [`MobileRelayManager`]: crate::MobileRelayManager
 
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 pub use mt_ai::hook_server::HookSessionId;
-pub use mt_relay_protocol::{TerminalLine, TerminalSpan};
+pub use mt_relay_protocol::{
+    ApprovalAction, CommandFailReason, MirrorApproval, MirrorApprovalSuggestion, MirrorMessage,
+    MirrorQuestionItem, MirrorQuestionOption, MobileGuiDriver, MobileSkillItem, QuestionAnswerItem,
+    TerminalLine, TerminalSpan,
+};
+
+/// 发送给 PC 原生 GUI 会话的已落盘附件（由上传登记表取出）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAttachment {
+    /// 落地后的本机文件路径（用于构建图片或文件引用附件）
+    pub local_path: PathBuf,
+    /// 清洗后的展示文件名
+    pub name: String,
+    /// 回退插入文本（加引号的路径）
+    pub insert_text: String,
+}
+
+/// PC 原生 GUI 会话的一帧镜像投影（由宿主从 `AgentSessionManager` 构造）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostAgentMirror {
+    /// 会话内容/结构单调版本号（未变化时推送任务直接跳过重投影）
+    pub revision: u64,
+    /// 按时间线严格升序排列的已载入镜像消息（含尾部挂起审批与提问卡片）
+    pub messages: Vec<MirrorMessage>,
+    /// 持久化库中是否还有更早回合尚未载入内存
+    pub has_older_in_db: bool,
+}
 
 /// 桌面端当前终端屏幕的只读切面（供移动端终端视图按需推送）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +64,8 @@ pub struct HostTerminalScreen {
 }
 
 use crate::relay::{
-    MobileRelayStatusPayload, RenamePanePayload, ResumeSessionPayload, StartSessionPayload,
-    UploadLanded, UploadLanding, UploadReceivedPayload,
+    MobileRelayStatusPayload, RenamePanePayload, ResumeSessionPayload, StartGuiSessionPayload,
+    StartSessionPayload, UploadLanded, UploadLanding, UploadReceivedPayload,
 };
 
 /// 一条具名的"怎么起一个 AI 会话"。
@@ -134,6 +161,72 @@ pub trait RelayHost: Send + Sync + 'static {
     fn write_terminal_key(&self, pty_id: u32, legacy: String) -> Result<(), String> {
         self.write_pty(pty_id, legacy)
     }
+
+    // ─── PC 原生 GUI 会话桥接（默认实现向后兼容纯终端宿主与测试） ───
+
+    /// 本机探测到的可用 GUI 会话驱动名单（供手机端 `+` 弹层直接发起 PC GUI 会话）。
+    fn gui_drivers(&self) -> Vec<MobileGuiDriver> {
+        Vec::new()
+    }
+
+    /// GUI 会话的当前单调 revision（零拷贝判重）。
+    fn agent_revision(&self, _pane_id: &str) -> Option<u64> {
+        None
+    }
+
+    /// 将 GUI 会话当前已载入的回合与挂起交互投影为镜像消息快照。
+    fn agent_mirror(&self, _pane_id: &str) -> Option<HostAgentMirror> {
+        None
+    }
+
+    /// 触发 GUI 会话从持久化库加载更早一页回合；返回是否实际载入了新回合。
+    fn agent_load_older(&self, _pane_id: &str) -> bool {
+        false
+    }
+
+    /// 向 GUI 会话提交用户指令与附件（同步非阻塞推进乐观回合或入队）。
+    fn agent_send_command(
+        &self,
+        _pane_id: &str,
+        _text: String,
+        _attachments: Vec<AgentAttachment>,
+    ) -> Result<(), CommandFailReason> {
+        Err(CommandFailReason::NotSupported)
+    }
+
+    /// 响应 GUI 会话的挂起审批卡片（工具权限审批或计划审批）。
+    fn agent_reply_approval(
+        &self,
+        _pane_id: &str,
+        _request_id: String,
+        _action: ApprovalAction,
+        _reason: Option<String>,
+        _suggestion_payload: Option<String>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), CommandFailReason>>, CommandFailReason>
+    {
+        Err(CommandFailReason::NotSupported)
+    }
+
+    /// 响应 GUI 会话的挂起提问卡片（整组表单提交）。
+    fn agent_answer_questions(
+        &self,
+        _pane_id: &str,
+        _request_id: String,
+        _answers: Vec<QuestionAnswerItem>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), CommandFailReason>>, CommandFailReason>
+    {
+        Err(CommandFailReason::NotSupported)
+    }
+
+    /// 打断/停止 GUI 会话正在执行的回合。
+    fn agent_interrupt(&self, _pane_id: &str) -> Result<(), CommandFailReason> {
+        Err(CommandFailReason::NotSupported)
+    }
+
+    /// 查询 GUI 会话内存缓存的可用技能与斜杠命令（None 时回落磁盘扫描）。
+    fn agent_project_skills(&self, _pane_id: &str) -> Option<(String, Vec<MobileSkillItem>)> {
+        None
+    }
 }
 
 /// 中转体系推给桌面端的状态与动作。
@@ -154,6 +247,10 @@ pub trait RelayEvents: Send + Sync + 'static {
     ///
     /// [`MobileRelayManager::start_session_result`]: crate::MobileRelayManager::start_session_result
     fn start_session(&self, payload: StartSessionPayload);
+
+    /// 移动端发起新 PC 原生 GUI 会话（校验已通过），桌面侧建 GUI 会话并挂载后调
+    /// [`MobileRelayManager::start_session_result`] 回执。
+    fn start_gui_session(&self, _payload: StartGuiSessionPayload) {}
 
     /// 移动端基于历史会话继续对话:校验与 cwd 反查已通过,桌面侧若已有活 pane
     /// 直接复用回执,否则建后台 pane、写回会话身份并写入续接命令,完成后调

@@ -360,6 +360,40 @@ class _HistoryPreviewScreenState extends State<HistoryPreviewScreen> {
                                             onSubmitAnswers: (_, _, _) async =>
                                                 false,
                                           ),
+                                        UiMirrorRowKind.approval =>
+                                          ApprovalCardWidget(
+                                            row: row,
+                                            strings: s,
+                                            canInteract: false,
+                                            sending: false,
+                                            readOnly: true,
+                                            onReply: (
+                                              _,
+                                              _, {
+                                              reason,
+                                              suggestionPayload,
+                                            }) async =>
+                                                false,
+                                          ),
+                                        UiMirrorRowKind.approvalResolved =>
+                                          ApprovalResolvedRowWidget(
+                                            message: row.message!,
+                                            strings: s,
+                                          ),
+                                        UiMirrorRowKind.thinking =>
+                                          ThinkingCardWidget(
+                                            message: row.message!,
+                                            strings: s,
+                                          ),
+                                        UiMirrorRowKind.plan => PlanCardWidget(
+                                            message: row.message!,
+                                            strings: s,
+                                          ),
+                                        UiMirrorRowKind.notice =>
+                                          NoticeRowWidget(
+                                            message: row.message!,
+                                            strings: s,
+                                          ),
                                       },
                                     );
                                   }

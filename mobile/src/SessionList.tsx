@@ -54,10 +54,16 @@ function PaneRow({ pane }: { pane: MobilePane }) {
     <>
       {/* 行是容器不是按钮:进镜像与改名是两个热区,按钮不能相互嵌套 */}
       <div className="pane-row">
-        <button className="pane-open" onClick={() => openMirror(pane.paneId, pane.title)}>
+        <button
+          className="pane-open"
+          onClick={() => openMirror(pane.paneId, pane.title, pane.sessionKind, pane.driver)}
+        >
           <span
             className={`status-dot ${attention ? 'dot-attention' : (STATUS_CLASS[pane.status] ?? 'dot-error')}`}
           />
+          {pane.sessionKind === 'agent' && (
+            <span className="pane-kind-badge">{t('sessions.guiBadge')}</span>
+          )}
           <span className="pane-title">{pane.title}</span>
           <span className={`pane-status${attention ? ' pane-status-attention' : ''}`}>
             {t(attention ? 'sessions.status.attention' : statusKey(pane.status))}
@@ -93,6 +99,7 @@ export function SessionList({ scrollRef }: { scrollRef: RefObject<HTMLElement | 
   const t = useT();
   const projects = useRelayStore((s) => s.projects);
   const launchers = useRelayStore((s) => s.launchers);
+  const guiDrivers = useRelayStore((s) => s.guiDrivers);
   const desktopOnline = useRelayStore((s) => s.desktopOnline);
   const supportsHistory = useRelayStore((s) => s.supportsHistory);
   const homeTab = useRelayStore((s) => s.homeTab);
@@ -202,7 +209,7 @@ export function SessionList({ scrollRef }: { scrollRef: RefObject<HTMLElement | 
     ? 'offline'
     : linkDown
       ? 'reconnecting'
-      : launchers.length === 0
+      : launchers.length === 0 && guiDrivers.length === 0
         ? 'noLaunchers'
         : starting
           ? 'starting'

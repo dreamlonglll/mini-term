@@ -413,6 +413,60 @@ impl AppStore {
         Some(pane_id)
     }
 
+    /// 移动端发起新 PC 原生 GUI 会话时挂后台 pane：默认「代我审批」并后台预热握手，
+    /// 不切项目、不激活、不抢桌面焦点（与 `append_pane_background` 同一口径）。
+    pub fn append_agent_pane_background(
+        &mut self,
+        project_id: &str,
+        driver: AgentDriverKind,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let project = self.project(project_id)?.clone();
+        let req = mt_service::agent_session::CreateSessionRequest {
+            project_id: project.id.clone(),
+            driver,
+            cwd: std::path::PathBuf::from(&project.path),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: mt_app_core::agent_session::PermissionMode::Auto,
+            warm_connect: true,
+            ephemeral: false,
+        };
+        let created = self.agent_manager.create_session(req);
+        self.sync_agent_summaries();
+        let pane = self.build_agent_pane(&created.id)?;
+        let pane_id = pane.id.clone();
+
+        let state = self.project_states.get_mut(project_id)?;
+        if state.panels.is_empty() {
+            let panel = ProjectPanel::new(SplitNode::leaf(pane));
+            state.active_panel_id = Some(panel.id.clone());
+            state.panels.push(panel);
+        } else {
+            let layout = state.active_layout_mut()?;
+            let leaf_id = layout.first_leaf_id();
+            let prev_active = leaf_id
+                .as_deref()
+                .and_then(|id| layout.node(id))
+                .and_then(|node| match node {
+                    SplitNode::Leaf { active_pane_id, .. } => Some(active_pane_id.clone()),
+                    SplitNode::Split { .. } => None,
+                });
+            if !layout.append_pane(None, pane) {
+                return None;
+            }
+            if let (Some(leaf_id), Some(prev)) = (leaf_id, prev_active)
+                && let Some(SplitNode::Leaf { active_pane_id, .. }) = layout.node_mut(&leaf_id)
+            {
+                *active_pane_id = prev;
+            }
+        }
+        self.after_layout_change(project_id, cx);
+        cx.changed(StoreEvent::AgentSessionsChanged);
+        Some(pane_id)
+    }
+
     fn build_agent_pane(&self, id: &AgentSessionId) -> Option<PaneState> {
         let snap = self.agent_manager.snapshot(id)?;
         let mut pane = PaneState::new_agent(
@@ -652,7 +706,7 @@ impl AppStore {
                         &project_name,
                         agent_label.as_deref(),
                         &tab_title,
-                        None,
+                        self.mobile_pwa_link(Some(&tracker_id)),
                     ),
                 });
                 alert_out = Some(PendingAlert {
@@ -665,6 +719,9 @@ impl AppStore {
             }
         }
 
+        if ev.structural_changed || ev.content_changed {
+            crate::mobile_relay::kick_agent_mirror(&ev.session_id.tracker_id(), cx);
+        }
         if pane_changed {
             cx.emit(StoreEvent::PaneStatusChanged);
         }

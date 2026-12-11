@@ -181,6 +181,8 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
                     status: "ai-idle".into(),
                     needs_attention: false,
                     done_seq: 0,
+                    session_kind: None,
+                    driver: None,
                 }],
                 can_start_session: true,
                 group_path: vec![],
@@ -191,6 +193,8 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            gui_drivers: vec![],
+            supports_agent_sessions: true,
         },
     )
     .await;
@@ -212,6 +216,8 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_input_assist: true,
             supports_attachments: false,
             supports_question_batch: false,
+            gui_drivers: vec![],
+            supports_agent_sessions: false,
         },
     )
     .await;
