@@ -1524,6 +1524,9 @@ pub struct AgentThreadState {
     /// agent 猜的下一句（R1#42，见 `prompt_suggestion`）：只活在内存里，不落库。
     #[serde(skip)]
     pub prompt_suggestion: Option<super::prompt_suggestion::PromptSuggestion>,
+    /// 当前订阅额度快照（5h / 7d 等，来自驱动响应或账户额度查询；只活在内存里，不落库）。
+    #[serde(skip)]
+    pub subscription_quota: Option<super::subscription_quota::SubscriptionQuota>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1578,6 +1581,7 @@ impl AgentThreadState {
             thread_goal: None,
             async_questions: Vec::new(),
             prompt_suggestion: None,
+            subscription_quota: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -1878,6 +1882,9 @@ pub enum DriverEvent {
     PromptSuggestion(super::prompt_suggestion::PromptSuggestion),
     /// 作废当前建议（关了「提示建议」设置）。
     PromptSuggestionCleared,
+    /// 驱动回报的订阅额度快照（Claude `rate_limit_event` / `get_usage`，
+    /// Codex `account/rateLimits/updated` / `account/rateLimits/read`，AGY `agy usage --json`）。
+    SubscriptionQuotaUpdated(super::subscription_quota::SubscriptionQuota),
     TurnCompleted {
         outcome: TurnOutcome,
         error: Option<AgentErrorInfo>,

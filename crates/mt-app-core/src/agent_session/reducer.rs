@@ -1257,6 +1257,24 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 effects.content_changed = true;
             }
         }
+        DriverEvent::SubscriptionQuotaUpdated(quota) => {
+            if !quota.is_empty() {
+                let changed = match &mut state.subscription_quota {
+                    Some(existing) => {
+                        let before = existing.clone();
+                        existing.merge_from(quota);
+                        *existing != before
+                    }
+                    None => {
+                        state.subscription_quota = Some(quota);
+                        true
+                    }
+                };
+                if changed {
+                    effects.content_changed = true;
+                }
+            }
+        }
         DriverEvent::StopHookFeedback { text } => {
             let reason = state
                 .thread_goal
@@ -4033,5 +4051,86 @@ mod tests {
         assert_eq!(st.thread_goal, None);
         let fx = reduce_event(&mut st, DriverEvent::ThreadGoalUpdated { goal: None });
         assert!(!fx.structural_changed, "没变化不重绘");
+    }
+
+    #[test]
+    fn subscription_quota_更新仅改内存并支持稀疏合并() {
+        use super::super::subscription_quota::{
+            QuotaGroup, QuotaWindow, QuotaWindowStatus, SubscriptionQuota,
+        };
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        // 空快照不触发刷新
+        let fx_empty = reduce_event(
+            &mut st,
+            DriverEvent::SubscriptionQuotaUpdated(SubscriptionQuota::default()),
+        );
+        assert!(!fx_empty.content_changed);
+        assert!(st.subscription_quota.is_none());
+
+        let first = SubscriptionQuota {
+            plan_label: Some("Claude Max".into()),
+            groups: vec![QuotaGroup {
+                id: "default".into(),
+                label: None,
+                model_hints: vec![],
+                windows: vec![
+                    QuotaWindow {
+                        id: "five_hour".into(),
+                        label: "5h".into(),
+                        used_percent: 42.0,
+                        resets_at_secs: Some(1_700_000_000),
+                        status: QuotaWindowStatus::Normal,
+                        duration_mins: Some(300),
+                    },
+                    QuotaWindow {
+                        id: "seven_day".into(),
+                        label: "7d".into(),
+                        used_percent: 18.0,
+                        resets_at_secs: Some(1_700_500_000),
+                        status: QuotaWindowStatus::Normal,
+                        duration_mins: Some(10_080),
+                    },
+                ],
+            }],
+            updated_at_ms: 1000,
+        };
+        let fx1 = reduce_event(
+            &mut st,
+            DriverEvent::SubscriptionQuotaUpdated(first.clone()),
+        );
+        assert!(fx1.content_changed);
+        assert!(!fx1.structural_changed);
+        assert!(fx1.persist_delta.is_empty(), "订阅额度只活在内存里、不落库");
+        assert_eq!(st.subscription_quota.as_ref(), Some(&first));
+
+        // 相同快照再次到达不触发重绘
+        let fx_dup = reduce_event(&mut st, DriverEvent::SubscriptionQuotaUpdated(first));
+        assert!(!fx_dup.content_changed);
+
+        // 稀疏更新只改 5h，保留 7d 与 plan_label
+        let sparse = SubscriptionQuota {
+            plan_label: None,
+            groups: vec![QuotaGroup {
+                id: "default".into(),
+                label: None,
+                model_hints: vec![],
+                windows: vec![QuotaWindow {
+                    id: "five_hour".into(),
+                    label: "5h".into(),
+                    used_percent: 84.0,
+                    resets_at_secs: Some(1_700_000_000),
+                    status: QuotaWindowStatus::Warning,
+                    duration_mins: Some(300),
+                }],
+            }],
+            updated_at_ms: 2000,
+        };
+        let fx2 = reduce_event(&mut st, DriverEvent::SubscriptionQuotaUpdated(sparse));
+        assert!(fx2.content_changed);
+        let q = st.subscription_quota.as_ref().unwrap();
+        assert_eq!(q.plan_label.as_deref(), Some("Claude Max"));
+        assert_eq!(q.groups[0].windows.len(), 2);
+        assert_eq!(q.groups[0].windows[0].used_percent_rounded(), 84);
+        assert_eq!(q.groups[0].windows[1].used_percent_rounded(), 18);
     }
 }

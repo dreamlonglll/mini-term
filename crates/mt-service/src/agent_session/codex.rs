@@ -21,11 +21,13 @@ use mt_app_core::agent_session::{
     AgentErrorInfo, AgentTurn, ApprovalDecision, ApprovalDetail, ComposerSubmission,
     DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply,
     InteractiveQuestion, InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeKind,
-    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
-    SlashCommandOption, TimelineItem, ToolCallMeta, ToolStatus, TurnDiffRef, TurnOutcome,
-    TurnStatus, classify_error_notice, classify_tool_category, format_effort_label,
-    normalize_codex_skill_mentions, normalize_patch_for_diff_viewer, parse_codex_async_questions,
-    parse_codex_thread_goal, parse_retry_attempt_ratio, retry_is_server_busy,
+    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, QuotaGroup,
+    QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption, SubscriptionQuota,
+    TimelineItem, ToolCallMeta, ToolStatus, TurnDiffRef, TurnOutcome, TurnStatus,
+    classify_error_notice, classify_tool_category, format_effort_label,
+    format_window_duration_mins, normalize_codex_skill_mentions,
+    normalize_patch_for_diff_viewer, parse_codex_async_questions, parse_codex_thread_goal,
+    parse_retry_attempt_ratio, retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -50,6 +52,8 @@ struct CodexProcess {
     pending_server_requests: Arc<Mutex<HashMap<String, Value>>>,
     cached_models: Mutex<Vec<ModelOption>>,
     cached_skills: Mutex<Vec<SkillOption>>,
+    /// 账户级最新订阅额度快照（来自 `account/rateLimits/read` 与稀疏 `account/rateLimits/updated` 合并）。
+    cached_quota: Mutex<Option<SubscriptionQuota>>,
     tool_started_at: Mutex<HashMap<String, i64>>,
     graceful: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -83,6 +87,7 @@ impl CodexProcess {
             pending_server_requests: Arc::clone(&pending_server_requests),
             cached_models: Mutex::new(Vec::new()),
             cached_skills: Mutex::new(Vec::new()),
+            cached_quota: Mutex::new(None),
             tool_started_at: Mutex::new(HashMap::new()),
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
@@ -178,6 +183,30 @@ impl CodexProcess {
             let skills = parse_skills_list(&skills_val);
             *proc_arc.cached_skills.lock() = skills;
         }
+
+        // 后台异步拉取一次账户订阅额度快照（`account/rateLimits/read`），不阻塞冷启动；
+        // 后续稀疏推送 `account/rateLimits/updated` 会在此基础上就地合并。
+        let quota_proc = Arc::clone(&proc_arc);
+        tokio::spawn(async move {
+            match quota_proc
+                .request_with_timeout("account/rateLimits/read", json!({}), Duration::from_secs(5))
+                .await
+            {
+                Ok(val) => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    if let Some(quota) = parse_codex_rate_limits_response(&val, now_ms) {
+                        quota_proc.merge_and_broadcast_quota(quota);
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        target: "mt_service::codex",
+                        error = %err,
+                        "初始 account/rateLimits/read 未成（忽略）"
+                    );
+                }
+            }
+        });
 
         Ok(proc_arc)
     }
@@ -333,13 +362,49 @@ impl CodexProcess {
             return;
         }
 
-        // 3. 服务端单向通知
+        // 3. 账户级单向通知（不带 threadId，需在按 threadId 分发前拦截）
+        if method == "account/rateLimits/updated" {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Some(quota) = parse_codex_rate_limits_notification(&params, now_ms) {
+                self.merge_and_broadcast_quota(quota);
+            }
+            if params.get("threadId").is_none()
+                && params.get("thread").and_then(|t| t.get("id")).is_none()
+            {
+                return;
+            }
+        }
+
+        // 4. 线程级服务端单向通知
         if let Some((thread_id, events)) =
             parse_notification(method, &params, &self.tool_started_at)
         {
             for ev in events {
                 self.emit_to(&thread_id, ev);
             }
+        }
+    }
+
+    fn merge_and_broadcast_quota(&self, incoming: SubscriptionQuota) {
+        if incoming.is_empty() {
+            return;
+        }
+        let merged = {
+            let mut guard = self.cached_quota.lock();
+            match guard.as_mut() {
+                Some(existing) => {
+                    existing.merge_from(incoming);
+                    existing.clone()
+                }
+                None => {
+                    *guard = Some(incoming.clone());
+                    incoming
+                }
+            }
+        };
+        let subs: Vec<_> = self.subscribers.lock().values().cloned().collect();
+        for tx in subs {
+            let _ = tx.send(DriverEvent::SubscriptionQuotaUpdated(merged.clone()));
         }
     }
 
@@ -517,6 +582,7 @@ impl CodexServerPool {
         }
         let commands = default_codex_slash_commands();
         let models = proc_arc.cached_models.lock().clone();
+        let quota = proc_arc.cached_quota.lock().clone();
 
         Ok(CodexAttachResult {
             thread_id,
@@ -527,6 +593,7 @@ impl CodexServerPool {
             commands,
             skills,
             history_turns,
+            quota,
         })
     }
 
@@ -699,6 +766,188 @@ pub struct CodexAttachResult {
     pub commands: Vec<SlashCommandOption>,
     pub skills: Vec<SkillOption>,
     pub history_turns: Vec<AgentTurn>,
+    pub quota: Option<SubscriptionQuota>,
+}
+
+fn format_codex_plan_type(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "free" => Some("Free".into()),
+        "go" => Some("Go".into()),
+        "plus" => Some("Plus".into()),
+        "pro" => Some("Pro".into()),
+        "prolite" => Some("Pro Lite".into()),
+        "team" => Some("Team".into()),
+        "business" | "self_serve_business_usage_based" => Some("Business".into()),
+        "enterprise" | "enterprise_cbp_usage_based" => Some("Enterprise".into()),
+        "edu" => Some("Edu".into()),
+        _ => None,
+    }
+}
+
+fn parse_codex_rate_limit_window(
+    win: &Value,
+    id: &str,
+    default_label: &str,
+    default_mins: i64,
+    bucket_reached: bool,
+) -> Option<QuotaWindow> {
+    let used_percent = win
+        .get("usedPercent")
+        .or_else(|| win.get("used_percent"))
+        .and_then(Value::as_f64)
+        .filter(|u| u.is_finite() && *u >= 0.0)?
+        .clamp(0.0, 100.0) as f32;
+    let duration_mins = win
+        .get("windowDurationMins")
+        .or_else(|| win.get("window_duration_mins"))
+        .and_then(Value::as_i64)
+        .filter(|&m| m > 0);
+    let label = duration_mins
+        .map(format_window_duration_mins)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_label.to_string());
+    let resets_at_secs = win
+        .get("resetsAt")
+        .or_else(|| win.get("resets_at"))
+        .and_then(Value::as_i64);
+    let status = if used_percent >= 100.0 || (bucket_reached && id == "primary") {
+        QuotaWindowStatus::Exhausted
+    } else {
+        QuotaWindowStatus::Normal
+    };
+    Some(QuotaWindow {
+        id: id.to_string(),
+        label,
+        used_percent,
+        resets_at_secs,
+        status,
+        duration_mins: duration_mins.or(Some(default_mins)),
+    })
+}
+
+fn parse_codex_snapshot(rl: &Value, fallback_id: &str) -> (Option<String>, Option<QuotaGroup>) {
+    let plan_label = rl
+        .get("planType")
+        .or_else(|| rl.get("plan_type"))
+        .and_then(Value::as_str)
+        .and_then(format_codex_plan_type);
+    let limit_id = rl
+        .get("limitId")
+        .or_else(|| rl.get("limit_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id)
+        .to_string();
+    let limit_name = rl
+        .get("limitName")
+        .or_else(|| rl.get("limit_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let reached = rl
+        .get("rateLimitReachedType")
+        .and_then(Value::as_str)
+        .is_some()
+        || rl
+            .get("isLimited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    let mut windows = Vec::new();
+    if let Some(primary) = rl.get("primary").filter(|v| v.is_object())
+        && let Some(w) = parse_codex_rate_limit_window(primary, "primary", "5h", 300, reached)
+    {
+        windows.push(w);
+    }
+    if let Some(secondary) = rl.get("secondary").filter(|v| v.is_object())
+        && let Some(w) =
+            parse_codex_rate_limit_window(secondary, "secondary", "7d", 10_080, reached)
+    {
+        windows.push(w);
+    }
+    if windows.is_empty() {
+        return (plan_label, None);
+    }
+
+    let mut model_hints = Vec::new();
+    if let Some(name) = &limit_name {
+        model_hints.push(name.clone());
+    }
+    let mut group = QuotaGroup {
+        id: limit_id,
+        label: limit_name,
+        model_hints,
+        windows,
+    };
+    group.sort_windows();
+    (plan_label, Some(group))
+}
+
+/// 解析 `account/rateLimits/read` 响应（优先读 `rateLimitsByLimitId`，并把主桶 `"codex"` 排在最前）。
+pub(crate) fn parse_codex_rate_limits_response(
+    val: &Value,
+    now_ms: i64,
+) -> Option<SubscriptionQuota> {
+    let mut plan_label = None;
+    let mut groups = Vec::new();
+
+    if let Some(by_id) = val.get("rateLimitsByLimitId").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = by_id.keys().collect();
+        keys.sort_by(|a, b| match (a.as_str() == "codex", b.as_str() == "codex") {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.cmp(b),
+        });
+        for key in keys {
+            if let Some(snap) = by_id.get(key) {
+                let (plan, grp) = parse_codex_snapshot(snap, key);
+                if plan_label.is_none() {
+                    plan_label = plan;
+                }
+                if let Some(g) = grp {
+                    groups.push(g);
+                }
+            }
+        }
+    }
+
+    if groups.is_empty()
+        && let Some(rl) = val.get("rateLimits")
+    {
+        let (plan, grp) = parse_codex_snapshot(rl, "codex");
+        if plan_label.is_none() {
+            plan_label = plan;
+        }
+        if let Some(g) = grp {
+            groups.push(g);
+        }
+    }
+
+    if groups.is_empty() {
+        return None;
+    }
+    Some(SubscriptionQuota {
+        plan_label,
+        groups,
+        updated_at_ms: now_ms,
+    })
+}
+
+/// 解析 `account/rateLimits/updated` 账户级推送通知。
+pub(crate) fn parse_codex_rate_limits_notification(
+    params: &Value,
+    now_ms: i64,
+) -> Option<SubscriptionQuota> {
+    let rl = params.get("rateLimits").unwrap_or(params);
+    let (plan_label, grp) = parse_codex_snapshot(rl, "codex");
+    let group = grp?;
+    Some(SubscriptionQuota {
+        plan_label,
+        groups: vec![group],
+        updated_at_ms: now_ms,
+    })
 }
 
 fn default_codex_slash_commands() -> Vec<SlashCommandOption> {
@@ -2160,5 +2409,68 @@ mod sandbox_policy_tests {
         let models = parse_model_list(&v);
         assert!(models[0].is_default);
         assert!(!models[1].is_default);
+    }
+
+    #[test]
+    fn codex_parses_rate_limits_read_and_sparse_update() {
+        let read_resp = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "limitName": null,
+                "primary": { "usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1796972400 },
+                "secondary": { "usedPercent": 15, "windowDurationMins": 10080, "resetsAt": 1797166800 },
+                "planType": "plus",
+                "rateLimitReachedType": null
+            },
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "limitName": null,
+                    "primary": { "usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1796972400 },
+                    "secondary": { "usedPercent": 15, "windowDurationMins": 10080, "resetsAt": 1797166800 },
+                    "planType": "plus",
+                    "rateLimitReachedType": null
+                }
+            }
+        });
+        let mut q = parse_codex_rate_limits_response(&read_resp, 1000).unwrap();
+        assert_eq!(q.plan_label.as_deref(), Some("Plus"));
+        assert_eq!(q.groups.len(), 1);
+        assert_eq!(q.groups[0].windows.len(), 2);
+        assert_eq!(q.groups[0].windows[0].label, "5h");
+        assert_eq!(q.groups[0].windows[0].used_percent_rounded(), 42);
+        assert_eq!(q.groups[0].windows[1].label, "7d");
+        assert_eq!(q.groups[0].windows[1].used_percent_rounded(), 15);
+
+        // 稀疏推送（不带 threadId、仅更新 primary）应保留 secondary 与 plan_label
+        let notif = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": { "usedPercent": 68, "windowDurationMins": 300, "resetsAt": 1796972400 },
+                "secondary": null,
+                "planType": null
+            }
+        });
+        let delta = parse_codex_rate_limits_notification(&notif, 2000).unwrap();
+        q.merge_from(delta);
+        assert_eq!(q.plan_label.as_deref(), Some("Plus"));
+        assert_eq!(q.groups[0].windows.len(), 2);
+        assert_eq!(q.groups[0].windows[0].used_percent_rounded(), 68);
+        assert_eq!(q.groups[0].windows[1].used_percent_rounded(), 15);
+
+        // Free 账户 30 天单窗口
+        let free_resp = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": { "usedPercent": 1, "windowDurationMins": 43200, "resetsAt": 1799487901 },
+                "secondary": null,
+                "planType": "free"
+            }
+        });
+        let fq = parse_codex_rate_limits_response(&free_resp, 3000).unwrap();
+        assert_eq!(fq.plan_label.as_deref(), Some("Free"));
+        assert_eq!(fq.groups[0].windows.len(), 1);
+        assert_eq!(fq.groups[0].windows[0].label, "30d");
+        assert_eq!(fq.groups[0].windows[0].used_percent_rounded(), 1);
     }
 }

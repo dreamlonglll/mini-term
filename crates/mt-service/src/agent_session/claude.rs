@@ -23,11 +23,13 @@ use mt_app_core::agent_session::{
     BackgroundTaskState, ClaudeGoalReport, CompactionSizes, ComposerSubmission, DiffChangeKind,
     DriverEvent, EffortOption, InlineFileDiff, InteractionReply, InteractiveQuestion,
     InteractiveQuestionOption, MessageAttachment, ModelOption, NoticeAction, NoticeKind,
-    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
-    SlashCommandOption, SubagentMeta, ToolCallMeta, ToolStatus, TurnOutcome, WebSearchResult,
-    build_unified_file_patch, compaction_details_json, format_effort_label,
-    parse_claude_goal_report, parse_claude_prompt_suggestion, plan_claude_skill_dispatch,
-    retry_fallback_message, retry_is_server_busy,
+    NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, QuotaGroup,
+    QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption, SubagentMeta,
+    SubscriptionQuota, ToolCallMeta, ToolStatus, TurnOutcome, WebSearchResult,
+    build_unified_file_patch, claude_window_duration_mins, claude_window_short_label,
+    compaction_details_json, format_effort_label, parse_claude_goal_report,
+    parse_claude_prompt_suggestion, plan_claude_skill_dispatch, retry_fallback_message,
+    retry_is_server_busy,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -59,6 +61,10 @@ pub struct ClaudeSessionProcess {
     /// 上次告诉这个进程的暂停态（orca `ClaudePromptSuggestionPause.paused`；新进程不暂停）。异步锁
     /// 顺带把几次同步串起来，见 [`Self::sync_prompt_suggestions_paused`]。
     suggestions_paused: AsyncMutex<bool>,
+    /// 握手回报的订阅档位（如 `"Claude Max"`），附在额度快照上供 tooltip 展示。
+    plan_label: Mutex<Option<String>>,
+    /// 已收到过实时 `rate_limit_event`：避免较慢返回的初始 `get_usage` 覆盖更新的实时额度。
+    saw_rate_limit_event: AtomicBool,
 }
 
 /// 权限相关的启动参数，口径照 orca `claudeStructuredPermissionOptions`
@@ -184,6 +190,8 @@ impl ClaudeSessionProcess {
             launched_full_access: permission_mode == PermissionMode::FullAccess,
             prompt_suggestions,
             suggestions_paused: AsyncMutex::new(false),
+            plan_label: Mutex::new(None),
+            saw_rate_limit_event: AtomicBool::new(false),
         });
 
         // 后台 stdout 读取循环
@@ -256,6 +264,57 @@ impl ClaudeSessionProcess {
             .get("current_permission_mode")
             .and_then(Value::as_str)
             .map(PermissionMode::from_claude_wire);
+        let plan_label = init_val
+            .get("account")
+            .and_then(|a| a.get("subscriptionType"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        *proc_arc.plan_label.lock() = plan_label.clone();
+
+        // 若 CLI 声明支持 `get_usage_detached_v1`，后台异步查一次当前订阅额度（不阻塞握手，
+        // 也不覆盖之后到达的实时 `rate_limit_event`）。
+        let supports_get_usage = init_val
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str() == Some("get_usage_detached_v1"))
+            });
+        if supports_get_usage {
+            let quota_proc = Arc::clone(&proc_arc);
+            let quota_tx = tx.clone();
+            tokio::spawn(async move {
+                match quota_proc
+                    .send_control_with_timeout(
+                        json!({ "subtype": "get_usage" }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                {
+                    Ok(usage_val) => {
+                        if quota_proc.saw_rate_limit_event.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        if let Some(quota) =
+                            parse_claude_get_usage_quota(&usage_val, plan_label, now_ms)
+                        {
+                            let _ = quota_tx.send(DriverEvent::SubscriptionQuotaUpdated(quota));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            target: "mt_service::claude",
+                            error = %err,
+                            "初始 get_usage 订阅额度拉取未成（忽略）"
+                        );
+                    }
+                }
+            });
+        }
+
         let scan_cwd = cwd.to_path_buf();
         let skills = tokio::task::spawn_blocking(move || {
             mt_ai::skills::discover_skills(&scan_cwd, Some(AgentKind::Claude))
@@ -288,6 +347,14 @@ impl ClaudeSessionProcess {
     }
 
     async fn send_control(&self, request: Value) -> Result<Value> {
+        self.send_control_with_timeout(request, CTRL_TIMEOUT).await
+    }
+
+    async fn send_control_with_timeout(
+        &self,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let req_id = format!("mt_{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending_ctrl.lock().insert(req_id.clone(), tx);
@@ -302,7 +369,7 @@ impl ClaudeSessionProcess {
             return Err(err);
         }
 
-        match tokio::time::timeout(CTRL_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("claude control_request 通道关闭")),
             Err(_) => {
@@ -726,6 +793,14 @@ impl ClaudeSessionProcess {
                 }
             }
             "rate_limit_event" => {
+                // 提取实时订阅额度（5h / 7d 等）供输入框下方展示
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(quota) =
+                    parse_claude_rate_limit_quota(&msg, self.plan_label.lock().clone(), now_ms)
+                {
+                    self.saw_rate_limit_event.store(true, Ordering::Release);
+                    let _ = tx.send(DriverEvent::SubscriptionQuotaUpdated(quota));
+                }
                 // CLI 每回合都报一次额度快照，`allowed` 只是「额度正常」，不是限流
                 if let Some(notice) = rate_limit_notice(&msg) {
                     let _ = tx.send(notice);
@@ -1983,6 +2058,197 @@ fn claude_compaction_notice(msg: &Value) -> DriverEvent {
         details: compaction_details_json(sizes),
         action: None,
     }
+}
+
+fn parse_claude_quota_status(raw: &str) -> QuotaWindowStatus {
+    match raw {
+        "rejected" => QuotaWindowStatus::Exhausted,
+        "allowed_warning" => QuotaWindowStatus::Warning,
+        _ => QuotaWindowStatus::Normal,
+    }
+}
+
+fn parse_timestamp_secs(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp())
+    })
+}
+
+fn format_claude_subscription_type(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "max" => Some("Claude Max".into()),
+        "pro" => Some("Claude Pro".into()),
+        "team" => Some("Claude Team".into()),
+        "enterprise" => Some("Claude Enterprise".into()),
+        _ => Some(trimmed.to_string()),
+    }
+}
+
+/// 从 Claude `rate_limit_event` 帧提取结构化订阅额度（`unifiedWindows.{five_hour, seven_day}`，
+/// `utilization` 为 `0.0..=1.0`；无 `unifiedWindows` 时回退顶层单窗口字段）。
+pub(crate) fn parse_claude_rate_limit_quota(
+    msg: &Value,
+    plan_label: Option<String>,
+    now_ms: i64,
+) -> Option<SubscriptionQuota> {
+    let info = msg.get("rate_limit_info").unwrap_or(msg);
+    let top_type = info.get("rateLimitType").and_then(Value::as_str);
+    let top_status = info
+        .get("status")
+        .and_then(Value::as_str)
+        .map(parse_claude_quota_status);
+    let top_resets = info.get("resetsAt").and_then(parse_timestamp_secs);
+
+    let mut windows = Vec::new();
+    if let Some(unified) = info.get("unifiedWindows").and_then(Value::as_object) {
+        for (key, entry) in unified {
+            let Some(util) = entry
+                .get("utilization")
+                .and_then(Value::as_f64)
+                .filter(|u| u.is_finite() && *u >= 0.0)
+            else {
+                continue;
+            };
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .map(parse_claude_quota_status)
+                .or_else(|| (top_type == Some(key.as_str())).then_some(top_status).flatten())
+                .unwrap_or(QuotaWindowStatus::Normal);
+            let resets_at_secs = entry
+                .get("resetsAt")
+                .or_else(|| entry.get("resets_at"))
+                .and_then(parse_timestamp_secs)
+                .or_else(|| (top_type == Some(key.as_str())).then_some(top_resets).flatten());
+            windows.push(QuotaWindow {
+                id: key.clone(),
+                label: claude_window_short_label(key),
+                used_percent: (util * 100.0).clamp(0.0, 100.0) as f32,
+                resets_at_secs,
+                status,
+                duration_mins: claude_window_duration_mins(key),
+            });
+        }
+    }
+
+    if windows.is_empty()
+        && let Some(key) = top_type
+    {
+        let util = info
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .or_else(|| (top_status == Some(QuotaWindowStatus::Exhausted)).then_some(1.0));
+        if let Some(u) = util {
+            windows.push(QuotaWindow {
+                id: key.to_string(),
+                label: claude_window_short_label(key),
+                used_percent: (u * 100.0).clamp(0.0, 100.0) as f32,
+                resets_at_secs: top_resets,
+                status: top_status.unwrap_or(QuotaWindowStatus::Normal),
+                duration_mins: claude_window_duration_mins(key),
+            });
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+    let mut group = QuotaGroup {
+        id: "default".into(),
+        label: None,
+        model_hints: Vec::new(),
+        windows,
+    };
+    group.sort_windows();
+    Some(SubscriptionQuota {
+        plan_label,
+        groups: vec![group],
+        updated_at_ms: now_ms,
+    })
+}
+
+/// 从 Claude `control_request { subtype: "get_usage" }` 响应提取初始订阅额度
+///（`rate_limits.{five_hour, seven_day}`，`utilization` 为 `0..=100`）。
+pub(crate) fn parse_claude_get_usage_quota(
+    val: &Value,
+    plan_label: Option<String>,
+    now_ms: i64,
+) -> Option<SubscriptionQuota> {
+    if val.get("rate_limits_available").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let rl = val.get("rate_limits")?.as_object()?;
+    let resolved_plan = plan_label.or_else(|| {
+        val.get("subscription_type")
+            .and_then(Value::as_str)
+            .and_then(format_claude_subscription_type)
+    });
+
+    let mut windows = Vec::new();
+    for key in [
+        "five_hour",
+        "seven_day",
+        "seven_day_sonnet",
+        "seven_day_opus",
+        "seven_day_cowork",
+    ] {
+        let Some(entry) = rl.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(util) = entry
+            .get("utilization_precise")
+            .or_else(|| entry.get("utilization"))
+            .and_then(Value::as_f64)
+            .filter(|u| u.is_finite() && *u >= 0.0)
+        else {
+            continue;
+        };
+        let used_percent = util.clamp(0.0, 100.0) as f32;
+        let resets_at_secs = entry
+            .get("resets_at")
+            .or_else(|| entry.get("resetsAt"))
+            .and_then(parse_timestamp_secs);
+        let locked = entry
+            .get("locked_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let status = if locked || used_percent >= 100.0 {
+            QuotaWindowStatus::Exhausted
+        } else {
+            QuotaWindowStatus::Normal
+        };
+        windows.push(QuotaWindow {
+            id: key.to_string(),
+            label: claude_window_short_label(key),
+            used_percent,
+            resets_at_secs,
+            status,
+            duration_mins: claude_window_duration_mins(key),
+        });
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+    let mut group = QuotaGroup {
+        id: "default".into(),
+        label: None,
+        model_hints: Vec::new(),
+        windows,
+    };
+    group.sort_windows();
+    Some(SubscriptionQuota {
+        plan_label: resolved_plan,
+        groups: vec![group],
+        updated_at_ms: now_ms,
+    })
 }
 
 /// `rate_limit_event` → 时间线提示。实测 2.1.340：CLI 每回合都发一条额度快照，
@@ -3838,5 +4104,75 @@ mod tests {
                 ..
             } if r.contains("outside workspace") && p == "/etc/hosts"
         ));
+    }
+
+    #[test]
+    fn claude_parses_rate_limit_event_and_get_usage_quotas() {
+        let ev = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "resetsAt": 1796972400,
+                "rateLimitType": "five_hour",
+                "unifiedWindows": {
+                    "seven_day": {
+                        "utilization": 0.23,
+                        "resetsAt": 1797166800,
+                        "status": "allowed"
+                    },
+                    "five_hour": {
+                        "utilization": 0.84,
+                        "resetsAt": 1796972400,
+                        "status": "allowed_warning"
+                    }
+                }
+            }
+        });
+        let q = parse_claude_rate_limit_quota(&ev, Some("Claude Max".into()), 1234).unwrap();
+        assert_eq!(q.plan_label.as_deref(), Some("Claude Max"));
+        assert_eq!(q.groups.len(), 1);
+        let wins = &q.groups[0].windows;
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].label, "5h");
+        assert_eq!(wins[0].used_percent_rounded(), 84);
+        assert_eq!(wins[0].resets_at_secs, Some(1796972400));
+        assert_eq!(wins[0].status, QuotaWindowStatus::Warning);
+        assert_eq!(wins[1].label, "7d");
+        assert_eq!(wins[1].used_percent_rounded(), 23);
+        assert_eq!(wins[1].resets_at_secs, Some(1797166800));
+        assert_eq!(wins[1].status, QuotaWindowStatus::Normal);
+
+        let usage_resp = json!({
+            "subscription_type": "max",
+            "rate_limits_available": true,
+            "rate_limits": {
+                "five_hour": {
+                    "utilization": 85,
+                    "utilization_precise": 84.4,
+                    "resets_at": "2026-12-11T06:59:59+00:00",
+                    "locked_reason": null
+                },
+                "seven_day": {
+                    "utilization": 23,
+                    "utilization_precise": 22.8,
+                    "resets_at": "2026-12-13T12:59:59+00:00",
+                    "locked_reason": null
+                },
+                "seven_day_opus": null
+            }
+        });
+        let q2 = parse_claude_get_usage_quota(&usage_resp, None, 2000).unwrap();
+        assert_eq!(q2.plan_label.as_deref(), Some("Claude Max"));
+        let wins2 = &q2.groups[0].windows;
+        assert_eq!(wins2.len(), 2);
+        assert_eq!(wins2[0].label, "5h");
+        assert_eq!(wins2[0].used_percent_rounded(), 84);
+        assert!(wins2[0].resets_at_secs.is_some());
+        assert_eq!(wins2[1].label, "7d");
+        assert_eq!(wins2[1].used_percent_rounded(), 23);
+
+        // API key 等不可用场景返回 None
+        let unavail = json!({ "rate_limits_available": false, "rate_limits": null });
+        assert!(parse_claude_get_usage_quota(&unavail, None, 2000).is_none());
     }
 }
