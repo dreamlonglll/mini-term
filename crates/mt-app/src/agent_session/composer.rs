@@ -1318,21 +1318,10 @@ impl QueuedDrag {
     }
 }
 
-/// 排队卡显示几行（orca `QueuedMessages` 的行数上限）：默认 6；输入框上方有交互卡时 3；
-/// 面板矮于 660px 时 1。
-fn queue_visible_rows(card_shown: bool, pane_height_px: f32) -> usize {
-    if pane_height_px > 0.0 && pane_height_px < 660.0 {
-        1
-    } else if card_shown {
-        3
-    } else {
-        6
-    }
-}
-
 /// 排队卡（orca `NativeChatQueuedMessages`）：卡头 32px（展开写 Queued / Paused，折叠写 N queued），
 /// 暂停时 Clear all + Resume，≥2 条时 Send all；每行 ListEnd 图标（悬停换拖拽把手）+ 单行正文 +
-/// 悬停才出的编辑 / 删除 + 常驻「立即发送」三态钮；编辑在卡片那一行里原地进行。
+/// 悬停才出的编辑 / 删除 + 常驻「立即发送」三态钮；编辑在卡片那一行里原地进行。行数上限与
+/// dock 放不下时自动折起见 `queue_room`（R2#21）。
 fn render_queued_card(
     view: &AgentSessionView,
     state: &AgentThreadState,
@@ -1346,17 +1335,11 @@ fn render_queued_card(
     let count = state.queued_prompts.len();
     let paused = state.queue_paused;
     let editing_id = view.editing_queued.as_ref().map(|(qid, _)| *qid);
-    // dock 放不下时先折起排队列表（orca dock-fit 首档）；正在原地编辑的那条不折
-    let collapsed = (view.queued_collapsed || view.queue_folded_by_fit) && editing_id.is_none();
+    // 用户折起，或 dock 放不下时被折起（手动展开过 / 正在编辑 / 焦点在列表里的不折）
+    let room = view.queue_room.frame;
+    let collapsed = !room.list_shown;
     let gutter_x = composer_gutter_x(view.panel_width_px);
-    let card_shown = !state.pending_interactions.is_empty();
-    let max_rows = queue_visible_rows(card_shown, view.dock_pane_height());
-    let shown_rows = if view.queue_show_all || editing_id.is_some() {
-        count
-    } else {
-        count.min(max_rows)
-    };
-    let hidden_rows = count - shown_rows;
+    let shown_rows = room.rows.shown.min(count);
     let send_all_block = (count >= 2 && !paused).then(|| state.send_all_block());
     let session: SharedString = state.id.0.clone().into();
 
@@ -1380,6 +1363,7 @@ fn render_queued_card(
         .child(
             div()
                 .id("agent-queue-toggle")
+                .debug_selector(|| "agent-queue-toggle".into())
                 .h(px(24.0))
                 .min_w_0()
                 .px(px(4.0))
@@ -1525,9 +1509,12 @@ fn render_queued_card(
             }
         })
         .collect::<Vec<_>>();
-    let more_toggle = (hidden_rows > 0 || (view.queue_show_all && count > max_rows)).then(|| {
+    // 「+N more / Show less」：只在封顶（有提问卡 / 面板矮）且有超出时出，编辑时不出
+    let show_all = view.queue_room.room.show_all();
+    let more_toggle = room.rows.offers_more.then(|| {
         div()
             .id("agent-queue-more")
+            .debug_selector(|| "agent-queue-more".into())
             .mx(px(4.0))
             .mb(px(4.0))
             .h(px(22.0))
@@ -1539,13 +1526,17 @@ fn render_queued_card(
             .text_color(tokens.text_muted)
             .cursor_pointer()
             .hover(move |s| s.bg(tokens.hover_bg))
-            .child(if hidden_rows > 0 {
-                SharedString::from(tr!("agentSession", "queueMoreRows", count = hidden_rows))
-            } else {
+            .child(if show_all {
                 SharedString::from(t("agentSession", "queueShowLess"))
+            } else {
+                SharedString::from(tr!(
+                    "agentSession",
+                    "queueMoreRows",
+                    count = room.rows.hidden
+                ))
             })
             .on_click(cx.listener(|this, _, _window, cx| {
-                this.queue_show_all = !this.queue_show_all;
+                this.queue_room.room.toggle_show_all();
                 cx.notify();
             }))
     });
@@ -1563,19 +1554,29 @@ fn render_queued_card(
         .child(header)
         .children(send_all_reason);
     if !collapsed {
-        card = card
-            .child(
-                div()
-                    .id("agent-queue-list")
-                    .max_h(px(if editing_id.is_some() { 288.0 } else { 160.0 }))
-                    .overflow_y_scroll()
-                    .px(px(4.0))
-                    .pb(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            )
-            .children(more_toggle);
+        // 列表与「+N more」包在一个焦点句柄里：点进来焦点就在列表里，dock 不再把它折起
+        card = card.child(
+            div()
+                .track_focus(&view.queue_room.list_focus)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("agent-queue-list")
+                        .debug_selector(|| "agent-queue-list".into())
+                        .track_scroll(&view.queue_room.list_scroll)
+                        .max_h(px(mt_app_core::agent_session::queue_room::queue_list_max_px(
+                            editing_id.is_some(),
+                        )))
+                        .overflow_y_scroll()
+                        .px(px(4.0))
+                        .pb(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .children(more_toggle),
+        );
     }
     if let Some(w) = typo.max_width_px {
         card = card.max_w(px(w));

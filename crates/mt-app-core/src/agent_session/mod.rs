@@ -28,6 +28,7 @@ pub mod presentation;
 pub mod prompt_suggestion;
 mod prompts;
 pub mod queue;
+pub mod queue_room;
 pub mod reducer;
 pub mod row_diff;
 pub mod session_context;

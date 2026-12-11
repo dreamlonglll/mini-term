@@ -83,6 +83,8 @@ mod b6b_tests;
 #[cfg(test)]
 mod b7_tests;
 #[cfg(test)]
+mod b9_queue_tests;
+#[cfg(test)]
 mod b9_skills_tests;
 mod chained_scroll;
 mod chat_images;
@@ -105,6 +107,7 @@ mod new_dialog;
 #[cfg(test)]
 mod prerelease_fix_tests;
 mod prompt_suggestion;
+mod queue_room;
 mod rail;
 mod roster;
 mod scroller;
@@ -328,9 +331,8 @@ pub struct AgentSessionView {
     reply_quote: Option<ReplyQuote>,
     /// ⚙ 按钮上一帧的窗口坐标（下拉菜单按它右对齐，orca `align="end"`）。
     settings_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub(super) queued_collapsed: bool,
-    /// dock 分级收缩折起了排队列表（不改用户自己的折叠态，回到放得下时自动展开）。
-    pub(super) queue_folded_by_fit: bool,
+    /// 排队卡的折叠 / 行数上限 / dock 放不下时自动折起（R2#21，见 `queue_room`）。
+    queue_room: queue_room::QueueRoomView,
     /// dock 分级收缩状态机与本帧测量（见 [`Self::observe_dock_fit`]）。
     dock_fit: DockFitState,
     dock_probe: Rc<Cell<DockProbe>>,
@@ -343,8 +345,6 @@ pub struct AgentSessionView {
     pub(super) queue_edit_input: Entity<TextareaState>,
     /// 原地编辑保存不了的原因（右对齐一行，如「Commands can't be saved in a queued message.」）。
     pub(super) queue_edit_error: Option<&'static str>,
-    /// 排队卡「+N more」展开了全部行。
-    pub(super) queue_show_all: bool,
     pub(super) model_popover_open: bool,
     pub(super) model_search_input: Entity<InputState>,
     /// Effort 分档滑块自己的焦点：点一下滑块即聚焦，之后方向键 / Home / End / PageUp / PageDown
@@ -674,15 +674,13 @@ impl AgentSessionView {
             copy_reset_task: None,
             reply_quote: initial_reply_quote,
             settings_btn_bounds: Rc::new(Cell::new(Bounds::default())),
-            queued_collapsed: false,
-            queue_folded_by_fit: false,
+            queue_room: queue_room::QueueRoomView::new(cx),
             dock_fit: DockFitState::default(),
             dock_probe: Rc::new(Cell::new(DockProbe::default())),
             card_was_shown: false,
             editing_queued: None,
             queue_edit_input,
             queue_edit_error: None,
-            queue_show_all: false,
             model_popover_open: false,
             model_search_input,
             effort_slider_focus: cx.focus_handle().tab_stop(true),
@@ -2577,7 +2575,8 @@ impl AgentSessionView {
     }
 
     pub(super) fn toggle_queued_collapsed(&mut self, cx: &mut Context<Self>) {
-        self.queued_collapsed = !self.queued_collapsed;
+        let fit_folded = self.queue_room.frame.fit_folded;
+        self.queue_room.room.toggle(fit_folded);
         cx.notify();
     }
 
@@ -3484,9 +3483,12 @@ impl AgentSessionView {
             return;
         }
 
-        // 以下只在焦点停在时间线 / 根节点上（没有任何输入框持有按键）时生效
+        // 以下只在焦点停在时间线 / 根节点 / 排队列表上（没有任何输入框持有按键）时生效
         let transcript_focused = self.timeline_focus.is_focused(window);
-        if !(transcript_focused || self.focus_handle.is_focused(window)) {
+        if !(transcript_focused
+            || self.focus_handle.is_focused(window)
+            || self.queue_list_focused(window))
+        {
             return;
         }
         let other_modifier = ks.modifiers.control
@@ -5399,8 +5401,7 @@ impl AgentSessionView {
                 })
             })
             .hash(&mut h);
-        self.queued_collapsed.hash(&mut h);
-        self.queue_show_all.hash(&mut h);
+        self.queue_room.hash_fit_signature(&mut h);
         self.editing_queued.as_ref().map(|(id, _)| *id).hash(&mut h);
         self.queue_edit_input
             .read(cx)
@@ -5650,11 +5651,10 @@ impl Render for AgentSessionView {
 
         // ── dock 分级收缩（本帧按上一帧量出的档位排版）──
         let fit_level = self.dock_fit.level();
-        self.queue_folded_by_fit = fit_level.folds_queue() && self.editing_queued.is_none();
+        // 排队卡：行数上限、折不折（用户手动展开 / 正在编辑 / 焦点在列表里时不折）
+        let queue_can_fold = self.sync_queue_room(&state, fit_level, typo, window, cx);
         let fit_applies = DockFitApplies {
-            queue: !state.queued_prompts.is_empty()
-                && !self.queued_collapsed
-                && self.editing_queued.is_none(),
+            queue: queue_can_fold,
             composer_cap: false,
             card: card_shown && !self.interaction_card.collapsed,
         };
