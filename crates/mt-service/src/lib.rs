@@ -13,6 +13,7 @@ pub mod http;
 pub mod notify;
 pub mod pricing;
 pub mod relay;
+pub mod relay_agent;
 pub mod remote_notify;
 pub mod secrets;
 pub mod ssh_activity;

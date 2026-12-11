@@ -436,9 +436,10 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// newSessionTip,newSessionTitle,selectDriver,targetProject,useWorktree,worktreeBranchHint,
 /// worktreeCreateFailed}`（−10）→ 2729。
 /// 设置 →「关于」支持预览版升级开关与预览版徽标：`settings.about.{prereleaseBadge,prereleaseTitle,prereleaseDesc}`（+3）→ 2732。
+/// GUI 会话输入框下方订阅额度条：`agentSession.quota*`（+11）→ 2743。
 /// GUI 会话上下文窗口环与浮卡对齐 orca：`agentSession.{contextDeferredNote,contextEstimatedNote}`（+2），
-/// `contextUsageTitle` 改文案，回收不再使用的累计用量键 `context{CacheLabel,CostLabel,InputLabel,OutputLabel,UsedOf}`（−5）→ 2729。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2729;
+/// `contextUsageTitle` 改文案，回收不再使用的累计用量键 `context{CacheLabel,CostLabel,InputLabel,OutputLabel,UsedOf}`（−5）→ 2740。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2740;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

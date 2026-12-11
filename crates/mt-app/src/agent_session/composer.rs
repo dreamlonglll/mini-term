@@ -334,6 +334,8 @@ pub(super) fn render_composer(
         .map(|popup| render_completion_popup(view, popup, gutter_x, tokens, typo, cx));
     let notices = render_composer_notices(view, tokens, typo, cx);
     let reply_strip = render_reply_strip(view, state, tokens, typo, cx);
+    let quota_bar = super::quota_bar::render_subscription_quota_bar(state, card_w, tokens, typo);
+    let has_quota_bar = quota_bar.is_some();
 
     // 浮层（模型·effort / 权限 / 更多控件 / 上下文环详情）挂在输入卡正上方：
     // 模型弹层右对齐（pill 文字会变，只有右边缘稳定）；权限与「…」左对齐到各自按钮
@@ -492,7 +494,7 @@ pub(super) fn render_composer(
         .justify_center()
         .px(px(gutter_x))
         .pt(px(8.0))
-        .pb(px(16.0))
+        .pb(px(if has_quota_bar { 10.0 } else { 16.0 }))
         // 捕获阶段优先拦截 `input::Paste`：外部文件 / 截图 / 单行图路径 / >=32KB 长文本转 pill
         .capture_action(cx.listener(|this, _: &Paste, window, cx| {
             if this.try_paste_clipboard_attachment(window, cx) {
@@ -595,7 +597,8 @@ pub(super) fn render_composer(
                                 .children(suggestion_badge),
                         )
                         .child(toolbar),
-                ),
+                )
+                .children(quota_bar),
         );
 
     div()

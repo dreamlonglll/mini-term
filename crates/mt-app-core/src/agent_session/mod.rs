@@ -35,6 +35,7 @@ pub mod reducer;
 pub mod row_diff;
 pub mod session_context;
 pub mod skill_catalog;
+pub mod subscription_quota;
 pub mod thread_extras;
 pub mod thread_goal;
 pub mod tools;
@@ -77,6 +78,7 @@ pub use reducer::{
 pub use row_diff::{KeyedRow, RowDiff, diff_keyed_rows};
 pub use session_context::{build_handoff_context, session_context_for_copy};
 pub use skill_catalog::*;
+pub use subscription_quota::*;
 pub use thread_extras::{apply_thread_extras, encode_thread_extras};
 pub use thread_goal::*;
 pub use tools::*;

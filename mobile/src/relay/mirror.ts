@@ -1,8 +1,10 @@
 import type {
+  ApprovalAction,
   MobileCommandReceipt,
   MobileMirrorAppend,
   MobileMirrorHistory,
   MobileMirrorSnapshot,
+  MobileMirrorUpsert,
   MobilePaneClosed,
   MobileTerminalScreen,
   QuestionAnswerItem,
@@ -20,15 +22,17 @@ import {
   appendMirrorMessages,
   mergeMirrorSnapshot,
   prependOlderMirrorMessages,
+  upsertMirrorMessages,
 } from './mirrorMerge';
 import { newRequestId } from './requestId';
-import { type MirrorState, type MirrorViewMode, useRelayStore } from './store';
+import { type MirrorState, type MirrorViewMode, findPane, useRelayStore } from './store';
 import { sendToRelay } from './transport';
 import { noteAttachmentSend } from './upload';
 
 export type MirrorIncomingMessage =
   | MobileMirrorSnapshot
   | MobileMirrorAppend
+  | MobileMirrorUpsert
   | MobileMirrorHistory
   | MobilePaneClosed
   | MobileCommandReceipt
@@ -81,17 +85,24 @@ function armCommandTimeout(commandId: string) {
  */
 const pendingTerminalKeyIds = new Set<string>();
 
+/** 追踪发出的中断/停止请求 commandId：不占命令单槽，避免卡在待回执时无法立即中断。 */
+const pendingInterruptIds = new Set<string>();
+
 /** 进入某 pane 的对话镜像:登记视图状态并向桌面端订阅。 */
-export function openMirror(paneId: string, title: string) {
+export function openMirror(paneId: string, title: string, sessionKind?: string, driver?: string) {
   pendingTerminalKeyIds.clear();
+  pendingInterruptIds.clear();
   clearCommandTimer();
   clearLegacyBatch();
   resetAssistState();
+  const pane = findPane(useRelayStore.getState().projects, paneId);
   useRelayStore.setState({
     mirror: {
       ...EMPTY_COMMAND_SLOT,
       paneId,
       title,
+      sessionKind: sessionKind ?? pane?.sessionKind,
+      driver: driver ?? pane?.driver,
       messages: [],
       hasMore: false,
       loaded: false,
@@ -257,6 +268,44 @@ export function answerQuestionBatch(
   return true;
 }
 
+/** 回复 PC 原生 GUI 会话的挂起工具权限审批 / 计划审批卡片。 */
+export function replyApproval(
+  requestId: string,
+  action: ApprovalAction,
+  reason?: string,
+  suggestionPayload?: string,
+): boolean {
+  const mirror = mirrorReady();
+  if (!mirror || mirror.pendingCommandId != null || !requestId) return false;
+  const commandId = newRequestId();
+  useRelayStore.setState({ mirror: beginCommand(mirror, commandId) });
+  const trimmedReason = reason?.trim();
+  sendToRelay({
+    type: 'replyApproval',
+    paneId: mirror.paneId,
+    commandId,
+    requestId,
+    action,
+    ...(trimmedReason ? { reason: trimmedReason } : {}),
+    ...(suggestionPayload ? { suggestionPayload } : {}),
+  });
+  armCommandTimeout(commandId);
+  return true;
+}
+
+/** 请求停止/打断当前 PC 原生 GUI 会话的运行中回合（不占命令单槽）。 */
+export function interruptSession(): boolean {
+  const mirror = mirrorReady();
+  if (!mirror || mirror.sessionKind !== 'agent') return false;
+  const commandId = newRequestId();
+  if (pendingInterruptIds.size > 64) {
+    pendingInterruptIds.clear();
+  }
+  pendingInterruptIds.add(commandId);
+  sendToRelay({ type: 'interruptSession', paneId: mirror.paneId, commandId });
+  return true;
+}
+
 /** 清除回执提示(UI 展示几秒后调用)。 */
 export function clearCommandReceipt() {
   const { mirror } = useRelayStore.getState();
@@ -273,6 +322,7 @@ export function failPendingCommandOnLinkLost() {
   clearCommandTimer();
   clearLegacyBatch();
   pendingTerminalKeyIds.clear();
+  pendingInterruptIds.clear();
   const { mirror } = useRelayStore.getState();
   if (!mirror) return;
   const next = expireCommand(mirror, 'disconnected');
@@ -297,6 +347,7 @@ export function resetCommandSlotAfterReconnect() {
   clearCommandTimer();
   clearLegacyBatch();
   pendingTerminalKeyIds.clear();
+  pendingInterruptIds.clear();
   const { mirror } = useRelayStore.getState();
   if (!mirror) return;
   const next = resetCommandSlotForNewLink(mirror);
@@ -307,7 +358,7 @@ export function resetCommandSlotAfterReconnect() {
 export function setMirrorViewMode(mode: MirrorViewMode) {
   const { mirror, supportsTerminalView } = useRelayStore.getState();
   if (!mirror) return;
-  if (mode === 'terminal' && !supportsTerminalView) return;
+  if (mode === 'terminal' && (!supportsTerminalView || mirror.sessionKind === 'agent')) return;
   if (mirror.viewMode === mode) return;
 
   if (mode === 'terminal') {
@@ -332,7 +383,7 @@ export function setMirrorViewMode(mode: MirrorViewMode) {
 /** 向当前活跃 AI pane 发送应急特殊按键（不阻塞连点，失败时经 receipt 提示）。 */
 export function sendTerminalKey(key: TerminalKey): boolean {
   const mirror = mirrorReady();
-  if (!mirror) return false;
+  if (!mirror || mirror.sessionKind === 'agent') return false;
   const commandId = newRequestId();
   if (pendingTerminalKeyIds.size > 64) {
     pendingTerminalKeyIds.clear();
@@ -352,6 +403,7 @@ export function closeMirror() {
     sendToRelay({ type: 'unsubscribePane', paneId: mirror.paneId });
   }
   pendingTerminalKeyIds.clear();
+  pendingInterruptIds.clear();
   clearCommandTimer();
   clearLegacyBatch();
   resetAssistState();
@@ -401,6 +453,13 @@ export function handleMirrorMessage(msg: MirrorIncomingMessage) {
       }
       break;
     }
+    case 'mirrorUpsert': {
+      const messages = upsertMirrorMessages(mirror.messages, msg.messages);
+      if (messages !== mirror.messages) {
+        useRelayStore.setState({ mirror: { ...mirror, messages } });
+      }
+      break;
+    }
     case 'mirrorHistory':
       // 没有在途的分页请求(快照已把 loadingOlder 复位):这是换绑 / 重订阅之前那次请求的
       // 陈旧响应,拼进来可能混入另一段会话
@@ -438,6 +497,18 @@ export function handleMirrorMessage(msg: MirrorIncomingMessage) {
     case 'commandReceipt': {
       // 终端应急按键回执：成功静默消费，仅失败时弹出提示，绝不干扰手输命令单槽
       if (pendingTerminalKeyIds.delete(msg.commandId)) {
+        if (!msg.ok) {
+          useRelayStore.setState({
+            mirror: {
+              ...mirror,
+              receipt: { commandId: msg.commandId, status: 'failed', reason: msg.reason },
+            },
+          });
+        }
+        return;
+      }
+      // 中断/停止回执：同样不干扰主命令单槽
+      if (pendingInterruptIds.delete(msg.commandId)) {
         if (!msg.ok) {
           useRelayStore.setState({
             mirror: {

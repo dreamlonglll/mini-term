@@ -165,8 +165,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     supportsInputAssist: false,
     supportsAttachments: false,
     supportsQuestionBatch: false,
+    supportsAgentSessions: false,
     projects: [],
     launchers: [],
+    guiDrivers: [],
     mirror: null,
     starting: null,
     startError: null,
@@ -1208,6 +1210,21 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         answers: answers,
       );
 
+  Future<bool> replyApproval({
+    required String requestId,
+    required UiApprovalAction action,
+    String? reason,
+    String? suggestionPayload,
+  }) =>
+      _client.replyApproval(
+        requestId: requestId,
+        action: action,
+        reason: reason,
+        suggestionPayload: suggestionPayload,
+      );
+
+  Future<bool> interruptSession() => _client.interruptSession();
+
   void clearCommandReceipt() => _client.clearCommandReceipt();
 
   void setMirrorViewMode(UiMirrorViewMode mode) =>
@@ -1228,6 +1245,17 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         projectId: projectId,
         projectName: projectName,
         launcherId: launcherId,
+      );
+
+  Future<bool> startGuiSession({
+    required String projectId,
+    required String projectName,
+    required String driver,
+  }) =>
+      _client.startGuiSession(
+        projectId: projectId,
+        projectName: projectName,
+        driver: driver,
       );
 
   Future<bool> resumeAiSession({

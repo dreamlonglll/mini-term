@@ -23,6 +23,22 @@ pub enum MirrorRowKind {
         /// 回流的作答标记（若已作答）。
         marker: Option<Box<MirrorMessage>>,
     },
+    Approval {
+        msg: MirrorMessage,
+        active: bool,
+    },
+    ApprovalResolved {
+        msg: MirrorMessage,
+    },
+    Thinking {
+        msg: MirrorMessage,
+    },
+    Plan {
+        msg: MirrorMessage,
+    },
+    Notice {
+        msg: MirrorMessage,
+    },
     Tools {
         tools: Vec<MirrorMessage>,
     },
@@ -35,6 +51,9 @@ pub struct BuiltMirrorRow {
 }
 
 pub fn is_interrupt_marker(m: &MirrorMessage) -> bool {
+    if m.kind.as_deref() == Some("interrupt") {
+        return true;
+    }
     (m.source == "desktop" || m.source == "mobile")
         && m.content.trim().starts_with(INTERRUPT_PREFIX)
 }
@@ -42,15 +61,20 @@ pub fn is_interrupt_marker(m: &MirrorMessage) -> bool {
 pub fn build_mirror_rows(messages: &[MirrorMessage]) -> Vec<BuiltMirrorRow> {
     let mut markers: HashMap<u64, &MirrorMessage> = HashMap::new();
     let mut last_non_tool: Option<usize> = None;
+    let mut last_non_interaction: Option<usize> = None;
 
     for (i, m) in messages.iter().enumerate() {
-        if m.kind.as_deref() == Some("questionAnswered") {
+        let k = m.kind.as_deref();
+        if k == Some("questionAnswered") {
             if let Some(ref_seq) = m.ref_seq {
                 markers.insert(ref_seq, m);
             }
         }
-        if m.kind.as_deref() != Some("tool") {
+        if k != Some("tool") {
             last_non_tool = Some(i);
+            if k != Some("approval") && k != Some("question") {
+                last_non_interaction = Some(i);
+            }
         }
     }
 
@@ -69,18 +93,27 @@ pub fn build_mirror_rows(messages: &[MirrorMessage]) -> Vec<BuiltMirrorRow> {
     };
 
     for (i, m) in messages.iter().enumerate() {
-        if m.kind.as_deref() == Some("tool") {
+        let k = m.kind.as_deref();
+        if k == Some("tool") {
             tool_group.push(m.clone());
             continue;
         }
         flush_tools(&mut tool_group, &mut rows);
 
-        if m.kind.as_deref() == Some("questionAnswered") {
+        if k == Some("questionAnswered") {
+            if m.ref_seq.is_none() {
+                rows.push(BuiltMirrorRow {
+                    key: m.seq,
+                    kind: MirrorRowKind::Notice { msg: m.clone() },
+                });
+            }
             continue;
         }
-        if m.kind.as_deref() == Some("question") {
+        if k == Some("question") {
             let marker = markers.get(&m.seq).copied().cloned().map(Box::new);
-            let active = last_non_tool == Some(i) && marker.is_none();
+            let is_trailing =
+                last_non_tool == Some(i) || last_non_interaction.is_none_or(|n| i > n);
+            let active = is_trailing && marker.is_none();
             rows.push(BuiltMirrorRow {
                 key: m.seq,
                 kind: MirrorRowKind::Question {
@@ -88,6 +121,47 @@ pub fn build_mirror_rows(messages: &[MirrorMessage]) -> Vec<BuiltMirrorRow> {
                     active,
                     marker,
                 },
+            });
+            continue;
+        }
+        if k == Some("approval") {
+            let is_trailing =
+                last_non_tool == Some(i) || last_non_interaction.is_none_or(|n| i > n);
+            let active = is_trailing && m.approval.is_some();
+            rows.push(BuiltMirrorRow {
+                key: m.seq,
+                kind: MirrorRowKind::Approval {
+                    msg: m.clone(),
+                    active,
+                },
+            });
+            continue;
+        }
+        if k == Some("approvalResolved") {
+            rows.push(BuiltMirrorRow {
+                key: m.seq,
+                kind: MirrorRowKind::ApprovalResolved { msg: m.clone() },
+            });
+            continue;
+        }
+        if k == Some("thinking") {
+            rows.push(BuiltMirrorRow {
+                key: m.seq,
+                kind: MirrorRowKind::Thinking { msg: m.clone() },
+            });
+            continue;
+        }
+        if k == Some("plan") {
+            rows.push(BuiltMirrorRow {
+                key: m.seq,
+                kind: MirrorRowKind::Plan { msg: m.clone() },
+            });
+            continue;
+        }
+        if k == Some("notice") {
+            rows.push(BuiltMirrorRow {
+                key: m.seq,
+                kind: MirrorRowKind::Notice { msg: m.clone() },
             });
             continue;
         }
@@ -110,8 +184,19 @@ pub fn build_mirror_rows(messages: &[MirrorMessage]) -> Vec<BuiltMirrorRow> {
 pub fn has_active_question(rows: &[BuiltMirrorRow]) -> bool {
     for row in rows.iter().rev() {
         match &row.kind {
-            MirrorRowKind::Tools { .. } => continue,
+            MirrorRowKind::Tools { .. } | MirrorRowKind::Approval { .. } => continue,
             MirrorRowKind::Question { active, .. } => return *active,
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn has_active_approval(rows: &[BuiltMirrorRow]) -> bool {
+    for row in rows.iter().rev() {
+        match &row.kind {
+            MirrorRowKind::Tools { .. } | MirrorRowKind::Question { .. } => continue,
+            MirrorRowKind::Approval { msg, active } => return *active && msg.approval.is_some(),
             _ => return false,
         }
     }

@@ -1,5 +1,5 @@
 import { Fragment, useMemo, useState } from 'react';
-import { startAiSession, useRelayStore } from './relay';
+import { startAiSession, startGuiSession, useRelayStore } from './relay';
 import { useT } from './i18n';
 import { useBackLayer } from './navigation';
 import type { MobileProject } from './protocol';
@@ -20,6 +20,7 @@ export function StartSessionSheet({ onClose }: { onClose: () => void }) {
   const t = useT();
   const projects = useRelayStore((s) => s.projects);
   const launchers = useRelayStore((s) => s.launchers);
+  const guiDrivers = useRelayStore((s) => s.guiDrivers);
   const [picked, setPicked] = useState<MobileProject | null>(null);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set<string>());
   // 返回手势:在「选启动器」一步先退回「选项目」,再按一次关掉弹层
@@ -28,13 +29,21 @@ export function StartSessionSheet({ onClose }: { onClose: () => void }) {
 
   const tree = useMemo(() => buildProjectTree(projects), [projects]);
 
-  const launch = (project: MobileProject, launcherId: string) => {
+  const launchTerminal = (project: MobileProject, launcherId: string) => {
     if (startAiSession(project.projectId, project.name, launcherId)) onClose();
   };
 
+  const launchGui = (project: MobileProject, driver: string) => {
+    if (startGuiSession(project.projectId, project.name, driver)) onClose();
+  };
+
   const pickProject = (project: MobileProject) => {
-    if (launchers.length === 1) {
-      launch(project, launchers[0].id);
+    if (guiDrivers.length + launchers.length === 1) {
+      if (guiDrivers.length === 1) {
+        launchGui(project, guiDrivers[0].id);
+      } else if (launchers.length === 1) {
+        launchTerminal(project, launchers[0].id);
+      }
       return;
     }
     setPicked(project);
@@ -110,16 +119,45 @@ export function StartSessionSheet({ onClose }: { onClose: () => void }) {
             <div className="sheet-subtitle">
               {picked.name} · {t('start.pickLauncher')}
             </div>
-            {launchers.map((launcher) => (
-              <button
-                key={launcher.id}
-                className="sheet-row"
-                onClick={() => launch(picked, launcher.id)}
-              >
-                <span className="sheet-row-name">{launcher.name}</span>
-                <span className="pane-chevron">›</span>
-              </button>
-            ))}
+            {guiDrivers.length > 0 && (
+              <>
+                <div className="sheet-section-head">
+                  <span className="sheet-section-title">{t('start.guiSection')}</span>
+                  <span className="sheet-section-hint">{t('start.guiSectionHint')}</span>
+                </div>
+                {guiDrivers.map((drv) => (
+                  <button
+                    key={`gui:${drv.id}`}
+                    className="sheet-row"
+                    onClick={() => launchGui(picked, drv.id)}
+                  >
+                    <span className="sheet-row-name-wrap">
+                      <span className="pane-kind-badge">{t('start.guiBadge')}</span>
+                      <span className="sheet-row-name">{drv.name}</span>
+                    </span>
+                    <span className="pane-chevron">›</span>
+                  </button>
+                ))}
+              </>
+            )}
+            {launchers.length > 0 && (
+              <>
+                <div className="sheet-section-head">
+                  <span className="sheet-section-title">{t('start.terminalSection')}</span>
+                  <span className="sheet-section-hint">{t('start.terminalSectionHint')}</span>
+                </div>
+                {launchers.map((launcher) => (
+                  <button
+                    key={`term:${launcher.id}`}
+                    className="sheet-row"
+                    onClick={() => launchTerminal(picked, launcher.id)}
+                  >
+                    <span className="sheet-row-name">{launcher.name}</span>
+                    <span className="pane-chevron">›</span>
+                  </button>
+                ))}
+              </>
+            )}
           </div>
         ) : (
           <div className="sheet-body">

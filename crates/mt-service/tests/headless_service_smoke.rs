@@ -192,6 +192,8 @@ fn 无头状态模型与移动端中转引擎全链路协同() {
                 pty_id: p.pty_id,
                 attention: p.attention,
                 done_seq: tracker.completion_count(&p.id),
+                session_kind: None,
+                driver: None,
             })
             .collect();
         map.insert("proj-1".to_string(), facets);

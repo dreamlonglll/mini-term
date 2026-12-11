@@ -37,9 +37,11 @@ export {
   answerQuestionBatch,
   clearCommandReceipt,
   closeMirror,
+  interruptSession,
   loadOlderMirror,
   openMirror,
   renamePane,
+  replyApproval,
   sendMobileCommand,
   sendTerminalKey,
   setMirrorViewMode,
@@ -60,7 +62,7 @@ export {
   openProjectHistory,
   refreshProjectHistory,
 } from './history';
-export { resumeAiSession, startAiSession } from './session';
+export { resumeAiSession, startAiSession, startGuiSession } from './session';
 export {
   addAttachments,
   removeAttachment,

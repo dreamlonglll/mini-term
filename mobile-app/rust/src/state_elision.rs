@@ -120,11 +120,15 @@ mod tests {
                 labels: Vec::new(),
                 tool_name: None,
                 tool_target: None,
+                tool_status: None,
+                approval: None,
+                approval_outcome: None,
             }),
             tools: Vec::new(),
             question_active: false,
             question_answered: false,
             answered_labels: Vec::new(),
+            approval_active: false,
         }
     }
 
@@ -132,6 +136,8 @@ mod tests {
         UiMirrorState {
             pane_id: pane_id.into(),
             title: "Claude".into(),
+            session_kind: None,
+            driver: None,
             rows,
             rows_unchanged: false,
             has_more: false,
@@ -139,6 +145,7 @@ mod tests {
             loading_older: false,
             closed: false,
             has_active_question: false,
+            has_active_approval: false,
             pending_command_id: None,
             answered_progress: HashMap::new(),
             receipt: None,
@@ -191,8 +198,10 @@ mod tests {
             supports_input_assist: true,
             supports_attachments: true,
             supports_question_batch: true,
+            supports_agent_sessions: true,
             projects: Vec::new(),
             launchers: Vec::new(),
+            gui_drivers: Vec::new(),
             mirror,
             starting: None,
             start_error: None,

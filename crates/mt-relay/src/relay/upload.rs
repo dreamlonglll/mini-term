@@ -43,6 +43,8 @@ use mt_relay_protocol::{CommandFailReason, DesktopToRelay, UPLOAD_CHUNK_BYTES, U
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
+use crate::host::AgentAttachment;
+
 use super::MobileRelayManager;
 
 /// 接收中的上传这么久没有新块就回收(删半截文件、摘登记,不另行通知)。
@@ -83,8 +85,8 @@ const MAX_DETAIL_CHARS: usize = 300;
 pub struct UploadReceivedPayload {
     pub upload_id: String,
     pub pane_id: String,
-    /// 该 pane 此刻的 PTY(宿主据此判定粘贴目标:本机 / WSL / SSH)
-    pub pty_id: u32,
+    /// 该 pane 此刻的 PTY(终端 pane 为 `Some(pty_id)`，PC 原生 GUI 会话为 `None`)
+    pub pty_id: Option<u32>,
     /// 暂存目录里的定名文件(`mobile-<毫秒>-<清洗过的原名>`,不会覆盖已有文件)。
     /// 宿主可以把它移走(移进项目),落地位置经 [`UploadLanded::local_path`] 告知
     pub local_path: PathBuf,
@@ -150,6 +152,8 @@ struct Upload {
     /// 与迟到的宿主回执凭它认出自己已不在册
     serial: u64,
     pane_id: String,
+    /// 清洗过的展示文件名（供 GUI 会话构建图片/文件引用附件使用）
+    file_name: String,
     stage: Stage,
 }
 
@@ -297,6 +301,46 @@ impl MobileRelayManager {
         Ok(inserts)
     }
 
+    /// 供 PC 原生 GUI 会话取回已就绪附件的落地路径与文件名（与 [`Self::claim_attachments`] 同一原子校验语义）。
+    pub(super) fn claim_agent_attachments(
+        &self,
+        pane_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<AgentAttachment>, CommandFailReason> {
+        let mut map = self.uploads.map.lock();
+        let all_ready = ids.iter().all(|id| {
+            map.get(id).is_some_and(|u| {
+                u.pane_id == pane_id && matches!(u.stage, Stage::Ready { path: Some(_), .. })
+            })
+        });
+        if !all_ready {
+            return Err(CommandFailReason::AttachmentNotReady);
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(Upload {
+                file_name,
+                stage:
+                    Stage::Ready {
+                        path: Some(local_path),
+                        insert_text,
+                        used,
+                        ..
+                    },
+                ..
+            }) = map.get_mut(id)
+            {
+                *used = true;
+                out.push(AgentAttachment {
+                    local_path: local_path.clone(),
+                    name: file_name.clone(),
+                    insert_text: insert_text.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// 与中转断线:丢弃全部接收中 / 落盘中的上传(手机那边已判失败,重连后整份重传);
     /// 就绪的保留,手机重连后还能发。
     pub(super) fn discard_inflight_uploads(&self) {
@@ -436,10 +480,13 @@ pub(super) fn handle_upload_begin(
     let live = manager.pane_paths.lock().clone();
     manager.prune_uploads(&live, Instant::now());
 
-    let Some(pty_id) = manager.pane_ptys.lock().get(&pane_id).copied() else {
+    let pty_id = manager.pane_ptys.lock().get(&pane_id).copied();
+    let is_agent = manager.pane_is_agent.lock().contains(&pane_id);
+    if pty_id.is_none() && !is_agent {
         manager.send_upload_ack(upload_id, 0, Some(UploadFailReason::PaneNotFound));
         return;
-    };
+    }
+    let clean_name = sanitize_upload_name(&file_name);
     let (tx, rx) = mpsc::unbounded_channel();
     let serial = manager.uploads.serial.fetch_add(1, Ordering::Relaxed);
     manager.uploads.map.lock().insert(
@@ -447,6 +494,7 @@ pub(super) fn handle_upload_begin(
         Upload {
             serial,
             pane_id: pane_id.clone(),
+            file_name: clean_name.clone(),
             stage: Stage::Receiving { tx },
         },
     );
@@ -456,7 +504,7 @@ pub(super) fn handle_upload_begin(
         pane_id,
         pty_id,
         size,
-        name: sanitize_upload_name(&file_name),
+        name: clean_name,
         dir: manager.uploads.dir.lock().clone(),
     };
     let task_manager = Arc::clone(manager);
@@ -520,8 +568,8 @@ struct ReceiveJob {
     upload_id: String,
     serial: u64,
     pane_id: String,
-    /// `UploadBegin` 时该 pane 的 PTY(收齐时 pane 换了 PTY 就用新的)
-    pty_id: u32,
+    /// `UploadBegin` 时该 pane 的 PTY(终端 pane 为 Some,GUI 会话为 None)
+    pty_id: Option<u32>,
     size: u64,
     /// 清洗过的原名
     name: String,
@@ -643,7 +691,7 @@ async fn receive_task(
         .lock()
         .get(&job.pane_id)
         .copied()
-        .unwrap_or(job.pty_id);
+        .or(job.pty_id);
     let landing = manager.events.upload_received(UploadReceivedPayload {
         upload_id: job.upload_id.clone(),
         pane_id: job.pane_id,

@@ -144,6 +144,8 @@ mod tests {
             status: status.into(),
             needs_attention: attention,
             done_seq,
+            session_kind: None,
+            driver: None,
         }
     }
 

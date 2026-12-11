@@ -15,7 +15,7 @@ use mt_app_core::agent_session::{
     DriverEvent, ForkMode, ForkOrigin, HistoryFindEntry, InteractionRecord, InteractionReply,
     MessageAttachment, NoticeKind, NoticeLevel, PendingInteraction, PendingRewind, PermissionMode,
     PlanRecordOutcome, QuestionRecordAnswer, QueuedEditOutcome, RailOutlineEntry, ReplyQuote,
-    StatusChangeNotice, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
+    StatusChangeNotice, SubscriptionQuota, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
     build_fork_catch_up_prompt, collect_edit_touched_paths, fork_mode, inherit_turns_for_fork,
     is_skill_reload_command, reconcile_interrupted_on_load, reduce_events_batch,
     with_history_catch_up,
@@ -231,6 +231,8 @@ pub struct AgentSessionManager {
     drivers_probing: Arc<AtomicBool>,
     /// 是否启用真实本机 CLI 探测（生产 `open` 为 true，内存测试为 false 避免受宿主机 PATH 干扰）。
     auto_probe_drivers: bool,
+    /// 各驱动最新一份账户级订阅额度（纯内存态，跨同驱动多页签共享与同步）。
+    driver_quotas: RwLock<HashMap<AgentDriverKind, SubscriptionQuota>>,
 }
 
 impl AgentSessionManager {
@@ -299,6 +301,7 @@ impl AgentSessionManager {
             available_drivers: Arc::new(RwLock::new(None)),
             drivers_probing: Arc::new(AtomicBool::new(false)),
             auto_probe_drivers,
+            driver_quotas: RwLock::new(HashMap::new()),
         });
         mgr.restore_persisted_open_tabs();
         mgr
@@ -513,6 +516,7 @@ impl AgentSessionManager {
         state.model = req.model;
         state.reasoning_effort = req.effort;
         state.permission_mode = req.permission_mode;
+        self.apply_cached_driver_quota(&mut state);
 
         let tab_order = self.next_tab_order();
         self.persist
@@ -594,6 +598,7 @@ impl AgentSessionManager {
         }
 
         let id = state.id.clone();
+        self.apply_cached_driver_quota(&mut state);
         self.persist.enqueue(
             ThreadWritePatch::full_snapshot(&state, true, tab_order),
             true,
@@ -690,6 +695,7 @@ impl AgentSessionManager {
                 portable,
                 owes_history: portable,
             });
+            state.subscription_quota = st.subscription_quota.clone();
             (state, st.turns.first().map(|t| t.seq))
         };
 
@@ -750,6 +756,7 @@ impl AgentSessionManager {
             return Ok(None);
         };
         reconcile_interrupted_on_load(&mut state);
+        self.apply_cached_driver_quota(&mut state);
         let project_id = state.project_id.clone();
         let tab_order = self.next_tab_order();
         self.persist
@@ -2715,6 +2722,9 @@ impl AgentSessionManager {
                     commands: res.commands,
                     skills: res.skills,
                 });
+                if let Some(quota) = res.quota {
+                    events.push(DriverEvent::SubscriptionQuotaUpdated(quota));
+                }
                 Ok((
                     ActiveDriverHandle::Codex {
                         thread_id: res.thread_id,
@@ -2759,7 +2769,7 @@ impl AgentSessionManager {
                     .attach_session(cwd, resume_id, fork, model, effort, mode, drv_tx)
                     .await
                     .context("连接 Antigravity (agy acp) 失败")?;
-                let events = vec![DriverEvent::Initialized {
+                let mut events = vec![DriverEvent::Initialized {
                     cli_session_id: Some(res.session_id.clone()),
                     model: res.model,
                     effort: res.effort,
@@ -2769,6 +2779,15 @@ impl AgentSessionManager {
                     commands: res.commands,
                     skills: res.skills,
                 }];
+                if let Some(quota) = res.quota {
+                    events.push(DriverEvent::SubscriptionQuotaUpdated(quota));
+                }
+                // `agy acp` 握手不带订阅额度，后台异步调一次 `agy usage --json`
+                let agy_pool = Arc::clone(&self.agy_pool);
+                let quota_cwd = cwd.to_path_buf();
+                self.runtime.spawn(async move {
+                    agy_pool.refresh_quota(&quota_cwd, 5_000).await;
+                });
                 Ok((
                     ActiveDriverHandle::Agy {
                         session_id: res.session_id,
@@ -2798,8 +2817,27 @@ impl AgentSessionManager {
         let is_process_exited = events
             .iter()
             .any(|ev| matches!(ev, DriverEvent::ProcessExited { .. }));
+        let mut batch_quota: Option<SubscriptionQuota> = None;
+        for ev in &events {
+            if let DriverEvent::SubscriptionQuotaUpdated(q) = ev
+                && !q.is_empty()
+            {
+                match batch_quota.as_mut() {
+                    Some(acc) => acc.merge_from(q.clone()),
+                    None => batch_quota = Some(q.clone()),
+                }
+            }
+        }
 
-        let (effects, project_id, persist_patch, flush_immediately, next_queued) = {
+        let (
+            effects,
+            project_id,
+            driver_kind,
+            session_cwd,
+            persist_patch,
+            flush_immediately,
+            next_queued,
+        ) = {
             let mut st = slot.state.write();
             let effects = reduce_events_batch(&mut st, events);
             // 队首正被编辑时不发、也不越过它（屏障），编辑结束再补发
@@ -2814,6 +2852,8 @@ impl AgentSessionManager {
             (
                 effects,
                 st.project_id.clone(),
+                st.driver,
+                st.cwd.clone(),
                 persist_patch,
                 flush_immediately,
                 next_queued,
@@ -2914,10 +2954,91 @@ impl AgentSessionManager {
             });
         }
 
+        // 将最新账户级订阅额度同步到同驱动的其它已开页签（并缓存给后续新开页签）
+        if let Some(quota) = batch_quota {
+            self.record_and_propagate_driver_quota(driver_kind, id, quota);
+        }
+
+        // AGY 回合结束后后台刷新一次 `agy usage --json`（单飞 + 2s 节流）
+        if is_turn_completed && driver_kind == AgentDriverKind::AgyAcp {
+            let agy_pool = Arc::clone(&self.agy_pool);
+            self.runtime.spawn(async move {
+                agy_pool.refresh_quota(&session_cwd, 2_000).await;
+            });
+        }
+
         if let Some(queued) = next_queued {
             self.send_submission(id, queued);
         } else if is_turn_completed {
             self.sample_prompt_suggestion_after_turn(id);
+        }
+    }
+
+    fn apply_cached_driver_quota(&self, state: &mut AgentThreadState) {
+        if state.subscription_quota.is_none()
+            && let Some(cached) = self.driver_quotas.read().get(&state.driver).cloned()
+            && !cached.is_empty()
+        {
+            state.subscription_quota = Some(cached);
+        }
+    }
+
+    fn record_and_propagate_driver_quota(
+        &self,
+        driver: AgentDriverKind,
+        origin_id: &AgentSessionId,
+        incoming: SubscriptionQuota,
+    ) {
+        let merged = {
+            let mut map = self.driver_quotas.write();
+            match map.get_mut(&driver) {
+                Some(existing) => {
+                    existing.merge_from(incoming);
+                    existing.clone()
+                }
+                None => {
+                    map.insert(driver, incoming.clone());
+                    incoming
+                }
+            }
+        };
+        let peers: Vec<(AgentSessionId, Arc<SessionSlot>)> = self
+            .sessions
+            .read()
+            .iter()
+            .filter(|(sid, _)| *sid != origin_id)
+            .map(|(sid, slot)| (sid.clone(), Arc::clone(slot)))
+            .collect();
+        for (peer_id, peer_slot) in peers {
+            let update = {
+                let mut st = peer_slot.state.write();
+                if st.driver != driver {
+                    None
+                } else {
+                    let changed = match &mut st.subscription_quota {
+                        Some(existing) => {
+                            let before = existing.clone();
+                            existing.merge_from(merged.clone());
+                            *existing != before
+                        }
+                        None => {
+                            st.subscription_quota = Some(merged.clone());
+                            true
+                        }
+                    };
+                    changed.then(|| st.project_id.clone())
+                }
+            };
+            if let Some(peer_project) = update {
+                peer_slot.bump_revision();
+                self.emit_event(AgentManagerEvent {
+                    session_id: peer_id,
+                    project_id: peer_project,
+                    structural_changed: false,
+                    content_changed: true,
+                    status_notice: None,
+                });
+            }
         }
     }
 

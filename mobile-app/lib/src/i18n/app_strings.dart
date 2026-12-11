@@ -318,8 +318,9 @@ class AppStrings {
   String get activeSessionsTitle => isZh ? '活跃 AI 会话' : 'Active AI Sessions';
   String get sessionsEmptyTitle => isZh ? '当前没有活跃的 AI 会话' : 'No active AI sessions';
   String get sessionsEmptyHint => isZh
-      ? '在桌面端终端启动 Claude / Codex / agy 等 AI 工具，或点右下角「+」远程新开会话。'
-      : 'Start Claude / Codex / agy on your desktop, or tap "+" below to launch a session remotely.';
+      ? '在桌面端终端或 GUI 对话启动 Claude / Codex / agy，或点右下角「+」远程新开会话。'
+      : 'Start Claude / Codex / agy in a desktop terminal or GUI chat, or tap "+" below to launch one remotely.';
+  String get guiSessionBadge => 'GUI';
   String get desktopOfflineTitle => isZh ? '桌面端离线' : 'Desktop offline';
   String get desktopOfflineHint => isZh
       ? 'mini-term 桌面端当前未连接中转，恢复上线后将自动同步。'
@@ -347,7 +348,13 @@ class AppStrings {
   String get startSessionFab => isZh ? '新建会话' : 'New Session';
   String get startSessionTitle => isZh ? '发起新 AI 会话' : 'Start AI Session';
   String get startPickProject => isZh ? '选择项目' : 'Choose Project';
-  String get startPickLauncher => isZh ? '选择 AI 启动器' : 'Choose AI Launcher';
+  String get startPickLauncher => isZh ? '选择会话方式' : 'Choose Session Mode';
+  String get startGuiSection => isZh ? '桌面 GUI 对话' : 'Desktop GUI Chat';
+  String get startGuiSectionHint =>
+      isZh ? '原生对话界面，支持审批卡片（无终端视图）' : 'Native chat with approval cards (no terminal view)';
+  String get startTerminalSection => isZh ? '终端启动器' : 'Terminal Launchers';
+  String get startTerminalSectionHint =>
+      isZh ? '支持对话镜像与终端画面切换' : 'Supports both chat mirror and terminal view';
   String get startAction => isZh ? '立即启动' : 'Launch';
   String get startNoLaunchers =>
       isZh ? '桌面端尚未配置移动端 AI 启动器' : 'No AI launchers configured on desktop';
@@ -414,6 +421,8 @@ class AppStrings {
   String get questionExpired => isZh ? '该提问已在桌面端处理' : 'Already handled on desktop';
   String get questionSingleTag => isZh ? '单选' : 'Single';
   String get questionMultiTag => isZh ? '多选' : 'Multi';
+  String get questionTextTag => isZh ? '填空' : 'Text';
+  String get questionOtherOptionLabel => isZh ? '其他（自定义输入）' : 'Other (type your own)';
   String get questionCustomPlaceholder =>
       isZh ? '输入自定义回答…' : 'Type a custom answer…';
   String get questionCustomRequired =>
@@ -463,6 +472,48 @@ class AppStrings {
       isZh ? '前往终端回答' : 'Open Terminal to Answer';
   String get activityAnswerAbove =>
       isZh ? '请在上方提问卡片选择并提交作答' : 'Select and submit your answer in the card above';
+  String get activityApprovalAbove =>
+      isZh ? 'AI 在等你确认上方的审批卡片' : 'AI is waiting for your approval above';
+
+  // ── PC 原生 GUI 会话专属（审批 / 思考 / 计划 / 停止） ──
+  String get approvalBadge => isZh ? '权限审批' : 'Permission Approval';
+  String get planApprovalBadge => isZh ? '计划审批' : 'Plan Approval';
+  String get planBadge => isZh ? '任务计划' : 'Plan';
+  String get approvalAllowOnce => isZh ? '允许一次' : 'Allow once';
+  String get approvalAllowSession => isZh ? '本会话允许' : 'Allow for session';
+  String get approvalApprovePlan => isZh ? '批准并执行' : 'Approve & run';
+  String get approvalRevisePlan => isZh ? '继续规划' : 'Keep planning';
+  String get approvalDeny => isZh ? '拒绝' : 'Deny';
+  String get approvalCancelTurn => isZh ? '取消回合' : 'Cancel turn';
+  String get approvalReasonPlaceholder =>
+      isZh ? '可选：填写拒绝或补充说明…' : 'Optional reason or note…';
+  String get approvalPlanReasonPlaceholder =>
+      isZh ? '可选：填写修改建议…' : 'Optional revision notes…';
+  String get approvalTargetLabel => isZh ? '目标' : 'Target';
+  String get approvalReasonLabel => isZh ? '原因' : 'Reason';
+  String approvalResolvedLabel(String? outcome) {
+    switch (outcome) {
+      case 'allowed':
+        return isZh ? '已允许' : 'Allowed';
+      case 'allowedForSession':
+        return isZh ? '本会话已允许' : 'Allowed for session';
+      case 'approved':
+        return isZh ? '已批准执行' : 'Plan approved';
+      case 'keepPlanning':
+        return isZh ? '继续规划' : 'Keep planning';
+      case 'denied':
+        return isZh ? '已拒绝' : 'Denied';
+      case 'cancelled':
+        return isZh ? '已取消' : 'Cancelled';
+      default:
+        return isZh ? '已处理' : 'Handled';
+    }
+  }
+
+  String get thinkingSummary => isZh ? '思考过程' : 'Reasoning';
+  String thinkingChars(int count) => isZh ? '$count 字' : '$count chars';
+  String get stopAction => isZh ? '停止' : 'Stop';
+  String get stopTooltip => isZh ? '停止当前 AI 回合' : 'Stop current AI turn';
 
   String toolsSummary(int count) => isZh ? '工具调用 $count 次' : '$count tool calls';
   String toolsLatest(String label) => isZh ? '最近：$label' : 'Latest: $label';
@@ -470,11 +521,14 @@ class AppStrings {
   String get collapseText => isZh ? '收起' : 'Collapse';
 
   String get inputPlaceholder => isZh ? '输入指令，写入桌面终端…' : 'Send instruction to desktop terminal…';
+  String get agentInputPlaceholder =>
+      isZh ? '发送消息给桌面 GUI 会话…' : 'Message the desktop GUI session…';
   String get inputOfflinePlaceholder => isZh ? '桌面端离线，暂时无法发送' : 'Desktop offline';
   String get inputLinkDownPlaceholder => isZh ? '正在重连，暂时无法发送' : 'Reconnecting…';
   String get inputClosedPlaceholder => isZh ? '会话已结束' : 'Session ended';
 
   String get receiptOk => isZh ? '已写入桌面终端' : 'Written to desktop terminal';
+  String get agentReceiptOk => isZh ? '已发送到桌面会话' : 'Sent to desktop session';
   String receiptFail(String? reason) {
     switch (reason) {
       case 'desktopOffline':
@@ -482,9 +536,13 @@ class AppStrings {
       case 'paneNotFound':
         return isZh ? '发送失败：会话已结束或终端已关闭' : 'Failed: pane closed';
       case 'writeFailed':
-        return isZh ? '发送失败：终端写入失败' : 'Failed: terminal write failed';
+        return isZh ? '发送失败：写入失败' : 'Failed: write failed';
       case 'questionNotPending':
         return isZh ? '作答失败：该提问已处理或已失效' : 'Failed: question is no longer pending';
+      case 'interactionNotPending':
+        return isZh ? '操作失败：该审批或交互已处理或已失效' : 'Failed: interaction is no longer pending';
+      case 'notSupported':
+        return isZh ? '当前会话不支持此操作' : 'This action is not supported for this session';
       case 'attachmentNotReady':
         return isZh ? '发送失败：部分附件已失效，请重试或移除' : 'Failed: attachment expired or unavailable';
       default:

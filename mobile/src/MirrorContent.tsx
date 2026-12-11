@@ -1,9 +1,14 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { answerQuestionBatch, setMirrorViewMode, useRelayStore } from './relay';
+import { answerQuestionBatch, replyApproval, setMirrorViewMode, useRelayStore } from './relay';
 import { useT } from './i18n';
 import { Markdown } from './MirrorMarkdown';
 import type { MirrorRow } from './mirrorRows';
-import type { MirrorMessage, MirrorQuestionItem, QuestionAnswerItem } from './protocol';
+import type {
+  ApprovalAction,
+  MirrorMessage,
+  MirrorQuestionItem,
+  QuestionAnswerItem,
+} from './protocol';
 
 function sourceKey(source: string): string {
   switch (source) {
@@ -171,8 +176,20 @@ function isCustomFallbackOption(item: MirrorQuestionItem, oi: number): boolean {
   return label === 'Other' || label === 'Other (type your own)' || label === 'Type your answer here';
 }
 
+function isFreeTextQuestion(item: MirrorQuestionItem): boolean {
+  return item.options.length === 0 && item.allowOther === true;
+}
+
+function hasVirtualOtherOption(item: MirrorQuestionItem): boolean {
+  return (
+    item.options.length > 0 &&
+    item.allowOther === true &&
+    !isCustomFallbackOption(item, item.options.length - 1)
+  );
+}
+
 /**
- * agent 提问卡片:借鉴 t3code 的本地草稿表单交互——单选/多选/Other 自定义文本
+ * agent 提问卡片:借鉴 t3code 的本地草稿表单交互——单选/多选/Other 自定义文本/GUI 纯填空题
  * 均在本地即时切换高亮、支持随时改选,填齐后由底部「提交回答」一次性提交。
  * `readOnly` 模式(历史会话预览)只做只读展示。
  */
@@ -192,6 +209,7 @@ export const QuestionCard = memo(function QuestionCard({
   // 历史/已答/只读卡片永远不可交互:条件短路返回稳定常量,避免发指令或切在线态时惊动全部旧卡片
   const interactive = !readOnly && active && !answered;
   const mirrorOpen = useRelayStore((s) => interactive && s.mirror !== null && !s.mirror.closed);
+  const isAgentSession = useRelayStore((s) => interactive && s.mirror?.sessionKind === 'agent');
   const sending = useRelayStore((s) => interactive && s.mirror?.pendingCommandId != null);
   const progress = useRelayStore((s) =>
     interactive ? (s.mirror?.answeredProgress[msg.seq] ?? 0) : 0,
@@ -201,6 +219,7 @@ export const QuestionCard = memo(function QuestionCard({
   const linkUp = useRelayStore((s) => (interactive ? s.phase === 'connected' : true));
   const supportsTerminalView = useRelayStore((s) => interactive && s.supportsTerminalView);
   const supportsQuestionBatch = useRelayStore((s) => interactive && s.supportsQuestionBatch);
+  const canOpenTerminal = supportsTerminalView && !isAgentSession;
   const chosen = marker?.labels ?? [];
   const canAnswer = interactive && mirrorOpen && desktopOnline !== false && linkUp;
   const time = formatMessageTime(msg.timestamp);
@@ -209,6 +228,7 @@ export const QuestionCard = memo(function QuestionCard({
   const questionId = msg.questionId ?? '';
 
   const [selectedByQ, setSelectedByQ] = useState<Record<number, number[]>>({});
+  const [otherSelectedByQ, setOtherSelectedByQ] = useState<Record<number, boolean>>({});
   const [customByQ, setCustomByQ] = useState<Record<number, string>>({});
   const [submittedDraft, setSubmittedDraft] = useState(false);
   const prevSendingRef = useRef(sending);
@@ -216,6 +236,7 @@ export const QuestionCard = memo(function QuestionCard({
   // 提问身份变更时重置本地草稿
   useEffect(() => {
     setSelectedByQ({});
+    setOtherSelectedByQ({});
     setCustomByQ({});
     setSubmittedDraft(false);
   }, [msg.seq, questionId]);
@@ -234,7 +255,7 @@ export const QuestionCard = memo(function QuestionCard({
   const editable = canAnswer && !sending && !waitingConfirm && Boolean(questionId);
   const hasBlockedMulti = !supportsQuestionBatch && items.some((it) => it.multiSelect === true);
 
-  // 该题选中的是会进输入态的兜底项
+  // 该题选中的是会进输入态的兜底项(终端 CLI 样式)
   const fallbackPicked = (qi: number): boolean => {
     const picked = selectedByQ[qi];
     return picked?.length === 1 && isCustomFallbackOption(items[qi], picked[0]);
@@ -245,20 +266,34 @@ export const QuestionCard = memo(function QuestionCard({
     interactive && !supportsQuestionBatch && qi < total - 1 && fallbackPicked(qi);
 
   let completedCount = 0;
-  // 整组作答时选了兜底项就必须填自定义回答,否则 TUI 停在输入框里
+  // 整组作答时选了兜底项或虚拟「其他」项就必须填自定义回答
   let customMissing = false;
   let legacyCustomBlocked = false;
   for (let qi = 0; qi < total; qi++) {
-    if ((selectedByQ[qi]?.length ?? 0) > 0) completedCount++;
-    if (supportsQuestionBatch && fallbackPicked(qi) && !(customByQ[qi] ?? '').trim()) {
-      customMissing = true;
+    const item = items[qi];
+    const trimmedCustom = (customByQ[qi] ?? '').trim();
+    if (isFreeTextQuestion(item)) {
+      if (trimmedCustom.length > 0) completedCount++;
+    } else {
+      const pickedLen = selectedByQ[qi]?.length ?? 0;
+      const pickedOther = otherSelectedByQ[qi] === true;
+      if (pickedLen > 0 || pickedOther) completedCount++;
+      if (pickedOther && !trimmedCustom) {
+        customMissing = true;
+      }
+      if (supportsQuestionBatch && fallbackPicked(qi) && !trimmedCustom) {
+        customMissing = true;
+      }
+      if (legacyFallbackBlocked(qi)) legacyCustomBlocked = true;
     }
-    if (legacyFallbackBlocked(qi)) legacyCustomBlocked = true;
   }
   const allSelected = total > 0 && completedCount === total && !hasBlockedMulti;
   const allReady = allSelected && !customMissing && !legacyCustomBlocked;
 
   const toggleOption = (qi: number, item: MirrorQuestionItem, oi: number) => {
+    if (!item.multiSelect) {
+      setOtherSelectedByQ((prev) => (prev[qi] ? { ...prev, [qi]: false } : prev));
+    }
     setSelectedByQ((prev) => {
       const cur = prev[qi] ?? [];
       if (item.multiSelect) {
@@ -271,17 +306,38 @@ export const QuestionCard = memo(function QuestionCard({
     });
   };
 
+  const toggleVirtualOther = (qi: number, item: MirrorQuestionItem) => {
+    if (!item.multiSelect) {
+      setSelectedByQ((prev) => ((prev[qi]?.length ?? 0) > 0 ? { ...prev, [qi]: [] } : prev));
+      setOtherSelectedByQ((prev) => ({ ...prev, [qi]: true }));
+    } else {
+      setOtherSelectedByQ((prev) => ({ ...prev, [qi]: !prev[qi] }));
+    }
+  };
+
   const handleSubmit = () => {
     if (!editable || !allReady) return;
     const payload: QuestionAnswerItem[] = [];
     for (let qi = 0; qi < total; qi++) {
       const item = items[qi];
+      if (isFreeTextQuestion(item)) {
+        const trimmed = (customByQ[qi] ?? '').trim();
+        if (!trimmed) return;
+        payload.push({ optionIndices: [], customText: trimmed });
+        continue;
+      }
       const indices = [...(selectedByQ[qi] ?? [])].sort((a, b) => a - b);
-      if (indices.length === 0) return;
+      const pickedOther = otherSelectedByQ[qi] === true;
+      if (indices.length === 0 && !pickedOther) return;
       let customText: string | undefined;
-      if (
+      if (pickedOther) {
+        const trimmed = (customByQ[qi] ?? '').trim();
+        if (!trimmed) return;
+        customText = trimmed;
+      } else if (
         !item.multiSelect &&
         supportsQuestionBatch &&
+        indices.length === 1 &&
         isCustomFallbackOption(item, indices[0])
       ) {
         const trimmed = (customByQ[qi] ?? '').trim();
@@ -307,7 +363,7 @@ export const QuestionCard = memo(function QuestionCard({
             </span>
           )}
         </div>
-        {canAnswer && supportsTerminalView && (
+        {canAnswer && canOpenTerminal && (
           <button
             type="button"
             className="question-terminal-link"
@@ -324,8 +380,15 @@ export const QuestionCard = memo(function QuestionCard({
           items.map((item, qi) => {
             const blockedMulti = item.multiSelect === true && !supportsQuestionBatch;
             const itemEditable = editable && !blockedMulti;
+            const freeText = isFreeTextQuestion(item);
+            const virtualOther = hasVirtualOtherOption(item);
             const picked = selectedByQ[qi] ?? [];
-            const itemDone = answered || picked.length > 0;
+            const pickedOther = otherSelectedByQ[qi] === true;
+            const itemDone =
+              answered ||
+              (freeText
+                ? (customByQ[qi] ?? '').trim().length > 0
+                : picked.length > 0 || (pickedOther && (customByQ[qi] ?? '').trim().length > 0));
             return (
               <div key={qi} className={`question-item${qi > 0 ? ' with-divider' : ''}`}>
                 <div className="question-item-meta">
@@ -336,64 +399,113 @@ export const QuestionCard = memo(function QuestionCard({
                   )}
                   {item.header && <span className="question-header">{item.header}</span>}
                   <span className={`question-mode-tag${item.multiSelect ? ' multi' : ''}`}>
-                    {item.multiSelect
-                      ? t('mirror.question.multiTag')
-                      : t('mirror.question.singleTag')}
+                    {freeText
+                      ? t('mirror.question.textTag')
+                      : item.multiSelect
+                        ? t('mirror.question.multiTag')
+                        : t('mirror.question.singleTag')}
                   </span>
                 </div>
                 <div className="question-text">{item.question}</div>
-                <div className="question-options">
-                  {item.options.map((opt, oi) => {
-                    const confirmedChosen = answered && chosen.includes(opt.label);
-                    const draftChosen = !answered && picked.includes(oi);
-                    const isHighlighted = confirmedChosen || draftChosen;
-                    const showCustomInput =
-                      draftChosen && supportsQuestionBatch && isCustomFallbackOption(item, oi);
-                    return (
-                      <div key={oi} className="question-option-wrap">
+                {freeText ? (
+                  <input
+                    type="text"
+                    className="question-custom-input"
+                    disabled={!itemEditable}
+                    value={customByQ[qi] ?? ''}
+                    placeholder={item.placeholder || t('mirror.question.customPlaceholder')}
+                    onChange={(e) =>
+                      setCustomByQ((prev) => ({ ...prev, [qi]: e.target.value }))
+                    }
+                  />
+                ) : (
+                  <div className="question-options">
+                    {item.options.map((opt, oi) => {
+                      const confirmedChosen = answered && chosen.includes(opt.label);
+                      const draftChosen = !answered && picked.includes(oi);
+                      const isHighlighted = confirmedChosen || draftChosen;
+                      const showCustomInput =
+                        draftChosen && supportsQuestionBatch && isCustomFallbackOption(item, oi);
+                      return (
+                        <div key={oi} className="question-option-wrap">
+                          <button
+                            type="button"
+                            className={`question-option${confirmedChosen ? ' chosen' : draftChosen ? ' selected' : ''}`}
+                            disabled={!itemEditable}
+                            onClick={() => toggleOption(qi, item, oi)}
+                          >
+                            <span
+                              className={`question-indicator${item.multiSelect ? ' checkbox' : ' radio'}${isHighlighted ? ' checked' : ''}`}
+                              aria-hidden="true"
+                            >
+                              {isHighlighted ? '✓' : ''}
+                            </span>
+                            <span className="question-option-body">
+                              <span className="question-option-label">{opt.label}</span>
+                              {opt.description && (
+                                <span className="question-option-desc">{opt.description}</span>
+                              )}
+                            </span>
+                          </button>
+                          {showCustomInput && (
+                            <input
+                              type="text"
+                              className="question-custom-input"
+                              disabled={!itemEditable}
+                              value={customByQ[qi] ?? ''}
+                              placeholder={item.placeholder || t('mirror.question.customPlaceholder')}
+                              onChange={(e) =>
+                                setCustomByQ((prev) => ({ ...prev, [qi]: e.target.value }))
+                              }
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                    {virtualOther && supportsQuestionBatch && (
+                      <div className="question-option-wrap">
                         <button
                           type="button"
-                          className={`question-option${confirmedChosen ? ' chosen' : draftChosen ? ' selected' : ''}`}
+                          className={`question-option${pickedOther ? ' selected' : ''}`}
                           disabled={!itemEditable}
-                          onClick={() => toggleOption(qi, item, oi)}
+                          onClick={() => toggleVirtualOther(qi, item)}
                         >
                           <span
-                            className={`question-indicator${item.multiSelect ? ' checkbox' : ' radio'}${isHighlighted ? ' checked' : ''}`}
+                            className={`question-indicator${item.multiSelect ? ' checkbox' : ' radio'}${pickedOther ? ' checked' : ''}`}
                             aria-hidden="true"
                           >
-                            {isHighlighted ? '✓' : ''}
+                            {pickedOther ? '✓' : ''}
                           </span>
                           <span className="question-option-body">
-                            <span className="question-option-label">{opt.label}</span>
-                            {opt.description && (
-                              <span className="question-option-desc">{opt.description}</span>
-                            )}
+                            <span className="question-option-label">
+                              {t('mirror.question.otherOptionLabel')}
+                            </span>
                           </span>
                         </button>
-                        {showCustomInput && (
+                        {pickedOther && (
                           <input
                             type="text"
                             className="question-custom-input"
                             disabled={!itemEditable}
                             value={customByQ[qi] ?? ''}
-                            placeholder={t('mirror.question.customPlaceholder')}
+                            placeholder={item.placeholder || t('mirror.question.customPlaceholder')}
                             onChange={(e) =>
                               setCustomByQ((prev) => ({ ...prev, [qi]: e.target.value }))
                             }
                           />
                         )}
                       </div>
-                    );
-                  })}
-                </div>
+                    )}
+                  </div>
+                )}
                 {interactive && blockedMulti && (
                   <div className="question-hint-row">
                     <span className="question-hint">
-                      {canAnswer && supportsTerminalView
+                      {canAnswer && canOpenTerminal
                         ? t('mirror.question.multiSelectTerminalHint')
                         : t('mirror.question.multiSelectHint')}
                     </span>
-                    {canAnswer && supportsTerminalView && (
+                    {canAnswer && canOpenTerminal && (
                       <button
                         type="button"
                         className="question-terminal-btn"
@@ -407,11 +519,11 @@ export const QuestionCard = memo(function QuestionCard({
                 {legacyFallbackBlocked(qi) && (
                   <div className="question-hint-row">
                     <span className="question-hint">
-                      {canAnswer && supportsTerminalView
+                      {canAnswer && canOpenTerminal
                         ? t('mirror.question.customLegacyTerminalHint')
                         : t('mirror.question.customLegacyHint')}
                     </span>
-                    {canAnswer && supportsTerminalView && (
+                    {canAnswer && canOpenTerminal && (
                       <button
                         type="button"
                         className="question-terminal-btn"
@@ -464,6 +576,284 @@ export const QuestionCard = memo(function QuestionCard({
   );
 });
 
+/** PC 原生 GUI 会话的工具权限审批 / 计划审批卡片。 */
+export const ApprovalCard = memo(function ApprovalCard({
+  msg,
+  active,
+  readOnly = false,
+}: {
+  msg: MirrorMessage;
+  active: boolean;
+  readOnly?: boolean;
+}) {
+  const t = useT();
+  const approval = msg.approval;
+  const interactive = !readOnly && active && Boolean(approval);
+  const mirrorOpen = useRelayStore((s) => interactive && s.mirror !== null && !s.mirror.closed);
+  const sending = useRelayStore((s) => interactive && s.mirror?.pendingCommandId != null);
+  const desktopOnline = useRelayStore((s) => (interactive ? s.desktopOnline : true));
+  const linkUp = useRelayStore((s) => (interactive ? s.phase === 'connected' : true));
+  const canAct = interactive && mirrorOpen && desktopOnline !== false && linkUp && !sending;
+  const [reason, setReason] = useState('');
+
+  useEffect(() => {
+    setReason('');
+  }, [approval?.requestId]);
+
+  if (!approval) return null;
+  const isPlan = approval.approvalKind === 'plan';
+  const time = formatMessageTime(msg.timestamp);
+  const allowedActions = approval.availableDecisions ?? [];
+  const hasAction = (a: ApprovalAction) =>
+    allowedActions.length === 0 || allowedActions.includes(a);
+
+  const act = (action: ApprovalAction, suggestionPayload?: string) => {
+    if (!canAct) return;
+    replyApproval(
+      approval.requestId,
+      action,
+      action === 'deny' ? reason : undefined,
+      suggestionPayload,
+    );
+  };
+
+  return (
+    <div className="mirror-msg from-assistant">
+      <div className="mirror-msg-source">
+        <span>{t(isPlan ? 'mirror.source.planApproval' : 'mirror.source.approval')}</span>
+        {time && <time className="mirror-msg-time">{time}</time>}
+      </div>
+      <div className={`approval-card${isPlan ? ' is-plan' : ''}${canAct ? '' : ' inactive'}`}>
+        <div className="approval-head">
+          {!isPlan && approval.toolName && (
+            <span className="approval-tool-badge">{approval.toolName}</span>
+          )}
+          <span className="approval-title">{approval.title}</span>
+        </div>
+        {approval.path && (
+          <div className="approval-meta">
+            <span className="approval-meta-label">{t('mirror.approval.targetLabel')}:</span>
+            <code className="approval-meta-value">{approval.path}</code>
+          </div>
+        )}
+        {approval.reason && (
+          <div className="approval-meta">
+            <span className="approval-meta-label">{t('mirror.approval.reasonLabel')}:</span>
+            <span className="approval-meta-value">{approval.reason}</span>
+          </div>
+        )}
+        {approval.detail &&
+          (isPlan ? (
+            <div className="approval-plan-body markdown">
+              <Markdown content={approval.detail} />
+            </div>
+          ) : (
+            <pre className="approval-detail">{approval.detail}</pre>
+          ))}
+        {interactive && (
+          <>
+            <input
+              type="text"
+              className="question-custom-input approval-reason-input"
+              disabled={!canAct}
+              value={reason}
+              placeholder={t(
+                isPlan
+                  ? 'mirror.approval.planReasonPlaceholder'
+                  : 'mirror.approval.reasonPlaceholder',
+              )}
+              onChange={(e) => setReason(e.target.value)}
+            />
+            <div className="approval-actions">
+              {isPlan ? (
+                <>
+                  <button
+                    type="button"
+                    className="approval-btn is-primary"
+                    disabled={!canAct}
+                    onClick={() => act('allowOnce')}
+                  >
+                    {sending ? t('mirror.approval.submitting') : t('mirror.approval.approvePlan')}
+                  </button>
+                  <button
+                    type="button"
+                    className="approval-btn"
+                    disabled={!canAct}
+                    onClick={() => act('deny')}
+                  >
+                    {t('mirror.approval.revisePlan')}
+                  </button>
+                  <button
+                    type="button"
+                    className="approval-btn is-danger"
+                    disabled={!canAct}
+                    onClick={() => act('cancelTurn')}
+                  >
+                    {t('mirror.approval.cancelTurn')}
+                  </button>
+                </>
+              ) : (
+                <>
+                  {hasAction('allowOnce') && (
+                    <button
+                      type="button"
+                      className="approval-btn is-primary"
+                      disabled={!canAct}
+                      onClick={() => act('allowOnce')}
+                    >
+                      {sending ? t('mirror.approval.submitting') : t('mirror.approval.allowOnce')}
+                    </button>
+                  )}
+                  {hasAction('allowForSession') && (
+                    <button
+                      type="button"
+                      className="approval-btn is-secondary"
+                      disabled={!canAct}
+                      onClick={() => act('allowForSession')}
+                    >
+                      {t('mirror.approval.allowSession')}
+                    </button>
+                  )}
+                  {(approval.suggestions ?? []).map((s, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      className="approval-btn is-secondary"
+                      disabled={!canAct}
+                      onClick={() => act('allowWithSuggestion', s.payloadJson)}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                  {hasAction('deny') && (
+                    <button
+                      type="button"
+                      className="approval-btn is-danger"
+                      disabled={!canAct}
+                      onClick={() => act('deny')}
+                    >
+                      {t('mirror.approval.deny')}
+                    </button>
+                  )}
+                  {hasAction('cancelTurn') && (
+                    <button
+                      type="button"
+                      className="approval-btn is-ghost"
+                      disabled={!canAct}
+                      onClick={() => act('cancelTurn')}
+                    >
+                      {t('mirror.approval.cancelTurn')}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
+
+/** 已处理的审批记录摘要行 */
+export const ApprovalResolvedRow = memo(function ApprovalResolvedRow({
+  msg,
+}: {
+  msg: MirrorMessage;
+}) {
+  const t = useT();
+  const outcome = msg.approvalOutcome ?? 'allowed';
+  const tone =
+    outcome === 'allowed' || outcome === 'allowedForSession' || outcome === 'approved'
+      ? 'is-ok'
+      : outcome === 'denied'
+        ? 'is-denied'
+        : 'is-muted';
+  const time = formatMessageTime(msg.timestamp);
+  return (
+    <div className={`approval-resolved ${tone}`} role="note">
+      <span className="approval-resolved-badge">
+        {t(`mirror.approval.resolved.${outcome}`)}
+      </span>
+      {msg.toolName && <span className="approval-resolved-tool">{msg.toolName}</span>}
+      <span className="approval-resolved-text">{msg.toolTarget || msg.content}</span>
+      {time && <time className="mirror-msg-time">{time}</time>}
+    </div>
+  );
+});
+
+/** PC 原生 GUI 会话的思考过程折叠块 */
+export const ThinkingRow = memo(function ThinkingRow({
+  msg,
+  onUserResize,
+}: {
+  msg: MirrorMessage;
+  onUserResize?: (rowKey: number) => void;
+}) {
+  const t = useT();
+  const [expanded, setExpanded] = useState(false);
+  const toggle = () => {
+    setExpanded((v) => !v);
+    requestAnimationFrame(() => onUserResize?.(msg.seq));
+  };
+  return (
+    <div className={`thinking-block${expanded ? ' is-expanded' : ''}`}>
+      <button
+        type="button"
+        className="thinking-head"
+        aria-expanded={expanded}
+        onClick={toggle}
+      >
+        <span className="tool-group-chevron" aria-hidden="true">
+          ›
+        </span>
+        <span className="thinking-title">{t('mirror.thinking.summary')}</span>
+        <span className="thinking-chars">
+          {t('mirror.thinking.chars', { count: msg.content.length })}
+        </span>
+      </button>
+      {expanded && (
+        <div className="thinking-body">
+          <pre className="plain-input thinking-text">{msg.content}</pre>
+        </div>
+      )}
+    </div>
+  );
+});
+
+/** PC 原生 GUI 会话的任务计划卡片 */
+export const PlanRow = memo(function PlanRow({ msg }: { msg: MirrorMessage }) {
+  const t = useT();
+  const time = formatMessageTime(msg.timestamp);
+  return (
+    <div className="mirror-msg from-assistant">
+      <div className="mirror-msg-source">
+        <span>{t('mirror.source.plan')}</span>
+        {time && <time className="mirror-msg-time">{time}</time>}
+      </div>
+      <div className="plan-card markdown">
+        <Markdown content={msg.content} />
+      </div>
+    </div>
+  );
+});
+
+/** PC 原生 GUI 会话的系统提示 / 独立已答提问摘要 */
+export const NoticeRow = memo(function NoticeRow({ msg }: { msg: MirrorMessage }) {
+  const t = useT();
+  const time = formatMessageTime(msg.timestamp);
+  const isAnswered = msg.kind === 'questionAnswered';
+  return (
+    <div className={`mirror-notice${isAnswered ? ' is-answered' : ''}`} role="note">
+      {isAnswered && (
+        <span className="approval-resolved-badge">{t('mirror.question.answered')}</span>
+      )}
+      <span className="mirror-notice-text">{msg.content}</span>
+      {time && <time className="mirror-msg-time">{time}</time>}
+    </div>
+  );
+});
+
 function toolLabel(m: MirrorMessage): string {
   if (!m.toolName) return m.content;
   return m.toolTarget ? `${m.toolName} ${m.toolTarget}` : m.toolName;
@@ -493,6 +883,12 @@ export const ToolGroupRow = memo(function ToolGroupRow({
         <span className="tool-group-chevron" aria-hidden="true">
           ›
         </span>
+        {latest.toolStatus && (
+          <span
+            className={`tool-status-dot is-${latest.toolStatus}`}
+            aria-label={t(`mirror.tools.status.${latest.toolStatus}`)}
+          />
+        )}
         <span className="tool-group-count">
           {t('mirror.tools.summary', { count: tools.length })}
         </span>
@@ -504,6 +900,12 @@ export const ToolGroupRow = memo(function ToolGroupRow({
         <ol className="tool-group-list">
           {tools.map((m) => (
             <li key={m.seq} className="tool-item">
+              {m.toolStatus && (
+                <span
+                  className={`tool-status-dot is-${m.toolStatus}`}
+                  title={t(`mirror.tools.status.${m.toolStatus}`)}
+                />
+              )}
               {m.toolName ? (
                 <>
                   <span className="tool-name">{m.toolName}</span>
@@ -552,6 +954,29 @@ export const MirrorRowList = memo(function MirrorRowList({
                 readOnly={readOnly}
               />
             );
+          case 'approval':
+            return (
+              <ApprovalCard
+                key={row.key}
+                msg={row.msg}
+                active={readOnly ? false : row.active}
+                readOnly={readOnly}
+              />
+            );
+          case 'approvalResolved':
+            return <ApprovalResolvedRow key={row.key} msg={row.msg} />;
+          case 'thinking':
+            return (
+              <ThinkingRow
+                key={row.key}
+                msg={row.msg}
+                onUserResize={readOnly ? undefined : onUserResize}
+              />
+            );
+          case 'plan':
+            return <PlanRow key={row.key} msg={row.msg} />;
+          case 'notice':
+            return <NoticeRow key={row.key} msg={row.msg} />;
           case 'tools':
             return (
               <ToolGroupRow

@@ -629,6 +629,8 @@ impl MirrorParser {
                     })
                     .collect(),
                 multi_select: item.multi_select,
+                allow_other: false,
+                placeholder: None,
             })
             .collect();
         let msg = MirrorMessage {
@@ -1081,7 +1083,7 @@ pub fn history_slice(
 ) -> (Vec<MirrorMessage>, bool) {
     let end = match before_seq {
         None => messages.len(),
-        Some(s) => (s as usize).min(messages.len()),
+        Some(s) => messages.partition_point(|m| m.seq < s),
     };
     let max_total = MIRROR_PAGE_MAX_MESSAGES.max(limit);
     let mut start = end;

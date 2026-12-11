@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 
 use mt_relay_protocol::{
-    AssistFailReason, CommandFailReason, HistoryFailReason, MirrorMessage, MirrorQuestionItem,
-    MirrorQuestionOption, MobileHistorySession, MobileLauncher, MobilePane, MobileProject,
+    ApprovalAction, AssistFailReason, CommandFailReason, HistoryFailReason, MirrorApproval,
+    MirrorApprovalSuggestion, MirrorMessage, MirrorQuestionItem, MirrorQuestionOption,
+    MobileGuiDriver, MobileHistorySession, MobileLauncher, MobilePane, MobileProject,
     MobileProjectFile, MobileRejectReason, MobileSkillItem, StartSessionFailReason, TerminalKey,
     TerminalLine, TerminalSpan, UploadFailReason,
 };
@@ -52,6 +53,8 @@ pub enum UiCommandFailReason {
     PaneNotFound,
     WriteFailed,
     QuestionNotPending,
+    InteractionNotPending,
+    NotSupported,
     AttachmentNotReady,
 }
 
@@ -62,7 +65,42 @@ impl From<CommandFailReason> for UiCommandFailReason {
             CommandFailReason::PaneNotFound => Self::PaneNotFound,
             CommandFailReason::WriteFailed => Self::WriteFailed,
             CommandFailReason::QuestionNotPending => Self::QuestionNotPending,
+            CommandFailReason::InteractionNotPending => Self::InteractionNotPending,
+            CommandFailReason::NotSupported => Self::NotSupported,
             CommandFailReason::AttachmentNotReady => Self::AttachmentNotReady,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiApprovalAction {
+    AllowOnce,
+    AllowForSession,
+    AllowWithSuggestion,
+    Deny,
+    CancelTurn,
+}
+
+impl From<ApprovalAction> for UiApprovalAction {
+    fn from(v: ApprovalAction) -> Self {
+        match v {
+            ApprovalAction::AllowOnce => Self::AllowOnce,
+            ApprovalAction::AllowForSession => Self::AllowForSession,
+            ApprovalAction::AllowWithSuggestion => Self::AllowWithSuggestion,
+            ApprovalAction::Deny => Self::Deny,
+            ApprovalAction::CancelTurn => Self::CancelTurn,
+        }
+    }
+}
+
+impl From<UiApprovalAction> for ApprovalAction {
+    fn from(v: UiApprovalAction) -> Self {
+        match v {
+            UiApprovalAction::AllowOnce => Self::AllowOnce,
+            UiApprovalAction::AllowForSession => Self::AllowForSession,
+            UiApprovalAction::AllowWithSuggestion => Self::AllowWithSuggestion,
+            UiApprovalAction::Deny => Self::Deny,
+            UiApprovalAction::CancelTurn => Self::CancelTurn,
         }
     }
 }
@@ -191,6 +229,10 @@ pub struct UiPane {
     /// `"ai-working"` | `"ai-idle"` | `"error"`
     pub status: String,
     pub needs_attention: bool,
+    /// `"agent"` = PC 原生 GUI 会话（不支持切换终端）；None = 终端会话。
+    pub session_kind: Option<String>,
+    /// GUI 会话驱动标识（`"claude"` / `"codex"` / `"agy"`）。
+    pub driver: Option<String>,
 }
 
 impl From<&MobilePane> for UiPane {
@@ -200,6 +242,8 @@ impl From<&MobilePane> for UiPane {
             title: p.title.clone(),
             status: p.status.clone(),
             needs_attention: p.needs_attention,
+            session_kind: p.session_kind.clone(),
+            driver: p.driver.clone(),
         }
     }
 }
@@ -241,6 +285,77 @@ impl From<&MobileLauncher> for UiLauncher {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiGuiDriver {
+    pub id: String,
+    pub name: String,
+}
+
+impl From<&MobileGuiDriver> for UiGuiDriver {
+    fn from(d: &MobileGuiDriver) -> Self {
+        Self {
+            id: d.id.clone(),
+            name: d.name.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiApprovalSuggestion {
+    pub label: String,
+    pub payload_json: String,
+}
+
+impl From<&MirrorApprovalSuggestion> for UiApprovalSuggestion {
+    fn from(s: &MirrorApprovalSuggestion) -> Self {
+        Self {
+            label: s.label.clone(),
+            payload_json: s.payload_json.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiMirrorApproval {
+    pub request_id: String,
+    /// `"tool"` | `"plan"`
+    pub approval_kind: String,
+    pub tool_name: String,
+    pub title: String,
+    pub detail: String,
+    pub path: Option<String>,
+    pub reason: Option<String>,
+    pub suggestions: Vec<UiApprovalSuggestion>,
+    pub available_decisions: Vec<UiApprovalAction>,
+}
+
+impl From<&MirrorApproval> for UiMirrorApproval {
+    fn from(a: &MirrorApproval) -> Self {
+        Self {
+            request_id: a.request_id.clone(),
+            approval_kind: a.approval_kind.clone(),
+            tool_name: a.tool_name.clone(),
+            title: a.title.clone(),
+            detail: a.detail.clone(),
+            path: a.path.clone(),
+            reason: a.reason.clone(),
+            suggestions: a.suggestions.iter().map(Into::into).collect(),
+            available_decisions: a
+                .available_decisions
+                .iter()
+                .filter_map(|s| match s.as_str() {
+                    "allowOnce" => Some(UiApprovalAction::AllowOnce),
+                    "allowForSession" => Some(UiApprovalAction::AllowForSession),
+                    "allowWithSuggestion" => Some(UiApprovalAction::AllowWithSuggestion),
+                    "deny" => Some(UiApprovalAction::Deny),
+                    "cancelTurn" => Some(UiApprovalAction::CancelTurn),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiQuestionOption {
     pub label: String,
     pub description: String,
@@ -261,6 +376,8 @@ pub struct UiQuestionItem {
     pub header: String,
     pub options: Vec<UiQuestionOption>,
     pub multi_select: bool,
+    pub allow_other: bool,
+    pub placeholder: Option<String>,
 }
 
 impl From<&MirrorQuestionItem> for UiQuestionItem {
@@ -270,6 +387,8 @@ impl From<&MirrorQuestionItem> for UiQuestionItem {
             header: q.header.clone(),
             options: q.options.iter().map(Into::into).collect(),
             multi_select: q.multi_select,
+            allow_other: q.allow_other,
+            placeholder: q.placeholder.clone(),
         }
     }
 }
@@ -287,6 +406,9 @@ pub struct UiMirrorMessage {
     pub labels: Vec<String>,
     pub tool_name: Option<String>,
     pub tool_target: Option<String>,
+    pub tool_status: Option<String>,
+    pub approval: Option<UiMirrorApproval>,
+    pub approval_outcome: Option<String>,
 }
 
 impl From<&MirrorMessage> for UiMirrorMessage {
@@ -303,6 +425,9 @@ impl From<&MirrorMessage> for UiMirrorMessage {
             labels: m.labels.clone(),
             tool_name: m.tool_name.clone(),
             tool_target: m.tool_target.clone(),
+            tool_status: m.tool_status.clone(),
+            approval: m.approval.as_ref().map(Into::into),
+            approval_outcome: m.approval_outcome.clone(),
         }
     }
 }
@@ -312,6 +437,11 @@ pub enum UiMirrorRowKind {
     Message,
     Interrupt,
     Question,
+    Approval,
+    ApprovalResolved,
+    Thinking,
+    Plan,
+    Notice,
     Tools,
 }
 
@@ -319,7 +449,7 @@ pub enum UiMirrorRowKind {
 pub struct UiMirrorRow {
     pub key: i64,
     pub kind: UiMirrorRowKind,
-    /// `Message` / `Interrupt` / `Question` 时非空。
+    /// `Message` / `Interrupt` / `Question` / `Approval` / `ApprovalResolved` / `Thinking` / `Plan` / `Notice` 时非空。
     pub message: Option<UiMirrorMessage>,
     /// `Tools` 时非空。
     pub tools: Vec<UiMirrorMessage>,
@@ -328,28 +458,34 @@ pub struct UiMirrorRow {
     /// `Question` 时已回流的作答标签列表；`question_answered` 为 true 且 `answered_labels` 为空表示「已处理」。
     pub question_answered: bool,
     pub answered_labels: Vec<String>,
+    /// `Approval` 时是否仍可点击审批。
+    pub approval_active: bool,
 }
 
 impl From<&BuiltMirrorRow> for UiMirrorRow {
     fn from(row: &BuiltMirrorRow) -> Self {
+        let simple = |kind: UiMirrorRowKind, msg: &MirrorMessage| Self {
+            key: row.key as i64,
+            kind,
+            message: Some(msg.into()),
+            tools: Vec::new(),
+            question_active: false,
+            question_answered: false,
+            answered_labels: Vec::new(),
+            approval_active: false,
+        };
         match &row.kind {
-            MirrorRowKind::Message { msg } => Self {
-                key: row.key as i64,
-                kind: UiMirrorRowKind::Message,
-                message: Some(msg.into()),
-                tools: Vec::new(),
-                question_active: false,
-                question_answered: false,
-                answered_labels: Vec::new(),
-            },
-            MirrorRowKind::Interrupt { msg } => Self {
-                key: row.key as i64,
-                kind: UiMirrorRowKind::Interrupt,
-                message: Some(msg.into()),
-                tools: Vec::new(),
-                question_active: false,
-                question_answered: false,
-                answered_labels: Vec::new(),
+            MirrorRowKind::Message { msg } => simple(UiMirrorRowKind::Message, msg),
+            MirrorRowKind::Interrupt { msg } => simple(UiMirrorRowKind::Interrupt, msg),
+            MirrorRowKind::ApprovalResolved { msg } => {
+                simple(UiMirrorRowKind::ApprovalResolved, msg)
+            }
+            MirrorRowKind::Thinking { msg } => simple(UiMirrorRowKind::Thinking, msg),
+            MirrorRowKind::Plan { msg } => simple(UiMirrorRowKind::Plan, msg),
+            MirrorRowKind::Notice { msg } => simple(UiMirrorRowKind::Notice, msg),
+            MirrorRowKind::Approval { msg, active } => Self {
+                approval_active: *active,
+                ..simple(UiMirrorRowKind::Approval, msg)
             },
             MirrorRowKind::Question {
                 msg,
@@ -366,6 +502,7 @@ impl From<&BuiltMirrorRow> for UiMirrorRow {
                     .as_ref()
                     .map(|m| m.labels.clone())
                     .unwrap_or_default(),
+                approval_active: false,
             },
             MirrorRowKind::Tools { tools } => Self {
                 key: row.key as i64,
@@ -375,6 +512,7 @@ impl From<&BuiltMirrorRow> for UiMirrorRow {
                 question_active: false,
                 question_answered: false,
                 answered_labels: Vec::new(),
+                approval_active: false,
             },
         }
     }
@@ -713,6 +851,9 @@ pub struct UiAttachment {
 pub struct UiMirrorState {
     pub pane_id: String,
     pub title: String,
+    /// `"agent"` = PC 原生 GUI 会话（禁止切换终端）；None = 终端会话。
+    pub session_kind: Option<String>,
+    pub driver: Option<String>,
     pub rows: Vec<UiMirrorRow>,
     /// 为 true 时 `rows` 被省略为空：与上一份送达 Flutter 的同一 pane 的行完全相同，
     /// 接收方应沿用上一份的行（见 Dart `mergeElidedState`）。核心快照里恒为 false。
@@ -722,6 +863,7 @@ pub struct UiMirrorState {
     pub loading_older: bool,
     pub closed: bool,
     pub has_active_question: bool,
+    pub has_active_approval: bool,
     pub pending_command_id: Option<String>,
     pub answered_progress: HashMap<i64, u32>,
     pub receipt: Option<UiCommandReceipt>,
@@ -791,8 +933,10 @@ pub struct UiState {
     pub supports_input_assist: bool,
     pub supports_attachments: bool,
     pub supports_question_batch: bool,
+    pub supports_agent_sessions: bool,
     pub projects: Vec<UiProject>,
     pub launchers: Vec<UiLauncher>,
+    pub gui_drivers: Vec<UiGuiDriver>,
     pub mirror: Option<UiMirrorState>,
     pub starting: Option<UiStartSessionState>,
     pub start_error: Option<UiStartError>,

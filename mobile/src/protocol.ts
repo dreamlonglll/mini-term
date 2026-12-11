@@ -226,6 +226,40 @@ export interface MobileUploadCancel {
   uploadId: string;
 }
 
+/** 移动端对 GUI 会话挂起审批卡片的决策动作 */
+export type ApprovalAction =
+  | 'allowOnce'
+  | 'allowForSession'
+  | 'allowWithSuggestion'
+  | 'deny'
+  | 'cancelTurn';
+
+/** 响应 GUI 会话的工具权限审批或计划审批(回执复用 commandReceipt) */
+export interface MobileReplyApproval {
+  type: 'replyApproval';
+  paneId: string;
+  commandId: string;
+  requestId: string;
+  action: ApprovalAction;
+  reason?: string;
+  suggestionPayload?: string;
+}
+
+/** 停止/打断当前执行中的 AI 回合(回执复用 commandReceipt) */
+export interface MobileInterruptSession {
+  type: 'interruptSession';
+  paneId: string;
+  commandId: string;
+}
+
+/** 在指定项目新建一个 PC 原生 GUI AI 会话(回执复用 startSessionReceipt) */
+export interface MobileStartGuiSession {
+  type: 'startGuiSession';
+  requestId: string;
+  projectId: string;
+  driver: string;
+}
+
 export type MobileToRelay =
   | MobileHello
   | MobileSubscribePane
@@ -246,7 +280,10 @@ export type MobileToRelay =
   | MobileRequestProjectSkills
   | MobileUploadBegin
   | MobileUploadChunk
-  | MobileUploadCancel;
+  | MobileUploadCancel
+  | MobileReplyApproval
+  | MobileInterruptSession
+  | MobileStartGuiSession;
 
 // ── 中转 → 移动端 ──
 
@@ -294,6 +331,10 @@ export interface MobilePane {
    * 原生移动端据此发「任务完成」系统通知;PWA 目前不用。0 不上 wire,缺省按 0 处理。
    */
   doneSeq?: number;
+  /** 会话宿主种类: "agent" = 桌面原生 GUI 会话(无终端可切换);缺省 / "terminal" = 终端会话 */
+  sessionKind?: string;
+  /** GUI 会话底层驱动标识("claude" | "codex" | "agy"),终端会话缺省 */
+  driver?: string;
 }
 
 export interface MobileProject {
@@ -313,6 +354,12 @@ export interface MobileProject {
 
 /** 可用的 AI 启动器:只有 id 与展示名,命令与 shell 永远留在桌面端 */
 export interface MobileLauncher {
+  id: string;
+  name: string;
+}
+
+/** 桌面端可用的 GUI 会话驱动(本机已探测到的 CLI,供手机端 `+` 直接发起 GUI 会话) */
+export interface MobileGuiDriver {
   id: string;
   name: string;
 }
@@ -339,6 +386,10 @@ export interface MobileSessionsSnapshot {
   supportsAttachments?: boolean;
   /** 桌面端是否支持「提问卡片整组批量作答(含多选与自定义文本)」(旧桌面端 / 旧中转缺省 false) */
   supportsQuestionBatch?: boolean;
+  /** 本机探测到的可用 GUI 会话驱动名单(旧桌面端 / 旧中转缺省为空) */
+  guiDrivers?: MobileGuiDriver[];
+  /** 桌面端是否支持「PC 原生 GUI 会话」(旧桌面端 / 旧中转缺省 false) */
+  supportsAgentSessions?: boolean;
 }
 
 export interface MobileSessionsDelta {
@@ -367,6 +418,30 @@ export interface MirrorQuestionItem {
    * 整组提交,否则回退到终端视图作答;多选题不追加自定义兜底项
    */
   multiSelect: boolean;
+  /** GUI 会话提问是否允许填写选项之外的自定义回答(无选项的纯填空题恒为 true) */
+  allowOther?: boolean;
+  /** 自定义手填框占位文案(缺省由前端使用本地化默认文案) */
+  placeholder?: string;
+}
+
+/** 审批请求附带的协议进阶放行建议 */
+export interface MirrorApprovalSuggestion {
+  label: string;
+  payloadJson: string;
+}
+
+/** GUI 会话挂起中的工具权限审批或计划审批卡片 */
+export interface MirrorApproval {
+  requestId: string;
+  /** "tool" | "plan" */
+  approvalKind: string;
+  toolName: string;
+  title: string;
+  detail?: string;
+  path?: string;
+  reason?: string;
+  suggestions?: MirrorApprovalSuggestion[];
+  availableDecisions?: string[];
 }
 
 /** 镜像中的一条消息。seq 在一次绑定内从 0 连续递增,分页以此为锚 */
@@ -395,6 +470,12 @@ export interface MirrorMessage {
   toolName?: string;
   /** kind="tool" 时的一行目标摘要(文件路径 / 命令首行 / 搜索词…),可缺省 */
   toolTarget?: string;
+  /** kind="tool" 时的实时状态("running" | "waitingApproval" | "completed" | "failed" | "denied" | "interrupted") */
+  toolStatus?: string;
+  /** kind="approval" 时的结构化审批卡片载荷 */
+  approval?: MirrorApproval;
+  /** kind="approvalResolved" 时的审批结果 */
+  approvalOutcome?: string;
 }
 
 export interface MobileMirrorSnapshot {
@@ -406,6 +487,12 @@ export interface MobileMirrorSnapshot {
 
 export interface MobileMirrorAppend {
   type: 'mirrorAppend';
+  paneId: string;
+  messages: MirrorMessage[];
+}
+
+export interface MobileMirrorUpsert {
+  type: 'mirrorUpsert';
   paneId: string;
   messages: MirrorMessage[];
 }
@@ -428,7 +515,9 @@ export type CommandFailReason =
   | 'paneNotFound'
   | 'writeFailed'
   | 'questionNotPending'
-  | 'attachmentNotReady';
+  | 'attachmentNotReady'
+  | 'interactionNotPending'
+  | 'notSupported';
 
 /** 指令回执:ok = 已写入桌面终端(AI 真正接收以镜像回流为准) */
 export interface MobileCommandReceipt {
@@ -609,6 +698,7 @@ export type RelayToMobile =
   | MobileSessionsDelta
   | MobileMirrorSnapshot
   | MobileMirrorAppend
+  | MobileMirrorUpsert
   | MobileMirrorHistory
   | MobilePaneClosed
   | MobileCommandReceipt

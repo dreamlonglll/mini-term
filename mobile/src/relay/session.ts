@@ -56,8 +56,24 @@ export function onProjectsChanged() {
   // 得跟着走,否则正在看的这个会话还挂着旧名字
   if (mirror) {
     const current = findPane(projects, mirror.paneId);
-    if (current && current.title !== mirror.title) {
-      useRelayStore.setState({ mirror: { ...mirror, title: current.title } });
+    if (current) {
+      const nextViewMode = current.sessionKind === 'agent' ? 'chat' : mirror.viewMode;
+      if (
+        current.title !== mirror.title ||
+        current.sessionKind !== mirror.sessionKind ||
+        current.driver !== mirror.driver ||
+        nextViewMode !== mirror.viewMode
+      ) {
+        useRelayStore.setState({
+          mirror: {
+            ...mirror,
+            title: current.title,
+            sessionKind: current.sessionKind,
+            driver: current.driver,
+            viewMode: nextViewMode,
+          },
+        });
+      }
     }
   }
 
@@ -82,7 +98,7 @@ export function onProjectsChanged() {
     };
   }
   if (Object.keys(patch).length > 0) useRelayStore.setState(patch);
-  openMirror(pane.paneId, pane.title);
+  openMirror(pane.paneId, pane.title, pane.sessionKind, pane.driver);
 }
 
 export function handleStartSessionReceipt(msg: MobileStartSessionReceipt) {
@@ -127,6 +143,29 @@ export function startAiSession(
 }
 
 /**
+ * 发起一次 PC 原生 GUI 会话（Claude Code / Codex / Antigravity）。
+ * 复用 `starting` 进行态与 15 秒超时，pane 出现在活跃快照里即自动进入对话页。
+ */
+export function startGuiSession(
+  projectId: string,
+  projectName: string,
+  driver: string,
+): boolean {
+  const { phase, desktopOnline, starting } = useRelayStore.getState();
+  if (starting) return false;
+  if (phase !== 'connected' || desktopOnline === false) return false;
+
+  const requestId = newRequestId();
+  useRelayStore.setState({
+    starting: { requestId, mode: 'start', projectName, paneId: null },
+    startError: null,
+  });
+  sendToRelay({ type: 'startGuiSession', requestId, projectId, driver });
+  armStartTimeout(requestId);
+  return true;
+}
+
+/**
  * 基于历史会话发起继续对话:
  * - 若该会话此刻正跑在某个活跃 AI pane 里,直接打开那个 pane 的实时镜像;
  * - 否则向桌面端发 `resumeAiSession`,复用 `starting` 进行态与 15 秒超时,
@@ -142,7 +181,7 @@ export function resumeAiSession(
   if (live) {
     clearHistoryPreviewTimer();
     useRelayStore.setState({ historyPreview: null });
-    openMirror(live.paneId, live.title);
+    openMirror(live.paneId, live.title, live.sessionKind, live.driver);
     return true;
   }
   if (!session.canResume) return false;

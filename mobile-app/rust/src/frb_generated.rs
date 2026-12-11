@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1441548530;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1791575728;
 
 // Section: executor
 
@@ -561,6 +561,64 @@ fn wire__crate__api__MobileRelayClient_default_impl(
                     let output_ok = Ok::<_, ()>(crate::api::MobileRelayClient::default())?;
                     std::result::Result::Ok(output_ok)
                 })())
+            }
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_interrupt_session_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_interrupt_session",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = Ok::<_, ()>(
+                            crate::api::MobileRelayClient::interrupt_session(&*api_that_guard)
+                                .await,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -1232,6 +1290,74 @@ fn wire__crate__api__MobileRelayClient_rename_pane_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_reply_approval_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_reply_approval",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_request_id = <String>::sse_decode(&mut deserializer);
+            let api_action = <crate::api::types::UiApprovalAction>::sse_decode(&mut deserializer);
+            let api_reason = <Option<String>>::sse_decode(&mut deserializer);
+            let api_suggestion_payload = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = Ok::<_, ()>(
+                            crate::api::MobileRelayClient::reply_approval(
+                                &*api_that_guard,
+                                api_request_id,
+                                api_action,
+                                api_reason,
+                                api_suggestion_payload,
+                            )
+                            .await,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_request_project_files_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -1749,6 +1875,72 @@ fn wire__crate__api__MobileRelayClient_start_ai_session_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_start_gui_session_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_start_gui_session",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_project_id = <String>::sse_decode(&mut deserializer);
+            let api_project_name = <String>::sse_decode(&mut deserializer);
+            let api_driver = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = Ok::<_, ()>(
+                            crate::api::MobileRelayClient::start_gui_session(
+                                &*api_that_guard,
+                                api_project_id,
+                                api_project_name,
+                                api_driver,
+                            )
+                            .await,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_subscribe_state_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2071,6 +2263,34 @@ impl SseDecode for Vec<(String, Vec<crate::api::types::UiAttachment>)> {
     }
 }
 
+impl SseDecode for Vec<crate::api::types::UiApprovalAction> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiApprovalAction>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::UiApprovalSuggestion> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiApprovalSuggestion>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::types::UiAttachment> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2078,6 +2298,18 @@ impl SseDecode for Vec<crate::api::types::UiAttachment> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::types::UiAttachment>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::UiGuiDriver> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::UiGuiDriver>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -2443,6 +2675,19 @@ impl SseDecode for Option<crate::api::types::UiHistoryPreviewState> {
     }
 }
 
+impl SseDecode for Option<crate::api::types::UiMirrorApproval> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiMirrorApproval>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::types::UiMirrorMessage> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2569,6 +2814,33 @@ impl SseDecode for u8 {
     }
 }
 
+impl SseDecode for crate::api::types::UiApprovalAction {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::types::UiApprovalAction::AllowOnce,
+            1 => crate::api::types::UiApprovalAction::AllowForSession,
+            2 => crate::api::types::UiApprovalAction::AllowWithSuggestion,
+            3 => crate::api::types::UiApprovalAction::Deny,
+            4 => crate::api::types::UiApprovalAction::CancelTurn,
+            _ => unreachable!("Invalid variant for UiApprovalAction: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiApprovalSuggestion {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_label = <String>::sse_decode(deserializer);
+        let mut var_payloadJson = <String>::sse_decode(deserializer);
+        return crate::api::types::UiApprovalSuggestion {
+            label: var_label,
+            payload_json: var_payloadJson,
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::UiAssistFailReason {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2675,7 +2947,9 @@ impl SseDecode for crate::api::types::UiCommandFailReason {
             1 => crate::api::types::UiCommandFailReason::PaneNotFound,
             2 => crate::api::types::UiCommandFailReason::WriteFailed,
             3 => crate::api::types::UiCommandFailReason::QuestionNotPending,
-            4 => crate::api::types::UiCommandFailReason::AttachmentNotReady,
+            4 => crate::api::types::UiCommandFailReason::InteractionNotPending,
+            5 => crate::api::types::UiCommandFailReason::NotSupported,
+            6 => crate::api::types::UiCommandFailReason::AttachmentNotReady,
             _ => unreachable!("Invalid variant for UiCommandFailReason: {}", inner),
         };
     }
@@ -2729,6 +3003,18 @@ impl SseDecode for crate::api::types::UiFilesAssistState {
             files: var_files,
             truncated: var_truncated,
             error: var_error,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::UiGuiDriver {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        return crate::api::types::UiGuiDriver {
+            id: var_id,
+            name: var_name,
         };
     }
 }
@@ -2830,6 +3116,34 @@ impl SseDecode for crate::api::types::UiLauncher {
     }
 }
 
+impl SseDecode for crate::api::types::UiMirrorApproval {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_requestId = <String>::sse_decode(deserializer);
+        let mut var_approvalKind = <String>::sse_decode(deserializer);
+        let mut var_toolName = <String>::sse_decode(deserializer);
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_detail = <String>::sse_decode(deserializer);
+        let mut var_path = <Option<String>>::sse_decode(deserializer);
+        let mut var_reason = <Option<String>>::sse_decode(deserializer);
+        let mut var_suggestions =
+            <Vec<crate::api::types::UiApprovalSuggestion>>::sse_decode(deserializer);
+        let mut var_availableDecisions =
+            <Vec<crate::api::types::UiApprovalAction>>::sse_decode(deserializer);
+        return crate::api::types::UiMirrorApproval {
+            request_id: var_requestId,
+            approval_kind: var_approvalKind,
+            tool_name: var_toolName,
+            title: var_title,
+            detail: var_detail,
+            path: var_path,
+            reason: var_reason,
+            suggestions: var_suggestions,
+            available_decisions: var_availableDecisions,
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::UiMirrorMessage {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2844,6 +3158,10 @@ impl SseDecode for crate::api::types::UiMirrorMessage {
         let mut var_labels = <Vec<String>>::sse_decode(deserializer);
         let mut var_toolName = <Option<String>>::sse_decode(deserializer);
         let mut var_toolTarget = <Option<String>>::sse_decode(deserializer);
+        let mut var_toolStatus = <Option<String>>::sse_decode(deserializer);
+        let mut var_approval =
+            <Option<crate::api::types::UiMirrorApproval>>::sse_decode(deserializer);
+        let mut var_approvalOutcome = <Option<String>>::sse_decode(deserializer);
         return crate::api::types::UiMirrorMessage {
             seq: var_seq,
             source: var_source,
@@ -2856,6 +3174,9 @@ impl SseDecode for crate::api::types::UiMirrorMessage {
             labels: var_labels,
             tool_name: var_toolName,
             tool_target: var_toolTarget,
+            tool_status: var_toolStatus,
+            approval: var_approval,
+            approval_outcome: var_approvalOutcome,
         };
     }
 }
@@ -2871,6 +3192,7 @@ impl SseDecode for crate::api::types::UiMirrorRow {
         let mut var_questionActive = <bool>::sse_decode(deserializer);
         let mut var_questionAnswered = <bool>::sse_decode(deserializer);
         let mut var_answeredLabels = <Vec<String>>::sse_decode(deserializer);
+        let mut var_approvalActive = <bool>::sse_decode(deserializer);
         return crate::api::types::UiMirrorRow {
             key: var_key,
             kind: var_kind,
@@ -2879,6 +3201,7 @@ impl SseDecode for crate::api::types::UiMirrorRow {
             question_active: var_questionActive,
             question_answered: var_questionAnswered,
             answered_labels: var_answeredLabels,
+            approval_active: var_approvalActive,
         };
     }
 }
@@ -2891,7 +3214,12 @@ impl SseDecode for crate::api::types::UiMirrorRowKind {
             0 => crate::api::types::UiMirrorRowKind::Message,
             1 => crate::api::types::UiMirrorRowKind::Interrupt,
             2 => crate::api::types::UiMirrorRowKind::Question,
-            3 => crate::api::types::UiMirrorRowKind::Tools,
+            3 => crate::api::types::UiMirrorRowKind::Approval,
+            4 => crate::api::types::UiMirrorRowKind::ApprovalResolved,
+            5 => crate::api::types::UiMirrorRowKind::Thinking,
+            6 => crate::api::types::UiMirrorRowKind::Plan,
+            7 => crate::api::types::UiMirrorRowKind::Notice,
+            8 => crate::api::types::UiMirrorRowKind::Tools,
             _ => unreachable!("Invalid variant for UiMirrorRowKind: {}", inner),
         };
     }
@@ -2902,6 +3230,8 @@ impl SseDecode for crate::api::types::UiMirrorState {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_paneId = <String>::sse_decode(deserializer);
         let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_sessionKind = <Option<String>>::sse_decode(deserializer);
+        let mut var_driver = <Option<String>>::sse_decode(deserializer);
         let mut var_rows = <Vec<crate::api::types::UiMirrorRow>>::sse_decode(deserializer);
         let mut var_rowsUnchanged = <bool>::sse_decode(deserializer);
         let mut var_hasMore = <bool>::sse_decode(deserializer);
@@ -2909,6 +3239,7 @@ impl SseDecode for crate::api::types::UiMirrorState {
         let mut var_loadingOlder = <bool>::sse_decode(deserializer);
         let mut var_closed = <bool>::sse_decode(deserializer);
         let mut var_hasActiveQuestion = <bool>::sse_decode(deserializer);
+        let mut var_hasActiveApproval = <bool>::sse_decode(deserializer);
         let mut var_pendingCommandId = <Option<String>>::sse_decode(deserializer);
         let mut var_answeredProgress =
             <std::collections::HashMap<i64, u32>>::sse_decode(deserializer);
@@ -2921,6 +3252,8 @@ impl SseDecode for crate::api::types::UiMirrorState {
         return crate::api::types::UiMirrorState {
             pane_id: var_paneId,
             title: var_title,
+            session_kind: var_sessionKind,
+            driver: var_driver,
             rows: var_rows,
             rows_unchanged: var_rowsUnchanged,
             has_more: var_hasMore,
@@ -2928,6 +3261,7 @@ impl SseDecode for crate::api::types::UiMirrorState {
             loading_older: var_loadingOlder,
             closed: var_closed,
             has_active_question: var_hasActiveQuestion,
+            has_active_approval: var_hasActiveApproval,
             pending_command_id: var_pendingCommandId,
             answered_progress: var_answeredProgress,
             receipt: var_receipt,
@@ -2957,11 +3291,15 @@ impl SseDecode for crate::api::types::UiPane {
         let mut var_title = <String>::sse_decode(deserializer);
         let mut var_status = <String>::sse_decode(deserializer);
         let mut var_needsAttention = <bool>::sse_decode(deserializer);
+        let mut var_sessionKind = <Option<String>>::sse_decode(deserializer);
+        let mut var_driver = <Option<String>>::sse_decode(deserializer);
         return crate::api::types::UiPane {
             pane_id: var_paneId,
             title: var_title,
             status: var_status,
             needs_attention: var_needsAttention,
+            session_kind: var_sessionKind,
+            driver: var_driver,
         };
     }
 }
@@ -3084,11 +3422,15 @@ impl SseDecode for crate::api::types::UiQuestionItem {
         let mut var_header = <String>::sse_decode(deserializer);
         let mut var_options = <Vec<crate::api::types::UiQuestionOption>>::sse_decode(deserializer);
         let mut var_multiSelect = <bool>::sse_decode(deserializer);
+        let mut var_allowOther = <bool>::sse_decode(deserializer);
+        let mut var_placeholder = <Option<String>>::sse_decode(deserializer);
         return crate::api::types::UiQuestionItem {
             question: var_question,
             header: var_header,
             options: var_options,
             multi_select: var_multiSelect,
+            allow_other: var_allowOther,
+            placeholder: var_placeholder,
         };
     }
 }
@@ -3256,8 +3598,10 @@ impl SseDecode for crate::api::types::UiState {
         let mut var_supportsInputAssist = <bool>::sse_decode(deserializer);
         let mut var_supportsAttachments = <bool>::sse_decode(deserializer);
         let mut var_supportsQuestionBatch = <bool>::sse_decode(deserializer);
+        let mut var_supportsAgentSessions = <bool>::sse_decode(deserializer);
         let mut var_projects = <Vec<crate::api::types::UiProject>>::sse_decode(deserializer);
         let mut var_launchers = <Vec<crate::api::types::UiLauncher>>::sse_decode(deserializer);
+        let mut var_guiDrivers = <Vec<crate::api::types::UiGuiDriver>>::sse_decode(deserializer);
         let mut var_mirror = <Option<crate::api::types::UiMirrorState>>::sse_decode(deserializer);
         let mut var_starting =
             <Option<crate::api::types::UiStartSessionState>>::sse_decode(deserializer);
@@ -3290,8 +3634,10 @@ impl SseDecode for crate::api::types::UiState {
             supports_input_assist: var_supportsInputAssist,
             supports_attachments: var_supportsAttachments,
             supports_question_batch: var_supportsQuestionBatch,
+            supports_agent_sessions: var_supportsAgentSessions,
             projects: var_projects,
             launchers: var_launchers,
+            gui_drivers: var_guiDrivers,
             mirror: var_mirror,
             starting: var_starting,
             start_error: var_startError,
@@ -3440,43 +3786,61 @@ fn pde_ffi_dispatcher_primary_impl(
             data_len,
         ),
         10 => wire__crate__api__MobileRelayClient_default_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__MobileRelayClient_pair_with_link_impl(
+        11 => wire__crate__api__MobileRelayClient_interrupt_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        23 => {
+        19 => wire__crate__api__MobileRelayClient_pair_with_link_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        24 => {
             wire__crate__api__MobileRelayClient_rename_pane_impl(port, ptr, rust_vec_len, data_len)
         }
-        26 => wire__crate__api__MobileRelayClient_resume_ai_session_impl(
+        25 => wire__crate__api__MobileRelayClient_reply_approval_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        29 => {
+        28 => wire__crate__api__MobileRelayClient_resume_ai_session_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        31 => {
             wire__crate__api__MobileRelayClient_send_command_impl(port, ptr, rust_vec_len, data_len)
         }
-        30 => wire__crate__api__MobileRelayClient_send_terminal_key_impl(
+        32 => wire__crate__api__MobileRelayClient_send_terminal_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        32 => wire__crate__api__MobileRelayClient_start_ai_session_impl(
+        34 => wire__crate__api__MobileRelayClient_start_ai_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        33 => wire__crate__api__MobileRelayClient_subscribe_state_impl(
+        35 => wire__crate__api__MobileRelayClient_start_gui_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        36 => {
+        36 => wire__crate__api__MobileRelayClient_subscribe_state_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        39 => {
             wire__crate__api__types__ui_assist_state_default_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -3512,60 +3876,60 @@ fn pde_ffi_dispatcher_sync_impl(
             rust_vec_len,
             data_len,
         ),
-        11 => wire__crate__api__MobileRelayClient_load_older_history_preview_impl(
+        12 => wire__crate__api__MobileRelayClient_load_older_history_preview_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        12 => {
+        13 => {
             wire__crate__api__MobileRelayClient_load_older_mirror_impl(ptr, rust_vec_len, data_len)
         }
-        13 => wire__crate__api__MobileRelayClient_new_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__MobileRelayClient_on_app_resumed_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__MobileRelayClient_open_history_preview_impl(
+        14 => wire__crate__api__MobileRelayClient_new_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__MobileRelayClient_on_app_resumed_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__MobileRelayClient_open_history_preview_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        16 => wire__crate__api__MobileRelayClient_open_mirror_impl(ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__MobileRelayClient_open_project_history_impl(
+        17 => wire__crate__api__MobileRelayClient_open_mirror_impl(ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__MobileRelayClient_open_project_history_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        19 => wire__crate__api__MobileRelayClient_refresh_project_history_impl(
+        20 => wire__crate__api__MobileRelayClient_refresh_project_history_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        20 => {
+        21 => {
             wire__crate__api__MobileRelayClient_refresh_sessions_impl(ptr, rust_vec_len, data_len)
         }
-        21 => {
+        22 => {
             wire__crate__api__MobileRelayClient_remove_attachment_impl(ptr, rust_vec_len, data_len)
         }
-        22 => wire__crate__api__MobileRelayClient_remove_desktop_impl(ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__MobileRelayClient_request_project_files_impl(
+        23 => wire__crate__api__MobileRelayClient_remove_desktop_impl(ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__MobileRelayClient_request_project_files_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        25 => wire__crate__api__MobileRelayClient_request_project_skills_impl(
+        27 => wire__crate__api__MobileRelayClient_request_project_skills_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        27 => {
+        29 => {
             wire__crate__api__MobileRelayClient_retry_attachment_impl(ptr, rust_vec_len, data_len)
         }
-        28 => wire__crate__api__MobileRelayClient_retry_now_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__MobileRelayClient_set_mirror_view_mode_impl(
+        30 => wire__crate__api__MobileRelayClient_retry_now_impl(ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__MobileRelayClient_set_mirror_view_mode_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        34 => wire__crate__api__MobileRelayClient_switch_desktop_impl(ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__parse_pairing_url_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__MobileRelayClient_switch_desktop_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__parse_pairing_url_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3587,6 +3951,51 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<MobileRelayClient>> for Mobile
     }
 }
 
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiApprovalAction {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::AllowOnce => 0.into_dart(),
+            Self::AllowForSession => 1.into_dart(),
+            Self::AllowWithSuggestion => 2.into_dart(),
+            Self::Deny => 3.into_dart(),
+            Self::CancelTurn => 4.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiApprovalAction
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiApprovalAction>
+    for crate::api::types::UiApprovalAction
+{
+    fn into_into_dart(self) -> crate::api::types::UiApprovalAction {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiApprovalSuggestion {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.label.into_into_dart().into_dart(),
+            self.payload_json.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiApprovalSuggestion
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiApprovalSuggestion>
+    for crate::api::types::UiApprovalSuggestion
+{
+    fn into_into_dart(self) -> crate::api::types::UiApprovalSuggestion {
+        self
+    }
+}
 // Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::UiAssistFailReason {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
@@ -3724,7 +4133,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiCommandFailReason {
             Self::PaneNotFound => 1.into_dart(),
             Self::WriteFailed => 2.into_dart(),
             Self::QuestionNotPending => 3.into_dart(),
-            Self::AttachmentNotReady => 4.into_dart(),
+            Self::InteractionNotPending => 4.into_dart(),
+            Self::NotSupported => 5.into_dart(),
+            Self::AttachmentNotReady => 6.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3807,6 +4218,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiFilesAssistState>
     for crate::api::types::UiFilesAssistState
 {
     fn into_into_dart(self) -> crate::api::types::UiFilesAssistState {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiGuiDriver {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiGuiDriver
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiGuiDriver>
+    for crate::api::types::UiGuiDriver
+{
+    fn into_into_dart(self) -> crate::api::types::UiGuiDriver {
         self
     }
 }
@@ -3933,6 +4365,34 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiLauncher>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorApproval {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.request_id.into_into_dart().into_dart(),
+            self.approval_kind.into_into_dart().into_dart(),
+            self.tool_name.into_into_dart().into_dart(),
+            self.title.into_into_dart().into_dart(),
+            self.detail.into_into_dart().into_dart(),
+            self.path.into_into_dart().into_dart(),
+            self.reason.into_into_dart().into_dart(),
+            self.suggestions.into_into_dart().into_dart(),
+            self.available_decisions.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiMirrorApproval
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiMirrorApproval>
+    for crate::api::types::UiMirrorApproval
+{
+    fn into_into_dart(self) -> crate::api::types::UiMirrorApproval {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorMessage {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -3947,6 +4407,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorMessage {
             self.labels.into_into_dart().into_dart(),
             self.tool_name.into_into_dart().into_dart(),
             self.tool_target.into_into_dart().into_dart(),
+            self.tool_status.into_into_dart().into_dart(),
+            self.approval.into_into_dart().into_dart(),
+            self.approval_outcome.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3973,6 +4436,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorRow {
             self.question_active.into_into_dart().into_dart(),
             self.question_answered.into_into_dart().into_dart(),
             self.answered_labels.into_into_dart().into_dart(),
+            self.approval_active.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3995,7 +4459,12 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorRowKind {
             Self::Message => 0.into_dart(),
             Self::Interrupt => 1.into_dart(),
             Self::Question => 2.into_dart(),
-            Self::Tools => 3.into_dart(),
+            Self::Approval => 3.into_dart(),
+            Self::ApprovalResolved => 4.into_dart(),
+            Self::Thinking => 5.into_dart(),
+            Self::Plan => 6.into_dart(),
+            Self::Notice => 7.into_dart(),
+            Self::Tools => 8.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -4017,6 +4486,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorState {
         [
             self.pane_id.into_into_dart().into_dart(),
             self.title.into_into_dart().into_dart(),
+            self.session_kind.into_into_dart().into_dart(),
+            self.driver.into_into_dart().into_dart(),
             self.rows.into_into_dart().into_dart(),
             self.rows_unchanged.into_into_dart().into_dart(),
             self.has_more.into_into_dart().into_dart(),
@@ -4024,6 +4495,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiMirrorState {
             self.loading_older.into_into_dart().into_dart(),
             self.closed.into_into_dart().into_dart(),
             self.has_active_question.into_into_dart().into_dart(),
+            self.has_active_approval.into_into_dart().into_dart(),
             self.pending_command_id.into_into_dart().into_dart(),
             self.answered_progress.into_into_dart().into_dart(),
             self.receipt.into_into_dart().into_dart(),
@@ -4074,6 +4546,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiPane {
             self.title.into_into_dart().into_dart(),
             self.status.into_into_dart().into_dart(),
             self.needs_attention.into_into_dart().into_dart(),
+            self.session_kind.into_into_dart().into_dart(),
+            self.driver.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4245,6 +4719,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiQuestionItem {
             self.header.into_into_dart().into_dart(),
             self.options.into_into_dart().into_dart(),
             self.multi_select.into_into_dart().into_dart(),
+            self.allow_other.into_into_dart().into_dart(),
+            self.placeholder.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4490,8 +4966,10 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiState {
             self.supports_input_assist.into_into_dart().into_dart(),
             self.supports_attachments.into_into_dart().into_dart(),
             self.supports_question_batch.into_into_dart().into_dart(),
+            self.supports_agent_sessions.into_into_dart().into_dart(),
             self.projects.into_into_dart().into_dart(),
             self.launchers.into_into_dart().into_dart(),
+            self.gui_drivers.into_into_dart().into_dart(),
             self.mirror.into_into_dart().into_dart(),
             self.starting.into_into_dart().into_dart(),
             self.start_error.into_into_dart().into_dart(),
@@ -4777,12 +5255,42 @@ impl SseEncode for Vec<(String, Vec<crate::api::types::UiAttachment>)> {
     }
 }
 
+impl SseEncode for Vec<crate::api::types::UiApprovalAction> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiApprovalAction>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiApprovalSuggestion> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiApprovalSuggestion>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::types::UiAttachment> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::types::UiAttachment>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::UiGuiDriver> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::UiGuiDriver>::sse_encode(item, serializer);
         }
     }
 }
@@ -5067,6 +5575,16 @@ impl SseEncode for Option<crate::api::types::UiHistoryPreviewState> {
     }
 }
 
+impl SseEncode for Option<crate::api::types::UiMirrorApproval> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiMirrorApproval>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::types::UiMirrorMessage> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5174,6 +5692,33 @@ impl SseEncode for u8 {
     }
 }
 
+impl SseEncode for crate::api::types::UiApprovalAction {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::types::UiApprovalAction::AllowOnce => 0,
+                crate::api::types::UiApprovalAction::AllowForSession => 1,
+                crate::api::types::UiApprovalAction::AllowWithSuggestion => 2,
+                crate::api::types::UiApprovalAction::Deny => 3,
+                crate::api::types::UiApprovalAction::CancelTurn => 4,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::types::UiApprovalSuggestion {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.label, serializer);
+        <String>::sse_encode(self.payload_json, serializer);
+    }
+}
+
 impl SseEncode for crate::api::types::UiAssistFailReason {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5274,7 +5819,9 @@ impl SseEncode for crate::api::types::UiCommandFailReason {
                 crate::api::types::UiCommandFailReason::PaneNotFound => 1,
                 crate::api::types::UiCommandFailReason::WriteFailed => 2,
                 crate::api::types::UiCommandFailReason::QuestionNotPending => 3,
-                crate::api::types::UiCommandFailReason::AttachmentNotReady => 4,
+                crate::api::types::UiCommandFailReason::InteractionNotPending => 4,
+                crate::api::types::UiCommandFailReason::NotSupported => 5,
+                crate::api::types::UiCommandFailReason::AttachmentNotReady => 6,
                 _ => {
                     unimplemented!("");
                 }
@@ -5323,6 +5870,14 @@ impl SseEncode for crate::api::types::UiFilesAssistState {
         <Vec<crate::api::types::UiProjectFile>>::sse_encode(self.files, serializer);
         <bool>::sse_encode(self.truncated, serializer);
         <Option<crate::api::types::UiAssistFailReason>>::sse_encode(self.error, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiGuiDriver {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.name, serializer);
     }
 }
 
@@ -5394,6 +5949,24 @@ impl SseEncode for crate::api::types::UiLauncher {
     }
 }
 
+impl SseEncode for crate::api::types::UiMirrorApproval {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.request_id, serializer);
+        <String>::sse_encode(self.approval_kind, serializer);
+        <String>::sse_encode(self.tool_name, serializer);
+        <String>::sse_encode(self.title, serializer);
+        <String>::sse_encode(self.detail, serializer);
+        <Option<String>>::sse_encode(self.path, serializer);
+        <Option<String>>::sse_encode(self.reason, serializer);
+        <Vec<crate::api::types::UiApprovalSuggestion>>::sse_encode(self.suggestions, serializer);
+        <Vec<crate::api::types::UiApprovalAction>>::sse_encode(
+            self.available_decisions,
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::types::UiMirrorMessage {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5408,6 +5981,9 @@ impl SseEncode for crate::api::types::UiMirrorMessage {
         <Vec<String>>::sse_encode(self.labels, serializer);
         <Option<String>>::sse_encode(self.tool_name, serializer);
         <Option<String>>::sse_encode(self.tool_target, serializer);
+        <Option<String>>::sse_encode(self.tool_status, serializer);
+        <Option<crate::api::types::UiMirrorApproval>>::sse_encode(self.approval, serializer);
+        <Option<String>>::sse_encode(self.approval_outcome, serializer);
     }
 }
 
@@ -5421,6 +5997,7 @@ impl SseEncode for crate::api::types::UiMirrorRow {
         <bool>::sse_encode(self.question_active, serializer);
         <bool>::sse_encode(self.question_answered, serializer);
         <Vec<String>>::sse_encode(self.answered_labels, serializer);
+        <bool>::sse_encode(self.approval_active, serializer);
     }
 }
 
@@ -5432,7 +6009,12 @@ impl SseEncode for crate::api::types::UiMirrorRowKind {
                 crate::api::types::UiMirrorRowKind::Message => 0,
                 crate::api::types::UiMirrorRowKind::Interrupt => 1,
                 crate::api::types::UiMirrorRowKind::Question => 2,
-                crate::api::types::UiMirrorRowKind::Tools => 3,
+                crate::api::types::UiMirrorRowKind::Approval => 3,
+                crate::api::types::UiMirrorRowKind::ApprovalResolved => 4,
+                crate::api::types::UiMirrorRowKind::Thinking => 5,
+                crate::api::types::UiMirrorRowKind::Plan => 6,
+                crate::api::types::UiMirrorRowKind::Notice => 7,
+                crate::api::types::UiMirrorRowKind::Tools => 8,
                 _ => {
                     unimplemented!("");
                 }
@@ -5447,6 +6029,8 @@ impl SseEncode for crate::api::types::UiMirrorState {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.pane_id, serializer);
         <String>::sse_encode(self.title, serializer);
+        <Option<String>>::sse_encode(self.session_kind, serializer);
+        <Option<String>>::sse_encode(self.driver, serializer);
         <Vec<crate::api::types::UiMirrorRow>>::sse_encode(self.rows, serializer);
         <bool>::sse_encode(self.rows_unchanged, serializer);
         <bool>::sse_encode(self.has_more, serializer);
@@ -5454,6 +6038,7 @@ impl SseEncode for crate::api::types::UiMirrorState {
         <bool>::sse_encode(self.loading_older, serializer);
         <bool>::sse_encode(self.closed, serializer);
         <bool>::sse_encode(self.has_active_question, serializer);
+        <bool>::sse_encode(self.has_active_approval, serializer);
         <Option<String>>::sse_encode(self.pending_command_id, serializer);
         <std::collections::HashMap<i64, u32>>::sse_encode(self.answered_progress, serializer);
         <Option<crate::api::types::UiCommandReceipt>>::sse_encode(self.receipt, serializer);
@@ -5486,6 +6071,8 @@ impl SseEncode for crate::api::types::UiPane {
         <String>::sse_encode(self.title, serializer);
         <String>::sse_encode(self.status, serializer);
         <bool>::sse_encode(self.needs_attention, serializer);
+        <Option<String>>::sse_encode(self.session_kind, serializer);
+        <Option<String>>::sse_encode(self.driver, serializer);
     }
 }
 
@@ -5585,6 +6172,8 @@ impl SseEncode for crate::api::types::UiQuestionItem {
         <String>::sse_encode(self.header, serializer);
         <Vec<crate::api::types::UiQuestionOption>>::sse_encode(self.options, serializer);
         <bool>::sse_encode(self.multi_select, serializer);
+        <bool>::sse_encode(self.allow_other, serializer);
+        <Option<String>>::sse_encode(self.placeholder, serializer);
     }
 }
 
@@ -5732,8 +6321,10 @@ impl SseEncode for crate::api::types::UiState {
         <bool>::sse_encode(self.supports_input_assist, serializer);
         <bool>::sse_encode(self.supports_attachments, serializer);
         <bool>::sse_encode(self.supports_question_batch, serializer);
+        <bool>::sse_encode(self.supports_agent_sessions, serializer);
         <Vec<crate::api::types::UiProject>>::sse_encode(self.projects, serializer);
         <Vec<crate::api::types::UiLauncher>>::sse_encode(self.launchers, serializer);
+        <Vec<crate::api::types::UiGuiDriver>>::sse_encode(self.gui_drivers, serializer);
         <Option<crate::api::types::UiMirrorState>>::sse_encode(self.mirror, serializer);
         <Option<crate::api::types::UiStartSessionState>>::sse_encode(self.starting, serializer);
         <Option<crate::api::types::UiStartError>>::sse_encode(self.start_error, serializer);

@@ -14,6 +14,7 @@ import {
   attachmentSendGate,
   clearCommandReceipt,
   closeMirror,
+  interruptSession,
   loadOlderMirror,
   requestProjectFiles,
   requestProjectSkills,
@@ -32,6 +33,7 @@ import { isAtBottom, MirrorRowList, MirrorSkeleton } from './MirrorContent';
 import { TerminalView } from './TerminalView';
 import {
   buildMirrorRows,
+  hasActiveApproval,
   hasAnswerableQuestion,
   resolveMirrorActivity,
   type MirrorRow,
@@ -48,8 +50,8 @@ import {
 } from './inputAssist';
 import type { MirrorMessage, MobileSkillItem } from './protocol';
 
-/** 镜像滚动区尾部的轻量状态指示:working = AI 工作中;answer = 等你作答上方提问 */
-type ScrollIndicator = 'working' | 'answer';
+/** 镜像滚动区尾部的轻量状态指示:working = AI 工作中;answer = 等你作答;approval = 等你审批 */
+type ScrollIndicator = 'working' | 'answer' | 'approval';
 
 /**
  * 当前镜像 pane 的状态字符串与待处理位,取自会话列表结构快照。
@@ -75,6 +77,16 @@ function selectPaneAttention(s: ReturnType<typeof useRelayStore.getState>): bool
   return false;
 }
 
+function selectPaneSessionKind(s: ReturnType<typeof useRelayStore.getState>): string | undefined {
+  const m = s.mirror;
+  if (!m) return undefined;
+  for (const project of s.projects) {
+    const pane = project.panes.find((p) => p.paneId === m.paneId);
+    if (pane) return pane.sessionKind;
+  }
+  return m.sessionKind;
+}
+
 /**
  * 尾部状态行。按状态换 key 重新挂载,每次切换都自下而上滑入——方向性位移,
  * 不做从透明起播的淡入(深色背景上读起来像闪烁)。
@@ -93,11 +105,16 @@ const ActivityIndicator = memo(function ActivityIndicator({ kind }: { kind: Scro
       </div>
     );
   }
-  // 已有一张可作答的卡片:卡片本身就是醒目的黄框,这里只轻声指个路,不再抢眼
   return (
     <div className="mirror-activity is-answer" role="status">
       <span aria-hidden="true">↑</span>
-      <span>{t('mirror.activity.answerQuestion')}</span>
+      <span>
+        {t(
+          kind === 'approval'
+            ? 'mirror.activity.answerApproval'
+            : 'mirror.activity.answerQuestion',
+        )}
+      </span>
     </div>
   );
 });
@@ -198,12 +215,15 @@ const CommandComposer = memo(function CommandComposer() {
   const t = useT();
   // 细粒度订阅:只关心开关、paneId、输入辅助能力与发送回执,AI 推新消息时不打扰正在输入的输入框
   const paneId = useRelayStore((s) => s.mirror?.paneId ?? '');
+  const isAgentSession = useRelayStore((s) => s.mirror?.sessionKind === 'agent');
+  const paneStatus = useRelayStore(selectPaneStatus);
   const mirrorAvailable = useRelayStore((s) => s.mirror !== null && !s.mirror.closed);
   const receipt = useRelayStore((s) => s.mirror?.receipt ?? null);
   const sending = useRelayStore((s) => s.mirror?.pendingCommandId != null);
   const desktopOnline = useRelayStore((s) => s.desktopOnline);
   const supportsInputAssist = useRelayStore((s) => s.supportsInputAssist);
   const supportsAttachments = useRelayStore((s) => s.supportsAttachments);
+  const supportsAgentSessions = useRelayStore((s) => s.supportsAgentSessions);
   // 与中转的链路在重连:输入框照常可写(草稿不丢、键盘不收起),只是发不出去
   const linkDown = useRelayStore(selectLinkDown);
 
@@ -423,7 +443,10 @@ const CommandComposer = memo(function CommandComposer() {
   if (receipt) {
     switch (receipt.status) {
       case 'ok':
-        notice = { text: t('mirror.receiptOk'), tone: 'ok' };
+        notice = {
+          text: t(isAgentSession ? 'mirror.agentReceiptOk' : 'mirror.receiptOk'),
+          tone: 'ok',
+        };
         break;
       case 'failed':
         notice = { text: t(`mirror.receiptFail.${receipt.reason ?? 'writeFailed'}`), tone: 'fail' };
@@ -433,6 +456,12 @@ const CommandComposer = memo(function CommandComposer() {
         break;
     }
   }
+  const canStopAgent =
+    isAgentSession &&
+    supportsAgentSessions &&
+    paneStatus === 'ai-working' &&
+    !disabled &&
+    !linkDown;
 
   const assistLoading =
     trigger?.kind === 'file'
@@ -656,7 +685,7 @@ const CommandComposer = memo(function CommandComposer() {
           className="composer-input"
           value={text}
           rows={1}
-          placeholder={t('mirror.inputPlaceholder')}
+          placeholder={t(isAgentSession ? 'mirror.agentInputPlaceholder' : 'mirror.inputPlaceholder')}
           disabled={disabled}
           onChange={(e) => {
             setText(e.target.value);
@@ -705,6 +734,17 @@ const CommandComposer = memo(function CommandComposer() {
             }
           }}
         />
+        {canStopAgent && (
+          <button
+            type="button"
+            className="composer-stop"
+            title={t('mirror.stopAria')}
+            aria-label={t('mirror.stopAria')}
+            onClick={() => interruptSession()}
+          >
+            {t('mirror.stop')}
+          </button>
+        )}
         <button
           className="composer-send"
           disabled={sendBlocked || sendGate !== 'ok'}
@@ -754,6 +794,10 @@ export function MirrorView() {
   const linkDown = useRelayStore(selectLinkDown);
   const paneStatus = useRelayStore(selectPaneStatus);
   const paneNeedsAttention = useRelayStore(selectPaneAttention);
+  const paneSessionKind = useRelayStore(selectPaneSessionKind);
+  const mirrorSessionKind = useRelayStore((s) => s.mirror?.sessionKind);
+  const isAgentSession = mirrorSessionKind === 'agent' || paneSessionKind === 'agent';
+  const canUseTerminal = supportsTerminalView && !isAgentSession;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   // 加载更早历史的补偿锚点:head = 请求时的首条消息对象,height = 插入前的 scrollHeight
@@ -764,6 +808,7 @@ export function MirrorView() {
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<number>>(() => new Set());
 
   const rows = useMemo(() => buildMirrorRows(messages, rowsCache.current), [messages]);
+  const activeApproval = useMemo(() => hasActiveApproval(rows), [rows]);
   const answerableQuestion = useMemo(
     () => hasAnswerableQuestion(rows, supportsQuestionBatch),
     [rows, supportsQuestionBatch],
@@ -775,14 +820,18 @@ export function MirrorView() {
     paneStatus,
     needsAttention: paneNeedsAttention,
     hasAnswerableQuestion: answerableQuestion,
+    hasActiveApproval: activeApproval,
+    isAgentSession,
   });
-  const isTerminalGuide = activity === 'terminalGuide';
-  const canOpenTerminal = supportsTerminalView && !closed;
-  const showTerminalDot = viewMode === 'chat' && isTerminalGuide && canOpenTerminal;
+  const isTerminalGuide = activity === 'terminalGuide' && !isAgentSession;
+  const canOpenTerminal = canUseTerminal && !closed;
+  const effectiveViewMode = canUseTerminal ? viewMode : 'chat';
+  const showTerminalDot = effectiveViewMode === 'chat' && isTerminalGuide && canOpenTerminal;
   const showEmptyTerminalGuide = loaded && rows.length === 0 && isTerminalGuide;
-  const showPinnedTerminalGuide = viewMode === 'chat' && isTerminalGuide && !showEmptyTerminalGuide;
+  const showPinnedTerminalGuide =
+    effectiveViewMode === 'chat' && isTerminalGuide && !showEmptyTerminalGuide;
   const scrollIndicator: ScrollIndicator | null =
-    activity === 'working' || activity === 'answer' ? activity : null;
+    activity === 'working' || activity === 'answer' || activity === 'approval' ? activity : null;
   const openTerminalView = useCallback(() => setMirrorViewMode('terminal'), []);
 
   useLayoutEffect(() => {
@@ -902,15 +951,18 @@ export function MirrorView() {
           title={t('sessions.rename.action')}
           onClick={() => setRenaming(true)}
         >
-          {title}
+          {isAgentSession && (
+            <span className="pane-kind-badge mirror-kind-badge">{t('sessions.guiBadge')}</span>
+          )}
+          <span className="mirror-title-text">{title}</span>
         </button>
-        {supportsTerminalView && (
+        {canUseTerminal && (
           <div className="mirror-mode-switch" role="tablist">
             <button
               type="button"
               role="tab"
-              aria-selected={viewMode === 'chat'}
-              className={`mirror-mode-btn${viewMode === 'chat' ? ' is-active' : ''}`}
+              aria-selected={effectiveViewMode === 'chat'}
+              className={`mirror-mode-btn${effectiveViewMode === 'chat' ? ' is-active' : ''}`}
               onClick={() => setMirrorViewMode('chat')}
             >
               {t('mirror.view.chat')}
@@ -918,8 +970,8 @@ export function MirrorView() {
             <button
               type="button"
               role="tab"
-              aria-selected={viewMode === 'terminal'}
-              className={`mirror-mode-btn${viewMode === 'terminal' ? ' is-active' : ''}${showTerminalDot ? ' is-attention' : ''}`}
+              aria-selected={effectiveViewMode === 'terminal'}
+              className={`mirror-mode-btn${effectiveViewMode === 'terminal' ? ' is-active' : ''}${showTerminalDot ? ' is-attention' : ''}`}
               onClick={openTerminalView}
             >
               <span>{t('mirror.view.terminal')}</span>
@@ -948,7 +1000,7 @@ export function MirrorView() {
         </div>
       )}
 
-      {viewMode === 'terminal' ? (
+      {effectiveViewMode === 'terminal' ? (
         <TerminalView />
       ) : (
         <>
