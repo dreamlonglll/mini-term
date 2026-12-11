@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2742;
+pub const ZH_ENTRY_COUNT: usize = 2743;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2742;
+pub const EN_ENTRY_COUNT: usize = 2743;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -230,6 +230,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("noticeForkContextDelivered", "{agent} 已收到分叉前的对话作为上下文。"),
     ("noticeForkFallbackPortable", "{agent} 没能复制这段对话（{err}），已改为开启新的上下文：发第一条消息时会把分叉前的对话作为上下文一起交过去。"),
     ("noticeInterruptedOnRestart", "上次运行在结束前被中断。"),
+    ("noticePiSessionMissing", "找不到这个 pi 会话的记录文件，已开启新的上下文：pi 不记得此前的对话。"),
     ("noticeReplyFailed", "回复审批失败：{err}"),
     ("noticeRewindFallbackFresh", "无法从「回到此处」的截断点续接 {agent} 会话（{err}），已改为开启新的上下文：agent 不记得此前的对话。"),
     ("noticeSendFailed", "发送失败：{err}"),
@@ -798,6 +799,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("noticeForkContextDelivered", "{agent} received the conversation before the fork as context."),
     ("noticeForkFallbackPortable", "{agent} couldn't copy this conversation ({err}), so the fork starts a new context: the conversation before the fork is sent along with your first message."),
     ("noticeInterruptedOnRestart", "Previous run was interrupted before finishing."),
+    ("noticePiSessionMissing", "Couldn't find this pi session's file, so it starts a new context: pi no longer remembers the earlier conversation."),
     ("noticeReplyFailed", "Couldn't send your response: {err}"),
     ("noticeRewindFallbackFresh", "Couldn't continue the {agent} session from the rewind point ({err}), so it starts a new context: the agent no longer remembers the earlier conversation."),
     ("noticeSendFailed", "Send failed: {err}"),

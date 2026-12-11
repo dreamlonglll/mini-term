@@ -53,6 +53,7 @@ fn agent_kind(driver: AgentDriverKind) -> AgentKind {
         AgentDriverKind::ClaudeStream => AgentKind::Claude,
         AgentDriverKind::CodexAppServer => AgentKind::Codex,
         AgentDriverKind::AgyAcp => AgentKind::Agy,
+        AgentDriverKind::PiRpc => AgentKind::Pi,
     }
 }
 

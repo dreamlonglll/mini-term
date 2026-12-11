@@ -389,6 +389,7 @@ fn open_project_view(
         codex_path: Some(missing.clone()),
         claude_path: Some(missing.clone()),
         agy_path: Some(missing),
+        pi_path: None,
     });
     let created = mgr.create_session(CreateSessionRequest {
         project_id: "p1".into(),

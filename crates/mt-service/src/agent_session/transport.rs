@@ -112,6 +112,12 @@ pub(crate) fn find_executable_in(
                 return Some(ResolvedProgram::Direct(candidate));
             }
         }
+        // pi 的托管安装（`~/.pi/agent/bin/pi.cmd`，包一层 `node pi-launcher.js`）
+        if program.eq_ignore_ascii_case("pi")
+            && let Some(candidate) = pi_managed_bin("pi.cmd")
+        {
+            return Some(ResolvedProgram::WindowsBatch(candidate));
+        }
     }
 
     #[cfg(not(windows))]
@@ -130,9 +136,28 @@ pub(crate) fn find_executable_in(
                 return Some(ResolvedProgram::Direct(local_bin));
             }
         }
+        if program == "pi"
+            && let Some(candidate) = pi_managed_bin("pi")
+        {
+            return Some(ResolvedProgram::Direct(candidate));
+        }
     }
 
     None
+}
+
+/// pi 托管安装的启动脚本：设了 `PI_CODING_AGENT_DIR` 时先看它下面的 `bin/`，再看默认的
+/// `~/.pi/agent/bin/`（把 agent 目录挪到别处的用户，启动器通常还装在默认位置）。
+fn pi_managed_bin(file_name: &str) -> Option<PathBuf> {
+    let custom = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let default = dirs::home_dir().map(|h| h.join(".pi").join("agent"));
+    custom
+        .into_iter()
+        .chain(default)
+        .map(|dir| dir.join("bin").join(file_name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// 同 [`resolve_executable`]，但在给定的 `PATH` 里查找（子进程实际拿到的那份）。
@@ -155,6 +180,7 @@ fn driver_override_path(driver: AgentDriverKind, binaries: &DriverBinaryConfig) 
         AgentDriverKind::ClaudeStream => binaries.claude_path.as_deref(),
         AgentDriverKind::CodexAppServer => binaries.codex_path.as_deref(),
         AgentDriverKind::AgyAcp => binaries.agy_path.as_deref(),
+        AgentDriverKind::PiRpc => binaries.pi_path.as_deref(),
     }
 }
 
@@ -583,6 +609,7 @@ mod tests {
             claude_path: Some(existing.clone()),
             codex_path: Some(missing.clone()),
             agy_path: Some(existing),
+            pi_path: Some(missing.clone()),
         };
         assert_eq!(
             probe_available_drivers_in(&binaries, Some(&empty_path)),

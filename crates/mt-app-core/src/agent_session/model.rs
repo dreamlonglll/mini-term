@@ -49,11 +49,19 @@ pub enum AgentDriverKind {
     CodexAppServer,
     ClaudeStream,
     AgyAcp,
+    /// pi（earendil-works/pi）的 `pi --mode rpc`：每会话一个进程，严格 JSONL 收发（对标 orca
+    /// `src/main/pi/rpc`）。⚠️ 落盘键是 `"pi"`；不认识它的旧版本读库时回落成 Claude。
+    PiRpc,
 }
 
 impl AgentDriverKind {
     /// 全部结构化 GUI 驱动，按界面展示顺序排列。
-    pub const ALL: [Self; 3] = [Self::ClaudeStream, Self::CodexAppServer, Self::AgyAcp];
+    pub const ALL: [Self; 4] = [
+        Self::ClaudeStream,
+        Self::CodexAppServer,
+        Self::AgyAcp,
+        Self::PiRpc,
+    ];
 
     /// 供持久化与 `mt_ai::AgentKind` 对齐的短键名。
     pub fn key(self) -> &'static str {
@@ -61,6 +69,7 @@ impl AgentDriverKind {
             Self::CodexAppServer => "codex",
             Self::ClaudeStream => "claude",
             Self::AgyAcp => "agy",
+            Self::PiRpc => "pi",
         }
     }
 
@@ -75,17 +84,26 @@ impl AgentDriverKind {
             Self::CodexAppServer => "Codex",
             Self::ClaudeStream => "Claude Code",
             Self::AgyAcp => "Antigravity",
+            Self::PiRpc => "Pi",
         }
     }
 
-    /// 从配置 / 历史会话的 agent 标识解析（`"claude"` / `"claude-code"` / `"codex"` / `"agy"` / `"antigravity"`）。
+    /// 从配置 / 历史会话的 agent 标识解析（`"claude"` / `"claude-code"` / `"codex"` / `"agy"` /
+    /// `"antigravity"` / `"pi"`）。
     pub fn from_agent_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "codex" | "codex_app_server" => Some(Self::CodexAppServer),
             "claude" | "claude-code" | "claude_stream" => Some(Self::ClaudeStream),
             "agy" | "antigravity" | "agy_acp" => Some(Self::AgyAcp),
+            "pi" | "pi_rpc" => Some(Self::PiRpc),
             _ => None,
         }
+    }
+
+    /// 权限选择器是否有可选项：pi 只有完全访问一档（orca `agentChatPermissionModes.pi = null`），
+    /// 界面上整个权限按钮不出。
+    pub fn has_permission_picker(self) -> bool {
+        PermissionMode::modes_for(self).len() > 1
     }
 
     pub fn default_capabilities(self) -> DriverCapabilities {
@@ -113,6 +131,17 @@ impl AgentDriverKind {
             Self::AgyAcp => DriverCapabilities {
                 can_steer: false,
                 can_switch_mode: true,
+                can_switch_model: true,
+                can_switch_effort: true,
+                can_fork: true,
+                has_native_turn_diff: false,
+                supports_local_image: true,
+                supports_thinking_tokens: true,
+            },
+            // pi 没有权限档与 Plan（orca 同口径），回合进行中可 `prompt(streamingBehavior=steer)` 插话
+            Self::PiRpc => DriverCapabilities {
+                can_steer: true,
+                can_switch_mode: false,
                 can_switch_model: true,
                 can_switch_effort: true,
                 can_fork: true,
@@ -173,6 +202,8 @@ impl PermissionMode {
                 Self::Auto,
                 Self::FullAccess,
             ],
+            // pi 没有审批机制，工具一律直接执行
+            AgentDriverKind::PiRpc => &[Self::FullAccess],
         }
     }
 
@@ -312,6 +343,8 @@ pub struct EffortOption {
 pub fn format_effort_label(id: &str) -> String {
     match id.trim().to_ascii_lowercase().as_str() {
         "none" | "off" => "Off".to_string(),
+        // pi 的 `minimal` 档
+        "minimal" => "Minimal".to_string(),
         "low" => "Low".to_string(),
         "medium" => "Medium".to_string(),
         "high" => "High".to_string(),
@@ -1258,14 +1291,15 @@ impl AgentTurn {
     /// 让驱动「从本回合结束处」续上上下文所需的锚点；拿不到就只能开新上下文。
     /// - Codex：真实回合 id（宿主乐观占位的 `optimistic-*`、首屏回放的 `hist-*` 都不是 Codex 认的 id）；
     /// - Claude：[`Self::cli_anchor`]；
-    /// - Antigravity：ACP 没有按回合截断的能力，恒为 `None`。
+    /// - Antigravity：ACP 没有按回合截断的能力，恒为 `None`；
+    /// - pi：与 orca 同口径走「可移植」回退（新上下文），恒为 `None`。
     pub fn fork_anchor(&self, driver: AgentDriverKind) -> Option<&str> {
         match driver {
             AgentDriverKind::CodexAppServer => Some(self.id.as_str()).filter(|id| {
                 !id.is_empty() && !id.starts_with("optimistic-") && !id.starts_with("hist-")
             }),
             AgentDriverKind::ClaudeStream => self.cli_anchor.as_deref().filter(|a| !a.is_empty()),
-            AgentDriverKind::AgyAcp => None,
+            AgentDriverKind::AgyAcp | AgentDriverKind::PiRpc => None,
         }
     }
 }

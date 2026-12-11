@@ -4299,6 +4299,8 @@ impl AgentSessionView {
                         AgentDriverKind::CodexAppServer => "npm i -g @openai/codex",
                         // orca `agent-cli-update-agents.ts`：agy 自带 `agy update`，装 Google 清单指定的版本
                         AgentDriverKind::AgyAcp => "agy update",
+                        // pi 自带 `pi update`（不带参数 = 只更新 pi 本体）
+                        AgentDriverKind::PiRpc => "pi update",
                     };
                     self.open_terminal_with_cmd(&st, cmd, window, cx);
                 }
@@ -4320,6 +4322,10 @@ impl AgentSessionView {
             }
             mt_app_core::agent_session::AgentDriverKind::ClaudeStream => {
                 self.open_terminal_with_cmd(&st, "claude", window, cx);
+            }
+            // pi 在 TUI 里 `/login`：开一个终端跑起 pi
+            mt_app_core::agent_session::AgentDriverKind::PiRpc => {
+                self.open_terminal_with_cmd(&st, "pi", window, cx);
             }
         }
     }

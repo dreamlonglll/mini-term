@@ -23,6 +23,7 @@ pub fn driver_vendor(driver: AgentDriverKind) -> AiVendor {
         AgentDriverKind::ClaudeStream => AiVendor::Claude,
         AgentDriverKind::CodexAppServer => AiVendor::OpenAi,
         AgentDriverKind::AgyAcp => AiVendor::Agy,
+        AgentDriverKind::PiRpc => AiVendor::Pi,
     }
 }
 
@@ -166,15 +167,24 @@ pub fn open_default_gui_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mt_app_core::agent_session::{DEFAULT_NEW_SESSION_PERMISSION_MODE, PermissionMode};
+    use mt_app_core::agent_session::{
+        DEFAULT_NEW_SESSION_PERMISSION_MODE, PermissionMode, default_permission_mode,
+    };
 
     #[test]
     fn new_gui_session_defaults_to_auto_approval_and_is_supported_by_all_drivers() {
         assert_eq!(DEFAULT_NEW_SESSION_PERMISSION_MODE, PermissionMode::Auto);
         for driver in AgentDriverKind::ALL {
+            // pi 没有权限选择器（只有完全访问一档），其余驱动都支持默认档 Auto
+            let expected = if driver.has_permission_picker() {
+                DEFAULT_NEW_SESSION_PERMISSION_MODE
+            } else {
+                PermissionMode::FullAccess
+            };
+            assert_eq!(default_permission_mode(driver), expected, "{driver:?}");
             assert!(
-                PermissionMode::modes_for(driver).contains(&DEFAULT_NEW_SESSION_PERMISSION_MODE),
-                "{driver:?} 必须支持默认权限档 Auto"
+                PermissionMode::modes_for(driver).contains(&default_permission_mode(driver)),
+                "{driver:?} 必须支持自己的默认权限档"
             );
         }
     }

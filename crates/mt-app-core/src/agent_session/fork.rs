@@ -52,8 +52,8 @@ pub enum ForkMode {
     Portable,
 }
 
-/// 按驱动与目标回合选分叉方式：Antigravity 一律 portable；Claude / Codex 有锚点且源会话有 CLI id
-/// 时走 agent 自己的副本，否则退回 portable。
+/// 按驱动与目标回合选分叉方式：Antigravity / pi 一律 portable（orca 同口径）；Claude / Codex
+/// 有锚点且源会话有 CLI id 时走 agent 自己的副本，否则退回 portable。
 pub fn fork_mode(
     driver: AgentDriverKind,
     through_turn: &AgentTurn,
@@ -62,8 +62,9 @@ pub fn fork_mode(
     let cli = source_cli_session_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let native = !matches!(driver, AgentDriverKind::AgyAcp | AgentDriverKind::PiRpc);
     match (cli, through_turn.fork_anchor(driver)) {
-        (Some(cli), Some(anchor)) if driver != AgentDriverKind::AgyAcp => ForkMode::Native {
+        (Some(cli), Some(anchor)) if native => ForkMode::Native {
             cli_session_id: cli.to_string(),
             anchor: anchor.to_string(),
         },

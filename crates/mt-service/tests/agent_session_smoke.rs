@@ -580,6 +580,7 @@ fn codex_mock_pool_approval_and_turn_diff_smoke() {
                 codex_path: Some(codex_bin),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -751,6 +752,7 @@ fn claude_mock_ask_question_write_approval_and_graceful_exit_smoke() {
                 codex_path: None,
                 claude_path: Some(claude_bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -1000,6 +1002,7 @@ fn agy_mock_acp_config_switch_approval_and_pool_smoke() {
                 codex_path: None,
                 claude_path: None,
                 agy_path: Some(agy_bin),
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -1210,6 +1213,7 @@ rl.on('line', (line) => {
                 codex_path: Some(mock_bin),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -1273,6 +1277,7 @@ rl.on('line', (line) => {
                 codex_path: Some(dir.join("definitely-missing-binary-xyz")),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -2299,6 +2304,7 @@ fn claude_rewind_forks_at_kept_turn_anchor() {
                 codex_path: None,
                 claude_path: Some(bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -2429,6 +2435,7 @@ fn claude_full_access_flag_only_on_full_access_launch_and_midway_falls_back() {
                 codex_path: None,
                 claude_path: Some(bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -2577,6 +2584,7 @@ fn claude_fork_copies_through_the_turn_native_or_portable() {
                 codex_path: None,
                 claude_path: Some(bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -2679,6 +2687,7 @@ fn codex_plan_sandbox_per_turn_and_rewind_forks_at_last_kept_turn() {
                 codex_path: Some(bin),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -2752,6 +2761,7 @@ fn closing_a_running_codex_tab_interrupts_the_turn_first() {
                 codex_path: Some(bin),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -2878,6 +2888,7 @@ fn codex_decline_with_reason_sends_the_reason_as_the_next_message() {
                 codex_path: Some(bin),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -3093,6 +3104,7 @@ fn claude_subagent_prose_stays_out_of_the_main_reply() {
                 codex_path: None,
                 claude_path: Some(bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -3205,6 +3217,7 @@ fn claude_stop_marks_the_running_tool_interrupted() {
                 codex_path: None,
                 claude_path: Some(bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -3470,6 +3483,7 @@ fn claude_b3_question_preview_tool_meta_and_interaction_records() {
                 codex_path: None,
                 claude_path: Some(bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -3725,6 +3739,7 @@ fn codex_b3_question_flags_and_image_view_meta() {
                 codex_path: Some(bin),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -3863,6 +3878,7 @@ fn prompt_queued_while_connecting_is_sent_once_connected() {
                 codex_path: None,
                 claude_path: None,
                 agy_path: Some(std::env::temp_dir().join("mt-no-such-agy-for-test.exe")),
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -4115,6 +4131,7 @@ rl.on('close', () => process.exit(0));
                 codex_path: Some(codex_bin),
                 claude_path: Some(claude_bin),
                 agy_path: Some(agy_bin),
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -4485,6 +4502,7 @@ rl.on('close', () => process.exit(0));
                 codex_path: None,
                 claude_path: Some(claude_bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -4875,6 +4893,7 @@ fn agy_mcp_session_allow_and_full_access_isolation_smoke() {
                 codex_path: None,
                 claude_path: None,
                 agy_path: Some(agy_bin),
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -5277,6 +5296,577 @@ fn agy_mcp_session_allow_and_full_access_isolation_smoke() {
         mgr.close_tab(&s1.id);
         mgr.close_tab(&s2.id);
         mgr.close_tab(&s3.id);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// mock `pi --mode rpc`：严格 JSONL，按 id 回包；`prompt` 预检后回 `disposition`，随后推一整轮事件
+/// （思考 / 文本 / bash / edit，消息里带 `confirm` / `pick` 时中途弹扩展对话框等回复，带 `slow` 时
+/// 停在流式中等 `abort`）；`compact` 推压缩事件；收到的每一帧记进 `calls.log`。
+const MOCK_PI_RPC_JS: &str = r#"
+import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+if (process.env.MINITERM_PTY_ID) {
+  process.stderr.write('LEAKED MINITERM_PTY_ID\n');
+  process.exit(99);
+}
+const here = path.dirname(fileURLToPath(import.meta.url));
+const log = (o) => fs.appendFileSync(path.join(here, 'calls.log'), JSON.stringify(o) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const ok = (id, command, data) =>
+  send(data === undefined ? { id, type: 'response', command, success: true }
+                          : { id, type: 'response', command, success: true, data });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+log({ argv: process.argv.slice(2) });
+
+const models = [
+  { provider: 'anthropic', id: 'claude-x', name: 'Claude X', reasoning: true, contextWindow: 200000 },
+  { provider: 'openai', id: 'gpt-y', name: 'GPT Y', reasoning: true, contextWindow: 400000,
+    thinkingLevelMap: { minimal: null, xhigh: 'xhigh' } },
+];
+// 标记文件模拟 pi 的启动形态：start-unknown = 扩展 provider 赶不上选默认模型（模型一直是 unknown，
+// 直到 set_model）；no-models = 真没登录（unknown 且一个可用模型都没有）
+const UNKNOWN = { provider: 'unknown', id: 'unknown', contextWindow: 0 };
+if (fs.existsSync(path.join(here, 'no-models'))) models.length = 0;
+let model = fs.existsSync(path.join(here, 'start-unknown')) || models.length === 0 ? UNKNOWN : models[0];
+let thinkingLevel = 'medium';
+let streaming = false;
+let compacting = false;
+let pendingDialog = null;
+let abortRun = null;
+
+const dialog = (req) => new Promise((resolve) => {
+  const id = 'dlg-' + Math.random().toString(36).slice(2);
+  pendingDialog = { id, resolve };
+  send({ type: 'extension_ui_request', id, ...req });
+});
+
+async function run(message) {
+  streaming = true;
+  let aborted = false;
+  const abortP = new Promise((r) => { abortRun = () => { aborted = true; r(); }; });
+  send({ type: 'agent_start' });
+  send({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: message }] } });
+  send({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: message }] } });
+  send({ type: 'turn_start' });
+  send({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  if (message.includes('slow')) {
+    send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'Working' } });
+    await abortP;
+    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Working' }], stopReason: 'aborted' } });
+  } else {
+    send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: 'Thinking about it' } });
+    send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_end', contentIndex: 0, content: 'Thinking about it' } });
+    send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'Pi ' } });
+    send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'DONE!' } });
+    send({ type: 'message_update', assistantMessageEvent: { type: 'text_end', contentIndex: 1, content: 'Pi DONE!' } });
+    send({ type: 'message_end', message: { role: 'assistant', content: [
+      { type: 'thinking', thinking: 'Thinking about it' }, { type: 'text', text: 'Pi DONE!' } ] } });
+    send({ type: 'tool_execution_start', toolCallId: 'bash-1', toolName: 'bash', args: { command: 'echo hi' } });
+    send({ type: 'tool_execution_update', toolCallId: 'bash-1', toolName: 'bash', args: { command: 'echo hi' },
+           partialResult: { content: [{ type: 'text', text: 'hi' }] } });
+    send({ type: 'tool_execution_end', toolCallId: 'bash-1', toolName: 'bash',
+           result: { content: [{ type: 'text', text: 'hi\n' }], details: { exit_code: 0 } }, isError: false });
+    if (message.includes('confirm')) {
+      const answer = await dialog({ method: 'confirm', title: 'Run deploy?', message: 'This deploys to prod.' });
+      log({ dialogAnswer: answer });
+    }
+    if (message.includes('pick')) {
+      const answer = await dialog({ method: 'select', title: 'Pick one', options: ['', 'beta'] });
+      log({ dialogAnswer: answer });
+    }
+    send({ type: 'tool_execution_start', toolCallId: 'edit-1', toolName: 'edit',
+           args: { path: 'a.txt', edits: [{ oldText: 'x', newText: 'y' }] } });
+    send({ type: 'tool_execution_end', toolCallId: 'edit-1', toolName: 'edit',
+           result: { content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in a.txt.' }],
+                     details: { patch: '--- a.txt\n+++ a.txt\n@@ -1,1 +1,2 @@\n-x\n+y\n+z\n' } } });
+  }
+  send({ type: 'turn_end' });
+  streaming = false;
+  abortRun = null;
+  send({ type: 'agent_end', messages: [], willRetry: false });
+  send({ type: 'agent_settled', aborted });
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log(msg);
+  if (msg.type === 'extension_ui_response') {
+    if (pendingDialog && pendingDialog.id === msg.id) {
+      const d = pendingDialog;
+      pendingDialog = null;
+      d.resolve(msg);
+    }
+    return;
+  }
+  switch (msg.type) {
+    case 'get_state':
+      ok(msg.id, 'get_state', { model, thinkingLevel, isStreaming: streaming, isCompacting: compacting,
+        sessionFile: path.join(here, 'pi-sess-1.jsonl'), sessionId: 'pi-sess-1', pendingMessageCount: 0 });
+      break;
+    case 'get_available_models':
+      ok(msg.id, 'get_available_models', { models });
+      break;
+    case 'get_commands':
+      ok(msg.id, 'get_commands', { commands: [
+        { name: 'review', description: 'Review code', source: 'extension' },
+        { name: 'skill:demo-pi', description: 'Demo', source: 'skill' } ] });
+      break;
+    case 'set_model': {
+      const m = models.find((x) => x.provider === msg.provider && x.id === msg.modelId);
+      if (!m) {
+        send({ id: msg.id, type: 'response', command: 'set_model', success: false, error: 'Model not found' });
+        break;
+      }
+      model = m;
+      if (m.thinkingLevelMap && m.thinkingLevelMap[thinkingLevel] === null) thinkingLevel = 'low';
+      ok(msg.id, 'set_model', m);
+      break;
+    }
+    case 'set_thinking_level':
+      thinkingLevel = msg.level;
+      ok(msg.id, 'set_thinking_level');
+      send({ type: 'thinking_level_changed', level: msg.level });
+      break;
+    case 'get_session_stats':
+      ok(msg.id, 'get_session_stats', { sessionId: 'pi-sess-1',
+        tokens: { input: 1200, output: 34, cacheRead: 200, cacheWrite: 0, total: 1434 }, cost: 0.12,
+        contextUsage: { tokens: 1400, contextWindow: model.contextWindow, percent: 0.7 } });
+      break;
+    case 'prompt':
+      if (streaming) {
+        ok(msg.id, 'prompt', { disposition: 'queued' });
+        break;
+      }
+      ok(msg.id, 'prompt', { disposition: 'started' });
+      run(msg.message);
+      break;
+    case 'abort':
+      if (abortRun) { const a = abortRun; abortRun = null; a(); }
+      await sleep(20);
+      ok(msg.id, 'abort');
+      break;
+    case 'compact': {
+      compacting = true;
+      send({ type: 'compaction_start', reason: 'manual' });
+      await sleep(30);
+      compacting = false;
+      const result = { summary: 's', firstKeptEntryId: 'e1', tokensBefore: 5000, estimatedTokensAfter: 800 };
+      send({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+      ok(msg.id, 'compact', result);
+      break;
+    }
+    default:
+      send({ id: msg.id, type: 'response', command: msg.type, success: false, error: `Unknown command: ${msg.type}` });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// pi 自身的启动竞态：扩展注册的 provider 赶不上启动时选默认模型，`get_state` 的模型一直是
+/// `unknown`。可用模型里有就按「会话自带 → pi 设置的默认 → 第一个」补选、照常开回合；
+/// 一个可用模型都没有才报没登录。
+#[test]
+fn pi_mock_rpc_recovers_unknown_startup_model_smoke() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // ── 竞态：补选会话自带的模型，回合照常
+    let dir = make_temp_dir("pi-unknown");
+    fs::write(dir.join("start-unknown"), "").unwrap();
+    let pi_bin = write_node_mock_bin(&dir, "mock-pi", MOCK_PI_RPC_JS);
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                pi_path: Some(pi_bin),
+                ..DriverBinaryConfig::default()
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::PiRpc,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: Some("openai/gpt-y".into()),
+            effort: None,
+            permission_mode: PermissionMode::FullAccess,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.ensure_connected(&s.id).await.unwrap();
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.model.as_deref(), Some("openai/gpt-y"));
+        assert!(pi_calls(&dir).iter().any(|c| c["type"] == "set_model"
+            && c["provider"] == "openai"
+            && c["modelId"] == "gpt-y"));
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "hello".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let snap = wait_idle_turns(&mgr, &s.id, 1, "turn after recovered model").await;
+        assert_eq!(
+            snap.turns[0].status,
+            mt_app_core::agent_session::TurnStatus::Completed
+        );
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+
+    // ── 真没登录：一个可用模型都没有，连接失败并说明原因
+    let dir = make_temp_dir("pi-nomodels");
+    fs::write(dir.join("no-models"), "").unwrap();
+    let pi_bin = write_node_mock_bin(&dir, "mock-pi", MOCK_PI_RPC_JS);
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                pi_path: Some(pi_bin),
+                ..DriverBinaryConfig::default()
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::PiRpc,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::FullAccess,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let err = mgr.ensure_connected(&s.id).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no authenticated model provider"),
+            "{err:#}"
+        );
+        assert!(!pi_calls(&dir).iter().any(|c| c["type"] == "set_model"));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 等会话回到空闲且回合数为 `turns`、最后一回合已收尾。
+async fn wait_idle_turns(
+    mgr: &std::sync::Arc<AgentSessionManager>,
+    id: &mt_app_core::agent_session::AgentSessionId,
+    turns: usize,
+    what: &str,
+) -> mt_app_core::agent_session::AgentThreadState {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = mgr.snapshot(id).unwrap();
+            if snap.status == AgentRunStatus::Idle
+                && snap.turns.len() == turns
+                && snap
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.completed_at_ms.is_some())
+            {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "等待「{what}」收尾超时: {:?}",
+            mgr.snapshot(id).map(|s| (s.status, s.turns.len()))
+        )
+    })
+}
+
+fn pi_calls(dir: &Path) -> Vec<serde_json::Value> {
+    read_jsonl(&dir.join("calls.log"))
+}
+
+/// pi `--mode rpc`：握手（模型目录按 provider/id、推理档位按 thinkingLevelMap、命令表去技能补
+/// compact、pi 技能目录）、流式思考 / 文本 / 工具（编辑收尾换 pi 的补丁）、确认框与单选框双向
+/// 回复、`agent_settled` + `get_state` 收尾、会话统计、切模型 / 强度、插话、打断、`/compact`。
+#[test]
+fn pi_mock_rpc_turn_dialogs_steer_interrupt_and_compact_smoke() {
+    let dir = make_temp_dir("pi-smoke");
+    fs::create_dir_all(dir.join(".pi/skills/demo-pi")).unwrap();
+    fs::write(
+        dir.join(".pi/skills/demo-pi/SKILL.md"),
+        "---\nname: demo-pi\ndescription: Demo pi skill\n---\n",
+    )
+    .unwrap();
+    let pi_bin = write_node_mock_bin(&dir, "mock-pi", MOCK_PI_RPC_JS);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                pi_path: Some(pi_bin),
+                ..DriverBinaryConfig::default()
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::PiRpc,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::FullAccess,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        mgr.ensure_connected(&s.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let init = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(init.cli_session_id.as_deref(), Some("pi-sess-1"));
+        assert_eq!(init.model.as_deref(), Some("anthropic/claude-x"));
+        assert_eq!(init.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(init.permission_mode, PermissionMode::FullAccess);
+        assert_eq!(init.available_models.len(), 2);
+        assert_eq!(init.available_efforts.len(), 5, "claude-x：off..high");
+        let commands: Vec<&str> = init
+            .available_commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(commands, ["compact", "review"]);
+        assert!(init.available_skills.iter().any(|sk| sk.name == "demo-pi"));
+        assert_eq!(init.usage.context_window_tokens, Some(200_000));
+        let argv = &pi_calls(&dir)[0]["argv"];
+        assert_eq!(argv, &serde_json::json!(["--mode", "rpc", "--no-session"]));
+
+        // ── 一整轮：思考 / 文本 / bash / 确认框 / edit
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "please confirm the deploy".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let confirm_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s.id)
+                    && let Some(PendingInteraction::ToolApproval {
+                        request_id, title, ..
+                    }) = snap.pending_interactions.first()
+                {
+                    assert_eq!(title, "Run deploy?");
+                    return request_id.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected pi confirm dialog");
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::Approval {
+                request_id: confirm_id.clone(),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        )
+        .await
+        .unwrap();
+        let snap = wait_idle_turns(&mgr, &s.id, 1, "confirm turn").await;
+        let turn = snap.turns.last().unwrap();
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Thinking { text, finished: true, .. } if text == "Thinking about it"
+        )));
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::AssistantText { markdown, finished: true, .. } if markdown == "Pi DONE!"
+        )));
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { name, output_text, status: ToolStatus::Completed, exit_code: Some(0), .. }
+                if name == "bash" && output_text == "hi\n"
+        )));
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::ToolCall { name, file_diff: Some(diff), .. }
+                if name == "edit" && diff.added_lines == 2 && diff.removed_lines == 1
+        )));
+        assert_eq!(snap.usage.input_tokens, 1200);
+        assert_eq!(snap.usage.context_used_tokens, Some(1400));
+        assert!(snap.pending_interactions.is_empty());
+        let answer = pi_calls(&dir)
+            .into_iter()
+            .find_map(|c| c.get("dialogAnswer").cloned())
+            .expect("confirm answer logged");
+        assert_eq!(answer["confirmed"], serde_json::json!(true));
+        assert_eq!(answer["id"], serde_json::json!(confirm_id));
+
+        // ── 单选框：空串选项显示成「Empty value」，回包带回原值
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "pick a channel".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (select_id, key) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(snap) = mgr.snapshot(&s.id)
+                    && let Some(PendingInteraction::UserQuestion {
+                        request_id,
+                        questions,
+                        ..
+                    }) = snap.pending_interactions.first()
+                {
+                    assert_eq!(questions[0].options[0].label, "Empty value");
+                    return (request_id.clone(), questions[0].key.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("expected pi select dialog");
+        mgr.reply_interaction_async(
+            &s.id,
+            InteractionReply::QuestionAnswers {
+                request_id: select_id,
+                answers: HashMap::from([(key, "Empty value".to_string())]),
+            },
+        )
+        .await
+        .unwrap();
+        wait_idle_turns(&mgr, &s.id, 2, "select turn").await;
+        let answers: Vec<serde_json::Value> = pi_calls(&dir)
+            .into_iter()
+            .filter_map(|c| c.get("dialogAnswer").cloned())
+            .collect();
+        assert_eq!(answers[1]["value"], serde_json::json!(""));
+
+        // ── 切模型：推理档位按新模型的 thinkingLevelMap（minimal 被映射成 null → 不支持）
+        mgr.set_model(&s.id, "openai/gpt-y".into());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = mgr.snapshot(&s.id).unwrap();
+                if st.model.as_deref() == Some("openai/gpt-y")
+                    && st.available_efforts.iter().any(|e| e.id == "xhigh")
+                    && st.usage.context_window_tokens == Some(400_000)
+                {
+                    assert!(!st.available_efforts.iter().any(|e| e.id == "minimal"));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("set_model should switch to openai/gpt-y");
+        mgr.set_effort(&s.id, "xhigh".into());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(pi_calls(&dir).iter().any(|c| c["type"] == "set_thinking_level"
+            && c["level"] == "xhigh"));
+        assert!(pi_calls(&dir).iter().any(|c| c["type"] == "set_model"
+            && c["provider"] == "openai"
+            && c["modelId"] == "gpt-y"));
+
+        // ── 慢回合：插话走 prompt(streamingBehavior = steer)，再打断
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "slow task".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&s.id).unwrap();
+                if st.status == AgentRunStatus::Working
+                    && st.turns.last().is_some_and(|t| {
+                        t.items.iter().any(|it| {
+                            matches!(it, TimelineItem::AssistantText { markdown, .. } if markdown == "Working")
+                        })
+                    })
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("slow turn should be streaming");
+        let route = mgr.send_submission(
+            &s.id,
+            ComposerSubmission {
+                text: "also check tests".into(),
+                steer: true,
+                ..ComposerSubmission::default()
+            },
+        );
+        assert_eq!(route, mt_service::agent_session::SubmissionRoute::Steered);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !pi_calls(&dir).iter().any(|c| {
+                c["type"] == "prompt"
+                    && c["message"] == "also check tests"
+                    && c["streamingBehavior"] == "steer"
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("steer prompt should reach pi");
+        mgr.interrupt_async(&s.id).await.unwrap();
+        let snap = wait_idle_turns(&mgr, &s.id, 3, "interrupted turn").await;
+        assert_eq!(
+            snap.turns.last().unwrap().status,
+            mt_app_core::agent_session::TurnStatus::Interrupted
+        );
+
+        // ── /compact 走 RPC compact，留「Context compacted」分隔行
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "/compact keep API notes".into(),
+                ..ComposerSubmission::default()
+            },
+        )
+        .await
+        .unwrap();
+        let snap = wait_idle_turns(&mgr, &s.id, 4, "compact").await;
+        assert!(pi_calls(&dir).iter().any(|c| c["type"] == "compact"
+            && c["customInstructions"] == "keep API notes"));
+        assert!(!pi_calls(&dir)
+            .iter()
+            .any(|c| c["type"] == "prompt" && c["message"] == "/compact keep API notes"));
+        assert!(snap.turns.last().unwrap().items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice { notice_kind: mt_app_core::agent_session::NoticeKind::ContextCompacted, .. }
+        )));
+
+        mgr.close_tab(&s.id);
     });
 
     let _ = fs::remove_dir_all(&dir);
