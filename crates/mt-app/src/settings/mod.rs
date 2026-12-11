@@ -539,6 +539,8 @@ pub struct SettingsView {
 
     // ── about 页 ──
     checking: bool,
+    /// 手动检查递增序号:切频道重启检查时屏蔽上一轮已飞出的旧结果。
+    update_check_seq: u64,
     latest: Option<ReleaseInfo>,
     /// `latest` 的发布说明,清洗过的 Markdown(查到时在后台清洗一次,不每帧重做)。
     latest_notes: SharedString,
@@ -872,6 +874,7 @@ impl SettingsView {
             download_dir_error: None,
             download_dir_validation_key: None,
             checking: false,
+            update_check_seq: 0,
             latest: None,
             latest_notes: SharedString::default(),
             update_error: None,

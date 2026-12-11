@@ -747,6 +747,18 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::Settings));
     }
 
+    /// 「接收预览版更新」开关(`Some(true)` / `Some(false)`)。Workspace 观察着 store,
+    /// 配置一变即按新频道刷新后台提醒并隐藏不合频道的旧预览版提示。
+    pub fn set_include_prerelease_updates(&mut self, include: bool, cx: &mut Context<Self>) {
+        let next = Some(include);
+        if self.config.include_prerelease_updates == next {
+            return;
+        }
+        self.config.include_prerelease_updates = next;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::Settings));
+    }
+
     // === 按需扩展(设置 →「扩展」页)===
 
     /// 扩展下载地址模板:`None` / 空串 = 默认的 GitHub release 地址(不写进库)。合不合规由

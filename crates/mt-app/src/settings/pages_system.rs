@@ -19,7 +19,8 @@ use crate::i18n::{t, tr};
 use crate::prompt::show_alert;
 use crate::ui;
 use crate::update_check::{
-    ReleaseInfo, compare_versions, fetch_latest_release, format_published_at,
+    ReleaseInfo, compare_versions, fetch_latest_release, format_published_at, is_prerelease,
+    resolve_include_prerelease,
 };
 use crate::updater::{self, UpdateStage};
 
@@ -679,10 +680,16 @@ impl SettingsView {
 
     // ── about 页 ──
 
-    fn check_update(&mut self, cx: &mut Context<Self>) {
-        if self.checking {
+    fn check_update(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.checking && !force {
             return;
         }
+        let include_prerelease = resolve_include_prerelease(
+            self.store.read(cx).config().include_prerelease_updates,
+            env!("CARGO_PKG_VERSION"),
+        );
+        self.update_check_seq = self.update_check_seq.wrapping_add(1);
+        let seq = self.update_check_seq;
         self.checking = true;
         self.update_error = None;
         self.latest = None;
@@ -692,15 +699,20 @@ impl SettingsView {
             // 发布说明来自网络:清洗(见 `update_dialog` 模块注释)顺手在后台做掉,只做一次
             let result = cx
                 .background_executor()
-                .spawn(async {
-                    fetch_latest_release().await.map(|release| {
-                        let notes =
-                            crate::file_viewer::sanitize_session_markdown(release.body.trim());
-                        (release, SharedString::from(notes))
-                    })
+                .spawn(async move {
+                    fetch_latest_release(include_prerelease)
+                        .await
+                        .map(|release| {
+                            let notes =
+                                crate::file_viewer::sanitize_session_markdown(release.body.trim());
+                            (release, SharedString::from(notes))
+                        })
                 })
                 .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
+                if this.update_check_seq != seq {
+                    return;
+                }
                 this.checking = false;
                 match result {
                     Ok((release, notes)) => {
@@ -714,10 +726,28 @@ impl SettingsView {
         }));
     }
 
+    fn set_include_prerelease_updates(&mut self, next: bool, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.set_include_prerelease_updates(next, cx)
+        });
+        if should_recheck_on_prerelease_toggle(
+            next,
+            self.checking,
+            self.latest.is_some(),
+            self.update_error.is_some(),
+        ) {
+            self.check_update(true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_about_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = env!("CARGO_PKG_VERSION");
+        let current_is_pre = is_prerelease(current);
         // 若用户从边条弹窗发起了下载再打开「关于」页,直接承接该 release 展示实时进度与安装按钮
-        if self.latest.is_none()
+        if !self.checking
+            && self.latest.is_none()
             && let Some((active, stage)) = updater::active_release()
             && (!matches!(stage, UpdateStage::Idle)
                 && compare_versions(&active.version, current).is_gt())
@@ -731,145 +761,187 @@ impl SettingsView {
         let has_update = latest
             .as_ref()
             .is_some_and(|r| compare_versions(&r.version, current).is_gt());
-        let ignored = self.store.read(cx).config().ignored_update_version.clone();
+        let (ignored, include_prerelease) = {
+            let config = self.store.read(cx).config();
+            (
+                config.ignored_update_version.clone(),
+                resolve_include_prerelease(config.include_prerelease_updates, current),
+            )
+        };
         let notes_style = crate::update_dialog::notes_style(cx);
         let notes = self.latest_notes.clone();
 
         page_root()
-            .child(ui::settings_section_title(t(
-                "settings",
-                "about.versionInfo",
-            )))
             .child(
-                ui::settings_card()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
+                section("about.versionInfo")
                     .child(
-                        div()
-                            .text_size(ui::font_px(13.0))
-                            .text_color(ui::text_secondary())
-                            .child(t("settings", "about.currentVersion")),
+                        ui::settings_card()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(ui::font_px(13.0))
+                                    .text_color(ui::text_secondary())
+                                    .child(t("settings", "about.currentVersion")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui::font_px(13.0))
+                                    .text_color(ui::accent())
+                                    .child(format!("v{current}")),
+                            )
+                            .when(current_is_pre, |el| {
+                                el.child(crate::update_dialog::prerelease_badge())
+                            }),
                     )
-                    .child(
-                        div()
-                            .text_size(ui::font_px(13.0))
-                            .text_color(ui::accent())
-                            .child(format!("v{current}")),
-                    ),
+                    .child(toggle_row(
+                        "about-prerelease",
+                        "about.prereleaseTitle",
+                        "about.prereleaseDesc",
+                        include_prerelease,
+                        false,
+                        |this, next, _window, cx| this.set_include_prerelease_updates(next, cx),
+                        cx,
+                    )),
             )
             .child(
                 div()
-                    .id("about-check")
-                    .w_full()
                     .flex()
-                    .justify_center()
-                    .py(px(10.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(ui::border_default())
-                    .text_size(ui::font_px(13.0))
-                    .text_color(ui::text_secondary())
-                    .when(self.checking, |el| el.opacity(0.5))
-                    .when(!self.checking, |el| {
-                        el.cursor_pointer()
-                            .hover(|el| el.border_color(ui::accent()).text_color(ui::accent()))
-                            .on_click(cx.listener(|this, _, _window, cx| this.check_update(cx)))
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("about-check")
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .py(px(10.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(ui::border_default())
+                            .text_size(ui::font_px(13.0))
+                            .text_color(ui::text_secondary())
+                            .when(self.checking, |el| el.opacity(0.5))
+                            .when(!self.checking, |el| {
+                                el.cursor_pointer()
+                                    .hover(|el| {
+                                        el.border_color(ui::accent()).text_color(ui::accent())
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.check_update(false, cx)
+                                    }))
+                            })
+                            .child(if self.checking {
+                                t("settings", "about.checking")
+                            } else {
+                                t("settings", "about.checkUpdate")
+                            }),
+                    )
+                    .when_some(self.update_error.clone(), |el, err| {
+                        el.child(banner(err, ui::color_error()))
                     })
-                    .child(if self.checking {
-                        t("settings", "about.checking")
-                    } else {
-                        t("settings", "about.checkUpdate")
-                    }),
-            )
-            .when_some(self.update_error.clone(), |el, err| {
-                el.child(banner(err, ui::color_error()))
-            })
-            .when_some(latest, |el, release| {
-                el.child(
-                    ui::settings_card()
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .when(has_update, |el| el.border_color(ui::accent()))
-                        .child(if has_update {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.0))
-                                .child(
+                    .when_some(latest, |el, release| {
+                        let release_is_pre = release.is_prerelease();
+                        el.child(
+                            ui::settings_card()
+                                .px(px(16.0))
+                                .py(px(12.0))
+                                .when(has_update, |el| el.border_color(ui::accent()))
+                                .child(if has_update {
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
+                                        .flex_col()
+                                        .gap(px(12.0))
                                         .child(
                                             div()
-                                                .text_size(ui::font_px(13.0))
-                                                .text_color(ui::text_primary())
-                                                .child(t("settings", "about.newVersionFound")),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(ui::font_px(13.0))
+                                                        .text_color(ui::text_primary())
+                                                        .child(t(
+                                                            "settings",
+                                                            "about.newVersionFound",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(ui::font_px(13.0))
+                                                        .text_color(ui::accent())
+                                                        .child(release.version.clone()),
+                                                )
+                                                .when(release_is_pre, |el| {
+                                                    el.child(
+                                                        crate::update_dialog::prerelease_badge(),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
-                                                .text_size(ui::font_px(13.0))
-                                                .text_color(ui::accent())
-                                                .child(release.version.clone()),
-                                        ),
-                                )
+                                                .text_size(ui::font_px(11.0))
+                                                .text_color(ui::text_muted())
+                                                .child(tr!(
+                                                    "settings",
+                                                    "about.publishedAt",
+                                                    date =
+                                                        format_published_at(&release.published_at)
+                                                )),
+                                        )
+                                        .child(release_notes(&release.version, notes, notes_style))
+                                        .child(render_about_update_controls(&release))
+                                } else {
+                                    div()
+                                        .text_size(ui::font_px(13.0))
+                                        .text_color(ui::text_secondary())
+                                        .child(t("settings", "about.upToDate"))
+                                }),
+                        )
+                    })
+                    // 正忽略着某一版时给出「不再忽略」:边条按钮的提醒就靠这里恢复
+                    .when_some(ignored, |el, version| {
+                        el.child(
+                            ui::settings_card()
+                                .px(px(16.0))
+                                .py(px(10.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
                                 .child(
                                     div()
-                                        .text_size(ui::font_px(11.0))
-                                        .text_color(ui::text_muted())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(ui::font_px(12.0))
+                                        .text_color(ui::text_secondary())
                                         .child(tr!(
                                             "settings",
-                                            "about.publishedAt",
-                                            date = format_published_at(&release.published_at)
+                                            "about.ignoredVersion",
+                                            version = version.as_str()
                                         )),
                                 )
-                                .child(release_notes(&release.version, notes, notes_style))
-                                .child(render_about_update_controls(&release))
-                        } else {
-                            div()
-                                .text_size(ui::font_px(13.0))
-                                .text_color(ui::text_secondary())
-                                .child(t("settings", "about.upToDate"))
-                        }),
-                )
-            })
-            // 正忽略着某一版时给出「不再忽略」:边条按钮的提醒就靠这里恢复
-            .when_some(ignored, |el, version| {
-                el.child(
-                    ui::settings_card()
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(ui::font_px(12.0))
-                                .text_color(ui::text_secondary())
-                                .child(tr!(
-                                    "settings",
-                                    "about.ignoredVersion",
-                                    version = version.as_str()
-                                )),
+                                .child(
+                                    ui::ghost_button(
+                                        "about-unignore",
+                                        t("settings", "about.unignore"),
+                                    )
+                                    .flex_none()
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.store.update(cx, |store, cx| {
+                                                store.set_ignored_update_version(None, cx)
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
                         )
-                        .child(
-                            ui::ghost_button("about-unignore", t("settings", "about.unignore"))
-                                .flex_none()
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.store.update(cx, |store, cx| {
-                                        store.set_ignored_update_version(None, cx)
-                                    });
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .child(ui::hint(t("settings", "about.footer")))
+                    })
+                    .child(ui::hint(t("settings", "about.footer"))),
+            )
             .into_any_element()
     }
 }
@@ -1030,6 +1102,18 @@ fn release_notes(version: &str, notes: SharedString, style: TextViewStyle) -> An
         .into_any_element()
 }
 
+/// 切换「接收预览版更新」开关后要不要立即按新频道重跑一次检查:
+/// 开启开关时立刻查出可用预览版;关闭开关时只在已有结果/报错或正在查旧频道时刷新,
+/// 避免用户尚未检查就关掉开关时凭空弹出一张「已是最新」卡片。
+fn should_recheck_on_prerelease_toggle(
+    next: bool,
+    checking: bool,
+    has_result: bool,
+    has_error: bool,
+) -> bool {
+    next || checking || has_result || has_error
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1132,24 @@ mod tests {
             reduce_download_dir_selection(Some(Ok("/downloads".into()))),
             (DownloadDirUpdate::Set("/downloads".into()), None)
         );
+    }
+
+    #[test]
+    fn prerelease_toggle_recheck_matches_expected_triggers() {
+        assert!(should_recheck_on_prerelease_toggle(
+            true, false, false, false
+        ));
+        assert!(!should_recheck_on_prerelease_toggle(
+            false, false, false, false
+        ));
+        assert!(should_recheck_on_prerelease_toggle(
+            false, true, false, false
+        ));
+        assert!(should_recheck_on_prerelease_toggle(
+            false, false, true, false
+        ));
+        assert!(should_recheck_on_prerelease_toggle(
+            false, false, false, true
+        ));
     }
 }

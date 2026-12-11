@@ -18,7 +18,7 @@ use crate::git::{diff as git_diff, history as git_history, panel as git_panel};
 use crate::i18n::{t, tr};
 use crate::project_list::ProjectList;
 use crate::session_panel::SessionPanel;
-use crate::store::{AppStore, DoneScope, StoreEvent};
+use crate::store::{AppStore, ConfigSection, DoneScope, StoreEvent};
 use crate::taskbar_badge::{
     TaskbarBadge, TaskbarBadgeController, TaskbarBadgeEvent, TaskbarJumpTarget,
 };
@@ -423,6 +423,8 @@ pub(crate) struct Workspace {
     /// 每帧现判 —— 在弹窗里忽略、在「关于」里不再忽略,按钮即刻跟着变)。放 `Arc` 里:
     /// 带着发布说明正文,每帧交给按钮闭包时不整份复制。
     update_release: Option<Arc<crate::update_check::ReleaseInfo>>,
+    /// 当前后台版本自检所用的预览版频道开关:设置里切了该项即按新频道重查。
+    update_check_include_prerelease: bool,
     /// 上一次收到关闭快捷键的时刻,判按住不放的连发用
     /// (见 [`pane_actions::swallows_close_hotkey`])。
     last_close_hotkey: Option<std::time::Instant>,
@@ -456,7 +458,16 @@ impl Workspace {
     ) -> Self {
         // 根视图按 `touches_workspace` 细粒度订阅:三栏几何、活动项目、状态灯、未读数、
         // 外观与设置变化才重画;屏蔽 OSC 标题 / 焦点 pane / 文件树展开等高频无关事件。
-        cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
+        cx.subscribe(&store, |this, store, event: &StoreEvent, cx| {
+            if matches!(event, StoreEvent::Config(ConfigSection::Settings)) {
+                let next = update_check::resolve_include_prerelease(
+                    store.read(cx).config().include_prerelease_updates,
+                    env!("CARGO_PKG_VERSION"),
+                );
+                if next != this.update_check_include_prerelease {
+                    this.refresh_update_check(next, cx);
+                }
+            }
             if event.touches_workspace() {
                 cx.notify();
             }
@@ -602,21 +613,14 @@ impl Workspace {
 
         // 启动版本自检(audit #30)。原版在拿到版本号之后立刻 `checkForUpdate(ver)`
         // 并 `.catch(() => {})`(`App.tsx:273-281`)—— 每次启动查一次、失败静默、
-        // 没有开关(「忽略此版本」是后加的,在渲染端判,见 `update_release`)。网络调用经共享
-        // 异步 HTTP 客户端跑在 `mt-async-io` 运行时上,回主线程只改一个字段。
-        let update_check = cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async {
-                    crate::update_check::newer_release(env!("CARGO_PKG_VERSION")).await
-                })
-                .await;
-            let Some(release) = found else { return };
-            let _ = this.update(cx, |workspace: &mut Self, cx| {
-                workspace.update_release = Some(Arc::new(release));
-                cx.notify();
-            });
-        });
+        // 频道按设置页「接收预览版更新」(缺省跟随当前运行版本)过滤,「忽略此版本」在渲染端判
+        // (见 `update_release`)。网络调用经共享异步 HTTP 客户端跑在 `mt-async-io` 运行时上,
+        // 回主线程只改一个字段。
+        let update_check_include_prerelease = update_check::resolve_include_prerelease(
+            store.read(cx).config().include_prerelease_updates,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let update_check = Self::spawn_update_check(update_check_include_prerelease, cx);
 
         let ai_status_dot = cx.new(|_| {
             activity_bar::CornerDotView::new(
@@ -673,6 +677,7 @@ impl Workspace {
             frost: None,
             frost_task: None,
             update_release: None,
+            update_check_include_prerelease,
             last_close_hotkey: None,
             tray,
             taskbar_badge,
@@ -686,6 +691,39 @@ impl Workspace {
         // 布局里本来就可能有跑着的 AI 会话。
         workspace.sync_tray(cx);
         workspace
+    }
+
+    fn spawn_update_check(include_prerelease: bool, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::update_check::fetch_latest_release(include_prerelease).await
+                })
+                .await;
+            let Ok(latest) = result else { return };
+            let found = crate::update_check::pick_newer(latest, env!("CARGO_PKG_VERSION"));
+            let _ = this.update(cx, |workspace: &mut Self, cx| {
+                if workspace.update_check_include_prerelease != include_prerelease {
+                    return;
+                }
+                workspace.update_release = found.map(Arc::new);
+                cx.notify();
+            });
+        })
+    }
+
+    fn refresh_update_check(&mut self, include_prerelease: bool, cx: &mut Context<Self>) {
+        self.update_check_include_prerelease = include_prerelease;
+        if !include_prerelease
+            && self
+                .update_release
+                .as_ref()
+                .is_some_and(|release| release.is_prerelease())
+        {
+            self.update_release = None;
+        }
+        self._update_check = Self::spawn_update_check(include_prerelease, cx);
     }
 
     /// 一颗 Activity Bar 按钮的 enter / leave。热身前排一次 500ms 计时;

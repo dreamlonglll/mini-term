@@ -76,6 +76,7 @@ pub fn open(release: &ReleaseInfo, window: &mut Window, cx: &mut App) {
         let body_h = ui::clamp_dialog_body_height(px(DIALOG_MAX_H), viewport, 0.8, px(chrome));
         let status_block = render_update_status(&stage);
         let footer = build_footer(&release_owned, matched_asset.as_ref(), &stage, &store);
+        let is_pre = release_owned.is_prerelease();
 
         dialog
             .title(title.clone())
@@ -87,7 +88,14 @@ pub fn open(release: &ReleaseInfo, window: &mut Window, cx: &mut App) {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(ui::hint(published.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(ui::hint(published.clone()))
+                            .when(is_pre, |el| el.child(prerelease_badge())),
+                    )
                     .child(
                         div()
                             .id("update-notes-scroll")
@@ -279,6 +287,19 @@ fn build_footer(
                 )
         }
     }
+}
+
+/// 预览版小标记:设置 →「关于」页与「发现新版本」弹窗共用。
+pub(crate) fn prerelease_badge() -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .bg(ui::with_alpha(ui::color_warning(), 0.14))
+        .text_size(ui::font_px(11.0))
+        .text_color(ui::color_warning())
+        .child(t("settings", "about.prereleaseBadge"))
 }
 
 /// 渲染在线更新的状态区(进度条 / 就绪绿条 / 失败红条),弹窗与设置 →「关于」页共用。

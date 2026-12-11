@@ -1257,6 +1257,7 @@ mod tests {
             version: tag.to_string(),
             url: format!("https://github.com/dreamlonglll/mini-term/releases/tag/{tag}"),
             published_at: "2026-12-02T00:00:00Z".to_string(),
+            prerelease: crate::update_check::is_prerelease(tag),
             body: String::new(),
             assets,
         }

@@ -297,6 +297,9 @@ export const settings = {
     about: {
       versionInfo: "版本信息",
       currentVersion: "当前版本",
+      prereleaseBadge: "预览版",
+      prereleaseTitle: "接收预览版更新",
+      prereleaseDesc: "开启后，检查更新与启动提醒会包含预览版（抢先体验新功能，可能不够稳定）；关闭后仅接收正式版更新",
       checking: "正在检查...",
       checkUpdate: "检查更新",
       checkFailed: "检查失败，请稍后重试",
@@ -774,6 +777,9 @@ export const settings = {
     about: {
       versionInfo: "Version info",
       currentVersion: "Current version",
+      prereleaseBadge: "Pre-release",
+      prereleaseTitle: "Include pre-release updates",
+      prereleaseDesc: "Include pre-releases when checking for updates and startup reminders (early access to new features, may be less stable); turn off for stable releases only",
       checking: "Checking...",
       checkUpdate: "Check for updates",
       checkFailed: "Check failed, please try again later",

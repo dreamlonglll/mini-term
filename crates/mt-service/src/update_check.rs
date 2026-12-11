@@ -125,6 +125,9 @@ pub struct ReleaseInfo {
     pub version: String,
     pub url: String,
     pub published_at: String,
+    /// GitHub Release 上的 `prerelease` 标记。判定是否为预览版时还会结合
+    /// [`is_prerelease`] 检查 tag(见 [`Self::is_prerelease`])。
+    pub prerelease: bool,
     /// 发布说明(release 的 `body`,Markdown 原文;没写为空串)。与列表同一次响应带回来,
     /// 不另发请求。来自网络,渲染前要过一遍清洗(见 `update_dialog` 模块注释)。
     pub body: String,
@@ -136,6 +139,11 @@ impl ReleaseInfo {
     /// 按精确文件名查一条 release 资产。
     pub fn find_asset(&self, name: &str) -> Option<&ReleaseAsset> {
         self.assets.iter().find(|asset| asset.name == name)
+    }
+
+    /// 该 release 是否属于预览版:GitHub 标记为 `prerelease` 或版本号带预发布段都算。
+    pub fn is_prerelease(&self) -> bool {
+        self.prerelease || is_prerelease(&self.version)
     }
 }
 
@@ -215,6 +223,10 @@ pub fn parse_releases_json(json: &serde_json::Value) -> Vec<ReleaseInfo> {
                         version: field("tag_name"),
                         url: field("html_url"),
                         published_at: field("published_at"),
+                        prerelease: r
+                            .get("prerelease")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
                         // 没写说明时 GitHub 给的是 null,`field` 一样落成空串
                         body: field("body"),
                         assets,
@@ -241,7 +253,7 @@ async fn fetch_releases() -> Result<Vec<ReleaseInfo>, String> {
         Body(String),
     }
 
-    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=20");
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=30");
     let text = match crate::http::run_async(async move {
         let client = crate::http::try_client().map_err(|e| FetchErr::Client(e.to_string()))?;
         let resp = client
@@ -287,24 +299,32 @@ async fn fetch_releases() -> Result<Vec<ReleaseInfo>, String> {
     Ok(releases)
 }
 
-/// 从 release 列表里挑「本频道的最新版」:正式版用户只看正式版,
-/// 预发布(beta)用户全都看 —— 跑着 beta 的人应该被引向下一个 beta 或
-/// 转正的 stable,跑着 stable 的人不该被红点推去装 beta。
+/// 解析本次更新检查是否包含预览版。
+///
+/// - `Some(explicit)`:尊重用户在「设置 → 关于」里显式设置的偏好;
+/// - `None`:跟随当前运行版本 —— 正式版用户默认只看正式版,已在运行预览版的
+///   用户默认看预览版与转正正式版(与引入开关前的默认行为一致)。
+pub fn resolve_include_prerelease(preference: Option<bool>, current: &str) -> bool {
+    preference.unwrap_or_else(|| is_prerelease(current))
+}
+
+/// 从 release 列表里挑「本频道的最新版」:`include_prerelease == false` 时只看正式版,
+/// `true` 时正式版与预览版一起按语义版本比大小 —— 跑着正式版却开启预览版升级的人可以
+/// 升向最新的预览版,跑着预览版的人也能被引向下一个预览版或转正正式版。
 ///
 /// 返回的是频道内版本最大者,**不保证比 `current` 新** —— 新旧由
 /// [`pick_newer`] / 渲染端把关(与旧 `/releases/latest` 的语义一致:
 /// about 页「已是最新」也要靠这条数据摆出来)。
-pub fn pick_latest(releases: Vec<ReleaseInfo>, current: &str) -> Option<ReleaseInfo> {
-    let include_pre = is_prerelease(current);
+pub fn pick_latest(releases: Vec<ReleaseInfo>, include_prerelease: bool) -> Option<ReleaseInfo> {
     releases
         .into_iter()
-        .filter(|r| include_pre || !is_prerelease(&r.version))
+        .filter(|r| include_prerelease || !r.is_prerelease())
         .max_by(|x, y| compare_versions(&x.version, &y.version))
 }
 
 /// 拉列表 + 频道过滤后的「最新 release」,about 页手动检查用。
-pub async fn fetch_latest_release() -> Result<ReleaseInfo, String> {
-    pick_latest(fetch_releases().await?, env!("CARGO_PKG_VERSION"))
+pub async fn fetch_latest_release(include_prerelease: bool) -> Result<ReleaseInfo, String> {
+    pick_latest(fetch_releases().await?, include_prerelease)
         .ok_or_else(|| t("updateChecker", "noRelease").to_string())
 }
 
@@ -317,14 +337,20 @@ pub fn pick_newer(release: ReleaseInfo, current: &str) -> Option<ReleaseInfo> {
         .then_some(release)
 }
 
-/// 启动自检查到的 `latest` 该不该在边条亮按钮:比当前版本新([`pick_newer`] 同一道闸),
-/// 且不是用户「忽略此版本」记下的那一版。
+/// 启动自检查到的 `latest` 该不该在边条亮按钮:符合当前更新频道、比当前版本新
+/// ([`pick_newer`] 同一道闸),且不是用户「忽略此版本」记下的那一版。
 ///
 /// 只认**恰好**那一版(按 [`compare_versions`] 判等,`v` 前缀与 build metadata 不影响):
 /// 忽略的是「这一版」,出现更新的版本照常提醒 —— 发布一周数版,用户跳过一版不等于不想
 /// 再听到任何更新。设置 →「关于」的手动检查不过这道闸。
-pub fn should_announce(latest: &ReleaseInfo, current: &str, ignored: Option<&str>) -> bool {
-    compare_versions(&latest.version, current).is_gt()
+pub fn should_announce(
+    latest: &ReleaseInfo,
+    current: &str,
+    ignored: Option<&str>,
+    include_prerelease: bool,
+) -> bool {
+    (include_prerelease || !latest.is_prerelease())
+        && compare_versions(&latest.version, current).is_gt()
         && !ignored.is_some_and(|ignored| compare_versions(&latest.version, ignored).is_eq())
 }
 
@@ -335,8 +361,11 @@ pub fn should_announce(latest: &ReleaseInfo, current: &str, ignored: Option<&str
 /// 原版那边是 `checkForUpdate(ver).then(...).catch(() => {})` ——
 /// **失败静默**,启动时联不上网 / GitHub 限流都不该弹任何东西给用户看。
 /// 这里同样把错误吃掉(只留一行 stderr,`fetch_latest_release` 已经打了)。
-pub async fn newer_release(current: &str) -> Option<ReleaseInfo> {
-    pick_newer(fetch_latest_release().await.ok()?, current)
+pub async fn newer_release(current: &str, include_prerelease: bool) -> Option<ReleaseInfo> {
+    pick_newer(
+        fetch_latest_release(include_prerelease).await.ok()?,
+        current,
+    )
 }
 
 #[cfg(test)]
@@ -403,6 +432,7 @@ mod tests {
             version: v.to_string(),
             url: "https://example.invalid/r".to_string(),
             published_at: "2026-08-19T00:00:00Z".to_string(),
+            prerelease: is_prerelease(v),
             body: String::new(),
             assets: Vec::new(),
         };
@@ -420,14 +450,20 @@ mod tests {
         assert!(pick_newer(release("v1.0.0"), "1.0.0-beta").is_some());
     }
 
-    /// 频道规则:stable 用户只看 stable,beta 用户全都看;返回频道内
-    /// 版本最大者(不保证比当前新 —— 新旧是 `pick_newer` 的事)。
+    /// 频道规则与偏好解析:显式偏好优先,缺省跟随当前版本;关闭预览版时只看正式版,
+    /// 开启预览版时正式版与预览版一起按语义版本比大小。
     #[test]
-    fn 频道内挑最新() {
+    fn 频道内挑最新与预览版偏好解析() {
+        assert!(!resolve_include_prerelease(None, "1.14.21"));
+        assert!(resolve_include_prerelease(None, "1.14.22-pre"));
+        assert!(resolve_include_prerelease(Some(true), "1.14.21"));
+        assert!(!resolve_include_prerelease(Some(false), "1.14.22-pre"));
+
         let release = |v: &str| ReleaseInfo {
             version: v.to_string(),
             url: "https://example.invalid/r".to_string(),
             published_at: "2026-08-20T00:00:00Z".to_string(),
+            prerelease: is_prerelease(v),
             body: String::new(),
             assets: Vec::new(),
         };
@@ -438,71 +474,119 @@ mod tests {
                 release("v0.13.1"),
             ]
         };
-        // stable 用户:无视 beta,挑到旧 stable(渲染端据此显示「已是最新」)
+        // 关闭预览版:无视 beta,挑到旧 stable(渲染端据此显示「已是最新」)
         assert_eq!(
-            pick_latest(all(), "0.14.0").map(|r| r.version),
+            pick_latest(all(), false).map(|r| r.version),
             Some("v0.14.0".to_string())
         );
-        // beta 用户:看得到 beta
+        // 开启预览版:正式版用户也能看到更高版本的预览版
         assert_eq!(
-            pick_latest(all(), "1.0.0-beta").map(|r| r.version),
+            pick_latest(all(), true).map(|r| r.version),
             Some("v1.0.0-beta".to_string())
         );
-        // beta 用户遇到转正 stable:stable 胜出
+        // 遇到转正 stable:无论开不开预览版都是 stable 胜出
         assert_eq!(
-            pick_latest(
-                vec![release("v1.0.0-beta"), release("v1.0.0")],
-                "1.0.0-beta"
-            )
-            .map(|r| r.version),
+            pick_latest(vec![release("v1.0.0-beta"), release("v1.0.0")], true).map(|r| r.version),
             Some("v1.0.0".to_string())
         );
-        assert!(pick_latest(vec![], "1.0.0-beta").is_none());
+        assert_eq!(
+            pick_latest(vec![release("v1.0.0-beta"), release("v1.0.0")], false).map(|r| r.version),
+            Some("v1.0.0".to_string())
+        );
+        // GitHub 手动勾选了 prerelease: true 但 tag 不带 `-` 的 release 也按预览版过滤
+        let marked_pre = ReleaseInfo {
+            version: "v1.15.0".to_string(),
+            url: "https://example.invalid/r".to_string(),
+            published_at: "2026-08-20T00:00:00Z".to_string(),
+            prerelease: true,
+            body: String::new(),
+            assets: Vec::new(),
+        };
+        assert_eq!(
+            pick_latest(vec![release("v1.14.0"), marked_pre.clone()], false).map(|r| r.version),
+            Some("v1.14.0".to_string())
+        );
+        assert_eq!(
+            pick_latest(vec![release("v1.14.0"), marked_pre], true).map(|r| r.version),
+            Some("v1.15.0".to_string())
+        );
+        assert!(pick_latest(vec![], true).is_none());
     }
 
-    /// 边条按钮:比当前新才亮;忽略的恰好是这一版时不亮(`v` 前缀不影响判等),
-    /// 出现更新的版本照常亮;没忽略过任何版本时只看新旧。
+    /// 边条按钮:符合当前频道且比当前新才亮;忽略的恰好是这一版时不亮(`v` 前缀不影响判等),
+    /// 出现更新的版本照常亮;关闭预览版开关后已缓存的预览版立刻不再亮。
     #[test]
     fn 忽略的版本不亮按钮_更新的版本照常亮() {
         let release = |v: &str| ReleaseInfo {
             version: v.to_string(),
             url: "https://example.invalid/r".to_string(),
             published_at: "2026-11-18T00:00:00Z".to_string(),
+            prerelease: is_prerelease(v),
             body: "- 修复若干问题".to_string(),
             assets: Vec::new(),
         };
         let current = "1.13.32";
-        assert!(should_announce(&release("v1.13.33"), current, None));
+        assert!(should_announce(&release("v1.13.33"), current, None, false));
         assert!(!should_announce(
             &release("v1.13.33"),
             current,
-            Some("v1.13.33")
+            Some("v1.13.33"),
+            false
         ));
         assert!(
-            !should_announce(&release("v1.13.33"), current, Some("1.13.33")),
+            !should_announce(&release("v1.13.33"), current, Some("1.13.33"), false),
             "带不带 v 前缀都是同一版"
         );
         assert!(
-            should_announce(&release("v1.13.34"), current, Some("v1.13.33")),
+            should_announce(&release("v1.13.34"), current, Some("v1.13.33"), false),
             "忽略的只是那一版,更新的版本照常提醒"
         );
         // 不比当前新的,忽不忽略都不亮
-        assert!(!should_announce(&release("v1.13.32"), current, None));
+        assert!(!should_announce(&release("v1.13.32"), current, None, false));
         assert!(!should_announce(
             &release("v1.13.31"),
             current,
-            Some("v1.13.33")
+            Some("v1.13.33"),
+            false
+        ));
+        // 正式版用户开启预览版开关时亮预览版,关掉后立刻不亮
+        assert!(should_announce(
+            &release("v1.14.0-pre"),
+            current,
+            None,
+            true
+        ));
+        assert!(!should_announce(
+            &release("v1.14.0-pre"),
+            current,
+            None,
+            false
         ));
         // 预发布链路同样按 SemVer 判等
         assert!(!should_announce(
             &release("v1.14.0-pre.2"),
             "1.14.0-pre.1",
-            Some("v1.14.0-pre.2")
+            Some("v1.14.0-pre.2"),
+            true
         ));
         assert!(should_announce(
             &release("v1.14.0-pre.10"),
             "1.14.0-pre.1",
-            Some("v1.14.0-pre.2")
+            Some("v1.14.0-pre.2"),
+            true
+        ));
+        // 预览版用户关掉预览版开关后:不再亮更新的预览版,但转正正式版照常亮
+        assert!(!should_announce(
+            &release("v1.14.0-pre.2"),
+            "1.14.0-pre.1",
+            None,
+            false
+        ));
+        assert!(should_announce(
+            &release("v1.14.0"),
+            "1.14.0-pre.1",
+            None,
+            false
         ));
     }
 
@@ -615,16 +699,18 @@ mod tests {
         let versions: Vec<&str> = releases.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, ["v1.15.0", "v1.16.0-beta.1", "v1.14.2"]);
 
-        // 正式版用户:只看桌面端正式版
+        // 关闭预览版:只看桌面端正式版
         assert_eq!(
-            pick_latest(releases.clone(), "1.14.2").map(|r| r.version),
+            pick_latest(releases.clone(), false).map(|r| r.version),
             Some("v1.15.0".to_string())
         );
-        // 预发布用户:看得到桌面端预发布,但不会被移动端版本号带偏
+        // 开启预览版:看得到桌面端预发布,但不会被移动端版本号带偏
         assert_eq!(
-            pick_latest(releases.clone(), "1.16.0-beta.0").map(|r| r.version),
+            pick_latest(releases.clone(), true).map(|r| r.version),
             Some("v1.16.0-beta.1".to_string())
         );
+        assert!(!releases[0].is_prerelease());
+        assert!(releases[1].is_prerelease());
         // 列表里只有移动端 release 时解析结果为空(由 fetch_releases 报「没有 release」)
         let mobile_only = serde_json::json!([
             entry("mobile-v1.0.0", false),

@@ -754,15 +754,15 @@ impl Render for Workspace {
                     .then(|| Arc::new(release))
             });
             active_in_flight.or_else(|| {
-                let ignored = self
-                    .store
-                    .read(cx)
-                    .config()
-                    .ignored_update_version
-                    .as_deref();
-                self.update_release
-                    .clone()
-                    .filter(|release| update_check::should_announce(release, current, ignored))
+                let config = self.store.read(cx).config();
+                let ignored = config.ignored_update_version.as_deref();
+                let include_prerelease = update_check::resolve_include_prerelease(
+                    config.include_prerelease_updates,
+                    current,
+                );
+                self.update_release.clone().filter(|release| {
+                    update_check::should_announce(release, current, ignored, include_prerelease)
+                })
             })
         };
 

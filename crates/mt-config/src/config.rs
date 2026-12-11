@@ -205,6 +205,14 @@ pub struct AppConfig {
     /// `None` = 没忽略过任何版本(不写进库)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_update_version: Option<String>,
+    /// 是否在检查更新与启动自检中包含预览版(如 `v1.14.22-pre`,设置 →「关于」)。
+    ///
+    /// - `None`(缺省,不写进库):跟随当前运行版本 —— 正式版只看正式版,预览版同时看
+    ///   预览版与转正正式版(与引入本开关前的行为完全一致);
+    /// - `Some(true)`:显式接收预览版更新(正式版可借此在应用内升级到预览版);
+    /// - `Some(false)`:仅接收正式版更新(预览版用户关掉后不再提醒新预览版,等待转正正式版)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_prerelease_updates: Option<bool>,
     /// 按需扩展的下载地址模板(设置 →「扩展」),含 `{tag}` 与 `{asset}` 两个占位符,如 GitHub
     /// 代理或内网镜像。`None` = 默认的 GitHub release 地址(`mt-app::extensions` 里那一份,
     /// 不写进库);下载回来的东西一律按随包清单校验,镜像不可信也无妨。
@@ -1133,6 +1141,7 @@ impl Default for AppConfig {
             hook_enabled: false,
             hook_hint_shown: false,
             ignored_update_version: None,
+            include_prerelease_updates: None,
             extensions_download_url: None,
             smart_copy_paste: true,
             osc52_write: true,
@@ -2282,6 +2291,34 @@ mod tests {
         assert_eq!(json["ignoredUpdateVersion"], serde_json::json!("v1.13.33"));
         let back: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(back.ignored_update_version.as_deref(), Some("v1.13.33"));
+    }
+
+    /// 预览版更新偏好:老库没这个键按 `None`(跟随当前运行版本)读,`None` 不写进 JSON;
+    /// 显式开启/关闭后键名是 `includePrereleaseUpdates`,能往返。
+    #[test]
+    fn include_prerelease_updates_缺省为空且能往返() {
+        assert_eq!(AppConfig::default().include_prerelease_updates, None);
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"projects": [], "defaultShell": "cmd", "availableShells": []}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.include_prerelease_updates, None);
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            json.get("includePrereleaseUpdates").is_none(),
+            "None 不写进库"
+        );
+
+        for flag in [true, false] {
+            let cfg = AppConfig {
+                include_prerelease_updates: Some(flag),
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["includePrereleaseUpdates"], serde_json::json!(flag));
+            let back: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(back.include_prerelease_updates, Some(flag));
+        }
     }
 
     /// 扩展下载地址模板:老库没这个键按默认地址读,`None` 不写进 JSON;

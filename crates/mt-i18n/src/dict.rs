@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2729;
+pub const ZH_ENTRY_COUNT: usize = 2732;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2729;
+pub const EN_ENTRY_COUNT: usize = 2732;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -4198,6 +4198,9 @@ static SETTINGS_ZH: &[(&str, &str)] = &[
     ("about.footer", "点击检查更新从 GitHub 获取最新版本信息"),
     ("about.ignoredVersion", "已忽略版本 {version} 的更新提醒"),
     ("about.newVersionFound", "发现新版本"),
+    ("about.prereleaseBadge", "预览版"),
+    ("about.prereleaseDesc", "开启后，检查更新与启动提醒会包含预览版（抢先体验新功能，可能不够稳定）；关闭后仅接收正式版更新"),
+    ("about.prereleaseTitle", "接收预览版更新"),
     ("about.publishedAt", "发布于 {date}"),
     ("about.releaseNotes", "更新说明"),
     ("about.unignore", "不再忽略"),
@@ -4622,6 +4625,9 @@ static SETTINGS_EN: &[(&str, &str)] = &[
     ("about.footer", "Click Check for updates to fetch the latest version info from GitHub"),
     ("about.ignoredVersion", "Update reminders for {version} are skipped"),
     ("about.newVersionFound", "New version found"),
+    ("about.prereleaseBadge", "Pre-release"),
+    ("about.prereleaseDesc", "Include pre-releases when checking for updates and startup reminders (early access to new features, may be less stable); turn off for stable releases only"),
+    ("about.prereleaseTitle", "Include pre-release updates"),
     ("about.publishedAt", "Published {date}"),
     ("about.releaseNotes", "Release notes"),
     ("about.unignore", "Stop skipping"),
