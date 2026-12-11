@@ -1578,9 +1578,11 @@ fn render_queued_card(
                         .id("agent-queue-list")
                         .debug_selector(|| "agent-queue-list".into())
                         .track_scroll(&view.queue_room.list_scroll)
-                        .max_h(px(mt_app_core::agent_session::queue_room::queue_list_max_px(
-                            editing_id.is_some(),
-                        )))
+                        .max_h(px(
+                            mt_app_core::agent_session::queue_room::queue_list_max_px(
+                                editing_id.is_some(),
+                            ),
+                        ))
                         .overflow_y_scroll()
                         .px(px(4.0))
                         .pb(px(4.0))
