@@ -76,6 +76,7 @@ const KEY_RIGHT_DRAWER_WIDTH: &str = "rightDrawerWidth";
 const KEY_WINDOW: &str = "window";
 // GPUI 版新增的键(旧 config.json 里没有对应物),沿用 camelCase 命名口径。
 const KEY_TERMINALS_PANEL_VISIBLE: &str = "terminalsPanelVisible";
+const KEY_FILE_TREE_COLLAPSED: &str = "fileTreeCollapsed";
 const KEY_GIT_DETAIL_WIDTH: &str = "gitDetailWidth";
 
 /// 窗口的开合状态。gpui 的 `WindowBounds` 三个变体的镜像 —— 那个类型不实现
@@ -128,6 +129,8 @@ pub struct GlobalLayout {
     pub right_drawer_width: Option<f64>,
     /// 终端区右缘「终端列表」竖条面板的显隐(GPUI 版新增,无旧 config 对应物)。
     pub terminals_panel_visible: Option<bool>,
+    /// 中栏下段「文件」块是否折叠(GPUI 版新增,无旧 config 对应物;缺省 false = 展开)。
+    pub file_tree_collapsed: Option<bool>,
     /// Git 抽屉左侧「提交详情」栏的宽度(GPUI 版新增)。
     pub git_detail_width: Option<f64>,
     pub window: Option<WindowGeometry>,
@@ -268,6 +271,7 @@ impl LayoutStore {
             middle_column_visible: from_kv(&map, KEY_MIDDLE_COLUMN_VISIBLE),
             right_drawer_width: from_kv(&map, KEY_RIGHT_DRAWER_WIDTH),
             terminals_panel_visible: from_kv(&map, KEY_TERMINALS_PANEL_VISIBLE),
+            file_tree_collapsed: from_kv(&map, KEY_FILE_TREE_COLLAPSED),
             git_detail_width: from_kv(&map, KEY_GIT_DETAIL_WIDTH),
             window: from_kv(&map, KEY_WINDOW),
         }
@@ -299,6 +303,10 @@ impl LayoutStore {
             put(
                 KEY_TERMINALS_PANEL_VISIBLE,
                 to_json(&globals.terminals_panel_visible),
+            )?;
+            put(
+                KEY_FILE_TREE_COLLAPSED,
+                to_json(&globals.file_tree_collapsed),
             )?;
             put(KEY_GIT_DETAIL_WIDTH, to_json(&globals.git_detail_width))?;
             put(KEY_WINDOW, to_json(&globals.window))?;
@@ -402,6 +410,7 @@ impl LayoutStore {
             // 没有对应物(窗口几何在 Tauri 版存在另一个文件 `.window-state.json`,
             // 格式不兼容,不迁)
             terminals_panel_visible: None,
+            file_tree_collapsed: None,
             git_detail_width: None,
             window: None,
         };
@@ -552,6 +561,28 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.load_globals().git_detail_width, Some(520.0));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn 文件块折叠态往返() {
+        let dir = temp_dir("file-tree-collapsed");
+        let store = LayoutStore::open_at(&dir).unwrap();
+        assert_eq!(store.load_globals().file_tree_collapsed, None);
+        store
+            .save_globals(&GlobalLayout {
+                file_tree_collapsed: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_globals().file_tree_collapsed, Some(true));
+        store
+            .save_globals(&GlobalLayout {
+                file_tree_collapsed: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_globals().file_tree_collapsed, Some(false));
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -284,6 +284,7 @@ impl StoreEvent {
                     ConfigSection::Appearance
                         | ConfigSection::Locale
                         | ConfigSection::SshConnections
+                        | ConfigSection::View
                         | ConfigSection::Settings
                 )
         )
@@ -644,6 +645,7 @@ mod tests {
         assert!(!StoreEvent::PaneSshStatusChanged.touches_workbench_area());
         assert!(StoreEvent::Config(ConfigSection::View).touches_workspace());
         assert!(StoreEvent::Config(ConfigSection::View).touches_project_list());
+        assert!(StoreEvent::Config(ConfigSection::View).touches_file_tree());
         assert!(StoreEvent::Config(ConfigSection::View).touches_session_panel());
         assert!(StoreEvent::Config(ConfigSection::View).touches_git_panel());
         assert!(StoreEvent::DirKindsChanged.touches_project_list());

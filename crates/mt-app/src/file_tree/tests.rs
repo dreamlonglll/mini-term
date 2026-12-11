@@ -733,6 +733,7 @@ struct SigInput {
     project: Option<ProjectConfig>,
     fingerprint: Option<u64>,
     config: AppConfig,
+    file_tree_collapsed: bool,
     entries: HashMap<PathBuf, Vec<FileEntry>>,
     expanded: HashSet<String>,
     kinds: HashMap<String, Option<ProjectKind>>,
@@ -753,6 +754,7 @@ impl SigInput {
                 }],
                 ..AppConfig::default()
             },
+            file_tree_collapsed: false,
             entries: listed(vec![
                 (
                     "/p",
@@ -782,10 +784,13 @@ impl SigInput {
 
     fn sig(&self) -> u64 {
         store_render_signature(
-            self.active.as_deref(),
-            self.project.as_ref(),
-            self.fingerprint,
-            &self.config,
+            StoreSignatureInput {
+                active_project_id: self.active.as_deref(),
+                project: self.project.as_ref(),
+                connection_fingerprint: self.fingerprint,
+                config: &self.config,
+                file_tree_collapsed: self.file_tree_collapsed,
+            },
             &self.entries,
             &|key| self.expanded.contains(key),
             &|key| self.kinds.get(key).copied(),
@@ -819,6 +824,7 @@ fn 签名覆盖渲染依赖的每一项() {
         ("连接指纹(连接配置原地改了)", |s| {
             s.fingerprint = Some(42)
         }),
+        ("文件块折叠态", |s| s.file_tree_collapsed = true),
         ("新增编辑器", |s| {
             s.config.editors.push(mt_config::EditorConfig {
                 name: "Zed".into(),
@@ -2169,6 +2175,95 @@ fn 端到端_树内拖拽移动回归不受外部拖放影响(cx: &mut gpui::Tes
     assert_eq!(
         std::fs::read_to_string(sub_canon.join("move-me.txt")).unwrap(),
         "payload"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+/// 点击文件块标题栏「文件 — ***」可折叠与再次展开文件块；点右侧工具按钮不会误触折叠。
+#[gpui::test]
+fn 端到端_点击标题栏折叠与展开文件块(cx: &mut gpui::TestAppContext) {
+    let (root, _ext) = make_local_drop_fixture("e2e-header-collapse");
+    std::fs::write(root.join("readme.txt"), "hello").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let (store, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    cx.read(|cx| assert!(!store.read(cx).file_tree_collapsed()));
+    assert!(
+        cx.debug_bounds("file-tree-row:readme.txt").is_some(),
+        "默认展开态应显示文件行"
+    );
+    let header_bounds = cx
+        .debug_bounds("file-tree-header")
+        .expect("应渲染文件块标题栏");
+    assert!(
+        (f32::from(header_bounds.size.height) - HEADER_HEIGHT).abs() <= 0.5,
+        "标题栏高度应与 HEADER_HEIGHT 一致"
+    );
+
+    // 点右侧刷新按钮不应误触折叠
+    click_debug_element(cx, "file-tree-refresh");
+    cx.read(|cx| assert!(!store.read(cx).file_tree_collapsed()));
+    assert!(cx.debug_bounds("file-tree-row:readme.txt").is_some());
+
+    // 点击「文件 — ***」标题区折叠文件块
+    click_debug_element(cx, "file-tree-title-toggle");
+    cx.read(|cx| assert!(store.read(cx).file_tree_collapsed()));
+    assert!(
+        cx.debug_bounds("file-tree-row:readme.txt").is_none(),
+        "折叠后不应再渲染文件行"
+    );
+    assert!(
+        cx.debug_bounds("file-tree-title-toggle").is_some(),
+        "折叠后标题栏仍应可见以便再次展开"
+    );
+
+    // 再次点击标题区恢复展开
+    click_debug_element(cx, "file-tree-title-toggle");
+    cx.read(|cx| assert!(!store.read(cx).file_tree_collapsed()));
+    assert!(
+        cx.debug_bounds("file-tree-row:readme.txt").is_some(),
+        "再次点击应展开并恢复显示文件行"
+    );
+
+    cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));
+    if let Some(base) = root.parent() {
+        std::fs::remove_dir_all(base).ok();
+    }
+}
+
+/// 文件块处于折叠态时，经定位入口（如页签右键「在文件树中定位」或标题栏定位钮）应自动展开并揭示目标行。
+#[gpui::test]
+fn 端到端_折叠态触发定位自动展开文件块(cx: &mut gpui::TestAppContext) {
+    let (root, _ext) = make_local_drop_fixture("e2e-reveal-expands");
+    let target = root.join("target.rs");
+    std::fs::write(&target, "fn main() {}").unwrap();
+
+    let root_canon = mt_core::path::canonicalize(&root).unwrap();
+    let target_canon = mt_core::path::canonicalize(&target).unwrap();
+    let (store, tree, cx) = open_file_tree_e2e(cx, &root_canon, Vec::new());
+
+    // 先点标题折叠文件块
+    click_debug_element(cx, "file-tree-title-toggle");
+    cx.read(|cx| assert!(store.read(cx).file_tree_collapsed()));
+    assert!(cx.debug_bounds("file-tree-row:target.rs").is_none());
+
+    // 触发定位：自动展开文件块并显示目标文件
+    cx.update(|_, cx| {
+        tree.update(cx, |tree, cx| tree.begin_reveal("p1", target_canon.clone(), cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    cx.read(|cx| assert!(!store.read(cx).file_tree_collapsed()));
+    assert!(
+        cx.debug_bounds("file-tree-row:target.rs").is_some(),
+        "定位应自动展开文件块并显示目标文件行"
     );
 
     cx.update(|_, cx| tree.update(cx, |tree, _| tree.detach_subtree(&root_canon)));

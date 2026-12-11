@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -121,8 +123,65 @@ struct MiddleMotion {
 /// 中栏最小/最大宽度,与 `h_resizable` 的 `size_range` 保持唯一真相源。
 const MIDDLE_MIN_WIDTH: f32 = 180.0;
 const MIDDLE_MAX_WIDTH: f32 = 700.0;
+/// 中栏上下两块(项目列表 / 文件树)的最小高度,与 `v_resizable` 的 `size_range` 保持唯一真相源。
+const MIDDLE_TOP_MIN_HEIGHT: f32 = 100.0;
+const MIDDLE_BOTTOM_MIN_HEIGHT: f32 = 120.0;
 /// 右侧工作区最少留出的安全宽度(与 `gpui-base` `PANEL_MIN_SIZE` 一致)。
 const MIDDLE_RIGHT_RESERVE: f32 = 100.0;
+
+/// 中栏下段「文件」块开合时的竖向平滑过渡（见 [`file_tree_animated_height`]）。
+struct FileTreeMotion {
+    expanding: bool,
+    /// 本次开合起止两端「展开态」的文件块高度（像素）。
+    expanded_h: f32,
+    progress: mt_ui::motion::ValueTween,
+}
+
+/// 算中栏下段「文件」块在展开态下的目标高度（像素）。
+///
+/// - 刚从展开态点收起时，`live_bottom` 是 `v_resizable` 这一帧真实的分栏高度，直接沿用；
+/// - 从折叠态点展开（或动画未播完前还没量出 `live_bottom`）时，按中栏实际高度扣掉持久化
+///   的上方项目块高度（同样钳到两块各自最小高度），与落定后 `v_resizable` 的播种高度一致；
+/// - 首帧中栏高度尚未量出时回落到落盘/默认下段高度。
+fn file_tree_expanded_height(
+    middle_h: f32,
+    saved_top: f64,
+    saved_bottom: f64,
+    live_bottom: Option<f32>,
+) -> f32 {
+    let min_h = file_tree::HEADER_HEIGHT;
+    if let Some(live) = live_bottom
+        && live.is_finite()
+        && live >= min_h
+    {
+        return live;
+    }
+    if middle_h.is_finite() && middle_h > MIDDLE_TOP_MIN_HEIGHT + min_h {
+        let max_top = (middle_h - MIDDLE_BOTTOM_MIN_HEIGHT).max(MIDDLE_TOP_MIN_HEIGHT);
+        let top = (saved_top as f32).clamp(MIDDLE_TOP_MIN_HEIGHT, max_top);
+        return (middle_h - top).max(min_h);
+    }
+    (saved_bottom as f32).max(MIDDLE_BOTTOM_MIN_HEIGHT).max(min_h)
+}
+
+/// 文件块竖向折叠 / 展开这一帧的可视高度（像素）：收起从 `expanded_h` 收到
+/// [`file_tree::HEADER_HEIGHT`]，展开反向。**纯函数**，端点精确且半路掉头严格连续。
+fn file_tree_animated_height(expanded_h: f32, expanding: bool, progress: f32) -> f32 {
+    let collapsed_h = file_tree::HEADER_HEIGHT;
+    let exp = expanded_h.max(collapsed_h);
+    let p = progress.clamp(0.0, 1.0);
+    if expanding {
+        if p >= 1.0 {
+            exp
+        } else {
+            collapsed_h + (exp - collapsed_h) * p
+        }
+    } else if p >= 1.0 {
+        collapsed_h
+    } else {
+        exp - (exp - collapsed_h) * p
+    }
+}
 
 /// 中栏最终目标宽度(像素):流内推拉动画与落定后的 `h_resizable` 第 0 栏共用此值,
 /// 保证动画末帧与静止态严格 0px 宽差。
@@ -399,6 +458,12 @@ pub(crate) struct Workspace {
     middle_motion: Option<MiddleMotion>,
     /// 上一帧中栏开着没有(`None` = 还没画过:首帧只记下,不播)。
     middle_seen: Option<bool>,
+    /// 中栏下段「文件」块开合的竖向过渡(见 [`FileTreeMotion`])。
+    file_tree_motion: Option<FileTreeMotion>,
+    /// 上一帧文件块是否折叠(`None` = 首帧只记下,不播)。
+    file_tree_collapsed_seen: Option<bool>,
+    /// 中栏容器最近一次 prepaint 量到的高度(像素)，给折叠态重新展开时算目标高度。
+    middle_column_height: Rc<Cell<f32>>,
     /// 抽屉左缘正在被拖。`Some` 期间宽度由本结构自持,松手才落盘。
     drawer_drag: Option<DrawerDrag>,
     /// Git 抽屉左侧「提交详情」栏的左缘正在被拖(同上,松手才落盘)。
@@ -669,6 +734,9 @@ impl Workspace {
             update_dot,
             middle_motion: None,
             middle_seen: None,
+            file_tree_motion: None,
+            file_tree_collapsed_seen: None,
+            middle_column_height: Rc::new(Cell::new(0.0)),
             drawer_drag: None,
             detail_drag: None,
             usage_open: false,
@@ -1045,7 +1113,7 @@ impl Workspace {
             .child(
                 resizable_panel()
                     .size(px(middle[0] as f32))
-                    .size_range(px(100.0)..Pixels::MAX)
+                    .size_range(px(MIDDLE_TOP_MIN_HEIGHT)..Pixels::MAX)
                     // 两块都套 view 级缓存(判据见 [`cached_panel`]):内容全从
                     // store 来、各自 `cx.observe(&store)`,终端刷屏那一拍不该带着
                     // 它们重跑 render。占位样式与两者 render 根节点的
@@ -1057,7 +1125,7 @@ impl Workspace {
             )
             .child(
                 resizable_panel()
-                    .size_range(px(120.0)..Pixels::MAX)
+                    .size_range(px(MIDDLE_BOTTOM_MIN_HEIGHT)..Pixels::MAX)
                     .child(cached_panel(
                         &self.file_tree,
                         StyleRefinement::default().size_full(),

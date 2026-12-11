@@ -120,6 +120,8 @@ pub struct AppStore {
     /// 终端区右缘「终端列表」竖条的显隐。与 [`Self::window_geometry`] 同类:
     /// config 里没有对应字段,只住在 `layout.db` 与这里。
     terminals_panel_visible: bool,
+    /// 中栏下段「文件」块是否折叠(缺省 false = 展开)。同上,只住在 `layout.db` 与这里。
+    file_tree_collapsed: bool,
     /// Git 抽屉左侧「提交详情」栏的宽度(`None` = 没拖过,用缺省)。同上,只住在
     /// `layout.db` 与这里。
     git_detail_width: Option<f64>,
@@ -272,7 +274,7 @@ impl AppStore {
             Ok(store) => (Some(store), None),
             Err(err) => (None, Some(err)),
         };
-        let (window_geometry, terminals_panel_visible, git_detail_width) = layout_store
+        let applied_layout = layout_store
             .as_ref()
             .map(|store| apply_layout_db(store, &mut config, token != 0))
             .unwrap_or_default();
@@ -383,10 +385,12 @@ impl AppStore {
             config_writer,
             _save_failure_pump: save_failure_pump,
             layout_writer,
-            window_geometry,
+            window_geometry: applied_layout.window_geometry,
             // 缺省展开:面板是发现型入口,收着的话没人知道它存在
-            terminals_panel_visible: terminals_panel_visible.unwrap_or(true),
-            git_detail_width,
+            terminals_panel_visible: applied_layout.terminals_panel_visible.unwrap_or(true),
+            // 缺省展开:保持默认同时露出项目与文件块
+            file_tree_collapsed: applied_layout.file_tree_collapsed.unwrap_or(false),
+            git_detail_width: applied_layout.git_detail_width,
             layout_dirty_projects: HashSet::new(),
             layout_globals_dirty: false,
             layout_save_generation: 0,
