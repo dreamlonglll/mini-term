@@ -1474,6 +1474,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentThreadState>
         thread_goal: None,
         async_questions: Vec::new(),
         prompt_suggestion: None,
+        subscription_quota: None,
         created_at_ms,
         updated_at_ms,
     };

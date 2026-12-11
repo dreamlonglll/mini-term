@@ -3916,3 +3916,383 @@ fn prompt_queued_while_connecting_is_sent_once_connected() {
         mgr.close_tab(&s.id);
     });
 }
+
+#[test]
+fn three_drivers_populate_and_share_subscription_quota() {
+    let dir = make_temp_dir("mt-quota-smoke");
+
+    // 1. Mock Claude：initialize 声明 get_usage_detached_v1 + 回合中发 rate_limit_event(5h + 7d)
+    let claude_js = r#"
+import readline from 'node:readline';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+    send({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: msg.request_id,
+        response: {
+          account: { subscriptionType: 'Claude Max' },
+          capabilities: ['get_usage_detached_v1'],
+          models: [{ value: 'opus', displayName: 'Opus' }],
+          commands: []
+        }
+      }
+    });
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
+    send({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: msg.request_id,
+        response: {
+          subscription_type: 'max',
+          rate_limits_available: true,
+          rate_limits: {
+            five_hour: { utilization: 61, resets_at: '2026-12-11T08:00:00Z' },
+            seven_day: { utilization: 22, resets_at: '2026-12-15T00:00:00Z' }
+          }
+        }
+      }
+    });
+  } else if (msg.type === 'user') {
+    send({
+      type: 'rate_limit_event',
+      rate_limit_info: {
+        status: 'allowed',
+        rateLimitType: 'five_hour',
+        resetsAt: 1796972400,
+        unifiedWindows: {
+          five_hour: { utilization: 0.78, resetsAt: 1796972400, status: 'allowed_warning' },
+          seven_day: { utilization: 0.25, resetsAt: 1797166800, status: 'allowed' }
+        }
+      }
+    });
+    send({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } });
+    send({ type: 'result', is_error: false, total_cost_usd: 0.001 });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+    // 2. Mock Codex：支持 account/rateLimits/read + 不带 threadId 的 account/rateLimits/updated 推送
+    let codex_js = r#"
+import readline from 'node:readline';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let seq = 1;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { userAgent: 'mock-codex' } });
+  } else if (msg.method === 'model/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'skills/list') {
+    send({ id: msg.id, result: { data: [] } });
+  } else if (msg.method === 'account/rateLimits/read') {
+    send({
+      id: msg.id,
+      result: {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 1796972400 },
+          secondary: { usedPercent: 12, windowDurationMins: 10080, resetsAt: 1797166800 },
+          planType: 'plus'
+        }
+      }
+    });
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: `t-${seq++}` }, model: 'gpt-5.6-codex' } });
+  } else if (msg.method === 'turn/start') {
+    const tid = msg.params.threadId;
+    send({ id: msg.id, result: { turn: { id: 'turn-1', status: 'inProgress' } } });
+    send({ method: 'turn/started', params: { threadId: tid, turn: { id: 'turn-1' } } });
+    // 不带 threadId 的账户级稀疏推送（只更新 primary）
+    send({
+      method: 'account/rateLimits/updated',
+      params: {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 55, windowDurationMins: 300, resetsAt: 1796972400 },
+          secondary: null
+        }
+      }
+    });
+    send({ method: 'turn/completed', params: { threadId: tid, turn: { id: 'turn-1', status: 'completed' } } });
+  } else if (msg.method === 'thread/unsubscribe') {
+    send({ id: msg.id, result: {} });
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+    // 3. Mock AGY：同时支持 `acp` 与 `usage --json`
+    let agy_js = r#"
+import readline from 'node:readline';
+if (process.argv[2] === 'usage') {
+  process.stdout.write(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.56, reset_time: '2026-12-13T03:38:20Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0.85, reset_time: '2026-12-11T08:39:50Z' }
+            ]
+          },
+          {
+            name: 'Claude and GPT models',
+            description: 'Models within this group: Claude Opus 5.5',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.9 },
+              { id: '3p-5h', window: '5h', remaining_fraction: 0.8 }
+            ]
+          }
+        ]
+      }
+    }
+  }) + '\n', () => process.exit(0));
+} else {
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'agy-q-1',
+        _meta: { antigravity: { tier: { name: 'Google AI Ultra' } } },
+        configOptions: [
+          {
+            id: 'model', category: 'model', currentValue: 'gemini-4-neon',
+            options: [
+              { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' }
+            ]
+          },
+          {
+            id: 'mode', category: 'mode', currentValue: 'default',
+            options: [{ value: 'default', name: 'Default' }]
+          }
+        ]
+      }
+    });
+  } else if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+rl.on('close', () => process.exit(0));
+}
+"#;
+
+    let claude_bin = write_node_mock_bin(&dir, "mock-claude-q", claude_js);
+    let codex_bin = write_node_mock_bin(&dir, "mock-codex-q", codex_js);
+    let agy_bin = write_node_mock_bin(&dir, "mock-agy-q", agy_js);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(codex_bin),
+                claude_path: Some(claude_bin),
+                agy_path: Some(agy_bin),
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+
+        // ── Claude：热连拿 get_usage，发一轮拿 rate_limit_event 并同步到第二个 Claude 页签 ──
+        let c1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: true,
+            ephemeral: true,
+        });
+        let c2 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+
+        let c1_init = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&c1.id).unwrap();
+                if st.subscription_quota.is_some() {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Claude 握手后应拿到 get_usage 初始订阅额度");
+        assert_eq!(
+            c1_init.subscription_quota.as_ref().unwrap().groups[0].windows[0]
+                .used_percent_rounded(),
+            61
+        );
+
+        mgr.send_submission_async(
+            &c1.id,
+            ComposerSubmission {
+                text: "hi".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let c1_after = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&c1.id).unwrap();
+                if st
+                    .subscription_quota
+                    .as_ref()
+                    .is_some_and(|q| q.groups[0].windows[0].used_percent_rounded() == 78)
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Claude rate_limit_event 应刷新 5h/7d 额度");
+        let cq = c1_after.subscription_quota.unwrap();
+        assert_eq!(cq.groups[0].windows[0].label, "5h");
+        assert_eq!(cq.groups[0].windows[0].used_percent_rounded(), 78);
+        assert_eq!(cq.groups[0].windows[1].label, "7d");
+        assert_eq!(cq.groups[0].windows[1].used_percent_rounded(), 25);
+        // 第二个未连接的 Claude 页签也已收到跨页签同步
+        let c2_q = mgr.snapshot(&c2.id).unwrap().subscription_quota.unwrap();
+        assert_eq!(c2_q.groups[0].windows[0].used_percent_rounded(), 78);
+
+        // ── Codex：初始 account/rateLimits/read + 回合内稀疏 account/rateLimits/updated（无 threadId）──
+        let x1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: true,
+            ephemeral: true,
+        });
+        let x1_init = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&x1.id).unwrap();
+                if st.subscription_quota.is_some() {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Codex 初始化应拿到 account/rateLimits/read");
+        assert_eq!(
+            x1_init.subscription_quota.as_ref().unwrap().groups[0].windows[0]
+                .used_percent_rounded(),
+            30
+        );
+        mgr.send_submission_async(
+            &x1.id,
+            ComposerSubmission {
+                text: "run".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let x1_after = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&x1.id).unwrap();
+                if st
+                    .subscription_quota
+                    .as_ref()
+                    .is_some_and(|q| q.groups[0].windows[0].used_percent_rounded() == 55)
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Codex 稀疏 account/rateLimits/updated 应更新 primary 且保留 secondary");
+        let xq = x1_after.subscription_quota.unwrap();
+        assert_eq!(xq.groups[0].windows[0].label, "5h");
+        assert_eq!(xq.groups[0].windows[0].used_percent_rounded(), 55);
+        assert_eq!(xq.groups[0].windows[1].label, "7d");
+        assert_eq!(xq.groups[0].windows[1].used_percent_rounded(), 12);
+
+        // ── AGY：热连后台调 `agy usage --json`，返回 Gemini 与 3P 两组 5h/7d ──
+        let a1 = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: true,
+            ephemeral: true,
+        });
+        let a1_after = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.snapshot(&a1.id).unwrap();
+                if st.subscription_quota.is_some() {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("AGY 热连后应经 `agy usage --json` 拿到订阅额度");
+        let aq = a1_after.subscription_quota.unwrap();
+        assert_eq!(aq.plan_label.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(aq.groups.len(), 2);
+        let gem = aq
+            .select_group(Some("gemini-4-neon"), Some("Gemini 4 Neon"))
+            .unwrap();
+        assert_eq!(gem.windows[0].label, "5h");
+        assert_eq!(gem.windows[0].used_percent_rounded(), 15);
+        assert_eq!(gem.windows[1].label, "7d");
+        assert_eq!(gem.windows[1].used_percent_rounded(), 44);
+
+        mgr.close_tab(&c1.id);
+        mgr.close_tab(&c2.id);
+        mgr.close_tab(&x1.id);
+        mgr.close_tab(&a1.id);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}

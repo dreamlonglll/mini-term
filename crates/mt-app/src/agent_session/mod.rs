@@ -115,6 +115,7 @@ mod prerelease_fix_tests;
 mod prompt_suggestion;
 mod pulse;
 mod queue_room;
+mod quota_bar;
 mod rail;
 mod roster;
 mod scroller;

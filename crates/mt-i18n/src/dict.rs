@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2732;
+pub const ZH_ENTRY_COUNT: usize = 2743;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2732;
+pub const EN_ENTRY_COUNT: usize = 2743;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -328,6 +328,17 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("queuedCount", "{count} 条排队"),
     ("queuedEditChanged", "这条消息在你编辑期间有了变动，你的修改已放回输入框。"),
     ("queuedEditGone", "这条消息已经发出或被移除，你的修改已放回输入框。"),
+    ("quotaBarTitle", "订阅额度"),
+    ("quotaDurationDays", "{days}天"),
+    ("quotaDurationDaysHours", "{days}天{hours}小时"),
+    ("quotaDurationHours", "{hours}小时"),
+    ("quotaDurationHoursMins", "{hours}小时{mins}分"),
+    ("quotaDurationMins", "{mins}分钟"),
+    ("quotaLimitReached", "已达上限"),
+    ("quotaResetsAt", "{time} 重置"),
+    ("quotaResetsIn", "{time} 重置（{countdown}后）"),
+    ("quotaTooltipRow", "{window}：已用 {used}%（剩余 {remaining}%）"),
+    ("quotaUsedCompact", "已用 {pct}%"),
     ("railEmptyMessage", "消息"),
     ("railFilterPlaceholder", "筛选你的消息"),
     ("railImageMessage", "图片附件"),
@@ -888,6 +899,17 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("queuedCount", "{count} queued"),
     ("queuedEditChanged", "This message changed while you were editing. Your edit is in the chat box."),
     ("queuedEditGone", "This message was already sent or removed. Your edit is in the chat box."),
+    ("quotaBarTitle", "Subscription quota"),
+    ("quotaDurationDays", "{days}d"),
+    ("quotaDurationDaysHours", "{days}d {hours}h"),
+    ("quotaDurationHours", "{hours}h"),
+    ("quotaDurationHoursMins", "{hours}h {mins}m"),
+    ("quotaDurationMins", "{mins}m"),
+    ("quotaLimitReached", "limit reached"),
+    ("quotaResetsAt", "resets {time}"),
+    ("quotaResetsIn", "resets {time} (in {countdown})"),
+    ("quotaTooltipRow", "{window}: {used}% used ({remaining}% left)"),
+    ("quotaUsedCompact", "{pct}% used"),
     ("railEmptyMessage", "Message"),
     ("railFilterPlaceholder", "Filter your messages"),
     ("railImageMessage", "Image attachment"),

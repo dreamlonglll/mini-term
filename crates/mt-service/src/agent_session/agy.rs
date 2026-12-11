@@ -25,8 +25,9 @@ use mt_ai::AgentKind;
 use mt_app_core::agent_session::{
     AgentErrorInfo, ApprovalDecision, ApprovalDetail, ApprovalSuggestion, ComposerSubmission,
     DiffChangeKind, DriverEvent, EffortOption, InlineFileDiff, InteractionReply, MessageAttachment,
-    ModelOption, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, SkillOption,
-    SlashCommandOption, ToolStatus, TurnOutcome, build_unified_file_patch, format_effort_label,
+    ModelOption, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, QuotaGroup,
+    QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption, SubscriptionQuota, ToolStatus,
+    TurnOutcome, build_unified_file_patch, format_effort_label, parse_agy_model_hints,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -130,6 +131,7 @@ pub struct AgyAttachResult {
     pub efforts: Vec<EffortOption>,
     pub commands: Vec<SlashCommandOption>,
     pub skills: Vec<SkillOption>,
+    pub quota: Option<SubscriptionQuota>,
 }
 
 /// 单条共享的 `agy acp` 长驻子进程。
@@ -461,12 +463,38 @@ impl AgyAcpProcess {
             let _ = tx.send(event);
         }
     }
+
+    fn broadcast_all(&self, event: DriverEvent) {
+        let subs: Vec<_> = self.subscribers.lock().values().cloned().collect();
+        for tx in subs {
+            let _ = tx.send(event.clone());
+        }
+    }
+}
+
+/// `agy usage --json` 读取超时与输出上限。
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(15);
+const AGY_USAGE_MAX_BYTES: u64 = 512 * 1024;
+
+struct FetchingResetGuard(Arc<AtomicBool>);
+impl Drop for FetchingResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// 进程级共享 Antigravity (`agy acp`) 服务池（懒启、单进程多会话复用、断线自动重建）。
 pub struct AgyAcpPool {
     binary_override: Mutex<Option<PathBuf>>,
     proc: AsyncMutex<Option<Arc<AgyAcpProcess>>>,
+    /// 从 `agy usage --json` 缓存的订阅额度快照（5h / 7d，按模型家族分组）。
+    cached_quota: Arc<Mutex<Option<SubscriptionQuota>>>,
+    /// 从 `session/new._meta.antigravity.tier.name` 缓存的订阅档位名（如 `"Google AI Ultra"`）。
+    cached_tier: Arc<Mutex<Option<String>>>,
+    /// 单飞标记：同一时刻最多跑一个 `agy usage --json` 子进程。
+    quota_fetching: Arc<AtomicBool>,
+    /// 上一次发起 `agy usage --json` 的 Unix 毫秒时刻（用于节流防抖）。
+    last_quota_fetch_ms: Arc<AtomicI64>,
 }
 
 impl AgyAcpPool {
@@ -474,6 +502,10 @@ impl AgyAcpPool {
         Self {
             binary_override: Mutex::new(binary_override),
             proc: AsyncMutex::new(None),
+            cached_quota: Arc::new(Mutex::new(None)),
+            cached_tier: Arc::new(Mutex::new(None)),
+            quota_fetching: Arc::new(AtomicBool::new(false)),
+            last_quota_fetch_ms: Arc::new(AtomicI64::new(0)),
         }
     }
 
@@ -573,6 +605,15 @@ impl AgyAcpPool {
 
         proc_arc.subscribe(&session_id, tx);
 
+        if let Some(tier_name) = res
+            .pointer("/_meta/antigravity/tier/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.cached_tier.lock() = Some(tier_name.to_string());
+        }
+
         let mut cfg = parse_acp_session_config(&res);
 
         // 若调用方指定了期望的模型 / 推理强度 / 权限模式，趁握手结束前立即同步生效
@@ -646,6 +687,8 @@ impl AgyAcpPool {
         .await
         .unwrap_or_default();
 
+        let quota = self.cached_quota.lock().clone();
+
         Ok(AgyAttachResult {
             session_id,
             model: cfg.model,
@@ -655,6 +698,7 @@ impl AgyAcpPool {
             efforts: cfg.efforts.unwrap_or_default(),
             commands,
             skills,
+            quota,
         })
     }
 
@@ -831,12 +875,214 @@ impl AgyAcpPool {
         }
     }
 
+    /// 通过 `agy usage --json` 后台刷新订阅额度（单飞 + 冷却节流），成功后广播给全部活跃 AGY 会话。
+    ///
+    /// `agy acp` 协议本身不推送 5h / 7d 订阅额度，故在连接成功与回合结束后异步查询一次；
+    /// 失败或未返回有效分组时静默忽略，不干扰会话。
+    pub async fn refresh_quota(&self, cwd: &Path, min_interval_ms: i64) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let prev = self.last_quota_fetch_ms.load(Ordering::Acquire);
+        if prev > 0 && now_ms.saturating_sub(prev) < min_interval_ms {
+            return;
+        }
+        if self
+            .quota_fetching
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = FetchingResetGuard(Arc::clone(&self.quota_fetching));
+        self.last_quota_fetch_ms.store(now_ms, Ordering::Release);
+
+        let override_path = self.binary_override.lock().clone();
+        let tier_label = self.cached_tier.lock().clone();
+        let args = vec!["usage".to_string(), "--json".to_string()];
+        let Ok(mut transport) =
+            spawn_stdio_process("agy", &args, cwd, override_path.as_deref(), &[])
+        else {
+            return;
+        };
+        drop(transport.stdin);
+
+        let mut buf = Vec::with_capacity(4096);
+        let read_res = {
+            use tokio::io::AsyncReadExt as _;
+            tokio::time::timeout(
+                AGY_USAGE_TIMEOUT,
+                (&mut transport.stdout)
+                    .take(AGY_USAGE_MAX_BYTES)
+                    .read_to_end(&mut buf),
+            )
+            .await
+        };
+        let exit_code = transport.child.wait_or_kill(Duration::from_secs(2)).await;
+        if read_res.is_err() || exit_code != Some(0) {
+            return;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let fetched_ms = chrono::Utc::now().timestamp_millis();
+        let Some(quota) = parse_agy_usage_json(&raw, tier_label, fetched_ms) else {
+            return;
+        };
+
+        *self.cached_quota.lock() = Some(quota.clone());
+        let proc_opt = self.proc.lock().await.clone();
+        if let Some(proc_arc) = proc_opt {
+            proc_arc.broadcast_all(DriverEvent::SubscriptionQuotaUpdated(quota));
+        }
+    }
+
     pub async fn shutdown(&self) {
         let proc_opt = self.proc.lock().await.take();
         if let Some(proc_arc) = proc_opt {
             proc_arc.shutdown().await;
         }
     }
+}
+
+fn agy_group_id(name: &str, idx: usize) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        format!("agy-group-{idx}")
+    } else {
+        slug.to_string()
+    }
+}
+
+fn agy_window_label_and_mins(raw: &str) -> (String, Option<i64>) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "5h" | "five_hour" | "five-hour" => ("5h".into(), Some(300)),
+        "weekly" | "7d" | "seven_day" | "seven-day" => ("7d".into(), Some(10_080)),
+        other if !other.is_empty() => (other.to_string(), None),
+        _ => ("quota".into(), None),
+    }
+}
+
+/// 解析 `agy usage --json` 输出为结构化 [`SubscriptionQuota`]。
+///
+/// 实测载荷：`{ status: "SUCCESS", command: { name: "usage", data: { groups: [{ name, description,
+/// buckets: [{ id, window: "5h"|"weekly", remaining_fraction, reset_time? }] }] } } }`。
+pub(crate) fn parse_agy_usage_json(
+    raw: &str,
+    plan_label: Option<String>,
+    now_ms: i64,
+) -> Option<SubscriptionQuota> {
+    let trimmed = raw.trim();
+    let val: Value = serde_json::from_str(trimmed).ok().or_else(|| {
+        // 兼容前缀可能混入少量日志行的情况：回退解析最后一行 JSON
+        trimmed
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| line.starts_with('{'))
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+    })?;
+
+    if let Some(status) = val.get("status").and_then(Value::as_str)
+        && !status.eq_ignore_ascii_case("SUCCESS")
+    {
+        return None;
+    }
+
+    let groups_arr = val
+        .pointer("/command/data/groups")
+        .or_else(|| val.pointer("/data/groups"))
+        .or_else(|| val.get("groups"))
+        .and_then(Value::as_array)?;
+
+    let mut groups = Vec::new();
+    for (idx, grp) in groups_arr.iter().enumerate() {
+        let name = grp
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let desc = grp
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let model_hints = parse_agy_model_hints(desc);
+        let Some(buckets) = grp.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let mut windows = Vec::new();
+        for (bidx, bucket) in buckets.iter().enumerate() {
+            let Some(remaining_frac) = bucket
+                .get("remaining_fraction")
+                .or_else(|| bucket.get("remainingFraction"))
+                .and_then(Value::as_f64)
+                .filter(|f| f.is_finite())
+            else {
+                continue;
+            };
+            let clamped_rem = remaining_frac.clamp(0.0, 1.0);
+            let used_percent = ((1.0 - clamped_rem) * 100.0).clamp(0.0, 100.0) as f32;
+            let id = bucket
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("bucket-{bidx}"));
+            let window_raw = bucket
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or(&id);
+            let (label, duration_mins) = agy_window_label_and_mins(window_raw);
+            let resets_at_secs = bucket
+                .get("reset_time")
+                .or_else(|| bucket.get("resetTime"))
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp());
+            let status = if clamped_rem <= 0.0 {
+                QuotaWindowStatus::Exhausted
+            } else {
+                QuotaWindowStatus::Normal
+            };
+            windows.push(QuotaWindow {
+                id,
+                label,
+                used_percent,
+                resets_at_secs,
+                status,
+                duration_mins,
+            });
+        }
+        if windows.is_empty() {
+            continue;
+        }
+        let mut group = QuotaGroup {
+            id: agy_group_id(name.as_deref().unwrap_or(""), idx),
+            label: name,
+            model_hints,
+            windows,
+        };
+        group.sort_windows();
+        groups.push(group);
+    }
+
+    if groups.is_empty() {
+        return None;
+    }
+    Some(SubscriptionQuota {
+        plan_label,
+        groups,
+        updated_at_ms: now_ms,
+    })
 }
 
 impl AcpParsedConfig {
@@ -1792,5 +2038,69 @@ mod tests {
             _ => unreachable!(),
         };
         assert_ne!(text1_id, text2_id);
+    }
+
+    #[test]
+    fn agy_parses_usage_json_groups_and_sorts_5h_before_7d() {
+        let raw = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.562456,
+                                    "reset_time": "2026-12-13T03:38:20Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.850366,
+                                    "reset_time": "2026-12-11T08:39:50Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                            "buckets": [
+                                { "id": "3p-weekly", "window": "weekly", "remaining_fraction": 1 },
+                                { "id": "3p-5h", "window": "5h", "remaining_fraction": 0.9 }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let q = parse_agy_usage_json(raw, Some("Google AI Ultra".into()), 5000).unwrap();
+        assert_eq!(q.plan_label.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(q.groups.len(), 2);
+
+        let gem = q
+            .select_group(Some("gemini-4-neon"), Some("Gemini 4 Neon"))
+            .unwrap();
+        assert_eq!(gem.label.as_deref(), Some("Gemini Models"));
+        assert_eq!(gem.windows.len(), 2);
+        // 5h 排在 7d 前面，且 remaining_fraction 正确折算为已用百分比
+        assert_eq!(gem.windows[0].label, "5h");
+        assert_eq!(gem.windows[0].used_percent_rounded(), 15);
+        assert!(gem.windows[0].resets_at_secs.is_some());
+        assert_eq!(gem.windows[1].label, "7d");
+        assert_eq!(gem.windows[1].used_percent_rounded(), 44);
+
+        let third = q
+            .select_group(Some("claude-opus-5-5"), Some("Claude Opus 5.5"))
+            .unwrap();
+        assert_eq!(third.label.as_deref(), Some("Claude and GPT models"));
+        assert_eq!(third.windows[0].label, "5h");
+        assert_eq!(third.windows[0].used_percent_rounded(), 10);
+        assert_eq!(third.windows[1].label, "7d");
+        assert_eq!(third.windows[1].used_percent_rounded(), 0);
     }
 }
