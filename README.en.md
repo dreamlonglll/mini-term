@@ -120,7 +120,7 @@ The whole application is **native Rust**:
 | Git / files | git2 (libgit2) · notify + ignore |
 | Usage stats | rusqlite local ledger · hand-drawn trend charts |
 | Mobile relay | axum + tokio WebSocket (`relay-server/`) · React + Vite PWA (`mobile/`) · Flutter + `flutter_rust_bridge` native app (`mobile-app/`) |
-| Tests | **5,103 Rust tests** (59 test targets) |
+| Tests | **5,144 Rust tests** (59 test targets) |
 
 ---
 
