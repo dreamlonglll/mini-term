@@ -848,7 +848,11 @@ fn isolated_pi_agent_dir(scratch: &Path) -> PathBuf {
     let agent = scratch.join("pi-agent");
     fs::create_dir_all(agent.join("extensions")).unwrap();
     fs::create_dir_all(agent.join("bin")).unwrap();
-    fs::write(agent.join("extensions").join("zz-faux-e2e.ts"), PI_FAUX_EXTENSION).unwrap();
+    fs::write(
+        agent.join("extensions").join("zz-faux-e2e.ts"),
+        PI_FAUX_EXTENSION,
+    )
+    .unwrap();
     fs::write(
         agent.join("settings.json"),
         // keepRecentTokens 调到很小：几轮小对话也有可压缩的部分（默认 20k 会回「session too small」）

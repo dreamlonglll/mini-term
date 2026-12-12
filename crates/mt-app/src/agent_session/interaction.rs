@@ -29,9 +29,9 @@ use mt_app_core::agent_session::{
     AgentDriverKind, ApprovalDecision, ApprovalDetail, ApprovalOption, ApprovalOptionLook,
     ApprovalRecordTone, ApprovalRecordTool, ApprovalTitle, AskAdvance, AskConfirmAction,
     AskConfirmLabel, InteractionRecord, InteractionReply, InteractiveQuestion, PendingInteraction,
-    PlanRecordOutcome, QUESTION_AUTO_ADVANCE_MS, QuestionForm, approval_detail_clamps,
-    approval_footer_options, approval_options, approval_options_for, approval_quiet_detail,
-    approval_card_title, approval_record_detail, approval_record_tool, ask_advance_or_submit,
+    PlanRecordOutcome, QUESTION_AUTO_ADVANCE_MS, QuestionForm, approval_card_title,
+    approval_detail_clamps, approval_footer_options, approval_options, approval_options_for,
+    approval_quiet_detail, approval_record_detail, approval_record_tool, ask_advance_or_submit,
     ask_confirm_action, ask_confirm_label, ask_unanswered_required, question_option_label,
 };
 use mt_ui::tooltip::TooltipExt as _;

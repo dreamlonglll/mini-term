@@ -105,10 +105,9 @@ impl PiSessionSource<'_> {
         match self {
             Self::Fresh => Vec::new(),
             Self::Ephemeral => vec!["--no-session".to_string()],
-            Self::Resume(file) => vec![
-                "--session".to_string(),
-                file.to_string_lossy().into_owned(),
-            ],
+            Self::Resume(file) => {
+                vec!["--session".to_string(), file.to_string_lossy().into_owned()]
+            }
             Self::Fork(file) => vec!["--fork".to_string(), file.to_string_lossy().into_owned()],
         }
     }
@@ -157,7 +156,9 @@ impl PiTurnState {
 enum PiDialog {
     Confirm,
     /// 单选：回包要原样带回 pi 给的选项字符串（界面上空串显示成「Empty value」）。
-    Select { options: Vec<String> },
+    Select {
+        options: Vec<String>,
+    },
     /// `input` / `editor`：自由文本。
     Text,
 }
@@ -270,10 +271,7 @@ impl PiSessionProcess {
             .await
             .context("pi get_state 失败")?;
 
-        let models = match proc_arc
-            .request("get_available_models", json!({}))
-            .await
-        {
+        let models = match proc_arc.request("get_available_models", json!({})).await {
             Ok(data) => parse_pi_models(&data),
             Err(err) => {
                 tracing::debug!(target: "mt_service::pi", error = %err, "get_available_models 未成");
@@ -287,8 +285,7 @@ impl PiSessionProcess {
             // 模型，整个进程的模型一直是 `unknown`，可用模型里却已经有它，`set_model` 一下就好。
             // 按「会话自带 → pi 设置里的默认 → 第一个可用」补选；一个可用模型都没有才是真没登录。
             let default = pi_settings_default_model(cwd);
-            let Some((provider, model_id)) =
-                pick_startup_model(model, default.as_ref(), &models)
+            let Some((provider, model_id)) = pick_startup_model(model, default.as_ref(), &models)
             else {
                 return Err(anyhow!(NO_AUTH_MESSAGE));
             };
@@ -536,8 +533,8 @@ impl PiSessionProcess {
     }
 
     pub async fn set_model(&self, model: &str) -> Result<()> {
-        let (provider, model_id) =
-            split_pi_model_id(model).ok_or_else(|| anyhow!("pi 模型需写成 provider/id：{model}"))?;
+        let (provider, model_id) = split_pi_model_id(model)
+            .ok_or_else(|| anyhow!("pi 模型需写成 provider/id：{model}"))?;
         self.request(
             "set_model",
             json!({ "provider": provider, "modelId": model_id }),
@@ -818,7 +815,8 @@ impl PiSessionProcess {
             }
             t.open = false;
             t.settling = false;
-            let interrupted = std::mem::take(&mut t.interrupt_requested) | std::mem::take(&mut t.aborted);
+            let interrupted =
+                std::mem::take(&mut t.interrupt_requested) | std::mem::take(&mut t.aborted);
             let failure = t.failure.take();
             if interrupted {
                 (TurnOutcome::Interrupted, None)
@@ -1115,9 +1113,9 @@ impl PiEventParser {
                     .filter(|ms| ms.is_finite() && *ms >= 0.0)
                     .map(|ms| ms.round() as u64)
                     .or_else(|| {
-                        track
-                            .as_ref()
-                            .and_then(|t| u64::try_from(now_ms.saturating_sub(t.started_at_ms)).ok())
+                        track.as_ref().and_then(|t| {
+                            u64::try_from(now_ms.saturating_sub(t.started_at_ms)).ok()
+                        })
                     });
                 let exit_code = pi_exit_code(result);
                 out.push(DriverEvent::ToolCompleted {
@@ -1234,25 +1232,14 @@ fn pick_startup_model(
     default: Option<&(String, String)>,
     models: &[PiModel],
 ) -> Option<(String, String)> {
-    let available = |provider: &str, id: &str| {
-        models
-            .iter()
-            .any(|m| m.provider == provider && m.id == id)
-    };
+    let available =
+        |provider: &str, id: &str| models.iter().any(|m| m.provider == provider && m.id == id);
     wanted
         .and_then(split_pi_model_id)
         .filter(|(p, id)| available(p, id))
         .map(|(p, id)| (p.to_string(), id.to_string()))
-        .or_else(|| {
-            default
-                .filter(|(p, id)| available(p, id))
-                .cloned()
-        })
-        .or_else(|| {
-            models
-                .first()
-                .map(|m| (m.provider.clone(), m.id.clone()))
-        })
+        .or_else(|| default.filter(|(p, id)| available(p, id)).cloned())
+        .or_else(|| models.first().map(|m| (m.provider.clone(), m.id.clone())))
 }
 
 /// 一个模型支持的推理强度（orca `readPiRpcModelOptions`）：不推理的模型没有；`thinkingLevelMap`
@@ -1770,11 +1757,14 @@ fn pi_dialog_interaction(msg: &Value) -> Option<(String, PiDialog, PendingIntera
         .filter(|s| !s.is_empty())
         .map(String::from);
     let question_text = || {
-        [Some(title.clone()).filter(|t| !t.is_empty()), message.clone()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        [
+            Some(title.clone()).filter(|t| !t.is_empty()),
+            message.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n")
     };
     match msg.get("method").and_then(Value::as_str)? {
         "confirm" => Some((
@@ -1899,7 +1889,10 @@ fn pi_dialog_reply(dialog: Option<&PiDialog>, reply: &InteractionReply) -> (Valu
                     (json!({ "value": value }), false)
                 }
                 (Some(PiDialog::Confirm), Some(label)) => {
-                    let yes = matches!(label.trim().to_ascii_lowercase().as_str(), "yes" | "y" | "true");
+                    let yes = matches!(
+                        label.trim().to_ascii_lowercase().as_str(),
+                        "yes" | "y" | "true"
+                    );
                     (json!({ "confirmed": yes }), !yes)
                 }
                 (_, Some(text)) => (json!({ "value": text }), false),
@@ -1919,12 +1912,18 @@ mod tests {
 
     #[test]
     fn 空闲判定要求不在流式不在压缩且没有排队() {
-        assert!(pi_state_idle(&json!({ "isStreaming": false, "isCompacting": false })));
+        assert!(pi_state_idle(
+            &json!({ "isStreaming": false, "isCompacting": false })
+        ));
         assert!(pi_state_idle(
             &json!({ "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0 })
         ));
-        assert!(!pi_state_idle(&json!({ "isStreaming": true, "isCompacting": false })));
-        assert!(!pi_state_idle(&json!({ "isStreaming": false, "isCompacting": true })));
+        assert!(!pi_state_idle(
+            &json!({ "isStreaming": true, "isCompacting": false })
+        ));
+        assert!(!pi_state_idle(
+            &json!({ "isStreaming": false, "isCompacting": true })
+        ));
         assert!(!pi_state_idle(
             &json!({ "isStreaming": false, "isCompacting": false, "pendingMessageCount": 2 })
         ));
@@ -1939,7 +1938,10 @@ mod tests {
         ));
         let ok = json!({ "model": { "provider": "anthropic", "id": "claude-x", "contextWindow": 200000 } });
         assert!(pi_state_has_model(&ok));
-        assert_eq!(pi_state_model_id(&ok).as_deref(), Some("anthropic/claude-x"));
+        assert_eq!(
+            pi_state_model_id(&ok).as_deref(),
+            Some("anthropic/claude-x")
+        );
         assert_eq!(pi_state_context_window(&ok), Some(200_000));
     }
 
@@ -2019,7 +2021,10 @@ mod tests {
             name: "review".into(),
             ..SkillOption::default()
         }];
-        assert_eq!(pi_skill_message("$review the diff", &skills), "/skill:review the diff");
+        assert_eq!(
+            pi_skill_message("$review the diff", &skills),
+            "/skill:review the diff"
+        );
         assert_eq!(pi_skill_message("$review", &skills), "/skill:review");
         assert_eq!(
             pi_skill_message("please $review this", &skills),
@@ -2080,7 +2085,10 @@ mod tests {
         );
         assert!(evs.is_empty());
         // 下一条消息换序号
-        p.on_message(&json!({ "type": "message_start", "message": { "role": "assistant" } }), 4);
+        p.on_message(
+            &json!({ "type": "message_start", "message": { "role": "assistant" } }),
+            4,
+        );
         let evs = p.on_message(
             &json!({ "type": "message_end", "message": { "role": "assistant", "content": [
                 { "type": "thinking", "thinking": "hmm" },
@@ -2111,18 +2119,29 @@ mod tests {
     #[test]
     fn 用户消息不进时间线() {
         let mut p = parser();
-        assert!(p
-            .on_message(&json!({ "type": "message_start", "message": { "role": "user", "content": "hi" } }), 0)
-            .is_empty());
-        assert!(p
-            .on_message(&json!({ "type": "message_end", "message": { "role": "user", "content": "hi" } }), 0)
-            .is_empty());
+        assert!(
+            p.on_message(
+                &json!({ "type": "message_start", "message": { "role": "user", "content": "hi" } }),
+                0
+            )
+            .is_empty()
+        );
+        assert!(
+            p.on_message(
+                &json!({ "type": "message_end", "message": { "role": "user", "content": "hi" } }),
+                0
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn 思考块记录用时() {
         let mut p = parser();
-        p.on_message(&json!({ "type": "message_start", "message": { "role": "assistant" } }), 0);
+        p.on_message(
+            &json!({ "type": "message_start", "message": { "role": "assistant" } }),
+            0,
+        );
         let evs = p.on_message(
             &json!({ "type": "message_update", "assistantMessageEvent": { "type": "thinking_delta", "contentIndex": 0, "delta": "a" } }),
             100,
@@ -2150,7 +2169,13 @@ mod tests {
             false,
         );
         match &evs[0] {
-            DriverEvent::ToolStarted { item_id, name, summary, input_json, .. } => {
+            DriverEvent::ToolStarted {
+                item_id,
+                name,
+                summary,
+                input_json,
+                ..
+            } => {
                 assert_eq!(item_id, "t1");
                 assert_eq!(name, "bash");
                 assert_eq!(summary, "ls");
@@ -2224,16 +2249,31 @@ mod tests {
         );
         // 默认也不可用 → 第一个可用
         let gone = ("openai".to_string(), "gpt".to_string());
-        assert_eq!(pick(None, Some(&gone)), Some(("faux".into(), "faux-1".into())));
+        assert_eq!(
+            pick(None, Some(&gone)),
+            Some(("faux".into(), "faux-1".into()))
+        );
         // 一个可用的都没有：真没登录
-        assert_eq!(pick_startup_model(Some("faux/faux-1"), Some(&default), &[]), None);
+        assert_eq!(
+            pick_startup_model(Some("faux/faux-1"), Some(&default), &[]),
+            None
+        );
     }
 
     #[test]
     fn 退出码两处都认() {
-        assert_eq!(pi_exit_code(&json!({ "structuredContent": { "exit_code": 2 } })), Some(2));
-        assert_eq!(pi_exit_code(&json!({ "details": { "exitCode": 1 } })), Some(1));
-        assert_eq!(pi_exit_code(&json!({ "details": {}, "structuredContent": { "exit_code": 0 } })), Some(0));
+        assert_eq!(
+            pi_exit_code(&json!({ "structuredContent": { "exit_code": 2 } })),
+            Some(2)
+        );
+        assert_eq!(
+            pi_exit_code(&json!({ "details": { "exitCode": 1 } })),
+            Some(1)
+        );
+        assert_eq!(
+            pi_exit_code(&json!({ "details": {}, "structuredContent": { "exit_code": 0 } })),
+            Some(0)
+        );
         assert_eq!(pi_exit_code(&json!({ "content": [] })), None);
     }
 
@@ -2248,7 +2288,11 @@ mod tests {
         let end = json!({ "type": "tool_execution_end", "toolCallId": "t", "toolName": "read",
                           "result": { "content": [{ "type": "text", "text": "boom" }] }, "isError": true, "durationMs": 12 });
         match &p.on_tool(&end, 5, false)[0] {
-            DriverEvent::ToolCompleted { status, duration_ms, .. } => {
+            DriverEvent::ToolCompleted {
+                status,
+                duration_ms,
+                ..
+            } => {
                 assert_eq!(*status, ToolStatus::Failed);
                 assert_eq!(*duration_ms, Some(12));
             }
@@ -2277,7 +2321,11 @@ mod tests {
             false,
         );
         match &evs[0] {
-            DriverEvent::ToolStarted { file_diff: Some(diff), summary, .. } => {
+            DriverEvent::ToolStarted {
+                file_diff: Some(diff),
+                summary,
+                ..
+            } => {
                 assert_eq!(summary, "src/a.rs");
                 assert_eq!(diff.added_lines, 1);
                 assert_eq!(diff.removed_lines, 1);
@@ -2292,7 +2340,10 @@ mod tests {
             false,
         );
         match &evs[0] {
-            DriverEvent::ToolCompleted { file_diff: Some(diff), .. } => {
+            DriverEvent::ToolCompleted {
+                file_diff: Some(diff),
+                ..
+            } => {
                 assert_eq!(diff.file_path, "src/a.rs");
                 assert_eq!((diff.added_lines, diff.removed_lines), (2, 1));
                 assert!(diff.preview_patch.starts_with("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n"));
@@ -2303,7 +2354,8 @@ mod tests {
 
     #[test]
     fn 写文件当新文件() {
-        let diff = pi_start_diff("write", &json!({ "path": "n.txt", "content": "a\nb\n" })).unwrap();
+        let diff =
+            pi_start_diff("write", &json!({ "path": "n.txt", "content": "a\nb\n" })).unwrap();
         assert_eq!(diff.change_kind, DiffChangeKind::Added);
         assert_eq!(diff.added_lines, 2);
         assert!(pi_start_diff("read", &json!({ "path": "n.txt" })).is_none());
@@ -2311,10 +2363,19 @@ mod tests {
 
     #[test]
     fn 工具摘要() {
-        assert_eq!(summarize_pi_tool("grep", &json!({ "pattern": "fn main" })), "fn main");
+        assert_eq!(
+            summarize_pi_tool("grep", &json!({ "pattern": "fn main" })),
+            "fn main"
+        );
         assert_eq!(summarize_pi_tool("ls", &json!({})), ".");
-        assert_eq!(summarize_pi_tool("powershell", &json!({ "command": "dir" })), "dir");
-        assert_eq!(summarize_pi_tool("custom", &json!({ "url": "https://x" })), "https://x");
+        assert_eq!(
+            summarize_pi_tool("powershell", &json!({ "command": "dir" })),
+            "dir"
+        );
+        assert_eq!(
+            summarize_pi_tool("custom", &json!({ "url": "https://x" })),
+            "https://x"
+        );
         assert_eq!(summarize_pi_tool("custom", &json!({ "n": 1 })), "");
     }
 
@@ -2328,7 +2389,12 @@ mod tests {
         assert_eq!(id, "d1");
         assert_eq!(dialog, PiDialog::Confirm);
         match &interaction {
-            PendingInteraction::ToolApproval { title, detail, available_decisions, .. } => {
+            PendingInteraction::ToolApproval {
+                title,
+                detail,
+                available_decisions,
+                ..
+            } => {
                 assert_eq!(title, "Delete branch?");
                 assert_eq!(
                     detail,
@@ -2350,7 +2416,10 @@ mod tests {
             (json!({ "confirmed": true }), false)
         );
         assert_eq!(
-            pi_dialog_reply(Some(&dialog), &approve(ApprovalDecision::Deny { reason: None })),
+            pi_dialog_reply(
+                Some(&dialog),
+                &approve(ApprovalDecision::Deny { reason: None })
+            ),
             (json!({ "confirmed": false }), true)
         );
         assert_eq!(
@@ -2390,13 +2459,19 @@ mod tests {
             request_id: "s1".into(),
             answers: HashMap::new(),
         };
-        assert_eq!(pi_dialog_reply(Some(&dialog), &none), (json!({ "cancelled": true }), true));
+        assert_eq!(
+            pi_dialog_reply(Some(&dialog), &none),
+            (json!({ "cancelled": true }), true)
+        );
         // 提问卡上点取消走 Approval(CancelTurn)
         let cancel = InteractionReply::Approval {
             request_id: "s1".into(),
             decision: ApprovalDecision::CancelTurn,
         };
-        assert_eq!(pi_dialog_reply(Some(&dialog), &cancel), (json!({ "cancelled": true }), true));
+        assert_eq!(
+            pi_dialog_reply(Some(&dialog), &cancel),
+            (json!({ "cancelled": true }), true)
+        );
     }
 
     #[test]
@@ -2437,7 +2512,13 @@ mod tests {
 
     #[test]
     fn 终端装饰类请求不进聊天() {
-        for method in ["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"] {
+        for method in [
+            "notify",
+            "setStatus",
+            "setWidget",
+            "setTitle",
+            "set_editor_text",
+        ] {
             assert!(pi_dialog_interaction(&json!({ "id": "x", "method": method })).is_none());
         }
     }
@@ -2473,9 +2554,11 @@ mod tests {
         }));
         assert_eq!(
             after_compaction,
-            vec![DriverEvent::ContextUsageUpdated(ContextUsageUpdate::WindowOnly {
-                window_tokens: 1000
-            })]
+            vec![DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::WindowOnly {
+                    window_tokens: 1000
+                }
+            )]
         );
     }
 
@@ -2499,7 +2582,10 @@ mod tests {
             })
         ));
         assert!(compaction_end_notice(&json!({ "errorMessage": "boom" }), true).is_none());
-        assert!(compaction_end_notice(&json!({ "aborted": true, "errorMessage": "x" }), false).is_none());
+        assert!(
+            compaction_end_notice(&json!({ "aborted": true, "errorMessage": "x" }), false)
+                .is_none()
+        );
     }
 
     #[test]
@@ -2547,7 +2633,10 @@ mod tests {
         assert!(PiSessionSource::Fresh.args().is_empty());
         assert_eq!(PiSessionSource::Ephemeral.args(), ["--no-session"]);
         let file = Path::new("s.jsonl");
-        assert_eq!(PiSessionSource::Resume(file).args(), ["--session", "s.jsonl"]);
+        assert_eq!(
+            PiSessionSource::Resume(file).args(),
+            ["--session", "s.jsonl"]
+        );
         assert_eq!(PiSessionSource::Fork(file).args(), ["--fork", "s.jsonl"]);
     }
 }

@@ -1122,9 +1122,7 @@ impl AgentSessionManager {
                     let process = Arc::clone(process);
                     drop(guard);
                     let skills = slot.state.read().available_skills.clone();
-                    let res = process
-                        .send_user_message(&submission, &skills, false)
-                        .await;
+                    let res = process.send_user_message(&submission, &skills, false).await;
                     if res.is_ok() && is_skill_reload_command(&submission.text) {
                         self.refresh_skills(id);
                     }
@@ -2970,8 +2968,8 @@ impl AgentSessionManager {
                     }
                     None => None,
                 };
-                let missing = resume_id.is_some_and(|id| !id.trim().is_empty())
-                    && session_file.is_none();
+                let missing =
+                    resume_id.is_some_and(|id| !id.trim().is_empty()) && session_file.is_none();
                 let source = match (&session_file, fork, ephemeral) {
                     (Some(file), true, _) => PiSessionSource::Fork(file),
                     (Some(file), false, _) => PiSessionSource::Resume(file),
