@@ -259,20 +259,22 @@ pub(super) fn render_composer(
         tokens,
         cx,
     );
-    let mut left = vec![
-        ToolbarControl {
-            id: "attach",
-            priority: Some(6),
-            width: ATTACH_BUTTON_PX,
-            compact_width: ATTACH_BUTTON_PX,
-        },
-        ToolbarControl {
+    let mut left = vec![ToolbarControl {
+        id: "attach",
+        priority: Some(6),
+        width: ATTACH_BUTTON_PX,
+        compact_width: ATTACH_BUTTON_PX,
+    }];
+    // 只有一档权限的 agent（pi 恒为完全访问，orca 同口径）不出权限按钮
+    let has_permissions = state.driver.has_permission_picker();
+    if has_permissions {
+        left.push(ToolbarControl {
             id: "permissions",
             priority: Some(5),
             width: PERMISSION_BUTTON_PX,
             compact_width: PERMISSION_BUTTON_PX,
-        },
-    ];
+        });
+    }
     if in_plan {
         left.push(ToolbarControl {
             id: "plan",
@@ -319,7 +321,7 @@ pub(super) fn render_composer(
     let fit = if view.more_controls_open {
         view.last_toolbar_fit.borrow().clone()
     } else {
-        let keep_open = view.mode_popover_open.then_some("permissions");
+        let keep_open = (view.mode_popover_open && has_permissions).then_some("permissions");
         fit_composer_toolbar(
             &left,
             &right,
@@ -358,7 +360,7 @@ pub(super) fn render_composer(
     let has_context_ring = context_ring_el.is_some();
     let wanted_popover = if view.model_popover_open {
         Some(ComposerPopover::Model)
-    } else if view.mode_popover_open {
+    } else if view.mode_popover_open && has_permissions {
         Some(ComposerPopover::Mode)
     } else if view.more_controls_open {
         Some(ComposerPopover::More)
@@ -371,7 +373,7 @@ pub(super) fn render_composer(
     // 打开那一帧读的是上一帧的触发钮位置，读完再清掉这一帧不画的那几颗
     view.popover_motion.forget_triggers(|kind| match kind {
         ComposerPopover::Model => true,
-        ComposerPopover::Mode => !fit.hides("permissions"),
+        ComposerPopover::Mode => has_permissions && !fit.hides("permissions"),
         ComposerPopover::More => !fit.hidden.is_empty(),
         ComposerPopover::Context => has_context_ring && !fit.hides("context"),
     });
@@ -437,7 +439,7 @@ pub(super) fn render_composer(
         .when(!fit.hides("attach"), |el| {
             el.child(render_attach_button(tokens, cx))
         })
-        .when(!fit.hides("permissions"), |el| {
+        .when(has_permissions && !fit.hides("permissions"), |el| {
             el.child(render_permission_button(view, state, tokens, cx))
         })
         .when(in_plan && !fit.hides("plan"), |el| {

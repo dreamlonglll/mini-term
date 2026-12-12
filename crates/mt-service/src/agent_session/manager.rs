@@ -1,6 +1,6 @@
 //! GUI Agent Session 编排管理器（无 GPUI，纯服务运行时）。
 //!
-//! 统筹会话状态表、Codex 共享池、Antigravity ACP 共享池、Claude 单会话进程、队列自动冲刷、
+//! 统筹会话状态表、Codex 共享池、Antigravity ACP 共享池、Claude / pi 单会话进程、队列自动冲刷、
 //! 非侵入 Git Checkpoint、`agent_sessions.db` 持久化以及向宿主（`AppStore` / 无头测试）发射增量更新事件。
 
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,7 @@ use uuid::Uuid;
 use super::agy::AgyAcpPool;
 use super::claude::ClaudeSessionProcess;
 use super::codex::CodexServerPool;
+use super::pi::{PiSessionProcess, PiSessionSource};
 use super::store::{AgentPersistWriter, AgentSessionDb, ThreadWritePatch, TurnsPage, WriteStats};
 
 mod async_questions;
@@ -63,6 +64,7 @@ pub struct DriverBinaryConfig {
     pub codex_path: Option<PathBuf>,
     pub claude_path: Option<PathBuf>,
     pub agy_path: Option<PathBuf>,
+    pub pi_path: Option<PathBuf>,
 }
 
 /// 新建 GUI Session 的请求参数。
@@ -136,6 +138,7 @@ enum ActiveDriverHandle {
     Codex { thread_id: String },
     Claude(Arc<ClaudeSessionProcess>),
     Agy { session_id: String },
+    Pi(Arc<PiSessionProcess>),
 }
 
 struct PendingCheckpoint {
@@ -970,6 +973,18 @@ impl AgentSessionManager {
                     .await;
             }
         }
+        // pi 插话：`prompt(streamingBehavior = "steer")`，不开新回合。回包可能要等扩展对话框答完，
+        // 不持着句柄锁等
+        if is_working && submission.steer && driver_kind == AgentDriverKind::PiRpc {
+            let process = match &*slot.driver_handle.lock().await {
+                ActiveDriverHandle::Pi(p) => Some(Arc::clone(p)),
+                _ => None,
+            };
+            if let Some(process) = process {
+                let skills = slot.state.read().available_skills.clone();
+                return process.send_user_message(&submission, &skills, true).await;
+            }
+        }
 
         // P0-3：若未在同步入口预写，此处先立刻写入乐观回合（状态「连接中」或「执行中」），
         // 再并发执行底层协议握手与 Git checkpoint 扫描。
@@ -1096,6 +1111,20 @@ impl AgentSessionManager {
                     let sid = session_id.clone();
                     drop(guard);
                     let res = self.agy_pool.start_turn(&cwd, &sid, &submission).await;
+                    if res.is_ok() && is_skill_reload_command(&submission.text) {
+                        self.refresh_skills(id);
+                    }
+                    res
+                }
+                // `prompt` 的回包在预检之后才到（扩展命令可能先弹对话框）：放开句柄锁再等，
+                // 不然回复对话框要拿锁就死锁了
+                ActiveDriverHandle::Pi(process) => {
+                    let process = Arc::clone(process);
+                    drop(guard);
+                    let skills = slot.state.read().available_skills.clone();
+                    let res = process
+                        .send_user_message(&submission, &skills, false)
+                        .await;
                     if res.is_ok() && is_skill_reload_command(&submission.text) {
                         self.refresh_skills(id);
                     }
@@ -1301,6 +1330,11 @@ impl AgentSessionManager {
                 self.agy_pool.reply_interaction(&cwd, &reply).await?;
                 decline_follow_up = decline_reason_follow_up(&reply);
             }
+            // pi 的确认框只回 confirmed: false，理由同样随后作为下一条消息发出
+            ActiveDriverHandle::Pi(process) => {
+                process.reply_interaction(&reply).await?;
+                decline_follow_up = decline_reason_follow_up(&reply);
+            }
             ActiveDriverHandle::None => {
                 return Err(anyhow!("会话未连接，无法回复交互"));
             }
@@ -1488,6 +1522,12 @@ impl AgentSessionManager {
             ActiveDriverHandle::Agy { session_id } => {
                 self.agy_pool.cancel_turn(&cwd, session_id).await?;
             }
+            // `abort` 要等 pi 真停下来才回包：放开句柄锁再等（停止期间回复对话框也要拿锁）
+            ActiveDriverHandle::Pi(process) => {
+                let process = Arc::clone(process);
+                drop(guard);
+                process.interrupt().await?;
+            }
             ActiveDriverHandle::None => {}
         }
         Ok(())
@@ -1659,7 +1699,10 @@ impl AgentSessionManager {
                         }
                     }
                 }
-                ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::None => {}
+                // pi 没有权限档（只有完全访问），无事可做
+                ActiveDriverHandle::Codex { .. }
+                | ActiveDriverHandle::Pi(_)
+                | ActiveDriverHandle::None => {}
             }
         });
     }
@@ -1726,6 +1769,23 @@ impl AgentSessionManager {
                                 },
                             );
                         }
+                    }
+                }
+                ActiveDriverHandle::Pi(process) => {
+                    let process = Arc::clone(process);
+                    drop(guard);
+                    if let Err(err) = process.set_model(&model).await {
+                        mgr.apply_driver_event(
+                            &sid,
+                            DriverEvent::Notice {
+                                level: NoticeLevel::Warning,
+                                text: mt_i18n::tr!(
+                                    "agentSession",
+                                    "noticeSetModelFailed",
+                                    err = format!("{err:#}")
+                                ),
+                            },
+                        );
                     }
                 }
                 ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::None => {}
@@ -1795,6 +1855,23 @@ impl AgentSessionManager {
                                 },
                             );
                         }
+                    }
+                }
+                ActiveDriverHandle::Pi(process) => {
+                    let process = Arc::clone(process);
+                    drop(guard);
+                    if let Err(err) = process.set_effort(&effort).await {
+                        mgr.apply_driver_event(
+                            &sid,
+                            DriverEvent::Notice {
+                                level: NoticeLevel::Warning,
+                                text: mt_i18n::tr!(
+                                    "agentSession",
+                                    "noticeSetEffortFailed",
+                                    err = format!("{err:#}")
+                                ),
+                            },
+                        );
                     }
                 }
                 ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::None => {}
@@ -2455,6 +2532,7 @@ impl AgentSessionManager {
                         ActiveDriverHandle::Agy { session_id } => {
                             agy_pool.cancel_turn(&cwd, session_id).await
                         }
+                        ActiveDriverHandle::Pi(process) => process.interrupt().await,
                         ActiveDriverHandle::None => Ok(()),
                     }
                 })
@@ -2474,6 +2552,9 @@ impl AgentSessionManager {
                 }
                 ActiveDriverHandle::Agy { session_id } => {
                     agy_pool.detach_session(&session_id).await;
+                }
+                ActiveDriverHandle::Pi(process) => {
+                    process.shutdown().await;
                 }
                 ActiveDriverHandle::None => {}
             }
@@ -2497,7 +2578,7 @@ impl AgentSessionManager {
         self.persist.delete_project(project_id.to_string());
     }
 
-    /// 应用退出时优雅关闭全部 Claude 子进程与共享 Codex / Agy 池，并刷盘待写补丁。
+    /// 应用退出时优雅关闭全部 Claude / pi 子进程与共享 Codex / Agy 池，并刷盘待写补丁。
     pub fn shutdown_all(&self) {
         let slots: Vec<Arc<SessionSlot>> = self.sessions.write().drain().map(|(_, s)| s).collect();
         let codex_pool = Arc::clone(&self.codex_pool);
@@ -2508,10 +2589,10 @@ impl AgentSessionManager {
                     abort.abort();
                 }
                 let mut guard = slot.driver_handle.lock().await;
-                if let ActiveDriverHandle::Claude(proc_arc) =
-                    std::mem::replace(&mut *guard, ActiveDriverHandle::None)
-                {
-                    proc_arc.shutdown().await;
+                match std::mem::replace(&mut *guard, ActiveDriverHandle::None) {
+                    ActiveDriverHandle::Claude(proc_arc) => proc_arc.shutdown().await,
+                    ActiveDriverHandle::Pi(process) => process.shutdown().await,
+                    _ => {}
                 }
             }
             codex_pool.shutdown().await;
@@ -2532,6 +2613,7 @@ impl AgentSessionManager {
         let mut handle_guard = slot.driver_handle.lock().await;
         match &*handle_guard {
             ActiveDriverHandle::Claude(p) if p.is_alive() => return Ok(()),
+            ActiveDriverHandle::Pi(p) if p.is_alive() => return Ok(()),
             ActiveDriverHandle::Codex { .. } | ActiveDriverHandle::Agy { .. }
                 if slot.state.read().status != AgentRunStatus::Detached =>
             {
@@ -2870,6 +2952,60 @@ impl AgentSessionManager {
                     },
                     events,
                 ))
+            }
+            AgentDriverKind::PiRpc => {
+                let pi_bin = self.binaries.read().pi_path.clone();
+                // 续接 / 分叉按会话 id 在本项目的会话目录里找到会话文件（不传 `--session <id>`，
+                // 见 `pi` 模块注释第 7 条）；找不到就开新上下文并在时间线里说一声
+                let session_file = match resume_id.filter(|id| !id.trim().is_empty()) {
+                    Some(rid) => {
+                        let project = cwd.to_string_lossy().into_owned();
+                        let rid = rid.to_string();
+                        tokio::task::spawn_blocking(move || {
+                            mt_ai::sessions::find_pi_session_file(&project, &rid)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    }
+                    None => None,
+                };
+                let missing = resume_id.is_some_and(|id| !id.trim().is_empty())
+                    && session_file.is_none();
+                let source = match (&session_file, fork, ephemeral) {
+                    (Some(file), true, _) => PiSessionSource::Fork(file),
+                    (Some(file), false, _) => PiSessionSource::Resume(file),
+                    (None, _, true) => PiSessionSource::Ephemeral,
+                    (None, _, false) => PiSessionSource::Fresh,
+                };
+                let res = PiSessionProcess::spawn_and_initialize(
+                    pi_bin.as_deref(),
+                    cwd,
+                    source,
+                    model,
+                    effort,
+                    drv_tx,
+                )
+                .await
+                .context("启动 pi 失败")?;
+                let mut events = vec![DriverEvent::Initialized {
+                    cli_session_id: res.session_id,
+                    model: res.model,
+                    effort: res.effort,
+                    // pi 没有权限档：恒为完全访问
+                    permission_mode: Some(PermissionMode::FullAccess),
+                    models: res.models,
+                    efforts: Vec::new(),
+                    commands: res.commands,
+                    skills: res.skills,
+                }];
+                if missing {
+                    events.push(DriverEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        text: mt_i18n::t("agentSession", "noticePiSessionMissing").to_string(),
+                    });
+                }
+                Ok((ActiveDriverHandle::Pi(res.process), events))
             }
         }
     }

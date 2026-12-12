@@ -53,12 +53,26 @@ impl DriverSessionPreset {
         let permission_mode = self
             .permission_mode
             .filter(|m| PermissionMode::modes_for(driver).contains(m))
-            .unwrap_or(DEFAULT_NEW_SESSION_PERMISSION_MODE);
+            .unwrap_or_else(|| default_permission_mode(driver));
         NewSessionDefaults {
             model: self.model.clone(),
             effort: self.effort.clone(),
             permission_mode,
         }
+    }
+}
+
+/// 这家驱动没有记下权限档时的起步档：「代我审批」；驱动的选择器里没有这一档（pi 只有完全访问）
+/// 时取它唯一 / 第一档。
+pub fn default_permission_mode(driver: AgentDriverKind) -> PermissionMode {
+    let modes = PermissionMode::modes_for(driver);
+    if modes.contains(&DEFAULT_NEW_SESSION_PERMISSION_MODE) {
+        DEFAULT_NEW_SESSION_PERMISSION_MODE
+    } else {
+        modes
+            .first()
+            .copied()
+            .unwrap_or(DEFAULT_NEW_SESSION_PERMISSION_MODE)
     }
 }
 
@@ -92,7 +106,7 @@ mod tests {
             let d = DriverSessionPreset::default().new_session_defaults(driver);
             assert_eq!(d.model, None);
             assert_eq!(d.effort, None);
-            assert_eq!(d.permission_mode, DEFAULT_NEW_SESSION_PERMISSION_MODE);
+            assert_eq!(d.permission_mode, default_permission_mode(driver));
             assert!(
                 PermissionMode::modes_for(driver).contains(&d.permission_mode),
                 "{driver:?} 必须支持默认权限档"
@@ -194,5 +208,24 @@ mod tests {
                 .permission_mode,
             DEFAULT_NEW_SESSION_PERMISSION_MODE
         );
+    }
+
+    #[test]
+    fn pi_只有完全访问一档() {
+        assert_eq!(
+            default_permission_mode(AgentDriverKind::PiRpc),
+            PermissionMode::FullAccess
+        );
+        let auto = DriverSessionPreset {
+            permission_mode: Some(PermissionMode::Auto),
+            ..DriverSessionPreset::default()
+        };
+        assert_eq!(
+            auto.new_session_defaults(AgentDriverKind::PiRpc)
+                .permission_mode,
+            PermissionMode::FullAccess
+        );
+        assert!(!AgentDriverKind::PiRpc.has_permission_picker());
+        assert!(AgentDriverKind::ClaudeStream.has_permission_picker());
     }
 }

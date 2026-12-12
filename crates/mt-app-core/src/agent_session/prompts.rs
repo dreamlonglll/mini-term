@@ -59,17 +59,17 @@ pub fn approval_options(driver: AgentDriverKind, plan: bool) -> Vec<ApprovalOpti
     options
 }
 
-/// 带请求声明的审批选项（orca `codexApprovalOptions` + ACP 选项过滤）：Codex / Agy 请求声明了
+/// 带请求声明的审批选项（orca `codexApprovalOptions` + ACP 选项过滤）：Codex / Agy / pi 请求声明了
 /// `availableDecisions` 时只列声明的那几项、按声明顺序（accept → Allow、acceptForSession →
 /// Allow for this session、decline → Deny、cancel → Stop）；没声明或一项都不认得时回落固定集合。
-/// Claude 忽略声明。
+/// Claude 忽略声明。pi 的确认框（扩展 `ctx.ui.confirm`）只声明 accept / decline。
 pub fn approval_options_for(
     driver: AgentDriverKind,
     available_decisions: &[String],
 ) -> Vec<ApprovalOption> {
     if matches!(
         driver,
-        AgentDriverKind::CodexAppServer | AgentDriverKind::AgyAcp
+        AgentDriverKind::CodexAppServer | AgentDriverKind::AgyAcp | AgentDriverKind::PiRpc
     ) {
         let offered: Vec<ApprovalOption> = available_decisions
             .iter()
@@ -137,6 +137,22 @@ pub enum ApprovalTitle {
     ApplyFileChanges,
     /// 其它「Approve this action?」。
     ApproveAction,
+    /// 请求自带的标题原样显示（pi 扩展确认框 `ctx.ui.confirm(title, message)` 的 title）。
+    Custom(String),
+}
+
+/// 审批卡标题：pi 的确认框是扩展自己写的问句，有标题就原样显示，其余按 [`approval_title`]。
+pub fn approval_card_title(
+    driver: AgentDriverKind,
+    tool_name: &str,
+    request_title: &str,
+    detail: &ApprovalDetail,
+    plan: bool,
+) -> ApprovalTitle {
+    if !plan && driver == AgentDriverKind::PiRpc && !request_title.trim().is_empty() {
+        return ApprovalTitle::Custom(request_title.trim().to_string());
+    }
+    approval_title(driver, tool_name, detail, plan)
 }
 
 pub fn approval_title(
@@ -175,6 +191,8 @@ pub fn approval_title(
             (ApprovalRecordTool::Action, _) => ApprovalTitle::ApproveAction,
             (ApprovalRecordTool::Named(name), _) => ApprovalTitle::AllowTool(name),
         },
+        // pi 没有工具审批，只有扩展的确认框；标题走 [`approval_card_title`]
+        AgentDriverKind::PiRpc => ApprovalTitle::ApproveAction,
     }
 }
 

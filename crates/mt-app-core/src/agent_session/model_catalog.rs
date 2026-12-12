@@ -191,7 +191,7 @@ pub fn classify_agent_models(driver: AgentDriverKind, models: &[ModelOption]) ->
     let classify: Classifier<'_> = match driver {
         AgentDriverKind::CodexAppServer => Box::new(codex_classes(models)),
         AgentDriverKind::ClaudeStream => Box::new(claude_classes(models)),
-        AgentDriverKind::AgyAcp => return classes,
+        AgentDriverKind::AgyAcp | AgentDriverKind::PiRpc => return classes,
     };
     for m in models {
         if is_default_model(driver, m) {

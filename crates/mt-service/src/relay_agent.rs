@@ -746,7 +746,8 @@ pub fn agent_skills_payload(state: &AgentThreadState) -> Option<(String, Vec<Mob
         return None;
     }
     let prefix = match state.driver {
-        AgentDriverKind::CodexAppServer => "$",
+        // pi：`$技能` 由驱动换成开头的 `/skill:<名字>`
+        AgentDriverKind::CodexAppServer | AgentDriverKind::PiRpc => "$",
         AgentDriverKind::ClaudeStream | AgentDriverKind::AgyAcp => "/",
     };
     let items: Vec<MobileSkillItem> = state

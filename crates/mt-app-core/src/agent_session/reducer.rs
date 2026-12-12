@@ -191,8 +191,9 @@ pub fn classify_tool_category(tool_name: &str) -> ToolCategory {
             ToolCategory::Read
         }
         "list_dir" | "list_files" | "ls" => ToolCategory::ListFiles,
-        // orca `CATEGORY_BY_ROW_WORD`：Glob / find_by_name 归「搜索」，不归「列目录」
-        "grep" | "glob" | "find_by_name" | "search" | "grep_search" | "toolsearch" => {
+        // orca `CATEGORY_BY_ROW_WORD`：Glob / find_by_name 归「搜索」，不归「列目录」；
+        // pi 的内置工具是 read / bash / edit / write / grep / find / ls
+        "grep" | "glob" | "find" | "find_by_name" | "search" | "grep_search" | "toolsearch" => {
             ToolCategory::Search
         }
         "webfetch" | "web_fetch" | "websearch" | "web_search" | "search_web" | "fetch_url"

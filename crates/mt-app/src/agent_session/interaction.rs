@@ -31,7 +31,7 @@ use mt_app_core::agent_session::{
     AskConfirmLabel, InteractionRecord, InteractionReply, InteractiveQuestion, PendingInteraction,
     PlanRecordOutcome, QUESTION_AUTO_ADVANCE_MS, QuestionForm, approval_detail_clamps,
     approval_footer_options, approval_options, approval_options_for, approval_quiet_detail,
-    approval_record_detail, approval_record_tool, approval_title, ask_advance_or_submit,
+    approval_card_title, approval_record_detail, approval_record_tool, ask_advance_or_submit,
     ask_confirm_action, ask_confirm_label, ask_unanswered_required, question_option_label,
 };
 use mt_ui::tooltip::TooltipExt as _;
@@ -1542,6 +1542,7 @@ fn approval_title_text(title: &ApprovalTitle) -> String {
         ApprovalTitle::RunCommand => t("agentSession", "promptRunCommand").to_string(),
         ApprovalTitle::ApplyFileChanges => t("agentSession", "promptApplyFileChanges").to_string(),
         ApprovalTitle::ApproveAction => t("agentSession", "promptApproveAction").to_string(),
+        ApprovalTitle::Custom(text) => text.clone(),
     }
 }
 
@@ -1612,15 +1613,17 @@ fn render_approval_card(
     let focused_option = options.get(state.focused_btn_idx).copied();
     let show_ring = state.focus_visible && !state.yielded_to_draft && !state.reason_focused;
 
-    let (tool_name, detail, decision_reason, blocked_path) = match pending {
+    let (tool_name, request_title, detail, decision_reason, blocked_path) = match pending {
         PendingInteraction::ToolApproval {
             tool_name,
+            title,
             detail,
             decision_reason,
             blocked_path,
             ..
         } => (
             tool_name.as_str(),
+            title.as_str(),
             Some(detail),
             decision_reason.clone().or_else(|| match detail {
                 ApprovalDetail::Command { reason, .. }
@@ -1629,11 +1632,12 @@ fn render_approval_card(
             }),
             blocked_path.clone(),
         ),
-        _ => ("", None, None, None),
+        _ => ("", "", None, None, None),
     };
-    let title = approval_title_text(&approval_title(
+    let title = approval_title_text(&approval_card_title(
         driver,
         tool_name,
+        request_title,
         detail.unwrap_or(&ApprovalDetail::Generic {
             description: String::new(),
             input_json: String::new(),
