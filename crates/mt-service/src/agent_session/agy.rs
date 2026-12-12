@@ -29,7 +29,7 @@ use mt_app_core::agent_session::{
     ModelOption, NoticeKind, NoticeLevel, PendingInteraction, PermissionMode, PlanStep,
     PlanStepStatus, QuotaGroup, QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption,
     SubscriptionQuota, ToolStatus, TurnOutcome, build_unified_file_patch, format_effort_label,
-    parse_agy_model_hints, question_option_label,
+    is_compact_command, parse_agy_model_hints, question_option_label,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -106,6 +106,12 @@ struct AcpSessionStreamState {
     /// 正在执行上下文压缩（对齐 orca `ANTIGRAVITY_ACP_DIALECT.compactionUsageIsStale = true`：
     /// 压缩期间 `usage_update` 带的是压缩摘要调用的压缩前总量，必须忽略）。
     compacting: bool,
+    /// 本回合是用户发的 `/compact`。
+    compact_turn: bool,
+    /// 本回合 agent 自己报过 `compaction_update`：压缩的结局以它为准。
+    compaction_reported: bool,
+    /// 本回合压缩已收尾（分隔行 / 失败行已出），不再补。
+    compaction_settled: bool,
 }
 
 impl AcpSessionStreamState {
@@ -115,6 +121,64 @@ impl AcpSessionStreamState {
         self.active_text_id = None;
         self.tool_started_at.clear();
         self.compacting = false;
+        self.compact_turn = false;
+        self.compaction_reported = false;
+        self.compaction_settled = false;
+    }
+
+    /// 开一个 `/compact` 回合：活动行立刻显示「正在压缩」，之后的 usage 是压缩前的读数。
+    fn begin_compact_turn(&mut self) -> DriverEvent {
+        self.compact_turn = true;
+        self.compacting = true;
+        DriverEvent::Compacting { active: true }
+    }
+
+    /// `/compact` 回合的压缩到此算成功：收起活动行、补分隔行、作废压缩前的读数。
+    ///
+    /// agy 1.5.29 的 `/compact` 不发 `compaction_update`，也不回话：只有一条压缩前的 stale
+    /// `usage_update` 然后 `end_turn`；带说明时压缩完再把说明当一句话回复（实测）。照 orca
+    /// `acpCompactionEnd`，正常收尾即压缩成功；回合里先出了回复 / 工具，说明压缩已经做完，
+    /// 分隔行就落在回复前面，回复之后的 usage 也是压缩后的真实读数。
+    fn settle_compact_turn(&mut self) -> Vec<DriverEvent> {
+        if !self.compact_turn || self.compaction_settled {
+            return Vec::new();
+        }
+        self.compaction_settled = true;
+        self.compacting = false;
+        acp_compaction_done_events()
+    }
+
+    /// 回复 / 工具到了：agent 没自己报压缩进度时，`/compact` 回合的压缩就此收尾。
+    fn settle_compact_turn_on_output(&mut self) -> Vec<DriverEvent> {
+        if self.compaction_reported {
+            return Vec::new();
+        }
+        self.settle_compact_turn()
+    }
+
+    /// 回合收尾：回合结果里的 usage 要不要当 stale，以及压缩还没收尾时的收尾事件。
+    /// `/compact` 回合结果里的 usage 是压缩调用（带说明时再加上回复）的总量，不是压缩后的上下文。
+    fn finish_turn_compaction(&mut self, completed: bool) -> (bool, Vec<DriverEvent>) {
+        let stale_usage = self.compact_turn || self.compacting;
+        let events = if completed && self.compact_turn && !self.compaction_settled {
+            self.settle_compact_turn()
+        } else if self.compacting {
+            // agent 自己开的压缩没报完就收尾了：成功收尾时压缩前的读数一样作废
+            let mut out = vec![DriverEvent::Compacting { active: false }];
+            if completed {
+                out.push(DriverEvent::ContextUsageUpdated(
+                    ContextUsageUpdate::Unknown {
+                        clear_window: false,
+                    },
+                ));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        self.compacting = false;
+        self.compaction_settled = true;
+        (stale_usage, events)
     }
 
     fn next_thinking_id(&mut self) -> String {
@@ -960,10 +1024,17 @@ impl AgyAcpPool {
         submission: &ComposerSubmission,
     ) -> Result<()> {
         let proc_arc = self.ensure_process(cwd).await?;
-        let is_compact_turn = is_acp_compact_command(&submission.text);
         proc_arc.reset_turn_stream(session_id);
-        if is_compact_turn && let Some(st) = proc_arc.stream_states.lock().get_mut(session_id) {
-            st.compacting = true;
+        // 说明照原样交给 agy：它压缩完会把说明当下一句话回复（不是压缩说明，orca 因此对 agy 不收说明）
+        if is_compact_command(&submission.text) {
+            let begin = proc_arc
+                .stream_states
+                .lock()
+                .get_mut(session_id)
+                .map(AcpSessionStreamState::begin_compact_turn);
+            if let Some(ev) = begin {
+                proc_arc.emit_to(session_id, ev);
+            }
         }
         let prompt = encode_acp_prompt_blocks(submission);
         let (_req_id, rx) = proc_arc
@@ -981,23 +1052,18 @@ impl AgyAcpPool {
         tokio::spawn(async move {
             let outcome_res = rx.await;
             proc_bg.finish_open_thinking(&sid_bg);
-            let was_compacting = proc_bg
-                .stream_states
-                .lock()
-                .get_mut(&sid_bg)
-                .map(|st| std::mem::replace(&mut st.compacting, false))
-                .unwrap_or(false)
-                || is_compact_turn;
             let now_ms = chrono::Utc::now().timestamp_millis();
+            let finish_compaction = |completed: bool| {
+                proc_bg
+                    .stream_states
+                    .lock()
+                    .get_mut(&sid_bg)
+                    .map(|st| st.finish_turn_compaction(completed))
+                    .unwrap_or_default()
+            };
 
             match outcome_res {
                 Ok(Ok(val)) => {
-                    if let Some(usage) = val.get("usage") {
-                        for ev in parse_acp_usage_events(usage, was_compacting) {
-                            proc_bg.emit_to(&sid_bg, ev);
-                        }
-                    }
-
                     let stop_reason = val
                         .get("stopReason")
                         .and_then(Value::as_str)
@@ -1006,14 +1072,16 @@ impl AgyAcpPool {
                         "cancelled" | "canceled" => TurnOutcome::Interrupted,
                         _ => TurnOutcome::Completed,
                     };
-                    if was_compacting && outcome == TurnOutcome::Completed {
-                        // 压缩回合结束：压缩前计数已作废，置 Unknown 等下一次真实响应重报
-                        proc_bg.emit_to(
-                            &sid_bg,
-                            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
-                                clear_window: false,
-                            }),
-                        );
+                    let (stale_usage, compaction_events) =
+                        finish_compaction(outcome == TurnOutcome::Completed);
+                    if let Some(usage) = val.get("usage") {
+                        for ev in parse_acp_usage_events(usage, stale_usage) {
+                            proc_bg.emit_to(&sid_bg, ev);
+                        }
+                    }
+                    // 压缩到收尾都没出结局：正常收尾 = 压缩成功（分隔行 + 作废压缩前的读数）
+                    for ev in compaction_events {
+                        proc_bg.emit_to(&sid_bg, ev);
                     }
                     proc_bg.emit_to(
                         &sid_bg,
@@ -1026,6 +1094,9 @@ impl AgyAcpPool {
                     );
                 }
                 Ok(Err(err)) => {
+                    for ev in finish_compaction(false).1 {
+                        proc_bg.emit_to(&sid_bg, ev);
+                    }
                     let msg = format!("{err:#}");
                     let lower = msg.to_ascii_lowercase();
                     let auth_required = lower.contains("unauthorized")
@@ -1052,6 +1123,9 @@ impl AgyAcpPool {
                     );
                 }
                 Err(_) => {
+                    for ev in finish_compaction(false).1 {
+                        proc_bg.emit_to(&sid_bg, ev);
+                    }
                     proc_bg.emit_to(
                         &sid_bg,
                         DriverEvent::TurnCompleted {
@@ -2443,7 +2517,7 @@ fn parse_acp_session_update(
             if text.is_empty() {
                 return Vec::new();
             }
-            let mut out = Vec::new();
+            let mut out = stream.settle_compact_turn_on_output();
             if let Some(fin) = stream.finish_thinking() {
                 out.push(fin);
             }
@@ -2455,10 +2529,10 @@ fn parse_acp_session_update(
             out
         }
         "tool_call" | "tool_call_update" => {
-            let mut out = Vec::new();
             let Some(tool_id) = update.get("toolCallId").and_then(Value::as_str) else {
-                return out;
+                return Vec::new();
             };
+            let mut out = stream.settle_compact_turn_on_output();
             let status_raw = update
                 .get("status")
                 .and_then(Value::as_str)
@@ -2629,6 +2703,7 @@ fn parse_acp_session_update(
             .unwrap_or_default(),
         "compaction_update" => {
             let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            stream.compaction_reported = true;
             match status {
                 "in_progress" => {
                     stream.compacting = true;
@@ -2636,22 +2711,40 @@ fn parse_acp_session_update(
                 }
                 "completed" => {
                     stream.compacting = false;
+                    // `/compact` 回合的分隔行只出一次；agent 自己的自动压缩每次都留
+                    if stream.compact_turn
+                        && std::mem::replace(&mut stream.compaction_settled, true)
+                    {
+                        vec![DriverEvent::Compacting { active: false }]
+                    } else {
+                        acp_compaction_done_events()
+                    }
+                }
+                // 压缩失败 agent 照样正常收尾（orca `readAcpCompactionUpdate`）：失败行在这里出，
+                // 收尾时不再补成功的分隔行
+                "failed" => {
+                    stream.compacting = false;
+                    stream.compaction_settled = true;
+                    let detail = update
+                        .get("error")
+                        .and_then(|e| e.as_str().or_else(|| e.get("message")?.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Context compaction failed");
                     vec![
                         DriverEvent::Compacting { active: false },
                         DriverEvent::StructuredNotice {
-                            level: NoticeLevel::Info,
-                            kind: NoticeKind::ContextCompacted,
-                            text: "Context compacted".to_string(),
+                            level: NoticeLevel::Warning,
+                            kind: NoticeKind::CompactFailed,
+                            text: detail.to_string(),
                             details: None,
                             action: None,
                         },
-                        DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
-                            clear_window: false,
-                        }),
                     ]
                 }
-                "failed" | "cancelled" | "canceled" => {
+                "cancelled" | "canceled" => {
                     stream.compacting = false;
+                    stream.compaction_settled = true;
                     vec![DriverEvent::Compacting { active: false }]
                 }
                 _ => Vec::new(),
@@ -2665,8 +2758,21 @@ fn parse_acp_session_update(
     }
 }
 
-fn is_acp_compact_command(text: &str) -> bool {
-    matches!(text.split_whitespace().next(), Some("/compact"))
+/// 压缩成功：收起活动行、留一条分隔行、作废压缩前的上下文读数（等下一次真实响应重报）。
+fn acp_compaction_done_events() -> Vec<DriverEvent> {
+    vec![
+        DriverEvent::Compacting { active: false },
+        DriverEvent::StructuredNotice {
+            level: NoticeLevel::Info,
+            kind: NoticeKind::ContextCompacted,
+            text: "Context compacted".to_string(),
+            details: None,
+            action: None,
+        },
+        DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown {
+            clear_window: false,
+        }),
+    ]
 }
 
 /// D7：从 ACP `usage` 载荷中提取 token 统计与上下文窗口估算（对齐 orca `acpWindowUsage` +
@@ -3045,6 +3151,136 @@ mod tests {
             })
         )));
         assert!(!st.compacting);
+    }
+
+    fn notice_kinds(events: &[DriverEvent]) -> Vec<NoticeKind> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                DriverEvent::StructuredNotice { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// agy 1.5.29 的 `/compact`：不发 compaction_update、不回话，只有一条 stale usage 然后
+    /// end_turn（实测）。正常收尾补分隔行，压缩期间与回合结果里的读数都不当上下文用量。
+    #[test]
+    fn agy_bare_compact_turn_settles_with_divider_at_end_turn() {
+        let mut st = AcpSessionStreamState::default();
+        st.reset_turn();
+        assert_eq!(
+            st.begin_compact_turn(),
+            DriverEvent::Compacting { active: true }
+        );
+        let stale = parse_acp_session_update(
+            &json!({ "sessionUpdate": "usage_update", "used": 12_919, "size": 1_048_576 }),
+            &mut st,
+        );
+        assert_eq!(
+            stale,
+            vec![DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::WindowOnly {
+                    window_tokens: 1_048_576
+                }
+            )]
+        );
+        let (stale_usage, end) = st.finish_turn_compaction(true);
+        assert!(stale_usage, "压缩回合结果里的 usage 不是压缩后的上下文");
+        assert_eq!(
+            end.first(),
+            Some(&DriverEvent::Compacting { active: false })
+        );
+        assert_eq!(notice_kinds(&end), vec![NoticeKind::ContextCompacted]);
+        assert!(end.iter().any(|e| matches!(
+            e,
+            DriverEvent::ContextUsageUpdated(ContextUsageUpdate::Unknown { .. })
+        )));
+    }
+
+    /// `/compact 说明`：agy 压缩完把说明当一句话回复。分隔行落在回复前面，回复之后的 usage
+    /// 是压缩后的真实读数，收尾时不再作废它、也不补第二条分隔行。
+    #[test]
+    fn agy_compact_turn_with_reply_settles_before_the_reply() {
+        let mut st = AcpSessionStreamState::default();
+        st.reset_turn();
+        st.begin_compact_turn();
+        let reply = parse_acp_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "上下文已压缩完成" }
+            }),
+            &mut st,
+        );
+        assert_eq!(notice_kinds(&reply), vec![NoticeKind::ContextCompacted]);
+        assert!(matches!(reply.last(), Some(DriverEvent::TextDelta { .. })));
+        let fresh = parse_acp_session_update(
+            &json!({ "sessionUpdate": "usage_update", "used": 11_530, "size": 1_048_576 }),
+            &mut st,
+        );
+        assert!(matches!(
+            fresh.as_slice(),
+            [DriverEvent::ContextUsageUpdated(
+                ContextUsageUpdate::Estimate {
+                    used_tokens: 11_530,
+                    ..
+                }
+            )]
+        ));
+        let (stale_usage, end) = st.finish_turn_compaction(true);
+        assert!(stale_usage);
+        assert!(end.is_empty(), "{end:?}");
+    }
+
+    /// agent 自己报了压缩失败：出失败行，收尾不再补成功的分隔行；被打断的压缩回合只收起活动行。
+    #[test]
+    fn agy_compact_turn_failure_and_interrupt_leave_no_success_divider() {
+        let mut st = AcpSessionStreamState::default();
+        st.reset_turn();
+        st.begin_compact_turn();
+        let failed = parse_acp_session_update(
+            &json!({ "sessionUpdate": "compaction_update", "status": "failed", "error": " too few messages " }),
+            &mut st,
+        );
+        assert_eq!(notice_kinds(&failed), vec![NoticeKind::CompactFailed]);
+        assert!(failed.iter().any(|e| matches!(
+            e,
+            DriverEvent::StructuredNotice { text, .. } if text == "too few messages"
+        )));
+        assert!(st.finish_turn_compaction(true).1.is_empty());
+
+        st.reset_turn();
+        st.begin_compact_turn();
+        let (_, end) = st.finish_turn_compaction(false);
+        assert_eq!(end, vec![DriverEvent::Compacting { active: false }]);
+    }
+
+    /// 普通回合里 agent 自己的自动压缩：每次 completed 都留分隔行，不被 `/compact` 的去重吞掉。
+    #[test]
+    fn agy_auto_compactions_each_leave_a_divider() {
+        let mut st = AcpSessionStreamState::default();
+        st.reset_turn();
+        for _ in 0..2 {
+            parse_acp_session_update(
+                &json!({ "sessionUpdate": "compaction_update", "status": "in_progress" }),
+                &mut st,
+            );
+            let done = parse_acp_session_update(
+                &json!({ "sessionUpdate": "compaction_update", "status": "completed" }),
+                &mut st,
+            );
+            assert_eq!(notice_kinds(&done), vec![NoticeKind::ContextCompacted]);
+        }
+        // 普通回合的回复不触发 `/compact` 的收尾
+        let reply = parse_acp_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "ok" }
+            }),
+            &mut st,
+        );
+        assert!(notice_kinds(&reply).is_empty());
+        assert_eq!(st.finish_turn_compaction(true), (false, Vec::new()));
     }
 
     #[test]

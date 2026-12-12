@@ -17,8 +17,9 @@ use mt_app_core::agent_session::{
     PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
     QueuedEditOutcome, RailOutlineEntry, ReplyQuote, StatusChangeNotice, SubscriptionQuota,
     TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus, build_fork_catch_up_prompt,
-    collect_edit_touched_paths, fork_mode, inherit_turns_for_fork, is_skill_reload_command,
-    reconcile_interrupted_on_load, reduce_events_batch, with_history_catch_up,
+    collect_edit_touched_paths, compact_command_instructions, fork_mode, inherit_turns_for_fork,
+    is_compact_command, is_skill_reload_command, reconcile_interrupted_on_load,
+    reduce_events_batch, with_history_catch_up,
 };
 use mt_project::git::{CheckpointNamespace, CheckpointPhase};
 use parking_lot::RwLock;
@@ -818,11 +819,16 @@ impl AgentSessionManager {
     pub fn send_submission(
         self: &Arc<Self>,
         id: &AgentSessionId,
-        submission: ComposerSubmission,
+        mut submission: ComposerSubmission,
     ) -> SubmissionRoute {
         let Some(slot) = self.sessions.read().get(id).cloned() else {
             return SubmissionRoute::Dropped;
         };
+        // `/compact` 不插话：运行中一律排队，这一回合收尾后再压缩（orca 回合进行中不收
+        // /compact；Codex 的 `turn/steer` 也不解释斜杠命令，插进去只是一句普通文本）
+        if is_compact_command(&submission.text) {
+            submission.steer = false;
+        }
 
         let (is_busy, is_working, can_steer, project_id) = {
             let st = slot.state.read();
@@ -949,7 +955,11 @@ impl AgentSessionManager {
         };
 
         // 正在运行的 Codex Steer 路径
-        if is_working && submission.steer && driver_kind == AgentDriverKind::CodexAppServer {
+        if is_working
+            && submission.steer
+            && driver_kind == AgentDriverKind::CodexAppServer
+            && !is_compact_command(&submission.text)
+        {
             let guard = slot.driver_handle.lock().await;
             if let ActiveDriverHandle::Codex { thread_id } = &*guard
                 && let Some(tid) = active_turn_id
@@ -1037,6 +1047,15 @@ impl AgentSessionManager {
         let send_res = {
             let guard = slot.driver_handle.lock().await;
             match &*guard {
+                ActiveDriverHandle::Codex { thread_id } if is_compact_command(&submission.text) => {
+                    // 乐观回合由随后的 `turn/started` 认领改名；说明协议不收，只压缩
+                    if compact_command_instructions(&submission.text)
+                        .is_some_and(|rest| !rest.is_empty())
+                    {
+                        tracing::info!(session = %id, "Codex 的 /compact 不收压缩说明，已忽略");
+                    }
+                    self.codex_pool.compact_thread(&cwd, thread_id).await
+                }
                 ActiveDriverHandle::Codex { thread_id } => {
                     let real_turn_id = self
                         .codex_pool
@@ -1927,7 +1946,9 @@ impl AgentSessionManager {
                     st.status,
                     AgentRunStatus::Working | AgentRunStatus::Connecting | AgentRunStatus::Stopping
                 );
-                let can_steer = st.capabilities.can_steer;
+                // `/compact` 插不进正在跑的回合：「立即发送」退成打断并发送
+                let can_steer = st.capabilities.can_steer
+                    && !is_compact_command(&st.queued_prompts[index].submission.text);
                 st.queue_paused = false;
 
                 if is_working && can_steer {

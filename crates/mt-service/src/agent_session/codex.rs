@@ -651,6 +651,19 @@ impl CodexServerPool {
         Ok(turn_id)
     }
 
+    /// `/compact`：`thread/compact/start`（orca `CodexStructuredSessionAdapter.compact`）。
+    /// app-server 的 `turn/start` 不解释斜杠命令，`/compact` 走那里只会被模型当普通文本回一句话。
+    /// 回包是空对象，压缩随后作为一个普通回合推过来：`turn/started`（复用乐观回合）→
+    /// `contextCompaction` 条目开始 / 完成（活动行与分隔行）→ `turn/completed`（codex 0.175 实测）。
+    /// 协议不收压缩说明。
+    pub async fn compact_thread(&self, cwd: &Path, thread_id: &str) -> Result<()> {
+        let proc_arc = self.ensure_process(cwd).await?;
+        proc_arc
+            .request("thread/compact/start", json!({ "threadId": thread_id }))
+            .await?;
+        Ok(())
+    }
+
     pub async fn steer_turn(
         &self,
         cwd: &Path,

@@ -447,6 +447,19 @@ pub fn is_skill_reload_command(prompt: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("/reload-plugins")
 }
 
+/// `/compact [说明]`：是压缩命令时返回附带的说明（没有为空串），否则 `None`。
+/// 照 Claude CLI 的斜杠命令口径（orca `claudeDispatchInvokesSlashCommand`）：开头有空白不算、
+/// 命令名区分大小写、与说明之间要隔空白（`/compactly` 不算）。
+pub fn compact_command_instructions(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix("/compact")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// 用户消息是不是 `/compact` 压缩命令（可带说明）。
+pub fn is_compact_command(prompt: &str) -> bool {
+    compact_command_instructions(prompt).is_some()
+}
+
 // ─── 3. 位置过滤与多层级打分排序 ───────────────────────────────────
 
 /// 按光标是否在消息开头过滤 `/` 菜单候选（orca `native-chat-composer-autocomplete.ts:81-102`）：
@@ -971,6 +984,30 @@ mod tests {
             enabled: true,
             user_invocable: true,
             user_invocation_only: false,
+        }
+    }
+
+    #[test]
+    fn compact_command_follows_cli_slash_rules() {
+        assert_eq!(compact_command_instructions("/compact"), Some(""));
+        assert_eq!(compact_command_instructions("/compact  "), Some(""));
+        assert_eq!(
+            compact_command_instructions("/compact keep the API notes\n"),
+            Some("keep the API notes")
+        );
+        assert_eq!(
+            compact_command_instructions("/compact\n保留结论"),
+            Some("保留结论")
+        );
+        for text in [
+            "/compactly",
+            "/Compact",
+            " /compact",
+            "please /compact",
+            "/comp",
+            "",
+        ] {
+            assert!(!is_compact_command(text), "{text:?}");
         }
     }
 

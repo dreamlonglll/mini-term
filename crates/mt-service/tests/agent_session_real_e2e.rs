@@ -11,7 +11,8 @@
 //!    分叉后 agent 记得保留的回合、不记得被截掉的回合；agy 开新上下文并报 `context_reset`；
 //! 2. Codex 会话中途切 Plan → `turn/start.sandboxPolicy = readOnly` 真能拦住写盘，切回去又能写；
 //! 3. 回滚范围：只回滚该回合 agent 改过的文件，回合结束后用户自己改的文件不动；
-//! 4. 关闭运行中的 Codex 页签先打断回合，后台不会继续把命令跑完。
+//! 4. 关闭运行中的 Codex 页签先打断回合，后台不会继续把命令跑完；
+//! 5. 上下文压缩：Claude 回合中途自动压缩能收尾；Codex / agy 的 `/compact` 真压缩、留分隔行。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,15 +99,25 @@ fn open_manager_with(bins: DriverBinaryConfig) -> Arc<AgentSessionManager> {
 /// 登录态与模型配置照常读（`--bare` 会连 OAuth 一起跳过，不能用）。包装脚本放在仓库外的 `scratch`，
 /// 不污染被测工作区。
 fn claude_without_user_hooks(scratch: &Path) -> DriverBinaryConfig {
+    claude_without_user_hooks_env(scratch, &[])
+}
+
+/// 同 [`claude_without_user_hooks`]，另给 claude 进程设几个环境变量（GUI 拉子进程用的是终端基础
+/// 环境，测试进程自己的环境变量传不过去，只能写进包装脚本）。
+fn claude_without_user_hooks_env(scratch: &Path, env: &[(&str, &str)]) -> DriverBinaryConfig {
     let settings = scratch.join("no-hooks.settings.json");
     fs::write(&settings, r#"{ "disableAllHooks": true }"#).unwrap();
     #[cfg(windows)]
     let bin = {
         let p = scratch.join("claude-no-hooks.cmd");
+        let sets: String = env
+            .iter()
+            .map(|(k, v)| format!("set \"{k}={v}\"\r\n"))
+            .collect();
         fs::write(
             &p,
             format!(
-                "@echo off\r\nclaude --settings \"{}\" %*\r\n",
+                "@echo off\r\n{sets}claude --settings \"{}\" %*\r\n",
                 settings.display()
             ),
         )
@@ -117,10 +128,14 @@ fn claude_without_user_hooks(scratch: &Path) -> DriverBinaryConfig {
     let bin = {
         use std::os::unix::fs::PermissionsExt;
         let p = scratch.join("claude-no-hooks");
+        let exports: String = env
+            .iter()
+            .map(|(k, v)| format!("export {k}='{v}'\n"))
+            .collect();
         fs::write(
             &p,
             format!(
-                "#!/usr/bin/env sh\nexec claude --settings \"{}\" \"$@\"\n",
+                "#!/usr/bin/env sh\n{exports}exec claude --settings \"{}\" \"$@\"\n",
                 settings.display()
             ),
         )
@@ -330,6 +345,78 @@ fn claude_real_rewind_resumes_context_at_kept_turn() {
     let _ = fs::remove_dir_all(&scratch);
 }
 
+/// Claude 回合中途自动压缩：把自动压缩阈值压到 45k（`CLAUDE_CODE_AUTO_COMPACT_WINDOW` 100k ×
+/// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 45%），让它读两个大文件，工具结果之后上下文过线、CLI 当场
+/// 压缩再接着答。GUI 回合要能收尾（拿 `result`，或 `session_state_changed: idle`）、时间线留压缩
+/// 分隔行、活动行的「压缩中」清掉。
+#[test]
+#[ignore = "调用本机真实 claude（联网、花 token）"]
+fn claude_real_auto_compaction_mid_turn_settles() {
+    let mut big = String::new();
+    for i in 0..1600u32 {
+        big.push_str(&format!(
+            "line {i}: the quick brown fox jumps over the lazy dog number {}\n",
+            i * 7919 % 10007
+        ));
+    }
+    let reversed: String = big.lines().rev().map(|l| format!("{l}\n")).collect();
+    let dir = make_repo(
+        "claude-autocompact",
+        &[("big.txt", big.as_str()), ("notes.txt", reversed.as_str())],
+    );
+    let scratch = make_temp_dir("claude-autocompact-bin");
+    runtime().block_on(async {
+        let mgr = open_manager_with(claude_without_user_hooks_env(
+            &scratch,
+            &[
+                ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "100000"),
+                ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "45"),
+            ],
+        ));
+        let id = create(
+            &mgr,
+            AgentDriverKind::ClaudeStream,
+            &dir,
+            Some("haiku"),
+            PermissionMode::Manual,
+        );
+        let (snap, denied) = send_and_wait(
+            &mgr,
+            &id,
+            "Use the Read tool to read big.txt in full, then read notes.txt in full, \
+             then tell me the number on line 1234 of big.txt. Do not use any other tools.",
+            1,
+        )
+        .await;
+        assert!(denied.is_empty(), "读文件不该要审批: {denied:?}");
+        let turn = &snap.turns[0];
+        assert_eq!(
+            turn.status,
+            mt_app_core::agent_session::TurnStatus::Completed
+        );
+        assert!(!snap.compacting, "回合收尾后不应停在「压缩中」");
+        assert!(
+            turn.items.iter().any(|it| matches!(
+                it,
+                TimelineItem::SystemNotice {
+                    notice_kind: mt_app_core::agent_session::NoticeKind::ContextCompacted,
+                    ..
+                }
+            )),
+            "回合中途应自动压缩过一次: {:?}",
+            turn.items
+                .iter()
+                .filter(|it| matches!(it, TimelineItem::SystemNotice { .. }))
+                .collect::<Vec<_>>()
+        );
+        eprintln!("[e2e] 压缩后回复: {:?}", last_reply(&snap));
+        mgr.close_tab(&id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&scratch);
+}
+
 /// Codex：「回到此处」走 `thread/fork` + `lastTurnId`，续接上下文到保留回合；
 /// 会话中途切 Plan，下一回合带 `sandboxPolicy: readOnly`，agent 写不了盘；切到 Auto 又能写。
 #[test]
@@ -469,6 +556,91 @@ fn claude_real_rewind_restores_only_files_the_turn_changed() {
     });
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&scratch);
+}
+
+/// 发一句、`/compact`、再问一句：压缩回合正常收尾、留一条分隔行、不停在「压缩中」、
+/// 不出回复；之后会话照常能答。
+async fn compact_script(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId) {
+    use mt_app_core::agent_session::{NoticeKind, TurnStatus};
+
+    send_and_wait(
+        mgr,
+        id,
+        "Reply with exactly one short sentence about rivers. Do not use any tools.",
+        1,
+    )
+    .await;
+    let (snap, _) = send_and_wait(mgr, id, "/compact", 2).await;
+    let turn = &snap.turns[1];
+    assert_eq!(turn.status, TurnStatus::Completed, "{:?}", turn.items);
+    assert!(!snap.compacting, "压缩回合收尾后不应停在「压缩中」");
+    let dividers = turn
+        .items
+        .iter()
+        .filter(|it| {
+            matches!(
+                it,
+                TimelineItem::SystemNotice {
+                    notice_kind: NoticeKind::ContextCompacted,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(dividers, 1, "压缩回合应留一条分隔行: {:?}", turn.items);
+    assert!(
+        !turn
+            .items
+            .iter()
+            .any(|it| matches!(it, TimelineItem::AssistantText { .. })),
+        "/compact 不该被当普通文本回话: {:?}",
+        turn.items
+    );
+    let (snap, _) = send_and_wait(mgr, id, "What did we talk about? One sentence.", 3).await;
+    eprintln!("[e2e] 压缩后回复: {:?}", last_reply(&snap));
+    assert!(!last_reply(&snap).trim().is_empty());
+}
+
+/// Codex 的 `/compact` 走 `thread/compact/start`（走 `turn/start` 只会被模型当普通文本回一句话）。
+#[test]
+#[ignore = "调用本机真实 codex（联网、花 token）"]
+fn codex_real_compact_command_compacts() {
+    let dir = make_repo("codex-compact", &[]);
+    runtime().block_on(async {
+        let mgr = open_manager();
+        let id = create(
+            &mgr,
+            AgentDriverKind::CodexAppServer,
+            &dir,
+            None,
+            PermissionMode::Manual,
+        );
+        compact_script(&mgr, &id).await;
+        mgr.close_tab(&id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// agy 的 `/compact` 不发 `compaction_update`、不回话（1.5.29 实测）：正常收尾补分隔行。
+#[test]
+#[ignore = "调用本机真实 agy（联网、花 token）"]
+fn agy_real_compact_command_leaves_a_divider() {
+    let dir = make_repo("agy-compact", &[]);
+    runtime().block_on(async {
+        let mgr = open_manager();
+        let id = create(
+            &mgr,
+            AgentDriverKind::AgyAcp,
+            &dir,
+            None,
+            PermissionMode::Manual,
+        );
+        compact_script(&mgr, &id).await;
+        mgr.close_tab(&id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// agy 没有按回合分叉的能力：「回到此处」后开新上下文、`context_reset` 为真，新会话照常可用。

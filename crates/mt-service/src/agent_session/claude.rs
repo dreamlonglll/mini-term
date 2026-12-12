@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -27,7 +27,7 @@ use mt_app_core::agent_session::{
     QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption, SubagentMeta,
     SubscriptionQuota, ToolCallMeta, ToolStatus, TurnOutcome, WebSearchResult,
     build_unified_file_patch, claude_window_duration_mins, claude_window_short_label,
-    compaction_details_json, format_effort_label, parse_claude_goal_report,
+    compaction_details_json, format_effort_label, is_compact_command, parse_claude_goal_report,
     parse_claude_prompt_suggestion, plan_claude_skill_dispatch, retry_fallback_message,
     retry_is_server_busy,
 };
@@ -44,6 +44,15 @@ use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
 const CTRL_TIMEOUT: Duration = Duration::from_secs(20);
 /// `get_context_usage` 控制请求超时（对齐 orca `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS = 5_000`）。
 const CONTEXT_USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 打开它 CLI 才报 `system/session_state_changed`（orca 同名常量；2.1.340 实测 running → idle）。
+const CLAUDE_SESSION_STATE_EVENTS_ENV: &str = "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS";
+
+/// [`ClaudeSessionProcess::turn_open`]：没有开着的回合。
+const TURN_IDLE: u8 = 0;
+/// 用户消息已写出，CLI 还没报 `running`。
+const TURN_SENT: u8 = 1;
+/// CLI 已报 `running`：之后的 idle 才算这一回合的结束。
+const TURN_RUNNING: u8 = 2;
 
 /// 单个正在运行的 `claude` 会话进程。
 pub struct ClaudeSessionProcess {
@@ -57,6 +66,13 @@ pub struct ClaudeSessionProcess {
     /// 本回合发过 `interrupt`：之后报错的工具结果与 `error_during_execution` 收尾都算「中断」
     /// 而不是「失败」。CLI 给被停掉的工具回的是普通 `is_error` 结果，单看结果分不出来。
     interrupt_requested: AtomicBool,
+    /// 发出过用户消息、还没等到主线 `result` 的回合（[`TURN_IDLE`] / [`TURN_SENT`] / [`TURN_RUNNING`]）。
+    /// CLI 确认在跑（`session_state_changed: running`）之后又报 idle 而回合还开着，说明这一回合没有
+    /// `result` 就结束了（orca：idle 是权威的回合结束），以 idle 收尾。只认确认在跑之后的 idle：
+    /// 上一回合 `result` 与 `idle` 之间刚好发出的下一条，不能被那条迟到的 idle 关掉。
+    turn_open: AtomicU8,
+    /// 本回合是用户发的 `/compact`：压缩失败直接报（自动压缩的失败只在回合随后失败时才报）。
+    compact_command: AtomicBool,
     /// 以完全访问启动（带了 `--dangerously-skip-permissions`）：只有这样的进程中途才切得进
     /// `bypassPermissions`，别的进程 Claude 回「session was not launched with --dangerously-skip-permissions」。
     launched_full_access: bool,
@@ -177,7 +193,15 @@ impl ClaudeSessionProcess {
             args.push(ef.to_string());
         }
 
-        let transport = spawn_stdio_process("claude", &args, cwd, binary_override, &[])?;
+        // 让 CLI 报 `system/session_state_changed`（running / idle / requires_action）：idle 是权威的
+        // 回合结束，`result` 缺席时靠它收尾（orca `CLAUDE_SESSION_STATE_EVENTS_ENV`）
+        let transport = spawn_stdio_process(
+            "claude",
+            &args,
+            cwd,
+            binary_override,
+            &[(CLAUDE_SESSION_STATE_EVENTS_ENV, "1")],
+        )?;
 
         let stdin = Arc::new(AsyncMutex::new(Some(transport.stdin)));
         let pending_ctrl: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>> =
@@ -200,6 +224,8 @@ impl ClaudeSessionProcess {
             graceful: Arc::clone(&graceful),
             alive: Arc::clone(&alive),
             interrupt_requested: AtomicBool::new(false),
+            turn_open: AtomicU8::new(TURN_IDLE),
+            compact_command: AtomicBool::new(false),
             launched_full_access: permission_mode == PermissionMode::FullAccess,
             prompt_suggestions,
             suggestions_paused: AsyncMutex::new(false),
@@ -457,14 +483,31 @@ impl ClaudeSessionProcess {
         let content = build_claude_user_content(submission, skills);
         // 停止中发的消息进排队、不会走到这里，所以新消息一定属于新回合（或正常插话）
         self.interrupt_requested.store(false, Ordering::SeqCst);
-        self.send_raw(&json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": content,
-            }
-        }))
-        .await
+        // 先记下「回合开着」再写：CLI 回得再快，running / idle 也不会抢在标记之前到。插话（回合
+        // 已开着）不动它
+        let was_open = self
+            .turn_open
+            .compare_exchange(TURN_IDLE, TURN_SENT, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err();
+        if !was_open {
+            self.compact_command
+                .store(is_compact_command(&submission.text), Ordering::SeqCst);
+        }
+        let res = self
+            .send_raw(&json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": content,
+                }
+            }))
+            .await;
+        if res.is_err() && !was_open {
+            // 没写进去：CLI 不会为它开回合，也就不会有 result / idle 来关它
+            self.turn_open.store(TURN_IDLE, Ordering::SeqCst);
+            self.compact_command.store(false, Ordering::SeqCst);
+        }
+        res
     }
 
     /// 按「要不要建议」同步暂停态（`set_prompt_suggestions_paused`，orca
@@ -802,11 +845,30 @@ impl ClaudeSessionProcess {
                                 PermissionMode::from_claude_wire(mode_raw),
                             ));
                         }
-                        // `status: "compacting"` 开始压缩，`status: null` / 其它值收尾
-                        if let Some(status) = msg.get("status") {
+                        // 主线 `status: "compacting"` 开始压缩，`status: null` / 其它值收尾；子代理有
+                        // 自己的上下文、自己压缩，不能点亮 / 熄灭主线的活动行（orca 只认主线帧）
+                        if is_root_frame(&msg)
+                            && let Some(status) = msg.get("status")
+                        {
                             let _ = tx.send(DriverEvent::Compacting {
                                 active: status.as_str() == Some("compacting"),
                             });
+                            stream_state.observe_compaction_result(&msg);
+                        }
+                    }
+                    "session_state_changed" if is_root_frame(&msg) => {
+                        match msg.get("state").and_then(Value::as_str) {
+                            Some("running") => {
+                                let _ = self.turn_open.compare_exchange(
+                                    TURN_SENT,
+                                    TURN_RUNNING,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                            }
+                            Some("idle") => self.settle_on_idle(stream_state, tx),
+                            // `requires_action`（等审批 / 提问）：回合照旧开着
+                            _ => {}
                         }
                     }
                     "thinking_tokens" => {
@@ -819,14 +881,18 @@ impl ClaudeSessionProcess {
                         }
                     }
                     "compacting" => {
-                        let _ = tx.send(DriverEvent::Compacting { active: true });
+                        if is_root_frame(&msg) {
+                            let _ = tx.send(DriverEvent::Compacting { active: true });
+                        }
                     }
                     "compact_boundary" | "context_compacted" => {
                         // 压缩收尾：活动行退出「Compacting context…」，时间线留一条居中分隔行，
-                        // 并立即重置上下文用量且请求压缩后的权威报告
-                        let _ = tx.send(DriverEvent::Compacting { active: false });
-                        let _ = tx.send(claude_compaction_notice(&msg));
-                        if msg.get("parent_tool_use_id").is_none() {
+                        // 并立即重置上下文用量且请求压缩后的权威报告。子代理的压缩不替换主线历史
+                        // （orca `journalClaudeCompaction`），主线时间线上不画
+                        if is_root_frame(&msg) {
+                            stream_state.held_compaction_failure = None;
+                            let _ = tx.send(DriverEvent::Compacting { active: false });
+                            let _ = tx.send(claude_compaction_notice(&msg));
                             let out = self.context.lock().on_compact_boundary();
                             self.emit_context_output(out, tx);
                         }
@@ -1127,21 +1193,87 @@ impl ClaudeSessionProcess {
                     });
                 }
 
-                // 先把本回合的截断锚点落到回合上，再收尾（「回到此处」靠它 `--resume-session-at`）
-                if let Some(anchor) = stream_state.last_main_assistant_uuid.take() {
-                    let _ = tx.send(DriverEvent::TurnAnchor { anchor });
-                }
-                stream_state.reset_for_next_turn();
-                let _ = tx.send(DriverEvent::TurnCompleted {
-                    outcome,
-                    error,
-                    cost_usd,
-                    now_ms,
-                });
+                self.turn_open.store(TURN_IDLE, Ordering::SeqCst);
+                self.finish_turn(stream_state, tx, outcome, error, cost_usd, now_ms);
             }
             _ => {}
         }
     }
+
+    /// 主线 `session_state_changed: idle`：CLI 说它空下来了。压缩不管有没有收尾帧都到此为止；
+    /// 回合发出后一直没等到 `result`（如停止 / 压缩被打断后 CLI 直接回到空闲）就以 idle 收尾，
+    /// 不让界面一直停在「执行中 / 压缩中 / 停止中」（orca `claudeSessionStateEndsTurn`：idle 只说
+    /// 回合结束了，不说结局——停过就算中断，否则算完成）。正常回合 `result` 先到、已把回合关了，
+    /// 这里只清压缩态。
+    fn settle_on_idle(
+        &self,
+        stream_state: &mut ClaudeStreamParser,
+        tx: &mpsc::UnboundedSender<DriverEvent>,
+    ) {
+        let _ = tx.send(DriverEvent::Compacting { active: false });
+        if self
+            .turn_open
+            .compare_exchange(TURN_RUNNING, TURN_IDLE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let stop_requested = self.interrupt_requested.swap(false, Ordering::SeqCst);
+        let outcome = if stream_state.saw_user_interrupt || stop_requested {
+            TurnOutcome::Interrupted
+        } else {
+            TurnOutcome::Completed
+        };
+        tracing::info!(
+            target: "mt_service::claude",
+            ?outcome,
+            "回合没有 result 就回到空闲，以 session_state_changed: idle 收尾"
+        );
+        self.finish_turn(
+            stream_state,
+            tx,
+            outcome,
+            None,
+            None,
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
+
+    /// 回合收尾（`result` 或 idle）：报扣着的压缩失败、落截断锚点、清本回合的流状态，再发
+    /// `TurnCompleted`。
+    fn finish_turn(
+        &self,
+        stream_state: &mut ClaudeStreamParser,
+        tx: &mpsc::UnboundedSender<DriverEvent>,
+        outcome: TurnOutcome,
+        error: Option<AgentErrorInfo>,
+        cost_usd: Option<f64>,
+        now_ms: i64,
+    ) {
+        let compact_command = self.compact_command.swap(false, Ordering::SeqCst);
+        if let Some(notice) =
+            stream_state.take_compaction_failure_notice(compact_command, outcome, error.is_some())
+        {
+            let _ = tx.send(notice);
+        }
+        // 先把本回合的截断锚点落到回合上，再收尾（「回到此处」靠它 `--resume-session-at`）
+        if let Some(anchor) = stream_state.last_main_assistant_uuid.take() {
+            let _ = tx.send(DriverEvent::TurnAnchor { anchor });
+        }
+        stream_state.reset_for_next_turn();
+        let _ = tx.send(DriverEvent::TurnCompleted {
+            outcome,
+            error,
+            cost_usd,
+            now_ms,
+        });
+    }
+}
+
+/// 主线帧：没有 `parent_tool_use_id` 或为 `null`（子代理的帧带着所属 Task 调用的 id；orca
+/// `isRootClaudeFrame`）。
+fn is_root_frame(msg: &Value) -> bool {
+    msg.get("parent_tool_use_id").is_none_or(Value::is_null)
 }
 
 /// 主线 `<synthetic>` assistant 消息里的 `/goal` 报告（orca `claude-thread-goal.ts`
@@ -1376,6 +1508,10 @@ struct ClaudeStreamParser {
     /// 可能落在之后的回合。
     tool_info: HashMap<String, ClaudeToolInfo>,
     saw_user_interrupt: bool,
+    /// 主线压缩报了失败（`status` 帧 `compact_result: "failed"`）的原因，扣到回合收尾再定报不报：
+    /// CLI 自己放弃的压缩（`too_few_groups`）或被停掉的压缩也报 failed，之后照常跑下去
+    /// （orca `holdClaudeAutoCompactionFailure`）。之后压缩成功就作废。
+    held_compaction_failure: Option<String>,
     /// 本回合最后一条主线（非子代理）assistant transcript 条目的 `uuid`。
     last_main_assistant_uuid: Option<String>,
     /// 跨回合保留：已发起、还没收到 `task_notification` 的后台子代理（Task / Agent 调用 id）。
@@ -1649,7 +1785,52 @@ impl ClaudeStreamParser {
         self.subagents.clear();
         self.tool_started_at.clear();
         self.saw_user_interrupt = false;
+        self.held_compaction_failure = None;
         self.last_main_assistant_uuid = None;
+    }
+
+    /// 主线 `status` 帧上的压缩结局：失败先扣着（见 [`Self::held_compaction_failure`]），成功作废。
+    fn observe_compaction_result(&mut self, msg: &Value) {
+        match msg.get("compact_result").and_then(Value::as_str) {
+            Some("failed") => {
+                let detail = msg
+                    .get("compact_error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Context compaction failed");
+                self.held_compaction_failure = Some(detail.to_string());
+            }
+            Some("success") => self.held_compaction_failure = None,
+            _ => {}
+        }
+    }
+
+    /// 回合收尾时决定扣着的压缩失败报不报（orca `claudeCommandEnd` /
+    /// `writeClaudeAutoCompactionFailure`）：被停掉的不报；用户发的 `/compact` 失败了报（`result`
+    /// 自己报了错就由那条说，不重复）；自动压缩只在回合随后失败时报（压缩失败才是它失败的缘由）。
+    fn take_compaction_failure_notice(
+        &mut self,
+        compact_command: bool,
+        outcome: TurnOutcome,
+        turn_failed: bool,
+    ) -> Option<DriverEvent> {
+        let detail = self.held_compaction_failure.take()?;
+        let report = if compact_command {
+            !turn_failed
+        } else {
+            turn_failed
+        };
+        if outcome == TurnOutcome::Interrupted || !report {
+            return None;
+        }
+        Some(DriverEvent::StructuredNotice {
+            level: NoticeLevel::Warning,
+            kind: NoticeKind::CompactFailed,
+            text: detail,
+            details: None,
+            action: None,
+        })
     }
 
     fn on_stream_event(
@@ -3388,6 +3569,88 @@ mod tests {
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn root_frame_accepts_missing_or_null_parent() {
+        assert!(is_root_frame(
+            &json!({ "type": "system", "subtype": "status" })
+        ));
+        assert!(is_root_frame(
+            &json!({ "type": "system", "parent_tool_use_id": null })
+        ));
+        assert!(!is_root_frame(
+            &json!({ "type": "system", "parent_tool_use_id": "toolu_1" })
+        ));
+    }
+
+    #[test]
+    fn held_compaction_failure_reports_only_when_it_mattered() {
+        let failed = json!({
+            "type": "system", "subtype": "status", "status": null,
+            "compact_result": "failed", "compact_error": "Connection error."
+        });
+        let notice_text = |ev: Option<DriverEvent>| match ev {
+            Some(DriverEvent::StructuredNotice {
+                kind: NoticeKind::CompactFailed,
+                text,
+                ..
+            }) => Some(text),
+            Some(other) => panic!("unexpected {other:?}"),
+            None => None,
+        };
+        let held = || {
+            let mut p = ClaudeStreamParser::default();
+            p.observe_compaction_result(&failed);
+            p
+        };
+        // 自动压缩：回合照常完成不报，回合失败才报
+        assert_eq!(
+            notice_text(held().take_compaction_failure_notice(
+                false,
+                TurnOutcome::Completed,
+                false
+            )),
+            None
+        );
+        assert_eq!(
+            notice_text(held().take_compaction_failure_notice(false, TurnOutcome::Failed, true))
+                .as_deref(),
+            Some("Connection error.")
+        );
+        // /compact：没被 result 报成错就由这条说；result 已报错不重复；被停掉的都不报
+        assert_eq!(
+            notice_text(held().take_compaction_failure_notice(true, TurnOutcome::Completed, false))
+                .as_deref(),
+            Some("Connection error.")
+        );
+        assert_eq!(
+            notice_text(held().take_compaction_failure_notice(true, TurnOutcome::Failed, true)),
+            None
+        );
+        assert_eq!(
+            notice_text(held().take_compaction_failure_notice(
+                true,
+                TurnOutcome::Interrupted,
+                false
+            )),
+            None
+        );
+        // 之后压缩成功：先前的失败作废
+        let mut p = held();
+        p.observe_compaction_result(&json!({ "compact_result": "success" }));
+        assert!(
+            p.take_compaction_failure_notice(true, TurnOutcome::Completed, false)
+                .is_none()
+        );
+        // 没给原因时用通用说法
+        let mut p = ClaudeStreamParser::default();
+        p.observe_compaction_result(&json!({ "compact_result": "failed" }));
+        assert_eq!(
+            notice_text(p.take_compaction_failure_notice(true, TurnOutcome::Completed, false))
+                .as_deref(),
+            Some("Context compaction failed")
+        );
     }
 
     #[test]
