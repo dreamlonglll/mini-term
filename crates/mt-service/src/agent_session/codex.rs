@@ -40,6 +40,10 @@ mod goal;
 mod prompt_suggestion;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// 关页签时停后台终端的单次 RPC 上限（orca 10s）：app-server 不回话也不把收尾拖太久。
+const BACKGROUND_TERMINAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// 后台终端列表最多读几页（orca `MAX_LIST_PAGES`）。
+const BACKGROUND_TERMINAL_MAX_PAGES: usize = 32;
 
 /// 按 `thread_id` 追踪 Codex 上下文用量与压缩期前后大小（对齐 orca `CodexJournalCompactions`）。
 #[derive(Default)]
@@ -733,12 +737,14 @@ impl CodexServerPool {
         }
     }
 
+    /// 关页签：先停掉这条线程还在跑的后台终端，再退订。
     pub async fn detach_thread(&self, thread_id: &str) {
         self.thread_sandbox.lock().remove(thread_id);
         let proc_opt = self.proc.lock().await.clone();
         if let Some(proc_arc) = proc_opt {
             proc_arc.unsubscribe(thread_id);
             if proc_arc.is_alive() {
+                stop_background_terminals(&proc_arc, thread_id).await;
                 let _ = proc_arc
                     .request("thread/unsubscribe", json!({ "threadId": thread_id }))
                     .await;
@@ -760,6 +766,84 @@ impl CodexServerPool {
             proc_arc.shutdown().await;
         }
     }
+}
+
+/// 停掉一条线程还在跑的后台终端（orca `stopListedTerminals`），尽力而为、失败只记日志。
+///
+/// codex 0.177 的模型经 code mode 的 `exec` 调 `exec_command`，命令跑成线程的后台终端：
+/// `turn/interrupt` 只中止外层 `exec`，退订也不结束它（共享 app-server 还活着），命令照样跑完、
+/// 写盘（实测）。所以关页签要 `thread/backgroundTerminals/list` 逐个 `terminate`；拿不到列表
+/// （不支持的旧版）退到 `thread/backgroundTerminals/clean`。回合内按「停止」不在这里：照 orca 与
+/// Codex 自己的口径，打断回合不杀后台进程。
+async fn stop_background_terminals(proc_arc: &CodexProcess, thread_id: &str) {
+    let process_ids = match list_background_terminals(proc_arc, thread_id).await {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::debug!(thread_id, error = %err, "列不出后台终端，改用 clean");
+            if let Err(err) = proc_arc
+                .request_with_timeout(
+                    "thread/backgroundTerminals/clean",
+                    json!({ "threadId": thread_id }),
+                    BACKGROUND_TERMINAL_TIMEOUT,
+                )
+                .await
+            {
+                tracing::debug!(thread_id, error = %err, "清理后台终端失败");
+            }
+            return;
+        }
+    };
+    for process_id in process_ids {
+        if let Err(err) = proc_arc
+            .request_with_timeout(
+                "thread/backgroundTerminals/terminate",
+                json!({ "threadId": thread_id, "processId": process_id }),
+                BACKGROUND_TERMINAL_TIMEOUT,
+            )
+            .await
+        {
+            tracing::warn!(thread_id, process_id, error = %err, "关页签时停止后台终端失败");
+        }
+    }
+}
+
+/// 一条线程还在跑的后台终端的 `processId`（分页读完）。
+async fn list_background_terminals(
+    proc_arc: &CodexProcess,
+    thread_id: &str,
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..BACKGROUND_TERMINAL_MAX_PAGES {
+        let mut params = json!({ "threadId": thread_id });
+        if let Some(c) = &cursor {
+            params["cursor"] = Value::String(c.clone());
+        }
+        let page = proc_arc
+            .request_with_timeout(
+                "thread/backgroundTerminals/list",
+                params,
+                BACKGROUND_TERMINAL_TIMEOUT,
+            )
+            .await?;
+        let data = page
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("backgroundTerminals/list 回包没有 data"))?;
+        ids.extend(
+            data.iter()
+                .filter_map(|t| t.get("processId").and_then(Value::as_str))
+                .map(String::from),
+        );
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(String::from);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(ids)
 }
 
 /// `turn/start.sandboxPolicy`：Plan 一律只读；其余模式用该线程建立时服务端回报的写入策略

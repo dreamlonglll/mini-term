@@ -149,6 +149,35 @@ fn claude_without_user_hooks_env(scratch: &Path, env: &[(&str, &str)]) -> Driver
     }
 }
 
+/// 关掉用户 hook 的 codex（`-c features.hooks=false`），理由同 [`claude_without_user_hooks`]：
+/// 本机的会话记忆类 hook 会把源会话录下的提示词注入 fork 出来的线程，「回到此处」截掉的那句
+/// 也在里面——fork 本身截断得没错（rollout 的 `history_base` 停在保留回合之后），agent 却
+/// 照样「记得」（codex 0.145 / 0.177 实测）。`codex` 按 PATH 找，与 GUI 解析出的是同一个。
+fn codex_without_user_hooks(scratch: &Path) -> DriverBinaryConfig {
+    #[cfg(windows)]
+    let bin = {
+        let p = scratch.join("codex-no-hooks.cmd");
+        fs::write(&p, "@echo off\r\ncodex -c features.hooks=false %*\r\n").unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = scratch.join("codex-no-hooks");
+        fs::write(
+            &p,
+            "#!/usr/bin/env sh\nexec codex -c features.hooks=false \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    DriverBinaryConfig {
+        codex_path: Some(bin),
+        ..DriverBinaryConfig::default()
+    }
+}
+
 fn create(
     mgr: &Arc<AgentSessionManager>,
     driver: AgentDriverKind,
@@ -423,8 +452,9 @@ fn claude_real_auto_compaction_mid_turn_settles() {
 #[ignore = "调用本机真实 codex（联网、花 token）"]
 fn codex_real_rewind_fork_and_plan_sandbox_per_turn() {
     let dir = make_repo("codex-rewind", &[]);
+    let scratch = make_temp_dir("codex-rewind-bin");
     runtime().block_on(async {
-        let mgr = open_manager();
+        let mgr = open_manager_with(codex_without_user_hooks(&scratch));
         let id = create(
             &mgr,
             AgentDriverKind::CodexAppServer,
@@ -484,6 +514,7 @@ fn codex_real_rewind_fork_and_plan_sandbox_per_turn() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&scratch);
 }
 
 /// 回滚范围：只撤销该回合 agent 改过的文件；回合结束后用户自己改的、新建的文件一律不动。
@@ -606,8 +637,9 @@ async fn compact_script(mgr: &Arc<AgentSessionManager>, id: &AgentSessionId) {
 #[ignore = "调用本机真实 codex（联网、花 token）"]
 fn codex_real_compact_command_compacts() {
     let dir = make_repo("codex-compact", &[]);
+    let scratch = make_temp_dir("codex-compact-bin");
     runtime().block_on(async {
-        let mgr = open_manager();
+        let mgr = open_manager_with(codex_without_user_hooks(&scratch));
         let id = create(
             &mgr,
             AgentDriverKind::CodexAppServer,
@@ -620,6 +652,7 @@ fn codex_real_compact_command_compacts() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&scratch);
 }
 
 /// agy 的 `/compact` 不发 `compaction_update`、不回话（1.5.29 实测）：正常收尾补分隔行。
@@ -681,8 +714,9 @@ fn agy_real_rewind_starts_fresh_context() {
 #[ignore = "调用本机真实 codex（联网、花 token）"]
 fn codex_real_close_running_tab_stops_the_turn() {
     let dir = make_repo("codex-close", &[]);
+    let scratch = make_temp_dir("codex-close-bin");
     runtime().block_on(async {
-        let mgr = open_manager();
+        let mgr = open_manager_with(codex_without_user_hooks(&scratch));
         let id = create(
             &mgr,
             AgentDriverKind::CodexAppServer,
@@ -737,4 +771,5 @@ fn codex_real_close_running_tab_stops_the_turn() {
         );
     });
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&scratch);
 }

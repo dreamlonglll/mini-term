@@ -3,9 +3,11 @@
 //! 关键防坑措施（来自本机 Codex / Claude Spike 实测）：
 //! 1. **强制移除 `MINITERM_PTY_ID`**：Codex `app-server` 与 Claude `stream-json` 都会照常
 //!    触发用户全局注册的 hooks（含 `miniterm-hook`），移除该变量防止把 GUI 会话事件串入终端。
-//! 2. **Windows `.exe` 优先解析**：PATH 上可能同时存在 npm shim（`codex.ps1` / `codex.cmd`）
-//!    与原生安装版（`codex.exe`）；`CreateProcessW` 不能直接运行 `.ps1`，故按 `PATH`
-//!    优先挑选真实 `.exe`，仅无 `.exe` 时回落 `.cmd`/`.bat`（经 `cmd.exe /d /s /c`）。
+//! 2. **Windows 按 `PATH` 顺序解析，与终端一致**：PATH 上可能同时存在 npm shim（`codex.ps1` /
+//!    `codex.cmd`）与原生安装版（`codex.exe`）；`CreateProcessW` 不能直接运行 `.ps1`，故只认
+//!    `.exe` / `.bat` / `.cmd`，第一个命中的目录胜出（目录内 `.exe` 优先），`.cmd`/`.bat` 经
+//!    `cmd.exe /d /s /c` 拉起。不跨目录抢 `.exe`：那会让桌面版附带的旧 `codex.exe` 压住用户
+//!    升级过的 npm 版。
 //! 3. **Windows 无黑窗 + Job Object 防孤儿**：设置 `CREATE_NO_WINDOW` 避免闪烁控制台窗，
 //!    并把子进程加入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象，宿主崩溃也不留僵尸进程。
 //! 4. **严格 `\n` 帧定界**：拒绝把 Unicode 行分隔符当消息边界，单行上限 32 MiB 防异常 OOM。
@@ -47,8 +49,8 @@ pub enum ResolvedProgram {
 
 /// 解析目标 CLI 的实际可执行路径（按本进程的 `PATH` 查找）。
 ///
-/// 优先级：`override_path`（显式配置/测试替身） → `PATH` 中真实可执行文件（Windows 优先 `.exe`）
-/// → Windows 回退 `.cmd`/`.bat` → 原名兜底。
+/// 优先级：`override_path`（显式配置/测试替身） → `PATH` 顺序里第一个可运行的（Windows 目录内
+/// `.exe` → `.bat` → `.cmd`） → 固定安装位置 → 原名兜底。
 pub fn resolve_executable(program: &str, override_path: Option<&Path>) -> ResolvedProgram {
     resolve_executable_in(program, override_path, std::env::var_os("PATH").as_deref())
 }
@@ -200,34 +202,27 @@ fn classify_path(path: PathBuf) -> ResolvedProgram {
     ResolvedProgram::Direct(path)
 }
 
+/// 按 `PATH` 顺序找，第一个有可运行文件的目录胜出，目录内按 `PATHEXT` 的默认次序
+/// `.exe` → `.bat` → `.cmd`——与终端里敲命令时 cmd.exe 的解析一致。`.ps1` 与无扩展名的
+/// npm shim 跳过（`CreateProcessW` 拉不起来）。
+///
+/// 不能「全 PATH 先找 `.exe`」：Codex 桌面版自带一份 `codex.exe`（用户 PATH），会压住
+/// npm 全局装的 `codex.cmd`（系统 PATH，排在前面）。用户升级了 npm 版，终端里是新版，
+/// GUI 会话却一直跑桌面版附带的旧版（本机实测 0.177.3 对 0.145.0）。
 #[cfg(windows)]
 fn search_windows_path(program: &str, path_var: &OsStr) -> Option<ResolvedProgram> {
     let has_ext = Path::new(program).extension().is_some();
-    let mut batch_fallback: Option<PathBuf> = None;
-
-    for dir in std::env::split_paths(path_var) {
+    std::env::split_paths(path_var).find_map(|dir| {
         if has_ext {
             let p = dir.join(program);
-            if p.is_file() {
-                return Some(classify_path(p));
-            }
-            continue;
+            return p.is_file().then(|| classify_path(p));
         }
-        let exe = dir.join(format!("{program}.exe"));
-        if exe.is_file() {
-            return Some(ResolvedProgram::Direct(exe));
-        }
-        if batch_fallback.is_none() {
-            for ext in ["cmd", "bat"] {
-                let b = dir.join(format!("{program}.{ext}"));
-                if b.is_file() {
-                    batch_fallback = Some(b);
-                    break;
-                }
-            }
-        }
-    }
-    batch_fallback.map(ResolvedProgram::WindowsBatch)
+        ["exe", "bat", "cmd"]
+            .iter()
+            .map(|ext| dir.join(format!("{program}.{ext}")))
+            .find(|p| p.is_file())
+            .map(classify_path)
+    })
 }
 
 /// Windows 作业对象 RAII 守卫：Drop 时关闭句柄，内核自动终止作业内全部子进程。
@@ -556,6 +551,54 @@ mod tests {
             ResolvedProgram::Direct(PathBuf::from("mt-fake-cli"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 按 PATH 顺序取第一个可运行的，与终端里敲命令一致：排在前面的 npm `codex.cmd` 不能被
+    /// 后面桌面版附带的旧 `codex.exe` 压住；同一目录里 `.exe` 优先；`.ps1` / 无扩展名 shim 跳过。
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolution_follows_path_order_like_the_terminal() {
+        let root = std::env::temp_dir().join(format!("mt-transport-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let npm = root.join("nodejs");
+        let desktop = root.join("Codex").join("bin");
+        let shims_only = root.join("shims");
+        for d in [&npm, &desktop, &shims_only] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [
+            npm.join("codex.cmd"),
+            npm.join("codex.ps1"),
+            npm.join("codex"),
+            desktop.join("codex.exe"),
+            shims_only.join("codex.ps1"),
+            shims_only.join("codex"),
+        ] {
+            std::fs::write(f, b"").unwrap();
+        }
+        let path_of = |dirs: &[&PathBuf]| std::env::join_paths(dirs.iter().copied()).unwrap();
+
+        // 本机实测布局：系统 PATH 的 nodejs 在前，用户 PATH 的桌面版 bin 在后
+        assert_eq!(
+            find_executable_in("codex", None, Some(&path_of(&[&npm, &desktop]))),
+            Some(ResolvedProgram::WindowsBatch(npm.join("codex.cmd")))
+        );
+        assert_eq!(
+            find_executable_in("codex", None, Some(&path_of(&[&desktop, &npm]))),
+            Some(ResolvedProgram::Direct(desktop.join("codex.exe")))
+        );
+        // 只有 .ps1 / 无扩展名 shim 的目录不算命中，继续往后找
+        assert_eq!(
+            find_executable_in("codex", None, Some(&path_of(&[&shims_only, &desktop]))),
+            Some(ResolvedProgram::Direct(desktop.join("codex.exe")))
+        );
+        // 同一目录 .exe 与 .cmd 并存：.exe 优先
+        std::fs::write(npm.join("codex.exe"), b"").unwrap();
+        assert_eq!(
+            find_executable_in("codex", None, Some(&path_of(&[&npm, &desktop]))),
+            Some(ResolvedProgram::Direct(npm.join("codex.exe")))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

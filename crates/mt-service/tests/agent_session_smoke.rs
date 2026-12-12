@@ -2183,6 +2183,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const log = (o) => fs.appendFileSync(path.join(here, 'calls.log'), JSON.stringify(o) + '\n');
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const threadSandbox = { type: 'workspaceWrite', networkAccess: true, writableRoots: [] };
+const bgTerminals = new Map();
 let n = 0;
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -2211,8 +2212,12 @@ rl.on('line', (line) => {
       const turn = `${tid}-turn-${n}`;
       ok({ turn: { id: turn, status: 'inProgress' } });
       send({ method: 'turn/started', params: { threadId: tid, turn: { id: turn } } });
-      // 文本里带 hold 的回合挂着不结束，等 turn/interrupt
-      if (JSON.stringify(msg.params.input).includes('hold')) break;
+      // 文本里带 hold 的回合挂着不结束，等 turn/interrupt；它起的命令是后台终端，打断后仍在跑
+      // （codex 0.177 实测），只有 backgroundTerminals/terminate 才停
+      if (JSON.stringify(msg.params.input).includes('hold')) {
+        bgTerminals.set(tid, [`proc-${n}`]);
+        break;
+      }
       send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: `answer ${n}` } });
       send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
       break;
@@ -2226,6 +2231,20 @@ rl.on('line', (line) => {
       break;
     }
     case 'turn/steer': log({ method: 'turn/steer', params: msg.params }); ok({}); break;
+    case 'thread/backgroundTerminals/list': {
+      log({ method: 'thread/backgroundTerminals/list', params: msg.params });
+      const ids = bgTerminals.get(msg.params.threadId) ?? [];
+      ok({ data: ids.map((processId) => ({ itemId: `exec-${processId}`, processId, command: 'sleep 25' })), nextCursor: null });
+      break;
+    }
+    case 'thread/backgroundTerminals/terminate': {
+      log({ method: 'thread/backgroundTerminals/terminate', params: msg.params });
+      const { threadId, processId } = msg.params;
+      const ids = bgTerminals.get(threadId) ?? [];
+      bgTerminals.set(threadId, ids.filter((p) => p !== processId));
+      ok({ terminated: ids.includes(processId) });
+      break;
+    }
     // codex 0.175 实测：回包是空对象，压缩作为一个回合推过来
     case 'thread/compact/start': {
       log({ method: 'thread/compact/start', params: msg.params });
@@ -2811,8 +2830,18 @@ fn closing_a_running_codex_tab_interrupts_the_turn_first() {
         .expect("关闭页签后应退订线程");
         let idx = |m: &str| calls.iter().position(|c| c["method"] == m);
         let interrupt = idx("turn/interrupt").expect("关闭运行中的页签必须先中断回合");
-        assert!(interrupt < idx("thread/unsubscribe").unwrap());
+        let unsubscribe = idx("thread/unsubscribe").unwrap();
+        assert!(interrupt < unsubscribe);
         assert_eq!(calls[interrupt]["params"]["turnId"], turn_id);
+        // 打断回合不结束它起的后台终端（codex 0.177 实测）：退订前逐个停掉
+        let terminate = idx("thread/backgroundTerminals/terminate")
+            .expect("关页签必须停掉线程还在跑的后台终端，否则命令照样跑完写盘");
+        assert!(idx("thread/backgroundTerminals/list").unwrap() < terminate);
+        assert!(
+            interrupt < terminate && terminate < unsubscribe,
+            "{calls:?}"
+        );
+        assert_eq!(calls[terminate]["params"]["processId"], "proc-1");
     });
     let _ = fs::remove_dir_all(&dir);
 }
