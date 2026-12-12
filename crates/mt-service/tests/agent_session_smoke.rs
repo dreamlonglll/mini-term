@@ -2921,6 +2921,7 @@ fn agy_compact_turn_leaves_a_divider_and_drops_stale_usage() {
                 codex_path: None,
                 claude_path: None,
                 agy_path: Some(bin),
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -3007,6 +3008,7 @@ fn codex_compact_uses_thread_compact_start_and_never_steers() {
                 codex_path: Some(bin),
                 claude_path: None,
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
@@ -3705,6 +3707,7 @@ fn claude_compaction_and_turn_settle_on_session_idle() {
                 codex_path: None,
                 claude_path: Some(bin),
                 agy_path: None,
+                pi_path: None,
             },
             tokio::runtime::Handle::current(),
         )
