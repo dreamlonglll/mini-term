@@ -527,9 +527,11 @@ impl RenderOnce for ChatMarkdownImage {
     }
 }
 
-/// 一块 ```mermaid 图（R3#40，复用文件预览的 [`crate::file_viewer::MermaidAsset`]：后台排版 +
-/// 栅格化、按配色缓存）。画好之前显示源码（orca `keepMermaidSourceWhilePending`），画不出来时
-/// 显示源码并在下面补一行原因；画好后点开在查看器里放大。
+/// 一块 ```mermaid 图（R3#40，复用文件预览的 mermaid 渲染：后台排版 + 栅格化、按配色缓存）。
+/// 画好之前显示源码（orca `keepMermaidSourceWhilePending`），画不出来时显示源码并在下面补一行
+/// 原因；画好后点开在查看器里放大。取图走 [`super::chat_image_cache::ViewImages::use_mermaid`]：
+/// 会话自己的资源类型 + 记账，关标签时连缓存带纹理一起放（别退回直接 `use_asset::<MermaidAsset>`，
+/// 那份从不放）。
 pub(super) fn render_mermaid(
     id_prefix: &str,
     code: &Arc<str>,
@@ -566,7 +568,8 @@ impl RenderOnce for ChatMermaid {
             self.tokens.canvas_solid,
             cx,
         );
-        match window.use_asset::<crate::file_viewer::MermaidAsset>(&key, cx) {
+        let images = self.view.read(cx).chat_images.clone();
+        match images.use_mermaid(&key, window, cx) {
             None => self.source,
             Some(Err(err)) => div()
                 .w_full()
@@ -633,6 +636,8 @@ impl AgentSessionView {
             ImageLightbox::new(data, natural, false, window, cx)
                 .with_actions(LightboxActions { name, source: None })
         });
+        // 查看器画的就是时间线那份纹理：关标签时它若还在画退场，等它释放了再摘
+        self.chat_images.note_mermaid_viewer(&lightbox);
         self.subscribe_media_lightbox(&lightbox, window, cx);
         self.media_items = Vec::new();
         self.media_lightbox = Some(lightbox);
@@ -1587,6 +1592,121 @@ mod tests {
                 key.resource
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 回复里一张 mermaid 图，刷到画出来为止，返回 key 与位图。
+    fn drawn_mermaid(
+        vcx: &mut VisualTestContext,
+        view: &Entity<AgentSessionView>,
+    ) -> (crate::file_viewer::MermaidKey, Arc<gpui::RenderImage>) {
+        use super::super::chat_image_cache::ChatMermaidAsset;
+        for _ in 0..20 {
+            settle(vcx, view);
+            let keys = view.read_with(&*vcx, |v, _| v.chat_images.used_mermaid_keys());
+            if let Some(key) = keys.first().cloned()
+                && let Some(Ok(image)) =
+                    vcx.update(|_, cx| cx.fetch_asset::<ChatMermaidAsset>(&key))
+            {
+                settle(vcx, view);
+                return (key, image);
+            }
+        }
+        panic!("mermaid 没画出来");
+    }
+
+    fn release_hosted(
+        vcx: &mut VisualTestContext,
+        host: &Entity<Host>,
+        view: Entity<AgentSessionView>,
+    ) {
+        let weak = view.downgrade();
+        drop(view);
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.child = None;
+                cx.notify();
+            })
+        });
+        pump(vcx);
+        // 实体的引用数在重画时归零，`on_release` 要到下一次 flush 才跑
+        vcx.update(|_, _| {});
+        pump(vcx);
+        assert!(weak.upgrade().is_none(), "视图确实释放了（没有别处强持有）");
+    }
+
+    /// 一条带 mermaid 图的回复。每个测试用自己的图：持有账本是进程级的，并行跑的测试画同一张
+    /// 就成了两个持有者，谁都放不掉。
+    fn mermaid_reply(tag: &str) -> String {
+        format!("画图：\n\n```mermaid\ngraph TD\n    A[开始 {tag}] --> B[结束]\n```\n\n完。")
+    }
+
+    /// 正文 mermaid 图（2026-12：30 张流程图的会话翻一遍内存 +140 MB、显存 +250 MB，关标签一点
+    /// 不退）：会话用自己的资源类型，关标签时连缓存带纹理一起放；文件预览那边恰好也要了同一个
+    /// key 的条目不受影响（两边曾共用 `MermaidAsset`，所以一直不敢放）。
+    #[gpui::test]
+    fn 关标签_mermaid图连纹理一起放_不碰文件预览那份(cx: &mut TestAppContext) {
+        use super::super::chat_image_cache::ChatMermaidAsset;
+        use crate::file_viewer::MermaidAsset;
+        let root = scratch_dir("mermaid-release");
+        let (host, view, vcx, mgr, id) = setup_hosted(cx, &root);
+        vcx.simulate_resize(gpui::size(px(900.0), px(760.0)));
+        start_turn(&mgr, &id, &mermaid_reply("release"));
+        finish_turn(&mgr, &id);
+        let (key, image) = drawn_mermaid(vcx, &view);
+        assert!(in_atlas(vcx, &image), "画过、进了图集");
+        assert!(
+            !vcx.update(|_, cx| cx.has_asset::<MermaidAsset>(&key)),
+            "会话不再往文件预览的缓存里挂"
+        );
+        // 文件预览恰好也要了同一个 key：两边各一份条目
+        let _ = vcx.update(|_, cx| cx.fetch_asset::<MermaidAsset>(&key));
+        pump(vcx);
+
+        release_hosted(vcx, &host, view);
+        assert!(
+            !vcx.update(|_, cx| cx.has_asset::<ChatMermaidAsset>(&key)),
+            "会话那份缓存条目放掉"
+        );
+        assert!(!in_atlas(vcx, &image), "纹理也摘了");
+        assert!(
+            vcx.update(|_, cx| cx.has_asset::<MermaidAsset>(&key)),
+            "文件预览那份不碰"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 点开 mermaid 图进查看器（查看器画的就是时间线那份纹理）后直接关标签：查看器跟着释放后
+    /// 照样放干净，不留条目、不留纹理。
+    #[gpui::test]
+    fn 开着mermaid查看器关标签_查看器走后照样放干净(cx: &mut TestAppContext) {
+        use super::super::chat_image_cache::ChatMermaidAsset;
+        let root = scratch_dir("mermaid-viewer");
+        let (host, view, vcx, mgr, id) = setup_hosted(cx, &root);
+        vcx.simulate_resize(gpui::size(px(900.0), px(760.0)));
+        start_turn(&mgr, &id, &mermaid_reply("viewer"));
+        finish_turn(&mgr, &id);
+        let (key, image) = drawn_mermaid(vcx, &view);
+        let natural = natural_size(&image, true);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_rendered_image(image.clone(), natural, "mermaid".into(), window, cx)
+            })
+        });
+        pump(vcx);
+        assert!(view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()));
+        assert!(in_atlas(vcx, &image));
+
+        release_hosted(vcx, &host, view);
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_secs(2));
+        pump(vcx);
+        vcx.update(|_, _| {});
+        assert!(
+            !vcx.update(|_, cx| cx.has_asset::<ChatMermaidAsset>(&key)),
+            "查看器走了：缓存条目放掉"
+        );
+        assert!(!in_atlas(vcx, &image), "纹理也摘了");
         let _ = std::fs::remove_dir_all(&root);
     }
 

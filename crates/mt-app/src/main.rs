@@ -66,6 +66,9 @@ mod fold_motion;
 // 正式版零代码零依赖。用法见该模块的注释。
 #[cfg(feature = "frame-profiler")]
 mod frame_profiler;
+// dev-only 采样堆剖析器(全局分配器包装)。默认不编译,同上;用法见该模块注释。
+#[cfg(feature = "heap-profiler")]
+mod heap_profiler;
 mod frost;
 mod fs_ops;
 mod git;
@@ -327,6 +330,8 @@ fn main() {
     startup_trace::init();
     // 紧随其后装 panic 兜底:再往后的任何一行倒下都得留下可定位的一行日志。
     install_panic_hook();
+    #[cfg(feature = "heap-profiler")]
+    heap_profiler::start();
     // 便携 ConPTY 预载(exe 旁 `portable-conpty\` 里的 Windows Terminal conpty.dll +
     // OpenConsole.exe;`MT_DISABLE_PORTABLE_CONPTY=1` 跳过,见 `mt_pty::conpty`)。
     //

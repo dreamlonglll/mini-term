@@ -21,8 +21,14 @@ path = "src/main.rs"
 # ⚠️ feature 一开,gpui-fast 连同依赖它的 crate 会整棵重编(几分钟),且与默认
 # 构建**不共用** target 缓存 —— 来回切换会反复重编,量化诊断时一次编完再用。
 frame-profiler = ["gpui/profiler"]
+# dev-only 度量工具:采样堆剖析器(`src/heap_profiler.rs`),按调用栈统计存活分配,
+# 回答「空闲时堆里这几十 MB 是谁分的」。**默认关**,正式版零代码零依赖。
+# 用法见该模块注释(`MT_HEAP_PROFILE=<目录>` 启动 + 往目录放触发文件)。
+heap-profiler = ["dep:backtrace"]
 
 [dependencies]
+# 仅 `heap-profiler` feature 用(抓栈 + 符号化);0.3 已在依赖树里,不新增下载。
+backtrace = { version = "0.3", optional = true }
 gpui.workspace = true
 gpui_platform.workspace = true
 # 组件库的逐语言 tree-sitter feature 是文件预览器(`file_viewer/`)语法高亮的内置来源:

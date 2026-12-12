@@ -5397,6 +5397,7 @@ name = "mt-app"
 version = "1.14.26-pre"
 dependencies = [
  "anyhow",
+ "backtrace",
  "chrono",
  "futures",
  "gpui-base",

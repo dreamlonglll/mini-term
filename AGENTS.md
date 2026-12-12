@@ -29,6 +29,12 @@ cargo test --workspace
 cargo build -p mt-app --features frame-profiler
 MT_FRAME_OVERLAY=1 MT_APP_DATA_DIR="$LOCALAPPDATA/mini-term-gpui-dev" ./target/debug/mini-term
 
+# 查「堆里这几十 MB 是谁分的」（dev-only 采样堆剖析器，默认不编译；用 release 构建量，
+# 往 MT_HEAP_PROFILE 目录放 dump.trigger 文件即导出 heap-<n>.txt，读法见
+# crates/mt-app/src/heap_profiler.rs 的模块注释）
+cargo build -p mt-app --release --features heap-profiler
+MT_HEAP_PROFILE="$TEMP/mt-heap" MT_APP_DATA_DIR="$LOCALAPPDATA/mini-term-gpui-dev" ./target/release/mini-term
+
 # 中转服务端协议边界测试 / sidecar 工作区
 cd relay-server && cargo test
 cargo build --manifest-path sidecars/Cargo.toml
@@ -269,7 +275,7 @@ GPUI 侧踩过的坑（视图层都有守门测试或注释，改之前先看）
 - 新依赖 `latex-rust ~2.1.1`（仅 mt-app，`default-features = false, features = ["std"]`）：LaTeX → SVG 再交 gpui `SvgRenderer`，内嵌 STIX Two Math 字体约 819 KB；钉 2.1.x 是因为 3.x 要 rustc 1.99。
 - **永续动画不许 `with_animation(..).repeat()`**（连同内部就是它的 gpui-component `ShimmerText` / `Spinner`）：它每帧 `request_animation_frame` = `cx.notify(AgentSessionView)`，一颗转圈就让整个会话视图按屏幕刷新率重建、AI 跑多久满帧多久。转圈 / 呼吸 / 扫光用 `agent_session/pulse.rs`（相位取 `mt_ui::motion` 低频泵），守门单测 `永续动画不走逐帧重绘` 扫全 `src/`。泵分两档：转圈走 `pulse_phase`（前台 10fps）；呼吸 / 扫光这类连续动画走 `pulse_phase_smooth`（顺滑档，跟随设置页「前台帧率」、默认 30、封顶 60，`redraw::set_frame_rates` 下发）——10fps 下它们一顿一顿看得出来。顺滑档的快拍只 notify 登记了顺滑动画的 view，前台没有顺滑动画即退回 10fps；后台 2fps、最小化停泵不变。
 - **行投影里的 Markdown 清洗走 `agent_session/md_memo.rs`**：投影流式时每 33ms 整段重跑，`sanitize_session_markdown` 是一次完整 GFM 解析，直接调会让旧回合每次重新解析（100 条回复 ≈ 18~28ms / 次）。定稿文本用 `session_markdown(text, true)` / `PathLinks::linkify`，流式中的那条传 `false`。
-- **会话里的图片别用 `img(path)` / `ImgResourceLoader`**（也别给 gpui-component `AttachmentMedia::src` 传路径，它内部就是 `img(path)`）：gpui 按原图尺寸整张解码，资源缓存与图集纹理都不会自己放（E2E 截图曾把装机版内存撑到 1~4 GB；160 张 1600×1000 截图的会话实测修复前 2.1 GB / 显存 1.07 GB 且关标签不放，修复后 0.39 GB / 0.22 GB、关标签回到启动水平）。缩略图、输入框附件栏与正文图片走 `agent_session/chat_image_cache.rs` 的 `ChatImageAsset`（按显示框降采样，缩略图先居中裁成框的比例；最后一个用过它的会话视图释放时才放），查看器原图走 `ChatFullImage`（翻走 / 查看器实体释放就放，进程级记账）。**别加按时间 / 按预算的淘汰**：视图保留与滚动层（`list` 留着视口上下各两屏的行）会让「这几帧没画到」的图仍在场景里，这时摘纹理 DirectX 后端会崩。
+- **会话里的图片别用 `img(path)` / `ImgResourceLoader`**（也别给 gpui-component `AttachmentMedia::src` 传路径，它内部就是 `img(path)`）：gpui 按原图尺寸整张解码，资源缓存与图集纹理都不会自己放（E2E 截图曾把装机版内存撑到 1~4 GB；160 张 1600×1000 截图的会话实测修复前 2.1 GB / 显存 1.07 GB 且关标签不放，修复后 0.39 GB / 0.22 GB、关标签回到启动水平）。缩略图、输入框附件栏与正文图片走 `agent_session/chat_image_cache.rs` 的 `ChatImageAsset`（按显示框降采样，缩略图先居中裁成框的比例；最后一个用过它的会话视图释放时才放），查看器原图走 `ChatFullImage`（翻走 / 查看器实体释放就放，进程级记账）。正文 ```mermaid 图同理，走 `ChatMermaidAsset` + `ViewImages::use_mermaid`，别直接 `use_asset::<MermaidAsset>`：那份与文件预览共用缓存条目、从不放（30 张流程图的会话翻一遍内存 +140 MB、显存 +250 MB，关标签一点不退）。**别加按时间 / 按预算的淘汰**：视图保留与滚动层（`list` 留着视口上下各两屏的行）会让「这几帧没画到」的图仍在场景里，这时摘纹理 DirectX 后端会崩。
 
 ### 会话记录扫描范围（设置 →「会话记录」）
 

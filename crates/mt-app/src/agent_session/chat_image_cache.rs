@@ -16,6 +16,11 @@
 //!   [`ViewImages`] 记下自己用过哪些图。
 //! - [`ChatFullImage`]：查看器（灯箱）里看的原图。只在查看器打开时解，翻走或查看器实体释放时
 //!   就放（[`FullHolds`] + 进程级的 [`FULL`]，记账在 `chat_images.rs` 的查看器那几步里）。
+//! - [`ChatMermaidAsset`]：正文里的 ```mermaid 图。渲染原样借文件预览的
+//!   [`crate::file_viewer::MermaidAsset`]，**只换资源类型**：缓存条目只归会话管，放的时候不会
+//!   连带摘掉文件预览正在画的同一张（两边 key 可能撞上）。记账与时间线图片同一套
+//!   （[`ViewImages::use_mermaid`]，最后一个视图释放时放）。此前它直接挂在 `MermaidAsset` 上、
+//!   从不放：30 张流程图的会话翻一遍内存 +140 MB、显存 +250 MB，关标签一点不退。
 //!
 //! # 什么时候能放（⚠️ 别加按时间 / 按预算的淘汰）
 //!
@@ -39,9 +44,11 @@
 //! 摘纹理用「墓碑位图」（[`tombstone`]：同 id、同帧数的 1×1 位图）：`drop_image` 只看这两样，
 //! 不必为了将来摘纹理一直攥着原图的 `Arc`。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::Hash;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::{
@@ -49,6 +56,7 @@ use gpui::{
     Size, WeakEntity, Window,
 };
 
+use crate::file_viewer::{MermaidAsset, MermaidKey};
 use crate::image_lightbox::ImageLightbox;
 
 /// 缩得不多（线性比例 ≥ 这个值，像素省不到约三成）就不缩：白白多一次重采样还糊一点，
@@ -136,6 +144,22 @@ impl gpui::Asset for ChatFullImage {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         <ImageAssetLoader as gpui::Asset>::load(source, cx)
+    }
+}
+
+/// 正文里的 mermaid 图。渲染原样转交 [`MermaidAsset`]，**只换资源类型**（理由同
+/// [`ChatFullImage`]）：会话放自己的图时不会把文件预览正画着的同一张摘掉。
+pub(super) enum ChatMermaidAsset {}
+
+impl gpui::Asset for ChatMermaidAsset {
+    type Source = MermaidKey;
+    type Output = <MermaidAsset as gpui::Asset>::Output;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        <MermaidAsset as gpui::Asset>::load(source, cx)
     }
 }
 
@@ -329,12 +353,22 @@ struct Shared {
     textures: Vec<(ImageId, usize)>,
 }
 
-/// 进程级持有账本。见模块注释「什么时候能放」。
-static SHARED: LazyLock<Mutex<HashMap<ChatImageKey, Shared>>> = LazyLock::new(Default::default);
+/// 进程级持有账本（一种资源一本）。见模块注释「什么时候能放」。
+type Ledger<K> = LazyLock<Mutex<HashMap<K, Shared>>>;
+
+/// 时间线图片（[`ChatImageAsset`]）的账本。
+static SHARED: Ledger<ChatImageKey> = LazyLock::new(Default::default);
+/// 正文 mermaid 图（[`ChatMermaidAsset`]）的账本。
+static SHARED_MERMAID: Ledger<MermaidKey> = LazyLock::new(Default::default);
 
 /// 某个视图头一次用到这张图（`first`），和 / 或这张图解出了一份新纹理（`texture`）。
-fn shared_note(key: &ChatImageKey, first: bool, texture: Option<(ImageId, usize)>) {
-    let Ok(mut table) = SHARED.lock() else {
+fn ledger_note<K: Clone + Eq + Hash>(
+    ledger: &Mutex<HashMap<K, Shared>>,
+    key: &K,
+    first: bool,
+    texture: Option<(ImageId, usize)>,
+) {
+    let Ok(mut table) = ledger.lock() else {
         return;
     };
     let entry = table.entry(key.clone()).or_default();
@@ -350,14 +384,70 @@ fn shared_note(key: &ChatImageKey, first: bool, texture: Option<(ImageId, usize)
 
 /// 一个视图不再持有这张图。是最后一个持有者时账目删掉、交回它解出来过的纹理（调用方据此放）；
 /// 还有别的持有者、或账本里根本没有（宁可漏放，不能放掉别人的图）时返回 `None`。
-fn shared_release(key: &ChatImageKey) -> Option<Vec<(ImageId, usize)>> {
-    let mut table = SHARED.lock().ok()?;
+fn ledger_release<K: Eq + Hash>(
+    ledger: &Mutex<HashMap<K, Shared>>,
+    key: &K,
+) -> Option<Vec<(ImageId, usize)>> {
+    let mut table = ledger.lock().ok()?;
     let entry = table.get_mut(key)?;
     if entry.holders > 1 {
         entry.holders -= 1;
         return None;
     }
     table.remove(key).map(|entry| entry.textures)
+}
+
+/// 账本里还有没有这张（有 = 又有视图用上了）。
+fn ledger_holds<K: Eq + Hash>(ledger: &Mutex<HashMap<K, Shared>>, key: &K) -> bool {
+    ledger.lock().is_ok_and(|table| table.contains_key(key))
+}
+
+fn shared_note(key: &ChatImageKey, first: bool, texture: Option<(ImageId, usize)>) {
+    ledger_note(&SHARED, key, first, texture);
+}
+
+fn shared_release(key: &ChatImageKey) -> Option<Vec<(ImageId, usize)>> {
+    ledger_release(&SHARED, key)
+}
+
+/// 视图在 render 里取一张记账的图：`seen` 是这个视图上次看到的纹理 id。返回 `(first, changed)`：
+/// 视图头一次用它、解出的纹理变了（要去进程账本补记）。
+fn note_seen<K: Clone + Eq + Hash>(
+    used: &mut HashMap<K, Option<ImageId>>,
+    key: &K,
+    texture: Option<ImageId>,
+) -> (bool, bool) {
+    match used.get_mut(key) {
+        None => {
+            used.insert(key.clone(), texture);
+            (true, texture.is_some())
+        }
+        Some(seen) => {
+            let changed = texture.is_some_and(|t| *seen != Some(t));
+            if changed {
+                *seen = texture;
+            }
+            (false, changed)
+        }
+    }
+}
+
+/// 摘掉这些 mermaid 图的纹理、丢掉缓存条目。延后执行的那次（查看器退场后）先看一眼账本：
+/// 这期间又有视图用上了同一张的，不动。
+fn drop_mermaid(
+    drops: Vec<(MermaidKey, Vec<(ImageId, usize)>)>,
+    cx: &mut App,
+    mut window: Option<&mut Window>,
+) {
+    for (key, textures) in drops {
+        if ledger_holds(&SHARED_MERMAID, &key) {
+            continue;
+        }
+        for (id, frames) in textures {
+            cx.drop_image(tombstone(id, frames), window.as_deref_mut());
+        }
+        cx.remove_asset::<ChatMermaidAsset>(&key);
+    }
 }
 
 /// 一个视图对一张图上次看到的结果。
@@ -369,12 +459,18 @@ struct Seen {
     failed: bool,
 }
 
-/// 一个会话视图用过的时间线图片。
+/// 一个会话视图用过的时间线图片与正文 mermaid 图。
 ///
-/// 只在元素 render 里登记（[`Self::use_image`]）、视图释放时一次放光（[`Self::release_all`]）。
+/// 只在元素 render 里登记（[`Self::use_image`] / [`Self::use_mermaid`]）、视图释放时一次放光
+/// （[`Self::release_all`]）。
 #[derive(Default)]
 pub(super) struct ViewImages {
     used: RefCell<HashMap<ChatImageKey, Seen>>,
+    /// 画过的 mermaid 图 → 上次看到的纹理 id。
+    mermaid: RefCell<HashMap<MermaidKey, Option<ImageId>>>,
+    /// 点开过 mermaid 图的查看器：它们画的就是时间线那份纹理，视图释放时还在画（退场托管层）
+    /// 的话，等它们都释放了再摘。
+    mermaid_viewers: RefCell<Vec<WeakEntity<ImageLightbox>>>,
 }
 
 impl ViewImages {
@@ -434,6 +530,32 @@ impl ViewImages {
         any
     }
 
+    /// 元素 render 里取一张 mermaid 图（还在画返回 `None`，画完会重画本视图）并记账。
+    pub fn use_mermaid(
+        &self,
+        key: &MermaidKey,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<<ChatMermaidAsset as gpui::Asset>::Output> {
+        let out = window.use_asset::<ChatMermaidAsset>(key, cx);
+        let texture = match &out {
+            Some(Ok(image)) => Some((image.id, image.frame_count())),
+            _ => None,
+        };
+        let (first, changed) = note_seen(&mut self.mermaid.borrow_mut(), key, texture.map(|t| t.0));
+        if first || changed {
+            ledger_note(&SHARED_MERMAID, key, first, texture.filter(|_| changed));
+        }
+        out
+    }
+
+    /// 查看器 `lightbox` 画的是本视图的一张 mermaid 图（同一份纹理）。
+    pub fn note_mermaid_viewer(&self, lightbox: &Entity<ImageLightbox>) {
+        let mut viewers = self.mermaid_viewers.borrow_mut();
+        viewers.retain(|v| v.upgrade().is_some());
+        viewers.push(lightbox.downgrade());
+    }
+
     /// 视图释放：撤掉它对每张图的持有，最后一个持有者走了就把纹理与缓存条目一起放掉。
     /// `window` 的口径同 `file_viewer::mermaid::release_mermaid_assets`：渲染途中递当前窗口，
     /// `on_release` 传 `None`。
@@ -448,11 +570,50 @@ impl ViewImages {
             }
             cx.remove_asset::<ChatImageAsset>(&key);
         }
+
+        let mermaid = std::mem::take(&mut *self.mermaid.borrow_mut());
+        let drops: Vec<_> = mermaid
+            .into_keys()
+            .filter_map(|key| ledger_release(&SHARED_MERMAID, &key).map(|t| (key, t)))
+            .collect();
+        let viewers: Vec<_> = std::mem::take(&mut *self.mermaid_viewers.borrow_mut())
+            .into_iter()
+            .filter_map(|v| v.upgrade())
+            .collect();
+        if drops.is_empty() {
+            return;
+        }
+        if viewers.is_empty() {
+            drop_mermaid(drops, cx, window);
+            return;
+        }
+        // 点开过 mermaid 的查看器还活着（关掉后还在离场托管层上画退场）：它画的就是这份纹理，
+        // 这时摘了下一帧会原样重新上传、之后再没人管。等这些查看器都释放了再摘。
+        let pending = Rc::new(RefCell::new(Some(drops)));
+        let left = Rc::new(Cell::new(viewers.len()));
+        for lightbox in viewers {
+            let pending = pending.clone();
+            let left = left.clone();
+            cx.observe_release(&lightbox, move |_, cx| {
+                left.set(left.get() - 1);
+                if left.get() == 0
+                    && let Some(drops) = pending.borrow_mut().take()
+                {
+                    drop_mermaid(drops, cx, None);
+                }
+            })
+            .detach();
+        }
     }
 
     #[cfg(test)]
     pub fn used_keys(&self) -> Vec<ChatImageKey> {
         self.used.borrow().keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub fn used_mermaid_keys(&self) -> Vec<MermaidKey> {
+        self.mermaid.borrow().keys().cloned().collect()
     }
 }
 
@@ -803,6 +964,30 @@ mod tests {
             let _ = cx.fetch_asset::<ChatFullImage>(&res);
             full_release(&res, cx, None);
             assert!(cx.has_asset::<ChatFullImage>(&res));
+        });
+    }
+
+    /// mermaid 图延后到查看器退场后才放：这期间又有视图用上了同一张的不能动（摘了就是摘别人
+    /// 正在画的纹理）；账本里没人了才放。
+    #[gpui::test]
+    fn mermaid_延后的那次放_期间又被用上就不动(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| {
+            let code: Arc<str> =
+                Arc::from(format!("graph TD\n  A{} --> B", std::process::id()).as_str());
+            let key = MermaidKey::with_background(&code, gpui::black(), cx);
+            // 发起一次渲染：还没画完也会留下缓存条目
+            let _ = cx.fetch_asset::<ChatMermaidAsset>(&key);
+            assert!(cx.has_asset::<ChatMermaidAsset>(&key));
+            ledger_note(&SHARED_MERMAID, &key, true, None);
+            drop_mermaid(vec![(key.clone(), vec![])], cx, None);
+            assert!(
+                cx.has_asset::<ChatMermaidAsset>(&key),
+                "账本里还有人用：不动"
+            );
+            assert_eq!(ledger_release(&SHARED_MERMAID, &key), Some(vec![]));
+            drop_mermaid(vec![(key.clone(), vec![])], cx, None);
+            assert!(!cx.has_asset::<ChatMermaidAsset>(&key), "没人用了：放");
         });
     }
 
