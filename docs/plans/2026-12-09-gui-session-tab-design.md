@@ -327,6 +327,7 @@ pub enum PendingInteraction {
    - 保持用户 `HOME` / `USERPROFILE` / `APPDATA` / `LOCALAPPDATA` / `PATH` 完整透传（复用 BYOS OAuth 登录态）。
 2. **Windows 可执行文件解析器**：
    - 解析顺序：用户设置里显式配置的路径 → 遍历 `PATH` **优先匹配 `.exe`**（跳过 `.ps1`，解决本机 `codex.ps1` 压住 `codex.exe` 的实测坑）→ 回退 `.cmd`/`.bat`（经 `cmd.exe /d /s /c` 拉起，且参数严格转义）。
+   - **2026-12-12 修订**：改为按 `PATH` 顺序取第一个可运行的（目录内 `.exe` → `.bat` → `.cmd`，`.ps1` 仍跳过），与终端一致。跨目录先抢 `.exe` 会让 Codex 桌面版附带的旧 `codex.exe`（用户 PATH）压住 npm 全局装的 `codex.cmd`（系统 PATH，在前）：用户升级 npm 版后终端是 0.177.3，GUI 会话却一直跑 0.145.0。见 `mt-service/src/agent_session/transport.rs::search_windows_path`。
 3. **进程树防孤儿机制**：
    - **Windows**：为每个托管子进程创建匿名 Job Object（`CreateJobObjectW` + `SetInformationJobObject(JobObjectExtendedLimitInformation, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)`），句柄保存在驱动结构体中，进程退出或 mini-term 崩溃时内核自动清理整棵进程树；
    - **Unix**：子进程 `process_group(0)`，收场时 `stdin` 关闭后等待 1.5s 优雅退出，超时发 `SIGTERM` → 再超时 `SIGKILL` 整组。

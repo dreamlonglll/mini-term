@@ -2183,6 +2183,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const log = (o) => fs.appendFileSync(path.join(here, 'calls.log'), JSON.stringify(o) + '\n');
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const threadSandbox = { type: 'workspaceWrite', networkAccess: true, writableRoots: [] };
+const bgTerminals = new Map();
 let n = 0;
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -2211,8 +2212,12 @@ rl.on('line', (line) => {
       const turn = `${tid}-turn-${n}`;
       ok({ turn: { id: turn, status: 'inProgress' } });
       send({ method: 'turn/started', params: { threadId: tid, turn: { id: turn } } });
-      // 文本里带 hold 的回合挂着不结束，等 turn/interrupt
-      if (JSON.stringify(msg.params.input).includes('hold')) break;
+      // 文本里带 hold 的回合挂着不结束，等 turn/interrupt；它起的命令是后台终端，打断后仍在跑
+      // （codex 0.177 实测），只有 backgroundTerminals/terminate 才停
+      if (JSON.stringify(msg.params.input).includes('hold')) {
+        bgTerminals.set(tid, [`proc-${n}`]);
+        break;
+      }
       send({ method: 'item/agentMessage/delta', params: { threadId: tid, itemId: `msg-${n}`, delta: `answer ${n}` } });
       send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
       break;
@@ -2223,6 +2228,35 @@ rl.on('line', (line) => {
       ok({});
       const p = msg.params;
       send({ method: 'turn/completed', params: { threadId: p.threadId, turn: { id: p.turnId, status: 'interrupted' } } });
+      break;
+    }
+    case 'turn/steer': log({ method: 'turn/steer', params: msg.params }); ok({}); break;
+    case 'thread/backgroundTerminals/list': {
+      log({ method: 'thread/backgroundTerminals/list', params: msg.params });
+      const ids = bgTerminals.get(msg.params.threadId) ?? [];
+      ok({ data: ids.map((processId) => ({ itemId: `exec-${processId}`, processId, command: 'sleep 25' })), nextCursor: null });
+      break;
+    }
+    case 'thread/backgroundTerminals/terminate': {
+      log({ method: 'thread/backgroundTerminals/terminate', params: msg.params });
+      const { threadId, processId } = msg.params;
+      const ids = bgTerminals.get(threadId) ?? [];
+      bgTerminals.set(threadId, ids.filter((p) => p !== processId));
+      ok({ terminated: ids.includes(processId) });
+      break;
+    }
+    // codex 0.175 实测：回包是空对象，压缩作为一个回合推过来
+    case 'thread/compact/start': {
+      log({ method: 'thread/compact/start', params: msg.params });
+      ok({});
+      n += 1;
+      const tid = msg.params.threadId;
+      const turn = `${tid}-compact-${n}`;
+      const item = { type: 'contextCompaction', id: `cmp-${n}` };
+      send({ method: 'turn/started', params: { threadId: tid, turn: { id: turn, status: 'inProgress' } } });
+      send({ method: 'item/started', params: { threadId: tid, turnId: turn, item } });
+      send({ method: 'item/completed', params: { threadId: tid, turnId: turn, item } });
+      send({ method: 'turn/completed', params: { threadId: tid, turn: { id: turn, status: 'completed' } } });
       break;
     }
     default: if (msg.id !== undefined && msg.method) ok({});
@@ -2796,8 +2830,263 @@ fn closing_a_running_codex_tab_interrupts_the_turn_first() {
         .expect("关闭页签后应退订线程");
         let idx = |m: &str| calls.iter().position(|c| c["method"] == m);
         let interrupt = idx("turn/interrupt").expect("关闭运行中的页签必须先中断回合");
-        assert!(interrupt < idx("thread/unsubscribe").unwrap());
+        let unsubscribe = idx("thread/unsubscribe").unwrap();
+        assert!(interrupt < unsubscribe);
         assert_eq!(calls[interrupt]["params"]["turnId"], turn_id);
+        // 打断回合不结束它起的后台终端（codex 0.177 实测）：退订前逐个停掉
+        let terminate = idx("thread/backgroundTerminals/terminate")
+            .expect("关页签必须停掉线程还在跑的后台终端，否则命令照样跑完写盘");
+        assert!(idx("thread/backgroundTerminals/list").unwrap() < terminate);
+        assert!(
+            interrupt < terminate && terminate < unsubscribe,
+            "{calls:?}"
+        );
+        assert_eq!(calls[terminate]["params"]["processId"], "proc-1");
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// agy `/compact` 验收用的 ACP mock，事件序列照 agy 1.5.29 实测：`/compact` 不发
+/// `compaction_update`、不回话，只有一条压缩前的 stale `usage_update` 然后 `end_turn`；
+/// `/compact 说明` 压缩完把说明当一句话回复，回复后的 `usage_update` 是压缩后的读数。
+const MOCK_AGY_COMPACT_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const update = (sessionId, u) =>
+  send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
+const usage = (sessionId, used) => update(sessionId, { sessionUpdate: 'usage_update', used, size: 1048576 });
+const say = (sessionId, text) =>
+  update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const ok = (result) => send({ jsonrpc: '2.0', id: msg.id, result });
+  if (msg.method === 'initialize') {
+    ok({ protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: 'Mock agy', version: '1.5.29' } });
+  } else if (msg.method === 'session/new') {
+    ok({ sessionId: 'agy-compact-1' });
+  } else if (msg.method === 'session/prompt') {
+    const { sessionId } = msg.params;
+    const text = msg.params.prompt.map((b) => b.text ?? '').join('');
+    const end = (totalTokens) => ok({ stopReason: 'end_turn', usage: { inputTokens: totalTokens, outputTokens: 10, totalTokens } });
+    if (text === '/compact') {
+      usage(sessionId, 12919);
+      end(12919);
+    } else if (text.startsWith('/compact ')) {
+      usage(sessionId, 13069);
+      say(sessionId, 'Compacted; kept the river facts.');
+      usage(sessionId, 11530);
+      end(24599);
+    } else {
+      say(sessionId, 'Rivers flow to the sea.');
+      usage(sessionId, 11336);
+      end(11336);
+    }
+  } else if (msg.id !== undefined && msg.method) {
+    ok({});
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// agy 的 `/compact`：活动行显示压缩、正常收尾补一条分隔行（不然时间线里什么都不留），
+/// 压缩前的读数作废；带说明时分隔行落在回复前面，回复后的压缩后读数保留。
+#[test]
+fn agy_compact_turn_leaves_a_divider_and_drops_stale_usage() {
+    use mt_app_core::agent_session::{NoticeKind, TurnStatus};
+
+    let dir = make_temp_dir("agy-compact");
+    let bin = write_node_mock_bin(&dir, "mock-agy-compact", MOCK_AGY_COMPACT_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: None,
+                agy_path: Some(bin),
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::AgyAcp,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let is_divider = |it: &TimelineItem| {
+            matches!(
+                it,
+                TimelineItem::SystemNotice {
+                    notice_kind: NoticeKind::ContextCompacted,
+                    ..
+                }
+            )
+        };
+
+        send_and_wait_idle(&mgr, &s.id, "tell me about rivers", 1).await;
+        assert_eq!(
+            mgr.snapshot(&s.id).unwrap().usage.context_used_tokens,
+            Some(11336)
+        );
+
+        send_and_wait_idle(&mgr, &s.id, "/compact", 2).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert!(!snap.compacting);
+        let turn = snap.turns.last().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert_eq!(turn.items.iter().filter(|it| is_divider(it)).count(), 1);
+        assert!(
+            !turn
+                .items
+                .iter()
+                .any(|it| matches!(it, TimelineItem::AssistantText { .. }))
+        );
+        assert_eq!(
+            snap.usage.context_used_tokens, None,
+            "压缩前的读数（含回合结果里压缩调用的总量）作废，等下一次真实读数"
+        );
+
+        send_and_wait_idle(&mgr, &s.id, "/compact keep the river facts", 3).await;
+        let snap = mgr.snapshot(&s.id).unwrap();
+        let turn = snap.turns.last().unwrap();
+        let divider = turn.items.iter().position(is_divider).expect("分隔行");
+        let reply = turn
+            .items
+            .iter()
+            .position(|it| matches!(it, TimelineItem::AssistantText { .. }))
+            .expect("说明的回复");
+        assert!(divider < reply, "分隔行落在回复前面: {:?}", turn.items);
+        assert_eq!(turn.items.iter().filter(|it| is_divider(it)).count(), 1);
+        assert_eq!(snap.usage.context_used_tokens, Some(11530));
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Codex 的 `/compact` 走 `thread/compact/start`：app-server 的 `turn/start` 不解释斜杠命令，
+/// 走那里只会被模型当普通文本回一句话（codex 0.175 实测）。压缩回合复用乐观回合、留一条分隔行；
+/// 运行中按插话发的 `/compact` 不走 `turn/steer`，排队等这一回合收尾。
+#[test]
+fn codex_compact_uses_thread_compact_start_and_never_steers() {
+    use mt_app_core::agent_session::{NoticeKind, TurnStatus};
+    use mt_service::agent_session::SubmissionRoute;
+
+    let dir = make_temp_dir("codex-compact");
+    let bin = write_node_mock_bin(&dir, "mock-codex-compact", MOCK_CODEX_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        // 协议不收压缩说明：照样压缩，说明只留在气泡里
+        send_and_wait_idle(&mgr, &s.id, "/compact keep the API notes", 2).await;
+
+        let calls = read_jsonl(&dir.join("calls.log"));
+        let methods: Vec<_> = calls
+            .iter()
+            .map(|c| c["method"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(methods, ["turn/start", "thread/compact/start"]);
+        assert_eq!(
+            calls[1]["params"],
+            serde_json::json!({ "threadId": "thr-orig" })
+        );
+
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert!(!snap.compacting);
+        let turn = snap.turns.last().unwrap();
+        assert_eq!(
+            turn.id, "thr-orig-compact-2",
+            "乐观回合由 turn/started 认领"
+        );
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert!(matches!(
+            turn.items.first(),
+            Some(TimelineItem::UserMessage { text, .. }) if text == "/compact keep the API notes"
+        ));
+        let dividers = turn
+            .items
+            .iter()
+            .filter(|it| {
+                matches!(
+                    it,
+                    TimelineItem::SystemNotice {
+                        notice_kind: NoticeKind::ContextCompacted,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(dividers, 1);
+
+        // 运行中按插话发 /compact：进队，不走 turn/steer
+        mgr.send_submission_async(
+            &s.id,
+            ComposerSubmission {
+                text: "hold on, long task".into(),
+                attachments: vec![],
+                steer: false,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.snapshot(&s.id).unwrap().status, AgentRunStatus::Working);
+        let route = mgr.send_submission(
+            &s.id,
+            ComposerSubmission {
+                text: "/compact".into(),
+                attachments: vec![],
+                steer: true,
+                reply_to: None,
+            },
+        );
+        assert_eq!(route, SubmissionRoute::Queued);
+        let snap = mgr.snapshot(&s.id).unwrap();
+        assert_eq!(snap.queued_prompts.len(), 1);
+        assert!(!snap.queued_prompts[0].submission.steer);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let calls = read_jsonl(&dir.join("calls.log"));
+        assert!(
+            !calls.iter().any(|c| c["method"] == "turn/steer"),
+            "{calls:?}"
+        );
+        mgr.close_tab(&s.id);
     });
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3277,6 +3566,313 @@ fn claude_stop_marks_the_running_tool_interrupted() {
             )),
             "停止不出错误卡"
         );
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 压缩与回合收尾的 mock：`session_state_changed` 只在 `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`
+/// 时报（同真 CLI），按消息正文走不同剧本。帧形状照 claude 2.1.340 实录。
+const MOCK_CLAUDE_COMPACT_JS: &str = r#"
+import readline from 'node:readline';
+
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const emitsState = process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS === '1';
+const state = (s) => { if (emitsState) send({ type: 'system', subtype: 'session_state_changed', state: s, session_id: 'claude-compact-sess' }); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const reply = (text) => send({ type: 'assistant', message: { model: 'claude-opus-5-5', content: [{ type: 'text', text }] } });
+const result = (extra = {}) => send({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.001, ...extra });
+const compacting = (extra = {}) => send({ type: 'system', subtype: 'status', status: 'compacting', ...extra });
+const compactEnd = (compact_result, extra = {}) => send({ type: 'system', subtype: 'status', status: null, compact_result, ...extra });
+const marker = (message) => send({ type: 'system', subtype: 'informational', message });
+let holding = null;
+let lateIdleSent = false;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') {
+    const sub = msg.request?.subtype;
+    const response = sub === 'initialize'
+      ? { models: [], commands: [], current_permission_mode: 'default' }
+      : {};
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+    if (sub === 'interrupt' && holding === 'stop-idle') {
+      // 停止后 CLI 直接回到空闲、不给 result
+      holding = null;
+      send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } });
+      state('idle');
+    } else if (sub === 'interrupt' && holding === 'hold') {
+      holding = null;
+      result({ subtype: 'error_during_execution', is_error: true });
+      state('idle');
+    }
+    return;
+  }
+  if (msg.type !== 'user') return;
+  const content = msg.message?.content;
+  const text = typeof content === 'string' ? content : (content || []).map((b) => b.text || '').join('');
+  if (text === 'late-idle-2') {
+    while (!lateIdleSent) await sleep(20);
+  }
+  send({ type: 'system', subtype: 'init', session_id: 'claude-compact-sess', model: 'claude-opus-5-5', permissionMode: 'default' });
+  state('running');
+  if (text === 'no-result') {
+    // 自动压缩收尾后 CLI 回到空闲，却没有 result
+    compacting();
+    compactEnd('success');
+    send({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 471000, post_tokens: 17000 } });
+    reply('reply after compaction');
+    state('idle');
+  } else if (text === 'stop-idle') {
+    send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_wait', name: 'Bash', input: { command: 'sleep 60' } }] } });
+    holding = 'stop-idle';
+  } else if (text === 'sub-compact') {
+    compacting({ parent_tool_use_id: 'toolu_task' });
+    marker('marker-sub');
+    holding = 'hold';
+  } else if (text === 'root-compact') {
+    compacting({ parent_tool_use_id: null });
+    marker('marker-root');
+    holding = 'hold';
+  } else if (text === 'auto-declined') {
+    compacting();
+    compactEnd('failed', { compact_error: 'too_few_groups' });
+    reply('carried on');
+    result();
+    state('idle');
+  } else if (text === 'auto-failed') {
+    compacting();
+    compactEnd('failed', { compact_error: 'Connection error.' });
+    result({ subtype: 'error_during_execution', is_error: true, result: 'API Error: Connection error.' });
+    state('idle');
+  } else if (text.startsWith('/compact')) {
+    compacting();
+    compactEnd('failed', { compact_error: 'Not enough messages to compact.' });
+    send({ type: 'user', message: { role: 'user', content: '<local-command-stdout>Error: Not enough messages to compact.</local-command-stdout>' } });
+    result({ num_turns: 0 });
+    state('idle');
+  } else if (text === 'late-idle-1') {
+    // 上一回合的 idle 晚到：下一条已经发出之后才来
+    reply('first');
+    result();
+    setTimeout(() => { state('idle'); lateIdleSent = true; }, 800);
+  } else if (text === 'late-idle-2') {
+    await sleep(300);
+    reply('second');
+    result();
+    state('idle');
+  }
+});
+rl.on('close', () => process.exit(0));
+"#;
+
+/// Claude 压缩卡住的兜底（对照 orca）：
+/// - 回合没有 `result` 就回到空闲 → 以 `session_state_changed: idle` 收尾，不一直转圈；
+/// - 停止后 CLI 只报 idle → 回合记「中断」，不停在「停止中」；
+/// - 子代理的压缩帧不点亮主线「Compacting context…」，主线的照常点亮；
+/// - 压缩失败：CLI 自己放弃（`too_few_groups`）后照常跑完的不报；回合随后失败的报；`/compact`
+///   失败直接报；
+/// - 上一回合迟到的 idle 不会把刚发出的下一回合关掉。
+#[test]
+fn claude_compaction_and_turn_settle_on_session_idle() {
+    use mt_app_core::agent_session::{AgentThreadState, NoticeKind, TurnStatus};
+
+    let dir = make_temp_dir("claude-compact");
+    let bin = write_node_mock_bin(&dir, "mock-claude-compact", MOCK_CLAUDE_COMPACT_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: None,
+                claude_path: Some(bin),
+                agy_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let send = |text: &str| {
+            let mgr = mgr.clone();
+            let id = s.id.clone();
+            let text = text.to_string();
+            async move {
+                mgr.send_submission_async(
+                    &id,
+                    ComposerSubmission {
+                        text,
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let wait_done = |turns: usize, what: &'static str| {
+            let mgr = mgr.clone();
+            let id = s.id.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let snap = mgr.snapshot(&id).unwrap();
+                        if snap.status == AgentRunStatus::Idle
+                            && snap.turns.len() == turns
+                            && snap.turns.last().is_some_and(|t| t.completed_at_ms.is_some())
+                        {
+                            return snap;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{what}：回合应收尾"))
+            }
+        };
+        let wait_marker = |marker: &'static str| {
+            let mgr = mgr.clone();
+            let id = s.id.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let snap = mgr.snapshot(&id).unwrap();
+                        if snap.turns.last().is_some_and(|t| {
+                            t.items.iter().any(|it| matches!(it, TimelineItem::SystemNotice { text, .. } if text == marker))
+                        }) {
+                            return snap;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("应等到 {marker}"))
+            }
+        };
+        let compact_failures = |snap: &AgentThreadState| -> Vec<String> {
+            snap.turns
+                .last()
+                .unwrap()
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    TimelineItem::SystemNotice {
+                        notice_kind: NoticeKind::CompactFailed,
+                        text,
+                        ..
+                    } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. 没有 result，以 idle 收尾
+        send("no-result").await;
+        let snap = wait_done(1, "没有 result").await;
+        let turn = snap.turns.last().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert!(!snap.compacting, "压缩态随 idle 清掉");
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::SystemNotice { notice_kind: NoticeKind::ContextCompacted, .. }
+        )));
+        assert!(turn.items.iter().any(|it| matches!(
+            it,
+            TimelineItem::AssistantText { markdown, .. } if markdown == "reply after compaction"
+        )));
+
+        // 2. 停止后只有 idle：记中断
+        send("stop-idle").await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if snap.turns.len() == 2
+                    && snap.turns[1].items.iter().any(|it| matches!(it, TimelineItem::ToolCall { id, .. } if id == "toolu_wait"))
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("工具应先出现");
+        mgr.interrupt_async(&s.id).await.unwrap();
+        let snap = wait_done(2, "停止后只有 idle").await;
+        assert_eq!(snap.turns[1].status, TurnStatus::Interrupted);
+
+        // 3. 子代理压缩不点亮主线；主线压缩点亮
+        send("sub-compact").await;
+        let snap = wait_marker("marker-sub").await;
+        assert!(!snap.compacting, "子代理的压缩帧不能点亮主线活动行");
+        mgr.interrupt_async(&s.id).await.unwrap();
+        wait_done(3, "子代理压缩").await;
+
+        send("root-compact").await;
+        let snap = wait_marker("marker-root").await;
+        assert!(snap.compacting, "主线压缩（parent_tool_use_id: null）照常点亮");
+        mgr.interrupt_async(&s.id).await.unwrap();
+        let snap = wait_done(4, "主线压缩").await;
+        assert!(!snap.compacting);
+
+        // 4. 压缩失败报不报
+        send("auto-declined").await;
+        let snap = wait_done(5, "自动压缩被放弃").await;
+        assert_eq!(snap.turns[4].status, TurnStatus::Completed);
+        assert!(compact_failures(&snap).is_empty(), "CLI 放弃压缩后照常跑完，不报失败");
+
+        send("auto-failed").await;
+        let snap = wait_done(6, "自动压缩失败").await;
+        assert_eq!(snap.turns[5].status, TurnStatus::Failed);
+        assert_eq!(compact_failures(&snap), vec!["Connection error.".to_string()]);
+
+        send("/compact").await;
+        let snap = wait_done(7, "/compact 失败").await;
+        assert_eq!(snap.turns[6].status, TurnStatus::Completed);
+        assert_eq!(
+            compact_failures(&snap),
+            vec!["Not enough messages to compact.".to_string()]
+        );
+
+        // 5. 上一回合迟到的 idle 不关下一回合
+        send("late-idle-1").await;
+        wait_done(8, "late-idle-1").await;
+        send("late-idle-2").await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = mgr.snapshot(&s.id).unwrap();
+                if let Some(turn) = snap.turns.get(8) {
+                    let has_reply = turn.items.iter().any(|it| matches!(
+                        it,
+                        TimelineItem::AssistantText { markdown, .. } if markdown == "second"
+                    ));
+                    if turn.completed_at_ms.is_some() {
+                        assert!(has_reply, "迟到的 idle 不能在回复到达前把回合关掉");
+                        if snap.status == AgentRunStatus::Idle {
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("late-idle-2 应收尾");
+
         mgr.close_tab(&s.id);
     });
     let _ = fs::remove_dir_all(&dir);
