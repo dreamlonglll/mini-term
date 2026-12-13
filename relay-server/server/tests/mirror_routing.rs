@@ -5,7 +5,8 @@
 
 use futures_util::{SinkExt, StreamExt};
 use mt_relay_protocol::{
-    DesktopToRelay, MirrorMessage, MobileToRelay, RelayToDesktop, RelayToMobile, PROTOCOL_VERSION,
+    CommandFailReason, DesktopToRelay, MirrorMessage, MobileToRelay, RelayToDesktop, RelayToMobile,
+    PROTOCOL_VERSION,
 };
 use mt_relay_server::{app, RelayState};
 use std::future::IntoFuture;
@@ -682,6 +683,271 @@ async fn mobile_disconnect_auto_unsubscribes_terminal_on_desktop() {
         recv_json::<RelayToDesktop>(&mut desktop).await,
         Some(RelayToDesktop::UnsubscribeTerminal {
             pane_id: "pane-9".into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn terminal_stream_is_gated_by_subscription_and_forwards_ack_scroll() {
+    let addr = spawn_relay().await;
+    let (mut desktop, mut mobile) = paired_pair(addr).await;
+
+    // 未订阅时，流式消息（Reset / Data / Digest）一律丢弃
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::TerminalStreamReset {
+            pane_id: "pane-s".into(),
+            epoch: 1,
+            seq: 10,
+            cols: 80,
+            rows: 24,
+            data: "aGk=".into(),
+        },
+    )
+    .await;
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::TerminalStreamData {
+            pane_id: "pane-s".into(),
+            epoch: 1,
+            seq: 10,
+            end_seq: 12,
+            data: "IQ==".into(),
+            sync_release: false,
+        },
+    )
+    .await;
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::TerminalStreamDigest {
+            pane_id: "pane-s".into(),
+            epoch: 1,
+            seq: 12,
+            digest: "0000000000000001".into(),
+        },
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), mobile.next())
+            .await
+            .is_err(),
+        "未订阅时不应收到流式消息"
+    );
+
+    // 订阅流式终端（带 resume 游标）→ 转发桌面并打开门控
+    let cursor = mt_relay_protocol::TerminalStreamCursor { epoch: 1, seq: 10 };
+    send_json(
+        &mut mobile,
+        &MobileToRelay::SubscribeTerminalStream {
+            pane_id: "pane-s".into(),
+            resume: Some(cursor),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::SubscribeTerminalStream {
+            pane_id: "pane-s".into(),
+            resume: Some(cursor),
+        })
+    );
+
+    // 订阅后 Reset / Data / Digest 均转发给移动端
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::TerminalStreamReset {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 20,
+            cols: 80,
+            rows: 24,
+            data: "aGVsbG8=".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::TerminalStreamReset {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 20,
+            cols: 80,
+            rows: 24,
+            data: "aGVsbG8=".into(),
+        })
+    );
+
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::TerminalStreamData {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 20,
+            end_seq: 25,
+            data: "d29ybGQ=".into(),
+            sync_release: true,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::TerminalStreamData {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 20,
+            end_seq: 25,
+            data: "d29ybGQ=".into(),
+            sync_release: true,
+        })
+    );
+
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::TerminalStreamDigest {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 25,
+            digest: "abcdef0123456789".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::TerminalStreamDigest {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 25,
+            digest: "abcdef0123456789".into(),
+        })
+    );
+
+    // Ack 与 Scroll 转发到桌面
+    send_json(
+        &mut mobile,
+        &MobileToRelay::TerminalStreamAck {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 25,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::TerminalStreamAck {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 25,
+        })
+    );
+
+    send_json(
+        &mut mobile,
+        &MobileToRelay::TerminalScroll {
+            pane_id: "pane-s".into(),
+            command_id: "scr-1".into(),
+            lines: -3,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::TerminalScroll {
+            pane_id: "pane-s".into(),
+            command_id: "scr-1".into(),
+            lines: -3,
+        })
+    );
+
+    // 退订后再次推流被拦截
+    send_json(
+        &mut mobile,
+        &MobileToRelay::UnsubscribeTerminal {
+            pane_id: "pane-s".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::UnsubscribeTerminal {
+            pane_id: "pane-s".into(),
+        })
+    );
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::TerminalStreamData {
+            pane_id: "pane-s".into(),
+            epoch: 2,
+            seq: 25,
+            end_seq: 30,
+            data: "MTIzNDU=".into(),
+            sync_release: false,
+        },
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), mobile.next())
+            .await
+            .is_err(),
+        "未订阅时不应收到流式消息"
+    );
+
+    // 桌面离线时，TerminalScroll 直接在路由层返回 DesktopOffline
+    desktop.close(None).await.unwrap();
+    drop(desktop);
+    assert!(matches!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::Presence {
+            desktop_online: false,
+            ..
+        })
+    ));
+    send_json(
+        &mut mobile,
+        &MobileToRelay::TerminalScroll {
+            pane_id: "pane-s".into(),
+            command_id: "scr-2".into(),
+            lines: 2,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToMobile>(&mut mobile).await,
+        Some(RelayToMobile::CommandReceipt {
+            pane_id: "pane-s".into(),
+            command_id: "scr-2".into(),
+            ok: false,
+            reason: Some(CommandFailReason::DesktopOffline),
+        })
+    );
+}
+
+#[tokio::test]
+async fn mobile_disconnect_auto_unsubscribes_terminal_stream_on_desktop() {
+    let addr = spawn_relay().await;
+    let (mut desktop, mut mobile) = paired_pair(addr).await;
+
+    send_json(
+        &mut mobile,
+        &MobileToRelay::SubscribeTerminalStream {
+            pane_id: "pane-stream".into(),
+            resume: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::SubscribeTerminalStream {
+            pane_id: "pane-stream".into(),
+            resume: None,
+        })
+    );
+
+    mobile.close(None).await.unwrap();
+    drop(mobile);
+    assert_eq!(
+        recv_json::<RelayToDesktop>(&mut desktop).await,
+        Some(RelayToDesktop::UnsubscribeTerminal {
+            pane_id: "pane-stream".into(),
         })
     );
 }

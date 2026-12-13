@@ -195,6 +195,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_question_batch: true,
             gui_drivers: vec![],
             supports_agent_sessions: true,
+            supports_terminal_stream: true,
         },
     )
     .await;
@@ -218,6 +219,7 @@ async fn multiple_desktops_coexist_and_route_traffic_independently() {
             supports_question_batch: false,
             gui_drivers: vec![],
             supports_agent_sessions: false,
+            supports_terminal_stream: false,
         },
     )
     .await;
