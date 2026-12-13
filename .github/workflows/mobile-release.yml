@@ -238,9 +238,11 @@ jobs:
           APP="mobile-app/build/ios/iphoneos/Runner.app"
           test -d "$APP" || { echo "::error::没有找到 $APP"; exit 1; }
 
-          # 版本号必须与 tag 一致（Flutter 把 pubspec 的 build-name 写进 CFBundleShortVersionString）
+          # 版本号必须与 tag 一致（Flutter 把 pubspec 的 build-name 写进 CFBundleShortVersionString）。
+          # 预览版（tag 带 `-pre` 等后缀）例外：iOS 的这个字段只许数字与点，Flutter 会把
+          # `1.0.6-pre` 写成 `1.0.6`，所以也接受去掉 `-` 后缀的数字版本
           APP_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
-          if [ "$APP_VER" != "$VERSION" ]; then
+          if [ "$APP_VER" != "$VERSION" ] && [ "$APP_VER" != "${VERSION%%-*}" ]; then
             echo "::error::Runner.app 的 CFBundleShortVersionString ($APP_VER) 与 tag 版本 ($VERSION) 不一致"
             exit 1
           fi
