@@ -277,37 +277,8 @@ fn win32_input_bytes_inner(keystroke: &Keystroke) -> Option<Vec<u8>> {
 /// 它拿到的就是传统字节,开着 win32-input-mode 时同样要换成记录,全仓只此一份(本体下沉至 `mt-terminal`)。
 pub use mt_terminal::held_prefix_record;
 
-/// 一个方向键。见 [`arrow_bytes`]。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Arrow {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-/// 光标键序列的编码:CSI `ESC [ <final>`,DECCKM(`APP_CURSOR`)下换 SS3
-/// `ESC O <final>`。方向键与 Home / End 共用这一条规则。
-///
-/// **全仓只有这一处知道 SS3 那件事**。此前它散在三个地方各写一份
-/// (`keystroke_to_bytes` 的 `cursor_seq` 闭包、[`arrow_bytes`]、
-/// [`super::mouse::alt_screen_scroll_bytes`] 的四个硬编码字面量),
-/// 谁改了 DECCKM 的判据都不会波及另外两处 —— 收口到这里。
-pub fn cursor_key_bytes(final_byte: char, app_cursor: bool) -> Vec<u8> {
-    let prefix = if app_cursor { "\x1bO" } else { "\x1b[" };
-    format!("{prefix}{final_byte}").into_bytes()
-}
-
-/// 一个**无修饰**方向键的字节序列。编码规则见 [`cursor_key_bytes`]。
-pub fn arrow_bytes(dir: Arrow, app_cursor: bool) -> Vec<u8> {
-    let final_byte = match dir {
-        Arrow::Up => 'A',
-        Arrow::Down => 'B',
-        Arrow::Right => 'C',
-        Arrow::Left => 'D',
-    };
-    cursor_key_bytes(final_byte, app_cursor)
-}
+/// 方向键与光标键编码本体已下沉到 [`mt_terminal::mouse`]，这里原路径再导出。
+pub use mt_terminal::mouse::{Arrow, arrow_bytes, cursor_key_bytes};
 
 /// 本地回看键:不进 PTY,只动回看位置(`display_offset`)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

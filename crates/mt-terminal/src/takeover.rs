@@ -61,6 +61,7 @@
 //! - kitty 图形不做特殊处理:快照里的格子带着锚,接管期间摆放被当成看不见清掉的话,
 //!   回来就是图没了;不会出错。
 //! - 选区作废;回看滚回底部;⚑ 的光标水位作废(两边的行号对不上)。
+//! - 镜像流两头都换代:grid 被直接改写、没有对应的字节,手机端只能重拿快照。
 
 use std::fmt;
 use std::sync::atomic::Ordering;
@@ -76,7 +77,7 @@ use alacritty_terminal::vte::ansi::{
     Processor, TabulationClearMode,
 };
 
-use crate::{EventQueue, TermSize, TerminalEmulator, cursor_cell};
+use crate::{EventQueue, Parser, TermSize, TerminalEmulator, cursor_cell};
 
 /// alacritty 新建 `Term` 时的制表位间隔(`term::INITIAL_TABSTOPS`,私有常量)。
 const DEFAULT_TAB_INTERVAL: usize = 8;
@@ -330,6 +331,17 @@ fn apply_colors(term: &mut Term<EventQueue>, target: &Colors) {
     }
 }
 
+/// 换了个全新的 vte 解析器之后,跟着它的随身状态一并归位:vte 记着的「上一个字符」没了;
+/// SO / SI 两头都直接设回 G0(不经列宽封装);镜像流的边界跟踪器回到初始状态,并且换代
+/// —— 接管两头直接改 grid,不产生字节,手机端只能重拿快照(见 [`crate::mirror`])。
+fn fresh_parser_state(parser: &mut Parser) {
+    parser.cluster.last_input = None;
+    parser.cluster.active_charset = CharsetIndex::G0;
+    parser.cluster.left_alt_screen = false;
+    parser.mirror.reset_parser();
+    parser.mirror.new_epoch();
+}
+
 /// 制表位复位成每 8 列一档。`tabs` 是私有字段,只能经 TBC + HTS 逐个立 ——
 /// 会挪光标,调用方事后要把光标放回去。
 fn reset_tab_stops(term: &mut Term<EventQueue>) {
@@ -360,6 +372,7 @@ impl TerminalEmulator {
                 parser.stop_sync(&mut term, win32_input);
             }
             parser.vte = Processor::new();
+            fresh_parser_state(&mut parser);
             parser.cluster.scroll_region.take()
         };
 
@@ -423,6 +436,7 @@ impl TerminalEmulator {
                 parser.stop_sync(&mut term, win32_input);
             }
             parser.vte = Processor::new();
+            fresh_parser_state(&mut parser);
             parser.cluster.scroll_region = snapshot.scroll_region.filter(|_| same_size);
         }
 

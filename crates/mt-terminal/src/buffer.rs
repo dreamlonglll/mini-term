@@ -99,9 +99,11 @@ impl TerminalEmulator {
     /// 清掉回看(主屏的历史),当前屏不动。口径见模块注释「清除口径」。
     ///
     /// 内容代数照常 +1:查找要据此重扫,AI 任务标记的指纹校验会把指进历史里的锚点剪掉。
+    /// 镜像流换代:不经字节改了 grid,手机端只能重拿快照。
     pub fn clear_scrollback(&self) {
         let mut term = self.term.lock();
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.parser.lock().mirror.new_epoch();
         if term.mode().contains(TermMode::ALT_SCREEN) {
             let scrollback = self.scrollback();
             term.set_options(crate::term_config(0));
@@ -119,6 +121,7 @@ impl TerminalEmulator {
     pub fn clear_all(&self) {
         let mut term = self.term.lock();
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.parser.lock().mirror.new_epoch();
         term.goto(0, 0);
         term.clear_screen(ClearMode::All);
         term.clear_screen(ClearMode::Saved);

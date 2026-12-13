@@ -42,6 +42,8 @@ use std::time::{Duration, Instant};
 pub mod buffer;
 pub mod kitty;
 pub mod links;
+pub mod mirror;
+pub mod mouse;
 pub mod osc52;
 pub mod osc7501;
 pub mod palette;
@@ -50,9 +52,13 @@ mod takeover;
 pub mod width;
 pub mod win32_input;
 
+pub use mirror::{
+    MIRROR_LOG_CAPACITY, MIRROR_LOG_GRACE, MirrorChunk, MirrorCursor, MirrorDigest, MirrorRead,
+    MirrorSnapshot, NotReady,
+};
 pub use osc7501::{BlockedKind, ProgramState, ProgramStatus};
 pub use palette::{TerminalPalette, color_request_rgb, emulator_color_rgb};
-pub use screen::{ScreenLine, ScreenSnapshot, ScreenSpan};
+pub use screen::{ScreenLine, ScreenSnapshot, ScreenSpan, row_spans, row_wraps};
 pub use takeover::TakeoverSnapshot;
 use width::{Scratch, WidthOverride};
 pub use win32_input::held_prefix_record;
@@ -227,19 +233,56 @@ struct Parser {
     vte: Processor,
     /// [`WidthOverride`] 的随身状态(拼簇文本的暂存等),跟解析器同锁、跨批次复用。
     cluster: Scratch,
+    /// 镜像流的记账(seq、边界跟踪器、日志、代号),见 [`mirror`]。
+    mirror: mirror::Stream,
 }
 
 impl Parser {
+    fn new() -> Self {
+        Self {
+            vte: Processor::new(),
+            cluster: Scratch::default(),
+            mirror: mirror::Stream::new(),
+        }
+    }
+
     /// 把一批字节经 [`WidthOverride`] 推进 `term`。
+    ///
+    /// 喂 vte 之前先记镜像的账(接入点,见 [`mirror`])。vte 有两处结果随分批方式而变,手机端
+    /// 按 Data 重新分批后两端就分叉了,所以这一批再切开喂(见 `mirror` 模块注释「分批无关」):
+    /// 上一批留下半截 UTF-8 时,先单独喂凑满这个字符的那几个字节(否则会吞掉一个 ASCII 字符);
+    /// 其余在同步块的 BSU / ESU 末尾与 2 MiB 溢出处切开。切开之后的结果与逐字节喂一样,对桌面端
+    /// 本身也是修正。
     fn advance(
         &mut self,
         term: &mut Term<EventQueue>,
         bytes: &[u8],
         win32_input: Option<&AtomicBool>,
     ) {
-        self.vte.advance(
-            &mut WidthOverride::new(term, &mut self.cluster, win32_input),
-            bytes,
+        let need = self.mirror.utf8_need().min(bytes.len());
+        self.mirror.observe(bytes);
+        let mut handler = WidthOverride::new(term, &mut self.cluster, win32_input);
+        let (head, tail) = bytes.split_at(need);
+        for part in [head, tail] {
+            let mut rest = part;
+            while !rest.is_empty() {
+                let in_sync = self.vte.sync_timeout().sync_timeout().is_some();
+                let n = self
+                    .mirror
+                    .next_cut(rest, in_sync, self.vte.sync_bytes_count());
+                self.vte.advance(&mut handler, &rest[..n]);
+                rest = &rest[n..];
+            }
+        }
+        self.mirror_after_batch(term);
+    }
+
+    /// 一批字节(或放出来的同步块)处理完之后镜像流的收尾,见 `mirror::Stream::after_batch`。
+    fn mirror_after_batch(&mut self, term: &Term<EventQueue>) {
+        let left_alt_screen = std::mem::take(&mut self.cluster.left_alt_screen);
+        self.mirror.after_batch(
+            term.mode().contains(TermMode::ALT_SCREEN),
+            left_alt_screen,
         );
     }
 
@@ -324,10 +367,7 @@ impl TerminalEmulator {
         let cursor_settle = CursorSettle::new(cursor_cell(&term), Instant::now());
         Self {
             term: Arc::new(Mutex::new(term)),
-            parser: Mutex::new(Parser {
-                vte: Processor::new(),
-                cluster: Scratch::default(),
-            }),
+            parser: Mutex::new(Parser::new()),
             events: events.clone(),
             scrollback: AtomicUsize::new(scrollback),
             cursor_floor: Mutex::new(None),
@@ -380,6 +420,8 @@ impl TerminalEmulator {
     /// 走 `Term::set_options`,它内部会 `grid.update_history` —— 调小时**当场**
     /// 裁掉多余历史并释放内存(与原版 `updateAllTerminalScrollback` 同效果)。
     /// 值没变就不动:`set_options` 会把整屏标脏并发一次 title 事件。
+    ///
+    /// 真改了就给镜像流换代(见 [`mirror`]):回看被裁过,手机端那份对不上了。
     pub fn set_scrollback(&self, scrollback: usize) {
         if self.scrollback.swap(scrollback, Ordering::Relaxed) == scrollback {
             return;
@@ -387,6 +429,7 @@ impl TerminalEmulator {
         let mut term = self.term.lock();
         term.set_options(term_config(scrollback));
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.parser.lock().mirror.new_epoch();
     }
 
     /// 把刚从 PTY 读到的字节推进状态机。直接接 mt-pty 里 `PtySession::spawn`
@@ -418,6 +461,11 @@ impl TerminalEmulator {
         }
         // OSC 7501 只读扫描(在 kitty / osc52 摘掉自身序列之后、term 锁之外,零字节复制)
         self.osc7501.scan(bytes);
+        self.advance_filtered(bytes);
+    }
+
+    /// 过滤之后的字节进 term:持 term 锁记账、经解析器推进、记一笔光标停稳。
+    fn advance_filtered(&self, bytes: &[u8]) {
         let mut term = self.term.lock();
         // 持着 term 锁记账:读的人持锁看到的代数与内容必然同步
         self.generation.fetch_add(1, Ordering::Relaxed);
@@ -470,18 +518,30 @@ impl TerminalEmulator {
 
     /// [`Self::release_expired_sync`] 的可注入时钟版本,单测用。
     fn release_expired_sync_at(&self, now: Instant) -> SyncRelease {
+        self.release_sync(Some(now))
+    }
+
+    /// 放出同步块。`now` 为 `Some` 时没到期不放;`None` = 有就放(手机端按镜像日志里的
+    /// 释放标记照做,见 [`Self::force_release_sync`])。
+    ///
+    /// 放了就在镜像日志里当前位置记一个释放标记(见 [`mirror`])。
+    fn release_sync(&self, now: Option<Instant>) -> SyncRelease {
         let win32_input = self.win32_input_allowed.then_some(&self.win32_input);
         let mut term = self.term.lock();
         let mut parser = self.parser.lock();
         let Some(deadline) = parser.sync_deadline() else {
             return SyncRelease::Idle;
         };
-        if now < deadline {
+        if let Some(now) = now
+            && now < deadline
+        {
             return SyncRelease::Pending(deadline);
         }
         // 持着 term 锁记账,口径同 `advance`
         self.generation.fetch_add(1, Ordering::Relaxed);
         parser.stop_sync(&mut term, win32_input);
+        parser.mirror.forced_release();
+        parser.mirror_after_batch(&term);
         // 块里的中间态已经看不到了(结束标记那条路也一样),水位只能记下放完之后的光标
         if let Some(floor) = self.cursor_floor.lock().as_mut().filter(|f| f.budget > 0) {
             floor.min = floor.min.min(cursor_row(&term));
@@ -528,11 +588,15 @@ impl TerminalEmulator {
         self.cursor_floor.lock().take().map(|f| f.min)
     }
 
+    /// 改尺寸。尺寸真变了给镜像流换代(见 [`mirror`]):列变了会 reflow,行变多时
+    /// `grow_lines` 会把回看行拉回屏幕,手机端那份对不上了。
     pub fn resize(&self, size: TermSize) {
         let mut term = self.term.lock();
         if term.columns() != size.columns || term.screen_lines() != size.screen_lines {
+            let mut parser = self.parser.lock();
             // 尺寸真变了 alacritty 才把滚动区域复位成整屏(`Term::resize`),跟踪值随之作废
-            self.parser.lock().cluster.scroll_region = None;
+            parser.cluster.scroll_region = None;
+            parser.mirror.new_epoch();
         }
         term.resize(size);
         self.generation.fetch_add(1, Ordering::Relaxed);
