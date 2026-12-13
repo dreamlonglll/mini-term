@@ -350,12 +350,23 @@ class AppStrings {
   String get startPickProject => isZh ? '选择项目' : 'Choose Project';
   String get startPickLauncher => isZh ? '选择会话方式' : 'Choose Session Mode';
   String get startGuiSection => isZh ? '桌面 GUI 对话' : 'Desktop GUI Chat';
+  String get startGuiTab => isZh ? 'GUI 对话' : 'GUI Chat';
   String get startGuiSectionHint =>
       isZh ? '原生对话界面，支持审批卡片（无终端视图）' : 'Native chat with approval cards (no terminal view)';
   String get startTerminalSection => isZh ? '终端启动器' : 'Terminal Launchers';
+  String get startTerminalTab => isZh ? '终端启动器' : 'Terminal';
   String get startTerminalSectionHint =>
       isZh ? '支持对话镜像与终端画面切换' : 'Supports both chat mirror and terminal view';
+  String get startChangeMode => isZh ? '切换' : 'Change';
+  String get startSearchProjectsHint =>
+      isZh ? '搜索项目或分组…' : 'Search projects or groups…';
+  String get startSearchProjectsTooltip => isZh ? '搜索项目' : 'Search projects';
+  String get startNoMatchingProjects =>
+      isZh ? '没有匹配的项目' : 'No matching projects';
+  String get startProjectUnsupported => isZh ? '不支持' : 'Unavailable';
   String get startAction => isZh ? '立即启动' : 'Launch';
+  String startActionWithTarget(String targetName) =>
+      isZh ? '立即启动 · $targetName' : 'Launch · $targetName';
   String get startNoLaunchers =>
       isZh ? '桌面端尚未配置移动端 AI 启动器' : 'No AI launchers configured on desktop';
   String get startNoSupportedProjects =>

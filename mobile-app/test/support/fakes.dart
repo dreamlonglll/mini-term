@@ -20,6 +20,8 @@ class FakeRelayClient implements MobileRelayClient {
   final List<List<UiSavedDesktop>> bootstraps = [];
   final List<UiMirrorViewMode> viewModeCalls = [];
   final List<(String, UiApprovalAction, String?, String?)> approvalCalls = [];
+  final List<(String, String, String)> guiSessionCalls = [];
+  final List<(String, String, String)> aiSessionCalls = [];
   final List<int> terminalScrollCalls = [];
   final List<int> remoteScrollCalls = [];
   int scrollToBottomCalls = 0;
@@ -75,12 +77,24 @@ class FakeRelayClient implements MobileRelayClient {
   }
 
   @override
+  Future<bool> startAiSession({
+    required String projectId,
+    required String projectName,
+    required String launcherId,
+  }) async {
+    aiSessionCalls.add((projectId, projectName, launcherId));
+    return true;
+  }
+
+  @override
   Future<bool> startGuiSession({
     required String projectId,
     required String projectName,
     required String driver,
-  }) async =>
-      true;
+  }) async {
+    guiSessionCalls.add((projectId, projectName, driver));
+    return true;
+  }
 
   @override
   void setMirrorViewMode({required UiMirrorViewMode mode}) {
@@ -511,6 +525,8 @@ UiState connectedState({
   bool supportsQuestionBatch = true,
   bool supportsAgentSessions = true,
   bool supportsTerminalStream = false,
+  List<UiProject>? projects,
+  List<UiLauncher>? launchers,
   List<UiGuiDriver>? guiDrivers,
   UiMirrorState? mirror,
   Map<String, List<UiAttachment>>? attachments,
@@ -536,25 +552,26 @@ UiState connectedState({
     supportsQuestionBatch: supportsQuestionBatch,
     supportsAgentSessions: supportsAgentSessions,
     supportsTerminalStream: supportsTerminalStream,
-    projects: [
-      UiProject(
-        projectId: 'p1',
-        name: 'api',
-        panes: [
-          UiPane(
-            paneId: 'pane-1',
-            title: 'Claude',
-            status: paneStatus,
-            needsAttention: needsAttention,
-            sessionKind: paneSessionKind,
-            driver: paneDriver,
+    projects: projects ??
+        [
+          UiProject(
+            projectId: 'p1',
+            name: 'api',
+            panes: [
+              UiPane(
+                paneId: 'pane-1',
+                title: 'Claude',
+                status: paneStatus,
+                needsAttention: needsAttention,
+                sessionKind: paneSessionKind,
+                driver: paneDriver,
+              ),
+            ],
+            canStartSession: true,
+            groupPath: <String>[],
           ),
         ],
-        canStartSession: true,
-        groupPath: <String>[],
-      ),
-    ],
-    launchers: [UiLauncher(id: 'l1', name: 'Claude Code')],
+    launchers: launchers ?? [UiLauncher(id: 'l1', name: 'Claude Code')],
     guiDrivers: guiDrivers ?? const [],
     mirror: mirror,
     assist: assist ?? UiAssistState(files: null, skills: null),
