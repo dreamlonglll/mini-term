@@ -356,8 +356,29 @@ pub(super) fn render_composer(
         .map(|popup| render_completion_popup(view, popup, gutter_x, tokens, typo, cx));
     let notices = render_composer_notices(view, tokens, typo, cx);
     let reply_strip = render_reply_strip(view, state, tokens, typo, cx);
+    // 输入卡下面那一行：左边工作目录（+ 分支）芯片，右边订阅额度（`5h` / `7d` …）
     let quota_bar = super::quota_bar::render_subscription_quota_bar(state, card_w, tokens, typo);
-    let has_quota_bar = quota_bar.is_some();
+    // 面板矮到 dock 开始收输入框时让出这一行（工作目录是辅助信息，时间线与输入框优先）
+    let dock_tight = view.dock_fit.level()
+        >= mt_app_core::agent_session::chat_layout::DockFitLevel::Composer;
+    let workspace_chip = (!dock_tight)
+        .then(|| super::workspace_chip::render_workspace_chip(view, state, tokens, typo, cx))
+        .flatten();
+    let has_quota_bar = quota_bar.is_some() || workspace_chip.is_some();
+    let footer_row = has_quota_bar.then(|| {
+        div()
+            .id("agent-composer-footer")
+            .debug_selector(|| "agent-composer-footer".into())
+            .w_full()
+            .pt(px(6.0))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .gap_x(px(10.0))
+            .children(workspace_chip)
+            .child(div().flex_1().min_w(px(0.0)).children(quota_bar))
+            .into_any_element()
+    });
 
     // 浮层（模型·effort / 权限 / 更多控件 / 上下文环详情）挂在输入卡正上方：
     // 模型弹层右对齐（pill 文字会变，只有右边缘稳定）；权限与「…」左对齐到各自按钮
@@ -638,7 +659,7 @@ pub(super) fn render_composer(
                         )
                         .child(toolbar),
                 )
-                .children(quota_bar),
+                .children(footer_row),
         );
 
     div()

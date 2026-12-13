@@ -334,6 +334,7 @@ async fn scan_remote_claude(
             model: None,
             wsl_distro: None,
             ssh_connection_id: Some(conn_id.to_string()),
+            project_path: None,
         });
     }
     sessions
@@ -460,6 +461,7 @@ async fn scan_remote_codex(
             model: None,
             wsl_distro: None,
             ssh_connection_id: Some(conn_id.to_string()),
+            project_path: None,
         });
     }
     sessions
@@ -622,6 +624,7 @@ async fn scan_remote_agy(
             model: None,
             wsl_distro: None,
             ssh_connection_id: Some(conn_id.to_string()),
+            project_path: None,
         });
     }
     sessions

@@ -119,7 +119,10 @@ impl AppStore {
             return true;
         };
         if self.active_project_id.as_deref() != Some(project_id.as_str()) {
-            return false;
+            // 会话进了活动的 worktree 项目、正显示在它的「关联」页签组里(见 `worktree_link`)
+            return self
+                .active_linked_shown_pane()
+                .is_some_and(|p| p.id == pane_id);
         }
         let Some(state) = self.project_states.get(&project_id) else {
             return false;
@@ -162,6 +165,19 @@ impl AppStore {
     /// 正显示在界面上的 GUI 会话：活动项目的活动面板里，每一格的活动页签（最大化时只看那一格）。
     /// 与 [`Self::is_agent_pane_visible`] 同一口径，只是没挂进 pane 的会话不算。
     pub fn visible_agent_sessions(&self) -> Vec<AgentSessionId> {
+        let mut out = self.visible_own_agent_sessions();
+        // worktree 项目的「关联」页签组里正显示着的那个(见 `worktree_link`)
+        if let Some(sid) = self
+            .active_linked_shown_pane()
+            .and_then(|p| p.agent_session_id)
+            && !out.contains(&sid)
+        {
+            out.push(sid);
+        }
+        out
+    }
+
+    fn visible_own_agent_sessions(&self) -> Vec<AgentSessionId> {
         let Some(state) = self
             .active_project_id
             .as_deref()
@@ -259,7 +275,10 @@ impl AppStore {
         let Some((project_id, pane_id)) = self.find_agent_pane(id) else {
             return;
         };
-        if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+        // 关联进活动 worktree 项目的会话同样画在屏上、能拿键盘焦点(见 `worktree_link`)
+        if self.active_project_id.as_deref() != Some(project_id.as_str())
+            && !self.is_linked_into_active(&pane_id)
+        {
             return;
         }
         let Some(state) = self.project_states.get_mut(&project_id) else {

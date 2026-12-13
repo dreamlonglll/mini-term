@@ -216,6 +216,8 @@ impl AppStore {
         // 退出登记同理:留着会让复用同一编号的新 PTY 一开就顶着「已断开」遮罩
         self.exited_ptys.remove(&pty_id);
         self.terminal_focus.remove(&pty_id);
+        // worktree 关联同理:复用同一编号的新 PTY 不该一开就顶着上一任的目录
+        self.forget_ai_cwd(pty_id);
         // SSH 交互浮层:nonce 由下面的 `session.shutdown()` 注销(之后用它连上来的一律断开),
         // 记录随 pane 一起清掉(`clear_ssh_activity`)。重启换 PTY 也走这里 —— 新 PTY 拿新
         // nonce、新视图从空开始。nonce 只在 `start_pty_with` 里登记,同一处当场把会话放进
@@ -273,6 +275,8 @@ impl AppStore {
         // 都会把这里落的 error 盖掉(SSH 断线时还会先盖成 ai-working 再落 ai-idle,
         // 凭空播一次「AI 完成」)。关 pane 时 `shutdown` 再摘一次,幂等。
         self.ai.remove_pane(pty_id);
+        // 会话随进程没了:它「此刻在哪个 worktree」作废,关联组里随之撤掉
+        self.forget_ai_cwd(pty_id);
         if let Some((_, pane_id)) = find_pane_of_pty(&self.project_states, pty_id) {
             self.done.forget(&pane_id);
         }
@@ -311,6 +315,7 @@ impl AppStore {
         crate::ssh_activity::forget_pty(pty_id);
         // 起都没起来:与退出同理撤出轮询,否则首轮必发的 idle 会把 error 盖掉
         self.ai.remove_pane(pty_id);
+        self.forget_ai_cwd(pty_id);
         let mut dead: Option<String> = None;
         for state in self.project_states.values_mut() {
             if let Some(pane) = state.pane_by_pty_mut(pty_id) {
@@ -523,6 +528,10 @@ impl AppStore {
                 // **必须在这里**而不是等 pane 变 ai-working —— 身份只上报一次,
                 // 错过就再没有第二次机会把 child→parent 记下来。
                 self.consume_pending_fork(identity.pty_id, &session, cx);
+                None
+            }
+            AiEvent::Cwd(change) => {
+                self.apply_ai_cwd(change, cx);
                 None
             }
         }

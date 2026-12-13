@@ -700,7 +700,10 @@ impl AppStore {
         let Some((project_id, pane_id)) = find_pane_of_pty(&self.project_states, pty_id) else {
             return;
         };
-        if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+        // 关联进活动 worktree 项目的终端同样画在屏上(见 `worktree_link`)
+        if self.active_project_id.as_deref() != Some(project_id.as_str())
+            && !self.is_linked_into_active(&pane_id)
+        {
             return;
         }
         let Some(state) = self.project_states.get_mut(&project_id) else {
@@ -811,6 +814,10 @@ impl AppStore {
         sizes: Vec<f64>,
         cx: &mut Context<Self>,
     ) {
+        // worktree 项目里「自己的布局 | 关联组」那道合成分隔:不属于任何落盘的树
+        if self.set_linked_split_sizes(node_id, &sizes, cx) {
+            return;
+        }
         let changed = self
             .project_states
             .get_mut(project_id)

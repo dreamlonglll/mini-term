@@ -556,7 +556,23 @@ pub enum TurnDiffRef {
         /// P0-6：拍照时超过 16 MiB 阈值而跳过的相对路径列表，回滚时排除保护。
         #[serde(default)]
         skipped_large_files: Vec<String>,
+        /// 拍照时会话所在的工作目录。会话中途可能换目录（Claude `EnterWorktree`），回合的 diff /
+        /// 回滚必须回到拍照的那棵工作树上做；`None`（旧数据）= 用会话当前目录。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
+}
+
+impl TurnDiffRef {
+    /// Git checkpoint 拍照时的工作目录（见 [`TurnDiffRef::GitCheckpoint::cwd`]）。
+    pub fn checkpoint_cwd(&self) -> Option<PathBuf> {
+        match self {
+            Self::GitCheckpoint { cwd: Some(cwd), .. } if !cwd.trim().is_empty() => {
+                Some(PathBuf::from(cwd))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 用户随消息附带的上下文（图片或 `@文件` 引用）。
@@ -1661,6 +1677,25 @@ impl AgentThreadState {
         }
     }
 
+    /// 还能换工作目录吗：会话还没开始（输入框底部的工作目录芯片只在这时可选 worktree）。
+    ///
+    /// CLI 会话按工作目录记账（Claude 的 transcript 在 `~/.claude/projects/<编码目录>/`），开聊
+    /// 之后再换目录，续接就找不到原会话。「开始」= 有过回合（含库里没载入的）、排着消息、
+    /// 正在跑、是分叉 / 回退续接出来的，或 Claude 已有 CLI 会话 id（Claude 只在发过第一条消息
+    /// 后才回报 id，有 id 就是从历史续接来的；Codex / pi 预热连上就有 id，空会话照样能换）。
+    pub fn workspace_switchable(&self) -> bool {
+        self.turns.is_empty()
+            && !self.has_older_turns
+            && self.queued_prompts.is_empty()
+            && self.forked_from.is_none()
+            && self.pending_rewind.is_none()
+            && !matches!(
+                self.status,
+                AgentRunStatus::Working | AgentRunStatus::Stopping
+            )
+            && !(self.driver == AgentDriverKind::ClaudeStream && self.cli_session_id.is_some())
+    }
+
     /// 是否有挂起待办（权限审批或提问），决定五档状态灯是否点亮黄灯。
     pub fn needs_attention(&self) -> bool {
         !self.pending_interactions.is_empty()
@@ -1794,6 +1829,13 @@ pub enum DriverEvent {
     CommandsUpdated(Vec<SlashCommandOption>),
     /// 刷新当前会话可用的 Skills 列表（冷态预扫、握手补齐、或 `/reload-skills` 后触发）。
     SkillsUpdated(Vec<SkillOption>),
+    /// agent 自己换了工作目录（Claude `EnterWorktree` / `ExitWorktree`，或主线 `system/init`
+    /// 报的 cwd 与会话记的不同）。会话 `cwd` 跟着走：Claude 进 worktree 后会把 transcript 整份
+    /// 搬进 worktree 路径的桶，下次 `--resume` 必须在新目录里起；界面上的工作目录芯片与
+    /// worktree 项目的「关联」也按它算。
+    WorkingDirectoryChanged {
+        cwd: PathBuf,
+    },
     /// 恢复历史时一次灌入历史回合（如 Codex `thread/resume` 或本地历史回放）。
     HistoryLoaded {
         cli_session_id: String,

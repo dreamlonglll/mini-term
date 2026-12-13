@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2712;
+pub const ZH_ENTRY_COUNT: usize = 2728;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2712;
+pub const EN_ENTRY_COUNT: usize = 2728;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -582,6 +582,17 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("workLogThinking", "思考过程"),
     ("workLogWorked", "已执行"),
     ("workLogWorking", "正在执行"),
+    ("workspaceBranchCopied", "已复制分支名"),
+    ("workspaceBranchTip", "分支 {branch} · 点击复制"),
+    ("workspaceCopyPath", "复制路径"),
+    ("workspaceKindMain", "主检出"),
+    ("workspaceKindWorktree", "Worktree"),
+    ("workspaceLocked", "会话开始后不能切换工作目录"),
+    ("workspaceLockedTip", "{path}\n会话开始后不能切换工作目录 · 点击复制路径"),
+    ("workspacePathCopied", "已复制路径"),
+    ("workspacePickerHeader", "工作目录（发出第一条消息前可切换）"),
+    ("workspaceSwitchFailed", "切换工作目录失败：{err}"),
+    ("workspaceSwitchTip", "{path}\n点击切换到项目里的其它 worktree"),
     ("wrapLines", "自动换行"),
 ];
 #[rustfmt::skip]
@@ -1150,6 +1161,17 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("workLogThinking", "Thought"),
     ("workLogWorked", "Worked"),
     ("workLogWorking", "Working"),
+    ("workspaceBranchCopied", "Branch name copied"),
+    ("workspaceBranchTip", "Branch {branch} · Click to copy"),
+    ("workspaceCopyPath", "Copy path"),
+    ("workspaceKindMain", "Main checkout"),
+    ("workspaceKindWorktree", "Worktree"),
+    ("workspaceLocked", "The working directory can't change after the chat starts"),
+    ("workspaceLockedTip", "{path}\nThe working directory can't change after the chat starts · Click to copy the path"),
+    ("workspacePathCopied", "Path copied"),
+    ("workspacePickerHeader", "Working directory (switchable before the first message)"),
+    ("workspaceSwitchFailed", "Couldn't switch the working directory: {err}"),
+    ("workspaceSwitchTip", "{path}\nClick to switch to another worktree of the project"),
     ("wrapLines", "Wrap"),
 ];
 
@@ -4127,6 +4149,7 @@ static SESSION_LIST_ZH: &[(&str, &str)] = &[
     ("view", "查看"),
     ("viewFlat", "切到平铺视图"),
     ("viewTree", "切到分支树视图"),
+    ("worktreeBadgeTitle", "来自 worktree「{name}」：{path}"),
     ("wslBadge", "WSL"),
     ("wslLoading", "正在加载 WSL 会话…"),
 ];
@@ -4181,6 +4204,7 @@ static SESSION_LIST_EN: &[(&str, &str)] = &[
     ("view", "View"),
     ("viewFlat", "Switch to flat view"),
     ("viewTree", "Switch to branch tree view"),
+    ("worktreeBadgeTitle", "From worktree \"{name}\": {path}"),
     ("wslBadge", "WSL"),
     ("wslLoading", "Loading WSL sessions…"),
 ];
@@ -5354,6 +5378,9 @@ static TERMINAL_AREA_ZH: &[(&str, &str)] = &[
     ("emptyHint", "也可以按"),
     ("emptyTitle", "「{project}」还没有打开终端"),
     ("guiSessions", "AI 会话 (GUI)"),
+    ("linkedGroupLabel", "关联"),
+    ("linkedGroupTip", "这些终端 / 会话里的 AI 正在本 worktree 中工作。它们属于各自的项目，这里显示的是同一个终端 / 会话"),
+    ("linkedTabTip", "属于「{project}」 · {path}"),
     ("manageLaunchers", "管理启动器…"),
     ("manageShort", "管理…"),
     ("newPanel", "新建终端面板"),
@@ -5361,6 +5388,7 @@ static TERMINAL_AREA_ZH: &[(&str, &str)] = &[
     ("panelN", "面板 {n}"),
     ("remoteConnectFailedTitle", "远程连接失败"),
     ("renamePanel", "重命名面板"),
+    ("showInOwner", "到「{project}」中查看"),
     ("terminal", "终端"),
 ];
 #[rustfmt::skip]
@@ -5370,6 +5398,9 @@ static TERMINAL_AREA_EN: &[(&str, &str)] = &[
     ("emptyHint", "or press"),
     ("emptyTitle", "No terminal open in \"{project}\""),
     ("guiSessions", "AI Sessions (GUI)"),
+    ("linkedGroupLabel", "Linked"),
+    ("linkedGroupTip", "The AI in these terminals / sessions is working in this worktree. They belong to their own projects; this is the same terminal / session, shown here too"),
+    ("linkedTabTip", "From \"{project}\" · {path}"),
     ("manageLaunchers", "Manage launchers…"),
     ("manageShort", "Manage…"),
     ("newPanel", "New terminal panel"),
@@ -5377,6 +5408,7 @@ static TERMINAL_AREA_EN: &[(&str, &str)] = &[
     ("panelN", "Panel {n}"),
     ("remoteConnectFailedTitle", "Remote Connection Failed"),
     ("renamePanel", "Rename panel"),
+    ("showInOwner", "Show in \"{project}\""),
     ("terminal", "Terminal"),
 ];
 

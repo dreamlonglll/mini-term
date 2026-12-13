@@ -1053,7 +1053,9 @@ impl WorkbenchArea {
             return false;
         };
         let state = store.project_state(project_id);
-        let active_layout = state.and_then(|s| s.active_layout());
+        // 含关联进 worktree 项目的 pane(见 `store::worktree_link`)
+        let display = store.display_layout(project_id);
+        let active_layout = display.as_deref();
         let maximized_pane_id = store.maximized_pane_id(project_id);
         let term_area = self.terminal_area.read(cx);
         let exit_panel_layout = term_area.exit_panel_id().and_then(|panel_id| {

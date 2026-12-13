@@ -1309,6 +1309,7 @@ mod tests {
                 before_tree: "t1".into(),
                 after_tree: Some("t2".into()),
                 skipped_large_files: Vec::new(),
+                cwd: None,
             }),
             ..Default::default()
         });

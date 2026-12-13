@@ -449,6 +449,7 @@ mod tests {
             before_tree: "a".into(),
             after_tree: Some("b".into()),
             skipped_large_files: Vec::new(),
+            cwd: None,
         });
         let t2 = turn(2, TurnStatus::Completed, Vec::new());
         let out = inherit_turns_for_fork(&[t1, t2], 1, "src-1", "fork-2");

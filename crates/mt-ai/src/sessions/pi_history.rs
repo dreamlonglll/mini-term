@@ -110,6 +110,7 @@ fn read_session_info(
         model: latest_model_from_lines(tail.lines()),
         wsl_distro: None,
         ssh_connection_id: None,
+        project_path: None,
     }
 }
 

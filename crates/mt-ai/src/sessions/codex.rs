@@ -252,6 +252,7 @@ fn try_read_codex_session(
         model: latest_model_from_file_tail(path),
         wsl_distro: wsl_distro.map(String::from),
         ssh_connection_id: None,
+        project_path: None,
     })
 }
 

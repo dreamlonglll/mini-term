@@ -179,6 +179,7 @@ pub(super) fn grok_sessions_in(sessions_dir: &Path, project_path: &str) -> Vec<A
                     model: s.model,
                     wsl_distro: None,
                     ssh_connection_id: None,
+                    project_path: None,
                 });
             }
         }

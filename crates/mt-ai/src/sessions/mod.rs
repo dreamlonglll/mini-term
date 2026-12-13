@@ -148,6 +148,13 @@ pub struct AiSession {
     /// None = 本机来源。与 `wsl_distro` 同为 CONTEXT.md「会话来源」标识,互斥。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_connection_id: Option<String>,
+    /// 这条会话是按哪个本机项目路径列出来的(查询路径)。本 crate 的列表函数一律留
+    /// `None`;会话面板把项目自己与它的 git worktree 子项目分路查询、合并成一张表时逐条
+    /// 填上,预览 / 删除 / 续接据此回到会话真正所在的目录 —— 起在 worktree 里的会话
+    /// 按项目根既读不到正文(各家按 cwd 分桶),也续接不了。
+    /// `None` = 调用方自己知道路径(按调用方的项目路径处理)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
 }
 
 /// 获取用户 home 目录
@@ -622,6 +629,7 @@ fn get_claude_sessions_in(
             model: latest_model_from_file_tail(&path),
             wsl_distro: wsl_distro.map(String::from),
             ssh_connection_id: None,
+            project_path: None,
         });
     }
 
@@ -1215,9 +1223,28 @@ fn read_claude_session_content(
     session_id: &str,
     project_path: &str,
 ) -> Result<Vec<AiSessionMessage>, String> {
-    let mut dirs = find_claude_project_dirs(project_path);
+    let projects_dir = claude_projects_dir().ok_or_else(|| "会话文件不存在".to_string())?;
+    read_claude_session_content_in(&projects_dir, session_id, project_path)
+}
+
+/// [`read_claude_session_content`] 的可测形态(`projects_dir` = `~/.claude/projects`)。
+///
+/// 只在 `project_path` 自己的桶(含编码名变体)与它的 Claude worktree 桶里找 —— 与
+/// [`get_claude_sessions_in`] 列出会话时看的是同一批桶,所以**列表用哪个路径查出来的,
+/// 读正文就得传哪个路径**:git worktree 子项目里起的会话在 worktree 路径的桶里,按主项目
+/// 根是找不到的(会话面板合并 worktree 会话时据此带上 [`AiSession::project_path`])。
+fn read_claude_session_content_in(
+    projects_dir: &Path,
+    session_id: &str,
+    project_path: &str,
+) -> Result<Vec<AiSessionMessage>, String> {
+    let mut dirs = if projects_dir.exists() {
+        find_claude_project_dirs_in(projects_dir, project_path, PathStyle::Windows)
+    } else {
+        Vec::new()
+    };
     // 列表里收了被搬进 worktree 桶的会话(见 `get_claude_sessions_in`),读正文同样要找得到
-    dirs.extend(find_claude_worktree_dirs(project_path));
+    dirs.extend(find_claude_worktree_dirs_in(projects_dir, project_path));
     let filename = format!("{}.jsonl", session_id);
 
     let path = dirs
@@ -1681,6 +1708,66 @@ mod tests {
         assert_eq!(ids, vec!["moved".to_string()]);
     }
 
+    /// 会话面板把 worktree 子项目的会话并进主项目时,按 worktree 路径查:直接起在 worktree
+    /// 里的与中途搬进来的都在,正文按**同一个查询路径**读得到。
+    ///
+    /// 不在 `.claude/worktrees` 下的 git worktree(如 `<项目>/.worktrees/<名>`、兄弟目录)
+    /// 的桶名不是项目桶的变体、也不是 Claude worktree 桶,按主项目根既列不出也读不到 ——
+    /// 所以合并后的每一行都要带上自己的查询路径。
+    #[test]
+    fn worktree_路径列得出也读得到自己桶里的会话() {
+        let fx = WorktreeFixture::new("wt-path");
+        fx.session(&fx.project_bucket, "stay", &fx.project, None);
+        fx.session(
+            &fx.worktree_bucket,
+            "moved",
+            &fx.project,
+            Some(&fx.worktree),
+        );
+        fx.session(&fx.worktree_bucket, "native", &fx.worktree, None);
+
+        let mut ids: Vec<String> =
+            get_claude_sessions_in(&fx.home, &fx.worktree, PathStyle::Windows, 50, None)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["moved".to_string(), "native".to_string()]);
+        for id in ["moved", "native"] {
+            let messages = read_claude_session_content_in(&fx.projects, id, &fx.worktree)
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!(
+                messages.iter().any(|m| m.content == format!("hello {id}")),
+                "{id}: {messages:?}"
+            );
+        }
+        assert!(read_claude_session_content_in(&fx.projects, "stay", &fx.worktree).is_err());
+
+        // mini-term 常见的 `<项目>/.worktrees/<名>`:只有按它自己的路径才找得到
+        let other = Path::new(&fx.project).join(".worktrees").join("feat");
+        fs::create_dir_all(&other).unwrap();
+        let other = other.to_string_lossy().into_owned();
+        let other_bucket = fx.projects.join(encode_project_path(&other));
+        fs::create_dir_all(&other_bucket).unwrap();
+        fx.session(&other_bucket, "feat", &other, None);
+
+        let listed = |path: &str| -> Vec<String> {
+            get_claude_sessions_in(&fx.home, path, PathStyle::Windows, 50, None)
+                .into_iter()
+                .map(|s| s.id)
+                .collect()
+        };
+        assert!(!listed(&fx.project).contains(&"feat".to_string()));
+        assert_eq!(listed(&other), vec!["feat".to_string()]);
+        assert!(read_claude_session_content_in(&fx.projects, "feat", &other).is_ok());
+        assert!(read_claude_session_content_in(&fx.projects, "feat", &fx.project).is_err());
+
+        // projects 目录不存在 = 找不到,不 panic
+        assert!(
+            read_claude_session_content_in(&fx.projects.join("nope"), "stay", &fx.project).is_err()
+        );
+    }
+
     #[test]
     fn 续接反查返回会话文件所在桶对应的目录() {
         let fx = WorktreeFixture::new("lookup");
@@ -1978,16 +2065,25 @@ mod tests {
             model: None,
             wsl_distro: None,
             ssh_connection_id: None,
+            project_path: None,
         };
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("sshConnectionId"), "None 不应序列化: {json}");
         assert!(!json.contains("wslDistro"));
+        // 查询路径是新加的字段:缺省不出现在序列化结果里,旧的消费方看到的形状一字不变
+        assert!(!json.contains("projectPath"), "{json}");
 
         s.ssh_connection_id = Some("conn-1".into());
         let json = serde_json::to_string(&s).unwrap();
         assert!(
             json.contains("\"sshConnectionId\":\"conn-1\""),
             "camelCase 对齐: {json}"
+        );
+        s.project_path = Some("D:\\Git\\wt".into());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            json.contains("\"projectPath\":\"D:\\\\Git\\\\wt\""),
+            "{json}"
         );
     }
 

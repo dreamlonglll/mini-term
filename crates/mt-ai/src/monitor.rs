@@ -52,6 +52,19 @@ pub struct SessionIdentity {
     pub cwd: Option<String>,
 }
 
+/// hook 上报的「AI 会话此刻所在目录」变化(同一会话中途 `EnterWorktree` / `ExitWorktree`、
+/// `CwdChanged` 等)。
+///
+/// 与 [`SessionIdentity::cwd`] 是两回事:那个是续接用的**启动桶**、只在会话身份变化时报;
+/// 这个是**当前目录**,会话里每变一次报一次,上层拿它判断 pane 关联到哪个 worktree 项目。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneCwd {
+    pub pty_id: u32,
+    /// `None` = 会话结束,当前目录作废(上层撤掉关联)。
+    pub cwd: Option<String>,
+}
+
 /// 状态变化的去处。上层(GPUI 壳 / 移动端中转)实现它把变化落到自己的模型上。
 ///
 /// 只关心状态的调用方可以直接塞一个闭包:`Arc::new(|c: StatusChange| …)`,
@@ -62,6 +75,9 @@ pub trait StatusSink: Send + Sync {
     /// hook 上报的会话身份变化(新 pane / 换会话 / agent 修正)。
     /// 默认 no-op —— 只有需要做会话续接持久化的上层才实现。
     fn session_identified(&self, _identity: SessionIdentity) {}
+
+    /// hook 上报的 AI 会话当前目录变化(见 [`PaneCwd`])。默认 no-op。
+    fn cwd_changed(&self, _change: PaneCwd) {}
 }
 
 impl<F> StatusSink for F
@@ -160,6 +176,11 @@ impl StatusEmitter {
     /// 会话身份变化的直通口(不参与状态去重):hook server 记录到新会话身份时调。
     pub fn notify_session_identity(&self, identity: SessionIdentity) {
         self.sink.session_identified(identity);
+    }
+
+    /// 当前目录变化的直通口(去重在 hook server 的表里做,这里不再比)。
+    pub fn notify_cwd(&self, change: PaneCwd) {
+        self.sink.cwd_changed(change);
     }
 
     /// 上次发给 UI 的成因。停摆兜底用它避让「正等用户批准」的 pane：
