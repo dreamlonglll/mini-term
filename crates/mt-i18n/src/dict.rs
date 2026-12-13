@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2713;
+pub const ZH_ENTRY_COUNT: usize = 2712;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2713;
+pub const EN_ENTRY_COUNT: usize = 2712;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -298,7 +298,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("promptRunCommand", "运行命令？"),
     ("promptStepOf", "{index} / {total}"),
     ("promptStop", "停止"),
-    ("promptSuggestionAccept", "使用建议（Tab）"),
     ("questionOf", "第 {current} / {total} 题"),
     ("questionRecommended", "推荐"),
     ("queue", "排队"),
@@ -867,7 +866,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("promptRunCommand", "Run a command?"),
     ("promptStepOf", "{index} of {total}"),
     ("promptStop", "Stop"),
-    ("promptSuggestionAccept", "Accept suggestion (Tab)"),
     ("questionOf", "{current} of {total}"),
     ("questionRecommended", "Recommended"),
     ("queue", "Queue"),

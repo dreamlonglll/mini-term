@@ -445,7 +445,8 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 移除设置 → 外观「AI 聊天界面」板块并将「运行中按 Enter」迁入设置 → 快捷键：回收
 /// `settings.appearance.chat*`（−36），新增 `settings.shortcuts.{aiChat,chatRunningEnter,
 /// chatRunningEnterDesc,chatEnterQueue,chatEnterSteer}`（+5）→ 2713。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2713;
+/// GUI 会话输入框去掉提示建议的 Tab 键帽（Tab / → 接受照旧）：回收 `agentSession.promptSuggestionAccept`（−1）→ 2712。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2712;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

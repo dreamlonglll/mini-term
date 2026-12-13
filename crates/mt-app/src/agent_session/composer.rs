@@ -17,7 +17,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, Axis, ClickEvent, Context, Focusable as _, InteractiveElement, IntoElement,
     KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, TextRun, Window, div,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::Sizable as _;
@@ -78,6 +78,15 @@ const CONTEXT_RING_PX: f32 = 28.0;
 const MODEL_PILL_MAX_PX: f32 = 256.0;
 /// 输入卡的边框 + `p-1.5` 内边距（控件行可用宽度要扣掉）。
 const CARD_CHROME_PX: f32 = 2.0 + 12.0;
+/// 编辑区左右内边距。
+const EDITOR_PAD_X_PX: f32 = 8.0;
+
+/// 编辑区正文的左缘距输入卡内沿多远：编辑区内边距 + 多行 `Textarea` 自带的左内边距
+/// （`set_editor_paddings` 取 `Size::input_px()`，主输入框没设尺寸，是默认档）。
+/// 附件栏按它缩进，缩略图左缘与正文（含行内图片 pill）对齐。
+fn editor_text_inset() -> Pixels {
+    px(EDITOR_PAD_X_PX) + gpui_component::Size::default().input_px()
+}
 
 /// 输入卡外围左右留白（orca composer gutter：`px-3`，视口 ≥640px 时 `px-4`）。
 pub(super) fn composer_gutter_x(panel_width_px: f32) -> f32 {
@@ -414,10 +423,6 @@ pub(super) fn render_composer(
     });
 
     let attachments_bar = render_attachments_bar(view, tokens, typo, window, cx);
-    // 提示建议（R1#42）显示着：编辑区右上角给一个 Tab 键帽
-    let suggestion_badge = view
-        .visible_prompt_suggestion(state, cx)
-        .map(|_| super::prompt_suggestion::render_prompt_suggestion_badge(tokens, typo, cx));
 
     // Textarea 挂载原子 InlineToken 渲染与点击回调；图片 chip 的编号跟此刻的缩略图行走
     let view_weak_click = cx.entity().downgrade();
@@ -618,13 +623,7 @@ pub(super) fn render_composer(
                         // 编辑区最小 48px（`min-h-12`），点到单行下面的空白也聚焦输入框
                         .child(
                             div()
-                                .relative()
-                                .px(px(8.0))
-                                .when(suggestion_badge.is_some(), |el| {
-                                    el.pr(px(
-                                        8.0 + super::prompt_suggestion::SUGGESTION_BADGE_RESERVE_PX
-                                    ))
-                                })
+                                .px(px(EDITOR_PAD_X_PX))
                                 .py(px(4.0))
                                 .min_h(px(48.0))
                                 .text_color(tokens.text_strong)
@@ -635,8 +634,7 @@ pub(super) fn render_composer(
                                         this.focus_composer(window, cx);
                                     }),
                                 )
-                                .child(textarea_el)
-                                .children(suggestion_badge),
+                                .child(textarea_el),
                         )
                         .child(toolbar),
                 )
@@ -1221,7 +1219,7 @@ fn render_attachments_bar(
     Some(
         div()
             .w_full()
-            .px(px(4.0))
+            .px(editor_text_inset())
             .pt(px(2.0))
             .pb(px(4.0))
             .flex()

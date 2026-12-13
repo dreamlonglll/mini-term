@@ -736,10 +736,10 @@ fn 提示建议_只把正显示着的会话报给管理器当读者(cx: &mut gpu
     assert_eq!(readers(vcx), ["a", "c"]);
 }
 
-/// R1#42：回合结束后 agent 猜的下一句显示成空输入框的占位，右上角有 Tab 键帽；Tab / → / 点键帽
-/// 把它填进草稿（不发送）；有草稿、新回合开始、关掉设置时都不显示。
+/// R1#42：回合结束后 agent 猜的下一句显示成空输入框的占位；Tab / → 把它填进草稿（不发送）；
+/// 有草稿、新回合开始、关掉设置时都不显示。输入框里不画 Tab 键帽（用户拍板去掉）。
 #[gpui::test]
-fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::TestAppContext) {
+fn 提示建议_占位显示_tab_右键接受_不发送(cx: &mut gpui::TestAppContext) {
     let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
     finish_turn(&mgr, &id, "第一问");
     suggest(&mgr, &id, "跑一下全部测试");
@@ -747,7 +747,6 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     set_composer(vcx, &view, "");
     settle(vcx, &view);
     assert_eq!(placeholder(vcx, &view), "跑一下全部测试");
-    assert!(drawn(vcx, "agent-prompt-suggestion-accept"), "Tab 键帽");
     let turns = mgr.snapshot(&id).unwrap().turns.len();
 
     // Tab 接受：填进草稿、不发送
@@ -756,11 +755,6 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     assert_eq!(composer_text(vcx, &view), "跑一下全部测试");
     assert_eq!(mgr.snapshot(&id).unwrap().turns.len(), turns, "不发送");
     assert!(queued_texts(&mgr, &id).is_empty());
-    settle(vcx, &view);
-    assert!(
-        !drawn(vcx, "agent-prompt-suggestion-accept"),
-        "有草稿就不显示"
-    );
     // 有草稿时 Tab 照常（不再填一遍）
     vcx.simulate_keystrokes("tab");
     vcx.run_until_parked();
@@ -774,12 +768,6 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     vcx.run_until_parked();
     assert_eq!(composer_text(vcx, &view), "跑一下全部测试");
 
-    // 点键帽
-    set_composer(vcx, &view, "");
-    settle(vcx, &view);
-    click(vcx, &view, "agent-prompt-suggestion-accept");
-    assert_eq!(composer_text(vcx, &view), "跑一下全部测试");
-
     // 关掉设置：不显示，Tab 不填
     set_composer(vcx, &view, "");
     vcx.update(|_, cx| {
@@ -787,7 +775,10 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     });
     settle(vcx, &view);
     assert_ne!(placeholder(vcx, &view), "跑一下全部测试");
-    assert!(!drawn(vcx, "agent-prompt-suggestion-accept"));
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    assert_ne!(composer_text(vcx, &view), "跑一下全部测试", "关设置后 Tab 不填");
+    set_composer(vcx, &view, "");
     assert!(
         mgr.snapshot(&id).unwrap().prompt_suggestion.is_none(),
         "关设置作废建议"
@@ -803,7 +794,6 @@ fn 提示建议_占位显示_tab_右键_键帽接受_不发送(cx: &mut gpui::Te
     start_turn(&mgr, &id, "第二问");
     settle(vcx, &view);
     assert_ne!(placeholder(vcx, &view), "提交");
-    assert!(!drawn(vcx, "agent-prompt-suggestion-accept"));
     vcx.simulate_keystrokes("tab");
     vcx.run_until_parked();
     assert_ne!(composer_text(vcx, &view), "提交");
