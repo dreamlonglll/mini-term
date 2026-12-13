@@ -32,7 +32,6 @@ use gpui_component::diff::DiffState;
 use gpui_component::input::{
     InlineToken, InlineTokenClickEvent, InputContent, InputEvent, InputState, TextareaState,
 };
-use gpui_component::scroll::ScrollableElement as _;
 use mt_app_core::agent_session::chat_layout::{
     DockFitApplies, DockFitMeasure, DockFitState, DockSpan, JUMP_BUTTON_BOTTOM_UNITS,
     JUMP_BUTTON_HIDDEN_SHIFT_PX, JUMP_BUTTON_SIZE_PX, JUMP_BUTTON_TRANSITION_MS,
@@ -122,6 +121,7 @@ mod queue_room;
 mod quota_bar;
 mod rail;
 mod roster;
+mod scrollbar;
 mod scroller;
 mod side_chat;
 mod skills_menu;
@@ -5927,10 +5927,12 @@ impl Render for AgentSessionView {
             .min_h(px(0.0));
             let scroller_entity = self.scroller_state.clone();
             let scroller_weak = self.scroller_state.downgrade();
+            let scroller_weak_sb = self.scroller_state.downgrade();
             let scrollbar_handle = self.scroller_state.read(cx).scrollbar_handle();
             let safe_list = scroller::safe_list_wheel(scroller_entity, list, cx);
             let viewport = div()
                 .id((root_eid.clone(), "viewport"))
+                .relative()
                 .size_full()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
@@ -5948,7 +5950,13 @@ impl Render for AgentSessionView {
                         let _ = scroller_weak.update(cx, |sc, cx| sc.note_external_scroll(cx));
                     }),
                 )
-                .vertical_scrollbar(&scrollbar_handle);
+                .child(scrollbar::ChatScrollbar::new(
+                    (root_eid.clone(), "scrollbar"),
+                    scrollbar_handle,
+                    tokens,
+                    scroller_weak_sb,
+                    nav_rail.is_some(),
+                ));
 
             // 「回到最新」：32px 玻璃圆钮，距底 3 单位，显隐 150ms 淡入 + 4px 位移；按下不抢焦点
             let jump_visibility = gpui_base::motion::transition(
