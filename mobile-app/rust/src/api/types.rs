@@ -632,6 +632,26 @@ pub struct UiTerminalScreen {
     pub lines: Vec<UiTerminalLine>,
 }
 
+/// 手机端流式终端本地模拟器的视口切片（同步按需读取，不含全量历史）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiTerminalViewport {
+    pub cols: u16,
+    pub rows: u16,
+    /// 当前可用的回滚历史行数（最高 5000）。
+    pub history_size: u32,
+    /// 当前向上回看的偏移行数（0 = 在底部跟随最新输出）。
+    pub display_offset: u32,
+    pub alt_screen: bool,
+    /// 光标在 `lines` 里的行下标；光标不可见或已滚出 `lines` 时为 None。
+    pub cursor_row: Option<u32>,
+    /// 光标列号（0 基）；与 `cursor_row` 同为 Some / None。
+    pub cursor_col: Option<u16>,
+    pub cursor_visible: bool,
+    /// 本地视口单调代数（i64 避免 Dart 侧 BigInt）。
+    pub generation: i64,
+    pub lines: Vec<UiTerminalLine>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiHistoryFailReason {
     DesktopOffline,
@@ -934,6 +954,7 @@ pub struct UiState {
     pub supports_attachments: bool,
     pub supports_question_batch: bool,
     pub supports_agent_sessions: bool,
+    pub supports_terminal_stream: bool,
     pub projects: Vec<UiProject>,
     pub launchers: Vec<UiLauncher>,
     pub gui_drivers: Vec<UiGuiDriver>,

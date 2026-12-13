@@ -115,6 +115,7 @@ UiState _stateWith(
     supportsAttachments: s.supportsAttachments,
     supportsQuestionBatch: s.supportsQuestionBatch,
     supportsAgentSessions: s.supportsAgentSessions,
+    supportsTerminalStream: s.supportsTerminalStream,
     projects: s.projects,
     launchers: s.launchers,
     guiDrivers: s.guiDrivers,

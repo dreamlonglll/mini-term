@@ -26,16 +26,18 @@ use mt_app_core::tree::{PaneState, PaneStatus};
 use mt_config::{AiLauncher, AppConfig, ProjectConfig};
 use mt_relay::host::{
     AgentAttachment, ApprovalAction, CommandFailReason, HookSessionId, HostAgentMirror,
-    HostTerminalScreen, MobileGuiDriver, MobileSkillItem, QuestionAnswerItem, RelayEvents,
-    RelayHost, RelayProject, TerminalLine, TerminalSpan,
+    HostStreamChunk, HostStreamCursor, HostStreamDigest, HostStreamNotReady, HostStreamRead,
+    HostStreamSnapshot, HostTerminalScreen, MobileGuiDriver, MobileSkillItem, QuestionAnswerItem,
+    RelayEvents, RelayHost, RelayProject, TerminalLine, TerminalSpan,
 };
 use mt_relay::{
     DesktopIdentity, MobileRelayManager, MobileRelayStatusPayload, RenamePanePayload,
     ResumeSessionPayload, StartGuiSessionPayload, StartSessionPayload, SyncPane, SyncProject,
     UploadFailReason, UploadLandError, UploadLanding, UploadReceivedPayload,
 };
-use mt_terminal::TerminalEmulator;
+use mt_terminal::alacritty_terminal::grid::Dimensions as _;
 use mt_terminal::alacritty_terminal::term::TermMode;
+use mt_terminal::{MirrorRead, TerminalEmulator};
 use parking_lot::Mutex;
 
 use crate::agent_session::AgentSessionManager;
@@ -48,8 +50,11 @@ use crate::relay_agent;
 /// 上就会出现每秒几十条 `SessionsDelta`。
 pub const SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// 移动端终端视图主屏额外附带的最大回滚历史行数。
+/// 移动端终端视图主屏额外附带的最大回滚历史行数（旧快照路径用）。
 pub const MOBILE_TERMINAL_HISTORY_LINES: usize = 120;
+
+/// 移动端流式终端初始 Reset 快照附带的最大回滚历史行数（原生 App 流式路径用）。
+pub const MOBILE_STREAM_HISTORY_LINES: usize = 3000;
 
 // ─── 跨线程信号 ───────────────────────────────────────────────
 
@@ -300,6 +305,98 @@ impl RelayHost for HostImpl {
 
     fn app_cursor_mode(&self, pty_id: u32) -> bool {
         app_cursor_mode_of(&self.mirror, pty_id)
+    }
+
+    fn terminal_stream_acquire(&self, pty_id: u32) -> bool {
+        let Some(emulator) = self.mirror.lock().emulators.get(&pty_id).cloned() else {
+            return false;
+        };
+        emulator.mirror_acquire();
+        true
+    }
+
+    fn terminal_stream_release(&self, pty_id: u32) {
+        if let Some(emulator) = self.mirror.lock().emulators.get(&pty_id).cloned() {
+            emulator.mirror_release();
+        }
+    }
+
+    fn terminal_stream_cursor(&self, pty_id: u32) -> Option<HostStreamCursor> {
+        let emulator = self.mirror.lock().emulators.get(&pty_id).cloned()?;
+        let c = emulator.mirror_cursor();
+        Some(HostStreamCursor {
+            epoch: c.epoch,
+            seq: c.seq,
+        })
+    }
+
+    fn terminal_stream_snapshot(
+        &self,
+        pty_id: u32,
+    ) -> Option<Result<HostStreamSnapshot, HostStreamNotReady>> {
+        let emulator = self.mirror.lock().emulators.get(&pty_id).cloned()?;
+        Some(
+            emulator
+                .mirror_snapshot(MOBILE_STREAM_HISTORY_LINES)
+                .map(|snap| HostStreamSnapshot {
+                    epoch: snap.epoch,
+                    seq: snap.seq,
+                    cols: snap.cols,
+                    rows: snap.rows,
+                    data: snap.data,
+                })
+                .map_err(|_| HostStreamNotReady),
+        )
+    }
+
+    fn terminal_stream_read(
+        &self,
+        pty_id: u32,
+        epoch: u64,
+        from_seq: u64,
+        max_bytes: usize,
+    ) -> HostStreamRead {
+        let Some(emulator) = self.mirror.lock().emulators.get(&pty_id).cloned() else {
+            return HostStreamRead::NeedReset;
+        };
+        match emulator.mirror_read(epoch, from_seq, max_bytes) {
+            MirrorRead::Data(chunk) => HostStreamRead::Data(HostStreamChunk {
+                seq: chunk.seq,
+                end_seq: chunk.end_seq,
+                bytes: chunk.data,
+                sync_release: chunk.sync_release,
+            }),
+            MirrorRead::UpToDate => HostStreamRead::UpToDate,
+            MirrorRead::NeedReset => HostStreamRead::NeedReset,
+        }
+    }
+
+    fn terminal_stream_digest(&self, pty_id: u32) -> Option<HostStreamDigest> {
+        let emulator = self.mirror.lock().emulators.get(&pty_id).cloned()?;
+        let d = emulator.mirror_digest()?;
+        Some(HostStreamDigest {
+            epoch: d.epoch,
+            seq: d.seq,
+            digest: d.digest,
+        })
+    }
+
+    fn terminal_scroll(&self, pty_id: u32, lines: i32) -> Result<(), CommandFailReason> {
+        let emulator = self
+            .mirror
+            .lock()
+            .emulators
+            .get(&pty_id)
+            .cloned()
+            .ok_or(CommandFailReason::PaneNotFound)?;
+        let (mode, cols, rows) =
+            emulator.with_term(|term| (*term.mode(), term.columns(), term.screen_lines()));
+        let Some(bytes) = mt_terminal::mouse::encode_remote_scroll(mode, cols, rows, lines) else {
+            return Ok(());
+        };
+        let text = String::from_utf8(bytes).map_err(|_| CommandFailReason::WriteFailed)?;
+        self.write_pty(pty_id, text)
+            .map_err(|_| CommandFailReason::WriteFailed)
     }
 
     fn gui_drivers(&self) -> Vec<MobileGuiDriver> {
@@ -1622,5 +1719,65 @@ mod tests {
             Some("agent:agent-tab-1")
         );
         assert!(by_pty.is_empty(), "GUI 会话没有 PTY");
+    }
+
+    #[test]
+    fn host_impl_流式终端镜像与远程滚动接线() {
+        let (tx, mut rx) = mpsc::unbounded();
+        let mirror = Arc::new(Mutex::new(HostMirror::default()));
+        let emu = Arc::new(TerminalEmulator::new(mt_terminal::TermSize::new(80, 24)));
+        {
+            let mut m = mirror.lock();
+            m.live_ptys.insert(7);
+            m.emulators.insert(7, emu.clone());
+        }
+        let (ai, _ai_rx) = AiBridge::new(false);
+        let host = HostImpl {
+            mirror,
+            ai,
+            agent_manager: None,
+            tx,
+            agent_pending_seqs: Mutex::new(HashMap::new()),
+        };
+
+        assert!(host.terminal_stream_acquire(7));
+        assert!(!host.terminal_stream_acquire(999));
+
+        emu.advance(b"hello world");
+        let snap = host
+            .terminal_stream_snapshot(7)
+            .expect("pty exists")
+            .expect("idle");
+        assert_eq!((snap.cols, snap.rows), (80, 24));
+        assert_eq!(host.terminal_stream_cursor(7).unwrap().seq, snap.seq);
+
+        emu.advance(b"!");
+        match host.terminal_stream_read(7, snap.epoch, snap.seq, 64) {
+            HostStreamRead::Data(chunk) => {
+                assert_eq!(chunk.bytes, b"!");
+                assert!(!chunk.sync_release);
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+        let digest = host.terminal_stream_digest(7).expect("digest");
+        assert_eq!(digest.epoch, snap.epoch);
+        assert_eq!(digest.digest, emu.screen_digest());
+
+        // 主屏未开鼠标上报 → 忽略，不写 PTY
+        assert_eq!(host.terminal_scroll(7, -2), Ok(()));
+        assert!(rx.try_recv().is_err());
+
+        // 进 alt screen → 编码成方向键写入 PTY
+        emu.advance(b"\x1b[?1049h");
+        assert_eq!(host.terminal_scroll(7, -2), Ok(()));
+        match rx.try_recv().expect("signal") {
+            RelaySignal::WritePty { pty_id, data } => {
+                assert_eq!(pty_id, 7);
+                assert_eq!(data, "\x1b[A\x1b[A");
+            }
+            _ => panic!("expected WritePty"),
+        }
+
+        host.terminal_stream_release(7);
     }
 }

@@ -889,6 +889,7 @@ fn handle_desktop_message(
             supports_question_batch,
             gui_drivers,
             supports_agent_sessions,
+            supports_terminal_stream,
         } => {
             if let Some(mobile) = inner
                 .rooms
@@ -905,6 +906,7 @@ fn handle_desktop_message(
                     supports_question_batch,
                     gui_drivers,
                     supports_agent_sessions,
+                    supports_terminal_stream,
                 });
             }
         }
@@ -1098,6 +1100,72 @@ fn handle_desktop_message(
                             cursor_visible,
                             alt_screen,
                             lines,
+                        });
+                    }
+                }
+            }
+        }
+        // 流式终端(重置 / 增量 / 摘要):与 TerminalScreen 同门控,仅路由给已订阅该 pane 终端视图的移动端,不缓存
+        DesktopToRelay::TerminalStreamReset {
+            pane_id,
+            epoch,
+            seq,
+            cols,
+            rows,
+            data,
+        } => {
+            if let Some(room) = inner.rooms.get(desktop_id) {
+                if room.terminal_subscriptions.contains(&pane_id) {
+                    if let Some(mobile) = room.mobile.as_ref() {
+                        mobile.send_json(&RelayToMobile::TerminalStreamReset {
+                            pane_id,
+                            epoch,
+                            seq,
+                            cols,
+                            rows,
+                            data,
+                        });
+                    }
+                }
+            }
+        }
+        DesktopToRelay::TerminalStreamData {
+            pane_id,
+            epoch,
+            seq,
+            end_seq,
+            data,
+            sync_release,
+        } => {
+            if let Some(room) = inner.rooms.get(desktop_id) {
+                if room.terminal_subscriptions.contains(&pane_id) {
+                    if let Some(mobile) = room.mobile.as_ref() {
+                        mobile.send_json(&RelayToMobile::TerminalStreamData {
+                            pane_id,
+                            epoch,
+                            seq,
+                            end_seq,
+                            data,
+                            sync_release,
+                        });
+                    }
+                }
+            }
+        }
+        DesktopToRelay::TerminalStreamDigest {
+            pane_id,
+            epoch,
+            seq,
+            digest,
+        } => {
+            if let Some(room) = inner.rooms.get(desktop_id) {
+                if room.terminal_subscriptions.contains(&pane_id) {
+                    if let Some(mobile) = room.mobile.as_ref() {
+                        mobile.send_json(&RelayToMobile::TerminalStreamDigest {
+                            pane_id,
+                            epoch,
+                            seq,
+                            digest,
                         });
                     }
                 }
@@ -1735,11 +1803,24 @@ fn handle_mobile_message(
                 None
             }
         }
-        // 终端视图按需订阅 / 退订
+        // 终端视图按需订阅 / 退订（快照与流式共用 terminal_subscriptions 门控）
         MobileToRelay::SubscribeTerminal { pane_id } => {
             room.terminal_subscriptions.insert(pane_id.clone());
             Some(RelayToDesktop::SubscribeTerminal { pane_id })
         }
+        MobileToRelay::SubscribeTerminalStream { pane_id, resume } => {
+            room.terminal_subscriptions.insert(pane_id.clone());
+            Some(RelayToDesktop::SubscribeTerminalStream { pane_id, resume })
+        }
+        MobileToRelay::TerminalStreamAck {
+            pane_id,
+            epoch,
+            seq,
+        } => Some(RelayToDesktop::TerminalStreamAck {
+            pane_id,
+            epoch,
+            seq,
+        }),
         MobileToRelay::UnsubscribeTerminal { pane_id } => {
             room.terminal_subscriptions.remove(&pane_id);
             Some(RelayToDesktop::UnsubscribeTerminal { pane_id })
@@ -1758,6 +1839,23 @@ fn handle_mobile_message(
                 })
             } else {
                 reject_command_offline(room, "terminal key", pane_id, command_id);
+                None
+            }
+        }
+        // alt screen 滑动转发:桌面离线即拒,回执复用 CommandReceipt
+        MobileToRelay::TerminalScroll {
+            pane_id,
+            command_id,
+            lines,
+        } => {
+            if room.desktop.is_some() {
+                Some(RelayToDesktop::TerminalScroll {
+                    pane_id,
+                    command_id,
+                    lines,
+                })
+            } else {
+                reject_command_offline(room, "terminal scroll", pane_id, command_id);
                 None
             }
         }

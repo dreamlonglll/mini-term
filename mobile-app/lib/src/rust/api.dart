@@ -146,6 +146,9 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   /// 向当前活跃 AI pane 发送应急特殊按键（不占单槽指令锁，支持连点）。
   Future<bool> sendTerminalKey({required UiTerminalKey key});
 
+  /// 在 alt screen 下将纵向滑动转发给桌面端编码写入 PTY（`lines < 0` 向上，`lines > 0` 向下）。
+  Future<bool> sendTerminalScroll({required int lines});
+
   /// 在对话视图与实时终端视图之间切换（自动按需订阅 / 退订终端快照流）。
   void setMirrorViewMode({required UiMirrorViewMode mode});
 
@@ -171,6 +174,21 @@ abstract class MobileRelayClient implements RustOpaqueInterface {
   /// 首帧必是完整快照。
   Stream<UiState> subscribeState();
 
+  /// 订阅流式终端本地模拟器的轻量刷新信号（≤ 30Hz 合并推送 generation，不重传整份 `UiState`）。
+  Stream<PlatformInt64> subscribeTerminalTicks();
+
   /// 切换到另一台已配对桌面端。
   void switchDesktop({required String desktopKey});
+
+  /// 本地纵向滚动回看缓冲（`lines > 0` 向上翻历史，`lines < 0` 向下回新输出）。
+  void terminalScroll({required int lines});
+
+  /// 本地回看一键回到底部（`display_offset = 0`）。
+  void terminalScrollToBottom();
+
+  /// 提取整个本地缓冲（回滚 + 当前屏）的纯文本供复制面板使用。
+  String terminalText({required bool reflow});
+
+  /// 同步读取流式终端当前视口切片（从当前视口底行往上取至多 `max_rows` 行）。
+  UiTerminalViewport? terminalViewport({required int maxRows});
 }

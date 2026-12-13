@@ -11,7 +11,7 @@ use flutter_rust_bridge::frb;
 
 use crate::api::types::{
     UiApprovalAction, UiHistorySession, UiMirrorViewMode, UiParsedLink, UiQuestionAnswerItem,
-    UiSavedDesktop, UiState, UiTerminalKey, UiUploadFileInput,
+    UiSavedDesktop, UiState, UiTerminalKey, UiTerminalViewport, UiUploadFileInput,
 };
 use crate::client::MobileClientCore;
 use crate::frb_generated::StreamSink;
@@ -185,6 +185,42 @@ impl MobileRelayClient {
     /// 向当前活跃 AI pane 发送应急特殊按键（不占单槽指令锁，支持连点）。
     pub async fn send_terminal_key(&self, key: UiTerminalKey) -> bool {
         self.core.send_terminal_key(key).await
+    }
+
+    /// 订阅流式终端本地模拟器的轻量刷新信号（≤ 30Hz 合并推送 generation，不重传整份 `UiState`）。
+    pub fn subscribe_terminal_ticks(&self, sink: StreamSink<i64>) {
+        self.core.subscribe_terminal_ticks(Box::new(move |tick| {
+            sink.add(tick).is_ok()
+        }));
+    }
+
+    /// 同步读取流式终端当前视口切片（从当前视口底行往上取至多 `max_rows` 行）。
+    #[frb(sync)]
+    pub fn terminal_viewport(&self, max_rows: u32) -> Option<UiTerminalViewport> {
+        self.core.terminal_viewport(max_rows)
+    }
+
+    /// 本地纵向滚动回看缓冲（`lines > 0` 向上翻历史，`lines < 0` 向下回新输出）。
+    #[frb(sync)]
+    pub fn terminal_scroll(&self, lines: i32) {
+        self.core.terminal_scroll(lines);
+    }
+
+    /// 本地回看一键回到底部（`display_offset = 0`）。
+    #[frb(sync)]
+    pub fn terminal_scroll_to_bottom(&self) {
+        self.core.terminal_scroll_to_bottom();
+    }
+
+    /// 提取整个本地缓冲（回滚 + 当前屏）的纯文本供复制面板使用。
+    #[frb(sync)]
+    pub fn terminal_text(&self, reflow: bool) -> String {
+        self.core.terminal_text(reflow)
+    }
+
+    /// 在 alt screen 下将纵向滑动转发给桌面端编码写入 PTY（`lines < 0` 向上，`lines > 0` 向下）。
+    pub async fn send_terminal_scroll(&self, lines: i32) -> bool {
+        self.core.send_terminal_scroll(lines).await
     }
 
     /// 重命名会话（空串清除自定义名称，不做乐观更新，等待桌面端结构增量回流）。

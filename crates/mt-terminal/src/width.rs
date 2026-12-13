@@ -96,8 +96,49 @@ fn is_regional_indicator(c: char) -> bool {
 
 /// 整簇的列宽(1 或 2):unicode-width 的字符串口径(认得 emoji 呈现 / 修饰 / ZWJ
 /// 序列),封顶 2。
-fn cluster_width(cluster: &str) -> usize {
+pub(crate) fn cluster_width(cluster: &str) -> usize {
     cluster.width().min(2)
+}
+
+/// 字符写在某一格后面时,[`WidthOverride`] 怎么处理它。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Joining {
+    /// 接进那一格的簇(可能就地拓宽)。
+    Extend,
+    /// 那一格的簇已满,这个 0 宽字符丢掉。
+    Drop,
+    /// 另起一格。
+    Separate,
+}
+
+/// `c` 写在 `cell` 后面一格(光标前那一格就是 `cell`)时的去向,判据见模块注释。
+///
+/// 返回 [`Joining::Extend`] 时 `text` 恰好是「旧簇 + c」,[`WidthOverride::extend`] 接着用。
+/// 镜像快照([`crate::mirror`])按顺序重放一行时也拿它预判「这两格会不会被并成一簇」。
+pub(crate) fn joining(cell: &Cell, c: char, text: &mut String) -> Joining {
+    // ASCII 永远另起一簇:它既不是 0 宽,也不在可见字符并入的白名单里
+    if c.is_ascii() {
+        return Joining::Separate;
+    }
+    let zero_width = c.width() == Some(0);
+    if !zero_width && !visible_may_join(cell, c) {
+        return Joining::Separate;
+    }
+    cell_cluster(cell, text);
+    if text.chars().count() >= MAX_CLUSTER_CHARS {
+        // 那一格已经满了:0 宽字符直接丢(交给 alacritty 它照样会贴上去),其余字符另起一格
+        return if zero_width {
+            Joining::Drop
+        } else {
+            Joining::Separate
+        };
+    }
+    text.push(c);
+    if extends_cluster(text, c) {
+        Joining::Extend
+    } else {
+        Joining::Separate
+    }
 }
 
 /// 宽度 ≥ 1 的字符 `c` 是否允许并入 `cell` 那一格(见模块注释)。
@@ -130,6 +171,18 @@ pub(crate) struct Scratch {
     /// ([`crate::takeover`])要拍下再还原它,只能在这里跟着记:合法的 DECSTBM 记下,
     /// RIS / DECCOLM / 换尺寸(alacritty 在这三处把区域复位成整屏)清掉。
     pub(crate) scroll_region: Option<(usize, Option<usize>)>,
+    /// SO / SI 选中的字符集。`Term::active_charset` 私有、没有读回口,镜像快照
+    /// ([`crate::mirror`])要靠它还原;RIS 复位成 G0(与 alacritty 一致)。
+    pub(crate) active_charset: CharsetIndex,
+    /// vte 记着的「上一个打印的字符」(REP `CSI b` 重复的就是它)。vte 的这个字段私有,
+    /// 这里在 `input` 上跟着记:vte 每 `print` 一个字符必经 `input`,REP 重复的也是同一个字;
+    /// 换新解析器时清掉,RIS 不清(vte 不清)。镜像快照要还原它。
+    pub(crate) last_input: Option<char>,
+    /// 这一批(或这次放出的同步块)里离开过备用屏(`CSI ? 1049 l`、RIS)。镜像流靠它判断
+    /// 在备用屏里取过的快照还能不能接着用:批尾才看 `ALT_SCREEN` 会漏掉同一批里出去又
+    /// 进来的情形 —— 再进备用屏时光标是从主屏抄过来的,而手机端的主屏是空的。
+    /// 由 `Parser` 每批取走清零。
+    pub(crate) left_alt_screen: bool,
 }
 
 impl Scratch {
@@ -171,6 +224,12 @@ pub(crate) struct WidthOverride<'a, T> {
     win32_input: Option<&'a AtomicBool>,
     /// 滚动区域的跟踪值,见 [`Scratch::scroll_region`]。
     scroll_region: &'a mut Option<(usize, Option<usize>)>,
+    /// 见 [`Scratch::active_charset`]。
+    active_charset: &'a mut CharsetIndex,
+    /// 见 [`Scratch::last_input`]。
+    last_input: &'a mut Option<char>,
+    /// 见 [`Scratch::left_alt_screen`]。
+    left_alt_screen: &'a mut bool,
 }
 
 impl<'a, T: EventListener> WidthOverride<'a, T> {
@@ -185,7 +244,14 @@ impl<'a, T: EventListener> WidthOverride<'a, T> {
             kitty: scratch.kitty.as_deref(),
             win32_input,
             scroll_region: &mut scratch.scroll_region,
+            active_charset: &mut scratch.active_charset,
+            last_input: &mut scratch.last_input,
+            left_alt_screen: &mut scratch.left_alt_screen,
         }
+    }
+
+    fn in_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
     /// 光标前那一格——可能是当前字位簇的落点。`None` = 行首,没有前一格。
@@ -204,6 +270,14 @@ impl<'a, T: EventListener> WidthOverride<'a, T> {
             .contains(Flags::WIDE_CHAR_SPACER)
         {
             col = col.checked_sub(1)?;
+            // 孤儿占位格(左边并不是宽字符)时不再往前跳:光标实际在它后面两列,
+            // 往左边那格拓宽会把占位格写到错位列上
+            if !grid[cursor.point.line][Column(col)]
+                .flags
+                .contains(Flags::WIDE_CHAR)
+            {
+                return None;
+            }
         }
         Some(Column(col))
     }
@@ -242,11 +316,40 @@ impl<'a, T: EventListener> WidthOverride<'a, T> {
         }
         // 光标在基字右边那一格:经 `Term::input` 把它写成 spacer,让 INSERT 模式右移、
         // 覆盖旧宽字符的清理等簿记照常发生,再给基字打 WIDE_CHAR。
-        grid.cursor.template.flags.insert(Flags::WIDE_CHAR_SPACER);
+        //
+        // 写之前要防 `write_at_cursor` 的两处误清 `col`(基字格):
+        // 1. 普通模式或 `next_col` 就是最后一列:`write_at_cursor` 直接覆盖 `next_col`,
+        //    若它是孤儿 `WIDE_CHAR_SPACER`,或位于最后一列且带孤儿 `WIDE_CHAR`(alacritty 在
+        //    `point.column == last_column()` 时走 `else if point.column > 0`),都会误对左边
+        //    刚拼好的基字 `col` 调 `clear_wide()`,随后下面再打 `WIDE_CHAR` 就留下带
+        //    `WIDE_CHAR` 的空白格(随机流 seed 213 回归)。
+        // 2. INSERT 模式且 `next_col + 1 < columns`:`Term::input(' ')` 通过向右 swap 把原本
+        //    在最后一列 `columns - 1` 的格子换到了 `next_col`,紧接着 `write_at_cursor` 会按
+        //    这个被挤掉的尾部格子的 flags 去清理邻格——若行尾原本带 `WIDE_CHAR_SPACER` 会误
+        //    清 `col`,带 `WIDE_CHAR` 会误伤刚右移到 `next_col + 1` 的格子(随机流 seed 579
+        //    回归)。先摘掉被挤掉的尾格的宽字符标志即可;同时旧 `next_col` 若是孤儿 spacer
+        //    右移后也会落单,顺手摘掉。
+        let columns = self.term.columns();
+        let next_col = Column(col.0 + 1);
+        let insert_shift = self.term.mode().contains(TermMode::INSERT) && next_col.0 + 1 < columns;
+        if next_col.0 < columns {
+            let row = &mut self.term.grid_mut()[line];
+            row[next_col].flags.remove(Flags::WIDE_CHAR_SPACER);
+            if next_col.0 + 1 == columns {
+                row[next_col].flags.remove(Flags::WIDE_CHAR);
+            } else if insert_shift {
+                row[Column(columns - 1)]
+                    .flags
+                    .remove(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER);
+            }
+        }
+        // 不预先往 `template.flags` 塞 `WIDE_CHAR_SPACER`,写完再给两格打标记。
         self.term.input(' ');
         let grid = self.term.grid_mut();
-        grid.cursor.template.flags.remove(Flags::WIDE_CHAR_SPACER);
         grid[line][col].flags.insert(Flags::WIDE_CHAR);
+        if next_col.0 < columns {
+            grid[line][next_col].flags.insert(Flags::WIDE_CHAR_SPACER);
+        }
     }
 
     /// 以 2 列写下 `base`(带上它的 0 宽字符):借道占位字符,再把落下的那格换成真身。
@@ -299,6 +402,7 @@ macro_rules! forward_to_term {
 
 impl<T: EventListener> Handler for WidthOverride<'_, T> {
     fn input(&mut self, c: char) {
+        *self.last_input = Some(c);
         // ── 快路径:ASCII 永远另起一簇(它既不是 0 宽,也不在可见字符并入的白名单里),
         //    纯英文输出不必碰簇文本。
         if c.is_ascii() {
@@ -308,23 +412,13 @@ impl<T: EventListener> Handler for WidthOverride<'_, T> {
         // ── 看能不能接到光标前那一格的簇上
         if let Some(col) = self.anchor() {
             let line = self.term.grid().cursor.point.line;
-            let cell = &self.term.grid()[line][col];
-            let zero_width = c.width() == Some(0);
-            if zero_width || visible_may_join(cell, c) {
-                cell_cluster(cell, self.cluster);
-                if self.cluster.chars().count() >= MAX_CLUSTER_CHARS {
-                    // 那一格已经满了:0 宽字符直接丢(交给 alacritty 它照样会贴上去),
-                    // 其余字符另起一格
-                    if zero_width {
-                        return;
-                    }
-                } else {
-                    self.cluster.push(c);
-                    if extends_cluster(self.cluster, c) {
-                        self.extend(col, c);
-                        return;
-                    }
+            match joining(&self.term.grid()[line][col], c, self.cluster) {
+                Joining::Extend => {
+                    self.extend(col, c);
+                    return;
                 }
+                Joining::Drop => return,
+                Joining::Separate => {}
             }
         }
         // ── 另起一簇。0 宽的孤儿组合符号也走这里:alacritty 原生就是贴前一格
@@ -403,7 +497,16 @@ impl<T: EventListener> Handler for WidthOverride<'_, T> {
             kitty.on_reset();
         }
         *self.scroll_region = None;
+        *self.active_charset = CharsetIndex::G0;
+        let alt = self.in_alt_screen();
         self.term.reset_state();
+        *self.left_alt_screen |= alt && !self.in_alt_screen();
+    }
+
+    /// SO / SI:照常转发,顺手记下(见 [`Scratch::active_charset`])。
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        *self.active_charset = index;
+        self.term.set_active_charset(index);
     }
 
     /// `CSI ? 9001h/l` —— ConPTY 的 win32-input-mode 开关。未知私有模式 `vte`
@@ -431,7 +534,9 @@ impl<T: EventListener> Handler for WidthOverride<'_, T> {
         if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
             *self.scroll_region = None;
         }
+        let alt = self.in_alt_screen();
         self.term.unset_private_mode(mode);
+        *self.left_alt_screen |= alt && !self.in_alt_screen();
     }
 
     /// DECSTBM:照常转发,顺手记下生效的参数(见 [`Scratch::scroll_region`])。
@@ -490,7 +595,6 @@ impl<T: EventListener> Handler for WidthOverride<'_, T> {
         report_private_mode(mode: PrivateMode);
         set_keypad_application_mode();
         unset_keypad_application_mode();
-        set_active_charset(index: CharsetIndex);
         configure_charset(index: CharsetIndex, charset: StandardCharset);
         set_color(index: usize, color: Rgb);
         dynamic_color_sequence(prefix: String, index: usize, terminator: &str);
@@ -1046,5 +1150,48 @@ mod tests {
         assert_eq!(selected_text(&e).as_deref(), Some("abc"));
         e.advance(b"\x1bc");
         assert_eq!(selected_text(&e), None, "RIS 复位应清选区");
+    }
+
+    /// 光标右边恰好是孤儿 `WIDE_CHAR_SPACER` 时就地拓宽(普通模式与 INSERT 模式):
+    /// 不能把刚写好的基字误清成带 `WIDE_CHAR` 的空白格(随机流 seed 213 回归)。
+    #[test]
+    fn 拓宽覆盖孤儿_spacer_时不抹掉基字() {
+        for insert_seq in ["", "\x1b[4h"] {
+            let e = TerminalEmulator::new(TermSize::new(10, 3));
+            // 先写一个宽字符「中」(col 0..=1),再 ECH 擦掉 col 0 留下 col 1 孤儿 spacer,
+            // 再回到 col 0 写 `❤` + VS16(触发就地拓宽覆盖 / 推走 col 1)
+            let input = format!("中\x1b[1;1H\x1b[X{insert_seq}❤\u{FE0F}x");
+            e.advance(input.as_bytes());
+            assert_eq!(cell_at(&e, 0, 0), ("❤\u{FE0F}".into(), true));
+            assert_eq!(cols(&e, 0), vec![(0, '❤'), (2, 'x')]);
+            e.with_term(|t| {
+                let row = &t.grid()[Line(0)];
+                assert!(row[Column(0)].flags.contains(Flags::WIDE_CHAR));
+                assert!(row[Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
+            });
+        }
+    }
+
+    /// INSERT 模式下行尾恰好是宽字符的 `WIDE_CHAR_SPACER` 时在行首拓宽 emoji:
+    /// `Term::input` 会把行尾格换到光标处再覆盖,不能误清刚拼好的基字(随机流 seed 579 回归)。
+    /// 以及最后一列带孤儿 `WIDE_CHAR` 时在倒数第二列拓宽也不得误清基字。
+    #[test]
+    fn 拓宽在_insert_模式行尾宽字符与末列孤儿宽字符时不抹基字() {
+        // 1) 6 列宽,填满 3 个宽字符「中宽字」(col 5 是 WIDE_CHAR_SPACER),回 col 0 开 INSERT 写 🇨🇳
+        let e = TerminalEmulator::new(TermSize::new(6, 3));
+        e.advance("中宽字\x1b[1;1H\x1b[4h🇨🇳".as_bytes());
+        assert_eq!(cell_at(&e, 0, 0), ("🇨🇳".into(), true));
+        assert_eq!(cell_at(&e, 0, 2), ("中".into(), true));
+        assert_eq!(cell_at(&e, 0, 4), ("宽".into(), true));
+
+        // 2) 6 列宽,开 INSERT 推一个宽字符到最后一列 col 5(孤儿 WIDE_CHAR),在 col 4 写 🇨🇳
+        let e2 = TerminalEmulator::new(TermSize::new(6, 3));
+        e2.advance("abcd中\x1b[1;1H\x1b[4hX\x1b[4l\x1b[1;5H🇨🇳".as_bytes());
+        assert_eq!(cell_at(&e2, 0, 4), ("🇨🇳".into(), true));
+        e2.with_term(|t| {
+            let row = &t.grid()[Line(0)];
+            assert!(row[Column(4)].flags.contains(Flags::WIDE_CHAR));
+            assert!(row[Column(5)].flags.contains(Flags::WIDE_CHAR_SPACER));
+        });
     }
 }

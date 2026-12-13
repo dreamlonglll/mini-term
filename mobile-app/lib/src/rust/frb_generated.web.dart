@@ -58,6 +58,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<PlatformInt64> dco_decode_StreamSink_i_64_Sse(dynamic raw);
+
+  @protected
   RustStreamSink<UiState> dco_decode_StreamSink_ui_state_Sse(dynamic raw);
 
   @protected
@@ -71,6 +74,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_16(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
   UiAssistFailReason dco_decode_box_autoadd_ui_assist_fail_reason(dynamic raw);
@@ -139,6 +148,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiTerminalScreen dco_decode_box_autoadd_ui_terminal_screen(dynamic raw);
+
+  @protected
+  UiTerminalViewport dco_decode_box_autoadd_ui_terminal_viewport(dynamic raw);
 
   @protected
   int dco_decode_i_32(dynamic raw);
@@ -236,6 +248,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
   UiAssistFailReason? dco_decode_opt_box_autoadd_ui_assist_fail_reason(
     dynamic raw,
   );
@@ -305,6 +323,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiTerminalScreen? dco_decode_opt_box_autoadd_ui_terminal_screen(dynamic raw);
+
+  @protected
+  UiTerminalViewport? dco_decode_opt_box_autoadd_ui_terminal_viewport(
+    dynamic raw,
+  );
 
   @protected
   (PlatformInt64, int) dco_decode_record_i_64_u_32(dynamic raw);
@@ -462,6 +485,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiTerminalSpan dco_decode_ui_terminal_span(dynamic raw);
 
   @protected
+  UiTerminalViewport dco_decode_ui_terminal_viewport(dynamic raw);
+
+  @protected
   UiUploadFileInput dco_decode_ui_upload_file_input(dynamic raw);
 
   @protected
@@ -502,6 +528,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<PlatformInt64> sse_decode_StreamSink_i_64_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<UiState> sse_decode_StreamSink_ui_state_Sse(
     SseDeserializer deserializer,
   );
@@ -517,6 +548,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
   UiAssistFailReason sse_decode_box_autoadd_ui_assist_fail_reason(
@@ -605,6 +642,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiTerminalScreen sse_decode_box_autoadd_ui_terminal_screen(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiTerminalViewport sse_decode_box_autoadd_ui_terminal_viewport(
     SseDeserializer deserializer,
   );
 
@@ -730,6 +772,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   UiAssistFailReason? sse_decode_opt_box_autoadd_ui_assist_fail_reason(
     SseDeserializer deserializer,
   );
@@ -811,6 +859,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   UiTerminalScreen? sse_decode_opt_box_autoadd_ui_terminal_screen(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UiTerminalViewport? sse_decode_opt_box_autoadd_ui_terminal_viewport(
     SseDeserializer deserializer,
   );
 
@@ -998,6 +1051,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UiTerminalSpan sse_decode_ui_terminal_span(SseDeserializer deserializer);
 
   @protected
+  UiTerminalViewport sse_decode_ui_terminal_viewport(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   UiUploadFileInput sse_decode_ui_upload_file_input(
     SseDeserializer deserializer,
   );
@@ -1048,6 +1106,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_i_64_Sse(
+    RustStreamSink<PlatformInt64> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_ui_state_Sse(
     RustStreamSink<UiState> self,
     SseSerializer serializer,
@@ -1067,6 +1131,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     PlatformInt64 self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_ui_assist_fail_reason(
@@ -1173,6 +1243,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ui_terminal_screen(
     UiTerminalScreen self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ui_terminal_viewport(
+    UiTerminalViewport self,
     SseSerializer serializer,
   );
 
@@ -1339,6 +1415,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_ui_assist_fail_reason(
     UiAssistFailReason? self,
     SseSerializer serializer,
@@ -1437,6 +1519,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ui_terminal_screen(
     UiTerminalScreen? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ui_terminal_viewport(
+    UiTerminalViewport? self,
     SseSerializer serializer,
   );
 
@@ -1680,6 +1768,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_ui_terminal_span(
     UiTerminalSpan self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ui_terminal_viewport(
+    UiTerminalViewport self,
     SseSerializer serializer,
   );
 

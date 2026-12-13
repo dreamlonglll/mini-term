@@ -16,6 +16,7 @@ import '../widgets/attachment_strip.dart';
 import '../widgets/mirror_widgets.dart';
 import '../widgets/rename_session_dialog.dart';
 import '../widgets/status_dot.dart';
+import '../widgets/streaming_terminal_view.dart';
 import '../widgets/terminal_view.dart';
 
 /// 实时对话镜像 & 终端视图页：
@@ -845,11 +846,17 @@ class _MirrorScreenState extends State<MirrorScreen> {
                     child: Column(
                       children: [
                         Expanded(
-                          child: TerminalViewWidget(
-                            controller: widget.controller,
-                            mirror: mirror,
-                            needsAttention: needsAttention && !offline,
-                          ),
+                          child: st.supportsTerminalStream
+                              ? StreamingTerminalViewWidget(
+                                  controller: widget.controller,
+                                  mirror: mirror,
+                                  needsAttention: needsAttention && !offline,
+                                )
+                              : TerminalViewWidget(
+                                  controller: widget.controller,
+                                  mirror: mirror,
+                                  needsAttention: needsAttention && !offline,
+                                ),
                         ),
                         if (mirror.receipt != null)
                           _ReceiptBanner(

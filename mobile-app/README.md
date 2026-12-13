@@ -5,8 +5,8 @@
 ## 架构概览
 
 - **Rust Core (`rust/`, crate `mt_mobile_core`)**：独立 Cargo 工作区（已加入根 `Cargo.toml` 的 `exclude`，不影响桌面端工作区构建与测试）。
-  - 直接跨工作区 path 依赖 `../../relay-server/protocol`，与桌面端/中转共享同一份协议定义，覆盖全部 v2 上/下行消息。
-  - 单 Actor Tokio 运行时驱动 WebSocket 连接（`tokio-tungstenite` + `rustls` + `webpki-roots`）、10s 握手超时、指数退避重连、前后台切回探活重连（保护活跃附件上传不误断）、多中转/多桌面配对管理、项目快照/增量合并、对话镜像归并、工具调用分组、单槽安全指令状态机（断线/超时落「结果未知」不自动重发）、256 KiB 停等流式分块上传状态机。
+  - 直接跨工作区 path 依赖 `../../relay-server/protocol` 与 `../../crates/mt-terminal`，与桌面端/中转共享同一份协议定义与终端 VT 模拟器（覆盖全部 v2 上/下行消息）。
+  - 单 Actor Tokio 运行时驱动 WebSocket 连接（`tokio-tungstenite` + `rustls` + `webpki-roots`）、10s 握手超时、指数退避重连、前后台切回探活重连（保护活跃附件上传不误断）、多中转/多桌面配对管理、项目快照/增量合并、对话镜像归并、工具调用分组、流式终端模拟器（5000 行本地回滚、Ack 窗口流控、FNV-1a 摘要自愈、断线按游标续接、30Hz tick 合帧与旧桌面快照自动降级）、单槽安全指令状态机（断线/超时落「结果未知」不自动重发）、256 KiB 停等流式分块上传状态机。
 - **原生通道（Android `NativeHost.kt`，引擎级、由 `MainActivity.kt` 挂载 / iOS `AppDelegate.swift` + `SceneDelegate.swift`）**：
   - `MethodChannel('com.miniterm.mini_term_mobile/native')` & `EventChannel('com.miniterm.mini_term_mobile/events')`；
   - 零额外第三方插件实现：外链白名单唤起、硬件图片按需压缩（长边 2048 / JPEG 85 / EXIF 校正 / 透明垫白）、冷/热启动深链接收（`miniterm://` 与 http/https）、系统级网络通断与 Wi-Fi/蜂窝切网监听（Android `ConnectivityManager` / iOS `NWPathMonitor`）、应用内在线更新所需的版本/ABI 探测、硬件加速文件 SHA-256 及 Android 私有 `FileProvider` 系统包安装器唤起。
@@ -14,7 +14,7 @@
   - 原生导航与返回手势、`RefreshIndicator` 下拉刷新、双向锚定零跳动分页滚动（`CustomScrollView(center: ...)` + 滚顶自动加载更早历史）、紧贴软键盘自适应输入栏；
   - 原生相机扫码（`mobile_scanner`）+ 粘贴配对链接实时校验（兼容桌面端现有二维码与 `miniterm://` 深链）；
   - Android Keystore / iOS Keychain 安全保存多台桌面端凭证（`flutter_secure_storage`；启动读取偶发失败时短间隔重试，Android 关闭应用备份并排除云备份与设备迁移）；
-  - 实时终端视图（文本重排 / 原屏网格双模式、ANSI 16 色与真彩色、长按复制文本、快捷确认条与 24 键应急栏）、项目历史会话浏览/搜索/预览/续接、`@` 文件与 `/` 技能补全、多源附件上传（拍照 / 相册 / 任意文件）及临时文件自动清理；
+  - 流式实时终端视图（`StreamingTerminalViewWidget`：本地 5000 行回滚惯性滑动与自定义滚动条、30Hz 按需重绘、alt screen 滚动回传桌面、文本重排 / 原屏网格双模式、ANSI 16 色与真彩色、完整缓冲复制、快捷确认条与 24 键应急栏；旧桌面/旧中转自动回退 `TerminalViewWidget` 快照视图）、项目历史会话浏览/搜索/预览/续接、`@` 文件与 `/` 技能补全、多源附件上传（拍照 / 相册 / 任意文件）及临时文件自动清理；
   - 亮/暗双主题、中/英双语即时切换、支持横向滚动 GFM 表格 / 外链唤起 / 一键复制代码块的 Markdown 渲染与大触控热区 AI 提问卡片。
 
 ## 系统通知与后台保持连接（Android）
@@ -121,3 +121,4 @@ Releases 里的 `Mini-Term-Mobile_<version>_ios-unsigned.ipa` 由 CI 在 macOS r
 - **阶段 1（已完成）**：FRB + Cargokit 双端骨架、扫码/粘贴链接配对、多中转多桌面切换、项目分组树与活跃 AI 会话列表、发起新会话与重命名、实时对话镜像（Markdown 代码块复制 / 工具调用折叠组 / 提问点选作答 / 单槽指令安全回执）。
 - **阶段 2（已完成）**：实时终端画面视图与移动端专用快捷键栏（`TerminalKey` / 文本重排 / 原屏网格 / 长按复制）、历史会话列表/预览/续接、`@` 文件与 `/` 技能补全、Rust 流式 256 KiB 分块附件上传与大图硬件压缩及临时文件自动清理、零跳动双向锚定分页滚动、横向滚动 GFM 表格与外链唤起。
 - **阶段 3（已完成）**：`miniterm://` 原生冷/热启动深链、Android/iOS 系统级断网/切网感知与即时重连、前后台与外部选择器/在途上传生命周期保护、mini-term 品牌图标与启动屏资产、Android 正式签名支持、iOS 局域网与 Bundle ID 就绪、CI 自动化检查集成、以及基于独立 `mobile-v*` tag 的应用内检查更新 / 流式下载 / 官方 SHA-256 校验 / Android 一键重启安装升级与发布流水线。
+- **阶段 4（已完成）**：流式实时终端（issue #116 方案 B）：跨工作区接入 `mt-terminal`，实现桌面 PTY 字节流增量同步、5000 行本地回滚惯性滚动、断线游标续接、alt screen 滚动回传与旧版桌面/中转无缝回退截屏视图。

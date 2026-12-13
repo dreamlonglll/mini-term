@@ -163,13 +163,34 @@ export type TerminalKey =
   | 'digit3'
   | 'digit4';
 
+/** 流式终端的续传游标(与 Rust 侧 `TerminalStreamCursor` 对齐) */
+export interface TerminalStreamCursor {
+  epoch: number;
+  seq: number;
+}
+
 /** 切入终端视图：按需订阅活跃 AI pane 的实时终端屏幕快照 */
 export interface MobileSubscribeTerminal {
   type: 'subscribeTerminal';
   paneId: string;
 }
 
-/** 退出终端视图：退订终端屏幕快照流 */
+/** 切入流式终端视图：订阅终端字节流(原生 App 用，PWA 不使用) */
+export interface MobileSubscribeTerminalStream {
+  type: 'subscribeTerminalStream';
+  paneId: string;
+  resume?: TerminalStreamCursor;
+}
+
+/** 流式终端确认：手机端已应用到指定 (epoch, seq)，推进桌面端流控窗口 */
+export interface MobileTerminalStreamAck {
+  type: 'terminalStreamAck';
+  paneId: string;
+  epoch: number;
+  seq: number;
+}
+
+/** 退出终端视图：退订终端屏幕快照或字节流 */
 export interface MobileUnsubscribeTerminal {
   type: 'unsubscribeTerminal';
   paneId: string;
@@ -181,6 +202,14 @@ export interface MobileSendTerminalKey {
   paneId: string;
   commandId: string;
   key: TerminalKey;
+}
+
+/** 在 alt screen 下转发滑动滚动（负数向上、正数向下；回执复用 commandReceipt） */
+export interface MobileTerminalScroll {
+  type: 'terminalScroll';
+  paneId: string;
+  commandId: string;
+  lines: number;
 }
 
 /** 输入框 `@` 文件引用补全请求 */
@@ -274,8 +303,11 @@ export type MobileToRelay =
   | MobileRequestSessionContent
   | MobileResumeAiSession
   | MobileSubscribeTerminal
+  | MobileSubscribeTerminalStream
+  | MobileTerminalStreamAck
   | MobileUnsubscribeTerminal
   | MobileSendTerminalKey
+  | MobileTerminalScroll
   | MobileRequestProjectFiles
   | MobileRequestProjectSkills
   | MobileUploadBegin
@@ -390,6 +422,8 @@ export interface MobileSessionsSnapshot {
   guiDrivers?: MobileGuiDriver[];
   /** 桌面端是否支持「PC 原生 GUI 会话」(旧桌面端 / 旧中转缺省 false) */
   supportsAgentSessions?: boolean;
+  /** 桌面端是否支持「终端字节流 + 手机端本地模拟器」(旧桌面端 / 旧中转缺省 false) */
+  supportsTerminalStream?: boolean;
 }
 
 export interface MobileSessionsDelta {
@@ -624,6 +658,40 @@ export interface MobileTerminalScreen {
   lines: TerminalLine[];
 }
 
+/** 流式终端全量快照（重置手机端模拟器，原生 App 用，PWA 不使用） */
+export interface MobileTerminalStreamReset {
+  type: 'terminalStreamReset';
+  paneId: string;
+  epoch: number;
+  seq: number;
+  cols: number;
+  rows: number;
+  /** 标准 base64 编码的 VT 重建字节 */
+  data: string;
+}
+
+/** 流式终端增量字节流（原生 App 用，PWA 不使用） */
+export interface MobileTerminalStreamData {
+  type: 'terminalStreamData';
+  paneId: string;
+  epoch: number;
+  seq: number;
+  endSeq: number;
+  /** 标准 base64 编码的增量字节 */
+  data: string;
+  /** 应用完本段后是否强制释放未闭合的同步块 */
+  syncRelease?: boolean;
+}
+
+/** 流式终端安静期屏幕摘要（16 位十六进制，用于分叉检测） */
+export interface MobileTerminalStreamDigest {
+  type: 'terminalStreamDigest';
+  paneId: string;
+  epoch: number;
+  seq: number;
+  digest: string;
+}
+
 export interface MobileProjectFile {
   path: string;
 }
@@ -706,6 +774,9 @@ export type RelayToMobile =
   | MobileSessionHistory
   | MobileSessionContent
   | MobileTerminalScreen
+  | MobileTerminalStreamReset
+  | MobileTerminalStreamData
+  | MobileTerminalStreamDigest
   | MobileProjectFiles
   | MobileProjectSkills
   | MobileUploadAck

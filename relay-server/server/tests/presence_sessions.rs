@@ -282,6 +282,7 @@ async fn snapshot_and_delta_are_routed_to_mobile() {
             supports_question_batch: true,
             gui_drivers: vec![],
             supports_agent_sessions: true,
+            supports_terminal_stream: true,
         },
     )
     .await;
@@ -297,6 +298,7 @@ async fn snapshot_and_delta_are_routed_to_mobile() {
             supports_question_batch: true,
             gui_drivers: vec![],
             supports_agent_sessions: true,
+            supports_terminal_stream: true,
         })
     );
 
@@ -336,6 +338,7 @@ async fn sessions_messages_without_mobile_are_dropped() {
             supports_question_batch: false,
             gui_drivers: vec![],
             supports_agent_sessions: false,
+            supports_terminal_stream: false,
         },
     )
     .await;

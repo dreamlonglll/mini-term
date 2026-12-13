@@ -76,7 +76,7 @@ tools/promo/build.sh
 | `sidecars/` | sidecar 二进制独立工作区（miniterm-hook / mt-ssh-mcp / mt-ssh-cli）。版本号自成语义——daemon 换代靠它判断，**不跟随主程序发版**，故不并入根 workspace。dev 下产物由 `scripts/stage-sidecars.mjs` 就位到主程序 exe 同目录（没有扩展清单时 exe 旁旧布局可信）；发布包里只有 `miniterm-hook` 随包，`mt-ssh-cli` / `mt-ssh-mcp` 是按需扩展 `ssh-tools`（见「按需扩展」） |
 | `relay-server/` | 移动端中转服务（axum），其 `protocol` crate 被 `mt-relay` 跨工作区 path 依赖 |
 | `mobile/` | 移动端 PWA（React + TS + Vite），产物由中转托管 |
-| `mobile-app/` | 原生移动端 App（Flutter + `flutter_rust_bridge` v2；`mobile-app/rust/` 为独立 Rust 工作区，直链 `relay-server/protocol` 并实现完整 v2 协议状态机、256 KiB 流式上传、`miniterm://` 深链；Android/iOS 原生通道承载外链、大图压缩、深链与网络感知；Android 另有 AI 完成 / 待处理系统通知与可选的「后台保持连接」前台服务，FlutterEngine 由进程持有（`EngineHolder`），完成信号是快照里桌面端下发的 `MobilePane.doneSeq`，见 `mobile-app/README.md`） |
+| `mobile-app/` | 原生移动端 App（Flutter + `flutter_rust_bridge` v2；`mobile-app/rust/` 为独立 Rust 工作区，直链 `relay-server/protocol` 与 `crates/mt-terminal`，实现完整 v2 协议状态机、5000 行本地流式终端模拟器（兼容旧快照降级）、256 KiB 流式上传、`miniterm://` 深链；Android/iOS 原生通道承载外链、大图压缩、深链与网络感知；Android 另有 AI 完成 / 待处理系统通知与可选的「后台保持连接」前台服务，FlutterEngine 由进程持有（`EngineHolder`），完成信号是快照里桌面端下发的 `MobilePane.doneSeq`，见 `mobile-app/README.md`） |
 
 ### crates/ 各 crate 职责
 
@@ -86,7 +86,7 @@ tools/promo/build.sh
 | `mt-service` | 进程内**无 GPUI** 服务运行时（见下文「服务层与 GUI 分离」）：终端会话运行时 `terminal_session`（PTY / 内置 SSH 链路 / 右键 SSH 接管层 / 输出闸 / VT 状态机 / AI 旁路 / OSC 应答与定时驱动，全部跑在 `mt_remote::shared_runtime_handle()` 上）、结构化 GUI AI 会话运行时 `agent_session`（`AgentSessionManager` 三驱动编排、冷态乐观回合、事件批归约、`agent_sessions.db` 条目级增量持久化与 300ms 合并写线程、草稿与排队持久化、历史分页、安全 Rewind / Fork、Goal 与提示建议）、核心状态模型与事件（`store`：`ProjectState` / `StoreEvent` / 重开记录 / 纯函数）、移动端中转引擎（`relay`：快照 / 镜像 / 二维码 / 启动器）、提醒状态机（`notify::DoneTracker` / `AlertPlan`）与远程推送（`remote_notify`）、扩展下载引擎（`extensions`）、共享 HTTP 客户端（`http`）、价格表拉取（`pricing`）、凭据封存接线（`secrets`）、版本自检（`update_check`）、SSH 活动抄送（`ssh_activity`）与子进程探测（`ssh_process`）。**不依赖 gpui / gpui-component / mt-ui**（`tests/layers.test.cjs` 守着），自动归入 Windows 快速单测集；`tests/headless_service_smoke.rs` 不起窗口跑真 PTY |
 | `mt-app-core` | `mt-app` 下沉的非 GPUI 应用域逻辑与服务层：SplitNode 布局树与序列化、任务标记、项目树与 SSH 分组纯逻辑、会话分支森林、PTY 槽位、config/layout 后台单写者、SSH 活动抄送协议、文件树/Git 监听与 diff 算法；GUI AI 会话纯逻辑（`agent_session/`：线程与条目模型、事件归约、行投影 diff、工具汇总与 diff 归一、文件路径 / 图片 / 数学公式切段、Composer 触发 / 序列化 / 排队 / Markdown 行键、分叉、Goal、导航与查找、聊天排版 token）；终端内置 SSH 的纯逻辑：输出闸（`output_gate`）、一条 SSH 链路的连接中状态机（`shell_link`：提示队列 / 行编辑 / 预输入 / Ctrl+C 取消）、终端内行编辑器（`line_input`）、右键接管的路由表 / 准入 / 等首屏（`ssh_takeover`）。不依赖 gpui / mt-ui / mt-remote（`unsafe_code = "forbid"`），自动归入 Windows 快速单测集 |
 | `mt-ui` | GPUI 渲染层：终端 view/element、主题桥。不含业务逻辑。**不依赖 mt-config / mt-i18n / mt-project**（前两者改得勤，一改就连带重编这两万多行；后者带 git2）：终端查找条文案由宿主注入（`TerminalSearchBar::new` 的 labels 参数），技术栈徽标按落盘字符串查表（`TechIcon::new(kind.as_str())`）。内嵌 Nerd Font 图标字体（`assets/fonts/`，`terminal/symbols.rs`）：Windows 上 gpui 的回退表只认系统已装字体，内嵌字体进不去，所以是渲染层逐格把主字体缺的私用区图标换成该字体的 run，不是往 `font_fallbacks` 里加名字 |
-| `mt-terminal` | VT 状态机 + grid 模型（alacritty_terminal 封装）。不依赖 gpui |
+| `mt-terminal` | VT 状态机 + grid 模型（alacritty_terminal 封装）+ 移动端字节流镜像（`mirror/`：按需 4 MiB 环形日志、VT 状态快照、分批无关 `sync_cut`、FNV-1a 屏幕摘要）+ 自 `mt-ui` 下沉的按键/鼠标/滚轮编码（`mouse.rs`，含远程 `encode_remote_scroll`）。不依赖 gpui |
 | `mt-pty` | PTY 生命周期（spawn/read/write/resize/kill）+ 便携 ConPTY 预载（`conpty.rs`，从 exe 旁 `portable-conpty/` LoadLibrary 预载；mt-app `main()` 启动时调一次，必须早于任何 spawn） |
 | `mt-ai` | AI 感知：hook server（权威）、hook 注册（`hook_registry.rs`）、输入检测降级（`detect.rs`）、状态判定（`monitor.rs`/`perception.rs`）、会话记录读取（`sessions.rs`；本机 / WSL 历史与分支树按 `sessions/sources.rs` 的来源表遍历）、会话扫描范围（`scan_scope.rs`，见下文「会话记录扫描范围」）、SSH 工具 skill 按项目启停（`ssh_registry.rs`）。两个 registry 共动 `~/.claude/settings.json`，读改写统一走 `claude_settings.rs`（原子写 + 进程内串行） |
 | `mt-project` | 文件树、目录监听、搜索、Git（git2，vendored-openssl 必须保留；含 `git/checkpoint.rs` 非侵入式内存 index 快照、commit ref、P0-6 安全回滚与按会话清理）、外部编辑器、WSL 发行版枚举、技术栈探测与 `ProjectKind` 枚举（`project_kind`；枚举与 mt-ui 的徽标形状表同由 `crates/mt-ui/tools/gen_tech_icons.mjs` 生成，禁止手改） |
@@ -98,7 +98,7 @@ tools/promo/build.sh
 | `mt-theme-packs` | 外置主题包的文件层：`themes/` 目录的列举 / 导入(zip + manifest sha256 校验) / 删除 / 资源读取。自 mt-config 拆出，好让 mt-ui 不经 mt-config 连带依赖 rusqlite；依赖表只许 anyhow/serde/serde_json/sha2/zip |
 | `mt-layout` | 界面布局持久化(`layout.db`,rusqlite):三栏比例 / 每项目分屏树 / 窗口几何。分屏树整棵存 JSON 不拆关系表,理由见模块注释 |
 | `mt-i18n` | 双语文案层。**字典源头是 `locales/*.ts`**（TS 对象字面量，随 Tauri 版下线迁入），`src/dict.rs` 由 `tools/gen_from_ts.mjs` 生成——**禁止手改 dict.rs**，改文案改 locales 后重跑生成器，`tests/consistency.rs` 的对账常量随之更新 |
-| `mt-relay` | 移动端中转桌面侧：出站 WSS 长连、配对、项目快照/增量、对话镜像（`mirror.rs`）、移动端指令写穿 |
+| `mt-relay` | 移动端中转桌面侧：出站 WSS 长连、配对、项目快照/增量、对话镜像（`mirror.rs`）、旧版终端截屏与新版流式终端推送（`relay/terminal_stream.rs` + `TerminalScroll` 编码）、移动端指令写穿 |
 | `mt-ssh` | 共享 SSH 通信层（russh 持久会话池 + SFTP 原语），主程序与 sidecar 共用；建连只看连接配置本身（`target.rs`）。⚠️ `~/.ssh` 里**只碰 `known_hosts`**：不读 `~/.ssh/config`（不认别名 / ProxyJump）、不试默认私钥 `~/.ssh/id_*`（用户明确要求，曾加过又撤回，别加回来）。`auth.rs` 依次试连接私钥 / ssh-agent / 密码、`known_hosts.rs` 认通配与 `@revoked`、`transport.rs` 建连整段限时且超时掐断传输；密码信封在 `pool::authenticate` 解开。终端里的交互式 shell 在 `shell.rs`（`open_shell` → `ShellSession`）：每个终端独占一条连接、开 pty + `shell` / `exec`，首见主机的 yes/no/指纹、密码、keyboard-interactive、私钥口令经 `ShellPrompt` 通道交给宿主在终端里问（`interact.rs` / `key_unlock.rs`，等用户的时间不计入建连超时）；建连 + 认证与会话池共用 `connect.rs`，池 / 「测试连接」/ sidecar 不带提示器，行为不变 |
 | `mt-remote` | SSH 远程项目的服务层：SFTP 文件树 / 读写 / 上传下载 / 删除、远程 AI 会话扫描、远程 pane 启动预检。managed Git 负责平台匹配的 helper 部署（本机 helper 经 `mt_extensions::locate` 找；找不到是类型化的 `REMOTE_GIT_HELPER_MISSING`，在部署 deadline 之外调 mt-service 注入的补齐器（`set_helper_provisioner`）下载后自动重试一次，`missing_helper()` 解出缺的平台）、项目级授权校验（默认拒绝，绑定 SSH 端点与远端根目录，变化即重新授权）、托管 SSH Git 会话与身份失效；写结果未知时阻止后续写入，支持原通道 barrier/proof 核对及通道丢失后的只读快照，两条路径均须用户明确确认且重核快照有效性后恢复，不自动重放写操作，不将丢失原通道后的确认视为旧进程已退出。自持小 tokio 运行时，保留同步阻塞核心入口；托管 Git 的阻塞调用经异步 `run_git` 入口交给自有执行器，调用方只 await。终端内置 SSH 的宿主层在 `terminal_shell.rs`：`open_terminal_shell` 当场把 `mt_ssh::open_shell` spawn 到共享运行时（返回的 `OpeningShell` drop 即中止建连），提示通道包成不含 tokio 类型的 `TerminalPrompts` / `PromptReply`（mt-app 不直接依赖 tokio / mt-ssh），远程 pane 与右键接管的 shell 请求（`remote_shell_request` / `login_shell_request`，TERM=xterm-256color，env 只带 `COLORTERM` 与本机有的 `LANG`）；系统 OpenSSH 回退仍是 `prepare_remote_launch`。不依赖 gpui |
 | `mt-secret` | SSH 密码封存：AES-256-GCM 信封 + `credential.key` 主密钥（Windows DPAPI / Unix 0600）。在 mt-core 之上，经 mt-ssh 进入 sidecar，依赖表只许 mt-core/ring/base64/serde/serde_json/zeroize（Windows 另加 DPAPI 用的 windows-sys） |
@@ -119,6 +119,10 @@ tools/promo/build.sh
 reader 线程读 PTY 字节直接喂 `mt-terminal` 的 VT 状态机，UI 按帧取 grid 渲染。
 原 Tauri 版的 16ms 批缓冲 / 有界 channel / 4MB-1MB 双水位背压 / 30s 超时兜底整套
 是为 WebView IPC 边界造的，已随架构作废；孤儿 PTY 回收同理（单进程无失引用链路）。
+`Parser::advance` 同时维护移动端字节流镜像钩子（`mirror/`）：先补齐跨分片的半截 UTF-8
+并按 BSU/ESU 与 2 MiB 溢出截口切段（`sync_cut`，SIMD `memchr(0x1b)` 快路径），确保
+桌面端与手机端分批不同也状态一致；4 MiB 环形字节日志只在有移动端订阅时分配，退订宽限
+60s 后释放。
 
 Windows 本地 pane 多一层输入协议：ConPTY 启动时发 `CSI ? 9001h` 请求
 win32-input-mode，`mt-terminal` 跟踪该模式（`TerminalEmulator::win32_input_mode`）。
@@ -306,6 +310,7 @@ hook 上报（`mt-ai::hook_server`）一旦启用即为权威，退出以 Sessio
 
 - `relay-server/protocol`：桌面端、中转与原生移动端 App（`mobile-app/rust`）共享的协议消息 crate（JSON over WebSocket，serde camelCase，版本号握手校验，当前 v2）；PWA 侧 TypeScript 类型在 `mobile/src/protocol.ts` 手写镜像，两侧字段必须同步维护
 - `relay-server/server`：axum 中转，只做转发不落盘；桌面端接入需携带 `MT_RELAY_DESKTOP_KEY`（未配置即拒绝一切桌面连接，fail-closed）
+- **流式实时终端（仅原生 App，issue #116 方案 B）**：桌面端在 `SessionsSnapshot` 宣告 `supports_terminal_stream` 能力门控；原生 App 收到后走 `SubscribeTerminalStream` → `TerminalStreamReset`（VT 快照，默认 3000 行历史）+ `TerminalStreamData`（原始 PTY 字节增量，512 KiB / 32 条在途窗口由 `TerminalStreamAck` 流控）+ `TerminalStreamDigest`（2s 静止后 FNV-1a 摘要对账防分叉），在手机端 `mt-terminal` 中维护 5000 行本地回滚、30Hz tick 合帧与惯性滚动，支持断线 `resume` 续接；alt screen 下纵向滑动经 `TerminalScroll` 由桌面端按鼠标报告/应用光标键模式编码写回 PTY。旧桌面或旧中转（字段缺省 `false`）自动降级到旧 `SubscribeTerminal` / `TerminalScreen` 截屏路径；PWA 保持截屏路径并在列表与终端视图附「在 App 中打开」引导
 - **AI 启动器**：桌面端配置的具名 `{名称, shell?, 命令}`，移动端只按 id 引用、看得到名字，命令文本从不经过移动端或中转（ADR 0002 的边界）
 - 部署见 `docs/deploy-relay.zh-CN.md`（英文版 `docs/deploy-relay.md`）
 

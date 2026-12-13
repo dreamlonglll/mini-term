@@ -10,10 +10,10 @@
 //!   标准 16 色编码成 `"ansi:0"`..`"ansi:15"`（由展示侧随亮暗主题着色），256 色与真彩色
 //!   编码成 `"#rrggbb"`。
 
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
@@ -163,6 +163,96 @@ fn color_slot(palette: &Colors, idx: usize, dim: bool) -> (Option<String>, bool)
     }
 }
 
+/// grid 的一行转成样式分段 —— [`TerminalEmulator::screen_snapshot`] 的逐行口径,手机端按
+/// 视口取行时也用它,两处同一份。
+///
+/// 保留到最后一个有字或有背景 / 反显的格子(行尾纯空白裁掉);宽字符的占位格跳过;同样式
+/// 的相邻格合并成一段,默认色省略。`columns` 是终端列数,`palette` 取 `Term::colors()`。
+pub fn row_spans(row: &Row<Cell>, columns: usize, palette: &Colors) -> Vec<ScreenSpan> {
+    // 找行尾最后一个需要保留的列：保留有非空字符或有背景/反显样式的格子
+    let mut last_kept: Option<usize> = None;
+    for col in (0..columns).rev() {
+        let cell = &row[Column(col)];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let has_bg =
+            cell.bg != Color::Named(NamedColor::Background) || cell.flags.contains(Flags::INVERSE);
+        let has_text = cell.c != ' ' || cell.zerowidth().is_some_and(|zw| !zw.is_empty());
+        if has_text || has_bg {
+            last_kept = Some(col);
+            break;
+        }
+    }
+
+    let mut spans: Vec<ScreenSpan> = Vec::new();
+    if let Some(end_col) = last_kept {
+        let mut cur_style: Option<CellStyle> = None;
+        let mut cur_text = String::new();
+
+        for col in 0..=end_col {
+            let cell = &row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let (fg, fg_dim) = encode_color(cell.fg, palette, true);
+            let (bg, _) = encode_color(cell.bg, palette, false);
+            let style = CellStyle {
+                fg,
+                bg,
+                bold: cell.flags.contains(Flags::BOLD),
+                dim: cell.flags.contains(Flags::DIM) || fg_dim,
+                inverse: cell.flags.contains(Flags::INVERSE),
+            };
+            if cur_style.as_ref() != Some(&style) {
+                if let Some(prev) = cur_style.take() {
+                    spans.push(ScreenSpan {
+                        text: std::mem::take(&mut cur_text),
+                        fg: prev.fg,
+                        bg: prev.bg,
+                        bold: prev.bold,
+                        dim: prev.dim,
+                        inverse: prev.inverse,
+                    });
+                }
+                cur_style = Some(style);
+            }
+            cur_text.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &ch in zw {
+                    cur_text.push(ch);
+                }
+            }
+        }
+        if let Some(prev) = cur_style {
+            // 仅当末尾全空白且无背景时兜底裁掉（正常 last_kept 已确保不会发生）
+            if !cur_text.is_empty() && (!prev.is_plain_bg() || !cur_text.is_empty()) {
+                spans.push(ScreenSpan {
+                    text: cur_text,
+                    fg: prev.fg,
+                    bg: prev.bg,
+                    bold: prev.bold,
+                    dim: prev.dim,
+                    inverse: prev.inverse,
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// 这一行是不是被终端折到下一行的(行尾格带 `WRAPLINE`)。下一行的
+/// [`ScreenLine::wrapped`] 就是它。
+pub fn row_wraps(row: &Row<Cell>, columns: usize) -> bool {
+    columns > 0 && row[Column(columns - 1)].flags.contains(Flags::WRAPLINE)
+}
+
 impl TerminalEmulator {
     /// 提取当前终端屏幕快照（含有限回滚历史与样式分段）。
     ///
@@ -194,89 +284,11 @@ impl TerminalEmulator {
         for idx in 0..total {
             let line_num = idx as i32 - hist_count as i32;
             let row = &grid[Line(line_num)];
-
-            // 找行尾最后一个需要保留的列：保留有非空字符或有背景/反显样式的格子
-            let mut last_kept: Option<usize> = None;
-            for col in (0..cols).rev() {
-                let cell = &row[Column(col)];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-                let has_bg = cell.bg != Color::Named(NamedColor::Background)
-                    || cell.flags.contains(Flags::INVERSE);
-                let has_text = cell.c != ' ' || cell.zerowidth().is_some_and(|zw| !zw.is_empty());
-                if has_text || has_bg {
-                    last_kept = Some(col);
-                    break;
-                }
-            }
-
-            let mut spans: Vec<ScreenSpan> = Vec::new();
-            if let Some(end_col) = last_kept {
-                let mut cur_style: Option<CellStyle> = None;
-                let mut cur_text = String::new();
-
-                for col in 0..=end_col {
-                    let cell = &row[Column(col)];
-                    if cell
-                        .flags
-                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                    {
-                        continue;
-                    }
-                    let (fg, fg_dim) = encode_color(cell.fg, palette, true);
-                    let (bg, _) = encode_color(cell.bg, palette, false);
-                    let style = CellStyle {
-                        fg,
-                        bg,
-                        bold: cell.flags.contains(Flags::BOLD),
-                        dim: cell.flags.contains(Flags::DIM) || fg_dim,
-                        inverse: cell.flags.contains(Flags::INVERSE),
-                    };
-                    if cur_style.as_ref() != Some(&style) {
-                        if let Some(prev) = cur_style.take() {
-                            spans.push(ScreenSpan {
-                                text: std::mem::take(&mut cur_text),
-                                fg: prev.fg,
-                                bg: prev.bg,
-                                bold: prev.bold,
-                                dim: prev.dim,
-                                inverse: prev.inverse,
-                            });
-                        }
-                        cur_style = Some(style);
-                    }
-                    cur_text.push(cell.c);
-                    if let Some(zw) = cell.zerowidth() {
-                        for &ch in zw {
-                            cur_text.push(ch);
-                        }
-                    }
-                }
-                if let Some(prev) = cur_style {
-                    // 仅当末尾全空白且无背景时兜底裁掉（正常 last_kept 已确保不会发生）
-                    if !cur_text.is_empty() && (!prev.is_plain_bg() || !cur_text.is_empty()) {
-                        spans.push(ScreenSpan {
-                            text: cur_text,
-                            fg: prev.fg,
-                            bg: prev.bg,
-                            bold: prev.bold,
-                            dim: prev.dim,
-                            inverse: prev.inverse,
-                        });
-                    }
-                }
-            }
-
-            let this_wraps_next = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
             lines.push(ScreenLine {
-                spans,
+                spans: row_spans(row, cols, palette),
                 wrapped: prev_wrapped,
             });
-            prev_wrapped = this_wraps_next;
+            prev_wrapped = row_wraps(row, cols);
         }
 
         // 主屏裁掉光标行以下的纯空白尾行，手机竖屏阅读更紧凑（至少保留到光标行）

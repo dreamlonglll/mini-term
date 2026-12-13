@@ -469,6 +469,7 @@ async fn snapshot_supports_attachments_flag_is_forwarded() {
                 supports_question_batch: supports_attachments,
                 gui_drivers: vec![],
                 supports_agent_sessions: supports_attachments,
+                supports_terminal_stream: supports_attachments,
             },
         )
         .await;
@@ -484,6 +485,7 @@ async fn snapshot_supports_attachments_flag_is_forwarded() {
                 supports_question_batch: supports_attachments,
                 gui_drivers: vec![],
                 supports_agent_sessions: supports_attachments,
+                supports_terminal_stream: supports_attachments,
             })
         );
     }

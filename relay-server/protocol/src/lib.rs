@@ -249,6 +249,14 @@ pub struct TerminalLine {
     pub wrapped: bool,
 }
 
+/// 移动端流式终端的续传位置：代号 + 流序号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalStreamCursor {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
 /// 移动端可在终端视图下向活跃 AI pane 发送的应急特殊按键白名单。
 /// 桌面端按目标终端当前 `TermMode`（如 `APP_CURSOR`）编码为对应字节写入 PTY。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +509,9 @@ pub enum DesktopToRelay {
         /// 桌面端是否支持「PC 原生 GUI 会话」(实时流式更新、审批卡片回复、停止回合与发起 GUI 会话)。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_agent_sessions: bool,
+        /// 桌面端是否支持「终端字节流 + 手机端本地模拟器」(旧桌面端 / 旧中转缺省 false)。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_terminal_stream: bool,
     },
     /// 活跃 AI 会话结构增量:整项目 upsert + 项目移除。
     SessionsDelta {
@@ -585,6 +596,35 @@ pub enum DesktopToRelay {
         alt_screen: bool,
         #[serde(default)]
         lines: Vec<TerminalLine>,
+    },
+    /// 流式终端全量快照（重置手机端模拟器）：`data` 为标准 base64 编码的 VT 重建字节，
+    /// `seq` 为该快照对应的流位置，后续 `TerminalStreamData` 从这里接续。
+    TerminalStreamReset {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        data: String,
+    },
+    /// 流式终端增量数据：`[seq, end_seq)` 为本段覆盖的流区间（剔除 OSC 52 后 `end_seq - seq`
+    /// 可能大于 `data` 解码后的字节数）；`data` 为标准 base64 编码；`sync_release` 为真表示
+    /// 手机端应用完本段字节后应强制释放未闭合的同步块。
+    TerminalStreamData {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+        end_seq: u64,
+        data: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sync_release: bool,
+    },
+    /// 流式终端安静期屏幕摘要：供手机端校验本地模拟器是否与桌面端分叉（16 位小写十六进制）。
+    TerminalStreamDigest {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+        digest: String,
     },
     /// 项目内文件引用候选列表响应（仅相对路径，不含正文）。
     ProjectFiles {
@@ -742,13 +782,31 @@ pub enum RelayToDesktop {
     },
     /// 移动端切入终端视图：订阅指定活跃 AI pane 的终端屏幕快照流。
     SubscribeTerminal { pane_id: String },
-    /// 移动端退出终端视图或断线时由中转代发：退订终端屏幕快照流。
+    /// 移动端切入流式终端视图：订阅指定活跃 AI pane 的终端字节流（可选带续传游标）。
+    SubscribeTerminalStream {
+        pane_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<TerminalStreamCursor>,
+    },
+    /// 移动端流式终端确认：已应用至 `(epoch, seq)`，用于推进桌面端流控窗口。
+    TerminalStreamAck {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+    },
+    /// 移动端退出终端视图或断线时由中转代发：退订终端快照流或字节流。
     UnsubscribeTerminal { pane_id: String },
     /// 移动端在终端视图下发送应急特殊按键（回执复用 CommandReceipt）。
     SendTerminalKey {
         pane_id: String,
         command_id: String,
         key: TerminalKey,
+    },
+    /// 移动端在 alt screen 下滑动转发滚动事件（负数向上，正数向下；回执复用 CommandReceipt）。
+    TerminalScroll {
+        pane_id: String,
+        command_id: String,
+        lines: i32,
     },
     /// 移动端输入框 `@` 补全：按查询词检索目标 pane 所属项目的文件相对路径。
     RequestProjectFiles {
@@ -886,13 +944,31 @@ pub enum MobileToRelay {
     },
     /// 切入终端视图：按需订阅活跃 AI pane 的实时终端屏幕快照。
     SubscribeTerminal { pane_id: String },
-    /// 退出终端视图：停止推送终端屏幕快照。
+    /// 切入流式终端视图：按需订阅活跃 AI pane 的终端字节流（断线重连时可携带 `resume` 续传）。
+    SubscribeTerminalStream {
+        pane_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<TerminalStreamCursor>,
+    },
+    /// 流式终端确认：手机端已将字节流应用至 `(epoch, seq)`，通知桌面端推进发流窗口。
+    TerminalStreamAck {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+    },
+    /// 退出终端视图：停止推送终端屏幕快照或字节流。
     UnsubscribeTerminal { pane_id: String },
     /// 发送应急特殊按键（Esc / Ctrl+C / 方向键 / Tab / Shift+Tab 等），回执复用 CommandReceipt。
     SendTerminalKey {
         pane_id: String,
         command_id: String,
         key: TerminalKey,
+    },
+    /// 在 alt screen 下转发滑动滚动（负数向上，正数向下），回执复用 CommandReceipt。
+    TerminalScroll {
+        pane_id: String,
+        command_id: String,
+        lines: i32,
     },
     /// 输入框 `@` 文件引用补全请求。
     RequestProjectFiles {
@@ -995,6 +1071,9 @@ pub enum RelayToMobile {
         /// 桌面端是否支持「PC 原生 GUI 会话」(旧桌面端 / 旧中转缺省 false)。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_agent_sessions: bool,
+        /// 桌面端是否支持「终端字节流 + 手机端本地模拟器」(旧桌面端 / 旧中转缺省 false)。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_terminal_stream: bool,
     },
     /// 活跃 AI 会话结构增量(转发自桌面端)。
     SessionsDelta {
@@ -1076,6 +1155,32 @@ pub enum RelayToMobile {
         alt_screen: bool,
         #[serde(default)]
         lines: Vec<TerminalLine>,
+    },
+    /// 流式终端全量快照（转发自桌面端，仅已订阅终端视图时路由）。
+    TerminalStreamReset {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        data: String,
+    },
+    /// 流式终端增量字节流（转发自桌面端，仅已订阅终端视图时路由）。
+    TerminalStreamData {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+        end_seq: u64,
+        data: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sync_release: bool,
+    },
+    /// 流式终端安静期屏幕摘要（转发自桌面端，仅已订阅终端视图时路由）。
+    TerminalStreamDigest {
+        pane_id: String,
+        epoch: u64,
+        seq: u64,
+        digest: String,
     },
     /// `@` 文件补全响应（转发自桌面端，或桌面离线时中转直接拒绝）。
     ProjectFiles {
@@ -1390,11 +1495,13 @@ mod tests {
                 name: "Claude Code".into(),
             }],
             supports_agent_sessions: true,
+            supports_terminal_stream: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""supportsAttachments":true"#), "{json}");
         assert!(json.contains(r#""supportsQuestionBatch":true"#), "{json}");
         assert!(json.contains(r#""supportsAgentSessions":true"#), "{json}");
+        assert!(json.contains(r#""supportsTerminalStream":true"#), "{json}");
         assert!(
             json.contains(r#""guiDrivers":[{"id":"claude","name":"Claude Code"}]"#),
             "{json}"
@@ -1436,6 +1543,7 @@ mod tests {
             supports_question_batch: false,
             gui_drivers: vec![],
             supports_agent_sessions: false,
+            supports_terminal_stream: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""panes":[]"#) && json.contains(r#""canStartSession":false"#), "{json}");
@@ -1448,6 +1556,7 @@ mod tests {
         assert!(!json.contains("supportsQuestionBatch"), "{json}");
         assert!(!json.contains("guiDrivers"), "{json}");
         assert!(!json.contains("supportsAgentSessions"), "{json}");
+        assert!(!json.contains("supportsTerminalStream"), "{json}");
         assert_eq!(serde_json::from_str::<RelayToMobile>(&json).unwrap(), msg);
 
         // 旧桌面端发来的不带新能力位的快照按 false 解析
@@ -1464,6 +1573,7 @@ mod tests {
                 supports_question_batch: false,
                 gui_drivers: vec![],
                 supports_agent_sessions: false,
+                supports_terminal_stream: false,
             }
         );
     }
@@ -2479,6 +2589,167 @@ mod tests {
             json.len() < 512 * 1024,
             "chunk frame too large: {}",
             json.len()
+        );
+    }
+
+    #[test]
+    fn terminal_stream_messages_round_trip_camel_case() {
+        let sub_fresh = MobileToRelay::SubscribeTerminalStream {
+            pane_id: "pane-1".into(),
+            resume: None,
+        };
+        let json = serde_json::to_string(&sub_fresh).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"subscribeTerminalStream","paneId":"pane-1"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<RelayToDesktop>(&json).unwrap(),
+            RelayToDesktop::SubscribeTerminalStream {
+                pane_id: "pane-1".into(),
+                resume: None,
+            }
+        );
+
+        let sub_resume = MobileToRelay::SubscribeTerminalStream {
+            pane_id: "pane-1".into(),
+            resume: Some(TerminalStreamCursor {
+                epoch: 7,
+                seq: 4096,
+            }),
+        };
+        let json = serde_json::to_string(&sub_resume).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"subscribeTerminalStream","paneId":"pane-1","resume":{"epoch":7,"seq":4096}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MobileToRelay>(&json).unwrap(),
+            sub_resume
+        );
+
+        let ack = MobileToRelay::TerminalStreamAck {
+            pane_id: "pane-1".into(),
+            epoch: 7,
+            seq: 8192,
+        };
+        let json = serde_json::to_string(&ack).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"terminalStreamAck","paneId":"pane-1","epoch":7,"seq":8192}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<RelayToDesktop>(&json).unwrap(),
+            RelayToDesktop::TerminalStreamAck {
+                pane_id: "pane-1".into(),
+                epoch: 7,
+                seq: 8192,
+            }
+        );
+
+        let scroll = MobileToRelay::TerminalScroll {
+            pane_id: "pane-1".into(),
+            command_id: "cmd-9".into(),
+            lines: -3,
+        };
+        let json = serde_json::to_string(&scroll).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"terminalScroll","paneId":"pane-1","commandId":"cmd-9","lines":-3}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<RelayToDesktop>(&json).unwrap(),
+            RelayToDesktop::TerminalScroll {
+                pane_id: "pane-1".into(),
+                command_id: "cmd-9".into(),
+                lines: -3,
+            }
+        );
+
+        let reset = DesktopToRelay::TerminalStreamReset {
+            pane_id: "pane-1".into(),
+            epoch: 7,
+            seq: 120,
+            cols: 120,
+            rows: 36,
+            data: "aGVsbG8=".into(),
+        };
+        let json = serde_json::to_string(&reset).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"terminalStreamReset","paneId":"pane-1","epoch":7,"seq":120,"cols":120,"rows":36,"data":"aGVsbG8="}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<RelayToMobile>(&json).unwrap(),
+            RelayToMobile::TerminalStreamReset {
+                pane_id: "pane-1".into(),
+                epoch: 7,
+                seq: 120,
+                cols: 120,
+                rows: 36,
+                data: "aGVsbG8=".into(),
+            }
+        );
+
+        let data_plain = DesktopToRelay::TerminalStreamData {
+            pane_id: "pane-1".into(),
+            epoch: 7,
+            seq: 120,
+            end_seq: 130,
+            data: "d29ybGQ=".into(),
+            sync_release: false,
+        };
+        let json = serde_json::to_string(&data_plain).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"terminalStreamData","paneId":"pane-1","epoch":7,"seq":120,"endSeq":130,"data":"d29ybGQ="}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<RelayToMobile>(&json).unwrap(),
+            RelayToMobile::TerminalStreamData {
+                pane_id: "pane-1".into(),
+                epoch: 7,
+                seq: 120,
+                end_seq: 130,
+                data: "d29ybGQ=".into(),
+                sync_release: false,
+            }
+        );
+
+        let data_sync = DesktopToRelay::TerminalStreamData {
+            pane_id: "pane-1".into(),
+            epoch: 7,
+            seq: 130,
+            end_seq: 131,
+            data: String::new(),
+            sync_release: true,
+        };
+        let json = serde_json::to_string(&data_sync).unwrap();
+        assert!(json.contains(r#""syncRelease":true"#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<DesktopToRelay>(&json).unwrap(),
+            data_sync
+        );
+
+        let digest = DesktopToRelay::TerminalStreamDigest {
+            pane_id: "pane-1".into(),
+            epoch: 7,
+            seq: 131,
+            digest: "0123456789abcdef".into(),
+        };
+        let json = serde_json::to_string(&digest).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"terminalStreamDigest","paneId":"pane-1","epoch":7,"seq":131,"digest":"0123456789abcdef"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<RelayToMobile>(&json).unwrap(),
+            RelayToMobile::TerminalStreamDigest {
+                pane_id: "pane-1".into(),
+                epoch: 7,
+                seq: 131,
+                digest: "0123456789abcdef".into(),
+            }
         );
     }
 }

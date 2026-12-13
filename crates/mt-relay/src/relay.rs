@@ -20,7 +20,7 @@ use mt_relay_protocol::{
     ApprovalAction, AssistFailReason, CommandFailReason, DesktopRejectReason, DesktopToRelay,
     HistoryFailReason, MirrorMessage, MobileHistorySession, MobileLauncher, MobilePane,
     MobileProject, PROTOCOL_VERSION, QuestionAnswerItem, RelayToDesktop, StartSessionFailReason,
-    TerminalKey,
+    TerminalKey, TerminalStreamCursor,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -34,7 +34,11 @@ use crate::mirror::{
 };
 use crate::util::is_wsl_unc_path;
 
+mod terminal_stream;
 mod upload;
+use terminal_stream::{
+    StreamTiming, TerminalStreamSub, handle_terminal_scroll, terminal_stream_task,
+};
 pub use upload::{UploadLandError, UploadLanded, UploadLanding, UploadReceivedPayload};
 
 /// 握手 ack 等待超时。
@@ -485,6 +489,10 @@ pub struct MobileRelayManager {
     mirror_subs: Mutex<HashMap<String, MirrorSub>>,
     /// 已订阅终端屏幕快照流的 pane 集合
     terminal_subs: Mutex<HashMap<String, TerminalSub>>,
+    /// 已订阅流式终端字节流的 pane 集合（与 `terminal_subs` 对同一 pane 互斥）
+    terminal_stream_subs: Mutex<HashMap<String, TerminalStreamSub>>,
+    /// 流式终端推送的定时与窗口参数（生产恒为 [`StreamTiming::DEFAULT`]，单测改短）
+    stream_timing: StreamTiming,
     /// 历史会话只读预览的单槽分页缓存(断线清空)
     history_preview_cache: Mutex<Option<HistoryPreviewCache>>,
     /// 每 pane 最近成功写入的移动端指令原文:会话记录回流时把匹配的
@@ -525,6 +533,8 @@ impl MobileRelayManager {
             pane_drivers: Mutex::new(HashMap::new()),
             mirror_subs: Mutex::new(HashMap::new()),
             terminal_subs: Mutex::new(HashMap::new()),
+            terminal_stream_subs: Mutex::new(HashMap::new()),
+            stream_timing: StreamTiming::DEFAULT,
             history_preview_cache: Mutex::new(None),
             recent_mobile_cmds: Mutex::new(HashMap::new()),
             command_tail: Mutex::new(None),
@@ -673,6 +683,14 @@ impl MobileRelayManager {
                 }
             }
         }
+        {
+            let stream_subs = self.terminal_stream_subs.lock();
+            for id in stream_subs.keys() {
+                if !pane_paths.contains_key(id) {
+                    gone_set.insert(id.clone());
+                }
+            }
+        }
         for pane_id in gone_set {
             self.unsubscribe_pane(&pane_id);
             self.unsubscribe_terminal(&pane_id);
@@ -763,17 +781,23 @@ impl MobileRelayManager {
         }
     }
 
-    /// 撤销单个终端屏幕快照订阅(幂等)。
+    /// 撤销单个终端屏幕快照 / 流式终端订阅(幂等)。
     fn unsubscribe_terminal(&self, pane_id: &str) {
         if let Some(sub) = self.terminal_subs.lock().remove(pane_id) {
             let _ = sub.cancel_tx.send(true);
         }
+        if let Some(sub) = self.terminal_stream_subs.lock().remove(pane_id) {
+            let _ = sub.cancel_tx.send(true);
+        }
     }
 
-    /// 移动端刚对这个 pane 有过操作(按键 / 指令 / 点选作答):它的终端推送回最快档并当场
+    /// 移动端刚对这个 pane 有过操作(按键 / 指令 / 点选作答 / 滑动):它的终端推送回最快档并当场
     /// 查一轮,回显不吃慢档的延迟(见 [`TerminalPacer`])。没订阅终端视图就什么都不做。
     fn kick_terminal(&self, pane_id: &str) {
         if let Some(sub) = self.terminal_subs.lock().get(pane_id) {
+            sub.kick.notify_one();
+        }
+        if let Some(sub) = self.terminal_stream_subs.lock().get(pane_id) {
             sub.kick.notify_one();
         }
     }
@@ -797,6 +821,15 @@ impl MobileRelayManager {
             .map(|(_, sub)| sub)
             .collect();
         for sub in term_subs {
+            let _ = sub.cancel_tx.send(true);
+        }
+        let stream_subs: Vec<TerminalStreamSub> = self
+            .terminal_stream_subs
+            .lock()
+            .drain()
+            .map(|(_, sub)| sub)
+            .collect();
+        for sub in stream_subs {
             let _ = sub.cancel_tx.send(true);
         }
     }
@@ -1251,6 +1284,7 @@ impl MobileRelayManager {
             supports_question_batch: true,
             gui_drivers,
             supports_agent_sessions: true,
+            supports_terminal_stream: true,
         });
     }
 
@@ -1353,6 +1387,45 @@ impl MobileRelayManager {
         self.spawn(async move {
             terminal_screen_task(manager, pane_id, kick, cancel_rx).await;
         });
+    }
+
+    /// 建立流式终端订阅：仅允许订阅当前活跃终端 AI pane（守住 ADR 0002），与旧快照订阅互斥。
+    /// PC 原生 GUI 会话没有 PTY，直接忽略订阅（不发 PaneClosed，避免误关对话页）。
+    fn subscribe_terminal_stream(
+        self: &Arc<Self>,
+        pane_id: String,
+        resume: Option<TerminalStreamCursor>,
+    ) {
+        self.unsubscribe_terminal(&pane_id);
+        if self.pane_is_agent.lock().contains(&pane_id) {
+            return;
+        }
+        if !self.pane_paths.lock().contains_key(&pane_id) {
+            let _ = self.send(DesktopToRelay::PaneClosed { pane_id });
+            return;
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let kick = Arc::new(Notify::new());
+        let (ack_tx, ack_rx) = mpsc::unbounded_channel();
+        self.terminal_stream_subs.lock().insert(
+            pane_id.clone(),
+            TerminalStreamSub {
+                cancel_tx,
+                kick: kick.clone(),
+                ack_tx,
+            },
+        );
+        let manager = Arc::clone(self);
+        self.spawn(async move {
+            terminal_stream_task(manager, pane_id, resume, kick, ack_rx, cancel_rx).await;
+        });
+    }
+
+    /// 收到移动端发来的流式终端确认，推给对应 pane 的流任务推进窗口。
+    fn handle_terminal_stream_ack(&self, pane_id: &str, epoch: u64, seq: u64) {
+        if let Some(sub) = self.terminal_stream_subs.lock().get(pane_id) {
+            let _ = sub.ack_tx.send((epoch, seq));
+        }
     }
 }
 
@@ -1689,8 +1762,16 @@ fn handle_relay_message(manager: &Arc<MobileRelayManager>, text: &str) {
             agent,
             session_id,
         }) => handle_resume_ai_session(manager, request_id, project_id, agent, session_id),
-        // 终端视图订阅/退订/应急按键
+        // 终端视图订阅/退订/应急按键/流式确认/远程滚动
         Ok(RelayToDesktop::SubscribeTerminal { pane_id }) => manager.subscribe_terminal(pane_id),
+        Ok(RelayToDesktop::SubscribeTerminalStream { pane_id, resume }) => {
+            manager.subscribe_terminal_stream(pane_id, resume);
+        }
+        Ok(RelayToDesktop::TerminalStreamAck {
+            pane_id,
+            epoch,
+            seq,
+        }) => manager.handle_terminal_stream_ack(&pane_id, epoch, seq),
         Ok(RelayToDesktop::UnsubscribeTerminal { pane_id }) => {
             manager.unsubscribe_terminal(&pane_id);
         }
@@ -1699,6 +1780,11 @@ fn handle_relay_message(manager: &Arc<MobileRelayManager>, text: &str) {
             command_id,
             key,
         }) => handle_send_terminal_key(manager, pane_id, command_id, key),
+        Ok(RelayToDesktop::TerminalScroll {
+            pane_id,
+            command_id,
+            lines,
+        }) => handle_terminal_scroll(manager, pane_id, command_id, lines),
         // 输入辅助：@ 文件补全、/ 技能补全
         Ok(RelayToDesktop::RequestProjectFiles {
             request_id,

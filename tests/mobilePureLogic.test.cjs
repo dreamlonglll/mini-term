@@ -9,7 +9,10 @@
 // - relay/requestId.ts     请求 id:非安全上下文(http:// 中转,无 randomUUID)回落 getRandomValues
 // - relay/uploadPlan.ts    附件上传:分块规划 / base64 / 压缩判定 / 大文件提醒 / 发送条件 / 回执清理 / 状态机
 // - mirrorRows.ts          镜像行切分 / 可作答问答判定 / 待确认无问答时的终端引导判定
+// - appLink.ts             「在 App 中打开」深链 / intent 链接 / 平台判定 / 横幅 7 天关闭期;
+//                          深链期望值直接读 mobile-app/rust/src/pairing.rs 的 PWA_OPEN_IN_APP_CASES
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { pathToFileURL } = require('node:url');
@@ -1167,4 +1170,293 @@ test('GUI 会话:审批卡片、纯填空题与绝不进入 terminalGuide', { sk
     }),
     'approval',
   );
+});
+
+// ---------------------------------------------------------------------------
+// appLink:「在 App 中打开」引导
+//
+// 深链的期望值不在这里另写一份:直接读 mobile-app/rust/src/pairing.rs 测试模块的
+// PWA_OPEN_IN_APP_CASES(App 侧断言那些字面量解析到与二维码同一台已保存桌面),再断言
+// appLink.ts 对同一页面地址的输出就是那些字面量。任一侧改了规则,另一侧的测试都会失败。
+// ---------------------------------------------------------------------------
+
+const PAIRING_RS = path.resolve(__dirname, '..', 'mobile-app', 'rust', 'src', 'pairing.rs');
+
+/** pairing.rs 的 PWA_OPEN_IN_APP_CASES:(PWA 链接, 同一页面的配对二维码, 端点, 桌面 id, pane) */
+function readPairingCases() {
+  const src = fs.readFileSync(PAIRING_RS, 'utf8');
+  const start = src.indexOf('const PWA_OPEN_IN_APP_CASES');
+  assert.ok(start >= 0, 'pairing.rs 里找不到 PWA_OPEN_IN_APP_CASES');
+  const end = src.indexOf('\n    ];', start);
+  assert.ok(end > start, 'PWA_OPEN_IN_APP_CASES 没有收尾的 `];`');
+  const block = src.slice(start, end);
+  const tuple =
+    /\(\s*"([^"\\]*)",\s*"([^"\\]*)",\s*"([^"\\]*)",\s*"([^"\\]*)",\s*(?:None|Some\("([^"\\]*)"\)),?\s*\)/g;
+  const cases = [...block.matchAll(tuple)].map((m) => ({
+    link: m[1],
+    qr: m[2],
+    endpoint: m[3],
+    desktop: m[4],
+    pane: m[5] ?? null,
+  }));
+  // 表里每个元组独占一行 `(` 开头:条数对不上说明表的写法变了、正则漏认
+  const tupleCount = (block.match(/^\s*\(\s*$/gm) || []).length;
+  assert.equal(cases.length, tupleCount, 'PWA_OPEN_IN_APP_CASES 有元组没被解析出来,检查表的写法');
+  assert.ok(cases.length >= 10, `只读到 ${cases.length} 条用例`);
+  return cases;
+}
+
+/** pairing.rs 里 Android intent 测试用的 `intent://…` 字面量 */
+function readPairingIntentLinks() {
+  const src = fs.readFileSync(PAIRING_RS, 'utf8');
+  return [...src.matchAll(/"(intent:\/\/[^"\\]+)"/g)].map((m) => m[1]);
+}
+
+test('App 深链:与 pairing.rs 的 PWA_OPEN_IN_APP_CASES 逐条一致(二维码地址当页面 location)', { skip }, async () => {
+  const { buildAppDeepLink, relayEndpointFromLocation } = await load('appLink.ts');
+  const cases = readPairingCases();
+  for (const c of cases) {
+    // WHATWG URL 与浏览器的 location 同一套规整:主机小写 / punycode、IPv6 方括号、省默认端口
+    const loc = new URL(c.qr);
+    assert.equal(relayEndpointFromLocation(loc), c.endpoint, c.qr);
+    assert.equal(buildAppDeepLink(loc, c.desktop, c.pane), c.link, c.qr);
+  }
+  const withPane = cases.filter((c) => c.pane !== null).length;
+  assert.ok(withPane > 0 && withPane < cases.length, '表里要同时有带 pane 与不带 pane 的用例');
+  assert.ok(cases.some((c) => c.qr.startsWith('http://')) && cases.some((c) => c.qr.startsWith('https://')));
+});
+
+test('App 深链:端点规范化(scheme / 端口 / 子路径 / index.html / ws 后缀 / IPv6 / IDN)', { skip }, async () => {
+  const { buildAppDeepLink, relayEndpointFromLocation } = await load('appLink.ts');
+  const ep = (href) => relayEndpointFromLocation(new URL(href));
+  // scheme 与端口:默认端口(443 / 80)省略,其余保留;http↔ws、https↔wss 默认端口相同
+  assert.equal(ep('https://relay.example.com/'), 'wss://relay.example.com/ws/mobile');
+  assert.equal(ep('http://192.168.1.5:8080/'), 'ws://192.168.1.5:8080/ws/mobile');
+  assert.equal(ep('https://relay.example.com:443/'), 'wss://relay.example.com/ws/mobile');
+  assert.equal(ep('http://192.168.1.5:80/lan/'), 'ws://192.168.1.5/lan/ws/mobile');
+  assert.equal(ep('https://relay.example.com:80/'), 'wss://relay.example.com:80/ws/mobile');
+  assert.equal(ep('http://relay.example.com:443/'), 'ws://relay.example.com:443/ws/mobile');
+  assert.equal(ep('HTTPS://Relay.Example.COM/'), 'wss://relay.example.com/ws/mobile', '主机转小写');
+  // 子路径:去末尾斜杠(一个或多个,或没有)
+  assert.equal(ep('https://relay.example.com:8443/mt/'), 'wss://relay.example.com:8443/mt/ws/mobile');
+  assert.equal(ep('https://relay.example.com/mt'), 'wss://relay.example.com/mt/ws/mobile');
+  assert.equal(ep('https://relay.example.com/mt///'), 'wss://relay.example.com/mt/ws/mobile');
+  assert.equal(ep('https://relay.example.com/a/b/'), 'wss://relay.example.com/a/b/ws/mobile');
+  assert.equal(ep('https://relay.example.com:8443/m%20t/'), 'wss://relay.example.com:8443/m%20t/ws/mobile');
+  // index.html:只剥整段
+  assert.equal(ep('https://relay.example.com/index.html'), 'wss://relay.example.com/ws/mobile');
+  assert.equal(ep('https://example.com/a/b/index.html?desktop=mac'), 'wss://example.com/a/b/ws/mobile');
+  assert.equal(ep('https://example.com/a/my-index.html'), 'wss://example.com/a/my-index.html/ws/mobile');
+  // 已带 /ws/mobile 或 /ws/desktop 后缀:剥掉再拼,不重复
+  assert.equal(ep('https://relay.example.com/mt/ws/mobile'), 'wss://relay.example.com/mt/ws/mobile');
+  assert.equal(ep('https://relay.example.com/mt/ws/mobile/'), 'wss://relay.example.com/mt/ws/mobile');
+  assert.equal(ep('http://relay.example.com/ws/desktop'), 'ws://relay.example.com/ws/mobile');
+  // IPv6 / 国际化域名
+  assert.equal(ep('http://[FD00:0::5]:8080/'), 'ws://[fd00::5]:8080/ws/mobile');
+  assert.equal(ep('https://[::1]/'), 'wss://[::1]/ws/mobile');
+  assert.equal(ep('https://例子.测试/mt/'), 'wss://xn--fsqu00a.xn--0zwm56d/mt/ws/mobile');
+  // 拼不出来
+  assert.equal(ep('file:///C:/mobile/index.html'), null);
+  assert.equal(relayEndpointFromLocation({ protocol: 'https:', host: '', pathname: '/' }), null);
+
+  // `/a/b/index.html` 页面的深链与 pairing.rs 表里同一目录那条字面量一致
+  const row = readPairingCases().find((c) => c.endpoint === 'wss://example.com/a/b/ws/mobile');
+  assert.ok(row, 'pairing.rs 表里应有 /a/b/ 子路径那条');
+  assert.equal(
+    buildAppDeepLink(new URL('https://example.com/a/b/index.html?desktop=mac'), row.desktop, row.pane),
+    row.link,
+  );
+});
+
+test('App 深链:带与不带 pane,非法 id 省略', { skip }, async () => {
+  const { buildAppDeepLink, buildAppInnerLink } = await load('appLink.ts');
+  const E = 'wss://relay.example.com/ws/mobile';
+  assert.equal(buildAppInnerLink(E, 'desk-1', 'pane-7'), `${E}?desktop=desk-1#pane=pane-7`);
+  assert.equal(buildAppInnerLink(E, 'desk-1'), `${E}?desktop=desk-1`);
+  assert.equal(buildAppInnerLink(E, 'desk-1', null), `${E}?desktop=desk-1`);
+  assert.equal(buildAppInnerLink(E, 'desk_1', ''), `${E}?desktop=desk_1`);
+  // 桌面 id:与 pairing.rs::is_valid_desktop_id 同口径(^[A-Za-z0-9_-]{1,64}$),不合法就省略 ?desktop=
+  assert.equal(buildAppInnerLink(E, 'a'.repeat(64)), `${E}?desktop=${'a'.repeat(64)}`);
+  for (const bad of ['', 'desk 1', 'desk.1', 'desk/1', 'desk&x=1', 'a'.repeat(65), null, undefined]) {
+    assert.equal(buildAppInnerLink(E, bad, 'pane-7'), `${E}#pane=pane-7`, String(bad));
+  }
+  // pane id:与 is_valid_pane_id 同口径(^[A-Za-z0-9_-]{1,128}$),不合法就省略 #pane=
+  assert.equal(buildAppInnerLink(E, 'desk-1', 'p'.repeat(128)), `${E}?desktop=desk-1#pane=${'p'.repeat(128)}`);
+  for (const bad of ['pane 7', 'pane#7', 'pane&pair=AB12', '../x', 'p'.repeat(129)]) {
+    assert.equal(buildAppInnerLink(E, 'desk-1', bad), `${E}?desktop=desk-1`, bad);
+  }
+  // 首页横幅(不带 pane)与终端提示(带 pane)只差末尾编码后的 #pane= 一截
+  const loc = new URL('https://relay.example.com/?desktop=desk-1');
+  const home = buildAppDeepLink(loc, 'desk-1');
+  assert.equal(buildAppDeepLink(loc, 'desk-1', 'pane-7'), `${home}%23pane%3Dpane-7`);
+  assert.equal(buildAppDeepLink(loc, 'desk-1', 'bad pane'), home);
+  assert.equal(buildAppDeepLink({ protocol: 'file:', host: '', pathname: '/' }, 'desk-1'), null);
+});
+
+test('App 深链:+ 与 # 的编码(App 按 form-urlencoded 解码 url 参数)', { skip }, async () => {
+  const { buildAppDeepLink } = await load('appLink.ts');
+  // 页面路径里的 + 原样留在 pathname;页面自己的 #hash 不进端点
+  const link = buildAppDeepLink(new URL('https://relay.example.com/a+b/c/#pair=AB12'), 'desk-1', 'pane-7');
+  assert.equal(
+    link,
+    'miniterm://open?url=wss%3A%2F%2Frelay.example.com%2Fa%2Bb%2Fc%2Fws%2Fmobile%3Fdesktop%3Ddesk-1%23pane%3Dpane-7',
+  );
+  assert.ok(!link.includes('#'), '外层不能有未编码的 #,否则 pane 会落到外层片段里');
+  assert.ok(!link.includes('+'), '外层不能有 +,form-urlencoded 会把它解成空格');
+  // URLSearchParams 与 App 的 form_urlencoded 同一解码规则:还原出的内层原样
+  assert.equal(
+    new URL(link).searchParams.get('url'),
+    'wss://relay.example.com/a+b/c/ws/mobile?desktop=desk-1#pane=pane-7',
+  );
+  // 所有契约用例同样还原得回各自的内层
+  for (const c of readPairingCases()) {
+    const inner = new URL(c.link).searchParams.get('url');
+    assert.equal(inner, `${c.endpoint}?desktop=${c.desktop}${c.pane ? `#pane=${c.pane}` : ''}`);
+  }
+});
+
+test('App 深链:Android intent 链接与 browser_fallback_url', { skip }, async () => {
+  const m = await load('appLink.ts');
+  assert.equal(
+    m.APP_DOWNLOAD_URL,
+    'https://github.com/dreamlonglll/mini-term/releases?q=mobile-v&expanded=true',
+  );
+  assert.equal(m.ANDROID_APP_PACKAGE, 'com.miniterm.mini_term_mobile');
+
+  const deep = 'miniterm://open?url=wss%3A%2F%2Frelay.example.com%2Fws%2Fmobile%3Fdesktop%3Ddesk-1';
+  const intent = m.toAndroidIntentLink(deep);
+  assert.equal(
+    intent,
+    'intent://open?url=wss%3A%2F%2Frelay.example.com%2Fws%2Fmobile%3Fdesktop%3Ddesk-1' +
+      '#Intent;scheme=miniterm;package=com.miniterm.mini_term_mobile;' +
+      'S.browser_fallback_url=https%3A%2F%2Fgithub.com%2Fdreamlonglll%2Fmini-term%2Freleases%3Fq%3Dmobile-v%26expanded%3Dtrue;end',
+  );
+  // 按 Chrome 的规则拆回去:#Intent; 之前换成 scheme 就是原深链;字段值里没有未编码的分隔符
+  const [data, extras] = intent.split('#Intent;');
+  assert.equal(`miniterm://${data.slice('intent://'.length)}`, deep);
+  assert.ok(extras.endsWith(';end'));
+  const fields = Object.fromEntries(
+    extras
+      .slice(0, -';end'.length)
+      .split(';')
+      .map((f) => [f.slice(0, f.indexOf('=')), f.slice(f.indexOf('=') + 1)]),
+  );
+  assert.deepEqual(Object.keys(fields), ['scheme', 'package', 'S.browser_fallback_url']);
+  assert.equal(fields.scheme, 'miniterm');
+  assert.equal(fields.package, m.ANDROID_APP_PACKAGE);
+  assert.ok(!/[;#?&=]/.test(fields['S.browser_fallback_url']));
+  assert.equal(decodeURIComponent(fields['S.browser_fallback_url']), m.APP_DOWNLOAD_URL);
+  assert.ok(
+    m.toAndroidIntentLink(deep, 'https://x.test/a;b#c').endsWith('S.browser_fallback_url=https%3A%2F%2Fx.test%2Fa%3Bb%23c;end'),
+    '自定义回落地址同样整体编码',
+  );
+
+  // pairing.rs 里 intent 测试的字面量:就是对表里对应深链调 toAndroidIntentLink 的结果
+  const links = new Set(readPairingCases().map((c) => c.link));
+  const intents = readPairingIntentLinks();
+  assert.ok(intents.length >= 2, 'pairing.rs 里应有 intent 用例');
+  for (const lit of intents) {
+    const pairDeep = `miniterm://${lit.split('#Intent;')[0].slice('intent://'.length)}`;
+    assert.ok(links.has(pairDeep), `${lit} 对应的深链不在 PWA_OPEN_IN_APP_CASES 里`);
+    assert.equal(m.toAndroidIntentLink(pairDeep), lit);
+  }
+
+  // 按平台选跳转地址
+  assert.equal(m.appOpenHref(deep, { os: 'android', useIntent: true }), intent);
+  assert.equal(m.appOpenHref(deep, { os: 'android', useIntent: false }), deep);
+  assert.equal(m.appOpenHref(deep, { os: 'ios', useIntent: false }), deep);
+  assert.equal(m.APP_OPEN_CHECK_MS, 1500);
+});
+
+test('App 引导:平台判定(Android Chrome 系 / WebView 与内置浏览器 / iOS / iPadOS / 电脑)', { skip }, async () => {
+  const { detectAppPlatform } = await load('appLink.ts');
+  const chrome =
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+  const android = (ua) => assert.deepEqual(detectAppPlatform(ua), { os: 'android', useIntent: true }, ua);
+  const androidNoIntent = (ua) =>
+    assert.deepEqual(detectAppPlatform(ua), { os: 'android', useIntent: false }, ua);
+
+  // Chrome 系:Chrome / 三星 / Edge
+  android(chrome);
+  android(
+    'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36',
+  );
+  android(`${chrome} EdgA/131.0.0.0`);
+  // 非 Chrome 内核 / WebView / 各家内置浏览器:不走 intent
+  androidNoIntent('Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0');
+  androidNoIntent(
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36',
+  );
+  for (const token of [
+    'MicroMessenger/8.0.47',
+    'QQ/9.0.0.14110',
+    'MQQBrowser/15.0',
+    'Weibo (Xiaomi-23127PN0CC__weibo__14.1.0__android__android14)',
+    'AliApp(DingTalk/7.6.0)',
+    'AlipayClient/10.5.80',
+  ]) {
+    androidNoIntent(`${chrome} ${token}`);
+  }
+
+  // iOS:iPhone / 老 iPad UA / iOS 上的 Chrome(仍是 WebKit,不认 intent)
+  const ios = { os: 'ios', useIntent: false };
+  assert.deepEqual(
+    detectAppPlatform(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+    ),
+    ios,
+  );
+  assert.deepEqual(
+    detectAppPlatform(
+      'Mozilla/5.0 (iPad; CPU OS 12_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/12.1 Mobile/15E148 Safari/604.1',
+    ),
+    ios,
+  );
+  assert.deepEqual(
+    detectAppPlatform(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1',
+    ),
+    ios,
+  );
+  // iPadOS 13+ 报桌面 Safari UA:靠触点数认;真 Mac(没有触点)算电脑
+  const macUa =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15';
+  assert.deepEqual(detectAppPlatform(macUa, 5), ios);
+  assert.deepEqual(detectAppPlatform(macUa, 0), { os: 'other', useIntent: false });
+  assert.deepEqual(detectAppPlatform(macUa), { os: 'other', useIntent: false });
+  assert.deepEqual(detectAppPlatform(macUa, 1), { os: 'other', useIntent: false }, '单触点(触控板等)不算');
+
+  // 电脑浏览器(含带触屏的 Windows 笔记本)
+  const winChrome =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  assert.deepEqual(detectAppPlatform(winChrome), { os: 'other', useIntent: false });
+  assert.deepEqual(detectAppPlatform(winChrome, 10), { os: 'other', useIntent: false });
+  assert.deepEqual(
+    detectAppPlatform('Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0'),
+    { os: 'other', useIntent: false },
+  );
+  assert.deepEqual(detectAppPlatform(''), { os: 'other', useIntent: false });
+});
+
+test('App 引导:首页横幅关闭 7 天内不再出现,未来时间戳按失效处理', { skip }, async () => {
+  const { APP_BANNER_SNOOZE_MS, isAppBannerSnoozed, parseDismissedAt } = await load('appLink.ts');
+  const DAY = 24 * 60 * 60 * 1000;
+  assert.equal(APP_BANNER_SNOOZE_MS, 7 * DAY);
+  const now = Date.UTC(2026, 11, 13, 8, 0, 0);
+  assert.equal(isAppBannerSnoozed(null, now), false, '没关过');
+  assert.equal(isAppBannerSnoozed(now, now), true, '刚关');
+  assert.equal(isAppBannerSnoozed(now - 3 * DAY, now), true);
+  assert.equal(isAppBannerSnoozed(now - 7 * DAY + 1, now), true, '差 1ms 满 7 天');
+  assert.equal(isAppBannerSnoozed(now - 7 * DAY, now), false, '满 7 天再出现');
+  assert.equal(isAppBannerSnoozed(now - 30 * DAY, now), false);
+  assert.equal(isAppBannerSnoozed(now + 1, now), false, '未来时间戳(改过系统时间)按失效处理');
+  assert.equal(isAppBannerSnoozed(now + 365 * DAY, now), false);
+
+  // localStorage 里的值:读不懂一律当没关过
+  for (const raw of [null, undefined, '', 'abc', '0', '-5', 'NaN', 'Infinity']) {
+    assert.equal(parseDismissedAt(raw), null, String(raw));
+  }
+  assert.equal(parseDismissedAt(String(now)), now);
+  assert.equal(isAppBannerSnoozed(parseDismissedAt(String(now - DAY)), now), true);
+  assert.equal(isAppBannerSnoozed(parseDismissedAt('garbage'), now), false);
 });

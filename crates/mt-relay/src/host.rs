@@ -63,6 +63,53 @@ pub struct HostTerminalScreen {
     pub lines: Vec<TerminalLine>,
 }
 
+/// 流式终端的当前游标位置（代号 + 可读日志末尾序号）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostStreamCursor {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+/// 流式终端全量重建快照（VT 字节序列，喂给同尺寸新模拟器后与桌面端等价）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStreamSnapshot {
+    pub epoch: u64,
+    pub seq: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub data: Vec<u8>,
+}
+
+/// 终端解析器此刻处于不可安全拍照的中间态（同步块未收尾或转义序列半中间），稍后重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostStreamNotReady;
+
+/// 流式终端的一段增量日志切片 `[seq, end_seq)`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStreamChunk {
+    pub seq: u64,
+    pub end_seq: u64,
+    pub bytes: Vec<u8>,
+    pub sync_release: bool,
+}
+
+/// 读取流式终端增量日志的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostStreamRead {
+    Data(HostStreamChunk),
+    UpToDate,
+    /// 代号已变、日志已挤出、或日志未开启导致无法续传，需要重发快照。
+    NeedReset,
+}
+
+/// 流式终端屏幕摘要及对应的精确流位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostStreamDigest {
+    pub epoch: u64,
+    pub seq: u64,
+    pub digest: u64,
+}
+
 use crate::relay::{
     MobileRelayStatusPayload, RenamePanePayload, ResumeSessionPayload, StartGuiSessionPayload,
     StartSessionPayload, UploadLanded, UploadLanding, UploadReceivedPayload,
@@ -160,6 +207,53 @@ pub trait RelayHost: Send + Sync + 'static {
     /// 挂到下一键(Esc 丢失、下一键变成 Alt+键),桌面实现须换成与键盘同一张表的按键记录。
     fn write_terminal_key(&self, pty_id: u32, legacy: String) -> Result<(), String> {
         self.write_pty(pty_id, legacy)
+    }
+
+    // ─── 流式终端镜像（issue #116；默认实现兼容纯快照宿主与测试） ───
+
+    /// 开启目标 PTY 的镜像字节流日志（引用计数 +1）；PTY 不存在时返回 false。
+    fn terminal_stream_acquire(&self, _pty_id: u32) -> bool {
+        false
+    }
+
+    /// 释放目标 PTY 的镜像字节流日志引用（归零后按宽限期保留供短暂断线续传）。
+    fn terminal_stream_release(&self, _pty_id: u32) {}
+
+    /// 查询目标 PTY 当前镜像流的 `(epoch, seq)`。
+    fn terminal_stream_cursor(&self, _pty_id: u32) -> Option<HostStreamCursor> {
+        None
+    }
+
+    /// 提取目标 PTY 的流式重建快照（含桌面配置的回滚行数）；解析器处于中间态时返回
+    /// `Some(Err(HostStreamNotReady))`，PTY 不存在返回 `None`。
+    fn terminal_stream_snapshot(
+        &self,
+        _pty_id: u32,
+    ) -> Option<Result<HostStreamSnapshot, HostStreamNotReady>> {
+        None
+    }
+
+    /// 从 `(epoch, from_seq)` 读取至多 `max_bytes` 增量字节。
+    fn terminal_stream_read(
+        &self,
+        _pty_id: u32,
+        _epoch: u64,
+        _from_seq: u64,
+        _max_bytes: usize,
+    ) -> HostStreamRead {
+        HostStreamRead::NeedReset
+    }
+
+    /// 提取目标 PTY 当前可视区屏幕摘要及精确流位置（跟踪器扣着前缀时返回 `None`）。
+    fn terminal_stream_digest(&self, _pty_id: u32) -> Option<HostStreamDigest> {
+        None
+    }
+
+    /// 将移动端在 alt screen 下的纵向滑动（`lines < 0` 向上、`lines > 0` 向下）按目标 PTY
+    /// 当前权威模式位编码写入 PTY；主屏未开鼠标上报或 alt screen 关闭 alternate scroll 时忽略并
+    /// 返回 `Ok(())`。
+    fn terminal_scroll(&self, _pty_id: u32, _lines: i32) -> Result<(), CommandFailReason> {
+        Err(CommandFailReason::NotSupported)
     }
 
     // ─── PC 原生 GUI 会话桥接（默认实现向后兼容纯终端宿主与测试） ───

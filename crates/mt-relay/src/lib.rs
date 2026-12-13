@@ -70,9 +70,11 @@ mod util;
 
 pub use host::{
     AgentAttachment, AiLauncher, ApprovalAction, CommandFailReason, HookSessionId, HostAgentMirror,
-    HostTerminalScreen, MirrorApproval, MirrorApprovalSuggestion, MirrorMessage,
-    MirrorQuestionItem, MirrorQuestionOption, MobileGuiDriver, MobileSkillItem, NoopRelayHost,
-    QuestionAnswerItem, RelayEvents, RelayHost, RelayProject, TerminalLine, TerminalSpan,
+    HostStreamChunk, HostStreamCursor, HostStreamDigest, HostStreamNotReady, HostStreamRead,
+    HostStreamSnapshot, HostTerminalScreen, MirrorApproval, MirrorApprovalSuggestion,
+    MirrorMessage, MirrorQuestionItem, MirrorQuestionOption, MobileGuiDriver, MobileSkillItem,
+    NoopRelayHost, QuestionAnswerItem, RelayEvents, RelayHost, RelayProject, TerminalLine,
+    TerminalSpan,
 };
 pub use mirror::{
     MIRROR_PAGE_SIZE, MirrorAgent, MirrorParser, agent_has_session_log, history_slice,

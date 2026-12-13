@@ -12,6 +12,7 @@ import { useT } from './i18n';
 import { StartSessionSheet } from './StartSessionSheet';
 import { RenameSheet } from './RenameSheet';
 import { HistoryProjects } from './HistoryView';
+import { AppBanner } from './AppPromo';
 import type { MobilePane } from './protocol';
 import {
   PULL_TRIGGER,
@@ -236,6 +237,7 @@ export function SessionList({ scrollRef }: { scrollRef: RefObject<HTMLElement | 
       {startError && (
         <div className="start-banner start-banner--error">{t(`start.error.${startError}`)}</div>
       )}
+      <AppBanner />
       {supportsHistory && (
         <div className="home-tabs" role="tablist">
           <button
