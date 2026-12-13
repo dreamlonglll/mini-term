@@ -489,6 +489,32 @@ pub fn font_px(base: f32) -> Pixels {
     px(base * scale)
 }
 
+const MONO_FONT_FAMILY: &str = "Cascadia Mono";
+const MONO_FONT_FALLBACKS: &[&str] = &[
+    "Consolas",
+    "JetBrains Mono",
+    "Menlo",
+    "DejaVu Sans Mono",
+    "Microsoft YaHei",
+];
+
+fn mono_font_fallbacks() -> gpui::FontFallbacks {
+    gpui::FontFallbacks::from_fonts(
+        MONO_FONT_FALLBACKS
+            .iter()
+            .map(|&name| name.to_string())
+            .collect(),
+    )
+}
+
+/// 与 [`mono`] 同一套等宽字族定义，供文本宽度实测（`shape_line`）复用，避免测量与渲染漂移。
+pub fn mono_font(base: &gpui::Font) -> gpui::Font {
+    let mut font = base.clone();
+    font.family = MONO_FONT_FAMILY.into();
+    font.fallbacks = Some(mono_font_fallbacks());
+    font
+}
+
 /// 界面里的等宽字体链(哈希、计数、时间、状态字母、树形连线 `│├└`):各字符等宽,
 /// 竖着排才对得齐。CJK 回落雅黑(「3 小时前」)。
 ///
@@ -497,14 +523,8 @@ pub fn font_px(base: f32) -> Pixels {
 /// 字体 —— 命令库与会话树的连线都踩过。
 pub fn mono<E: Styled>(mut el: E) -> E {
     let style = el.text_style();
-    style.font_family = Some("Cascadia Mono".into());
-    style.font_fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
-        "Consolas".into(),
-        "JetBrains Mono".into(),
-        "Menlo".into(),
-        "DejaVu Sans Mono".into(),
-        "Microsoft YaHei".into(),
-    ]));
+    style.font_family = Some(MONO_FONT_FAMILY.into());
+    style.font_fallbacks = Some(mono_font_fallbacks());
     el
 }
 

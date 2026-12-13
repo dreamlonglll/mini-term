@@ -102,14 +102,35 @@ fn submit_shortcut_label() -> &'static str {
     }
 }
 
-/// 按当前字号量一段文字的宽（控件行分档用；字体取窗口文字样式，与实际渲染同族）。
-fn measure_text(window: &Window, text: &str, size: gpui::Pixels) -> f32 {
+/// 按当前字号量一段文字的宽（控件行与底栏分档用；字体取窗口文字样式，与实际渲染同族）。
+pub(super) fn measure_text(window: &Window, text: &str, size: gpui::Pixels) -> f32 {
+    measure_text_with_font(window, text, size, window.text_style().font())
+}
+
+/// 按等宽字族（[`ui::mono`]）量一段文字的宽（订阅额度与分支芯片实测用）。
+pub(super) fn measure_mono_text(
+    window: &Window,
+    text: &str,
+    size: gpui::Pixels,
+    weight: gpui::FontWeight,
+) -> f32 {
+    let mut font = ui::mono_font(&window.text_style().font());
+    font.weight = weight;
+    measure_text_with_font(window, text, size, font)
+}
+
+fn measure_text_with_font(
+    window: &Window,
+    text: &str,
+    size: gpui::Pixels,
+    font: gpui::Font,
+) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
     let run = TextRun {
         len: text.len(),
-        font: window.text_style().font(),
+        font,
         color: gpui::black(),
         background_color: None,
         underline: None,
@@ -119,7 +140,7 @@ fn measure_text(window: &Window, text: &str, size: gpui::Pixels) -> f32 {
         window
             .text_system()
             .shape_line(SharedString::from(text.to_string()), size, &[run], None);
-    shaped.width / px(1.0)
+    (shaped.width / px(1.0)).ceil()
 }
 
 /// 权限选择器显示的那一档：Plan 期间显示退出后回到的那一档（orca Plan 独立于权限）。
@@ -356,14 +377,21 @@ pub(super) fn render_composer(
         .map(|popup| render_completion_popup(view, popup, gutter_x, tokens, typo, cx));
     let notices = render_composer_notices(view, tokens, typo, cx);
     let reply_strip = render_reply_strip(view, state, tokens, typo, cx);
-    // 输入卡下面那一行：左边工作目录（+ 分支）芯片，右边订阅额度（`5h` / `7d` …）
-    let quota_bar = super::quota_bar::render_subscription_quota_bar(state, card_w, tokens, typo);
-    // 面板矮到 dock 开始收输入框时让出这一行（工作目录是辅助信息，时间线与输入框优先）
+    // 输入卡下面那一行：左边分支芯片（首条消息前可切 worktree），右边订阅额度（`5h` / `7d` …），始终单行
+    // 面板矮到 dock 开始收输入框时让出分支芯片（时间线与输入框优先）
     let dock_tight =
         view.dock_fit.level() >= mt_app_core::agent_session::chat_layout::DockFitLevel::Composer;
     let workspace_chip = (!dock_tight)
-        .then(|| super::workspace_chip::render_workspace_chip(view, state, tokens, typo, cx))
+        .then(|| super::workspace_chip::render_workspace_chip(view, state, tokens, typo, window, cx))
         .flatten();
+    let quota_bar = super::quota_bar::render_subscription_quota_bar(
+        state,
+        card_w,
+        workspace_chip.as_ref().map(|c| c.natural_width_px),
+        tokens,
+        typo,
+        window,
+    );
     let has_quota_bar = quota_bar.is_some() || workspace_chip.is_some();
     let footer_row = has_quota_bar.then(|| {
         div()
@@ -371,12 +399,12 @@ pub(super) fn render_composer(
             .debug_selector(|| "agent-composer-footer".into())
             .w_full()
             .pt(px(6.0))
-            .px(px(6.0))
+            .px(px(super::quota_bar::FOOTER_PAD_X_PX))
             .flex()
             .items_center()
-            .gap_x(px(10.0))
-            .children(workspace_chip)
-            .child(div().flex_1().min_w(px(0.0)).children(quota_bar))
+            .gap_x(px(super::quota_bar::FOOTER_GAP_PX))
+            .children(workspace_chip.map(|c| c.element))
+            .children(quota_bar)
             .into_any_element()
     });
 
