@@ -7,6 +7,7 @@ import { sessions } from './sessions';
 import { mirror } from './mirror';
 import { start } from './start';
 import { history } from './history';
+import { appLink } from './appLink';
 
 type Dict = Record<string, unknown>;
 
@@ -17,6 +18,7 @@ export const dicts: { zh: Dict; en: Dict } = {
     mirror: mirror.zh,
     start: start.zh,
     history: history.zh,
+    appLink: appLink.zh,
   },
   en: {
     pair: pair.en,
@@ -24,5 +26,6 @@ export const dicts: { zh: Dict; en: Dict } = {
     mirror: mirror.en,
     start: start.en,
     history: history.en,
+    appLink: appLink.en,
   },
 };

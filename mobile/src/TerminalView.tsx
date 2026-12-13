@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react';
 import { useT } from './i18n';
+import { TerminalAppHint } from './AppPromo';
 import {
   selectLinkDown,
   sendTerminalKey,
@@ -370,6 +371,7 @@ const ScreenLines = memo(function ScreenLines({
  */
 export const TerminalView = memo(function TerminalView() {
   const t = useT();
+  const paneId = useRelayStore((s) => s.mirror?.paneId ?? null);
   const screen = useRelayStore((s) => s.mirror?.terminalScreen ?? null);
   const loaded = useRelayStore((s) => s.mirror?.terminalLoaded ?? false);
   const closed = useRelayStore((s) => s.mirror?.closed ?? false);
@@ -452,6 +454,7 @@ export const TerminalView = memo(function TerminalView() {
 
   return (
     <div className="term-panel">
+      <TerminalAppHint paneId={paneId} />
       <div className="term-toolbar">
         <div className="term-mode-group" role="tablist">
           <button

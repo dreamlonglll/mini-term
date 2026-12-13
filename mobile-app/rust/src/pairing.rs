@@ -390,4 +390,199 @@ mod tests {
         assert_eq!(direct_lan.relay_display_url, "192.168.1.5:8080/mt");
         assert_eq!(direct_lan.pairing_code.as_deref(), Some("XYZ9"));
     }
+
+    // ── PWA「在 App 中打开」深链的契约 ──
+    //
+    // 下面的 `miniterm://` 字面量是 PWA `mobile/src/appLink.ts::buildAppDeepLink` 对对应页面地址
+    // 的真实输出（浏览器的 `location` 已按 WHATWG 规整：主机小写 / punycode、IPv6 带方括号、
+    // 默认端口省略）。改了任何一边的拼接或规范化规则，都要重新生成这些字面量。
+    //
+    // 契约：PWA 链接解析出的中转端点，必须与 App 扫同一页面的桌面端配对二维码时存下的端点逐字一致——
+    // App 按 `desktop_storage_key(端点, 桌面 id)` 找本机已保存的桌面，对不上就只会报「未配对」。
+    //
+    // 另一头：`tests/mobilePureLogic.test.cjs`（「App 深链」那组）从本文件读取这张表，把第 2 列的
+    // 二维码地址当作页面 location 喂给 `appLink.ts`，逐条断言输出等于第 1 列、端点等于第 3 列。
+    // 所以表的形状（5 元组、普通字符串字面量、`None` / `Some("…")`）要保持那边的正则能解析。
+
+    /// (PWA 链接, 同一页面的桌面端配对二维码, 期望的端点, 桌面 id, pane)
+    const PWA_OPEN_IN_APP_CASES: &[(&str, &str, &str, &str, Option<&str>)] = &[
+        // 终端视图提示：https、根路径、带 pane
+        (
+            "miniterm://open?url=wss%3A%2F%2Frelay.example.com%2Fws%2Fmobile%3Fdesktop%3Ddesk-1%23pane%3Dpane-7",
+            "https://relay.example.com/?desktop=desk-1#pair=AB12-CD34",
+            "wss://relay.example.com/ws/mobile",
+            "desk-1",
+            Some("pane-7"),
+        ),
+        // 首页横幅：https、根路径、不带 pane
+        (
+            "miniterm://open?url=wss%3A%2F%2Frelay.example.com%2Fws%2Fmobile%3Fdesktop%3Ddesk-1",
+            "https://relay.example.com/?desktop=desk-1#pair=AB12-CD34",
+            "wss://relay.example.com/ws/mobile",
+            "desk-1",
+            None,
+        ),
+        // 二维码里主机大写、写了默认端口 443：浏览器的 location 已规整掉，App 解析时同样规整
+        (
+            "miniterm://open?url=wss%3A%2F%2Frelay.example.com%2Fws%2Fmobile%3Fdesktop%3Ddesk-1",
+            "https://Relay.Example.COM:443/?desktop=desk-1#pair=AB12",
+            "wss://relay.example.com/ws/mobile",
+            "desk-1",
+            None,
+        ),
+        // https + 非默认端口 + 子路径，不带 / 带 pane
+        (
+            "miniterm://open?url=wss%3A%2F%2Frelay.example.com%3A8443%2Fmt%2Fws%2Fmobile%3Fdesktop%3Ddesk_1",
+            "https://relay.example.com:8443/mt/?desktop=desk_1#pair=AB12",
+            "wss://relay.example.com:8443/mt/ws/mobile",
+            "desk_1",
+            None,
+        ),
+        (
+            "miniterm://open?url=wss%3A%2F%2Frelay.example.com%3A8443%2Fmt%2Fws%2Fmobile%3Fdesktop%3Ddesk_1%23pane%3Dpane-9",
+            "https://relay.example.com:8443/mt/?desktop=desk_1#pair=AB12",
+            "wss://relay.example.com:8443/mt/ws/mobile",
+            "desk_1",
+            Some("pane-9"),
+        ),
+        // http 局域网 + 端口 + 子路径 + pane
+        (
+            "miniterm://open?url=ws%3A%2F%2F192.168.1.5%3A8080%2Fmt%2Fws%2Fmobile%3Fdesktop%3Doffice_pc%23pane%3Dpane-3",
+            "http://192.168.1.5:8080/mt/?desktop=office_pc#pair=XYZ9",
+            "ws://192.168.1.5:8080/mt/ws/mobile",
+            "office_pc",
+            Some("pane-3"),
+        ),
+        // http + 端口、根路径
+        (
+            "miniterm://open?url=ws%3A%2F%2F192.168.1.5%3A8080%2Fws%2Fmobile%3Fdesktop%3Ddesk-2",
+            "http://192.168.1.5:8080/?desktop=desk-2#pair=XYZ9",
+            "ws://192.168.1.5:8080/ws/mobile",
+            "desk-2",
+            None,
+        ),
+        // http 写了默认端口 80 + 子路径
+        (
+            "miniterm://open?url=ws%3A%2F%2F192.168.1.5%2Flan%2Fws%2Fmobile%3Fdesktop%3Ddesk-3",
+            "http://192.168.1.5:80/lan/?desktop=desk-3#pair=XYZ9",
+            "ws://192.168.1.5/lan/ws/mobile",
+            "desk-3",
+            None,
+        ),
+        // 多级子路径；PWA 页面是 `/a/b/index.html` 时剥掉 index.html
+        (
+            "miniterm://open?url=wss%3A%2F%2Fexample.com%2Fa%2Fb%2Fws%2Fmobile%3Fdesktop%3Dmac%23pane%3Dp1",
+            "https://example.com/a/b/?desktop=mac#pair=AB12",
+            "wss://example.com/a/b/ws/mobile",
+            "mac",
+            Some("p1"),
+        ),
+        // 子路径里有百分号编码（内层编码后变成 %2520，解出来仍是 %20）
+        (
+            "miniterm://open?url=wss%3A%2F%2Frelay.example.com%3A8443%2Fm%2520t%2Fws%2Fmobile%3Fdesktop%3Ddesk-1",
+            "https://relay.example.com:8443/m%20t/?desktop=desk-1#pair=AB12",
+            "wss://relay.example.com:8443/m%20t/ws/mobile",
+            "desk-1",
+            None,
+        ),
+        // IPv6
+        (
+            "miniterm://open?url=ws%3A%2F%2F%5Bfd00%3A%3A5%5D%3A8080%2Fws%2Fmobile%3Fdesktop%3Ddesk-1%23pane%3Dpane-7",
+            "http://[FD00:0::5]:8080/?desktop=desk-1#pair=AB12",
+            "ws://[fd00::5]:8080/ws/mobile",
+            "desk-1",
+            Some("pane-7"),
+        ),
+        // 国际化域名（浏览器与 url crate 都转成 punycode）
+        (
+            "miniterm://open?url=wss%3A%2F%2Fxn--fsqu00a.xn--0zwm56d%2Fmt%2Fws%2Fmobile%3Fdesktop%3Ddesk-1%23pane%3Dpane-7",
+            "https://例子.测试/mt/?desktop=desk-1#pair=AB12",
+            "wss://xn--fsqu00a.xn--0zwm56d/mt/ws/mobile",
+            "desk-1",
+            Some("pane-7"),
+        ),
+    ];
+
+    #[test]
+    fn pwa_open_in_app_links_resolve_to_desktop_saved_from_qr() {
+        for &(link, qr, endpoint, desktop, pane) in PWA_OPEN_IN_APP_CASES {
+            let parsed = parse_pairing_link(link).unwrap_or_else(|e| panic!("{link}: {e}"));
+            assert_eq!(parsed.relay_ws_url, endpoint, "{link}");
+            assert_eq!(parsed.desktop_id.as_deref(), Some(desktop), "{link}");
+            assert_eq!(parsed.pane_id.as_deref(), pane, "{link}");
+            assert_eq!(parsed.pairing_code, None, "PWA 深链绝不能带配对码：{link}");
+
+            let paired = parse_pairing_link(qr).unwrap_or_else(|e| panic!("{qr}: {e}"));
+            assert_eq!(
+                desktop_storage_key(&parsed.relay_ws_url, desktop),
+                desktop_storage_key(&paired.relay_ws_url, paired.desktop_id.as_deref().unwrap()),
+                "PWA 链接 {link} 与配对二维码 {qr} 落到的不是同一台已保存桌面"
+            );
+            assert_eq!(parsed.relay_display_url, paired.relay_display_url, "{link}");
+        }
+    }
+
+    /// 带 pane 的 PWA 链接与 App 自己的 `pane_open_link`（系统通知用）逐字一致：
+    /// 端点与 id 的字符集里没有 `encodeURIComponent` 与 `form_urlencoded` 编码分歧的字符。
+    #[test]
+    fn pwa_pane_links_equal_native_pane_open_link() {
+        for &(link, _, endpoint, desktop, pane) in PWA_OPEN_IN_APP_CASES {
+            let Some(pane) = pane else { continue };
+            assert_eq!(link, pane_open_link(endpoint, desktop, pane));
+        }
+    }
+
+    /// Android Chrome 走 PWA 生成的 intent 链接：Chrome 把 `#Intent;` 之前的部分换成
+    /// `scheme=` 指定的协议交给 App。这里照这个规则还原，结果必须与 `miniterm://` 那条解析一致，
+    /// 回落地址解出来是下载页。
+    #[test]
+    fn pwa_android_intent_links_unwrap_to_same_deeplink() {
+        let cases = [
+            (
+                "intent://open?url=wss%3A%2F%2Frelay.example.com%2Fws%2Fmobile%3Fdesktop%3Ddesk-1%23pane%3Dpane-7#Intent;scheme=miniterm;package=com.miniterm.mini_term_mobile;S.browser_fallback_url=https%3A%2F%2Fgithub.com%2Fdreamlonglll%2Fmini-term%2Freleases%3Fq%3Dmobile-v%26expanded%3Dtrue;end",
+                PWA_OPEN_IN_APP_CASES[0].0,
+            ),
+            (
+                "intent://open?url=wss%3A%2F%2Frelay.example.com%3A8443%2Fmt%2Fws%2Fmobile%3Fdesktop%3Ddesk_1#Intent;scheme=miniterm;package=com.miniterm.mini_term_mobile;S.browser_fallback_url=https%3A%2F%2Fgithub.com%2Fdreamlonglll%2Fmini-term%2Freleases%3Fq%3Dmobile-v%26expanded%3Dtrue;end",
+                PWA_OPEN_IN_APP_CASES[3].0,
+            ),
+        ];
+        for (intent, deeplink) in cases {
+            let (data, extras) = intent
+                .split_once("#Intent;")
+                .unwrap_or_else(|| panic!("{intent}"));
+            let extras = extras.strip_suffix(";end").expect("intent 以 ;end 结尾");
+            let mut scheme = None;
+            let mut package = None;
+            let mut fallback = None;
+            for field in extras.split(';') {
+                if let Some(v) = field.strip_prefix("scheme=") {
+                    scheme = Some(v);
+                } else if let Some(v) = field.strip_prefix("package=") {
+                    package = Some(v);
+                } else if let Some(v) = field.strip_prefix("S.browser_fallback_url=") {
+                    fallback = Some(v);
+                }
+            }
+            assert_eq!(scheme, Some("miniterm"));
+            assert_eq!(package, Some("com.miniterm.mini_term_mobile"));
+            let fallback: String =
+                url::form_urlencoded::parse(format!("u={}", fallback.unwrap()).as_bytes())
+                    .next()
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap();
+            assert_eq!(
+                fallback,
+                "https://github.com/dreamlonglll/mini-term/releases?q=mobile-v&expanded=true"
+            );
+
+            let rebuilt = format!(
+                "{}://{}",
+                scheme.unwrap(),
+                data.strip_prefix("intent://").unwrap()
+            );
+            assert_eq!(rebuilt, deeplink);
+            assert_eq!(parse_pairing_link(&rebuilt), parse_pairing_link(deeplink));
+        }
+    }
 }
