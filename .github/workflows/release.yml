@@ -219,6 +219,8 @@ jobs:
           workspaces: |
             . -> target
             sidecars -> target
+      # --timings:每次发版留一份编译耗时报告(摘要进 job summary,HTML 进 artifact)。
+      # 它不进编译指纹,与 cache-warm.yml 不带 --timings 的同一条命令照样命中缓存
       - name: Build remote Git helper
         id: build
         shell: bash
@@ -226,20 +228,34 @@ jobs:
           HELPER_RUST_TARGET: ${{ matrix.rust-target }}
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            bash scripts/build-git-helper-musl.sh "$HELPER_RUST_TARGET"
+            bash scripts/build-git-helper-musl.sh "$HELPER_RUST_TARGET" --timings
             echo "binary=target/$HELPER_RUST_TARGET/release/mt-git-helper" >> "$GITHUB_OUTPUT"
           else
             HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
             if [ "$HELPER_RUST_TARGET" = "$HOST_TRIPLE" ]; then
               # 与 cache-warm.yml 的 `cargo build --locked --release --package mt-app` 落在同一
               # target/release/ 目录,直接命中已预热的 openssl-sys / libgit2-sys / git2 产物
-              cargo build --locked --release --package mt-git-helper
+              cargo build --locked --release --timings --package mt-git-helper
               echo "binary=target/release/mt-git-helper" >> "$GITHUB_OUTPUT"
             else
-              cargo build --locked --release --target "$HELPER_RUST_TARGET" --package mt-git-helper
+              cargo build --locked --release --timings --target "$HELPER_RUST_TARGET" --package mt-git-helper
               echo "binary=target/$HELPER_RUST_TARGET/release/mt-git-helper" >> "$GITHUB_OUTPUT"
             fi
           fi
+      - name: Cargo timings summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          HELPER_TARGET: ${{ matrix.target }}
+        run: bash .github/scripts/cargo_timings_summary.sh "remote Git helper · $HELPER_TARGET" "cargo-timings-helper-$HELPER_TARGET"
+      - name: Upload cargo timings report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cargo-timings-helper-${{ matrix.target }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: ignore
+          retention-days: 30
       - name: Validate binary and stage target asset
         shell: bash
         env:
@@ -408,8 +424,25 @@ jobs:
 
       # 语法高亮扩展包(按需扩展阶段 C,crates/mt-syntax-pack 的 cdylib)与主程序同一次构建:
       # 不进安装包,package-release 把它打成 syntax-pack 扩展。
+      # --timings 同 helper:摘要进 job summary、HTML 进 artifact,不进编译指纹、不影响缓存命中
       - name: Build GPUI app (+ syntax pack)
-        run: cargo build --locked --release --package mt-app --package mt-syntax-pack
+        run: cargo build --locked --release --timings --package mt-app --package mt-syntax-pack
+
+      - name: Cargo timings summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MATRIX_KEY: ${{ matrix.key }}
+        run: bash .github/scripts/cargo_timings_summary.sh "桌面 mt-app + 语法包 · $MATRIX_KEY" "cargo-timings-desktop-$MATRIX_KEY"
+
+      - name: Upload cargo timings report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cargo-timings-desktop-${{ matrix.key }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: ignore
+          retention-days: 30
 
       # ── Linux 运行时依赖(Depends)前置计算 ──
       # dpkg-shlibdeps 必须对着构建期实际链接的那套系统库(/var/lib/dpkg/info/*.shlibs)
