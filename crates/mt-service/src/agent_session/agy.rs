@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -34,7 +34,7 @@ use mt_app_core::agent_session::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::process::ChildStdin;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
 use super::transport::{read_jsonl_line, spawn_stdio_process, write_jsonl_line};
 
@@ -768,11 +768,48 @@ impl AgyAcpProcess {
 /// `agy usage --json` 读取超时与输出上限。
 const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_USAGE_MAX_BYTES: u64 = 512 * 1024;
+/// AGY 回合进行中后台定时刷新订阅额度的周期（60s）。
+const AGY_IN_TURN_QUOTA_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 回合内定时刷新传给 `refresh_quota` 的节流下限：留出 10% 余量吸收定时器与墙钟几毫秒抖动，
+/// 避免连续 tick 被隔次吞掉，同时仍可合并多个并发 AGY 会话的刷新请求。
+fn in_turn_quota_min_interval_ms(interval: Duration) -> i64 {
+    let ms = i64::try_from(interval.as_millis()).unwrap_or(i64::MAX);
+    (ms.saturating_mul(9) / 10).max(1)
+}
 
 struct FetchingResetGuard(Arc<AtomicBool>);
 impl Drop for FetchingResetGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 池级唯一 60s 轮询器状态：无论同时打开多少个 AGY GUI 并在并发执行回合，
+/// 整个进程池同一时刻最多只存在一个后台轮询任务，避免多个页签各自起定时器重复拉取。
+#[derive(Default)]
+struct TurnQuotaPollerState {
+    /// 正在运行中的回合（单调令牌 → `(session_id, cwd)`）。
+    active_turns: HashMap<u64, (String, PathBuf)>,
+    /// 池级唯一轮询任务是否已在运行。
+    poller_running: bool,
+}
+
+struct ActiveTurnGuard {
+    pool: Arc<AgyAcpPool>,
+    token: u64,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        let became_empty = {
+            let mut st = self.pool.turn_poller.lock();
+            st.active_turns.remove(&self.token);
+            st.active_turns.is_empty()
+        };
+        if became_empty {
+            self.pool.turn_poller_wake.notify_one();
+        }
     }
 }
 
@@ -786,8 +823,15 @@ pub struct AgyAcpPool {
     cached_tier: Arc<Mutex<Option<String>>>,
     /// 单飞标记：同一时刻最多跑一个 `agy usage --json` 子进程。
     quota_fetching: Arc<AtomicBool>,
-    /// 上一次发起 `agy usage --json` 的 Unix 毫秒时刻（用于节流防抖）。
+    /// 上一次 `agy usage --json` 发起/完成的 Unix 毫秒时刻（用于跨页签节流防抖）。
     last_quota_fetch_ms: Arc<AtomicI64>,
+    /// 回合进行中后台定时刷新订阅额度的周期（毫秒，默认 60s；单测可调短）。
+    in_turn_quota_interval_ms: AtomicI64,
+    /// 全局唯一 60s 轮询器的活跃回合表与运行态（同锁保护，杜绝丢唤醒与并发双启）。
+    turn_poller: Mutex<TurnQuotaPollerState>,
+    /// 活跃回合归零或关池时立即唤醒退出轮询器。
+    turn_poller_wake: Arc<Notify>,
+    next_turn_token: AtomicU64,
 }
 
 impl AgyAcpPool {
@@ -799,7 +843,102 @@ impl AgyAcpPool {
             cached_tier: Arc::new(Mutex::new(None)),
             quota_fetching: Arc::new(AtomicBool::new(false)),
             last_quota_fetch_ms: Arc::new(AtomicI64::new(0)),
+            in_turn_quota_interval_ms: AtomicI64::new(
+                AGY_IN_TURN_QUOTA_INTERVAL.as_millis() as i64,
+            ),
+            turn_poller: Mutex::new(TurnQuotaPollerState::default()),
+            turn_poller_wake: Arc::new(Notify::new()),
+            next_turn_token: AtomicU64::new(1),
         }
+    }
+
+    fn in_turn_quota_interval(&self) -> Duration {
+        let ms = self
+            .in_turn_quota_interval_ms
+            .load(Ordering::Acquire)
+            .max(1) as u64;
+        Duration::from_millis(ms)
+    }
+
+    #[cfg(test)]
+    fn set_in_turn_quota_interval(&self, interval: Duration) {
+        let ms = i64::try_from(interval.as_millis())
+            .unwrap_or(i64::MAX)
+            .max(1);
+        self.in_turn_quota_interval_ms.store(ms, Ordering::Release);
+    }
+
+    /// 登记一条运行中的 AGY 回合，并确保池级唯一 60s 额度轮询器已启动。
+    fn register_active_turn(
+        self: &Arc<Self>,
+        session_id: String,
+        cwd: PathBuf,
+    ) -> ActiveTurnGuard {
+        let token = self.next_turn_token.fetch_add(1, Ordering::Relaxed);
+        let should_spawn = {
+            let mut st = self.turn_poller.lock();
+            st.active_turns.insert(token, (session_id, cwd));
+            if st.poller_running {
+                false
+            } else {
+                st.poller_running = true;
+                true
+            }
+        };
+        if should_spawn {
+            self.spawn_turn_quota_poller();
+        }
+        ActiveTurnGuard {
+            pool: Arc::clone(self),
+            token,
+        }
+    }
+
+    /// 启动进程池唯一的回合内 60s 订阅额度轮询任务；所有活跃回合结束或关池时立即退出。
+    fn spawn_turn_quota_poller(self: &Arc<Self>) {
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let interval = pool.in_turn_quota_interval();
+                // 先注册通知再读状态，杜绝 `notify_one` 抢跑导致的丢唤醒
+                let notified = pool.turn_poller_wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let still_active = {
+                    let mut st = pool.turn_poller.lock();
+                    if st.active_turns.is_empty() {
+                        st.poller_running = false;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if !still_active {
+                    break;
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = &mut notified => continue,
+                }
+
+                let cwd = {
+                    let mut st = pool.turn_poller.lock();
+                    if st.active_turns.is_empty() {
+                        st.poller_running = false;
+                        None
+                    } else {
+                        st.active_turns.values().next().map(|(_, cwd)| cwd.clone())
+                    }
+                };
+                let Some(cwd) = cwd else {
+                    break;
+                };
+                let min_interval_ms = in_turn_quota_min_interval_ms(interval);
+                pool.refresh_quota(&cwd, min_interval_ms).await;
+            }
+        });
     }
 
     pub fn set_binary_override(&self, path: Option<PathBuf>) {
@@ -1016,8 +1155,9 @@ impl AgyAcpPool {
     }
 
     /// 发起一轮 `session/prompt`：写入请求后立即返回，后台任务等待回合完成并向订阅通道发射 `TurnCompleted`。
+    /// 回合运行期间每 60s 异步调用一次 `agy usage --json` 刷新 5h/7d 订阅额度，回合结束即停止轮询。
     pub async fn start_turn(
-        &self,
+        self: &Arc<Self>,
         cwd: &Path,
         session_id: &str,
         submission: &ComposerSubmission,
@@ -1046,10 +1186,13 @@ impl AgyAcpPool {
             )
             .await?;
 
+        // 池级唯一 60s 轮询器：多 AGY GUI 并发运行回合时共享同一轮询循环，不重复发起查询
+        let turn_guard = self.register_active_turn(session_id.to_string(), cwd.to_path_buf());
         let proc_bg = Arc::clone(&proc_arc);
         let sid_bg = session_id.to_string();
         tokio::spawn(async move {
             let outcome_res = rx.await;
+            drop(turn_guard);
             proc_bg.finish_open_thinking(&sid_bg);
             let now_ms = chrono::Utc::now().timestamp_millis();
             let finish_compaction = |completed: bool| {
@@ -1278,6 +1421,14 @@ impl AgyAcpPool {
 
     /// 关闭页签时解除订阅并通知 `agy acp` 关闭对应会话。
     pub async fn detach_session(&self, session_id: &str) {
+        let became_empty = {
+            let mut st = self.turn_poller.lock();
+            st.active_turns.retain(|_, (sid, _)| sid != session_id);
+            st.active_turns.is_empty()
+        };
+        if became_empty {
+            self.turn_poller_wake.notify_one();
+        }
         let proc_opt = self.proc.lock().await.clone();
         if let Some(proc_arc) = proc_opt {
             proc_arc.unsubscribe(session_id);
@@ -1295,8 +1446,8 @@ impl AgyAcpPool {
 
     /// 通过 `agy usage --json` 后台刷新订阅额度（单飞 + 冷却节流），成功后广播给全部活跃 AGY 会话。
     ///
-    /// `agy acp` 协议本身不推送 5h / 7d 订阅额度，故在连接成功与回合结束后异步查询一次；
-    /// 失败或未返回有效分组时静默忽略，不干扰会话。
+    /// `agy acp` 协议本身不推送 5h / 7d 订阅额度，故在连接成功、回合进行中每 60s（池级共享单轮询）
+    /// 以及回合结束后异步查询；失败或未返回有效分组时静默忽略，不干扰会话。
     pub async fn refresh_quota(&self, cwd: &Path, min_interval_ms: i64) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let prev = self.last_quota_fetch_ms.load(Ordering::Acquire);
@@ -1311,6 +1462,12 @@ impl AgyAcpPool {
             return;
         }
         let _guard = FetchingResetGuard(Arc::clone(&self.quota_fetching));
+        // 拿到单飞锁后再复核一次节流窗口，避免并发调用同时越过前一次检查后串行重拉
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let prev = self.last_quota_fetch_ms.load(Ordering::Acquire);
+        if prev > 0 && now_ms.saturating_sub(prev) < min_interval_ms {
+            return;
+        }
         self.last_quota_fetch_ms.store(now_ms, Ordering::Release);
 
         let override_path = self.binary_override.lock().clone();
@@ -1344,6 +1501,9 @@ impl AgyAcpPool {
             return;
         };
 
+        // 记录成功完成时刻，避免刚跑完几秒的刷新立刻被另一 AGY 页签紧接着重复拉取
+        self.last_quota_fetch_ms
+            .store(fetched_ms, Ordering::Release);
         *self.cached_quota.lock() = Some(quota.clone());
         let proc_opt = self.proc.lock().await.clone();
         if let Some(proc_arc) = proc_opt {
@@ -1352,6 +1512,11 @@ impl AgyAcpPool {
     }
 
     pub async fn shutdown(&self) {
+        {
+            let mut st = self.turn_poller.lock();
+            st.active_turns.clear();
+        }
+        self.turn_poller_wake.notify_one();
         let proc_opt = self.proc.lock().await.take();
         if let Some(proc_arc) = proc_opt {
             proc_arc.shutdown().await;
@@ -3723,5 +3888,509 @@ mod tests {
             encode_acp_elicitation_result(&fields, &HashMap::new()),
             json!({ "action": "cancel" })
         );
+    }
+
+    #[test]
+    fn in_turn_quota_min_interval_leaves_jitter_slack() {
+        assert_eq!(
+            in_turn_quota_min_interval_ms(Duration::from_secs(60)),
+            54_000
+        );
+        assert_eq!(in_turn_quota_min_interval_ms(Duration::from_millis(200)), 180);
+        assert_eq!(in_turn_quota_min_interval_ms(Duration::from_millis(1)), 1);
+    }
+
+    #[test]
+    fn agy_in_turn_ticker_refreshes_quota_periodically_and_stops_after_turn() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mt-agy-in-turn-quota-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let count_file = dir.join("usage-count.txt");
+        let finish_file = dir.join("finish-turn.flag");
+        let js_source = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+const cwd = process.cwd();
+const countFile = path.join(cwd, 'usage-count.txt');
+const finishFile = path.join(cwd, 'finish-turn.flag');
+
+if (process.argv[2] === 'usage') {
+  let n = 0;
+  try { n = parseInt(fs.readFileSync(countFile, 'utf8').trim(), 10) || 0; } catch {}
+  n += 1;
+  fs.writeFileSync(countFile, String(n));
+  const usedPct = Math.min(90, 5 + n * 10);
+  const rem = Math.max(0, (100 - usedPct) / 100);
+  process.stdout.write(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            description: 'Models within this group: Gemini 4 Neon',
+            buckets: [
+              { id: 'gemini-5h', window: '5h', remaining_fraction: rem },
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.9 }
+            ]
+          }
+        ]
+      }
+    }
+  }) + '\n', () => process.exit(0));
+} else {
+  let seq = 0;
+  const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    } else if (msg.method === 'session/new') {
+      seq += 1;
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          sessionId: `agy-tick-${seq}`,
+          _meta: { antigravity: { tier: { name: 'Google AI Ultra' } } },
+          configOptions: [
+            {
+              id: 'model', category: 'model', currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }]
+            },
+            {
+              id: 'mode', category: 'mode', currentValue: 'default',
+              options: [{ value: 'default', name: 'Default' }]
+            }
+          ]
+        }
+      });
+    } else if (msg.method === 'session/prompt') {
+      const waitFinish = () => {
+        if (fs.existsSync(finishFile)) {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        } else {
+          setTimeout(waitFinish, 20);
+        }
+      };
+      waitFinish();
+    } else if (msg.method === 'session/close') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    }
+  });
+  rl.on('close', () => process.exit(0));
+}
+"#;
+        let js_path = dir.join("mock-agy.mjs");
+        fs::write(&js_path, js_source).unwrap();
+        #[cfg(windows)]
+        let mock_bin = {
+            let cmd_path = dir.join("mock-agy.cmd");
+            fs::write(
+                &cmd_path,
+                format!("@echo off\r\nnode \"{}\" %*\r\n", js_path.display()),
+            )
+            .unwrap();
+            cmd_path
+        };
+        #[cfg(not(windows))]
+        let mock_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let sh_path = dir.join("mock-agy");
+            fs::write(
+                &sh_path,
+                format!("#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n", js_path.display()),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let pool = Arc::new(AgyAcpPool::new(Some(mock_bin)));
+            pool.set_in_turn_quota_interval(Duration::from_millis(180));
+
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            let a1 = pool
+                .attach_session(&dir, None, false, None, None, PermissionMode::Manual, tx1)
+                .await
+                .unwrap();
+            let _a2 = pool
+                .attach_session(&dir, None, false, None, None, PermissionMode::Manual, tx2)
+                .await
+                .unwrap();
+
+            // 初始刷一次（call #1 → 15%）
+            pool.refresh_quota(&dir, 0).await;
+            let first = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(DriverEvent::SubscriptionQuotaUpdated(q)) = rx1.recv().await {
+                        return q;
+                    }
+                }
+            })
+            .await
+            .expect("应收到初始额度");
+            assert_eq!(first.groups[0].windows[0].used_percent_rounded(), 15);
+            let _ = rx2.try_recv();
+
+            // 发起长回合：在 finish_file 出现前一直保持运行，期间应连续多次定时刷新额度
+            pool.start_turn(
+                &dir,
+                &a1.session_id,
+                &ComposerSubmission {
+                    text: "long task".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut mid_turn_pcts = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while mid_turn_pcts.len() < 2 {
+                    match rx1.recv().await.expect("通道不应提前关闭") {
+                        DriverEvent::SubscriptionQuotaUpdated(q) => {
+                            mid_turn_pcts.push(q.groups[0].windows[0].used_percent_rounded());
+                        }
+                        DriverEvent::TurnCompleted { .. } => {
+                            panic!("未放行 finish_file 前回合不应结束");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("长回合期间应连续多次收到定时刷新的订阅额度");
+            assert_eq!(mid_turn_pcts, vec![25, 35]);
+
+            // 同池第二个会话也同步收到了广播
+            let peer_pct = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut latest = 0;
+                while let Some(ev) = rx2.recv().await {
+                    if let DriverEvent::SubscriptionQuotaUpdated(q) = ev {
+                        latest = q.groups[0].windows[0].used_percent_rounded();
+                        if latest >= 35 {
+                            return latest;
+                        }
+                    }
+                }
+                latest
+            })
+            .await
+            .expect("同池第二个会话应收到广播额度");
+            assert_eq!(peer_pct, 35);
+
+            // 放行回合结束
+            fs::write(&finish_file, "done").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(DriverEvent::TurnCompleted { .. }) = rx1.recv().await {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("回合应正常结束");
+
+            // 等在途的一次子进程收尾后再观察 3 个周期，确认回合结束后不再继续轮询
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let count_after_turn: usize = fs::read_to_string(&count_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let count_later: usize = fs::read_to_string(&count_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                count_later, count_after_turn,
+                "回合结束后定时轮询应立即停止，不应继续调用 agy usage"
+            );
+
+            pool.shutdown().await;
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_multiple_concurrent_turns_share_single_poller_without_duplicate_usage_calls() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mt-agy-multi-turn-quota-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let count_file = dir.join("usage-count.txt");
+        let overlap_file = dir.join("usage-overlap.txt");
+        let js_source = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+const cwd = process.cwd();
+const countFile = path.join(cwd, 'usage-count.txt');
+const inflightFile = path.join(cwd, 'usage-inflight.lock');
+const overlapFile = path.join(cwd, 'usage-overlap.txt');
+
+if (process.argv[2] === 'usage') {
+  let overlapped = false;
+  try {
+    fs.writeFileSync(inflightFile, String(process.pid), { flag: 'wx' });
+  } catch {
+    overlapped = true;
+    fs.appendFileSync(overlapFile, `overlap pid=${process.pid}\n`);
+  }
+  let n = 0;
+  try { n = parseInt(fs.readFileSync(countFile, 'utf8').trim(), 10) || 0; } catch {}
+  n += 1;
+  fs.writeFileSync(countFile, String(n));
+  const usedPct = Math.min(90, 5 + n * 10);
+  const rem = Math.max(0, (100 - usedPct) / 100);
+  // 模拟一次有耗时的 usage 查询，检验是否发生并发重叠调用
+  setTimeout(() => {
+    if (!overlapped) {
+      try { fs.unlinkSync(inflightFile); } catch {}
+    }
+    process.stdout.write(JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Models within this group: Gemini 4 Neon',
+              buckets: [
+                { id: 'gemini-5h', window: '5h', remaining_fraction: rem },
+                { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.9 }
+              ]
+            }
+          ]
+        }
+      }
+    }) + '\n', () => process.exit(0));
+  }, 60);
+} else {
+  let seq = 0;
+  const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    } else if (msg.method === 'session/new') {
+      seq += 1;
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          sessionId: `agy-multi-${seq}`,
+          _meta: { antigravity: { tier: { name: 'Google AI Ultra' } } },
+          configOptions: [
+            {
+              id: 'model', category: 'model', currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }]
+            },
+            {
+              id: 'mode', category: 'mode', currentValue: 'default',
+              options: [{ value: 'default', name: 'Default' }]
+            }
+          ]
+        }
+      });
+    } else if (msg.method === 'session/prompt') {
+      const sid = msg.params?.sessionId;
+      const flagFile = path.join(cwd, `finish-${sid}.flag`);
+      const waitFinish = () => {
+        if (fs.existsSync(flagFile)) {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        } else {
+          setTimeout(waitFinish, 20);
+        }
+      };
+      waitFinish();
+    } else if (msg.method === 'session/close') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    }
+  });
+  rl.on('close', () => process.exit(0));
+}
+"#;
+        let js_path = dir.join("mock-agy-multi.mjs");
+        fs::write(&js_path, js_source).unwrap();
+        #[cfg(windows)]
+        let mock_bin = {
+            let cmd_path = dir.join("mock-agy-multi.cmd");
+            fs::write(
+                &cmd_path,
+                format!("@echo off\r\nnode \"{}\" %*\r\n", js_path.display()),
+            )
+            .unwrap();
+            cmd_path
+        };
+        #[cfg(not(windows))]
+        let mock_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let sh_path = dir.join("mock-agy-multi");
+            fs::write(
+                &sh_path,
+                format!("#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n", js_path.display()),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let pool = Arc::new(AgyAcpPool::new(Some(mock_bin)));
+            pool.set_in_turn_quota_interval(Duration::from_millis(200));
+
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            let (tx3, mut rx3) = mpsc::unbounded_channel();
+            let a1 = pool
+                .attach_session(&dir, None, false, None, None, PermissionMode::Manual, tx1)
+                .await
+                .unwrap();
+            let a2 = pool
+                .attach_session(&dir, None, false, None, None, PermissionMode::Manual, tx2)
+                .await
+                .unwrap();
+            let a3 = pool
+                .attach_session(&dir, None, false, None, None, PermissionMode::Manual, tx3)
+                .await
+                .unwrap();
+
+            // 三个 AGY GUI 同时发起回合
+            for sid in [&a1.session_id, &a2.session_id, &a3.session_id] {
+                pool.start_turn(
+                    &dir,
+                    sid,
+                    &ComposerSubmission {
+                        text: "concurrent long task".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            }
+
+            // 等全部 3 个会话都收到第 2 次周期广播（call #2 → 25%）
+            async fn wait_for_pct(
+                rx: &mut mpsc::UnboundedReceiver<DriverEvent>,
+                target: u32,
+            ) -> u32 {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(ev) = rx.recv().await {
+                        if let DriverEvent::SubscriptionQuotaUpdated(q) = ev
+                            && q.groups[0].windows[0].used_percent_rounded() >= target
+                        {
+                            return q.groups[0].windows[0].used_percent_rounded();
+                        }
+                    }
+                    panic!("通道提前关闭");
+                })
+                .await
+                .expect("应收到周期广播的订阅额度")
+            }
+            assert_eq!(wait_for_pct(&mut rx1, 25).await, 25);
+            assert_eq!(wait_for_pct(&mut rx2, 25).await, 25);
+            assert_eq!(wait_for_pct(&mut rx3, 25).await, 25);
+
+            // 确认 3 个会话并发期间从未同时跑过两个 `agy usage`，且总调用数仅 2 次（不是 3×2=6）
+            assert!(
+                !overlap_file.exists(),
+                "多个 AGY GUI 并发运行回合时不应同时发起多个 agy usage: {:?}",
+                fs::read_to_string(&overlap_file)
+            );
+            let count_mid: usize = fs::read_to_string(&count_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(count_mid, 2, "2 个周期应只发起 2 次 agy usage，不随页签数倍增");
+
+            // 仅结束 a1 与 a2，a3 仍在运行：池级轮询器继续工作，a3 收到下一轮（35%）
+            fs::write(dir.join(format!("finish-{}.flag", a1.session_id)), "done").unwrap();
+            fs::write(dir.join(format!("finish-{}.flag", a2.session_id)), "done").unwrap();
+            assert_eq!(wait_for_pct(&mut rx3, 35).await, 35);
+
+            // 结束最后一个活跃回合 a3：轮询器立即停止
+            fs::write(dir.join(format!("finish-{}.flag", a3.session_id)), "done").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(DriverEvent::TurnCompleted { .. }) = rx3.recv().await {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("a3 回合应正常结束");
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let count_after_all: usize = fs::read_to_string(&count_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            let count_later: usize = fs::read_to_string(&count_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                count_later, count_after_all,
+                "所有并发回合结束后池级轮询器应停止"
+            );
+            assert!(!overlap_file.exists(), "全程不应有并发重叠的 agy usage 调用");
+
+            pool.shutdown().await;
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
