@@ -1966,6 +1966,7 @@ mod tests {
                     before_tree: "a".into(),
                     after_tree: None,
                     skipped_large_files: Vec::new(),
+                    cwd: None,
                 }),
                 items: vec![TimelineItem::UserMessage {
                     id: format!("u{seq}"),

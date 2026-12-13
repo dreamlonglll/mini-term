@@ -193,6 +193,9 @@ struct HookTables {
     /// 重发同一条 `blocked` 时去重，避免用户每按一次方向键就重复响提示音；一旦离开
     /// `blocked`（任何非 blocked 状态更新 / HTTP hook / 打断）或换了 `kind`/`msg` 立刻放行。
     last_osc_blocked: HashMap<u32, (OscBlockedKind, Option<String>)>,
+    /// pty → hook payload 最近一次报的会话当前目录（去重用：只有变了才往上报
+    /// [`crate::PaneCwd`]，见 [`HookState::cwd_differs`]）。
+    last_cwd: HashMap<u32, String>,
 }
 
 impl HookTables {
@@ -205,6 +208,7 @@ impl HookTables {
             || self.agy_subagents.contains_key(&pty_id)
             || self.agy_deferred_stop.contains_key(&pty_id)
             || self.last_agent.contains_key(&pty_id)
+            || self.last_cwd.contains_key(&pty_id)
     }
 
     fn tracked_pty_upper_bound(&self) -> usize {
@@ -217,6 +221,7 @@ impl HookTables {
             .max(self.agy_subagents.len())
             .max(self.agy_deferred_stop.len())
             .max(self.last_agent.len())
+            .max(self.last_cwd.len())
     }
 
     fn accepts_pty(&self, pty_id: u32) -> bool {
@@ -244,6 +249,7 @@ impl HookTables {
         self.agy_deferred_stop.remove(&pty_id);
         self.last_agent.remove(&pty_id);
         self.last_osc_blocked.remove(&pty_id);
+        self.last_cwd.remove(&pty_id);
     }
 }
 
@@ -332,6 +338,33 @@ impl HookState {
             .last_session
             .insert(pty_id, HookSessionId { agent, session_id });
         changed
+    }
+
+    /// `cwd` 与该 pane 上次记下的会话当前目录不同(含从没记过)。只比字符串,不碰盘 ——
+    /// 调用方确认目录存在后再 [`Self::set_cwd`],免得每个 hook 事件都 stat 一次。
+    pub(crate) fn cwd_differs(&self, pty_id: u32, cwd: &str) -> bool {
+        self.tables.lock().last_cwd.get(&pty_id).map(String::as_str) != Some(cwd)
+    }
+
+    /// 记下会话当前目录(容量与其它按 pty 的表同一道闸)。
+    pub(crate) fn set_cwd(&self, pty_id: u32, cwd: &str) -> bool {
+        let mut tables = self.tables.lock();
+        if !tables.accepts_pty(pty_id) {
+            return false;
+        }
+        tables.last_cwd.insert(pty_id, cwd.to_string());
+        true
+    }
+
+    /// 记过会话当前目录没有。
+    pub(crate) fn has_cwd(&self, pty_id: u32) -> bool {
+        self.tables.lock().last_cwd.contains_key(&pty_id)
+    }
+
+    /// 会话当前目录(测试 / 诊断用)。
+    #[cfg(test)]
+    pub(crate) fn cwd_of(&self, pty_id: u32) -> Option<String> {
+        self.tables.lock().last_cwd.get(&pty_id).cloned()
     }
 
     /// 更新指定 PTY 的 hook 状态
@@ -1754,9 +1787,14 @@ fn handle_hook_payload(
             // 最后一个活跃会话结束 → 权威退出信号：清 hook 状态回退
             // 到轮询，同时清输入检测的 AI 会话标记——双击 Ctrl+C
             // 间隔超窗漏检时靠这里自愈
+            let had_cwd = hook_state.has_cwd(pty_id);
             hook_state.remove(pty_id);
             tracker.clear_ai_session(pty_id);
             emitter.emit_if_changed(pty_id, "idle", Some("SessionEnd"), None);
+            // 会话没了,「它此刻在哪个目录」随之作废:上层撤掉 worktree 关联
+            if had_cwd {
+                emitter.notify_cwd(crate::PaneCwd { pty_id, cwd: None });
+            }
             tracing::info!(
                 "[hook-server] pty_id={} event=SessionEnd(reason={:?}) -> hook 已清除，回退到 idle",
                 pty_id,
@@ -1809,6 +1847,20 @@ fn handle_hook_payload(
                     cwd,
                 });
             }
+        }
+        // 会话当前目录:同一会话中途 `EnterWorktree` / `ExitWorktree`(Claude 另有
+        // `CwdChanged` 事件)后,后续每个事件的 payload.cwd 都是新目录。身份没变时上面那条
+        // 不会报,这里单独去重上报,上层据此把 pane 关联到对应的 worktree 项目。
+        // 先比字符串再 stat:绝大多数事件目录没变,不碰盘;不存在的目录同样挡掉(无鉴权端点)
+        if let Some(cwd) = payload.cwd.as_deref().filter(|c| !c.trim().is_empty())
+            && hook_state.cwd_differs(pty_id, cwd)
+            && std::path::Path::new(cwd).is_dir()
+            && hook_state.set_cwd(pty_id, cwd)
+        {
+            emitter.notify_cwd(crate::PaneCwd {
+                pty_id,
+                cwd: Some(cwd.to_string()),
+            });
         }
         // agy 主会话的事件:`Stop(fullyIdle=false)` 记下延后的完成,其余任何事件
         // (继续干活 / 自己的 fullyIdle=true 收尾)都让它作废
@@ -3717,5 +3769,82 @@ mod tests {
             &tracker,
         );
         assert!(state.is_hook_enabled(overflow_id));
+    }
+
+    /// 同一会话中途换目录(`EnterWorktree`)也要往上报当前目录:身份不变那条不报,这条单独
+    /// 去重上报;不存在的目录挡掉;最后一个会话 SessionEnd 时报 `None` 撤关联。
+    #[test]
+    fn hook_cwd_change_within_session_is_reported_and_cleared_on_session_end() {
+        struct Sink(Arc<parking_lot::Mutex<Vec<crate::PaneCwd>>>);
+        impl crate::StatusSink for Sink {
+            fn status_changed(&self, _change: crate::monitor::StatusChange) {}
+            fn cwd_changed(&self, change: crate::PaneCwd) {
+                self.0.lock().push(change);
+            }
+        }
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let state = HookState::new();
+        let tracker = SessionTracker::new();
+        let emitter = StatusEmitter::new(Arc::new(Sink(seen.clone())));
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("mt-hook-cwd-test-{ts}"));
+        let wt = root_dir.join(".claude").join("worktrees").join("feat");
+        std::fs::create_dir_all(&wt).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root_dir.clone());
+        let root = root_dir.as_path();
+        let root_s = root.to_string_lossy().into_owned();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let send = |event: &str, cwd: &str| {
+            handle_hook_payload(
+                payload(serde_json::json!({
+                    "pty_id": 9,
+                    "event": event,
+                    "agent": "claude-code",
+                    "session_id": "s-1",
+                    "cwd": cwd
+                })),
+                &state,
+                &emitter,
+                &tracker,
+            );
+        };
+
+        send("SessionStart", &root_s);
+        send("UserPromptSubmit", &root_s); // 没变:不重复报
+        send("PostToolUse", &wt_s); // EnterWorktree 之后
+        send("PreToolUse", &wt_s);
+        send("PreToolUse", &root.join("gone").to_string_lossy()); // 不存在:挡掉
+        assert_eq!(state.cwd_of(9).as_deref(), Some(wt_s.as_str()));
+        send("SessionEnd", &wt_s);
+
+        let got = seen.lock().clone();
+        assert_eq!(
+            got,
+            vec![
+                crate::PaneCwd {
+                    pty_id: 9,
+                    cwd: Some(root_s.clone())
+                },
+                crate::PaneCwd {
+                    pty_id: 9,
+                    cwd: Some(wt_s.clone())
+                },
+                crate::PaneCwd {
+                    pty_id: 9,
+                    cwd: None
+                },
+            ]
+        );
+        assert_eq!(state.cwd_of(9), None);
     }
 }

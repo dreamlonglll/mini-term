@@ -75,6 +75,7 @@ mod dnd;
 mod icons;
 mod layout;
 mod leaf;
+mod linked;
 mod motion;
 mod popovers;
 mod preview;
@@ -565,7 +566,9 @@ impl Render for TerminalArea {
         let prev_layout = self.layout_snapshot.clone();
         let layout_changed = {
             let store = self.store.read(cx);
-            sync_layout_snapshot(&mut self.layout_snapshot, store.active_layout())
+            // 实际显示的布局:worktree 项目还要拼上关联进来的 pane(见 `store::worktree_link`)
+            let display = store.active_display_layout();
+            sync_layout_snapshot(&mut self.layout_snapshot, display.as_deref())
         };
         if layout_changed {
             let live_nodes = self.store.read(cx).live_node_ids();
@@ -587,10 +590,10 @@ impl Render for TerminalArea {
 
         // 切走项目 / 关光了终端 → 浮层无处可挂。下面两条早退路径压根走不到浮层
         // 组装那一步,不在这里收掉的话覆盖物栈里会留一条永远摘不掉的登记。
-        if self.marker_shown.is_some() && self.store.read(cx).active_layout().is_none() {
+        if self.marker_shown.is_some() && self.layout_snapshot.is_none() {
             self.drop_marker_popover(window, cx);
         }
-        if self.cmd_shown.is_some() && self.store.read(cx).active_layout().is_none() {
+        if self.cmd_shown.is_some() && self.layout_snapshot.is_none() {
             self.drop_command_popover(window, cx);
         }
 

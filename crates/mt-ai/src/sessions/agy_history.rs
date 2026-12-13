@@ -108,6 +108,7 @@ pub(super) fn agy_sessions_in(
             model: latest_agy_model(&path),
             wsl_distro: None,
             ssh_connection_id: None,
+            project_path: None,
         })
         .collect()
 }
@@ -186,6 +187,7 @@ pub(super) fn wsl_agy_sessions_in(
             model: latest_agy_model(&path),
             wsl_distro: Some(distro.to_string()),
             ssh_connection_id: None,
+            project_path: None,
         })
         .collect()
 }

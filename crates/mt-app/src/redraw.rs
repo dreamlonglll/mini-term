@@ -181,11 +181,10 @@ pub(crate) fn flush_visible_hidden_panes(store: &Entity<AppStore>, cx: &mut App)
         let Some(project_id) = store.active_project_id.as_deref() else {
             return;
         };
-        let active_layout = store
-            .project_state(project_id)
-            .and_then(|s| s.active_layout());
+        // 含关联进 worktree 项目的 pane(见 `store::worktree_link`)
+        let display = store.display_layout(project_id);
         let maximized_pane_id = store.maximized_pane_id(project_id);
-        visible_pty_ids_in_layout(active_layout, maximized_pane_id)
+        visible_pty_ids_in_layout(display.as_deref(), maximized_pane_id)
             .into_iter()
             .filter_map(|pty_id| store.terminal(pty_id).cloned())
             .filter(|pane| pane.read(cx).is_dirty_while_hidden())

@@ -443,10 +443,12 @@ impl AppStore {
     /// 全部项目里活着的 split/leaf 节点 id —— 供 `TerminalArea` 回收分隔条状态。
     pub fn live_node_ids(&self) -> HashSet<String> {
         let mut out = HashSet::new();
-        for state in self.project_states.values() {
+        for (project_id, state) in &self.project_states {
             for layout in state.layouts() {
                 collect_node_ids(layout, &mut out);
             }
+            // worktree 项目里合成的关联组 / 分隔:不在任何一棵树里,但分隔条的拖动状态要留着
+            out.extend(self.linked_node_ids(project_id));
         }
         out
     }

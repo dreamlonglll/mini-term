@@ -703,6 +703,10 @@ impl TerminalArea {
         else {
             return div().into_any_element();
         };
+        // worktree 项目里合成的「关联」页签组:借属主的 pane 来显示,走只读的那套渲染
+        if crate::store::is_linked_leaf_id(leaf_id) {
+            return self.render_linked_leaf(node, project_id, window, cx);
+        }
 
         let active = panes
             .iter()

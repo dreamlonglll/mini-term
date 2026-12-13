@@ -75,6 +75,7 @@ mod projects;
 mod pure;
 mod reopen;
 mod ssh;
+mod worktree_link;
 
 pub(crate) use mt_app_core::{config_writer, layout_writer};
 
@@ -90,6 +91,7 @@ pub use mt_service::store::{
 };
 pub use projects::worktree_dismiss_key;
 pub use ssh::SshSaveError;
+pub use worktree_link::is_linked_leaf_id;
 
 // 纯函数与它们的类型原本就住在 store.rs 顶层;拆进 `pure` 后原样再导出,
 // `crate::store::Xxx` 这条对外路径一字不变(全仓其它文件零改动的前提)。
@@ -174,6 +176,15 @@ pub struct AppStore {
     /// hook 上报新 id 时落成 child→parent 边写进 `config.session_lineage`。
     /// **纯运行时,不落盘**;见 [`AppStore::register_pending_fork`]。
     pending_forks: HashMap<u32, PendingFork>,
+
+    /// ptyId → 这条终端里 AI 会话此刻所在目录(hook 上报,见 [`mt_ai::PaneCwd`])。
+    /// pane 据此关联到同簇的 worktree 项目(见 `worktree_link` 模块)。**纯运行时,不落盘**:
+    /// 重启续接时 PTY 本就在会话所在的桶目录里起,SessionStart 会再报一次。
+    ai_cwds: HashMap<u32, String>,
+    /// worktree 项目 id → 它的「关联」页签组里当前显示的那个 pane(纯运行时)。
+    linked_active: HashMap<String, String>,
+    /// worktree 项目 id → 「自己的布局 | 关联页签组」那道左右分隔的比例(纯运行时)。
+    linked_split_sizes: HashMap<String, Vec<f64>>,
 
     next_pty_id: u32,
     ai: AiBridge,
@@ -409,6 +420,9 @@ impl AppStore {
             markers_by_pty: HashMap::new(),
             marker_cursor: HashMap::new(),
             pending_forks: HashMap::new(),
+            ai_cwds: HashMap::new(),
+            linked_active: HashMap::new(),
+            linked_split_sizes: HashMap::new(),
             next_pty_id: 1,
             ai,
             // 真正的配色在 `apply_theme_from_config` 里装配(要 `&mut App` 取系统

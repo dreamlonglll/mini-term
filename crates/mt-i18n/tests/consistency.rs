@@ -446,7 +446,10 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// `settings.appearance.chat*`（−36），新增 `settings.shortcuts.{aiChat,chatRunningEnter,
 /// chatRunningEnterDesc,chatEnterQueue,chatEnterSteer}`（+5）→ 2713。
 /// GUI 会话输入框去掉提示建议的 Tab 键帽（Tab / → 接受照旧）：回收 `agentSession.promptSuggestionAccept`（−1）→ 2712。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2712;
+/// 会话跟着 agent 进 git worktree：输入框底部工作目录 chip `agentSession.workspace*`（+11）、
+/// worktree 项目里的「关联」页签组 `terminalArea.{linkedGroupLabel,linkedGroupTip,linkedTabTip,showInOwner}`（+4）、
+/// 会话面板合并 worktree 子项目的会话 `sessionList.worktreeBadgeTitle`（+1）→ 2728。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2728;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

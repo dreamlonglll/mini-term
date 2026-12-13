@@ -838,6 +838,19 @@ impl ClaudeSessionProcess {
                             commands: Vec::new(),
                             skills: Vec::new(),
                         });
+                        // 主线 init 报的会话目录：中途进了 worktree 而那次工具结果没认出来时，
+                        // 下一回合的 init 在这里对账（同一目录归约器不动）
+                        if is_root_frame(&msg)
+                            && let Some(cwd) = msg
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|c| !c.is_empty())
+                        {
+                            let _ = tx.send(DriverEvent::WorkingDirectoryChanged {
+                                cwd: std::path::PathBuf::from(cwd),
+                            });
+                        }
                     }
                     "status" => {
                         if let Some(mode_raw) = msg.get("permissionMode").and_then(Value::as_str) {
@@ -1091,10 +1104,13 @@ impl ClaudeSessionProcess {
                         .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
                         .count();
                     let tool_use_result = msg.get("tool_use_result").filter(|_| result_count == 1);
+                    let root = is_root_frame(&msg);
                     for b in blocks {
                         if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                             if let Some(tid) = b.get("tool_use_id").and_then(Value::as_str) {
                                 let interrupted = self.interrupt_requested.load(Ordering::SeqCst);
+                                let tool_name =
+                                    stream_state.tool_info.get(tid).map(|i| i.name.clone());
                                 for ev in stream_state.on_tool_result(
                                     tid,
                                     b,
@@ -1103,6 +1119,21 @@ impl ClaudeSessionProcess {
                                     now_ms,
                                 ) {
                                     let _ = tx.send(ev);
+                                }
+                                // 主线进 / 出 worktree：会话 cwd 跟着走（子代理带 `cwd` 起在别处
+                                // 不算，那是它自己的目录）
+                                if root
+                                    && let Some(cwd) = tool_name.as_deref().and_then(|name| {
+                                        claude_worktree_switch_cwd(
+                                            name,
+                                            b.get("is_error")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(false),
+                                            tool_use_result,
+                                        )
+                                    })
+                                {
+                                    let _ = tx.send(DriverEvent::WorkingDirectoryChanged { cwd });
                                 }
                             }
                         } else if b.get("type").and_then(Value::as_str) == Some("text")
@@ -1274,6 +1305,32 @@ impl ClaudeSessionProcess {
 /// `isRootClaudeFrame`）。
 fn is_root_frame(msg: &Value) -> bool {
     msg.get("parent_tool_use_id").is_none_or(Value::is_null)
+}
+
+/// `EnterWorktree` / `ExitWorktree` 成功后主线会话到了哪个目录（2.1.340 的结构化结果：进 →
+/// `worktreePath`；出 → `restoredCwd`，即落回的目录，原目录没了时是兜底目录）。别的工具、失败、
+/// 字段缺失 → `None`（下一回合的 `system/init` 还会再对一次账）。
+fn claude_worktree_switch_cwd(
+    tool_name: &str,
+    is_err: bool,
+    tool_use_result: Option<&Value>,
+) -> Option<std::path::PathBuf> {
+    if is_err {
+        return None;
+    }
+    let keys: &[&str] = if tool_name.eq_ignore_ascii_case("EnterWorktree") {
+        &["worktreePath", "worktree_path"]
+    } else if tool_name.eq_ignore_ascii_case("ExitWorktree") {
+        &["restoredCwd", "originalCwd"]
+    } else {
+        return None;
+    };
+    let result = tool_use_result?;
+    keys.iter()
+        .find_map(|k| result.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// 主线 `<synthetic>` assistant 消息里的 `/goal` 报告（orca `claude-thread-goal.ts`
@@ -3413,6 +3470,33 @@ mod tests {
             assert_eq!(claude_permission_ladder(mode, false), [mode]);
             assert_eq!(claude_permission_ladder(mode, true), [mode]);
         }
+    }
+
+    #[test]
+    fn 进出worktree的结构化结果换算成会话目录() {
+        let enter = json!({ "worktreePath": "D:\\repo\\.claude\\worktrees\\feat", "worktreeBranch": "worktree-feat" });
+        assert_eq!(
+            claude_worktree_switch_cwd("EnterWorktree", false, Some(&enter)),
+            Some(std::path::PathBuf::from("D:\\repo\\.claude\\worktrees\\feat"))
+        );
+        let exit = json!({ "restoredCwd": "D:\\repo", "originalCwd": "D:\\old" });
+        assert_eq!(
+            claude_worktree_switch_cwd("ExitWorktree", false, Some(&exit)),
+            Some(std::path::PathBuf::from("D:\\repo")),
+            "落回的目录优先"
+        );
+        assert_eq!(
+            claude_worktree_switch_cwd("ExitWorktree", false, Some(&json!({ "originalCwd": "D:\\repo" }))),
+            Some(std::path::PathBuf::from("D:\\repo"))
+        );
+        // 失败、别的工具、没有结构化结果、空串都不算
+        assert_eq!(claude_worktree_switch_cwd("EnterWorktree", true, Some(&enter)), None);
+        assert_eq!(claude_worktree_switch_cwd("Bash", false, Some(&enter)), None);
+        assert_eq!(claude_worktree_switch_cwd("EnterWorktree", false, None), None);
+        assert_eq!(
+            claude_worktree_switch_cwd("EnterWorktree", false, Some(&json!({ "worktreePath": " " }))),
+            None
+        );
     }
 
     #[test]

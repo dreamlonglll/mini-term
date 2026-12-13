@@ -446,6 +446,15 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
                 effects.content_changed = true;
             }
         }
+        DriverEvent::WorkingDirectoryChanged { cwd } => {
+            if !cwd.as_os_str().is_empty() && !same_dir(&state.cwd, &cwd) {
+                state.cwd = cwd;
+                // 分支跟着目录变了，界面按新目录重新探
+                state.worktree_branch = None;
+                effects.structural_changed = true;
+                effects.persist_delta.thread_meta = true;
+            }
+        }
         DriverEvent::HistoryLoaded {
             cli_session_id,
             turns,
@@ -2106,6 +2115,13 @@ fn find_item_mut<'a>(
 ///
 /// 不在连接成功那一刻清：Claude 的 fork 要等第一条消息才产生新会话 id（`system/init`），
 /// 在那之前关掉应用的话，下次启动必须重新 fork，而不是接回含被丢弃回合的旧会话。
+/// 两个本机目录是不是同一个（Windows 上不分大小写、`\` 与 `/` 等价、尾随分隔符不算）。
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use crate::workbench::paths::{PathSemantics, is_within};
+    let sem = PathSemantics::for_document(false);
+    is_within(a, b, sem) && is_within(b, a, sem)
+}
+
 fn adopt_cli_session_id(state: &mut AgentThreadState, sid: String) {
     if state.cli_session_id.as_deref() != Some(sid.as_str()) {
         state.pending_rewind = None;
@@ -4179,6 +4195,38 @@ mod tests {
         assert_eq!(st.thread_goal, None);
         let fx = reduce_event(&mut st, DriverEvent::ThreadGoalUpdated { goal: None });
         assert!(!fx.structural_changed, "没变化不重绘");
+    }
+
+    #[test]
+    fn agent换了工作目录_会话cwd跟着走并落库_同一目录不重绘() {
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        st.cwd = std::path::PathBuf::from("/work/repo");
+        st.worktree_branch = Some("main".into());
+        let wt = std::path::PathBuf::from("/work/repo/.claude/worktrees/feat");
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::WorkingDirectoryChanged { cwd: wt.clone() },
+        );
+        assert!(fx.structural_changed && fx.persist_delta.thread_meta);
+        assert_eq!(st.cwd, wt);
+        assert_eq!(st.worktree_branch, None, "分支按新目录重新探");
+        // 尾随分隔符不同也算同一个目录
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::WorkingDirectoryChanged {
+                cwd: std::path::PathBuf::from("/work/repo/.claude/worktrees/feat/"),
+            },
+        );
+        assert!(!fx.structural_changed);
+        // 空路径不认
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::WorkingDirectoryChanged {
+                cwd: std::path::PathBuf::new(),
+            },
+        );
+        assert!(!fx.structural_changed);
+        assert_eq!(st.cwd, wt);
     }
 
     #[test]

@@ -4688,6 +4688,9 @@ impl ProjectList {
                         continue;
                     };
                     let state = store.project_state(&id);
+                    // 别的项目里、AI 会话此刻进了本 worktree 的 pane(见 `store::worktree_link`):
+                    // 本行的状态灯与品牌堆叠一并算上
+                    let linked = store.linked_panes(&id);
                     // 行上的 AI 品牌堆叠:递归收布局树里「显示 AI 会话」的 pane,
                     // 判定与 tab 上的品牌图标共用同一把尺子
                     let ai_vendors = ai_vendor_stack(
@@ -4695,9 +4698,15 @@ impl ProjectList {
                             .map(|s| s.all_panes())
                             .unwrap_or_default()
                             .into_iter()
+                            .chain(linked.iter().map(|l| &l.pane))
                             .filter(|pane| pane.shows_ai_session(auto_resume))
                             .map(|pane| pane.ai_agent()),
                     );
+                    let linked_light = linked
+                        .iter()
+                        .map(|l| l.pane.light())
+                        .max()
+                        .unwrap_or_default();
                     // 探测缓存:`None` = 还没探完 / 已探但认不出,两种都走通用图标
                     let detected_kind = store.dir_kind(&p.path).flatten();
                     let remote = remote_badge(p, store.ssh_connections());
@@ -4733,7 +4742,10 @@ impl ProjectList {
                         id: p.id.clone(),
                         name: p.name.clone(),
                         path: p.path.clone(),
-                        light: state.map(|s| s.highest_light()).unwrap_or_default(),
+                        light: state
+                            .map(|s| s.highest_light())
+                            .unwrap_or_default()
+                            .max(linked_light),
                         ssh_connected: state.and_then(|s| s.ssh_connected()).map(str::to_string),
                         needs_attention: state.map(|s| s.needs_attention).unwrap_or(false),
                         kind: resolve_project_kind(p.kind_override.as_deref(), detected_kind),

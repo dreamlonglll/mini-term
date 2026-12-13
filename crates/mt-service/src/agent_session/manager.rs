@@ -146,6 +146,24 @@ struct PendingCheckpoint {
     before_ref: String,
     before_tree: String,
     skipped_large_files: Vec<String>,
+    /// 拍 before 时会话所在目录：回合中途 agent 换了目录（`EnterWorktree`），after 也得拍在
+    /// 同一棵工作树上，两张快照才可比。
+    cwd: PathBuf,
+}
+
+/// 某回合的 diff / 回滚该在哪个目录做：checkpoint 记了拍照目录就用它（会话中途可能换过
+/// worktree），否则用会话当前目录（旧数据）。
+fn checkpoint_dir(
+    turns: &[mt_app_core::agent_session::AgentTurn],
+    turn_seq: u64,
+    session_cwd: &Path,
+) -> PathBuf {
+    turns
+        .iter()
+        .find(|t| t.seq == turn_seq)
+        .and_then(|t| t.turn_diff.as_ref())
+        .and_then(TurnDiffRef::checkpoint_cwd)
+        .unwrap_or_else(|| session_cwd.to_path_buf())
 }
 
 /// 回滚工作区文件所需的全部信息：回到 `before_tree`，只动 `paths`，跳过 `skipped_large_files`。
@@ -175,6 +193,10 @@ struct SessionSlot {
     full_access_on_launch: AtomicBool,
     /// 技能目录的扫描进度（R1#24，见 `skills_catalog`）。只在内存里。
     skill_scan: parking_lot::Mutex<mt_app_core::agent_session::SkillCatalogScan>,
+    /// 工作目录代号：用户在输入框底部换了工作目录（[`AgentSessionManager::change_workspace`]）就 +1。
+    /// 换目录时可能正有一次热连在半路（新建会话的后台握手）：它连上时代号已经变了，就把连上的
+    /// 进程 / 线程丢掉，不装上、也不归约它的握手事件 —— 否则会话会挂着一个旧目录里的 CLI。
+    workspace_epoch: AtomicU64,
 }
 
 impl SessionSlot {
@@ -190,6 +212,7 @@ impl SessionSlot {
             pump_abort: parking_lot::Mutex::new(None),
             full_access_on_launch: AtomicBool::new(false),
             skill_scan: parking_lot::Mutex::default(),
+            workspace_epoch: AtomicU64::new(0),
         }
     }
 
@@ -1018,6 +1041,7 @@ impl AgentSessionManager {
                     before_ref: snap.ref_name,
                     before_tree: snap.tree_oid,
                     skipped_large_files: snap.skipped_large_files,
+                    cwd: cwd.clone(),
                 }),
                 // 不在 Git 仓库、变更过多等都会走到这里：本回合没有可回滚的 checkpoint，记一笔即可
                 Ok(Err(err)) => {
@@ -2121,7 +2145,11 @@ impl AgentSessionManager {
                 before_tree,
                 after_tree: Some(after),
                 ..
-            }) => mt_project::git::diff_checkpoint_trees(&st.cwd, before_tree, after),
+            }) => mt_project::git::diff_checkpoint_trees(
+                &checkpoint_dir(&st.turns, turn_seq, &st.cwd),
+                before_tree,
+                after,
+            ),
             _ => Ok(String::new()),
         }
     }
@@ -2246,7 +2274,8 @@ impl AgentSessionManager {
             .ok_or_else(|| anyhow!("会话不存在"))?;
         let (cwd, tail_turns) = {
             let st = slot.state.read();
-            (st.cwd.clone(), turns_from(&st.turns, turn_seq))
+            let tail = turns_from(&st.turns, turn_seq);
+            (checkpoint_dir(&tail, turn_seq, &st.cwd), tail)
         };
         self.ensure_no_concurrent_active_session_in_same_repo(id, &cwd)?;
         let plan = rollback_plan(&cwd, &tail_turns, turn_seq)?;
@@ -2317,7 +2346,8 @@ impl AgentSessionManager {
                 .unwrap_or_default();
             let kept_last = st.turns.iter().rev().find(|t| t.seq < turn_seq).cloned();
             (
-                st.cwd.clone(),
+                // 文件回滚在目标回合拍照的那棵工作树上做（会话中途可能进过 worktree）
+                checkpoint_dir(&st.turns, turn_seq, &st.cwd),
                 st.driver,
                 text,
                 attachments,
@@ -2609,6 +2639,8 @@ impl AgentSessionManager {
             .ok_or_else(|| anyhow!("会话不存在: {id}"))?;
 
         let mut handle_guard = slot.driver_handle.lock().await;
+        // 连接途中用户换了工作目录（见 `change_workspace`）：连上的那个属于旧目录，丢掉
+        let epoch = slot.workspace_epoch.load(Ordering::Acquire);
         match &*handle_guard {
             ActiveDriverHandle::Claude(p) if p.is_alive() => return Ok(()),
             ActiveDriverHandle::Pi(p) if p.is_alive() => return Ok(()),
@@ -2708,6 +2740,13 @@ impl AgentSessionManager {
                 drv_tx.clone(),
             )
             .await;
+        if slot.workspace_epoch.load(Ordering::Acquire) != epoch {
+            // 旧目录里起的：不装上、握手事件也不归约（会话已在新目录待连）
+            if let Ok((stale, _)) = attached {
+                self.close_stale_handle(stale).await;
+            }
+            return Ok(());
+        }
         let (handle, post_events, fallback_notice) = match attached {
             Ok((handle, events)) => (handle, events, None),
             // 从截断点 fork 失败（锚点已失效、CLI 不支持等）：退回全新上下文，并在时间线里说清楚
@@ -2795,6 +2834,91 @@ impl AgentSessionManager {
             );
         }
 
+        Ok(())
+    }
+
+    /// 关掉一个没装上的驱动句柄（连接途中工作目录换了，见 `ensure_connected`）。
+    async fn close_stale_handle(&self, handle: ActiveDriverHandle) {
+        match handle {
+            ActiveDriverHandle::Codex { thread_id } => {
+                self.codex_pool.detach_thread(&thread_id).await;
+            }
+            ActiveDriverHandle::Claude(process) => process.shutdown().await,
+            ActiveDriverHandle::Agy { session_id } => {
+                self.agy_pool.detach_session(&session_id).await;
+            }
+            ActiveDriverHandle::Pi(process) => process.shutdown().await,
+            ActiveDriverHandle::None => {}
+        }
+    }
+
+    /// 发首条消息前换工作目录（输入框底部的工作目录芯片选了项目块里的另一个 worktree）。
+    ///
+    /// 只在会话还没开始时允许（[`AgentThreadState::workspace_switchable`]）：CLI 会话按工作
+    /// 目录记账（Claude 的 transcript 在 `~/.claude/projects/<编码目录>/`），开聊后再换，续接会
+    /// 找不到原会话。新建时预热连上的驱动是在旧目录里起的：摘掉，原来连着就在新目录重新热连；
+    /// 预热拿到的 CLI 会话 id（Codex 线程 / pi 会话）属于旧目录，一并作废。会话仍归原项目
+    /// （`project_id` 不变）—— 页签不搬家，worktree 项目那边按目录「关联」显示它。
+    pub fn change_workspace(
+        self: &Arc<Self>,
+        id: &AgentSessionId,
+        cwd: PathBuf,
+        worktree_branch: Option<String>,
+    ) -> Result<()> {
+        let slot = self
+            .sessions
+            .read()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("会话不存在"))?;
+        let (project_id, was_live, patch) = {
+            let mut st = slot.state.write();
+            if !st.workspace_switchable() {
+                anyhow::bail!("{}", mt_i18n::t("agentSession", "workspaceLocked"));
+            }
+            if st.cwd == cwd && st.worktree_branch == worktree_branch {
+                return Ok(());
+            }
+            let was_live = !matches!(
+                st.status,
+                AgentRunStatus::Detached | AgentRunStatus::Error
+            );
+            st.cwd = cwd;
+            st.worktree_branch = worktree_branch;
+            st.cli_session_id = None;
+            st.status = AgentRunStatus::Detached;
+            st.last_error = None;
+            st.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            let patch =
+                (!slot.ephemeral).then(|| ThreadWritePatch::meta_only(&st, true, slot.tab_order));
+            (st.project_id.clone(), was_live, patch)
+        };
+        slot.workspace_epoch.fetch_add(1, Ordering::AcqRel);
+        slot.bump_revision();
+        if let Some(patch) = patch {
+            self.persist.enqueue(patch, true);
+        }
+        let detach = self.detach_driver(Arc::clone(&slot), false);
+        let mgr = Arc::clone(self);
+        let sid = id.clone();
+        self.runtime.spawn(async move {
+            detach.await;
+            if was_live && let Err(err) = mgr.ensure_connected(&sid).await {
+                mgr.apply_driver_event(
+                    &sid,
+                    DriverEvent::Notice {
+                        level: NoticeLevel::Error,
+                        text: mt_i18n::tr!(
+                            "agentSession",
+                            "noticeConnectFailed",
+                            err = format!("{err:#}")
+                        ),
+                    },
+                );
+            }
+        });
+        self.emit_structural(id, &project_id, None);
+        self.refresh_skills(id);
         Ok(())
     }
 
@@ -3077,7 +3201,8 @@ impl AgentSessionManager {
 
         // 回合结束时补拍 after Git checkpoint（若本回合未由 Codex 原生提供 diff）
         if is_turn_completed && let Some(cp) = slot.active_checkpoint.write().take() {
-            let cwd = slot.state.read().cwd.clone();
+            // 与 before 拍在同一棵工作树上（回合中途 agent 可能进了 worktree）
+            let cwd = cp.cwd.clone();
             let mgr = Arc::clone(self);
             let sid = id.clone();
             let ns = self.checkpoint_ns.clone();
@@ -3135,6 +3260,7 @@ impl AgentSessionManager {
                                 before_tree: cp.before_tree,
                                 after_tree: Some(after_snap.tree_oid),
                                 skipped_large_files: skipped,
+                                cwd: Some(cp.cwd.to_string_lossy().into_owned()),
                             },
                         },
                     );
@@ -4115,5 +4241,97 @@ mod connect_failure_tests {
                 .any(|(kind, _)| *kind == NoticeKind::SendFailed)
         );
         assert_eq!(snap.title, "在吗", "只挂着通知的回合不挡首条消息起标题");
+    }
+}
+
+#[cfg(test)]
+mod workspace_switch_tests {
+    use super::*;
+
+    fn manager() -> Arc<AgentSessionManager> {
+        AgentSessionManager::from_parts(
+            Arc::new(AgentSessionDb::open_in_memory().unwrap()),
+            DriverBinaryConfig::default(),
+            crate::terminal_session::runtime_handle(),
+            random_checkpoint_ns(),
+            false,
+        )
+    }
+
+    fn create(mgr: &Arc<AgentSessionManager>, driver: AgentDriverKind) -> AgentSessionId {
+        mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver,
+            cwd: PathBuf::from("/work/repo"),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: false,
+        })
+        .id
+    }
+
+    /// 发首条消息前换工作目录：cwd / 分支换过去、预热拿到的 CLI 会话 id 作废、仍归原项目、
+    /// 换目录代号 +1（半路的热连据此丢弃）；开聊之后一律拒绝。
+    #[test]
+    fn 发首条消息前可换工作目录_开聊后拒绝() {
+        let mgr = manager();
+        let id = create(&mgr, AgentDriverKind::CodexAppServer);
+        // Codex 预热连上就有线程 id：空会话照样能换，换完作废
+        mgr.sessions.read()[&id].state.write().cli_session_id = Some("thread-old".into());
+        let wt = PathBuf::from("/work/repo/.claude/worktrees/feat");
+        mgr.change_workspace(&id, wt.clone(), Some("feat".into()))
+            .unwrap();
+        let snap = mgr.snapshot(&id).unwrap();
+        assert_eq!(snap.cwd, wt);
+        assert_eq!(snap.worktree_branch.as_deref(), Some("feat"));
+        assert_eq!(snap.cli_session_id, None);
+        assert_eq!(snap.project_id, "p", "会话仍归原项目，页签不搬家");
+        assert_eq!(snap.status, AgentRunStatus::Detached);
+        assert_eq!(
+            mgr.sessions.read()[&id]
+                .workspace_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+        // 同一目录再选一次什么都不做
+        mgr.change_workspace(&id, wt.clone(), Some("feat".into()))
+            .unwrap();
+        assert_eq!(
+            mgr.sessions.read()[&id]
+                .workspace_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+
+        // 有过回合（发过消息）就不能再换
+        mgr.apply_driver_events_batch(
+            &id,
+            vec![DriverEvent::TurnStarted {
+                turn_id: "t1".into(),
+                user_submission: None,
+                now_ms: 1,
+            }],
+        );
+        let err = mgr
+            .change_workspace(&id, PathBuf::from("/work/repo"), None)
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(mgr.snapshot(&id).unwrap().cwd, wt);
+    }
+
+    /// Claude 只在发过第一条消息后才有 CLI 会话 id：有 id = 从历史续接来的，不能换目录。
+    #[test]
+    fn claude_续接来的会话不能换工作目录() {
+        let mgr = manager();
+        let id = create(&mgr, AgentDriverKind::ClaudeStream);
+        mgr.sessions.read()[&id].state.write().cli_session_id = Some("sess-1".into());
+        assert!(
+            mgr.change_workspace(&id, PathBuf::from("/work/other"), None)
+                .is_err()
+        );
+        assert_eq!(mgr.snapshot(&id).unwrap().cwd, PathBuf::from("/work/repo"));
     }
 }

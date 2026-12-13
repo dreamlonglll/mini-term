@@ -65,6 +65,26 @@
 //! 直接删原始文件,不进回收站(与文件树的删除同一口径)。删完**就地摘行,不走
 //! [`SessionPanel::refresh`]**:连删好几条短会话时,整表重拉会把滚动位置和
 //! 「加载更多」翻出来的页数全丢掉。缓存由 `execute` 作废,重开面板读到的是新的。
+//!
+//! # git worktree 子项目的会话
+//!
+//! 各家 AI CLI 按启动目录归档会话,在 worktree 里跑的会话按项目根列不出来。本机来源
+//! 因此对 `[项目自己] + 它的全部本机 worktree 后代项目` 逐路径并行查
+//! `get_ai_sessions`,再由 [`merge_session_lists`] 合成一张表(按 `(agent, id)` 去重,
+//! 重复时留 worktree / 更深那一层的,详见该函数):
+//!
+//! ```text
+//! 活动项目 P ──→ session_query_paths → [P, W1, W2 …](worktree 子项目,不含 SSH 远程的)
+//!                  └─ [后台] 逐路径 get_ai_sessions ──→ merge_session_lists ──→ host
+//! ```
+//!
+//! - 每行带自己的查询路径(`AiSession::project_path`):预览 / 删除按它定位文件,
+//!   续接(终端 / GUI)起在它那里,但 pane 仍归活动项目 P;
+//! - 来自 worktree 的行在时间那一行尾部画一个 worktree 标记(名字 + 悬停看完整路径);
+//! - 查询路径集合变了(切项目,或 worktree 子项目被加 / 删)就重拉,不只看 P 的路径;
+//! - **只扩本机列表**:WSL 来源、SSH 远程来源与分支边扫描仍只按 P 自己的路径查
+//!   (worktree 里的 CLI 原生 fork 在树视图里显示为独立的根;mini-term 自记账的 fork 边
+//!   不受影响)。
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement,
@@ -76,7 +96,11 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_ai::sessions::{AiSession, AiSessionMessage, LineageEdge, SessionDeleteError};
+use mt_app_core::worktree_sessions::{
+    SessionQueryPath, merge_session_lists, session_query_paths, worktree_query_of, worktree_source,
+};
 use mt_config::SshConnection;
+use mt_ui::icons::vector::VectorIcon;
 use mt_ui::icons::{AiVendor, BrandIcon, StatusDot};
 use mt_ui::tooltip::TooltipExt as _;
 use mt_ui::wave::WaveExt as _;
@@ -178,13 +202,36 @@ pub(crate) fn jump_to_session(
         // opencode 之类没有 resume 能力的 agent:静默不做
         return Task::ready(());
     };
+    // 会话面板里来自 worktree 子项目的行:按 worktree 目录续接(pane 仍归活动项目)
+    let worktree_dir = store
+        .read(cx)
+        .active_project()
+        .and_then(|p| worktree_source(&session, Some(&p.path)))
+        .map(str::to_string);
+    resume_in_new_terminal(store, session, command, worktree_dir, window, cx)
+}
+
+/// 新开一个终端、写入 resume 命令、把会话身份当场回写到 pane。pane 落在**活动项目**里。
+///
+/// 终端起在哪:要反查 cwd 的 agent(claude)先按会话 id 反查记录里的启动目录,反查不到
+/// (以及别家)用 `fallback_cwd`;`fallback_cwd` 为 `None` = 项目根(新终端的缺省目录)。
+/// 会话面板里来自 git worktree 子项目的行把 worktree 路径作 `fallback_cwd` 传进来 ——
+/// grok / pi / omp 按 cwd 分桶,不在那个目录里起就续接不上。
+fn resume_in_new_terminal(
+    store: &Entity<AppStore>,
+    session: AiSession,
+    command: String,
+    fallback_cwd: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<()> {
     let Some(project_id) = store.read(cx).active_project_id.clone() else {
         return Task::ready(());
     };
     let anchor = store.read(cx).active_pane_id(&project_id);
     // `claude --resume` 只认「启动目录」对应的会话桶:子目录里起的会话在项目根
     // 恢复会报 `No conversation found`,先反查记录的 cwd。codex 不按目录分桶;
-    // grok 虽按 cwd 分桶,但列表只捞「解码目录名全等于项目根」的会话
+    // grok 虽按 cwd 分桶,但列表只捞「解码目录名全等于查询路径」的会话
     // (各家口径见 `mt_ai::CwdBucket`)。
     // 反查是**同步磁盘遍历**,跳转路径上照样丢后台。
     let needs_cwd =
@@ -192,13 +239,14 @@ pub(crate) fn jump_to_session(
     let session_id = session.id.clone();
     let store = store.clone();
     window.spawn(cx, async move |cx| {
-        let cwd = if needs_cwd {
+        let looked_up = if needs_cwd {
             cx.background_executor()
                 .spawn(async move { mt_ai::sessions::lookup_ai_session_cwd(session_id) })
                 .await
         } else {
             None
         };
+        let cwd = looked_up.or(fallback_cwd);
         let _ = cx.update(|window, cx| {
             store.update(cx, |store, cx| {
                 // 用**返回的那个 pane**,不能事后再取活动 pane:焦点还没落下去
@@ -237,6 +285,20 @@ fn has_wsl_source(path: &str, distro: Option<&str>) -> bool {
     }
     let lower = path.to_ascii_lowercase().replace('/', "\\");
     lower.starts_with("\\\\wsl$\\") || lower.starts_with("\\\\wsl.localhost\\")
+}
+
+/// 活动项目这一次要查的路径(见模块注释「git worktree 子项目的会话」);没有活动项目
+/// 为空表。
+fn query_plan(store: &AppStore) -> Vec<SessionQueryPath> {
+    store
+        .active_project()
+        .map(|p| session_query_paths(store.projects(), &p.id))
+        .unwrap_or_default()
+}
+
+/// 两次查询的**路径**是否一样(名字不算:worktree 子项目改个名不必重扫磁盘)。
+fn same_query_paths(a: &[SessionQueryPath], b: &[SessionQueryPath]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.path == y.path)
 }
 
 /// 过滤框里的词规整成匹配用的形态:去首尾空白、转小写;空 = 不过滤。
@@ -580,8 +642,12 @@ struct ListRow {
 
 pub struct SessionPanel {
     store: Entity<AppStore>,
-    /// 上次拉取用的项目路径 —— 项目切换时据此重拉。
+    /// 上次拉取用的项目路径(活动项目自己的)。会话行没带查询路径时按它定位。
     project_path: Option<String>,
+    /// 上次拉取用的全部查询路径:活动项目自己 + 它的本机 worktree 后代
+    /// (见模块注释「git worktree 子项目的会话」)。路径集合一变就重拉;行尾的
+    /// worktree 标记也按它查名字。SSH 远程项目只有它自己一项。
+    query_paths: Vec<SessionQueryPath>,
     /// 头部的过滤框(见模块注释「过滤与分页」)。
     filter: Entity<InputState>,
     host: Vec<AiSession>,
@@ -670,8 +736,9 @@ impl SessionPanel {
                 cx.notify();
             }
         });
-        // 项目切了才重拉。比对只在活动项目可能变了时做
-        // (`StoreEvent::touches_active_project`),不再被 OSC 标题 / AI 状态叫醒。
+        // 项目切了、或它的 worktree 子项目增减了(查询路径集合变了)才重拉。比对只在
+        // 活动项目 / 项目表可能变了时做(`StoreEvent::touches_active_project`),不再被
+        // OSC 标题 / AI 状态叫醒。
         // 走 `subscribe_in`:切项目时要清空过滤框,`set_value` 要 `&mut Window`
         let store_sub = cx.subscribe_in(
             &store,
@@ -680,21 +747,34 @@ impl SessionPanel {
                 if !event.touches_active_project() {
                     return;
                 }
-                let path = this.store.read(cx).active_project().map(|p| p.path.clone());
-                if path != this.project_path {
-                    if !this.filter.read(cx).value().is_empty() {
-                        this.filter
-                            .update(cx, |state, cx| state.set_value("", window, cx));
+                let plan = query_plan(this.store.read(cx));
+                if same_query_paths(&plan, &this.query_paths) {
+                    // 路径没变、只是 worktree 子项目改了名:换上新名字,不必重拉
+                    if plan != this.query_paths {
+                        this.query_paths = plan;
+                        if this.visible {
+                            cx.notify();
+                        } else {
+                            this.dirty_while_hidden = true;
+                        }
                     }
-                    if this.visible {
-                        this.refresh(false, cx);
-                        cx.notify();
-                    } else {
-                        // 收着的时候不去扫:WSL 那一路要冷启动整台 VM,不该由「切了个
-                        // 项目」触发(旧版收起时组件根本没挂载)
-                        this.stale = true;
-                        this.dirty_while_hidden = true;
-                    }
+                    return;
+                }
+                // 换了项目才清过滤框;同一个项目只是多 / 少了 worktree 时过滤词照留
+                let path = plan.first().map(|q| q.path.as_str());
+                if path != this.project_path.as_deref() && !this.filter.read(cx).value().is_empty()
+                {
+                    this.filter
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                if this.visible {
+                    this.refresh(false, cx);
+                    cx.notify();
+                } else {
+                    // 收着的时候不去扫:WSL 那一路要冷启动整台 VM,不该由「切了个
+                    // 项目」触发(旧版收起时组件根本没挂载)
+                    this.stale = true;
+                    this.dirty_while_hidden = true;
                 }
             },
         );
@@ -705,6 +785,7 @@ impl SessionPanel {
         Self {
             store,
             project_path: None,
+            query_paths: Vec::new(),
             filter,
             host: Vec::new(),
             wsl: Vec::new(),
@@ -780,7 +861,7 @@ impl SessionPanel {
     ///
     /// [`set_visible`]: Self::set_visible
     pub fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (project, source) = {
+        let (project, source, plan) = {
             let store = self.store.read(cx);
             let project = store
                 .active_project()
@@ -790,8 +871,9 @@ impl SessionPanel {
             let source = store.active_project().map(|p| {
                 crate::ssh_conn::session_source(p, store.ssh_connections())
             });
-            (project, source)
+            (project, source, query_plan(store))
         };
+        self.query_paths = plan;
         // 自记账边:mini-term 自己发起的 fork 当场记下的 child→parent。
         // **必须传** —— Claude 的 CLI fork 不写磁盘指针,这些边的「分叉后第一问」
         // 标题只能由 mt-ai 拿父子文件比对补出。两个 crate 各持一份同构结构,
@@ -885,18 +967,31 @@ impl SessionPanel {
             }
         }
 
-        // 宿主来源:秒出,先显示
-        let host_path = path.clone();
+        // 宿主来源:秒出,先显示。项目自己 + 它的本机 worktree 子项目逐路径**并行**查
+        // (每个路径一个后台任务,`get_ai_sessions` 各自按路径缓存),全部回来后合成一张表
+        // (见模块注释「git worktree 子项目的会话」)。没有 worktree 时就是原来那一次查询
+        let host_paths: Vec<String> = self.query_paths.iter().map(|q| q.path.clone()).collect();
         self._tasks.push(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { mt_ai::sessions::get_ai_sessions(host_path) })
-                .await;
+            let executor = cx.background_executor().clone();
+            let pending: Vec<_> = host_paths
+                .into_iter()
+                .map(|path| {
+                    executor.spawn(async move {
+                        let sessions = mt_ai::sessions::get_ai_sessions(path.clone());
+                        (path, sessions.unwrap_or_default())
+                    })
+                })
+                .collect();
+            let mut lists = Vec::with_capacity(pending.len());
+            for task in pending {
+                lists.push(task.await);
+            }
+            let merged = merge_session_lists(lists, mt_ai::sessions::MAX_TOTAL_SESSIONS);
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if this.request_id != req {
                     return;
                 }
-                this.host = result.unwrap_or_default();
+                this.host = merged;
                 this.loading = false;
                 cx.notify();
             });
@@ -1031,7 +1126,23 @@ impl SessionPanel {
     }
 
     /// 在当前活动 pane 里恢复会话。没有终端或当前活动 tab 是 GUI 会话时退化成「开一个新的再恢复」。
-    fn resume(&mut self, command: String, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// 来自 git worktree 子项目的会话一律新开一个起在 worktree 目录里的终端(pane 仍归活动
+    /// 项目):各家按启动目录归档会话,当前终端多半停在项目根,把命令敲进去续接不上。
+    fn resume(
+        &mut self,
+        session: AiSession,
+        command: String,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dir) = worktree_source(&session, self.project_path.as_deref()) {
+            let dir = dir.to_string();
+            let task = resume_in_new_terminal(&self.store, session, command, Some(dir), window, cx);
+            self._tasks.push(task);
+            return;
+        }
         let Some(project_id) = self.store.read(cx).active_project_id.clone() else {
             return;
         };
@@ -1076,7 +1187,9 @@ impl SessionPanel {
             let Some(proj) = store.project(&pid) else {
                 return;
             };
-            (pid, std::path::PathBuf::from(&proj.path))
+            // 来自 git worktree 子项目的会话起在 worktree 目录里,会话页签仍归活动项目
+            let dir = worktree_source(&session, Some(&proj.path)).unwrap_or(&proj.path);
+            (pid, std::path::PathBuf::from(dir))
         };
         let needs_cwd = mt_ai::AgentKind::parse(&session.session_type)
             .is_some_and(|k| k.looks_up_session_cwd());
@@ -1152,9 +1265,12 @@ impl SessionPanel {
             ] {
                 let entity = entity.clone();
                 let cmd = cmd.clone();
+                let session = session.clone();
                 entries.push(menu::item(label, move |window, cx: &mut App| {
-                    let cmd = cmd.clone();
-                    entity.update(cx, |this, cx| this.resume(cmd, new_tab, window, cx));
+                    let (session, cmd) = (session.clone(), cmd.clone());
+                    entity.update(cx, |this, cx| {
+                        this.resume(session, cmd, new_tab, window, cx)
+                    });
                 }));
             }
             if let Some(driver) =
@@ -1257,7 +1373,8 @@ impl SessionPanel {
             );
             return;
         }
-        let Some(project_path) = self.project_path.clone() else {
+        // 按会话自己的查询路径找文件(worktree 子项目里的会话在 worktree 路径的桶里)
+        let Some(project_path) = self.session_path(&session) else {
             return;
         };
         let (conn, unidentified_panes) = {
@@ -1437,8 +1554,17 @@ impl SessionPanel {
         cx.notify();
     }
 
+    /// 定位这条会话的文件用哪个项目路径:会话自己的查询路径(worktree 子项目里的会话
+    /// 要按 worktree 路径找),没带就用面板的项目路径。
+    fn session_path(&self, session: &AiSession) -> Option<String> {
+        session
+            .project_path
+            .clone()
+            .or_else(|| self.project_path.clone())
+    }
+
     fn open_preview(&mut self, session: &AiSession, cx: &mut Context<Self>) {
-        let Some(project_path) = self.project_path.clone() else {
+        let Some(project_path) = self.session_path(session) else {
             return;
         };
         self.preview = Some(Preview {
@@ -1887,6 +2013,10 @@ impl SessionPanel {
                 session.id
             );
             let remote_badge = remote_name_of(&session);
+            // 来自 git worktree 子项目的行:(子项目名, 完整路径),画在时间那一行尾部
+            let worktree_badge =
+                worktree_query_of(&self.query_paths, session.project_path.as_deref())
+                    .map(|q| (q.worktree.clone().unwrap_or_default(), q.path.clone()));
             let time = format_time(&session.timestamp);
             // 行图标**两套口径**(`SessionList.tsx:339-342`):
             // 树模式按最新模型推厂商(claude CLI 挂 GLM / DeepSeek 中转是常见用法,
@@ -1919,6 +2049,19 @@ impl SessionPanel {
                 }
             } else {
                 session.title.clone()
+            };
+            // worktree 来源也写进整行的 tooltip(标记本身另有一份,悬停哪儿都看得到路径)
+            let tip = match &worktree_badge {
+                Some((name, path)) => format!(
+                    "{tip}\n{}",
+                    tr!(
+                        "sessionList",
+                        "worktreeBadgeTitle",
+                        name = name.clone(),
+                        path = path.clone()
+                    )
+                ),
+                None => tip,
             };
             let tip: SharedString = format!("{tip}\n{}", t("sessionList", "rowMenuHint")).into();
             let session_for_menu = session.clone();
@@ -2023,15 +2166,51 @@ impl SessionPanel {
                                     // (`SessionList.tsx:423`)与行同为 `text-xs`,
                                     // 靠 `--text-muted` 拉开层次
                                     .mt(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w(px(0.0))
                                     .text_color(ui::text_muted())
-                                    .child(match (wsl_badge, remote_badge) {
-                                        (Some(distro), _) => format!(
-                                            "{time} · {}·{distro}",
-                                            t("sessionList", "wslBadge")
-                                        ),
-                                        // 远程会话标识:显示来源连接名
-                                        (None, Some(name)) => format!("{time} · {name}"),
-                                        (None, None) => time,
+                                    .child(div().flex_none().child(
+                                        match (wsl_badge, remote_badge) {
+                                            (Some(distro), _) => format!(
+                                                "{time} · {}·{distro}",
+                                                t("sessionList", "wslBadge")
+                                            ),
+                                            // 远程会话标识:显示来源连接名
+                                            (None, Some(name)) => format!("{time} · {name}"),
+                                            (None, None) => time,
+                                        },
+                                    ))
+                                    // worktree 来源标记:worktree 图标 + 子项目名,与时间同色同字号,
+                                    // 名字过长截断;悬停给出完整路径
+                                    .when_some(worktree_badge, |el, (name, path)| {
+                                        let tip = tr!(
+                                            "sessionList",
+                                            "worktreeBadgeTitle",
+                                            name = name.clone(),
+                                            path = path
+                                        );
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "session-worktree-{key}"
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .tip(tip)
+                                                .child(
+                                                    VectorIcon::new(
+                                                        crate::git::ui::ICON_WORKTREE,
+                                                        px(10.0),
+                                                    )
+                                                    .ink(ui::text_muted()),
+                                                )
+                                                .child(div().min_w(px(0.0)).truncate().child(name)),
+                                        )
                                     }),
                             ),
                     ),
@@ -2204,6 +2383,7 @@ mod tests {
             model: None,
             wsl_distro: None,
             ssh_connection_id: None,
+            project_path: None,
         }
     }
 
@@ -2325,6 +2505,28 @@ mod tests {
         assert!(hit("agy", "随便", None, "agy"));
         assert!(hit("antigravity", "随便", None, "agy"));
         assert!(!hit("antigravity", "随便", None, "claude"));
+    }
+
+    /// 重拉只看路径集合:worktree 子项目改名不重扫,增减 / 换项目才重拉。
+    #[test]
+    fn 查询路径集合变了才重拉() {
+        let q = |path: &str, name: Option<&str>| SessionQueryPath {
+            path: path.to_string(),
+            worktree: name.map(str::to_string),
+        };
+        let before = vec![q(r"D:\x", None), q(r"D:\x\.worktrees\a", Some("a"))];
+        let renamed = vec![q(r"D:\x", None), q(r"D:\x\.worktrees\a", Some("feat-a"))];
+        assert!(same_query_paths(&before, &renamed));
+        assert_ne!(before, renamed, "名字变了要换上新名字");
+        let added = vec![
+            q(r"D:\x", None),
+            q(r"D:\x\.worktrees\a", Some("a")),
+            q(r"D:\x\.worktrees\b", Some("b")),
+        ];
+        assert!(!same_query_paths(&before, &added));
+        assert!(!same_query_paths(&before, &before[..1]));
+        assert!(!same_query_paths(&before, &[q(r"D:\y", None)]));
+        assert!(same_query_paths(&[], &[]));
     }
 
     #[test]

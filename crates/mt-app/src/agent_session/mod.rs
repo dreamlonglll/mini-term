@@ -129,6 +129,7 @@ mod subagent_sheet;
 pub(crate) mod theme;
 mod timeline;
 pub(crate) mod tool_words;
+mod workspace_chip;
 
 pub use composer::COMPOSER_CONTEXT;
 use goal::goal_mode_available;
@@ -6077,6 +6078,8 @@ impl Render for AgentSessionView {
             self.steer_chord_held = false;
             self.steer_chord_task = None;
         }
+        // 输入框底部工作目录芯片的分支 / 检出类型：目录变了才后台再探
+        self.sync_workspace_probe(&state.cwd, cx);
         let composer_el = composer::render_composer(
             self,
             &state,

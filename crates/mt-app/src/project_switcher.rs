@@ -302,7 +302,8 @@ impl ProjectSwitcher {
                     name: project.name.clone(),
                     path: project.path.clone(),
                     group_path: group_path.clone(),
-                    light: state.map(|s| s.highest_light()).unwrap_or_default(),
+                    // 并上 AI 会话此刻进了这个 worktree 的别处 pane(见 `store::worktree_link`)
+                    light: store.project_light_with_links(id),
                     needs_attention: state.is_some_and(|s| s.needs_attention),
                     hits: Vec::new(),
                 })

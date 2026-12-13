@@ -33,3 +33,4 @@ pub mod ssh_takeover;
 pub mod startup_trace;
 pub mod tree;
 pub mod workbench;
+pub mod worktree_sessions;

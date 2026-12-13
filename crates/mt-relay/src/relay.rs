@@ -4902,6 +4902,7 @@ mod tests {
                 model: None,
                 wsl_distro: None,
                 ssh_connection_id: None,
+                project_path: None,
             },
             Some("pane-9".into()),
         );
@@ -4919,6 +4920,7 @@ mod tests {
                 model: None,
                 wsl_distro: None,
                 ssh_connection_id: None,
+                project_path: None,
             },
             None,
         );

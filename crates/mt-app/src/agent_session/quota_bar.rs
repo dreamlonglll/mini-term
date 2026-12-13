@@ -234,8 +234,9 @@ pub(super) fn render_subscription_quota_bar(
         .gap_x(px(12.0))
         .gap_y(px(3.0))
         .text_size(typo.xxs_size())
-        // 不加底框：背景图开 / 关都直接平铺在输入框下方，只留与卡片内边距对齐的水平留白
-        .px(px(10.0))
+        // 不加底框：背景图开 / 关都直接平铺在输入框下方。外面那一行（`composer` 的 footer）已留
+        // 6px 水平留白、左边还有工作目录芯片，这里只补右侧到卡片内边距对齐的 4px
+        .pr(px(4.0))
         .tip(tooltip)
         .child(
             div()
@@ -250,7 +251,7 @@ pub(super) fn render_subscription_quota_bar(
             el.child(div().flex_none().text_color(tokens.text_hint).child(label))
         });
 
-    Some(div().w_full().pt(px(6.0)).child(inner).into_any_element())
+    Some(inner.into_any_element())
 }
 
 #[cfg(test)]
@@ -329,10 +330,14 @@ mod tests {
             });
         };
 
-        // 1. 尚无订阅额度时不渲染额度条
+        // 1. 尚无订阅额度时不渲染额度条；工作目录芯片照样在输入卡下面
         draw(vcx);
         assert!(vcx.debug_bounds("agent-composer-card").is_some());
         assert!(vcx.debug_bounds("agent-subscription-quota-bar").is_none());
+        let chip = vcx
+            .debug_bounds("agent-workspace-chip")
+            .expect("没有额度时工作目录芯片也要显示");
+        assert!(chip.top() >= vcx.debug_bounds("agent-composer-card").unwrap().bottom());
 
         // 2. 收到订阅额度后显示在输入框卡片的正下方
         mgr.apply_driver_events_batch(
@@ -354,6 +359,17 @@ mod tests {
         );
         assert!(vcx.debug_bounds("agent-quota-window-0").is_some());
         assert!(vcx.debug_bounds("agent-quota-window-1").is_some());
+        // 工作目录芯片与额度同一行、在 `5h` 的左边
+        let chip = vcx.debug_bounds("agent-workspace-chip").unwrap();
+        let five_h = vcx.debug_bounds("agent-quota-window-0").unwrap();
+        assert!(
+            chip.right() <= five_h.left(),
+            "芯片应在 5h 左边：chip={chip:?} 5h={five_h:?}"
+        );
+        assert!(
+            chip.top() < five_h.bottom() && five_h.top() < chip.bottom(),
+            "芯片与额度同一行：chip={chip:?} 5h={five_h:?}"
+        );
 
         // 3. 出现待处理审批卡顶替输入框时，额度条随输入框一起隐藏
         mgr.apply_driver_events_batch(
@@ -379,6 +395,7 @@ mod tests {
         draw(vcx);
         assert!(vcx.debug_bounds("agent-composer-card").is_none());
         assert!(vcx.debug_bounds("agent-subscription-quota-bar").is_none());
+        assert!(vcx.debug_bounds("agent-workspace-chip").is_none());
     }
 
     #[test]

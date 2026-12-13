@@ -744,6 +744,65 @@ pub fn worktree_descendants(projects: &[ProjectConfig], parent_id: &str) -> Vec<
     out
 }
 
+/// pane 的属主项目 `owner_id` 里，此刻工作目录 `cwd` 落进了同一 worktree 簇里的哪个**别的**
+/// 项目（簇 = 最顶层祖先 + 它的全部 worktree 后代）。
+///
+/// - 按整段比、取**最长匹配**：Claude Code 把 worktree 建在 `<项目根>/.claude/worktrees/<名>`，
+///   就在主项目目录里面，不取最长会把它误判成主项目；
+/// - 最长匹配就是属主自己（cwd 在属主目录或其子目录里、没进任何更深的 worktree）→ `None`；
+/// - 只认本地项目（SSH 远程项目的路径是 POSIX 远端路径，与本机 cwd 不可比）。
+pub fn worktree_project_containing(
+    projects: &[ProjectConfig],
+    owner_id: &str,
+    cwd: &str,
+) -> Option<String> {
+    cluster_project_at(projects, owner_id, cwd).filter(|id| id != owner_id)
+}
+
+/// `project_id` 所在的 worktree 簇：最顶层祖先 + 它的全部 worktree 后代（祖先在前、后代按
+/// [`worktree_descendants`] 的顺序），只含本地项目（SSH 远程项目的路径不是本机路径）。
+pub fn local_worktree_cluster(projects: &[ProjectConfig], project_id: &str) -> Vec<String> {
+    if !projects.iter().any(|p| p.id == project_id) {
+        return Vec::new();
+    }
+    let root = worktree_ancestors(projects, project_id)
+        .pop()
+        .unwrap_or_else(|| project_id.to_string());
+    let mut cluster = vec![root.clone()];
+    cluster.extend(worktree_descendants(projects, &root));
+    cluster.retain(|id| {
+        projects
+            .iter()
+            .find(|p| &p.id == id)
+            .is_some_and(|p| p.ssh_connection_id.is_none() && !p.path.trim().is_empty())
+    });
+    cluster
+}
+
+/// `cwd` 落在 `project_id` 所在 worktree 簇里的哪个项目（整段比、取最长匹配，可以是它自己）。
+/// 本项目是远程项目、`cwd` 为空或不在簇内任何项目里 → `None`。
+pub fn cluster_project_at(
+    projects: &[ProjectConfig],
+    project_id: &str,
+    cwd: &str,
+) -> Option<String> {
+    use crate::workbench::paths::{PathSemantics, is_within};
+
+    let owner = projects.iter().find(|p| p.id == project_id)?;
+    if owner.ssh_connection_id.is_some() || cwd.trim().is_empty() {
+        return None;
+    }
+    let sem = PathSemantics::for_document(false);
+    let cwd_path = std::path::Path::new(cwd);
+    let trimmed_len = |path: &str| path.trim_end_matches(['/', '\\']).len();
+    local_worktree_cluster(projects, project_id)
+        .iter()
+        .filter_map(|id| projects.iter().find(|p| &p.id == id))
+        .filter(|p| is_within(cwd_path, std::path::Path::new(&p.path), sem))
+        .max_by_key(|p| trimmed_len(&p.path))
+        .map(|p| p.id.clone())
+}
+
 /// 在 [`get_ordered_tree`] 展平结果基础上，裁掉落在已折叠父项目（`collapsed_worktrees`）
 /// 之下的 worktree 后代行。父项目与分组行本身原样保留。
 pub fn filter_collapsed_worktrees(
@@ -1842,6 +1901,63 @@ mod tests {
         // 互指不死循环
         assert_eq!(worktree_ancestors(&projects, "cyc_a"), vec!["cyc_b"]);
         assert_eq!(worktree_descendants(&projects, "cyc_a"), vec!["cyc_b"]);
+    }
+
+    #[test]
+    fn cwd映射到同簇worktree项目取最长匹配且不认属主自身() {
+        let at = |id: &str, parent: Option<&str>, path: &str| ProjectConfig {
+            parent_project_id: parent.map(str::to_string),
+            ..ProjectConfig::new(id, id, path)
+        };
+        let mut remote = at("remote", Some("p"), "/srv/repo-wt");
+        remote.ssh_connection_id = Some("ssh-1".into());
+        let projects = vec![
+            at("p", None, "/work/repo"),
+            // Claude Code 的 worktree 就建在主项目目录里
+            at("cw", Some("p"), "/work/repo/.claude/worktrees/feat-x"),
+            at("w2", Some("p"), "/work/repo-w2"),
+            at("g", Some("w2"), "/work/repo-w2/nested"),
+            at("other", None, "/work/other"),
+            remote,
+        ];
+        let map = |owner: &str, cwd: &str| worktree_project_containing(&projects, owner, cwd);
+
+        // 主项目里的终端进了 worktree：认 worktree（不被外层主项目截胡）
+        assert_eq!(
+            map("p", "/work/repo/.claude/worktrees/feat-x/src"),
+            Some("cw".into())
+        );
+        assert_eq!(map("p", "/work/repo-w2"), Some("w2".into()));
+        // 嵌套 worktree 取最深那个
+        assert_eq!(map("p", "/work/repo-w2/nested/a"), Some("g".into()));
+        // 还在属主自己目录里 → 不关联
+        assert_eq!(map("p", "/work/repo/src"), None);
+        assert_eq!(map("cw", "/work/repo/.claude/worktrees/feat-x/a"), None);
+        // worktree 项目里的终端回到主项目 / 进了兄弟 worktree：同簇都认
+        assert_eq!(map("cw", "/work/repo"), Some("p".into()));
+        assert_eq!(map("w2", "/work/repo/.claude/worktrees/feat-x"), Some("cw".into()));
+        // 簇外的项目、按整段比的前缀、远程项目都不认
+        assert_eq!(map("p", "/work/other"), None);
+        assert_eq!(map("p", "/work/repo-w2x"), None);
+        assert_eq!(map("p", "/srv/repo-wt"), None);
+        assert_eq!(map("remote", "/srv/repo-wt"), None);
+        assert_eq!(map("p", ""), None);
+        assert_eq!(map("missing", "/work/repo-w2"), None);
+
+        // 簇:顶层祖先在前、远程项目不进;从哪个成员问都是同一簇
+        assert_eq!(local_worktree_cluster(&projects, "g"), vec!["p", "cw", "w2", "g"]);
+        assert_eq!(local_worktree_cluster(&projects, "other"), vec!["other"]);
+        assert!(local_worktree_cluster(&projects, "missing").is_empty());
+        // 芯片标签用的「cwd 落在哪个项目」可以是属主自己
+        assert_eq!(
+            cluster_project_at(&projects, "p", "/work/repo/src").as_deref(),
+            Some("p")
+        );
+        assert_eq!(
+            cluster_project_at(&projects, "p", "/work/repo/.claude/worktrees/feat-x").as_deref(),
+            Some("cw")
+        );
+        assert_eq!(cluster_project_at(&projects, "p", "/elsewhere"), None);
     }
 
     #[test]

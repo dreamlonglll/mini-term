@@ -13,6 +13,10 @@ export const terminalArea = {
     guiSessions: "AI 会话 (GUI)",
     manageLaunchers: "管理启动器…",
     manageShort: "管理…",
+    linkedGroupLabel: "关联",
+    linkedGroupTip: "这些终端 / 会话里的 AI 正在本 worktree 中工作。它们属于各自的项目，这里显示的是同一个终端 / 会话",
+    linkedTabTip: "属于「{project}」 · {path}",
+    showInOwner: "到「{project}」中查看",
   },
   en: {
     terminal: "Terminal",
@@ -28,5 +32,9 @@ export const terminalArea = {
     guiSessions: "AI Sessions (GUI)",
     manageLaunchers: "Manage launchers…",
     manageShort: "Manage…",
+    linkedGroupLabel: "Linked",
+    linkedGroupTip: "The AI in these terminals / sessions is working in this worktree. They belong to their own projects; this is the same terminal / session, shown here too",
+    linkedTabTip: "From \"{project}\" · {path}",
+    showInOwner: "Show in \"{project}\"",
   },
 } as const;

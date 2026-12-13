@@ -250,6 +250,18 @@ shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-i
 - 库损坏时挪成 `layout.db.corrupt` 并重建空库；开不起来则**本次布局只在内存里活着**，
   界面照常用（与配置加载失败时的「只读模式」同一条红线）
 
+### worktree 关联显示（运行期，不落盘）
+
+agent 在终端 / GUI 会话里进了同簇（主项目 + 它的本机 worktree 后代，`project_tree::local_worktree_cluster`）另一个项目的目录时，pane 同时出现在那个项目里。**所有权不动**：pane 只活在属主项目的 `SplitNode` 里（持久化、关闭、计数、重开都只认属主），关联只是显示层的投影（`mt-app::store::worktree_link`）。
+
+- **当前目录从哪来**：GUI 会话取会话摘要的 `cwd`；终端取 `AppStore::ai_cwds`，来源是 hook——`hook_server` 对 payload 的 `cwd` 去重（`HookTables::last_cwd`，且必须是存在的目录）后发 `StatusSink::cwd_changed` → `AiEvent::Cwd`，**最终** SessionEnd 时发一条 `cwd: None` 撤销；PTY 退出 / 起不来 / `dispose_terminal` 时 `forget_ai_cwd`。没开 hook 的终端不关联。迟到的目录事件对不上活 pane 一律丢。
+- **映射**：`cluster_project_at` 在簇内按路径包含取**最长匹配**，命中属主自己 = 不关联；远程项目不参与。
+- **渲染**：TerminalArea / redraw / workbench 一律读 `AppStore::display_layout(project_id)`：没有关联时就是自己的布局（借用、零开销）；有关联时合成 `Split(Horizontal)[自己的布局, 关联叶子]`（自己布局为空时只有关联叶子）。合成节点 id 带前缀 `wtlink-leaf:` / `wtlink-split:`，`is_linked_leaf_id` 让 `render_leaf` 改走只读页签组 `terminal_area/linked.rs`（不能拖、不能关，`↗` 回属主）；合成分隔条比例存内存 `linked_split_sizes`，`set_split_sizes` 先截走合成 id，`live_node_ids` 要把合成 id 算进去，不然比例被当孤儿清掉。视图实体按 `pty_id` / 会话 id 复用同一个，绝不二开 PTY / 驱动。
+- **可见性 / 焦点**：`is_agent_pane_visible`、`visible_agent_sessions`、`note_terminal_focused` / `note_agent_focused` 都要认「关联进活动项目的那个 pane」（`is_linked_into_active`），否则 worktree 项目里看着的会话不推流式、点了不聚焦。项目行灯 / AI 图标 / 切换器用 `project_light_with_links` 把关联 pane 算进去。
+- **GUI 会话目录会变**：Claude 驱动从根帧（无 `parent_tool_use_id`）的 `EnterWorktree` / `ExitWorktree` 结构化结果（`worktreePath` / `restoredCwd`）与 `system/init.cwd` 发 `DriverEvent::WorkingDirectoryChanged`，reducer 改会话 `cwd` 并落库——Claude 会把会话记录搬到 worktree 的桶里，不跟着改 `--resume` 就找不到。每回合的 `TurnDiffRef::GitCheckpoint` 记下当时的 `cwd`（旧数据缺省 = 会话目录），回合 diff / 回滚 / 「回到此处」按回合自己的目录开仓库（`manager::checkpoint_dir`）。
+- **手动切目录**（输入框底部 `agent_session/workspace_chip.rs`，额度条左边）：只在 `AgentThreadState::workspace_switchable()`（没回合、没排队、不是分叉 / 待 Rewind、Claude 没有 CLI 会话 id）时可切，`AgentSessionManager::change_workspace` 改 `cwd`、清 `cli_session_id`、脱离驱动再按需重连，`project_id` 不变（页签仍归原项目，靠关联出现在 worktree 项目里）。⚠️ 预热连接与切目录有竞态：`SessionSlot::workspace_epoch` 在切目录时 +1，`ensure_connected` 连上后发现代号变了就关掉这条旧连接（Codex / agy 的共享进程按 cwd 分池，旧连接留着会挂错目录）。面板矮到 `DockFitLevel::Composer` 起就不画这一项。
+- **会话面板**（`session_panel.rs` + `mt-app-core::worktree_sessions`）：本机来源对 `[活动项目, 它的本机 worktree 后代]` 逐路径并行查再合并，按 `(agent, id)` 去重时留**查询次序靠后**（更深的 worktree）那条——文件实际在那个桶里；每行带 `AiSession::project_path`（`skip_serializing_if`，协议形状不变），预览 / 删除 / 续接都按它，续接开的 pane 仍归活动项目。WSL / SSH 远程 / 分支边扫描只查项目自己的路径。
+
 ### GUI AI 会话（`agent_session`）
 
 原生聊天页签，与终端页签同级挂在 `SplitNode::Leaf` 里（`PaneState.agent_session_id`，随布局进 `layout.db`），界面操作对标 stablyai/orca 的原生聊天（终端联动、账户 / 用量 / 外链类外置功能不做，范围与逐批取舍见 `docs/plans/2026-12-10-orca-parity-roadmap.md`）。分层照常：视图 `mt-app::agent_session`、服务 `mt-service::agent_session`、纯逻辑 `mt-app-core::agent_session`。

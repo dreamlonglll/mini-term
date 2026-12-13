@@ -1786,6 +1786,7 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
                     before_tree: before_cp.tree_oid,
                     after_tree: Some(after_cp.tree_oid),
                     skipped_large_files: before_cp.skipped_large_files,
+                    cwd: None,
                 },
             },
             DriverEvent::TurnCompleted {
@@ -2115,6 +2116,7 @@ fn rewind_with_bash_only_turn_spares_files_changed_after_the_turn() {
                     before_tree: before.tree_oid.clone(),
                     after_tree: Some(after.tree_oid.clone()),
                     skipped_large_files: vec![],
+                    cwd: None,
                 },
             },
             DriverEvent::TurnCompleted {
