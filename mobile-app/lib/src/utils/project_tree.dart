@@ -46,6 +46,19 @@ class ProjectLeafNode extends ProjectTreeNode {
   final UiProject project;
 }
 
+/// 按关键字过滤项目列表（不区分大小写，匹配项目名或任意祖先分组名），保持原顺序。
+List<UiProject> filterProjectsByQuery(List<UiProject> projects, String query) {
+  final needle = query.trim().toLowerCase();
+  if (needle.isEmpty) return projects;
+  return projects.where((project) {
+    if (project.name.toLowerCase().contains(needle)) return true;
+    for (final segment in project.groupPath) {
+      if (segment.toLowerCase().contains(needle)) return true;
+    }
+    return false;
+  }).toList(growable: false);
+}
+
 /// 将带 `groupPath` 的扁平项目清单重建成可折叠的分组树（与桌面端及 PWA 严格对齐）。
 List<ProjectTreeNode> buildProjectTree(List<UiProject> projects) {
   final roots = <ProjectTreeNode>[];
