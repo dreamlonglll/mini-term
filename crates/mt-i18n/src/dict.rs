@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2728;
+pub const ZH_ENTRY_COUNT: usize = 2739;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2728;
+pub const EN_ENTRY_COUNT: usize = 2739;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -36,6 +36,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("attachTooMany", "一次最多附加 {max} 个文件。"),
     ("attachUnreadable", "有文件读取不了，没有附上。"),
     ("cancelEdit", "取消"),
+    ("cancelPreparingImage", "取消准备 {name}"),
     ("cancelReply", "取消回复"),
     ("cancelTurn", "取消本轮"),
     ("changedFilesCount", "{count} 个文件变更"),
@@ -140,6 +141,9 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("goalReplaceFailed", "已清除原来的目标，但没能设定新目标，请重新设定"),
     ("goalResume", "恢复目标"),
     ("goalSet", "已设定目标"),
+    ("heldSendCancelHint", "编辑或按 Esc 取消"),
+    ("heldSendPreparingMany", "等待 {count} 张图片准备完成后发送"),
+    ("heldSendPreparingOne", "等待图片准备完成后发送"),
     ("hiddenCharsRemoved", "去掉了 {count} 个隐藏字符（{kinds}）。隐藏字符可能夹带你看不见的指令。"),
     ("hiddenKindBidi", "文字方向控制符"),
     ("hiddenKindTag", "Tag 字符"),
@@ -154,11 +158,17 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("imageChipLabel", "图片 #{number}"),
     ("imageChipRemoved", "图片已移除"),
     ("imageCopiedPng", "已复制为 PNG"),
+    ("imageCountLimit", "每条消息最多附加 {max} 张图片。"),
     ("imageFallbackName", "图片"),
     ("imageLoading", "正在加载图片…"),
     ("imageNotBroughtBack", "{name} 没能随草稿一起恢复。请重新附加，或把它移除。"),
+    ("imagePreparing", "准备中"),
     ("imagePreviewUnavailable", "预览不可用：{name}"),
     ("imageSaved", "已保存到 {path}"),
+    ("imageTooLargeAfterCompress", "「{name}」压缩后仍超过 10 MB，未能附上。"),
+    ("imageTotalSizeLimit", "单条消息的图片总大小不能超过 80 MB，请换更小的图片或分批发送。"),
+    ("imageUnreadable", "「{name}」无法作为图片读取。"),
+    ("imageUnsupportedFormat", "「{name}」不是受支持的图片格式。请使用 PNG、JPEG、GIF、WebP、BMP、TIFF 或 ICO。"),
     ("increaseFontSize", "增大字体大小"),
     ("interruptAndSend", "打断并发送"),
     ("interruptedContinue", "继续"),
@@ -350,6 +360,7 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("remoteNotSupportedYet", "GUI 会话暂仅支持本地项目"),
     ("removeImageToSend", "有一张图片没能恢复，移除后才能发送。"),
     ("removeImagesToSend", "有几张图片没能恢复，移除后才能发送。"),
+    ("removeImagesTotalTooLarge", "图片总大小超过 80 MB，移除部分图片后才能发送。"),
     ("replyJumpTip", "跳到原消息"),
     ("replyMessage", "回复"),
     ("replyMessageUnavailable", "原消息已不在"),
@@ -615,6 +626,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("attachTooMany", "Attach {max} or fewer files at a time."),
     ("attachUnreadable", "Couldn't read the dropped files."),
     ("cancelEdit", "Cancel"),
+    ("cancelPreparingImage", "Cancel preparing {name}"),
     ("cancelReply", "Cancel reply"),
     ("cancelTurn", "Cancel turn"),
     ("changedFilesCount", "{count} changed files"),
@@ -719,6 +731,9 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("goalReplaceFailed", "The previous goal was cleared but the new goal could not be set. Set the goal again to continue"),
     ("goalResume", "Resume goal"),
     ("goalSet", "Goal set"),
+    ("heldSendCancelHint", "Edit or press Esc to cancel"),
+    ("heldSendPreparingMany", "Sending once {count} images are ready"),
+    ("heldSendPreparingOne", "Sending once image is ready"),
     ("hiddenCharsRemoved", "{count} hidden characters removed ({kinds}). Hidden characters can carry instructions you can't see."),
     ("hiddenKindBidi", "bidi controls"),
     ("hiddenKindTag", "tag characters"),
@@ -733,11 +748,17 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("imageChipLabel", "Image #{number}"),
     ("imageChipRemoved", "Image removed"),
     ("imageCopiedPng", "Copied as PNG"),
+    ("imageCountLimit", "You can attach up to {max} images per message."),
     ("imageFallbackName", "Image"),
     ("imageLoading", "Loading image…"),
     ("imageNotBroughtBack", "{name} couldn't be brought back with this draft. Attach it again or remove it."),
+    ("imagePreparing", "Preparing"),
     ("imagePreviewUnavailable", "Preview unavailable: {name}"),
     ("imageSaved", "Saved to {path}"),
+    ("imageTooLargeAfterCompress", "'{name}' is too large to attach, even after compression."),
+    ("imageTotalSizeLimit", "Images can total up to 80 MB per message. Use smaller images or send fewer at once."),
+    ("imageUnreadable", "'{name}' could not be read as an image."),
+    ("imageUnsupportedFormat", "'{name}' is not a supported image format. Use PNG, JPEG, GIF, WebP, BMP, TIFF, or ICO."),
     ("increaseFontSize", "Increase font size"),
     ("interruptAndSend", "Interrupt & send"),
     ("interruptedContinue", "Continue"),
@@ -929,6 +950,7 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("remoteNotSupportedYet", "GUI sessions currently support local projects only"),
     ("removeImageToSend", "An image couldn't be brought back. Remove it to send."),
     ("removeImagesToSend", "Some images couldn't be brought back. Remove them to send."),
+    ("removeImagesTotalTooLarge", "Images exceed 80 MB total. Remove some images to send."),
     ("replyJumpTip", "Jump to message"),
     ("replyMessage", "Reply"),
     ("replyMessageUnavailable", "Message unavailable"),

@@ -449,7 +449,11 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 会话跟着 agent 进 git worktree：输入框底部工作目录 chip `agentSession.workspace*`（+11）、
 /// worktree 项目里的「关联」页签组 `terminalArea.{linkedGroupLabel,linkedGroupTip,linkedTabTip,showInOwner}`（+4）、
 /// 会话面板合并 worktree 子项目的会话 `sessionList.worktreeBadgeTitle`（+1）→ 2728。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2728;
+/// 对标 T3 Code 完善 GUI 会话输入框贴图逻辑：异步图片准备 / 取消 / 格式与压缩错误 / 数量与总量上限 /
+/// 等待图片就绪后自动发送横幅（`agentSession.{imagePreparing,cancelPreparingImage,imageUnreadable,
+/// imageUnsupportedFormat,imageTooLargeAfterCompress,imageCountLimit,imageTotalSizeLimit,
+/// heldSendPreparingOne,heldSendPreparingMany,heldSendCancelHint,removeImagesTotalTooLarge}`，+11）→ 2739。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2739;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

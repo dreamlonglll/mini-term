@@ -32,7 +32,7 @@ use mt_app_core::agent_session::{
     ModelPickerRow, ModelPillLabel, PermissionMode, PrimaryButton, SendAllBlock, SteerPreview,
     ToolbarControl, ToolbarFit, ToolbarMetrics, alternate_send_hint, composer_send_state,
     decode_pill_token_id, effort_short_label, effort_slider_key_target, fit_composer_toolbar,
-    image_row, is_pasted_image_path, model_pill_label, steer_chord_preview,
+    image_row, image_row_number, is_pasted_image_path, model_pill_label, steer_chord_preview,
     steer_preview_interrupts,
 };
 use mt_ui::tooltip::TooltipExt as _;
@@ -376,6 +376,7 @@ pub(super) fn render_composer(
         .as_ref()
         .map(|popup| render_completion_popup(view, popup, gutter_x, tokens, typo, cx));
     let notices = render_composer_notices(view, tokens, typo, cx);
+    let held_send_banner = render_held_send_banner(view, tokens, typo, cx);
     let reply_strip = render_reply_strip(view, state, tokens, typo, cx);
     // 输入卡下面那一行：左边分支芯片（首条消息前可切 worktree），右边订阅额度（`5h` / `7d` …），始终单行
     // 面板矮到 dock 开始收输入框时让出分支芯片（时间线与输入框优先）
@@ -587,8 +588,17 @@ pub(super) fn render_composer(
         .px(px(gutter_x))
         .pt(px(8.0))
         .pb(px(if has_quota_bar { 10.0 } else { 16.0 }))
-        // 捕获阶段优先拦截 `input::Paste`：外部文件 / 截图 / 单行图路径 / >=32KB 长文本转 pill
+        // 捕获阶段优先拦截 `input::Paste`：外部文件 / 截图 / 路径 / >=32KB 长文本转 pill；
+        // 仅主输入框有焦点时生效，避免拦截排队编辑框或弹层搜索框的粘贴。
         .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+            if !this
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                return;
+            }
             if this.try_paste_clipboard_attachment(window, cx) {
                 cx.stop_propagation();
             }
@@ -646,6 +656,7 @@ pub(super) fn render_composer(
                 .flex()
                 .flex_col()
                 .children(notices)
+                .children(held_send_banner)
                 .child(
                     div()
                         .w_full()
@@ -1152,8 +1163,8 @@ fn render_model_pill(
 /// 行内原子 pill（orca `promptPill` Badge）：全圆角、边框、secondary 底、左右 6px、xs medium、muted 色、
 /// 12px 图标；选中 ring-1。文件只写文件名（彩色文件类型图标、悬停完整路径）；技能写名字 + Package 图标；
 /// 长粘贴写「Pasted text」，落盘文件丢了写「Paste not saved」（FileX、虚线、70% 透明）；图片 chip 写
-/// 「Image #N」（N 是它的图在缩略图行 `image_row` 里的位置），图不在行里了写「Image removed」（ImageOff，
-/// 不点击、不悬停提示，orca `NativeChatImageReferencePill`）。
+/// 「Image #N」（N 是它的图在缩略图行 `image_row` 里的位置，悬停显示图片名、文件存在时可点击打开大图预览，
+/// 对齐 t3code `ImageContextChip`），图不在行里了写「Image removed」（ImageOff，不可点）。
 fn render_inline_pill(
     ctx: &InlineTokenContext,
     tokens: ChatTokens,
@@ -1162,7 +1173,7 @@ fn render_inline_pill(
 ) -> AnyElement {
     let selected = ctx.is_selected();
     let decoded = decode_pill_token_id(ctx.token().id().as_ref());
-    let clickable = !matches!(decoded, Some(InlinePillKind::Image { .. }));
+    let mut clickable = true;
     let mut unavailable = false;
     let mut tip: Option<SharedString> = None;
     let (icon_el, text): (AnyElement, SharedString) = match &decoded {
@@ -1205,7 +1216,24 @@ fn render_inline_pill(
                 )
             }
         }
-        Some(InlinePillKind::Image { path, .. }) => {
+        Some(InlinePillKind::Image { path, name }) => {
+            let in_row = image_row_number(image_row, path).is_some();
+            let exists = in_row && Path::new(path).is_file();
+            clickable = exists;
+            if in_row {
+                let display = if is_pasted_image_path(path) {
+                    t("agentSession", "pastedImageName").to_string()
+                } else if !name.is_empty() {
+                    name.clone()
+                } else {
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path)
+                        .to_string()
+                };
+                tip = Some(display.into());
+            }
             let (shape, text) = image_chip_face(path, image_row);
             (
                 icon(shape, 12.0, tokens.text_muted).into_any_element(),
@@ -1260,10 +1288,16 @@ fn render_attachments_bar(
     window: &mut Window,
     cx: &mut Context<AgentSessionView>,
 ) -> Option<gpui::Div> {
-    if view.attachments.is_empty() {
+    if view.attachments.is_empty() && !view.has_visible_preparing_images() {
         return None;
     }
     let mut image_ordinal = 0usize;
+    let preparing_slots: Vec<_> = view
+        .preparing_images
+        .iter()
+        .filter(|slot| !slot.hidden_duplicate)
+        .cloned()
+        .collect();
 
     Some(
         div()
@@ -1423,6 +1457,75 @@ fn render_attachments_bar(
                             .into_any_element()
                     }
                 }
+            }))
+            .children(preparing_slots.into_iter().map(|slot| {
+                let slot_id = slot.id;
+                let slot_name = slot.name;
+                let side = window.rem_size() * 3.5;
+                div()
+                    .id(SharedString::from(format!("agent-img-prep-{slot_id}")))
+                    .debug_selector(move || format!("agent-img-prep-{slot_id}"))
+                    .relative()
+                    .flex_none()
+                    .size(side)
+                    .rounded(px(8.0))
+                    .overflow_hidden()
+                    .bg(tokens.muted_bg)
+                    .border_1()
+                    .border_color(tokens.border_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(super::pulse::breathe(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(super::icons::ICON_IMAGE, 18.0, tokens.text_muted)),
+                        std::time::Duration::from_secs(2),
+                        super::pulse::pulse_curve,
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .px(px(3.0))
+                            .py(px(1.0))
+                            .bg(ui::with_alpha(tokens.canvas_solid, 0.85))
+                            .text_size(typo.xxs_size() * 0.85)
+                            .text_color(tokens.text_body)
+                            .truncate()
+                            .text_center()
+                            .child(t("agentSession", "imagePreparing")),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("agent-img-prep-cancel-{slot_id}")))
+                            .absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .size(px(16.0))
+                            .rounded_full()
+                            .bg(ui::with_alpha(tokens.canvas_solid, 0.88))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(tokens.hover_bg))
+                            .tip(tr!(
+                                "agentSession",
+                                "cancelPreparingImage",
+                                name = slot_name.as_str()
+                            ))
+                            .child(icon(ICON_X, 10.0, tokens.text_muted))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.cancel_preparing_image(slot_id, cx);
+                            })),
+                    )
+                    .into_any_element()
             })),
     )
 }
@@ -2414,6 +2517,77 @@ fn render_composer_notices(
         );
     }
     Some(list.into_any_element())
+}
+
+/// 等待后台图片准备完成后自动发送的轻量提示横幅（对标 t3code `ComposerHeldSendBanner`）。
+fn render_held_send_banner(
+    view: &AgentSessionView,
+    tokens: ChatTokens,
+    typo: ChatTypography,
+    cx: &mut Context<AgentSessionView>,
+) -> Option<AnyElement> {
+    view.held_send?;
+    let count = view.preparing_images.len();
+    let title: SharedString = if count <= 1 {
+        t("agentSession", "heldSendPreparingOne").into()
+    } else {
+        tr!("agentSession", "heldSendPreparingMany", count = count).into()
+    };
+    Some(
+        div()
+            .id("agent-held-send-banner")
+            .debug_selector(|| "agent-held-send-banner".into())
+            .w_full()
+            .mb(px(6.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(tokens.accent.opacity(0.4))
+            .bg(tokens.card_bg)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(typo.xs_size())
+            .child(super::pulse::spin_icon(
+                super::icons::ICON_LOADER,
+                13.0,
+                tokens.accent,
+                std::time::Duration::from_millis(900),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_color(tokens.text_body).child(title))
+                    .child(
+                        div()
+                            .text_color(tokens.text_subtle)
+                            .truncate()
+                            .child(t("agentSession", "heldSendCancelHint")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("agent-held-send-cancel")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_color(tokens.text_muted)
+                    .hover(move |s| s.bg(tokens.hover_bg).text_color(tokens.text_body))
+                    .wave_rounded(px(5.0))
+                    .child(t("prompt", "cancel"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_held_send(cx);
+                        this.focus_composer(window, cx);
+                    })),
+            )
+            .into_any_element(),
+    )
 }
 
 /// 输入卡内顶部的回复条（orca `NativeChatReplyStrip`）：rounded-lg、`bg-muted/70`、xs；

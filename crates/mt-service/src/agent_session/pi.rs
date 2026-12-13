@@ -1425,7 +1425,10 @@ fn build_pi_prompt(sub: &ComposerSubmission, skills: &[SkillOption]) -> (String,
                 Ok(bytes) => images.push(json!({
                     "type": "image",
                     "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    "mimeType": guess_image_mime(path),
+                    "mimeType": mt_app_core::agent_session::detect_image_mime(
+                        &bytes,
+                        Path::new(path),
+                    ),
                 })),
                 Err(err) => tracing::warn!(
                     target: "mt_service::pi",
@@ -1437,20 +1440,6 @@ fn build_pi_prompt(sub: &ComposerSubmission, skills: &[SkillOption]) -> (String,
         }
     }
     (message, images)
-}
-
-fn guess_image_mime(path: &str) -> &'static str {
-    match Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => "image/png",
-    }
 }
 
 /// assistant 消息失败的原因（`stopReason = "error"`）。

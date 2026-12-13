@@ -167,6 +167,7 @@ impl AgentSessionView {
         self.composer_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
         });
+        self.sync_composer_text_after_set_value(true, cx);
         self.store.read(cx).agent_manager().clear_draft(&self.id);
         self.composer_notices.on_draft_cleared();
         cx.notify();
