@@ -359,8 +359,8 @@ pub(super) fn render_composer(
     // 输入卡下面那一行：左边工作目录（+ 分支）芯片，右边订阅额度（`5h` / `7d` …）
     let quota_bar = super::quota_bar::render_subscription_quota_bar(state, card_w, tokens, typo);
     // 面板矮到 dock 开始收输入框时让出这一行（工作目录是辅助信息，时间线与输入框优先）
-    let dock_tight = view.dock_fit.level()
-        >= mt_app_core::agent_session::chat_layout::DockFitLevel::Composer;
+    let dock_tight =
+        view.dock_fit.level() >= mt_app_core::agent_session::chat_layout::DockFitLevel::Composer;
     let workspace_chip = (!dock_tight)
         .then(|| super::workspace_chip::render_workspace_chip(view, state, tokens, typo, cx))
         .flatten();

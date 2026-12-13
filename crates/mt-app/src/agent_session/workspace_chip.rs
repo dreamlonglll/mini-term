@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, SharedString, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement, Pixels, Point, SharedString, Styled, Window, div, prelude::FluentBuilder as _,
+    px,
 };
 use mt_app_core::agent_session::AgentThreadState;
 use mt_app_core::project_tree::{cluster_project_at, local_worktree_cluster};
@@ -196,7 +196,11 @@ impl AgentSessionView {
                             ToastKind::Error,
                             project_id.clone(),
                             title.clone(),
-                            tr!("agentSession", "workspaceSwitchFailed", err = format!("{err:#}")),
+                            tr!(
+                                "agentSession",
+                                "workspaceSwitchFailed",
+                                err = format!("{err:#}")
+                            ),
                             cx,
                         );
                     }
@@ -318,8 +322,12 @@ pub(super) fn render_workspace_chip(
         );
 
     let branch_chip = branch.map(|branch| {
-        let tip: SharedString =
-            tr!("agentSession", "workspaceBranchTip", branch = branch.as_str()).into();
+        let tip: SharedString = tr!(
+            "agentSession",
+            "workspaceBranchTip",
+            branch = branch.as_str()
+        )
+        .into();
         let copy = branch.clone();
         div()
             .id("agent-workspace-branch")
@@ -372,10 +380,8 @@ mod tests {
 
     #[test]
     fn 不在仓库里的目录按普通文件夹处理且不带分支() {
-        let dir = std::env::temp_dir().join(format!(
-            "mt-workspace-chip-probe-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mt-workspace-chip-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let probe = probe_workspace(&dir);
         let _ = std::fs::remove_dir_all(&dir);

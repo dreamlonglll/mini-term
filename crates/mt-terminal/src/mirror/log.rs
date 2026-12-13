@@ -280,7 +280,10 @@ mod tests {
         let mut log = Log::new(0);
         log.release();
         let only = data(log.read(0, 64));
-        assert_eq!((only.end_seq, only.data.len(), only.sync_release), (1, 0, true));
+        assert_eq!(
+            (only.end_seq, only.data.len(), only.sync_release),
+            (1, 0, true)
+        );
     }
 
     #[test]

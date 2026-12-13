@@ -15,5 +15,8 @@ pub(super) struct AuxUi {
     /// 有一次目标改动在路上（宿主协议回执未到）：横幅按钮先置灰，防重复点。
     pub goal_pending: bool,
     /// 输入框底部工作目录芯片探到的检出信息：(探的是哪个目录, 结果)。结果 `None` = 正在探。
-    pub workspace_probe: Option<(std::path::PathBuf, Option<super::workspace_chip::WorkspaceProbe>)>,
+    pub workspace_probe: Option<(
+        std::path::PathBuf,
+        Option<super::workspace_chip::WorkspaceProbe>,
+    )>,
 }

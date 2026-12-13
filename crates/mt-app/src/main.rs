@@ -66,12 +66,12 @@ mod fold_motion;
 // 正式版零代码零依赖。用法见该模块的注释。
 #[cfg(feature = "frame-profiler")]
 mod frame_profiler;
-// dev-only 采样堆剖析器(全局分配器包装)。默认不编译,同上;用法见该模块注释。
-#[cfg(feature = "heap-profiler")]
-mod heap_profiler;
 mod frost;
 mod fs_ops;
 mod git;
+// dev-only 采样堆剖析器(全局分配器包装)。默认不编译,同 frame_profiler;用法见该模块注释。
+#[cfg(feature = "heap-profiler")]
+mod heap_profiler;
 mod height_reveal;
 mod hook_hint;
 mod hotkeys;

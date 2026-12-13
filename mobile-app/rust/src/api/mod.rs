@@ -189,9 +189,8 @@ impl MobileRelayClient {
 
     /// 订阅流式终端本地模拟器的轻量刷新信号（≤ 30Hz 合并推送 generation，不重传整份 `UiState`）。
     pub fn subscribe_terminal_ticks(&self, sink: StreamSink<i64>) {
-        self.core.subscribe_terminal_ticks(Box::new(move |tick| {
-            sink.add(tick).is_ok()
-        }));
+        self.core
+            .subscribe_terminal_ticks(Box::new(move |tick| sink.add(tick).is_ok()));
     }
 
     /// 同步读取流式终端当前视口切片（从当前视口底行往上取至多 `max_rows` 行）。

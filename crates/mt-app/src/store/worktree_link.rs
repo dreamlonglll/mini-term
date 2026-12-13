@@ -271,7 +271,8 @@ mod tests {
 
     fn config() -> AppConfig {
         let mut cfg = AppConfig::default();
-        cfg.projects.push(ProjectConfig::new("p", "repo", "/work/repo"));
+        cfg.projects
+            .push(ProjectConfig::new("p", "repo", "/work/repo"));
         let mut wt = ProjectConfig::new("w", "feat", "/work/repo/.claude/worktrees/feat");
         wt.parent_project_id = Some("p".into());
         cfg.projects.push(wt);
@@ -333,7 +334,10 @@ mod tests {
                 }
                 other => panic!("W 没有自己的布局时整块就是关联组: {other:?}"),
             }
-            assert!(s.project_states["w"].panels.is_empty(), "关联不落进 W 的布局");
+            assert!(
+                s.project_states["w"].panels.is_empty(),
+                "关联不落进 W 的布局"
+            );
             assert_eq!(s.owner_of_pane(&pane_id).as_deref(), Some("p"));
 
             // W 自己也有终端:左右拼起来,左边是 W 自己的
@@ -352,7 +356,13 @@ mod tests {
             }
 
             // 会话结束:关联撤掉
-            s.apply_ai_cwd(mt_ai::PaneCwd { pty_id: 7, cwd: None }, cx);
+            s.apply_ai_cwd(
+                mt_ai::PaneCwd {
+                    pty_id: 7,
+                    cwd: None,
+                },
+                cx,
+            );
             assert!(s.linked_panes("w").is_empty());
             assert!(matches!(
                 s.display_layout("w").as_deref(),

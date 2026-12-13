@@ -280,10 +280,8 @@ impl Parser {
     /// 一批字节(或放出来的同步块)处理完之后镜像流的收尾,见 `mirror::Stream::after_batch`。
     fn mirror_after_batch(&mut self, term: &Term<EventQueue>) {
         let left_alt_screen = std::mem::take(&mut self.cluster.left_alt_screen);
-        self.mirror.after_batch(
-            term.mode().contains(TermMode::ALT_SCREEN),
-            left_alt_screen,
-        );
+        self.mirror
+            .after_batch(term.mode().contains(TermMode::ALT_SCREEN), left_alt_screen);
     }
 
     /// 同步块的到期时刻。`None` = 没有同步块在攒。

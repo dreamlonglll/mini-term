@@ -342,8 +342,8 @@ pub(super) async fn terminal_stream_task(
                 if let Some(cur) = cur
                     && cur.epoch != *epoch
                 {
-                    let drain_deadline = (!inflight.is_empty())
-                        .then_some(now + timing.reset_drain_timeout);
+                    let drain_deadline =
+                        (!inflight.is_empty()).then_some(now + timing.reset_drain_timeout);
                     phase = Phase::NeedReset {
                         settle_until: Some(now + timing.epoch_settle),
                         drain_deadline,
@@ -356,10 +356,12 @@ pub(super) async fn terminal_stream_task(
                 let mut sent_any = false;
 
                 while inflight.has_room(&timing) {
-                    match manager
-                        .host
-                        .terminal_stream_read(pty_id, *epoch, *next_seq, timing.max_chunk)
-                    {
+                    match manager.host.terminal_stream_read(
+                        pty_id,
+                        *epoch,
+                        *next_seq,
+                        timing.max_chunk,
+                    ) {
                         HostStreamRead::Data(chunk) => {
                             let raw_len = chunk.bytes.len();
                             let sync_release = chunk.sync_release;
@@ -387,8 +389,8 @@ pub(super) async fn terminal_stream_task(
                         HostStreamRead::NeedReset => {
                             let latest = manager.host.terminal_stream_cursor(pty_id);
                             let epoch_changed = latest.is_some_and(|c| c.epoch != *epoch);
-                            let drain_deadline = (!inflight.is_empty())
-                                .then_some(now + timing.reset_drain_timeout);
+                            let drain_deadline =
+                                (!inflight.is_empty()).then_some(now + timing.reset_drain_timeout);
                             transition_reset = Some(Phase::NeedReset {
                                 settle_until: epoch_changed.then_some(now + timing.epoch_settle),
                                 drain_deadline,
@@ -665,7 +667,9 @@ mod tests {
 
         fn terminal_scroll(&self, pty_id: u32, lines: i32) -> Result<(), CommandFailReason> {
             let mut map = self.ptys.lock();
-            let pty = map.get_mut(&pty_id).ok_or(CommandFailReason::PaneNotFound)?;
+            let pty = map
+                .get_mut(&pty_id)
+                .ok_or(CommandFailReason::PaneNotFound)?;
             pty.scrolls.push(lines);
             Ok(())
         }
@@ -687,7 +691,10 @@ mod tests {
     async fn setup(
         host: Arc<FakeHost>,
         timing: StreamTiming,
-    ) -> (Arc<MobileRelayManager>, mpsc::UnboundedReceiver<DesktopToRelay>) {
+    ) -> (
+        Arc<MobileRelayManager>,
+        mpsc::UnboundedReceiver<DesktopToRelay>,
+    ) {
         let mut mgr = MobileRelayManager::with_runtime(
             host,
             Arc::new(DummyEvents),
@@ -812,7 +819,10 @@ mod tests {
         let (mgr, mut rx) = setup(host.clone(), fast_timing()).await;
 
         // 1. resume 在日志范围内 → 直接发 Data，不拍快照
-        mgr.subscribe_terminal_stream("pane-1".into(), Some(TerminalStreamCursor { epoch: 7, seq: 102 }));
+        mgr.subscribe_terminal_stream(
+            "pane-1".into(),
+            Some(TerminalStreamCursor { epoch: 7, seq: 102 }),
+        );
         match recv_msg(&mut rx).await {
             DesktopToRelay::TerminalStreamData {
                 epoch,
@@ -829,7 +839,10 @@ mod tests {
         assert_eq!(host.snapshot_calls.load(Ordering::Relaxed), 0);
 
         // 2. resume 已被日志挤出(seq < base_seq) → 立刻发 Reset
-        mgr.subscribe_terminal_stream("pane-1".into(), Some(TerminalStreamCursor { epoch: 7, seq: 50 }));
+        mgr.subscribe_terminal_stream(
+            "pane-1".into(),
+            Some(TerminalStreamCursor { epoch: 7, seq: 50 }),
+        );
         match recv_msg(&mut rx).await {
             DesktopToRelay::TerminalStreamReset { epoch, seq, .. } => {
                 assert_eq!((epoch, seq), (7, 106));
@@ -848,7 +861,10 @@ mod tests {
         let (mgr, mut rx) = setup(host.clone(), fast_timing()).await; // max_chunk=8, window_bytes=16, max_inflight=2
 
         mgr.subscribe_terminal_stream("pane-1".into(), None);
-        assert!(matches!(recv_msg(&mut rx).await, DesktopToRelay::TerminalStreamReset { .. }));
+        assert!(matches!(
+            recv_msg(&mut rx).await,
+            DesktopToRelay::TerminalStreamReset { .. }
+        ));
 
         // 灌入 24 字节 = 3 块(每块 8B)，窗口上限 16B / 2 条 → 先发 2 块，第 3 块必须暂停
         host.ptys.lock().get_mut(&10).unwrap().push(&[b'x'; 24]);
@@ -856,8 +872,22 @@ mod tests {
 
         let d1 = recv_msg(&mut rx).await;
         let d2 = recv_msg(&mut rx).await;
-        assert!(matches!(d1, DesktopToRelay::TerminalStreamData { seq: 0, end_seq: 8, .. }));
-        assert!(matches!(d2, DesktopToRelay::TerminalStreamData { seq: 8, end_seq: 16, .. }));
+        assert!(matches!(
+            d1,
+            DesktopToRelay::TerminalStreamData {
+                seq: 0,
+                end_seq: 8,
+                ..
+            }
+        ));
+        assert!(matches!(
+            d2,
+            DesktopToRelay::TerminalStreamData {
+                seq: 8,
+                end_seq: 16,
+                ..
+            }
+        ));
         assert!(
             tokio::time::timeout(Duration::from_millis(60), rx.recv())
                 .await
@@ -868,7 +898,14 @@ mod tests {
         // 确认第 1 块后，第 3 块立即恢复发出
         mgr.handle_terminal_stream_ack("pane-1", 9, 8);
         let d3 = recv_msg(&mut rx).await;
-        assert!(matches!(d3, DesktopToRelay::TerminalStreamData { seq: 16, end_seq: 24, .. }));
+        assert!(matches!(
+            d3,
+            DesktopToRelay::TerminalStreamData {
+                seq: 16,
+                end_seq: 24,
+                ..
+            }
+        ));
 
         mgr.unsubscribe_terminal("pane-1");
     }

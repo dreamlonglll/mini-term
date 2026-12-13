@@ -843,9 +843,7 @@ impl AgyAcpPool {
             cached_tier: Arc::new(Mutex::new(None)),
             quota_fetching: Arc::new(AtomicBool::new(false)),
             last_quota_fetch_ms: Arc::new(AtomicI64::new(0)),
-            in_turn_quota_interval_ms: AtomicI64::new(
-                AGY_IN_TURN_QUOTA_INTERVAL.as_millis() as i64,
-            ),
+            in_turn_quota_interval_ms: AtomicI64::new(AGY_IN_TURN_QUOTA_INTERVAL.as_millis() as i64),
             turn_poller: Mutex::new(TurnQuotaPollerState::default()),
             turn_poller_wake: Arc::new(Notify::new()),
             next_turn_token: AtomicU64::new(1),
@@ -869,11 +867,7 @@ impl AgyAcpPool {
     }
 
     /// 登记一条运行中的 AGY 回合，并确保池级唯一 60s 额度轮询器已启动。
-    fn register_active_turn(
-        self: &Arc<Self>,
-        session_id: String,
-        cwd: PathBuf,
-    ) -> ActiveTurnGuard {
+    fn register_active_turn(self: &Arc<Self>, session_id: String, cwd: PathBuf) -> ActiveTurnGuard {
         let token = self.next_turn_token.fetch_add(1, Ordering::Relaxed);
         let should_spawn = {
             let mut st = self.turn_poller.lock();
@@ -3896,7 +3890,10 @@ mod tests {
             in_turn_quota_min_interval_ms(Duration::from_secs(60)),
             54_000
         );
-        assert_eq!(in_turn_quota_min_interval_ms(Duration::from_millis(200)), 180);
+        assert_eq!(
+            in_turn_quota_min_interval_ms(Duration::from_millis(200)),
+            180
+        );
         assert_eq!(in_turn_quota_min_interval_ms(Duration::from_millis(1)), 1);
     }
 
@@ -4013,7 +4010,10 @@ if (process.argv[2] === 'usage') {
             let sh_path = dir.join("mock-agy");
             fs::write(
                 &sh_path,
-                format!("#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n", js_path.display()),
+                format!(
+                    "#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n",
+                    js_path.display()
+                ),
             )
             .unwrap();
             let mut perms = fs::metadata(&sh_path).unwrap().permissions();
@@ -4269,7 +4269,10 @@ if (process.argv[2] === 'usage') {
             let sh_path = dir.join("mock-agy-multi");
             fs::write(
                 &sh_path,
-                format!("#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n", js_path.display()),
+                format!(
+                    "#!/usr/bin/env sh\nexec node \"{}\" \"$@\"\n",
+                    js_path.display()
+                ),
             )
             .unwrap();
             let mut perms = fs::metadata(&sh_path).unwrap().permissions();
@@ -4351,7 +4354,10 @@ if (process.argv[2] === 'usage') {
                 .trim()
                 .parse()
                 .unwrap();
-            assert_eq!(count_mid, 2, "2 个周期应只发起 2 次 agy usage，不随页签数倍增");
+            assert_eq!(
+                count_mid, 2,
+                "2 个周期应只发起 2 次 agy usage，不随页签数倍增"
+            );
 
             // 仅结束 a1 与 a2，a3 仍在运行：池级轮询器继续工作，a3 收到下一轮（35%）
             fs::write(dir.join(format!("finish-{}.flag", a1.session_id)), "done").unwrap();
@@ -4386,7 +4392,10 @@ if (process.argv[2] === 'usage') {
                 count_later, count_after_all,
                 "所有并发回合结束后池级轮询器应停止"
             );
-            assert!(!overlap_file.exists(), "全程不应有并发重叠的 agy usage 调用");
+            assert!(
+                !overlap_file.exists(),
+                "全程不应有并发重叠的 agy usage 调用"
+            );
 
             pool.shutdown().await;
         });

@@ -362,10 +362,7 @@ fn cases() -> Vec<Case> {
             "字符集与 SO",
             "\x1b)0\x0eqx\x0fqx\r\n\x1b(0lqk\x1b(B\x1b)0\x0e",
         ),
-        case(
-            "制表符",
-            "a\tb\tc\r\n\td\r\nABCDEFGHIJKLMNOP\tQ\tR",
-        ),
+        case("制表符", "a\tb\tc\r\n\td\r\nABCDEFGHIJKLMNOP\tQ\tR"),
         case("REP 重复光标前一格", "hello x").then("\x1b[3b"),
         case("REP 重复零宽字符", "cafe\u{301}").then("\x1b[2b"),
         case("REP 的字在行尾待折行", "ABCDEFGHIJKLMNOPQRSz").then("\x1b[2b"),
@@ -443,11 +440,7 @@ fn cases() -> Vec<Case> {
              0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij\
              0123456789abcdefghij0123456789abcdefghij",
         ),
-        case(
-            "窄终端里的宽字符与制表符",
-            "中\t文\r\n\tx中",
-        )
-        .size(3, 4),
+        case("窄终端里的宽字符与制表符", "中\t文\r\n\tx中").size(3, 4),
         case("DECALN", "\x1b#8\x1b[3;3H"),
         case("RIS 之后", "garbage\x1b[31m\x1b[?1h\x1bcclean"),
     ]
@@ -856,7 +849,9 @@ fn 半截字符跨批次不吞字() {
 /// 同一段混合字节,任意切成两批、三批,grid 都与整批喂一样。
 #[test]
 fn 任意切法的结果都与整批一样() {
-    let mut bytes = "a中\x1b[31mé\x1b]52;c;eA==\x07\u{1F600}x".as_bytes().to_vec();
+    let mut bytes = "a中\x1b[31mé\x1b]52;c;eA==\x07\u{1F600}x"
+        .as_bytes()
+        .to_vec();
     // 非法序列:半截的「中」后面跟一个 ASCII
     bytes.extend_from_slice(b"\xe4\xb8z");
     bytes.extend_from_slice("\x1b[0m文 é".as_bytes());
@@ -961,7 +956,10 @@ fn 日志从订阅那一刻开起_按区间读() {
     let MirrorRead::Data(chunk) = e.mirror_read(from.epoch, from.seq, 4) else {
         panic!("要读到数据");
     };
-    assert_eq!((chunk.data.as_slice(), chunk.end_seq), (&b"abcd"[..], from.seq + 4));
+    assert_eq!(
+        (chunk.data.as_slice(), chunk.end_seq),
+        (&b"abcd"[..], from.seq + 4)
+    );
     let MirrorRead::Data(rest) = e.mirror_read(from.epoch, chunk.end_seq, 100) else {
         panic!("要读到剩下的");
     };
@@ -994,10 +992,11 @@ fn 日志里剔除_osc52_序号照算() {
     phone.mirror_apply(&chunk.data);
     assert_eq!(phone.visible_lines(), e.visible_lines());
     assert!(
-        phone.events().drain().iter().all(|event| !matches!(
-            event,
-            alacritty_terminal::event::Event::ClipboardStore(..)
-        )),
+        phone
+            .events()
+            .drain()
+            .iter()
+            .all(|event| !matches!(event, alacritty_terminal::event::Event::ClipboardStore(..))),
         "手机端收不到剪贴板内容"
     );
 }
@@ -1011,7 +1010,10 @@ fn 强制释放记成标记_读的时候在标记处切开() {
     let from = e.mirror_cursor();
     e.advance(b"\x1b[?2026hframe");
     let before = e.mirror_cursor().seq;
-    assert_eq!(e.release_expired_sync_at(far_future()), SyncRelease::Released);
+    assert_eq!(
+        e.release_expired_sync_at(far_future()),
+        SyncRelease::Released
+    );
     assert_eq!(e.mirror_cursor().seq, before + 1, "释放占一个序号");
     e.advance(b" after");
 
@@ -1033,7 +1035,11 @@ fn 强制释放记成标记_读的时候在标记处切开() {
     assert!(!second.sync_release);
     phone.mirror_apply(&second.data);
     assert_eq!(phone.visible_lines(), e.visible_lines());
-    assert_eq!(phone.force_release_sync(), SyncRelease::Idle, "没在攒就什么都不做");
+    assert_eq!(
+        phone.force_release_sync(),
+        SyncRelease::Idle,
+        "没在攒就什么都不做"
+    );
 }
 
 /// 订阅者归零后日志再留 60s:期间重新订阅能接着读,过了就丢,之后得重发快照。
@@ -1070,7 +1076,10 @@ fn 退订之后的宽限期() {
     // 再订阅从此刻重开,旧位置读不到
     e.mirror_acquire();
     let now = e.mirror_cursor();
-    assert_eq!(e.mirror_read(now.epoch, now.seq, 1024), MirrorRead::UpToDate);
+    assert_eq!(
+        e.mirror_read(now.epoch, now.seq, 1024),
+        MirrorRead::UpToDate
+    );
     assert_eq!(
         e.mirror_read(now.epoch, from.seq, 1024),
         MirrorRead::NeedReset
@@ -1190,14 +1199,22 @@ fn 代号_同一批里出去又进来也换代() {
         e.advance(b"\x1b)0\x1b[3;5Hmain\x1b[?1049hvim");
         let snapshot = e.mirror_snapshot(10).expect("空闲");
         e.advance(again);
-        assert_ne!(e.mirror_cursor().epoch, snapshot.epoch, "{}", escaped(again));
+        assert_ne!(
+            e.mirror_cursor().epoch,
+            snapshot.epoch,
+            "{}",
+            escaped(again)
+        );
     }
     // 同步块里出去又进来,放出来的那一下换代
     let e = TerminalEmulator::new(TermSize::new(20, 4));
     e.advance(b"\x1b[?1049h");
     let snapshot = e.mirror_snapshot(10).expect("空闲");
     e.advance(b"\x1b[?2026h\x1b[?1049l\x1b[?1049h");
-    assert_eq!(e.release_expired_sync_at(far_future()), SyncRelease::Released);
+    assert_eq!(
+        e.release_expired_sync_at(far_future()),
+        SyncRelease::Released
+    );
     assert_ne!(e.mirror_cursor().epoch, snapshot.epoch);
 }
 
@@ -1209,7 +1226,10 @@ fn 代号_同步块放出来时切回主屏也换代() {
     let snapshot = e.mirror_snapshot(10).expect("空闲");
     e.advance(b"\x1b[?2026h\x1b[?1049l");
     assert_eq!(e.mirror_cursor().epoch, snapshot.epoch, "还攒在同步块里");
-    assert_eq!(e.release_expired_sync_at(far_future()), SyncRelease::Released);
+    assert_eq!(
+        e.release_expired_sync_at(far_future()),
+        SyncRelease::Released
+    );
     assert_ne!(e.mirror_cursor().epoch, snapshot.epoch);
 }
 
@@ -1232,10 +1252,21 @@ fn 摘要连同位置一起取() {
     assert_eq!(digest.digest, e.screen_digest());
     // `]5` 还不知道是不是 OSC 52,扣着;这时强制释放,标记也得排在它后面
     e.advance(b"\x1b]5");
-    assert_eq!(e.mirror_cursor().seq, start + 19, "扣着的两个字节不在日志末尾之内");
-    assert_eq!(e.release_expired_sync_at(far_future()), SyncRelease::Released);
+    assert_eq!(
+        e.mirror_cursor().seq,
+        start + 19,
+        "扣着的两个字节不在日志末尾之内"
+    );
+    assert_eq!(
+        e.release_expired_sync_at(far_future()),
+        SyncRelease::Released
+    );
     assert_eq!(e.mirror_cursor().seq, start + 19, "释放标记也扣在后面");
-    assert_eq!(e.mirror_digest(), None, "桌面端的 grid 已经放出来了,日志还没到");
+    assert_eq!(
+        e.mirror_digest(),
+        None,
+        "桌面端的 grid 已经放出来了,日志还没到"
+    );
     e.advance(b"2;c;eA==\x07");
     let digest = e.mirror_digest().expect("前缀了结");
     assert_eq!(digest.seq, start + 18 + 1 + 2 + 1 + 9);

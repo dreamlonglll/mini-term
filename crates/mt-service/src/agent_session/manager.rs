@@ -2879,10 +2879,7 @@ impl AgentSessionManager {
             if st.cwd == cwd && st.worktree_branch == worktree_branch {
                 return Ok(());
             }
-            let was_live = !matches!(
-                st.status,
-                AgentRunStatus::Detached | AgentRunStatus::Error
-            );
+            let was_live = !matches!(st.status, AgentRunStatus::Detached | AgentRunStatus::Error);
             st.cwd = cwd;
             st.worktree_branch = worktree_branch;
             st.cli_session_id = None;

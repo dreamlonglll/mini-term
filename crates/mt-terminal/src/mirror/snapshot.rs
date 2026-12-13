@@ -766,7 +766,8 @@ impl Writer {
             let tail = wide_tail_start(row, columns);
             // 最后一列是宽字符的不当折行写(它是被 ICH 推过去的,`WRAPLINE` 早随原来的
             // 行尾格挤掉了)
-            let wraps = tail.is_none() && columns.min(row.len()) == columns && row_wraps(row, columns);
+            let wraps =
+                tail.is_none() && columns.min(row.len()) == columns && row_wraps(row, columns);
             // 最底下一行的软换行:临时收窄滚动区域,折行不滚屏(见模块注释「一行怎么写」)
             let pinned = last && wraps && screen_lines >= 3;
             let wraps = wraps && (!last || pinned);
@@ -869,14 +870,12 @@ impl Writer {
         // 待折行:能原样重写那一格就重写;重写会改坏格子的(拆散了的宽字符、会抹掉行尾的
         // `WRAPLINE`)改成关着自动折行、在最后一列写一个宽字符 —— alacritty 这时一格不写,
         // 只置上待折行。写的字顺带当 REP 的上一个字符,能用 `last_input` 就用它
-        let base = pending.then(|| wide_base(row, col)).filter(|&base| {
-            reprintable(row, base, columns) && !drops_wrap(row, base, columns)
-        });
+        let base = pending
+            .then(|| wide_base(row, col))
+            .filter(|&base| reprintable(row, base, columns) && !drops_wrap(row, base, columns));
         let stand_in = (pending && base.is_none()).then(|| {
             last_input
-                .filter(|&c| {
-                    c.width() == Some(2) && !joins(row, columns - 1, c, &mut self.text)
-                })
+                .filter(|&c| c.width() == Some(2) && !joins(row, columns - 1, c, &mut self.text))
                 .unwrap_or(PLACEHOLDER)
         });
         if let Some(c) = last_input {

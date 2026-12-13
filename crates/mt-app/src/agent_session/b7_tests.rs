@@ -777,7 +777,11 @@ fn 提示建议_占位显示_tab_右键接受_不发送(cx: &mut gpui::TestAppCo
     assert_ne!(placeholder(vcx, &view), "跑一下全部测试");
     vcx.simulate_keystrokes("tab");
     vcx.run_until_parked();
-    assert_ne!(composer_text(vcx, &view), "跑一下全部测试", "关设置后 Tab 不填");
+    assert_ne!(
+        composer_text(vcx, &view),
+        "跑一下全部测试",
+        "关设置后 Tab 不填"
+    );
     set_composer(vcx, &view, "");
     assert!(
         mgr.snapshot(&id).unwrap().prompt_suggestion.is_none(),

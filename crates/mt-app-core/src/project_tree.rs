@@ -1935,7 +1935,10 @@ mod tests {
         assert_eq!(map("cw", "/work/repo/.claude/worktrees/feat-x/a"), None);
         // worktree 项目里的终端回到主项目 / 进了兄弟 worktree：同簇都认
         assert_eq!(map("cw", "/work/repo"), Some("p".into()));
-        assert_eq!(map("w2", "/work/repo/.claude/worktrees/feat-x"), Some("cw".into()));
+        assert_eq!(
+            map("w2", "/work/repo/.claude/worktrees/feat-x"),
+            Some("cw".into())
+        );
         // 簇外的项目、按整段比的前缀、远程项目都不认
         assert_eq!(map("p", "/work/other"), None);
         assert_eq!(map("p", "/work/repo-w2x"), None);
@@ -1945,7 +1948,10 @@ mod tests {
         assert_eq!(map("missing", "/work/repo-w2"), None);
 
         // 簇:顶层祖先在前、远程项目不进;从哪个成员问都是同一簇
-        assert_eq!(local_worktree_cluster(&projects, "g"), vec!["p", "cw", "w2", "g"]);
+        assert_eq!(
+            local_worktree_cluster(&projects, "g"),
+            vec!["p", "cw", "w2", "g"]
+        );
         assert_eq!(local_worktree_cluster(&projects, "other"), vec!["other"]);
         assert!(local_worktree_cluster(&projects, "missing").is_empty());
         // 芯片标签用的「cwd 落在哪个项目」可以是属主自己

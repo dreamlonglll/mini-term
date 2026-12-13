@@ -1551,10 +1551,9 @@ impl ActorState {
                 rows,
                 data,
             } => {
-                let matches = self
-                    .mirror
-                    .as_ref()
-                    .is_some_and(|m| m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal);
+                let matches = self.mirror.as_ref().is_some_and(|m| {
+                    m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal
+                });
                 if matches {
                     let action = self
                         .terminal_stream
@@ -1582,10 +1581,9 @@ impl ActorState {
                 data,
                 sync_release,
             } => {
-                let matches = self
-                    .mirror
-                    .as_ref()
-                    .is_some_and(|m| m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal);
+                let matches = self.mirror.as_ref().is_some_and(|m| {
+                    m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal
+                });
                 if matches {
                     let action = self.terminal_stream.apply_data(
                         &pane_id,
@@ -1605,10 +1603,9 @@ impl ActorState {
                 seq,
                 digest,
             } => {
-                let matches = self
-                    .mirror
-                    .as_ref()
-                    .is_some_and(|m| m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal);
+                let matches = self.mirror.as_ref().is_some_and(|m| {
+                    m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal
+                });
                 if matches {
                     let action = self
                         .terminal_stream

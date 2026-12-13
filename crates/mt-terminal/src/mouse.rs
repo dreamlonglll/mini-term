@@ -290,7 +290,12 @@ pub fn alt_screen_scroll_bytes(lines: i32, app_cursor: bool) -> Vec<u8> {
 /// 2. 处于 alt screen 且开启了 alternate scroll（DECSET 1007，alacritty 默认开启）→
 ///    按 `APP_CURSOR`（DECCKM）编成 `↑`/`↓`；
 /// 3. 其余情况（主屏未开鼠标上报、或 alt screen 显式关闭了 alternate scroll）→ `None`（忽略）。
-pub fn encode_remote_scroll(mode: TermMode, cols: usize, rows: usize, lines: i32) -> Option<Vec<u8>> {
+pub fn encode_remote_scroll(
+    mode: TermMode,
+    cols: usize,
+    rows: usize,
+    lines: i32,
+) -> Option<Vec<u8>> {
     if lines == 0 {
         return None;
     }

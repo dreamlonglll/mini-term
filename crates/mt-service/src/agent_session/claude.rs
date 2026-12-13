@@ -3571,7 +3571,9 @@ mod tests {
         let enter = json!({ "worktreePath": "D:\\repo\\.claude\\worktrees\\feat", "worktreeBranch": "worktree-feat" });
         assert_eq!(
             claude_worktree_switch_cwd("EnterWorktree", false, Some(&enter)),
-            Some(std::path::PathBuf::from("D:\\repo\\.claude\\worktrees\\feat"))
+            Some(std::path::PathBuf::from(
+                "D:\\repo\\.claude\\worktrees\\feat"
+            ))
         );
         let exit = json!({ "restoredCwd": "D:\\repo", "originalCwd": "D:\\old" });
         assert_eq!(
@@ -3580,15 +3582,32 @@ mod tests {
             "落回的目录优先"
         );
         assert_eq!(
-            claude_worktree_switch_cwd("ExitWorktree", false, Some(&json!({ "originalCwd": "D:\\repo" }))),
+            claude_worktree_switch_cwd(
+                "ExitWorktree",
+                false,
+                Some(&json!({ "originalCwd": "D:\\repo" }))
+            ),
             Some(std::path::PathBuf::from("D:\\repo"))
         );
         // 失败、别的工具、没有结构化结果、空串都不算
-        assert_eq!(claude_worktree_switch_cwd("EnterWorktree", true, Some(&enter)), None);
-        assert_eq!(claude_worktree_switch_cwd("Bash", false, Some(&enter)), None);
-        assert_eq!(claude_worktree_switch_cwd("EnterWorktree", false, None), None);
         assert_eq!(
-            claude_worktree_switch_cwd("EnterWorktree", false, Some(&json!({ "worktreePath": " " }))),
+            claude_worktree_switch_cwd("EnterWorktree", true, Some(&enter)),
+            None
+        );
+        assert_eq!(
+            claude_worktree_switch_cwd("Bash", false, Some(&enter)),
+            None
+        );
+        assert_eq!(
+            claude_worktree_switch_cwd("EnterWorktree", false, None),
+            None
+        );
+        assert_eq!(
+            claude_worktree_switch_cwd(
+                "EnterWorktree",
+                false,
+                Some(&json!({ "worktreePath": " " }))
+            ),
             None
         );
     }

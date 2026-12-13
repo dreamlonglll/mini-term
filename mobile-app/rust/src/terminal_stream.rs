@@ -50,7 +50,9 @@ pub enum StreamAction {
         seq: u64,
     },
     /// 排期在 [`ACK_TIME_THRESHOLD`] 后检查并发送延迟 `TerminalStreamAck`。
-    ScheduleAck { pane_id: String },
+    ScheduleAck {
+        pane_id: String,
+    },
     /// 缺口 / 重叠 / 摘要不符 / 解码异常 → 重新发送 `SubscribeTerminalStream`。
     Resubscribe {
         pane_id: String,
@@ -124,9 +126,7 @@ impl TerminalStreamStore {
 
     /// 当前是否已为 `pane_id` 收到过 Reset 并建好本地模拟器。
     pub fn is_loaded_for(&self, pane_id: &str) -> bool {
-        self.lock()
-            .as_ref()
-            .is_some_and(|s| s.pane_id == pane_id)
+        self.lock().as_ref().is_some_and(|s| s.pane_id == pane_id)
     }
 
     /// 断线重连或重新订阅时取回当前 pane 的续传游标。
