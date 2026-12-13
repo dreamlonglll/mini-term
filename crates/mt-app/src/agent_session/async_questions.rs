@@ -187,8 +187,11 @@ impl AgentSessionView {
                     div()
                         .id(("agent-async-option", row_ix * 64 + opt_ix))
                         .debug_selector(move || format!("agent-async-option-{row_ix}-{opt_ix}"))
-                        .h(px(24.0))
+                        .min_h(px(24.0))
+                        .min_w_0()
+                        .max_w_full()
                         .px(px(8.0))
+                        .py(px(3.0))
                         .rounded(px(6.0))
                         .border_1()
                         .flex()
@@ -205,7 +208,13 @@ impl AgentSessionView {
                                 .text_color(tokens.text_body)
                                 .hover(move |s| s.bg(tokens.hover_bg))
                         })
-                        .child(label.clone())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .whitespace_normal()
+                                .child(label.clone()),
+                        )
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
                             if ev.click_count() > 1 {
                                 return;
@@ -214,16 +223,26 @@ impl AgentSessionView {
                         }))
                 });
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .child(
                         div()
+                            .w_full()
+                            .whitespace_normal()
                             .text_color(tokens.text_body)
                             .child(question.title.clone()),
                     )
                     .when(!question.options.is_empty(), |el| {
-                        el.child(div().flex().flex_wrap().gap(px(4.0)).children(options))
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(options),
+                        )
                     })
             });
 
@@ -273,6 +292,7 @@ impl AgentSessionView {
             .child(
                 div()
                     .id("agent-async-question-list")
+                    .w_full()
                     .max_h(px(220.0))
                     .overflow_y_scroll()
                     .flex()

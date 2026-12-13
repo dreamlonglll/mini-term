@@ -240,6 +240,46 @@ fn 异步提问卡_点选项发送回答_跳过收起(cx: &mut gpui::TestAppCont
     click(vcx, &view, "agent-async-question-skip");
     assert!(!drawn(vcx, "agent-async-question-card"), "跳过收起");
     assert_eq!(queued_texts(&mgr, &id).len(), 1, "跳过不发东西");
+
+    // 长选项标题在异步提问卡里自动折行，不溢出卡片边界
+    mgr.apply_driver_events_batch(
+        &id,
+        vec![DriverEvent::AsyncQuestionsAsked {
+            item_id: "m4".into(),
+            questions: vec![AsyncQuestion {
+                title: "你希望优先完善哪些方面的搜索能力？".into(),
+                options: vec![
+                    "扩展搜索字段与筛选语法（支持收件人 To/Cc、附件名、引号短语、-排除词及 from:/to:/subject:/has:attachment 等常用过滤条件）".into(),
+                    "短选项".into(),
+                ],
+            }],
+        }],
+    );
+    vcx.simulate_resize(gpui::size(px(520.0), px(600.0)));
+    for _ in 0..3 {
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+    }
+    let card = vcx
+        .debug_bounds("agent-async-question-card")
+        .expect("异步提问卡已绘制");
+    let long_opt = vcx
+        .debug_bounds("agent-async-option-0-0")
+        .expect("异步长选项已绘制");
+    let short_opt = vcx
+        .debug_bounds("agent-async-option-0-1")
+        .expect("异步短选项已绘制");
+    assert!(
+        long_opt.right() <= card.right() + gpui::px(0.5),
+        "异步提问卡长选项不应溢出卡片右边界: opt={long_opt:?}, card={card:?}"
+    );
+    assert!(
+        long_opt.size.height > short_opt.size.height + gpui::px(4.0),
+        "异步提问卡长选项应折成多行: long={long_opt:?}, short={short_opt:?}"
+    );
 }
 
 fn goal_mode(vcx: &mut gpui::VisualTestContext, view: &Entity<AgentSessionView>) -> bool {

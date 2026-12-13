@@ -2207,6 +2207,7 @@ fn render_question_card(
                     .id(SharedString::from(format!(
                         "question-opt-{request_id}-{step}-{i}"
                     )))
+                    .debug_selector(move || format!("question-opt-{i}"))
                     .w_full()
                     .flex()
                     .flex_col()
@@ -2286,11 +2287,21 @@ fn render_question_card(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(tokens.text_strong)
                                             .child(
-                                                div().whitespace_normal().child(shown.to_string()),
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("question-opt-label-{i}")
+                                                    })
+                                                    .min_w_0()
+                                                    .max_w_full()
+                                                    .whitespace_normal()
+                                                    .child(shown.to_string()),
                                             )
                                             .when(recommended, |el| {
                                                 el.child(
                                                     div()
+                                                        .debug_selector(move || {
+                                                            format!("question-opt-rec-{i}")
+                                                        })
                                                         .flex_none()
                                                         .rounded_full()
                                                         .px(px(6.0))
@@ -3726,5 +3737,145 @@ mod tests {
                 "{window_h}：dock 滚到底后页脚应在窗口里 {footer:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn 提问卡长选项标题自动折行不溢出卡片(cx: &mut gpui::TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(toast::init);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let mgr = store.read_with(cx, |s, _| s.agent_manager());
+        let created = mgr.create_session(CreateSessionRequest {
+            project_id: "p1".into(),
+            driver: AgentDriverKind::ClaudeStream,
+            cwd: std::env::temp_dir(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Manual,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            AgentSessionView::new(created.id.clone(), store.clone(), mgr.clone(), window, cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(520.0), gpui::px(600.0)));
+
+        let long_rec = "扩展搜索字段与筛选语法（支持收件人 To/Cc、附件名、引号短语、-排除词及 from:/to:/subject:/has:attachment 等常用过滤条件） (Recommended)";
+        let long_plain = "增强 IMAP 服务端搜索（支持多词拆分 AND、服务端字段/日期条件映射、加载更多批次、放开单账户跨文件夹搜索范围）";
+        let short_rec = "短选项 (Recommended)";
+        let long_unbreakable = "from:/to:/subject:/has:attachment/after:2026-01-01/before:2026-12-31/in:inbox/is:unread/filename:report_final_v2.pdf";
+        let q = InteractiveQuestion {
+            key: "search".into(),
+            question: "你希望优先完善哪些方面的搜索能力？".into(),
+            options: vec![
+                InteractiveQuestionOption {
+                    label: long_rec.into(),
+                    description: String::new(),
+                    preview: None,
+                },
+                InteractiveQuestionOption {
+                    label: long_plain.into(),
+                    description: "补充说明同样很长，需要在选项瓦片内部正常折行，不得越过选项框右边界或外层卡片边界。".into(),
+                    preview: None,
+                },
+                InteractiveQuestionOption {
+                    label: short_rec.into(),
+                    description: String::new(),
+                    preview: None,
+                },
+                InteractiveQuestionOption {
+                    label: long_unbreakable.into(),
+                    description: String::new(),
+                    preview: None,
+                },
+            ],
+            ..Default::default()
+        };
+        mgr.apply_driver_events_batch(
+            &created.id,
+            vec![
+                DriverEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                    user_submission: Some(ComposerSubmission {
+                        text: "ask".into(),
+                        attachments: vec![],
+                        steer: false,
+                        reply_to: None,
+                    }),
+                    now_ms: 1000,
+                },
+                DriverEvent::InteractionRequested(PendingInteraction::UserQuestion {
+                    request_id: "q-wrap".into(),
+                    tool_use_id: None,
+                    questions: vec![q],
+                }),
+            ],
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_rows_now(cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let card = vcx.debug_bounds("agent-card-frame").expect("卡片已绘制");
+        let short_tile = vcx.debug_bounds("question-opt-2").expect("短选项已绘制");
+        let short_label = vcx
+            .debug_bounds("question-opt-label-2")
+            .expect("短选项标题已绘制");
+        let short_badge = vcx
+            .debug_bounds("question-opt-rec-2")
+            .expect("短选项推荐徽标已绘制");
+
+        for (i, tile_sel, label_sel) in [
+            (0usize, "question-opt-0", "question-opt-label-0"),
+            (1usize, "question-opt-1", "question-opt-label-1"),
+            (3usize, "question-opt-3", "question-opt-label-3"),
+        ] {
+            let tile = vcx.debug_bounds(tile_sel).expect("长选项瓦片已绘制");
+            let label = vcx.debug_bounds(label_sel).expect("长选项标题已绘制");
+            assert!(
+                tile.right() <= card.right() + gpui::px(0.5),
+                "选项 {i} 瓦片不应超出卡片右边界: tile={tile:?}, card={card:?}"
+            );
+            assert!(
+                label.right() <= tile.right() - gpui::px(8.0),
+                "选项 {i} 标题不应溢出选项瓦片右边界: label={label:?}, tile={tile:?}"
+            );
+            assert!(
+                label.bottom() <= tile.bottom() + gpui::px(0.5),
+                "选项 {i} 标题不应溢出选项瓦片底边界: label={label:?}, tile={tile:?}"
+            );
+            assert!(
+                label.size.height > short_label.size.height + gpui::px(4.0),
+                "选项 {i} 长标题应自动折成多行: long={label:?}, short={short_label:?}"
+            );
+        }
+
+        let long_tile = vcx.debug_bounds("question-opt-0").expect("长选项0已绘制");
+        let long_badge = vcx
+            .debug_bounds("question-opt-rec-0")
+            .expect("长选项0推荐徽标已绘制");
+        assert!(
+            long_badge.right() <= long_tile.right() + gpui::px(0.5)
+                && long_badge.bottom() <= long_tile.bottom() + gpui::px(0.5),
+            "长选项推荐徽标应留在选项瓦片内: badge={long_badge:?}, tile={long_tile:?}"
+        );
+
+        // 短选项：标题不占满整行，推荐徽标紧跟其后且在同一行
+        assert!(
+            short_badge.top() < short_label.bottom() && short_badge.bottom() > short_label.top(),
+            "短选项推荐徽标应与标题同行: label={short_label:?}, badge={short_badge:?}"
+        );
+        assert!(
+            short_badge.left() >= short_label.right()
+                && short_badge.right() < short_tile.right() - gpui::px(40.0),
+            "短选项推荐徽标应紧跟标题，不被拉到最右侧: label={short_label:?}, badge={short_badge:?}, tile={short_tile:?}"
+        );
     }
 }
