@@ -26,7 +26,7 @@ use mt_app_core::agent_session::{
     NoticeLevel, PendingInteraction, PermissionMode, PlanStep, PlanStepStatus, QuotaGroup,
     QuotaWindow, QuotaWindowStatus, SkillOption, SlashCommandOption, SubagentMeta,
     SubscriptionQuota, ToolCallMeta, ToolStatus, TurnOutcome, WebSearchResult,
-    build_unified_file_patch, claude_window_duration_mins, claude_window_short_label,
+    build_unified_file_patch, claude_window_duration_mins, claude_window_label_with_display_name,
     compaction_details_json, format_effort_label, is_compact_command, parse_claude_goal_report,
     parse_claude_prompt_suggestion, plan_claude_skill_dispatch, retry_fallback_message,
     retry_is_server_busy,
@@ -2414,9 +2414,13 @@ pub(crate) fn parse_claude_rate_limit_quota(
                         .then_some(top_resets)
                         .flatten()
                 });
+            let display_name = entry
+                .get("displayName")
+                .or_else(|| entry.get("display_name"))
+                .and_then(Value::as_str);
             windows.push(QuotaWindow {
                 id: key.clone(),
-                label: claude_window_short_label(key),
+                label: claude_window_label_with_display_name(key, display_name),
                 used_percent: (util * 100.0).clamp(0.0, 100.0) as f32,
                 resets_at_secs,
                 status,
@@ -2434,9 +2438,13 @@ pub(crate) fn parse_claude_rate_limit_quota(
             .filter(|u| u.is_finite() && *u >= 0.0)
             .or_else(|| (top_status == Some(QuotaWindowStatus::Exhausted)).then_some(1.0));
         if let Some(u) = util {
+            let display_name = info
+                .get("displayName")
+                .or_else(|| info.get("display_name"))
+                .and_then(Value::as_str);
             windows.push(QuotaWindow {
                 id: key.to_string(),
-                label: claude_window_short_label(key),
+                label: claude_window_label_with_display_name(key, display_name),
                 used_percent: (u * 100.0).clamp(0.0, 100.0) as f32,
                 resets_at_secs: top_resets,
                 status: top_status.unwrap_or(QuotaWindowStatus::Normal),
@@ -2463,7 +2471,7 @@ pub(crate) fn parse_claude_rate_limit_quota(
 }
 
 /// 从 Claude `control_request { subtype: "get_usage" }` 响应提取初始订阅额度
-///（`rate_limits.{five_hour, seven_day}`，`utilization` 为 `0..=100`）。
+///（`rate_limits.{five_hour, seven_day, ...}` 与 `model_scoped[]`，`utilization` 为 `0..=100`）。
 pub(crate) fn parse_claude_get_usage_quota(
     val: &Value,
     plan_label: Option<String>,
@@ -2479,47 +2487,53 @@ pub(crate) fn parse_claude_get_usage_quota(
             .and_then(format_claude_subscription_type)
     });
 
-    let mut windows = Vec::new();
+    let mut windows: Vec<QuotaWindow> = Vec::new();
     for key in [
         "five_hour",
         "seven_day",
         "seven_day_sonnet",
         "seven_day_opus",
+        "seven_day_fable",
+        "seven_day_overage_included",
         "seven_day_cowork",
+        "seven_day_oauth_apps",
     ] {
         let Some(entry) = rl.get(key).filter(|v| v.is_object()) else {
             continue;
         };
-        let Some(util) = entry
-            .get("utilization_precise")
-            .or_else(|| entry.get("utilization"))
-            .and_then(Value::as_f64)
-            .filter(|u| u.is_finite() && *u >= 0.0)
-        else {
-            continue;
-        };
-        let used_percent = util.clamp(0.0, 100.0) as f32;
-        let resets_at_secs = entry
-            .get("resets_at")
-            .or_else(|| entry.get("resetsAt"))
-            .and_then(parse_timestamp_secs);
-        let locked = entry
-            .get("locked_reason")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let status = if locked || used_percent >= 100.0 {
-            QuotaWindowStatus::Exhausted
-        } else {
-            QuotaWindowStatus::Normal
-        };
-        windows.push(QuotaWindow {
-            id: key.to_string(),
-            label: claude_window_short_label(key),
-            used_percent,
-            resets_at_secs,
-            status,
-            duration_mins: claude_window_duration_mins(key),
-        });
+        let display_name = entry
+            .get("display_name")
+            .or_else(|| entry.get("displayName"))
+            .and_then(Value::as_str);
+        if let Some(win) = parse_claude_get_usage_window(key.to_string(), display_name, entry) {
+            windows.push(win);
+        }
+    }
+
+    if let Some(model_scoped) = rl
+        .get("model_scoped")
+        .or_else(|| val.get("model_scoped"))
+        .and_then(Value::as_array)
+    {
+        for entry in model_scoped.iter().filter(|v| v.is_object()) {
+            let display_name = entry
+                .get("display_name")
+                .or_else(|| entry.get("displayName"))
+                .or_else(|| entry.get("label"))
+                .or_else(|| entry.get("model"))
+                .and_then(Value::as_str);
+            let Some(id) = canonical_model_scoped_window_id(entry, display_name) else {
+                continue;
+            };
+            let Some(win) = parse_claude_get_usage_window(id, display_name, entry) else {
+                continue;
+            };
+            if let Some(existing) = windows.iter_mut().find(|w| w.id == win.id) {
+                *existing = win;
+            } else {
+                windows.push(win);
+            }
+        }
     }
 
     if windows.is_empty() {
@@ -2537,6 +2551,83 @@ pub(crate) fn parse_claude_get_usage_quota(
         groups: vec![group],
         updated_at_ms: now_ms,
     })
+}
+
+fn parse_claude_get_usage_window(
+    id: String,
+    display_name: Option<&str>,
+    entry: &Value,
+) -> Option<QuotaWindow> {
+    let util = entry
+        .get("utilization_precise")
+        .or_else(|| entry.get("utilization"))
+        .and_then(Value::as_f64)
+        .filter(|u| u.is_finite() && *u >= 0.0)?;
+    let used_percent = util.clamp(0.0, 100.0) as f32;
+    let resets_at_secs = entry
+        .get("resets_at")
+        .or_else(|| entry.get("resetsAt"))
+        .and_then(parse_timestamp_secs);
+    let locked = entry
+        .get("locked_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let status = if locked || used_percent >= 100.0 {
+        QuotaWindowStatus::Exhausted
+    } else {
+        QuotaWindowStatus::Normal
+    };
+    let label = claude_window_label_with_display_name(&id, display_name);
+    let duration_mins = claude_window_duration_mins(&id);
+    Some(QuotaWindow {
+        id,
+        label,
+        used_percent,
+        resets_at_secs,
+        status,
+        duration_mins,
+    })
+}
+
+fn canonical_model_scoped_window_id(entry: &Value, display_name: Option<&str>) -> Option<String> {
+    if let Some(raw_key) = entry
+        .get("rate_limit_type")
+        .or_else(|| entry.get("rateLimitType"))
+        .or_else(|| entry.get("window_type"))
+        .or_else(|| entry.get("key"))
+        .or_else(|| entry.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(raw_key.to_string());
+    }
+    let name = display_name.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("fable") {
+        // 与 `rate_limit_event.unifiedWindows.seven_day_overage_included` 对齐主键，
+        // 避免初始 `get_usage` 与后续实时事件合并出两条重复的 `7d Fable` 窗口。
+        return Some("seven_day_overage_included".to_string());
+    }
+    if lower.contains("sonnet") {
+        return Some("seven_day_sonnet".to_string());
+    }
+    if lower.contains("opus") {
+        return Some("seven_day_opus".to_string());
+    }
+    let mut slug = String::new();
+    let mut prev_sep = false;
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !slug.is_empty() {
+            slug.push('_');
+            prev_sep = true;
+        }
+    }
+    let slug = slug.trim_end_matches('_');
+    (!slug.is_empty()).then(|| format!("seven_day_{slug}"))
 }
 
 /// `rate_limit_event` → 时间线提示。实测 2.1.340：CLI 每回合都发一条额度快照，
@@ -2605,6 +2696,9 @@ fn rate_limit_window_label(key: &str) -> String {
         "seven_day" => "weekly".into(),
         "seven_day_opus" => "weekly Opus".into(),
         "seven_day_sonnet" => "weekly Sonnet".into(),
+        "seven_day_fable" | "seven_day_overage_included" => "weekly Fable".into(),
+        "seven_day_cowork" => "weekly Cowork".into(),
+        "seven_day_oauth_apps" => "weekly OAuth".into(),
         other => other.replace('_', " "),
     }
 }
@@ -4571,5 +4665,115 @@ mod tests {
         // API key 等不可用场景返回 None
         let unavail = json!({ "rate_limits_available": false, "rate_limits": null });
         assert!(parse_claude_get_usage_quota(&unavail, None, 2000).is_none());
+    }
+
+    #[test]
+    fn claude_fable_overage_included_标签与_model_scoped_去重合并及限流提示() {
+        // 1. rate_limit_event 携带 seven_day_overage_included（Claude Max Fable 7 天额度）
+        let ev = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "resetsAt": 1797166800,
+                "rateLimitType": "five_hour",
+                "unifiedWindows": {
+                    "seven_day_overage_included": {
+                        "utilization": 0.01,
+                        "resetsAt": 1797166800,
+                        "status": "allowed"
+                    },
+                    "seven_day": {
+                        "utilization": 0.61,
+                        "resetsAt": 1797166800,
+                        "status": "allowed"
+                    },
+                    "five_hour": {
+                        "utilization": 0.46,
+                        "resetsAt": 1797166800,
+                        "status": "allowed"
+                    }
+                }
+            }
+        });
+        let q = parse_claude_rate_limit_quota(&ev, Some("Claude Max".into()), 3000).unwrap();
+        let wins = &q.groups[0].windows;
+        assert_eq!(
+            wins.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            vec!["5h", "7d", "7d Fable"]
+        );
+        assert_eq!(wins[2].id, "seven_day_overage_included");
+        assert_eq!(wins[2].used_percent_rounded(), 1);
+
+        // 2. get_usage 经 model_scoped 返回 Fable，与后续 rate_limit_event 合并成同一条窗口不重复
+        let usage_resp = json!({
+            "subscription_type": "max",
+            "rate_limits_available": true,
+            "rate_limits": {
+                "five_hour": {
+                    "utilization": 40,
+                    "resets_at": "2026-12-13T13:00:00+00:00"
+                },
+                "seven_day": {
+                    "utilization": 60,
+                    "resets_at": "2026-12-13T13:00:00+00:00"
+                },
+                "model_scoped": [
+                    {
+                        "display_name": "Fable",
+                        "utilization": 1,
+                        "utilization_precise": 0.8,
+                        "resets_at": "2026-12-13T13:00:00+00:00"
+                    }
+                ],
+                "extra_usage": {
+                    "is_enabled": true,
+                    "utilization": 99
+                }
+            }
+        });
+        let mut merged = parse_claude_get_usage_quota(&usage_resp, None, 2000).unwrap();
+        assert_eq!(
+            merged.groups[0]
+                .windows
+                .iter()
+                .map(|w| (w.id.as_str(), w.label.as_str(), w.used_percent_rounded()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("five_hour", "5h", 40),
+                ("seven_day", "7d", 60),
+                ("seven_day_overage_included", "7d Fable", 1),
+            ]
+        );
+        merged.merge_from(q);
+        assert_eq!(merged.groups[0].windows.len(), 3);
+        assert_eq!(merged.groups[0].windows[2].label, "7d Fable");
+        assert_eq!(merged.groups[0].windows[0].used_percent_rounded(), 46);
+
+        // 3. Fable 限流提醒同样输出可读的 weekly Fable 文案
+        let warn = rate_limit_notice(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "rateLimitType": "seven_day_overage_included",
+                "utilization": 0.82
+            }
+        }));
+        assert!(matches!(
+            warn,
+            Some(DriverEvent::StructuredNotice { ref text, .. })
+                if text == "Approaching weekly Fable limit (82% used)"
+        ));
+        let rej = rate_limit_notice(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "seven_day_overage_included"
+            }
+        }));
+        assert!(matches!(
+            rej,
+            Some(DriverEvent::StructuredNotice { ref text, kind: NoticeKind::QuotaExceeded, .. })
+                if text == "Weekly Fable limit reached"
+        ));
     }
 }

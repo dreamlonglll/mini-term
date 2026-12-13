@@ -206,6 +206,7 @@ impl SubscriptionQuota {
             // 2. 命中分组名或 ID（如 Codex model-specific bucket / AGY 家族关键词）
             let is_third_party = candidates.iter().any(|c| {
                 c.contains("claude")
+                    || c.contains("fable")
                     || c.contains("opus")
                     || c.contains("sonnet")
                     || c.contains("haiku")
@@ -271,16 +272,100 @@ pub fn format_window_duration_mins(mins: i64) -> String {
 }
 
 /// Claude `rateLimitType` / `unifiedWindows` 键名 → 简洁短标签。
+///
+/// Claude Max 的 Fable 模型独立 7 天桶在底层统一限流协议里叫 `seven_day_overage_included`
+///（部分接口或未来版本也可能是 `seven_day_fable`），统一映射为 `"7d Fable"`。
 pub fn claude_window_short_label(key: &str) -> String {
     match key {
         "five_hour" => "5h".to_string(),
         "seven_day" => "7d".to_string(),
         "seven_day_sonnet" => "7d Sonnet".to_string(),
         "seven_day_opus" => "7d Opus".to_string(),
+        "seven_day_fable" | "seven_day_overage_included" => "7d Fable".to_string(),
         "seven_day_cowork" => "7d Cowork".to_string(),
         "seven_day_oauth_apps" => "7d OAuth".to_string(),
-        other => other.replace('_', " "),
+        other => {
+            if let Some(rest) = other.strip_prefix("seven_day_") {
+                let suffix = title_case_snake_words(rest);
+                if suffix.is_empty() {
+                    "7d".to_string()
+                } else {
+                    format!("7d {suffix}")
+                }
+            } else if let Some(rest) = other.strip_prefix("five_hour_") {
+                let suffix = title_case_snake_words(rest);
+                if suffix.is_empty() {
+                    "5h".to_string()
+                } else {
+                    format!("5h {suffix}")
+                }
+            } else {
+                other.replace('_', " ")
+            }
+        }
     }
+}
+
+/// Claude 窗口短标签：固定窗口键始终沿用紧凑短名；其余窗口（如 `seven_day_overage_included`
+/// 或 `get_usage` 的 `model_scoped` 行）若服务端带回模型 `display_name` 则优先用它拼出简洁标签
+///（例如 `"Fable"` / `"Weekly Fable limit"` → `"7d Fable"`），缺省再回退 [`claude_window_short_label`]。
+pub fn claude_window_label_with_display_name(key: &str, display_name: Option<&str>) -> String {
+    if matches!(
+        key,
+        "five_hour"
+            | "seven_day"
+            | "seven_day_sonnet"
+            | "seven_day_opus"
+            | "seven_day_cowork"
+            | "seven_day_oauth_apps"
+    ) {
+        return claude_window_short_label(key);
+    }
+    if let Some(raw) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let cleaned = clean_claude_display_name(raw);
+        if !cleaned.is_empty() {
+            let lower = cleaned.to_ascii_lowercase();
+            if key.starts_with("seven_day") && !lower.starts_with("7d") {
+                return format!("7d {cleaned}");
+            }
+            if key.starts_with("five_hour") && !lower.starts_with("5h") {
+                return format!("5h {cleaned}");
+            }
+            return cleaned.to_string();
+        }
+    }
+    claude_window_short_label(key)
+}
+
+fn title_case_snake_words(raw: &str) -> String {
+    raw.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_claude_display_name(s: &str) -> &str {
+    let mut cur = s.trim();
+    if let Some((head, last)) = cur.rsplit_once(char::is_whitespace)
+        && last.eq_ignore_ascii_case("limit")
+        && !head.trim_end().is_empty()
+    {
+        cur = head.trim_end();
+    }
+    if let Some((first, tail)) = cur.split_once(char::is_whitespace)
+        && first.eq_ignore_ascii_case("weekly")
+        && !tail.trim_start().is_empty()
+    {
+        cur = tail.trim_start();
+    }
+    cur
 }
 
 /// Claude 窗口键名 → 用于排序的参考分钟数。
@@ -290,8 +375,11 @@ pub fn claude_window_duration_mins(key: &str) -> Option<i64> {
         "seven_day" => Some(7 * 24 * 60),
         "seven_day_sonnet" => Some(7 * 24 * 60 + 1),
         "seven_day_opus" => Some(7 * 24 * 60 + 2),
-        "seven_day_cowork" => Some(7 * 24 * 60 + 3),
-        "seven_day_oauth_apps" => Some(7 * 24 * 60 + 4),
+        "seven_day_fable" | "seven_day_overage_included" => Some(7 * 24 * 60 + 3),
+        "seven_day_cowork" => Some(7 * 24 * 60 + 4),
+        "seven_day_oauth_apps" => Some(7 * 24 * 60 + 5),
+        other if other.starts_with("five_hour_") => Some(5 * 60 + 1),
+        other if other.starts_with("seven_day_") => Some(7 * 24 * 60 + 10),
         _ => None,
     }
 }
@@ -512,5 +600,75 @@ mod tests {
             Some("12-13 11:38".to_string())
         );
         assert_eq!(format_quota_reset_clock(now.timestamp() - 10, now), None);
+    }
+
+    #[test]
+    fn claude_fable_与未知窗口短标签和排序() {
+        assert_eq!(claude_window_short_label("five_hour"), "5h");
+        assert_eq!(claude_window_short_label("seven_day"), "7d");
+        assert_eq!(
+            claude_window_short_label("seven_day_overage_included"),
+            "7d Fable"
+        );
+        assert_eq!(claude_window_short_label("seven_day_fable"), "7d Fable");
+        assert_eq!(claude_window_short_label("seven_day_haiku"), "7d Haiku");
+        assert_eq!(claude_window_short_label("five_hour_fable"), "5h Fable");
+
+        // 固定窗口键不受冗长 display_name 干扰；Fable/扩展窗口优先采用服务端 display_name
+        assert_eq!(
+            claude_window_label_with_display_name("five_hour", Some("Current session")),
+            "5h"
+        );
+        assert_eq!(
+            claude_window_label_with_display_name("seven_day", Some("All models")),
+            "7d"
+        );
+        assert_eq!(
+            claude_window_label_with_display_name("seven_day_overage_included", None),
+            "7d Fable"
+        );
+        assert_eq!(
+            claude_window_label_with_display_name("seven_day_overage_included", Some("Fable")),
+            "7d Fable"
+        );
+        assert_eq!(
+            claude_window_label_with_display_name(
+                "seven_day_overage_included",
+                Some("Weekly Fable limit"),
+            ),
+            "7d Fable"
+        );
+        assert_eq!(
+            claude_window_label_with_display_name(
+                "seven_day_overage_included",
+                Some("Fable 5 limit"),
+            ),
+            "7d Fable 5"
+        );
+        assert_eq!(
+            claude_window_label_with_display_name("seven_day_custom", Some("7d Custom")),
+            "7d Custom"
+        );
+        // 非 ASCII 展示名切片安全
+        assert_eq!(
+            claude_window_label_with_display_name("seven_day_custom", Some("测试额度")),
+            "7d 测试额度"
+        );
+
+        assert!(
+            claude_window_duration_mins("five_hour") < claude_window_duration_mins("seven_day")
+        );
+        assert!(
+            claude_window_duration_mins("seven_day")
+                < claude_window_duration_mins("seven_day_overage_included")
+        );
+        assert!(
+            claude_window_duration_mins("seven_day_opus")
+                < claude_window_duration_mins("seven_day_overage_included")
+        );
+        assert!(
+            claude_window_duration_mins("seven_day_overage_included")
+                < claude_window_duration_mins("seven_day_cowork")
+        );
     }
 }
