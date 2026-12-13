@@ -15,13 +15,47 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 不加载 Rust 动态库的 [MobileRelayClient] 替身：状态流由测试手动推送，记录配对调用。
 class FakeRelayClient implements MobileRelayClient {
   final StreamController<UiState> states = StreamController<UiState>.broadcast();
+  final StreamController<int> terminalTicks = StreamController<int>.broadcast();
   final List<String> pairedLinks = [];
   final List<List<UiSavedDesktop>> bootstraps = [];
   final List<UiMirrorViewMode> viewModeCalls = [];
   final List<(String, UiApprovalAction, String?, String?)> approvalCalls = [];
+  final List<int> terminalScrollCalls = [];
+  final List<int> remoteScrollCalls = [];
+  int scrollToBottomCalls = 0;
   int interruptCalls = 0;
+  UiTerminalViewport? fakeViewport;
+  UiTerminalViewport? Function(int maxRows)? viewportBuilder;
+  String fakeTerminalText = '';
 
   void push(UiState state) => states.add(state);
+  void pushTick(int generation) => terminalTicks.add(generation);
+
+  @override
+  Stream<int> subscribeTerminalTicks() => terminalTicks.stream;
+
+  @override
+  UiTerminalViewport? terminalViewport({required int maxRows}) =>
+      viewportBuilder != null ? viewportBuilder!(maxRows) : fakeViewport;
+
+  @override
+  void terminalScroll({required int lines}) {
+    terminalScrollCalls.add(lines);
+  }
+
+  @override
+  void terminalScrollToBottom() {
+    scrollToBottomCalls++;
+  }
+
+  @override
+  String terminalText({required bool reflow}) => fakeTerminalText;
+
+  @override
+  Future<bool> sendTerminalScroll({required int lines}) async {
+    remoteScrollCalls.add(lines);
+    return true;
+  }
 
   @override
   Future<bool> replyApproval({
@@ -430,6 +464,8 @@ UiMirrorState mirrorState({
   bool hasActiveQuestion = false,
   bool hasActiveApproval = false,
   UiMirrorViewMode viewMode = UiMirrorViewMode.chat,
+  UiTerminalScreen? terminalScreen,
+  bool terminalLoaded = false,
 }) =>
     UiMirrorState(
       paneId: paneId,
@@ -447,7 +483,8 @@ UiMirrorState mirrorState({
       // 每次都是新 Map（模拟 FRB 每次推送重新解码）
       answeredProgress: <int, int>{},
       viewMode: viewMode,
-      terminalLoaded: false,
+      terminalScreen: terminalScreen,
+      terminalLoaded: terminalLoaded,
     );
 
 UiAttachment uploadingAttachment(int sentBytes) => UiAttachment(
@@ -473,6 +510,7 @@ UiState connectedState({
   bool supportsTerminalView = false,
   bool supportsQuestionBatch = true,
   bool supportsAgentSessions = true,
+  bool supportsTerminalStream = false,
   List<UiGuiDriver>? guiDrivers,
   UiMirrorState? mirror,
   Map<String, List<UiAttachment>>? attachments,
@@ -497,6 +535,7 @@ UiState connectedState({
     supportsAttachments: true,
     supportsQuestionBatch: supportsQuestionBatch,
     supportsAgentSessions: supportsAgentSessions,
+    supportsTerminalStream: supportsTerminalStream,
     projects: [
       UiProject(
         projectId: 'p1',

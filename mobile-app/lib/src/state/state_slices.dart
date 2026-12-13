@@ -29,6 +29,7 @@ bool homeSliceChanged(UiState prev, UiState next) {
       prev.supportsAttachments != next.supportsAttachments ||
       prev.supportsQuestionBatch != next.supportsQuestionBatch ||
       prev.supportsAgentSessions != next.supportsAgentSessions ||
+      prev.supportsTerminalStream != next.supportsTerminalStream ||
       prev.starting != next.starting ||
       prev.startError != next.startError ||
       !listEquals(prev.savedDesktops, next.savedDesktops) ||

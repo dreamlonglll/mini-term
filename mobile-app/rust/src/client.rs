@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -23,7 +23,8 @@ use crate::api::types::{
     UiHistoryListState, UiHistoryPreviewState, UiHistorySession, UiMirrorState, UiMirrorViewMode,
     UiPaneAlert, UiPaneAlertKind, UiPhase, UiProjectFile, UiQuestionAnswerItem, UiRejectReason,
     UiSavedDesktop, UiSkillItem, UiSkillsAssistState, UiStartError, UiStartMode,
-    UiStartSessionState, UiState, UiTerminalKey, UiTerminalScreen, UiUploadFileInput,
+    UiStartSessionState, UiState, UiTerminalKey, UiTerminalScreen, UiTerminalViewport,
+    UiUploadFileInput,
 };
 use crate::command_slot::{
     CommandReceiptStatus, CommandReceiptView, CommandSlot, CommandUnknownCause,
@@ -35,6 +36,9 @@ use crate::mirror_merge::{
 use crate::mirror_rows::{build_mirror_rows, has_active_approval, has_active_question};
 use crate::pairing::{desktop_storage_key, pane_open_link, parse_pairing_link, DEFAULT_DESKTOP_ID};
 use crate::pane_alerts::{DetectedAlert, PaneAlertKind, PaneAlertTracker};
+use crate::terminal_stream::{
+    StreamAction, TerminalStreamStore, ACK_TIME_THRESHOLD, TICK_COALESCE_INTERVAL,
+};
 use crate::upload::{read_chunk_base64, UploadEffect, UploadManager, UPLOAD_ACK_TIMEOUT_SECS};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -249,6 +253,10 @@ enum ActorCmd {
         key: UiTerminalKey,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    SendTerminalScroll {
+        lines: i32,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     RenamePane {
         pane_id: String,
         title: String,
@@ -349,6 +357,9 @@ enum ActorCmd {
     UploadTimeout {
         token: u64,
     },
+    TerminalStreamAckDue {
+        pane_id: String,
+    },
     Shutdown,
 }
 
@@ -387,11 +398,13 @@ struct ActorState {
     supports_attachments: bool,
     supports_question_batch: bool,
     supports_agent_sessions: bool,
+    supports_terminal_stream: bool,
     projects: Vec<MobileProject>,
     launchers: Vec<MobileLauncher>,
     gui_drivers: Vec<MobileGuiDriver>,
 
     mirror: Option<InternalMirror>,
+    terminal_stream: Arc<TerminalStreamStore>,
     starting: Option<InternalStart>,
     start_error: Option<UiStartError>,
     pending_pane_id: Option<String>,
@@ -418,7 +431,11 @@ struct ActorState {
 }
 
 impl ActorState {
-    fn new(cmd_tx: mpsc::UnboundedSender<ActorCmd>, idle_timeout: Duration) -> Self {
+    fn new(
+        cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+        idle_timeout: Duration,
+        terminal_stream: Arc<TerminalStreamStore>,
+    ) -> Self {
         Self {
             cmd_tx,
             listener: None,
@@ -442,10 +459,12 @@ impl ActorState {
             supports_attachments: false,
             supports_question_batch: false,
             supports_agent_sessions: false,
+            supports_terminal_stream: false,
             projects: Vec::new(),
             launchers: Vec::new(),
             gui_drivers: Vec::new(),
             mirror: None,
+            terminal_stream,
             starting: None,
             start_error: None,
             pending_pane_id: None,
@@ -574,10 +593,12 @@ impl ActorState {
         self.supports_attachments = false;
         self.supports_question_batch = false;
         self.supports_agent_sessions = false;
+        self.supports_terminal_stream = false;
         self.projects.clear();
         self.launchers.clear();
         self.gui_drivers.clear();
         self.mirror = None;
+        self.terminal_stream.clear();
         self.starting = None;
         self.start_error = None;
         self.history_list = None;
@@ -917,6 +938,7 @@ impl ActorState {
             supports_attachments: self.supports_attachments,
             supports_question_batch: self.supports_question_batch,
             supports_agent_sessions: self.supports_agent_sessions,
+            supports_terminal_stream: self.supports_terminal_stream,
             projects: self.projects.iter().map(Into::into).collect(),
             launchers: self.launchers.iter().map(Into::into).collect(),
             gui_drivers: self.gui_drivers.iter().map(Into::into).collect(),
@@ -1234,6 +1256,7 @@ impl ActorState {
                 supports_attachments,
                 supports_question_batch,
                 supports_agent_sessions,
+                supports_terminal_stream,
             } => {
                 self.projects = projects;
                 self.launchers = launchers;
@@ -1244,6 +1267,10 @@ impl ActorState {
                 self.supports_attachments = supports_attachments;
                 self.supports_question_batch = supports_question_batch;
                 self.supports_agent_sessions = supports_agent_sessions;
+                self.supports_terminal_stream = supports_terminal_stream;
+                if !self.supports_terminal_stream {
+                    self.terminal_stream.clear();
+                }
                 self.observe_pane_alerts(true);
 
                 // 同步当前打开镜像的会话形态；若是 PC GUI 会话或重连到了旧桌面，强制回退到对话视图。
@@ -1261,6 +1288,7 @@ impl ActorState {
                             mirror.view_mode = UiMirrorViewMode::Chat;
                             mirror.terminal_screen = None;
                             mirror.terminal_loaded = false;
+                            self.terminal_stream.clear();
                         }
                     }
                 }
@@ -1275,9 +1303,18 @@ impl ActorState {
                             && self.supports_terminal_view
                             && mirror.session_kind.as_deref() != Some("agent")
                         {
-                            self.send_ws(MobileToRelay::SubscribeTerminal {
-                                pane_id: mirror.pane_id.clone(),
-                            });
+                            if self.supports_terminal_stream {
+                                let resume =
+                                    self.terminal_stream.resume_cursor_for(&mirror.pane_id);
+                                self.send_ws(MobileToRelay::SubscribeTerminalStream {
+                                    pane_id: mirror.pane_id.clone(),
+                                    resume,
+                                });
+                            } else {
+                                self.send_ws(MobileToRelay::SubscribeTerminal {
+                                    pane_id: mirror.pane_id.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -1506,6 +1543,80 @@ impl ActorState {
                 }
             }
 
+            RelayToMobile::TerminalStreamReset {
+                pane_id,
+                epoch,
+                seq,
+                cols,
+                rows,
+                data,
+            } => {
+                let matches = self
+                    .mirror
+                    .as_ref()
+                    .is_some_and(|m| m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal);
+                if matches {
+                    let action = self
+                        .terminal_stream
+                        .apply_reset(pane_id, epoch, seq, cols, rows, &data);
+                    let newly_loaded = self.mirror.as_mut().is_some_and(|m| {
+                        if !m.terminal_loaded {
+                            m.terminal_loaded = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if newly_loaded {
+                        self.emit();
+                    }
+                    self.apply_stream_action(action);
+                }
+            }
+
+            RelayToMobile::TerminalStreamData {
+                pane_id,
+                epoch,
+                seq,
+                end_seq,
+                data,
+                sync_release,
+            } => {
+                let matches = self
+                    .mirror
+                    .as_ref()
+                    .is_some_and(|m| m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal);
+                if matches {
+                    let action = self.terminal_stream.apply_data(
+                        &pane_id,
+                        epoch,
+                        seq,
+                        end_seq,
+                        &data,
+                        sync_release,
+                    );
+                    self.apply_stream_action(action);
+                }
+            }
+
+            RelayToMobile::TerminalStreamDigest {
+                pane_id,
+                epoch,
+                seq,
+                digest,
+            } => {
+                let matches = self
+                    .mirror
+                    .as_ref()
+                    .is_some_and(|m| m.pane_id == pane_id && m.view_mode == UiMirrorViewMode::Terminal);
+                if matches {
+                    let action = self
+                        .terminal_stream
+                        .apply_digest(&pane_id, epoch, seq, &digest);
+                    self.apply_stream_action(action);
+                }
+            }
+
             RelayToMobile::SessionHistory {
                 request_id,
                 project_id: _,
@@ -1671,6 +1782,7 @@ impl ActorState {
                         mirror.view_mode = UiMirrorViewMode::Chat;
                         mirror.terminal_screen = None;
                         mirror.terminal_loaded = false;
+                        self.terminal_stream.clear();
                     }
                 }
             }
@@ -1712,6 +1824,7 @@ impl ActorState {
                 pane_id: prev.pane_id.clone(),
             });
         }
+        self.terminal_stream.clear();
         self.reset_assist_state();
         let pane_meta = self.find_pane(&pane_id).cloned();
         self.mirror = Some(InternalMirror {
@@ -1749,6 +1862,35 @@ impl ActorState {
             tokio::time::sleep(COMMAND_RECEIPT_TIMEOUT).await;
             let _ = cmd_tx.send(ActorCmd::CommandTimeout { command_id });
         });
+    }
+
+    fn apply_stream_action(&self, action: StreamAction) {
+        match action {
+            StreamAction::None => {}
+            StreamAction::SendAck {
+                pane_id,
+                epoch,
+                seq,
+            } => {
+                self.send_ws(MobileToRelay::TerminalStreamAck {
+                    pane_id,
+                    epoch,
+                    seq,
+                });
+            }
+            StreamAction::ScheduleAck { pane_id } => {
+                let cmd_tx = self.cmd_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ACK_TIME_THRESHOLD).await;
+                    let _ = cmd_tx.send(ActorCmd::TerminalStreamAckDue { pane_id });
+                });
+            }
+            StreamAction::Resubscribe { pane_id, resume } => {
+                if self.phase == UiPhase::Connected {
+                    self.send_ws(MobileToRelay::SubscribeTerminalStream { pane_id, resume });
+                }
+            }
+        }
     }
 
     fn arm_start_timeout(&self, request_id: String) {
@@ -2005,6 +2147,7 @@ impl ActorState {
 
             ActorCmd::CloseMirror => {
                 if let Some(prev) = self.mirror.take() {
+                    self.terminal_stream.clear();
                     if self.phase == UiPhase::Connected {
                         if prev.view_mode == UiMirrorViewMode::Terminal
                             && self.supports_terminal_view
@@ -2311,12 +2454,29 @@ impl ActorState {
                 let closed = mirror.closed;
                 mirror.view_mode = mode;
                 if mode == UiMirrorViewMode::Terminal {
-                    mirror.terminal_loaded = mirror.terminal_screen.is_some();
-                    if !closed && self.phase == UiPhase::Connected {
-                        self.send_ws(MobileToRelay::SubscribeTerminal { pane_id });
+                    if self.supports_terminal_stream {
+                        mirror.terminal_loaded = self.terminal_stream.is_loaded_for(&pane_id);
+                        if !closed && self.phase == UiPhase::Connected {
+                            let resume = self.terminal_stream.resume_cursor_for(&pane_id);
+                            self.send_ws(MobileToRelay::SubscribeTerminalStream {
+                                pane_id,
+                                resume,
+                            });
+                        }
+                    } else {
+                        mirror.terminal_loaded = mirror.terminal_screen.is_some();
+                        if !closed && self.phase == UiPhase::Connected {
+                            self.send_ws(MobileToRelay::SubscribeTerminal { pane_id });
+                        }
                     }
-                } else if self.phase == UiPhase::Connected {
-                    self.send_ws(MobileToRelay::UnsubscribeTerminal { pane_id });
+                } else {
+                    self.terminal_stream.clear();
+                    if self.supports_terminal_stream {
+                        mirror.terminal_loaded = false;
+                    }
+                    if self.phase == UiPhase::Connected {
+                        self.send_ws(MobileToRelay::UnsubscribeTerminal { pane_id });
+                    }
                 }
                 self.emit();
             }
@@ -2344,6 +2504,34 @@ impl ActorState {
                     pane_id,
                     command_id,
                     key: key.into(),
+                });
+                let _ = reply.send(ok);
+            }
+
+            ActorCmd::SendTerminalScroll { lines, reply } => {
+                if lines == 0
+                    || !self.mirror_ready()
+                    || self
+                        .mirror
+                        .as_ref()
+                        .is_some_and(|m| m.session_kind.as_deref() == Some("agent"))
+                {
+                    let _ = reply.send(false);
+                    return true;
+                }
+                let command_id = Uuid::new_v4().to_string();
+                let pane_id = {
+                    let mirror = self.mirror.as_mut().unwrap();
+                    if mirror.pending_terminal_key_ids.len() > 64 {
+                        mirror.pending_terminal_key_ids.clear();
+                    }
+                    mirror.pending_terminal_key_ids.insert(command_id.clone());
+                    mirror.pane_id.clone()
+                };
+                let ok = self.send_ws(MobileToRelay::TerminalScroll {
+                    pane_id,
+                    command_id,
+                    lines,
                 });
                 let _ = reply.send(ok);
             }
@@ -2911,8 +3099,21 @@ impl ActorState {
                 }
             }
 
+            ActorCmd::TerminalStreamAckDue { pane_id } => {
+                if self.phase == UiPhase::Connected {
+                    if let Some((epoch, seq)) = self.terminal_stream.flush_scheduled_ack(&pane_id) {
+                        self.send_ws(MobileToRelay::TerminalStreamAck {
+                            pane_id,
+                            epoch,
+                            seq,
+                        });
+                    }
+                }
+            }
+
             ActorCmd::Shutdown => {
                 self.stopped = true;
+                self.terminal_stream.clear();
                 self.teardown_connection(false);
                 return false;
             }
@@ -3069,9 +3270,14 @@ async fn run_ws_connection(
     });
 }
 
+/// 轻量终端刷新回调：返回 `false` 表示下游已关闭，推送协程自动退出。
+pub type TerminalTickListener = Box<dyn Fn(i64) -> bool + Send + Sync + 'static>;
+
 /// 进程内客户端句柄（供 FRB 与集成测试共同使用）。
 pub struct MobileClientCore {
     cmd_tx: mpsc::UnboundedSender<ActorCmd>,
+    terminal_stream: Arc<TerminalStreamStore>,
+    tick_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl MobileClientCore {
@@ -3085,15 +3291,90 @@ impl MobileClientCore {
         let rt = shared_runtime();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let actor_tx = cmd_tx.clone();
+        let terminal_stream = Arc::new(TerminalStreamStore::new());
+        let actor_stream = Arc::clone(&terminal_stream);
         rt.spawn(async move {
-            let mut state = ActorState::new(actor_tx, idle_timeout);
+            let mut state = ActorState::new(actor_tx, idle_timeout, actor_stream);
             while let Some(cmd) = cmd_rx.recv().await {
                 if !state.handle_cmd(cmd) {
                     break;
                 }
             }
         });
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            terminal_stream,
+            tick_cancel: Mutex::new(None),
+        }
+    }
+
+    /// 订阅流式终端本地模拟器的轻量刷新信号（≤ 30Hz 合并推送，新订阅自动停掉旧订阅）。
+    pub fn subscribe_terminal_ticks(&self, listener: TerminalTickListener) {
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut guard = self.tick_cancel.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.replace(cancel_tx) {
+                let _ = prev.send(true);
+            }
+        }
+        let store = Arc::clone(&self.terminal_stream);
+        shared_runtime().spawn(async move {
+            let mut last_sent = store.current_tick();
+            let mut last_emit = tokio::time::Instant::now() - TICK_COALESCE_INTERVAL;
+            if !listener(last_sent as i64) {
+                return;
+            }
+            loop {
+                let next = tokio::select! {
+                    n = store.wait_tick_change(last_sent) => n,
+                    _ = cancel_rx.changed() => return,
+                };
+                // 前沿立推 + 30Hz 节流：距上次推送不足 33ms 时补齐剩余间隔再合并推最新代数
+                let elapsed = last_emit.elapsed();
+                if elapsed < TICK_COALESCE_INTERVAL {
+                    tokio::select! {
+                        _ = tokio::time::sleep(TICK_COALESCE_INTERVAL - elapsed) => {}
+                        _ = cancel_rx.changed() => return,
+                    }
+                }
+                let latest = store.current_tick().max(next);
+                if latest != last_sent {
+                    last_sent = latest;
+                    last_emit = tokio::time::Instant::now();
+                    if !listener(latest as i64) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn terminal_viewport(&self, max_rows: u32) -> Option<UiTerminalViewport> {
+        self.terminal_stream.viewport(max_rows)
+    }
+
+    pub fn terminal_scroll(&self, lines: i32) {
+        self.terminal_stream.scroll(lines);
+    }
+
+    pub fn terminal_scroll_to_bottom(&self) {
+        self.terminal_stream.scroll_to_bottom();
+    }
+
+    pub fn terminal_text(&self, reflow: bool) -> String {
+        self.terminal_stream.text(reflow)
+    }
+
+    pub async fn send_terminal_scroll(&self, lines: i32) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCmd::SendTerminalScroll { lines, reply: tx })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     pub fn set_listener(&self, listener: StateListener) {
@@ -3435,6 +3716,14 @@ impl Default for MobileClientCore {
 
 impl Drop for MobileClientCore {
     fn drop(&mut self) {
+        if let Some(cancel) = self
+            .tick_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = cancel.send(true);
+        }
         let _ = self.cmd_tx.send(ActorCmd::Shutdown);
     }
 }
@@ -3474,7 +3763,11 @@ mod tests {
         others: &[&str],
     ) -> (ActorState, mpsc::UnboundedReceiver<MobileToRelay>) {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let mut state = ActorState::new(cmd_tx, DEFAULT_IDLE_TIMEOUT);
+        let mut state = ActorState::new(
+            cmd_tx,
+            DEFAULT_IDLE_TIMEOUT,
+            Arc::new(TerminalStreamStore::new()),
+        );
         let desktop = saved(desktop_id);
         state.saved_desktops = std::iter::once(desktop.clone())
             .chain(others.iter().map(|id| saved(id)))
@@ -3551,6 +3844,7 @@ mod tests {
             supports_attachments: true,
             supports_question_batch: true,
             supports_agent_sessions: true,
+            supports_terminal_stream: true,
         }
     }
 
@@ -3643,6 +3937,7 @@ mod tests {
                 supports_attachments: true,
                 supports_question_batch: true,
                 supports_agent_sessions: true,
+                supports_terminal_stream: true,
             },
         );
         assert_eq!(state.snapshot().alerts.last().map(|a| a.seq), Some(2));
@@ -4214,6 +4509,7 @@ mod tests {
                 supports_attachments: true,
                 supports_question_batch: true,
                 supports_agent_sessions: true,
+                supports_terminal_stream: true,
             },
         );
         assert_eq!(state.snapshot().gui_drivers.len(), 1);

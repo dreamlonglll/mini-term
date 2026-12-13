@@ -166,6 +166,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     supportsAttachments: false,
     supportsQuestionBatch: false,
     supportsAgentSessions: false,
+    supportsTerminalStream: false,
     projects: [],
     launchers: [],
     guiDrivers: [],
@@ -1232,6 +1233,21 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<bool> sendTerminalKey(UiTerminalKey key) =>
       _client.sendTerminalKey(key: key);
+
+  Stream<int> subscribeTerminalTicks() => _client.subscribeTerminalTicks();
+
+  UiTerminalViewport? terminalViewport(int maxRows) =>
+      _client.terminalViewport(maxRows: maxRows);
+
+  void terminalScroll(int lines) => _client.terminalScroll(lines: lines);
+
+  void terminalScrollToBottom() => _client.terminalScrollToBottom();
+
+  String terminalText({required bool reflow}) =>
+      _client.terminalText(reflow: reflow);
+
+  Future<bool> sendTerminalScroll(int lines) =>
+      _client.sendTerminalScroll(lines: lines);
 
   Future<bool> renamePane(String paneId, String title) =>
       _client.renamePane(paneId: paneId, title: title);

@@ -173,6 +173,7 @@ async fn full_pairing_mirror_command_question_and_revoke_flow() {
             supports_attachments: true,
             supports_question_batch: true,
             supports_agent_sessions: true,
+            supports_terminal_stream: false,
         },
     )
     .await;
@@ -420,6 +421,7 @@ async fn stage2_terminal_history_assist_and_chunked_upload_flow() {
             supports_attachments: true,
             supports_question_batch: true,
             supports_agent_sessions: true,
+            supports_terminal_stream: false,
         },
     )
     .await;
@@ -1032,6 +1034,7 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
             supports_attachments: true,
             supports_question_batch: true,
             supports_agent_sessions: true,
+            supports_terminal_stream: false,
         },
     )
     .await;
@@ -1099,6 +1102,7 @@ async fn assist_converges_on_link_loss_and_terminal_mode_falls_back_on_legacy_sn
             supports_attachments: false,
             supports_question_batch: false,
             supports_agent_sessions: false,
+            supports_terminal_stream: false,
         },
     )
     .await;
@@ -1231,6 +1235,7 @@ async fn miniterm_deeplink_opens_pane_in_place_and_resume_preserves_inflight_upl
             supports_attachments: true,
             supports_question_batch: true,
             supports_agent_sessions: true,
+            supports_terminal_stream: false,
         },
     )
     .await;
@@ -1424,4 +1429,271 @@ async fn idle_watchdog_drops_silent_link_and_reconnects() {
             other => panic!("unexpected desktop message after reconnect: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn terminal_stream_subscribe_reset_data_ack_scroll_and_unsubscribe() {
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
+
+    let addr = spawn_relay().await;
+    let (mut desktop_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
+        .await
+        .expect("desktop connect failed");
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            desktop_key: DESKTOP_KEY.into(),
+            desktop_id: Some("desk-stream".into()),
+            desktop_name: Some("StreamPC".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::HelloAck { .. }
+    ));
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::PairingUpdate { paired: false }
+    ));
+    send_desktop(&mut desktop_ws, &DesktopToRelay::RequestPairingCode).await;
+    let code = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::PairingCode { code } => code,
+        other => panic!("expected PairingCode, got {other:?}"),
+    };
+
+    let client = MobileClientCore::new();
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<UiState>();
+    client.set_listener(Box::new(move |s| {
+        let _ = state_tx.send(s);
+    }));
+    let (tick_tx, mut tick_rx) = mpsc::unbounded_channel::<i64>();
+    client.subscribe_terminal_ticks(Box::new(move |tick| tick_tx.send(tick).is_ok()));
+    let _ = wait_state(&mut state_rx, |s| s.phase == UiPhase::Idle).await;
+
+    client
+        .pair_with_link(format!("http://{addr}/?desktop=desk-stream#pair={code}"))
+        .await
+        .expect("pair link");
+    for _ in 0..2 {
+        let _ = recv_desktop(&mut desktop_ws).await;
+    }
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionsSnapshot {
+            projects: vec![MobileProject {
+                project_id: "proj-s".into(),
+                name: "StreamRepo".into(),
+                can_start_session: true,
+                group_path: vec![],
+                panes: vec![MobilePane {
+                    pane_id: "pane-stream".into(),
+                    title: "Claude".into(),
+                    status: "ai-idle".into(),
+                    needs_attention: false,
+                    done_seq: 0,
+                    session_kind: None,
+                    driver: None,
+                }],
+            }],
+            launchers: vec![],
+            gui_drivers: vec![],
+            supports_history: true,
+            supports_terminal_view: true,
+            supports_input_assist: true,
+            supports_attachments: true,
+            supports_question_batch: true,
+            supports_agent_sessions: true,
+            supports_terminal_stream: true,
+        },
+    )
+    .await;
+    let ready = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.supports_terminal_stream
+    })
+    .await;
+    assert!(ready.supports_terminal_stream);
+
+    // 打开镜像并切入终端视图 → 桌面应收到 SubscribeTerminalStream（无 resume）
+    client.open_mirror("pane-stream".into(), "Claude".into());
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribePane { pane_id } if pane_id == "pane-stream"
+    ));
+    client.set_mirror_view_mode(UiMirrorViewMode::Terminal);
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribeTerminalStream { pane_id, resume: None }
+            if pane_id == "pane-stream"
+    ));
+
+    // 桌面下发 Reset（5 行历史 + 屏幕）
+    let snap_bytes = b"L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6";
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::TerminalStreamReset {
+            pane_id: "pane-stream".into(),
+            epoch: 88,
+            seq: 100,
+            cols: 40,
+            rows: 4,
+            data: BASE64_STANDARD.encode(snap_bytes),
+        },
+    )
+    .await;
+    let loaded = wait_state(&mut state_rx, |s| {
+        s.mirror.as_ref().is_some_and(|m| m.terminal_loaded)
+    })
+    .await;
+    assert!(loaded.mirror.unwrap().terminal_loaded);
+
+    let vp = client.terminal_viewport(4).expect("viewport ready");
+    assert_eq!((vp.cols, vp.rows, vp.display_offset), (40, 4, 0));
+    assert!(vp.history_size >= 2);
+
+    // 桌面下发 Data → 不重推 UiState，tick 递增，且 200ms 后自动收到 TerminalStreamAck
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::TerminalStreamData {
+            pane_id: "pane-stream".into(),
+            epoch: 88,
+            seq: 100,
+            end_seq: 108,
+            data: BASE64_STANDARD.encode(b"\r\nL7_new"),
+            sync_release: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::TerminalStreamAck {
+            pane_id: "pane-stream".into(),
+            epoch: 88,
+            seq: 108,
+        }
+    );
+    // 消费 tick 确认收到通知，视口已含新行，全文包含最早历史 L1
+    assert!(tokio::time::timeout(Duration::from_secs(1), tick_rx.recv())
+        .await
+        .is_ok());
+    let full = client.terminal_text(true);
+    assert!(full.contains("L1\n") && full.contains("L7_new\n"), "{full}");
+
+    // 本地滚动与回底
+    client.terminal_scroll(2);
+    assert_eq!(client.terminal_viewport(4).unwrap().display_offset, 2);
+    client.terminal_scroll_to_bottom();
+    assert_eq!(client.terminal_viewport(4).unwrap().display_offset, 0);
+
+    // 转发远程滚动 → 桌面收到 TerminalScroll
+    assert!(client.send_terminal_scroll(-3).await);
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::TerminalScroll { pane_id, lines: -3, .. }
+            if pane_id == "pane-stream"
+    ));
+
+    // 切回对话视图 → 桌面收到 UnsubscribeTerminal，本地模拟器释放
+    client.set_mirror_view_mode(UiMirrorViewMode::Chat);
+    assert_eq!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::UnsubscribeTerminal {
+            pane_id: "pane-stream".into(),
+        }
+    );
+    assert!(client.terminal_viewport(4).is_none());
+}
+
+#[tokio::test]
+async fn terminal_stream_falls_back_to_legacy_snapshot_when_unsupported() {
+    let addr = spawn_relay().await;
+    let (mut desktop_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desktop"))
+        .await
+        .expect("desktop connect failed");
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            desktop_key: DESKTOP_KEY.into(),
+            desktop_id: Some("desk-legacy".into()),
+            desktop_name: Some("LegacyPC".into()),
+        },
+    )
+    .await;
+    let _ = recv_desktop(&mut desktop_ws).await;
+    let _ = recv_desktop(&mut desktop_ws).await;
+    send_desktop(&mut desktop_ws, &DesktopToRelay::RequestPairingCode).await;
+    let code = match recv_desktop(&mut desktop_ws).await {
+        RelayToDesktop::PairingCode { code } => code,
+        other => panic!("expected PairingCode, got {other:?}"),
+    };
+
+    let client = MobileClientCore::new();
+    let (state_tx, mut state_rx) = mpsc::unbounded_channel::<UiState>();
+    client.set_listener(Box::new(move |s| {
+        let _ = state_tx.send(s);
+    }));
+    let _ = wait_state(&mut state_rx, |s| s.phase == UiPhase::Idle).await;
+
+    client
+        .pair_with_link(format!("http://{addr}/?desktop=desk-legacy#pair={code}"))
+        .await
+        .expect("pair link");
+    for _ in 0..2 {
+        let _ = recv_desktop(&mut desktop_ws).await;
+    }
+
+    send_desktop(
+        &mut desktop_ws,
+        &DesktopToRelay::SessionsSnapshot {
+            projects: vec![MobileProject {
+                project_id: "proj-l".into(),
+                name: "LegacyRepo".into(),
+                can_start_session: true,
+                group_path: vec![],
+                panes: vec![MobilePane {
+                    pane_id: "pane-legacy".into(),
+                    title: "Claude".into(),
+                    status: "ai-idle".into(),
+                    needs_attention: false,
+                    done_seq: 0,
+                    session_kind: None,
+                    driver: None,
+                }],
+            }],
+            launchers: vec![],
+            gui_drivers: vec![],
+            supports_history: true,
+            supports_terminal_view: true,
+            supports_input_assist: false,
+            supports_attachments: false,
+            supports_question_batch: false,
+            supports_agent_sessions: false,
+            supports_terminal_stream: false,
+        },
+    )
+    .await;
+    let ready = wait_state(&mut state_rx, |s| {
+        s.phase == UiPhase::Connected && s.supports_terminal_view
+    })
+    .await;
+    assert!(!ready.supports_terminal_stream);
+
+    client.open_mirror("pane-legacy".into(), "Claude".into());
+    assert!(matches!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribePane { pane_id } if pane_id == "pane-legacy"
+    ));
+    client.set_mirror_view_mode(UiMirrorViewMode::Terminal);
+    assert_eq!(
+        recv_desktop(&mut desktop_ws).await,
+        RelayToDesktop::SubscribeTerminal {
+            pane_id: "pane-legacy".into(),
+        }
+    );
 }

@@ -102,6 +102,7 @@ UiState _state({
       supportsAttachments: true,
       supportsQuestionBatch: true,
       supportsAgentSessions: true,
+      supportsTerminalStream: true,
       projects: const [],
       launchers: const [],
       guiDrivers: const [],

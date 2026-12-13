@@ -199,6 +199,7 @@ mod tests {
             supports_attachments: true,
             supports_question_batch: true,
             supports_agent_sessions: true,
+            supports_terminal_stream: true,
             projects: Vec::new(),
             launchers: Vec::new(),
             gui_drivers: Vec::new(),

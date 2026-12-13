@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1791575728;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1865247549;
 
 // Section: executor
 
@@ -1760,6 +1760,68 @@ fn wire__crate__api__MobileRelayClient_send_terminal_key_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_send_terminal_scroll_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_send_terminal_scroll",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_lines = <i32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = Ok::<_, ()>(
+                            crate::api::MobileRelayClient::send_terminal_scroll(
+                                &*api_that_guard,
+                                api_lines,
+                            )
+                            .await,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_set_mirror_view_mode_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -1996,6 +2058,64 @@ fn wire__crate__api__MobileRelayClient_subscribe_state_impl(
         },
     )
 }
+fn wire__crate__api__MobileRelayClient_subscribe_terminal_ticks_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_subscribe_terminal_ticks",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_sink =
+                <StreamSink<i64, flutter_rust_bridge::for_generated::SseCodec>>::sse_decode(
+                    &mut deserializer,
+                );
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let mut api_that_guard = None;
+                    let decode_indices_ =
+                        flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                            flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                &api_that, 0, false,
+                            ),
+                        ]);
+                    for i in decode_indices_ {
+                        match i {
+                            0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let api_that_guard = api_that_guard.unwrap();
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::MobileRelayClient::subscribe_terminal_ticks(
+                            &*api_that_guard,
+                            api_sink,
+                        );
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__MobileRelayClient_switch_desktop_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2043,6 +2163,203 @@ fn wire__crate__api__MobileRelayClient_switch_desktop_impl(
                         api_desktop_key,
                     );
                 })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_terminal_scroll_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_terminal_scroll",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_lines = <i32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::terminal_scroll(&*api_that_guard, api_lines);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_terminal_scroll_to_bottom_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_terminal_scroll_to_bottom",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::MobileRelayClient::terminal_scroll_to_bottom(&*api_that_guard);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_terminal_text_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_terminal_text",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_reflow = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>(crate::api::MobileRelayClient::terminal_text(
+                    &*api_that_guard,
+                    api_reflow,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__MobileRelayClient_terminal_viewport_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "MobileRelayClient_terminal_viewport",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MobileRelayClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_max_rows = <u32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>(crate::api::MobileRelayClient::terminal_viewport(
+                    &*api_that_guard,
+                    api_max_rows,
+                ))?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -2161,6 +2478,14 @@ impl SseDecode
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut inner = <usize>::sse_decode(deserializer);
         return decode_rust_opaque_moi(inner);
+    }
+}
+
+impl SseDecode for StreamSink<i64, flutter_rust_bridge::for_generated::SseCodec> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
     }
 }
 
@@ -2558,6 +2883,28 @@ impl SseDecode for Option<i64> {
     }
 }
 
+impl SseDecode for Option<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u16>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::types::UiAssistFailReason> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2767,6 +3114,19 @@ impl SseDecode for Option<crate::api::types::UiTerminalScreen> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::api::types::UiTerminalScreen>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::UiTerminalViewport> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::UiTerminalViewport>::sse_decode(
                 deserializer,
             ));
         } else {
@@ -3599,6 +3959,7 @@ impl SseDecode for crate::api::types::UiState {
         let mut var_supportsAttachments = <bool>::sse_decode(deserializer);
         let mut var_supportsQuestionBatch = <bool>::sse_decode(deserializer);
         let mut var_supportsAgentSessions = <bool>::sse_decode(deserializer);
+        let mut var_supportsTerminalStream = <bool>::sse_decode(deserializer);
         let mut var_projects = <Vec<crate::api::types::UiProject>>::sse_decode(deserializer);
         let mut var_launchers = <Vec<crate::api::types::UiLauncher>>::sse_decode(deserializer);
         let mut var_guiDrivers = <Vec<crate::api::types::UiGuiDriver>>::sse_decode(deserializer);
@@ -3635,6 +3996,7 @@ impl SseDecode for crate::api::types::UiState {
             supports_attachments: var_supportsAttachments,
             supports_question_batch: var_supportsQuestionBatch,
             supports_agent_sessions: var_supportsAgentSessions,
+            supports_terminal_stream: var_supportsTerminalStream,
             projects: var_projects,
             launchers: var_launchers,
             gui_drivers: var_guiDrivers,
@@ -3738,6 +4100,34 @@ impl SseDecode for crate::api::types::UiTerminalSpan {
     }
 }
 
+impl SseDecode for crate::api::types::UiTerminalViewport {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_cols = <u16>::sse_decode(deserializer);
+        let mut var_rows = <u16>::sse_decode(deserializer);
+        let mut var_historySize = <u32>::sse_decode(deserializer);
+        let mut var_displayOffset = <u32>::sse_decode(deserializer);
+        let mut var_altScreen = <bool>::sse_decode(deserializer);
+        let mut var_cursorRow = <Option<u32>>::sse_decode(deserializer);
+        let mut var_cursorCol = <Option<u16>>::sse_decode(deserializer);
+        let mut var_cursorVisible = <bool>::sse_decode(deserializer);
+        let mut var_generation = <i64>::sse_decode(deserializer);
+        let mut var_lines = <Vec<crate::api::types::UiTerminalLine>>::sse_decode(deserializer);
+        return crate::api::types::UiTerminalViewport {
+            cols: var_cols,
+            rows: var_rows,
+            history_size: var_historySize,
+            display_offset: var_displayOffset,
+            alt_screen: var_altScreen,
+            cursor_row: var_cursorRow,
+            cursor_col: var_cursorCol,
+            cursor_visible: var_cursorVisible,
+            generation: var_generation,
+            lines: var_lines,
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::UiUploadFileInput {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3822,25 +4212,37 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        34 => wire__crate__api__MobileRelayClient_start_ai_session_impl(
+        33 => wire__crate__api__MobileRelayClient_send_terminal_scroll_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        35 => wire__crate__api__MobileRelayClient_start_gui_session_impl(
+        35 => wire__crate__api__MobileRelayClient_start_ai_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        36 => wire__crate__api__MobileRelayClient_subscribe_state_impl(
+        36 => wire__crate__api__MobileRelayClient_start_gui_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        39 => {
+        37 => wire__crate__api__MobileRelayClient_subscribe_state_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        38 => wire__crate__api__MobileRelayClient_subscribe_terminal_ticks_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        45 => {
             wire__crate__api__types__ui_assist_state_default_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -3923,13 +4325,23 @@ fn pde_ffi_dispatcher_sync_impl(
             wire__crate__api__MobileRelayClient_retry_attachment_impl(ptr, rust_vec_len, data_len)
         }
         30 => wire__crate__api__MobileRelayClient_retry_now_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__MobileRelayClient_set_mirror_view_mode_impl(
+        34 => wire__crate__api__MobileRelayClient_set_mirror_view_mode_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        37 => wire__crate__api__MobileRelayClient_switch_desktop_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__parse_pairing_url_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__MobileRelayClient_switch_desktop_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__MobileRelayClient_terminal_scroll_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__MobileRelayClient_terminal_scroll_to_bottom_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        42 => wire__crate__api__MobileRelayClient_terminal_text_impl(ptr, rust_vec_len, data_len),
+        43 => {
+            wire__crate__api__MobileRelayClient_terminal_viewport_impl(ptr, rust_vec_len, data_len)
+        }
+        44 => wire__crate__api__parse_pairing_url_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4967,6 +5379,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::UiState {
             self.supports_attachments.into_into_dart().into_dart(),
             self.supports_question_batch.into_into_dart().into_dart(),
             self.supports_agent_sessions.into_into_dart().into_dart(),
+            self.supports_terminal_stream.into_into_dart().into_dart(),
             self.projects.into_into_dart().into_dart(),
             self.launchers.into_into_dart().into_dart(),
             self.gui_drivers.into_into_dart().into_dart(),
@@ -5104,6 +5517,35 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiTerminalSpan>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::UiTerminalViewport {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.cols.into_into_dart().into_dart(),
+            self.rows.into_into_dart().into_dart(),
+            self.history_size.into_into_dart().into_dart(),
+            self.display_offset.into_into_dart().into_dart(),
+            self.alt_screen.into_into_dart().into_dart(),
+            self.cursor_row.into_into_dart().into_dart(),
+            self.cursor_col.into_into_dart().into_dart(),
+            self.cursor_visible.into_into_dart().into_dart(),
+            self.generation.into_into_dart().into_dart(),
+            self.lines.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::UiTerminalViewport
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::UiTerminalViewport>
+    for crate::api::types::UiTerminalViewport
+{
+    fn into_into_dart(self) -> crate::api::types::UiTerminalViewport {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::UiUploadFileInput {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -5165,6 +5607,13 @@ impl SseEncode
         let (ptr, size) = self.sse_encode_raw();
         <usize>::sse_encode(ptr, serializer);
         <i32>::sse_encode(size, serializer);
+    }
+}
+
+impl SseEncode for StreamSink<i64, flutter_rust_bridge::for_generated::SseCodec> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
     }
 }
 
@@ -5485,6 +5934,26 @@ impl SseEncode for Option<i64> {
     }
 }
 
+impl SseEncode for Option<u16> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u16>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::types::UiAssistFailReason> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5651,6 +6120,16 @@ impl SseEncode for Option<crate::api::types::UiTerminalScreen> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::types::UiTerminalScreen>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::UiTerminalViewport> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::UiTerminalViewport>::sse_encode(value, serializer);
         }
     }
 }
@@ -6322,6 +6801,7 @@ impl SseEncode for crate::api::types::UiState {
         <bool>::sse_encode(self.supports_attachments, serializer);
         <bool>::sse_encode(self.supports_question_batch, serializer);
         <bool>::sse_encode(self.supports_agent_sessions, serializer);
+        <bool>::sse_encode(self.supports_terminal_stream, serializer);
         <Vec<crate::api::types::UiProject>>::sse_encode(self.projects, serializer);
         <Vec<crate::api::types::UiLauncher>>::sse_encode(self.launchers, serializer);
         <Vec<crate::api::types::UiGuiDriver>>::sse_encode(self.gui_drivers, serializer);
@@ -6410,6 +6890,22 @@ impl SseEncode for crate::api::types::UiTerminalSpan {
         <bool>::sse_encode(self.bold, serializer);
         <bool>::sse_encode(self.dim, serializer);
         <bool>::sse_encode(self.inverse, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::UiTerminalViewport {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u16>::sse_encode(self.cols, serializer);
+        <u16>::sse_encode(self.rows, serializer);
+        <u32>::sse_encode(self.history_size, serializer);
+        <u32>::sse_encode(self.display_offset, serializer);
+        <bool>::sse_encode(self.alt_screen, serializer);
+        <Option<u32>>::sse_encode(self.cursor_row, serializer);
+        <Option<u16>>::sse_encode(self.cursor_col, serializer);
+        <bool>::sse_encode(self.cursor_visible, serializer);
+        <i64>::sse_encode(self.generation, serializer);
+        <Vec<crate::api::types::UiTerminalLine>>::sse_encode(self.lines, serializer);
     }
 }
 

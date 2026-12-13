@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum UiApprovalAction {
   allowOnce,
@@ -1156,6 +1156,7 @@ class UiState {
   final bool supportsAttachments;
   final bool supportsQuestionBatch;
   final bool supportsAgentSessions;
+  final bool supportsTerminalStream;
   final List<UiProject> projects;
   final List<UiLauncher> launchers;
   final List<UiGuiDriver> guiDrivers;
@@ -1189,6 +1190,7 @@ class UiState {
     required this.supportsAttachments,
     required this.supportsQuestionBatch,
     required this.supportsAgentSessions,
+    required this.supportsTerminalStream,
     required this.projects,
     required this.launchers,
     required this.guiDrivers,
@@ -1221,6 +1223,7 @@ class UiState {
       supportsAttachments.hashCode ^
       supportsQuestionBatch.hashCode ^
       supportsAgentSessions.hashCode ^
+      supportsTerminalStream.hashCode ^
       projects.hashCode ^
       launchers.hashCode ^
       guiDrivers.hashCode ^
@@ -1255,6 +1258,7 @@ class UiState {
           supportsAttachments == other.supportsAttachments &&
           supportsQuestionBatch == other.supportsQuestionBatch &&
           supportsAgentSessions == other.supportsAgentSessions &&
+          supportsTerminalStream == other.supportsTerminalStream &&
           projects == other.projects &&
           launchers == other.launchers &&
           guiDrivers == other.guiDrivers &&
@@ -1393,6 +1397,72 @@ class UiTerminalSpan {
           bold == other.bold &&
           dim == other.dim &&
           inverse == other.inverse;
+}
+
+/// 手机端流式终端本地模拟器的视口切片（同步按需读取，不含全量历史）。
+class UiTerminalViewport {
+  final int cols;
+  final int rows;
+
+  /// 当前可用的回滚历史行数（最高 5000）。
+  final int historySize;
+
+  /// 当前向上回看的偏移行数（0 = 在底部跟随最新输出）。
+  final int displayOffset;
+  final bool altScreen;
+
+  /// 光标在 `lines` 里的行下标；光标不可见或已滚出 `lines` 时为 None。
+  final int? cursorRow;
+
+  /// 光标列号（0 基）；与 `cursor_row` 同为 Some / None。
+  final int? cursorCol;
+  final bool cursorVisible;
+
+  /// 本地视口单调代数（i64 避免 Dart 侧 BigInt）。
+  final PlatformInt64 generation;
+  final List<UiTerminalLine> lines;
+
+  const UiTerminalViewport({
+    required this.cols,
+    required this.rows,
+    required this.historySize,
+    required this.displayOffset,
+    required this.altScreen,
+    this.cursorRow,
+    this.cursorCol,
+    required this.cursorVisible,
+    required this.generation,
+    required this.lines,
+  });
+
+  @override
+  int get hashCode =>
+      cols.hashCode ^
+      rows.hashCode ^
+      historySize.hashCode ^
+      displayOffset.hashCode ^
+      altScreen.hashCode ^
+      cursorRow.hashCode ^
+      cursorCol.hashCode ^
+      cursorVisible.hashCode ^
+      generation.hashCode ^
+      lines.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UiTerminalViewport &&
+          runtimeType == other.runtimeType &&
+          cols == other.cols &&
+          rows == other.rows &&
+          historySize == other.historySize &&
+          displayOffset == other.displayOffset &&
+          altScreen == other.altScreen &&
+          cursorRow == other.cursorRow &&
+          cursorCol == other.cursorCol &&
+          cursorVisible == other.cursorVisible &&
+          generation == other.generation &&
+          lines == other.lines;
 }
 
 class UiUploadFileInput {
