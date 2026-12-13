@@ -116,14 +116,10 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 # 其中内嵌的 STIX Two Math 字体 819 KB（OFL）进二进制。钉在 2.1.x：3.x 要 rustc 1.99，
 # 工具链是 1.98。不开 png（tiny-skia）/ egui 特性。
 latex-rust = { version = "~2.1.1", default-features = false, features = ["std"] }
-# `image::Frame` / `RgbaImage` 只当 `gpui::RenderImage` 的字节容器
-# (弹窗毛玻璃快照 frost.rs);版本跟随 gpui
-# 已锁定的那份(0.25.x),不引第二份 image。
-#
-# `png` 是唯一开的编解码后端 —— 剪贴板图片(clipboard::win)要把 CF_DIB 的
-# 裸像素编成 PNG 落盘。**只要编码器**,解码谁也不用(gpui 那条路拿到的本来
-# 就是编好的字节,原样写盘)。
-image = { version = "0.25", default-features = false, features = ["png"] }
+# `image::Frame` / `RgbaImage` 与 GUI 会话粘贴图片缩放 / 压缩 / 格式归一化共用
+# gpui 已锁定的 `image 0.25.x`；这里列出的编解码 feature 均已被 `gpui-fast` 开启，
+# 净新增 crate = 0。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 mt-ui.workspace = true
 mt-service.workspace = true
 mt-app-core.workspace = true

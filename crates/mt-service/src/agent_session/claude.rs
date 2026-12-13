@@ -2170,7 +2170,8 @@ fn build_claude_user_content(sub: &ComposerSubmission, skills: &[SkillOption]) -
         if let MessageAttachment::LocalImage { path, .. } = att {
             match std::fs::read(path) {
                 Ok(bytes) => {
-                    let media_type = guess_image_mime(path);
+                    let media_type =
+                        mt_app_core::agent_session::detect_image_mime(&bytes, Path::new(path));
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     blocks.push(json!({
                         "type": "image",
@@ -2206,20 +2207,6 @@ fn build_claude_user_content(sub: &ComposerSubmission, skills: &[SkillOption]) -
         }
     }
     Value::Array(blocks)
-}
-
-fn guess_image_mime(path: &str) -> &'static str {
-    match Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => "image/png",
-    }
 }
 
 fn parse_claude_models(init: &Value) -> Vec<ModelOption> {
@@ -4794,5 +4781,35 @@ mod tests {
             Some(DriverEvent::StructuredNotice { ref text, kind: NoticeKind::QuotaExceeded, .. })
                 if text == "Weekly Fable limit reached"
         ));
+    }
+
+    #[test]
+    fn claude_image_block_uses_magic_bytes_mime_over_mismatched_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-claude-magic-mime-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake_png = dir.join("actually-jpeg.png");
+        // JPEG 魔数 FF D8 FF，后缀却误写成 .png
+        std::fs::write(&fake_png, b"\xff\xd8\xff\xe0\x00\x10JFIF").unwrap();
+
+        let sub = ComposerSubmission {
+            text: "look".into(),
+            attachments: vec![MessageAttachment::LocalImage {
+                path: fake_png.to_string_lossy().into_owned(),
+                name: "actually-jpeg.png".into(),
+            }],
+            steer: false,
+            reply_to: None,
+        };
+        let payload = build_claude_user_content(&sub, &[]);
+        let arr = payload.as_array().expect("带图片时应输出 content block 数组");
+        assert_eq!(
+            arr[0]["source"]["media_type"].as_str(),
+            Some("image/jpeg"),
+            "驱动必须以真实字节魔数为准，避免与扩展名矛盾被 Claude API 400 拒收"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

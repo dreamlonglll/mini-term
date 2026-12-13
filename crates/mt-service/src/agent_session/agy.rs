@@ -1708,7 +1708,8 @@ fn encode_acp_prompt_blocks(sub: &ComposerSubmission) -> Vec<Value> {
         if let MessageAttachment::LocalImage { path, .. } = att {
             match std::fs::read(path) {
                 Ok(bytes) => {
-                    let mime = guess_image_mime(path);
+                    let mime =
+                        mt_app_core::agent_session::detect_image_mime(&bytes, Path::new(path));
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     blocks.push(json!({
                         "type": "image",
@@ -1732,20 +1733,6 @@ fn encode_acp_prompt_blocks(sub: &ComposerSubmission) -> Vec<Value> {
         blocks.push(json!({ "type": "text", "text": text }));
     }
     blocks
-}
-
-fn guess_image_mime(path: &str) -> &'static str {
-    match Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => "image/png",
-    }
 }
 
 /// 解析 `session/new` / `session/resume` / `session/fork` 的完整配置（优先 `configOptions`，缺省回退 `models` / `modes`）。

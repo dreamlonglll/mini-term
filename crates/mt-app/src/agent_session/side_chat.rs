@@ -117,6 +117,7 @@ impl AgentSessionView {
                             this.composer_input.update(cx, |input, cx| {
                                 input.set_value(String::new(), window, cx);
                             });
+                            this.sync_composer_text_after_set_value(true, cx);
                             this.manager.clear_draft(&this.id);
                             this.composer_notices.on_draft_cleared();
                         }

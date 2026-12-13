@@ -105,6 +105,191 @@ pub fn image_chip_spacing(before: &str, after: &str) -> ChipSpacing {
     }
 }
 
+/// 在文本中插入行内图片 chip 时所需的前导分隔（对齐 t3code `leadingBoundary`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipLeadingBoundary {
+    None,
+    Space,
+    /// 光标紧跟在 Markdown 闭合代码围栏（```` ``` ```` / `~~~`）后：同行插字会破坏闭合围栏、
+    /// 把 chip 吞进代码块，因此前导必须换新行。
+    Newline,
+}
+
+impl ChipLeadingBoundary {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Space => " ",
+            Self::Newline => "\n",
+        }
+    }
+}
+
+/// 在已有文本的指定字节区间 `anchor` 处插入一批行内图片 chip 的精确编辑计划
+/// （对齐 t3code `inlineContextReferenceReplacement` + `leadingBoundary`）：
+/// - 若光标紧跟在闭合代码围栏后，前导补 `\n` 防止破坏代码块边界；
+/// - 若 `anchor.end` 后紧跟单个 ASCII 空格，先将其纳入替换区间并在 chip 后补一个空格，
+///   既避免双空格，又让光标停在尾随空格之后（继续打字不会与 chip 粘连）；
+/// - 若 `anchor.end` 后紧跟换行/制表符等其他空白，保留空白且不在行尾添多余空格。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageChipInsertionPlan {
+    pub replace_start: usize,
+    pub replace_end: usize,
+    pub leading: ChipLeadingBoundary,
+    pub trailing_space: bool,
+}
+
+pub fn plan_image_chip_insertion(text: &str, anchor: Range<usize>) -> ImageChipInsertionPlan {
+    let start = floor_char_boundary(text, anchor.start.min(text.len()));
+    let end = floor_char_boundary(text, anchor.end.min(text.len())).max(start);
+
+    let leading = if is_immediately_after_closing_fence(text, start) {
+        ChipLeadingBoundary::Newline
+    } else if text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !is_js_space(c))
+    {
+        ChipLeadingBoundary::Space
+    } else {
+        ChipLeadingBoundary::None
+    };
+
+    let after = &text[end..];
+    let (replace_end, trailing_space) = if after.starts_with(' ') {
+        (end + 1, true)
+    } else if after.chars().next().is_some_and(is_js_space) {
+        (end, false)
+    } else {
+        (end, true)
+    };
+
+    ImageChipInsertionPlan {
+        replace_start: start,
+        replace_end,
+        leading,
+        trailing_space,
+    }
+}
+
+/// 在用户已移开光标或继续打字后，把用户的实时选区/光标映射过在 `edit_range` 处长度为 `new_len`
+/// 的插入操作，保持用户正在编辑的位置与选区不被抢走。
+pub fn map_selection_across_edit(
+    selection: Range<usize>,
+    edit_range: Range<usize>,
+    new_len: usize,
+) -> Range<usize> {
+    let delta = new_len as isize - edit_range.len() as isize;
+    let edit_new_end = edit_range.start + new_len;
+
+    if selection.is_empty() {
+        let pos = selection.start;
+        let mapped = if pos <= edit_range.start {
+            pos
+        } else if pos >= edit_range.end {
+            (pos as isize + delta) as usize
+        } else {
+            edit_new_end
+        };
+        return mapped..mapped;
+    }
+
+    // 整个非空选区严格在插入点左侧（含贴着插入点左边）：不动
+    if selection.end <= edit_range.start {
+        return selection;
+    }
+    // 整个非空选区严格在插入点右侧（含空替换且贴着插入点右边）：整体平移，不把新 chip 吞进选区
+    if selection.start >= edit_range.end {
+        return (selection.start as isize + delta) as usize
+            ..(selection.end as isize + delta) as usize;
+    }
+    let start = if selection.start < edit_range.start {
+        selection.start
+    } else {
+        edit_new_end
+    };
+    let end = if selection.end > edit_range.end {
+        (selection.end as isize + delta) as usize
+    } else {
+        edit_new_end
+    };
+    start..end.max(start)
+}
+
+/// 向下对齐到 `text` 的合法 UTF-8 字符边界。
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// 判断字节偏移 `start` 是否紧跟在一条 Markdown 闭合代码围栏行之后（且该围栏确实闭合了前文已开的围栏）。
+fn is_immediately_after_closing_fence(text: &str, start: usize) -> bool {
+    let line_start = text[..start].rfind('\n').map_or(0, |p| p + 1);
+    let line_before = &text[line_start..start];
+    let stripped_before = strip_blockquote_prefix(line_before);
+    let Some((close_ch, close_len)) = fence_close(stripped_before) else {
+        return false;
+    };
+
+    // 同行光标之后若还有非空白字符，该行本来就不是有效闭合围栏
+    let rest_of_line = text[start..].split('\n').next().unwrap_or("");
+    if !rest_of_line
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t' || b == b'\r')
+    {
+        return false;
+    }
+
+    // 扫描 `line_start` 之前的各行，确认当前正处于一个可被该行闭合的代码围栏中
+    let mut active_fence: Option<(u8, usize)> = None;
+    if line_start > 0 {
+        for raw_line in text[..line_start - 1].split('\n') {
+            let bare = strip_blockquote_prefix(raw_line.strip_suffix('\r').unwrap_or(raw_line));
+            if let Some((ch, len)) = active_fence {
+                if fence_close(bare).is_some_and(|(c, l)| c == ch && l >= len) {
+                    active_fence = None;
+                }
+            } else if let Some(opener) = fence_open(bare) {
+                active_fence = Some(opener);
+            }
+        }
+    }
+    active_fence.is_some_and(|(ch, len)| ch == close_ch && close_len >= len)
+}
+
+/// 剥离行首可选的引用块前缀（如 `> `、`  > `），与 t3code `FENCE_LINE = /^[ \t>]*(?:`{3,}|~{3,})/` 对齐。
+fn strip_blockquote_prefix(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut saw_gt = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'>' => {
+                saw_gt = true;
+                i += 1;
+            }
+            b' ' | b'\t' if saw_gt => i += 1,
+            b' ' | b'\t' => {
+                // 没有 `>` 时保留行首缩进给 `fence_run` 判断（4 空格不算围栏）
+                let mut probe = i;
+                while probe < bytes.len() && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
+                    probe += 1;
+                }
+                if bytes.get(probe) == Some(&b'>') {
+                    i = probe;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    &line[i..]
+}
+
 // ─── 3. 删图 / 换图时改写输入框里的 chip ─────────────────────────────
 
 /// 一次 chip 改写的结果：新文本、新 token，以及把旧偏移（光标 / 选区）映射到新文本的编辑表。
@@ -1147,5 +1332,75 @@ mod tests {
         let (plain, none) = prompt_markers_to_image_chips("[Image #1]", &[], &own, label);
         assert_eq!(plain, "[Image #1]");
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn plans_inline_chip_insertion_boundaries_and_closing_fences() {
+        // 空输入框
+        let empty = plan_image_chip_insertion("", 0..0);
+        assert_eq!(empty.leading, ChipLeadingBoundary::None);
+        assert_eq!((empty.replace_start, empty.replace_end), (0, 0));
+        assert!(empty.trailing_space);
+
+        // 文本中间无空格
+        let text = "看图：对比";
+        let mid = "看图：".len();
+        let plan = plan_image_chip_insertion(text, mid..mid);
+        assert_eq!(plan.leading, ChipLeadingBoundary::Space);
+        assert_eq!((plan.replace_start, plan.replace_end), (mid, mid));
+        assert!(plan.trailing_space);
+
+        // 光标后已有 ASCII 空格：吸收空格再补尾随空格，防双空格且光标落在空格之后
+        let spaced = "看图： 对比";
+        let plan_sp = plan_image_chip_insertion(spaced, mid..mid);
+        assert_eq!(plan_sp.leading, ChipLeadingBoundary::Space);
+        assert_eq!((plan_sp.replace_start, plan_sp.replace_end), (mid, mid + 1));
+        assert!(plan_sp.trailing_space);
+
+        // 替换中间选区（前后都有空格）
+        let sel_text = "看 old 图";
+        let sel_start = "看 ".len();
+        let sel_end = "看 old".len();
+        let plan_sel = plan_image_chip_insertion(sel_text, sel_start..sel_end);
+        assert_eq!(plan_sel.leading, ChipLeadingBoundary::None);
+        assert_eq!(
+            (plan_sel.replace_start, plan_sel.replace_end),
+            (sel_start, sel_end + 1)
+        );
+        assert!(plan_sel.trailing_space);
+
+        // 换行前插图：不添多余行尾空格
+        let multiline = "第一行\n第二行";
+        let nl = "第一行".len();
+        let plan_nl = plan_image_chip_insertion(multiline, nl..nl);
+        assert_eq!(plan_nl.leading, ChipLeadingBoundary::Space);
+        assert_eq!((plan_nl.replace_start, plan_nl.replace_end), (nl, nl));
+        assert!(!plan_nl.trailing_space);
+
+        // 闭合代码围栏后插图：前导换新行，防破坏围栏闭合
+        let fenced = "```ts\nconst x = 1;\n```";
+        let plan_fence = plan_image_chip_insertion(fenced, fenced.len()..fenced.len());
+        assert_eq!(plan_fence.leading, ChipLeadingBoundary::Newline);
+        assert!(plan_fence.trailing_space);
+
+        // 单独一个开放围栏（尚未闭合）不算闭合围栏
+        let open_fence = "```";
+        let plan_open = plan_image_chip_insertion(open_fence, open_fence.len()..open_fence.len());
+        assert_eq!(plan_open.leading, ChipLeadingBoundary::Space);
+
+        // 引用块内的闭合围栏同样另起一行
+        let quoted_fence = "> ~~~\n> x\n> ~~~";
+        let plan_qf = plan_image_chip_insertion(quoted_fence, quoted_fence.len()..quoted_fence.len());
+        assert_eq!(plan_qf.leading, ChipLeadingBoundary::Newline);
+    }
+
+    #[test]
+    fn maps_live_selection_without_swallowing_inserted_chip() {
+        // 用户在 `Before ` 后贴图并继续输入 `yaz`（光标 10..10），chip 插在 7..7 长 11
+        assert_eq!(map_selection_across_edit(10..10, 7..7, 11), 21..21);
+        // 用户选中了粘贴点右侧的 `Second`（6..12）：chip 插在 6..6 长 11，选区平移为 17..23
+        assert_eq!(map_selection_across_edit(6..12, 6..6, 11), 17..23);
+        // 用户选中了粘贴点左侧的 `First `（0..6）：选区保持 0..6
+        assert_eq!(map_selection_across_edit(0..6, 6..6, 11), 0..6);
     }
 }

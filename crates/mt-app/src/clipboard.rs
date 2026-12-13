@@ -257,6 +257,61 @@ pub fn read_clipboard_image(item: Option<&gpui::ClipboardItem>) -> ClipboardImag
     }
 }
 
+/// 从系统剪贴板读取 HTML 格式（Windows `HTML Format` / `CF_HTML`），供 GUI 会话区分
+/// Word / Excel 富文本快照（无 `<img>`）、浏览器「复制图片」（仅 `<img>`）与 QQ / 微信图文混排。
+/// 剪贴板里没有 HTML 或非 Windows 平台时返回 `None`。
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_clipboard_html() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win::read_clipboard_html()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 供 GUI 会话输入框使用的剪贴板读图：优先取 gpui 快照里已编码的非 SVG 图片（浏览器「复制图片」、
+/// 截图工具写入的 `PNG` / `JPEG` / `WebP` / `GIF` 保留完整编码、透明通道与动图帧），没有时再退
+/// Windows Win32 `CF_DIBV5` / `CF_DIB` / `CF_BITMAP`。
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_clipboard_image_prefer_encoded(item: Option<&gpui::ClipboardItem>) -> ClipboardImage {
+    match gpui_raster_image(item) {
+        Some(Ok(path)) => return ClipboardImage::Saved(path),
+        Some(Err(detail)) => {
+            tracing::warn!("[clipboard] 剪贴板编码图片落盘失败: {detail}");
+            #[cfg(windows)]
+            if let Ok(path) = win::read_clipboard_to_png() {
+                return ClipboardImage::Saved(path);
+            }
+            return ClipboardImage::Unreadable;
+        }
+        None => {}
+    }
+
+    #[cfg(windows)]
+    match win::read_clipboard_to_png() {
+        Ok(path) => return ClipboardImage::Saved(path),
+        Err(win::ReadError::NoImage) => {}
+        Err(win::ReadError::Failed(detail)) => {
+            tracing::warn!("[clipboard] Win32 读剪贴板图片失败: {detail}");
+            return ClipboardImage::Unreadable;
+        }
+    }
+
+    ClipboardImage::None
+}
+
+/// 从 gpui 的剪贴板快照里找非 SVG 光栅图片并落盘（SVG 走文本/文件引用，不当光栅位图送模型）。
+fn gpui_raster_image(item: Option<&gpui::ClipboardItem>) -> Option<Result<PathBuf, String>> {
+    let image = item?.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) if image.format != gpui::ImageFormat::Svg => Some(image),
+        _ => None,
+    })?;
+    Some(save_clipboard_image(&image.bytes, image_ext(image.format)))
+}
+
 /// 从 gpui 的剪贴板快照里找图片并落盘。
 ///
 /// 外层 `None` = 里面没有图片 entry;`Some(Err)` = 有图但落盘失败。
@@ -289,15 +344,30 @@ fn image_ext(format: gpui::ImageFormat) -> &'static str {
 
 /// 把剪贴板图片的字节写进临时目录,返回绝对路径。
 ///
-/// 文件名 `clip-{unix_millis}.{ext}` —— 前缀与装机版 `read_clipboard_image`
-/// (`src-tauri/src/clipboard.rs:196-207`)一字不差,两个版本轮流跑时
-/// [`cleanup_old_files`] 的 24h 清理仍然通用。
+/// 文件名 `clip-{单调毫秒}.{ext}` —— 前缀与纯数字格式与装机版 `read_clipboard_image`
+/// (`src-tauri/src/clipboard.rs:196-207`) 一致，[`cleanup_old_files`] 的 24h 清理通用；
+/// 同时对同毫秒内的连续/并发粘贴做原子单调递增，避免异步准备管线尚未读走前被下一次粘贴覆盖同名文件。
 pub fn save_clipboard_image(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    let path = dir.join(format!("clip-{}.{ext}", unix_millis()));
+    let path = dir.join(format!("clip-{}.{ext}", unique_clip_millis()));
     std::fs::write(&path, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
     Ok(path)
+}
+
+fn unique_clip_millis() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_CLIP_MS: AtomicU64 = AtomicU64::new(0);
+
+    let now = unix_millis().min(u64::MAX as u128) as u64;
+    let mut prev = LAST_CLIP_MS.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(prev.saturating_add(1));
+        match LAST_CLIP_MS.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 /// Win32 剪贴板直读(`CF_DIB` / `CF_BITMAP` → PNG)。
@@ -308,6 +378,7 @@ pub fn save_clipboard_image(bytes: &[u8], ext: &str) -> Result<PathBuf, String> 
 #[cfg(windows)]
 pub mod win {
     use std::path::PathBuf;
+    use std::sync::OnceLock;
 
     use image::{ImageBuffer, RgbaImage};
     use windows::Win32::Foundation::HGLOBAL;
@@ -317,13 +388,78 @@ pub mod win {
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
     };
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::core::PCWSTR;
 
-    /// 这两个常量在 `windows` crate 里散落在 Ole 模块且类型不一,直接写字面量
-    /// (装机版同款)—— 它们是 Win32 的固化取值,三十年没变过。
+    /// 这三个常量是 Win32 固化取值（`CF_BITMAP` / `CF_DIB` / `CF_DIBV5`）。
     const CF_BITMAP: u32 = 2;
     const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+    /// `BI_BITFIELDS` 压缩标志：32bpp DIB 紧跟 RGB(A) 通道掩码（Chrome/Edge/微信/Snipaste 常见）。
+    const BI_BITFIELDS: u32 = 3;
+    /// 读取 `HTML Format` 的安全字节上限（4 MiB），防止巨型富文本剪贴板撑爆内存。
+    #[cfg_attr(test, allow(dead_code))]
+    const MAX_CLIPBOARD_HTML_BYTES: usize = 4 * 1024 * 1024;
+    /// UTF-16LE 的 `"HTML Format\0"`。
+    #[cfg_attr(test, allow(dead_code))]
+    const HTML_FORMAT_NAME_UTF16: [u16; 12] = [
+        b'H' as u16,
+        b'T' as u16,
+        b'M' as u16,
+        b'L' as u16,
+        b' ' as u16,
+        b'F' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b't' as u16,
+        0,
+    ];
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn html_clipboard_format() -> Option<u32> {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        let id = *FMT.get_or_init(|| unsafe {
+            RegisterClipboardFormatW(PCWSTR(HTML_FORMAT_NAME_UTF16.as_ptr()))
+        });
+        (id != 0).then_some(id)
+    }
+
+    /// 读取剪贴板里的 `HTML Format`（`CF_HTML`）；不存在、剪贴板被占或超限时返回 `None`。
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn read_clipboard_html() -> Option<String> {
+        let fmt = html_clipboard_format()?;
+        unsafe {
+            if IsClipboardFormatAvailable(fmt).is_err() {
+                return None;
+            }
+            if OpenClipboard(None).is_err() {
+                return None;
+            }
+            let html = (|| {
+                let handle = GetClipboardData(fmt).ok()?;
+                let hglobal = HGLOBAL(handle.0);
+                let size = GlobalSize(hglobal);
+                if size == 0 || size > MAX_CLIPBOARD_HTML_BYTES {
+                    return None;
+                }
+                let ptr = GlobalLock(hglobal) as *const u8;
+                if ptr.is_null() {
+                    return None;
+                }
+                let slice = std::slice::from_raw_parts(ptr, size);
+                let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                let text = String::from_utf8_lossy(&slice[..len]).into_owned();
+                let _ = GlobalUnlock(hglobal);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            html
+        }
+    }
 
     /// 任何一边超过这个像素数就拒绝。65536 远超任何真实截图,拦的是
     /// 剪贴板写入方声称的巨大维度(见 [`parse_dib`] 的加固说明)。
@@ -337,14 +473,15 @@ pub mod win {
         Failed(String),
     }
 
-    /// `CF_DIB` / `CF_BITMAP` 在不在剪贴板里 —— 只问格式,不取数据。
+    /// `CF_DIBV5` / `CF_DIB` / `CF_BITMAP` 在不在剪贴板里 —— 只问格式,不取数据。
     ///
     /// `IsClipboardFormatAvailable` **不要求先 `OpenClipboard`**(MSDN 明示),
-    /// 所以这条探测不会与剪贴板管理器抢锁;[`read_clipboard_to_png`] 里那两次
+    /// 所以这条探测不会与剪贴板管理器抢锁;[`read_clipboard_to_png`] 里那几次
     /// 同名调用夹在 Open/Close 之间只是顺路。
     pub fn clipboard_has_bitmap() -> bool {
         unsafe {
-            IsClipboardFormatAvailable(CF_DIB).is_ok()
+            IsClipboardFormatAvailable(CF_DIBV5).is_ok()
+                || IsClipboardFormatAvailable(CF_DIB).is_ok()
                 || IsClipboardFormatAvailable(CF_BITMAP).is_ok()
         }
     }
@@ -366,18 +503,24 @@ pub mod win {
     }
 
     unsafe fn read_inner() -> Result<PathBuf, ReadError> {
-        // 两个格式都不在场 = 剪贴板里没图,让调用方去走文本分支。
+        // 三个格式都不在场 = 剪贴板里没图,让调用方去走文本分支。
+        let has_dibv5 = unsafe { IsClipboardFormatAvailable(CF_DIBV5) }.is_ok();
         let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_ok();
         let has_bitmap = unsafe { IsClipboardFormatAvailable(CF_BITMAP) }.is_ok();
-        if !has_dib && !has_bitmap {
+        if !has_dibv5 && !has_dib && !has_bitmap {
             return Err(ReadError::NoImage);
         }
 
         let mut last = String::new();
-        if has_dib {
-            match unsafe { read_dib() }.and_then(|img| save_png(&img)) {
+        if has_dibv5 {
+            match unsafe { read_dib_format(CF_DIBV5) }.and_then(|img| save_png(&img)) {
                 Ok(path) => return Ok(path),
-                // BI_BITFIELDS 压缩、异形位深等落在这里 —— 还有 CF_BITMAP 可试
+                Err(detail) => last = detail,
+            }
+        }
+        if has_dib {
+            match unsafe { read_dib_format(CF_DIB) }.and_then(|img| save_png(&img)) {
+                Ok(path) => return Ok(path),
                 Err(detail) => last = detail,
             }
         }
@@ -390,9 +533,9 @@ pub mod win {
         Err(ReadError::Failed(last))
     }
 
-    unsafe fn read_dib() -> Result<RgbaImage, String> {
-        let handle = unsafe { GetClipboardData(CF_DIB) }
-            .map_err(|e| format!("GetClipboardData(CF_DIB): {e}"))?;
+    unsafe fn read_dib_format(format: u32) -> Result<RgbaImage, String> {
+        let handle = unsafe { GetClipboardData(format) }
+            .map_err(|e| format!("GetClipboardData({format}): {e}"))?;
         let hglobal = HGLOBAL(handle.0);
         let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
         if ptr.is_null() {
@@ -404,29 +547,62 @@ pub mod win {
         result
     }
 
+    /// 按位域掩码提取单个 8 位颜色通道（兼容任意连续位段宽度）。
+    fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        let shift = mask.trailing_zeros();
+        let shifted = mask >> shift;
+        let max_val = shifted;
+        let raw = (pixel & mask) >> shift;
+        if max_val == 0xff {
+            raw as u8
+        } else {
+            ((raw as u64 * 255 + (max_val as u64 / 2)) / max_val as u64) as u8
+        }
+    }
+
+    /// 32bpp GDI / 截图位图经常以 BGRX 写入（保留字节全 0 而非透明通道）：
+    /// 若整张图所有像素 alpha 均为 0，说明是 BGRX，自动补成不透明 255，避免产出全透明空白图。
+    fn fix_all_zero_alpha(buf: &mut [u8]) {
+        if buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+    }
+
     /// # Safety
     ///
     /// `ptr` 必须指向至少 `size` 字节的可读内存。函数**只信 `size`**:头部声称的
     /// 维度一律当作敌意输入校验(剪贴板内容由任意进程写入)。
     pub(crate) unsafe fn parse_dib(ptr: *const u8, size: usize) -> Result<RgbaImage, String> {
-        if size < std::mem::size_of::<BITMAPINFOHEADER>() {
+        let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        if size < hdr_size {
             return Err("DIB 数据太短".into());
         }
 
         let header = unsafe { &*(ptr as *const BITMAPINFOHEADER) };
+        let bi_size = header.biSize as usize;
+        if bi_size < hdr_size || bi_size > size {
+            return Err("DIB 头部尺寸非法".into());
+        }
         let width = header.biWidth as u32;
         let height = header.biHeight.unsigned_abs();
         let bit_count = header.biBitCount;
         let compression = header.biCompression;
 
-        if compression != BI_RGB.0 {
+        if compression != BI_RGB.0 && compression != BI_BITFIELDS {
             return Err(format!("不支持的 DIB 压缩格式: {compression}"));
         }
 
-        // 只支持 24/32 位真彩(调色板位深从未真正被下方循环支持),提前拒绝可避免
-        // palette 偏移歧义,也让后续偏移计算只有一种分支。
-        if bit_count != 24 && bit_count != 32 {
+        // BI_RGB 支持 24/32bpp；BI_BITFIELDS 支持 32bpp（Chrome/Edge/微信/Snipaste 常见）。
+        if compression == BI_RGB.0 && bit_count != 24 && bit_count != 32 {
             return Err(format!("不支持的位深: {bit_count}"));
+        }
+        if compression == BI_BITFIELDS && bit_count != 32 {
+            return Err(format!("不支持的 BI_BITFIELDS 位深: {bit_count}"));
         }
 
         // 尺寸来自剪贴板写入方完全可控的 BITMAPINFOHEADER。biWidth 负值经 `as u32` 会
@@ -438,7 +614,42 @@ pub mod win {
             return Err("DIB 尺寸超出上限".into());
         }
 
-        let pixel_offset = header.biSize as usize; // 24/32 位无调色板,像素紧跟头部
+        let read_u32_le = |off: usize| -> Result<u32, String> {
+            let end = off.checked_add(4).ok_or("DIB 偏移溢出")?;
+            if end > size {
+                return Err("DIB 掩码数据超出缓冲区范围".into());
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr.add(off), 4) };
+            Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        };
+
+        let (pixel_offset, bitfield_masks) = if compression == BI_BITFIELDS {
+            if bi_size == hdr_size {
+                // BITMAPINFOHEADER (40 字节) 后紧跟 R/G/B 三个 DWORD 掩码
+                let r = read_u32_le(hdr_size)?;
+                let g = read_u32_le(hdr_size + 4)?;
+                let b = read_u32_le(hdr_size + 8)?;
+                if r == 0 || g == 0 || b == 0 {
+                    return Err("DIB BI_BITFIELDS 掩码非法".into());
+                }
+                (hdr_size + 12, Some((r, g, b, 0u32)))
+            } else if bi_size >= hdr_size + 16 {
+                // BITMAPV4HEADER (108) / BITMAPV5HEADER (124)：掩码内嵌于头部偏移 40..56
+                let r = read_u32_le(hdr_size)?;
+                let g = read_u32_le(hdr_size + 4)?;
+                let b = read_u32_le(hdr_size + 8)?;
+                let a = read_u32_le(hdr_size + 12)?;
+                if r == 0 || g == 0 || b == 0 {
+                    return Err("DIB BI_BITFIELDS 掩码非法".into());
+                }
+                (bi_size, Some((r, g, b, a)))
+            } else {
+                return Err("DIB BI_BITFIELDS 头部长度不足".into());
+            }
+        } else {
+            (bi_size, None)
+        };
+
         if pixel_offset >= size {
             return Err("像素数据偏移超出范围".into());
         }
@@ -458,15 +669,40 @@ pub mod win {
 
         let pixels = unsafe { ptr.add(pixel_offset) };
         let bottom_up = header.biHeight > 0;
-
-        let mut img = RgbaImage::new(width, height);
+        let buf_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("DIB 图像缓冲区长度溢出")?;
+        let mut rgba = vec![0u8; buf_len];
 
         for y in 0..height {
             let src_y = if bottom_up { height - 1 - y } else { y };
             let row = unsafe { pixels.add(src_y as usize * stride) };
+            let dst_row = (y as usize) * (width as usize) * 4;
 
             for x in 0..width {
-                let (r, g, b, a) = if bit_count == 32 {
+                let (r, g, b, a) = if let Some((rm, gm, bm, am)) = bitfield_masks {
+                    let off = (x as usize) * 4;
+                    let raw = unsafe {
+                        u32::from_le_bytes([
+                            *row.add(off),
+                            *row.add(off + 1),
+                            *row.add(off + 2),
+                            *row.add(off + 3),
+                        ])
+                    };
+                    let a = if am == 0 {
+                        255
+                    } else {
+                        extract_masked_channel(raw, am)
+                    };
+                    (
+                        extract_masked_channel(raw, rm),
+                        extract_masked_channel(raw, gm),
+                        extract_masked_channel(raw, bm),
+                        a,
+                    )
+                } else if bit_count == 32 {
                     let off = (x as usize) * 4;
                     unsafe {
                         (
@@ -481,11 +717,19 @@ pub mod win {
                     let off = (x as usize) * 3;
                     unsafe { (*row.add(off + 2), *row.add(off + 1), *row.add(off), 255) }
                 };
-                img.put_pixel(x, y, image::Rgba([r, g, b, a]));
+                let d = dst_row + (x as usize) * 4;
+                rgba[d] = r;
+                rgba[d + 1] = g;
+                rgba[d + 2] = b;
+                rgba[d + 3] = a;
             }
         }
 
-        Ok(img)
+        if bit_count == 32 {
+            fix_all_zero_alpha(&mut rgba);
+        }
+
+        ImageBuffer::from_raw(width, height, rgba).ok_or_else(|| "构建图像缓冲区失败".into())
     }
 
     unsafe fn read_bitmap() -> Result<RgbaImage, String> {
@@ -555,10 +799,11 @@ pub mod win {
             return Err("GetDIBits 失败".into());
         }
 
-        // BGRA → RGBA
+        // BGRA → RGBA，若整图 alpha 全 0（GDI BGRX）自动补成不透明
         for chunk in buf.chunks_exact_mut(4) {
             chunk.swap(0, 2);
         }
+        fix_all_zero_alpha(&mut buf);
 
         ImageBuffer::from_raw(width, height, buf).ok_or_else(|| "构建图像缓冲区失败".into())
     }
@@ -661,15 +906,48 @@ pub mod win {
             }
         }
 
-        // BI_BITFIELDS 之类的压缩格式解不出 —— 这条正是 `Alt+V` 兜底存在的理由。
+        // 不支持的压缩格式（如 BI_RLE8）以及零掩码 BI_BITFIELDS 必须拒绝。
         #[test]
         fn parse_dib_rejects_unsupported_compression() {
-            let mut header = make_header(2, 2, 32);
-            header.biCompression = 3; // BI_BITFIELDS
-            let buf = buf_with_header(&header, HDR + 64);
+            let mut rle = make_header(2, 2, 32);
+            rle.biCompression = 1; // BI_RLE8
+            let buf_rle = buf_with_header(&rle, HDR + 64);
+
+            let mut zero_bf = make_header(2, 2, 32);
+            zero_bf.biCompression = BI_BITFIELDS;
+            let buf_zero_bf = buf_with_header(&zero_bf, HDR + 64);
             unsafe {
-                assert!(parse_dib(buf.as_ptr(), buf.len()).is_err());
+                assert!(parse_dib(buf_rle.as_ptr(), buf_rle.len()).is_err());
+                assert!(parse_dib(buf_zero_bf.as_ptr(), buf_zero_bf.len()).is_err());
             }
+        }
+
+        // 32bpp BI_BITFIELDS（Chrome/Edge/微信/Snipaste 常见格式）可正确提取通道，
+        // 且全零 alpha（BGRX）自动修正为 255 避免全透明空白图。
+        #[test]
+        fn parse_dib_supports_32bpp_bitfields_and_fixes_bgrx_zero_alpha() {
+            let mut header = make_header(1, -1, 32);
+            header.biCompression = BI_BITFIELDS;
+            let mut buf = buf_with_header(&header, HDR + 12 + 4);
+            // 标准 BGRA 掩码：R=0x00ff0000, G=0x0000ff00, B=0x000000ff
+            buf[HDR..HDR + 4].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+            buf[HDR + 4..HDR + 8].copy_from_slice(&0x0000_ff00u32.to_le_bytes());
+            buf[HDR + 8..HDR + 12].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+            // 像素: R=0x12, G=0x34, B=0x56, X=0x00
+            buf[HDR + 12..HDR + 16].copy_from_slice(&0x0012_3456u32.to_le_bytes());
+            let img = unsafe { parse_dib(buf.as_ptr(), buf.len()).expect("BI_BITFIELDS 应解析成功") };
+            assert_eq!(*img.get_pixel(0, 0), image::Rgba([0x12, 0x34, 0x56, 255]));
+
+            // BI_RGB 32bpp 全零 alpha（BGRX）同样修正为 255
+            let rgb_hdr = make_header(1, 1, 32);
+            let mut rgb_buf = buf_with_header(&rgb_hdr, HDR + 4);
+            rgb_buf[HDR..HDR + 4].copy_from_slice(&[0x56, 0x34, 0x12, 0x00]);
+            let rgb_img =
+                unsafe { parse_dib(rgb_buf.as_ptr(), rgb_buf.len()).expect("BGRX 应解析成功") };
+            assert_eq!(
+                *rgb_img.get_pixel(0, 0),
+                image::Rgba([0x12, 0x34, 0x56, 255])
+            );
         }
     }
 }
@@ -1076,7 +1354,11 @@ mod tests {
         );
         assert_eq!(path.parent(), Some(temp_dir().as_path()), "与文本同目录");
         assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\n");
+        let path2 = save_clipboard_image(b"\x89PNG\r\n\x1a\n2", "png").expect("同毫秒连写不撞名");
+        assert_ne!(path, path2, "同毫秒连续粘贴不得覆盖同一个临时文件");
+        assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
     }
 
     /// gpui 那条路拿到的是**已编码的字节**,原样写盘不重编码 —— 重编码会白掉
@@ -1182,6 +1464,36 @@ mod tests {
             "中间必须是纯毫秒数:{name}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gpui_光栅图提取跳过svg并保留png原始字节() {
+        let svg_only = gpui::ClipboardItem {
+            entries: vec![gpui::ClipboardEntry::Image(gpui::Image::from_bytes(
+                gpui::ImageFormat::Svg,
+                b"<svg/>".to_vec(),
+            ))],
+        };
+        assert!(gpui_raster_image(Some(&svg_only)).is_none());
+
+        let raw = b"\x89PNG\r\n\x1a\nfake".to_vec();
+        let with_png = gpui::ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::Image(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Svg,
+                    b"<svg/>".to_vec(),
+                )),
+                gpui::ClipboardEntry::Image(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Png,
+                    raw.clone(),
+                )),
+            ],
+        };
+        let path = gpui_raster_image(Some(&with_png))
+            .expect("应跳过 SVG 命中 PNG")
+            .expect("应落盘成功");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
         let _ = std::fs::remove_file(&path);
     }
 }

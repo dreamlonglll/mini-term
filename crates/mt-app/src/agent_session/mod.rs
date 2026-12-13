@@ -43,24 +43,28 @@ use mt_app_core::agent_session::chat_layout::{
 use mt_app_core::agent_session::session_context_for_copy;
 use mt_app_core::agent_session::{
     AGENT_PASTE_FILE_PREFIX, AGENT_PASTE_FOLDER, AgentDriverKind, AgentRunStatus, AgentSessionId,
-    AgentThreadState, BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction, ComposerDraft,
-    ComposerHistoryCursor, ComposerNoticeKind, ComposerNotices, ComposerPlaceholder,
-    ComposerSendAction, ComposerSubmission, ComposerTriggerKind, DraftInlineToken,
-    FollowUpBehavior, ForkCommandTarget, HiddenCharKind, HostSlashCommand, InlinePillKind,
-    IntakeCandidate, KeyedRow, LARGE_PASTE_THRESHOLD_BYTES, MAX_ATTACHMENTS_PER_INTAKE,
+    AgentThreadState, BuiltinSlashCommand, ChatContentWidth, ChatFontSizeAction,
+    ClipboardPasteDecision, ClipboardPasteInput, ComposerDraft, ComposerHistoryCursor,
+    ComposerNoticeKind, ComposerNotices, ComposerPlaceholder, ComposerSendAction,
+    ComposerSubmission, ComposerTriggerKind, DraftInlineToken, FollowUpBehavior, ForkCommandTarget,
+    HiddenCharKind, HostSlashCommand, ImageIntakeKind, InlinePillKind, IntakeCandidate, KeyedRow,
+    LARGE_PASTE_THRESHOLD_BYTES, MAX_ATTACHMENTS_PER_INTAKE, MAX_IMAGE_ATTACHMENTS_PER_MESSAGE,
     MessageAttachment, ModelArgMatch, ModelPickerRow, NewRowsAnchor, NewRowsLeftAt, NoticeAction,
-    PendingInteraction, PermissionMode, PlanStep, QueuedEditOutcome, ReplyQuote,
+    PendingImageInsertionTracker, PendingInteraction, PermissionMode, PlanStep, QueuedEditOutcome,
+    ReplyQuote,
     STEER_CHORD_HOLD_MS, SkillSourceKind, SlashMenuItem, SteerPreview, TimelineItem, ToolbarFit,
-    TurnStatus, append_draft_text, composer_placeholder, count_missing_images,
-    decode_pill_token_id, detect_composer_trigger, encode_pill_token_id,
+    TurnStatus, append_draft_text, classify_attachment_path, classify_clipboard_html,
+    composer_placeholder, count_missing_images, decide_clipboard_image_paste, decode_pill_token_id,
+    detect_composer_trigger, encode_pill_token_id, exceeds_total_image_bytes,
     extend_replacement_range_for_trailing_space, extract_candidate_file_paths, fork_command_target,
-    model_picker_rows, new_rows_anchor, new_rows_left_at, normalize_patch_for_diff_viewer,
+    is_paste_as_text_shortcut, local_image_count, model_picker_rows, new_rows_anchor,
+    new_rows_left_at, normalize_patch_for_diff_viewer, parse_clipboard_image_paths,
     parse_host_slash_command, plan_attachment_intake, plan_row_patch, quote_block_for_composer,
     rank_file_completions, rank_slash_menu_items, replace_text_range, reply_excerpt,
     resolve_composer_enter_action, resolve_effort_argument, resolve_model_argument,
     resolve_skill_source_kind, running_send_behavior, search_skill_items,
     serialize_composer_submission, skills_for_slash_menu, slash_commands_for_slash_menu,
-    slash_items_for_prompt_position, strip_hidden_characters,
+    slash_items_for_prompt_position, strip_hidden_characters, total_image_attachment_bytes,
 };
 use mt_service::agent_session::{AgentSessionManager, QueuedEditStart, SubmissionRoute};
 use mt_ui::tooltip::TooltipExt as _;
@@ -104,6 +108,7 @@ mod goal;
 mod history_window;
 pub(crate) mod icons;
 mod image_chips;
+mod image_intake;
 mod interaction;
 mod link_menu;
 mod markdown_cache;
@@ -115,6 +120,8 @@ mod new_dialog;
 mod popover_motion;
 #[cfg(test)]
 mod prerelease_fix_tests;
+#[cfg(test)]
+mod t3_image_paste_tests;
 mod prompt_suggestion;
 mod pulse;
 mod queue_room;
@@ -306,6 +313,25 @@ pub struct AgentSessionView {
     focus_handle: FocusHandle,
     pub(super) composer_input: Entity<TextareaState>,
     pub(super) attachments: Vec<MessageAttachment>,
+    /// 正在后台解码 / 缩放 / 压缩的图片占位槽位（对标 t3code `PreparingComposerImage`）。
+    preparing_images: Vec<image_intake::PreparingImageSlot>,
+    next_preparing_image_id: u64,
+    preparing_image_tasks: HashMap<u64, Task<()>>,
+    /// 后台准备 / IME 组字期间的文本粘贴位置锚点追踪器（对标 t3code `composerAttachmentInsertion.ts`）。
+    pending_image_insertions: PendingImageInsertionTracker,
+    /// 上一次同步的输入框正文快照，供 `InputEvent::Change` 推导编辑区间并映射挂起锚点。
+    last_composer_text: String,
+    /// 因中文 IME 正在组字而暂缓插入的行内图片 chip 队列，组字结束或提交前自动按锚点补插。
+    deferred_image_chips: Vec<image_chips::DeferredImageChipInsertion>,
+    /// 草稿图片附件的字节级指纹索引，用于截图连贴与跨路径同图去重。
+    image_fingerprints: image_intake::ImageFingerprintIndex,
+    /// 图片仍在后台准备时用户触发发送：挂起等待全部图片就绪后自动发出。
+    held_send: Option<image_intake::HeldComposerSend>,
+    composer_draft_revision: u64,
+    /// 后台准备完成的图片正在插入行内 chip：该次 `InputEvent::Change` 不算用户编辑、不取消 `held_send`。
+    joining_prepared_image: bool,
+    #[cfg(test)]
+    test_clipboard_html: Option<String>,
     scroller_state: Entity<ChatScrollerState>,
     /// 时间线视口自己的焦点：点空白处落在这里，PageUp / PageDown / Home / End / ↑↓ / 空格按它滚
     /// （orca `native-chat-reader-scroll-input`），可打印键转进输入框。
@@ -502,6 +528,7 @@ impl AgentSessionView {
         let find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("agentSession", "findPlaceholder"))
         });
+        let initial_composer_text = composer_input.read(cx).value().to_string();
         let initial_attachments = saved_draft
             .as_ref()
             .map(|d| d.attachments.clone())
@@ -626,9 +653,20 @@ impl AgentSessionView {
                         } else {
                             this.refresh_completion(window, cx);
                         }
+                        if !this.joining_prepared_image {
+                            let current_text = this.composer_input.read(cx).value().to_string();
+                            if !this.pending_image_insertions.is_empty() {
+                                this.pending_image_insertions
+                                    .on_text_edit(&this.last_composer_text, &current_text);
+                            }
+                            this.last_composer_text = current_text;
+                            this.bump_composer_draft_revision();
+                            this.flush_deferred_image_chips(window, cx);
+                        }
                         this.schedule_draft_save(cx);
                         // 草稿删光：跟着草稿走的提示（隐藏字符）一起消失
                         if this.attachments.is_empty()
+                            && this.preparing_images.is_empty()
                             && this.composer_input.read(cx).value().is_empty()
                         {
                             this.composer_notices.on_draft_cleared();
@@ -683,6 +721,18 @@ impl AgentSessionView {
             focus_handle,
             composer_input,
             attachments: initial_attachments,
+            preparing_images: Vec::new(),
+            next_preparing_image_id: 0,
+            preparing_image_tasks: HashMap::new(),
+            pending_image_insertions: PendingImageInsertionTracker::default(),
+            last_composer_text: initial_composer_text,
+            deferred_image_chips: Vec::new(),
+            image_fingerprints: image_intake::ImageFingerprintIndex::default(),
+            held_send: None,
+            composer_draft_revision: 0,
+            joining_prepared_image: false,
+            #[cfg(test)]
+            test_clipboard_html: None,
             scroller_state,
             timeline_focus: cx.focus_handle(),
             cached_rows: initial_rows,
@@ -2251,18 +2301,127 @@ impl AgentSessionView {
         mgr.set_permission_mode(&self.id, back);
     }
 
-    /// 输入框里有可发的内容（文字或附件）。
+    /// 输入框里有可发的内容（文字、附件或仍在后台准备中的图片）。
     pub(super) fn composer_has_draft(&self, cx: &App) -> bool {
-        !self.composer_input.read(cx).value().trim().is_empty() || !self.attachments.is_empty()
+        !self.composer_input.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.preparing_images.is_empty()
     }
 
-    /// 挡住发送的原因（Send 禁用并把原因写进 tooltip，orca `sendBlockedReason`）。
+    pub(super) fn has_visible_preparing_images(&self) -> bool {
+        self.preparing_images.iter().any(|s| !s.hidden_duplicate)
+    }
+
+    pub(super) fn bump_composer_draft_revision(&mut self) {
+        self.composer_draft_revision = self.composer_draft_revision.wrapping_add(1);
+        self.held_send = None;
+    }
+
+    pub(super) fn cancel_held_send(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.held_send.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn cancel_preparing_image(&mut self, slot_id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.preparing_images.iter().position(|slot| slot.id == slot_id) {
+            let removed = self.preparing_images.remove(pos);
+            self.release_anchor_if_unused(removed.anchor_id);
+            self.held_send = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_all_preparing_images(&mut self) {
+        self.preparing_images.clear();
+        self.preparing_image_tasks.clear();
+        self.pending_image_insertions.clear();
+        self.deferred_image_chips.clear();
+        self.held_send = None;
+    }
+
+    /// 释放已不再被任何准备中图片或延迟 chip 引用的插入锚点。
+    pub(super) fn release_anchor_if_unused(&mut self, anchor_id: u64) {
+        if anchor_id == 0 {
+            return;
+        }
+        let used_by_slot = self
+            .preparing_images
+            .iter()
+            .any(|slot| slot.anchor_id == anchor_id);
+        let used_by_deferred = self
+            .deferred_image_chips
+            .iter()
+            .any(|item| item.anchor_id == Some(anchor_id));
+        if !used_by_slot && !used_by_deferred {
+            self.pending_image_insertions.release(anchor_id);
+        }
+    }
+
+    /// 外部通过 `set_value` 整体改写输入框后，同步文本快照与挂起锚点状态（`set_value` 不发 `Change`）。
+    pub(super) fn sync_composer_text_after_set_value(
+        &mut self,
+        invalidate_anchors: bool,
+        cx: &Context<Self>,
+    ) {
+        let next = self.composer_input.read(cx).value().to_string();
+        if invalidate_anchors {
+            self.pending_image_insertions.mark_all_lost();
+        } else if !self.pending_image_insertions.is_empty() {
+            self.pending_image_insertions
+                .on_text_edit(&self.last_composer_text, &next);
+        }
+        self.last_composer_text = next;
+    }
+
+    fn current_image_attachment_bytes(&self) -> u64 {
+        total_image_attachment_bytes(&self.attachments, |p| {
+            std::fs::metadata(p).ok().map(|m| m.len())
+        })
+    }
+
+    /// 是否有子输入框（查找条 / 排队编辑框 / 模型搜索框 / rail 过滤框）或模态预览浮层持焦，
+    /// 用于避免根节点 `Ctrl+V` 误把剪贴板内容劫持到主 Composer（对标 t3code `shouldRedirectInputToComposer`）。
+    fn sub_input_or_overlay_focused(&self, window: &Window, cx: &App) -> bool {
+        (self.find_bar_open && self.find_input.read(cx).focus_handle(cx).is_focused(window))
+            || (self.editing_queued.is_some()
+                && self
+                    .queue_edit_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
+            || (self.model_popover_open
+                && self
+                    .model_search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
+            || self.rail.filter.read(cx).focus_handle(cx).is_focused(window)
+            || self.rewind_dialog.is_some()
+            || self.pasted_preview.is_some()
+            || self.media_lightbox.is_some()
+    }
+
+    /// 当前是否有待处理的审批 / 提问交互卡顶替了输入框。
+    fn has_blocking_interaction(&self, cx: &App) -> bool {
+        self.snapshot(cx)
+            .is_some_and(|st| !st.pending_interactions.is_empty())
+    }
+
+    /// 挡住发送的原因（Send 禁用并把原因写进 tooltip，orca `sendBlockedReason` + t3code 80 MiB 总量检查）。
     pub(super) fn send_blocked_reason(&self) -> Option<&'static str> {
         match count_missing_images(&self.attachments, |p| Path::new(p).is_file()) {
-            0 => None,
-            1 => Some(t("agentSession", "removeImageToSend")),
-            _ => Some(t("agentSession", "removeImagesToSend")),
+            0 => {}
+            1 => return Some(t("agentSession", "removeImageToSend")),
+            _ => return Some(t("agentSession", "removeImagesToSend")),
         }
+        if exceeds_total_image_bytes(self.current_image_attachment_bytes()) {
+            return Some(t("agentSession", "removeImagesTotalTooLarge"));
+        }
+        None
     }
 
     /// 单独按住 Ctrl/Cmd（不带别的修饰键）满 150ms 才改形，松开 / 加按别的修饰键立刻还原
@@ -2503,6 +2662,17 @@ impl AgentSessionView {
         if self.block_send_for_missing_images(cx) {
             return;
         }
+        // 尚有图片正在后台解码 / 缩放 / 压缩：挂起本次发送，全部就绪后自动发出（对标 t3code `holdComposerSend`）
+        if !self.preparing_images.is_empty() {
+            self.held_send = Some(image_intake::HeldComposerSend {
+                steer,
+                draft_revision: self.composer_draft_revision,
+            });
+            cx.notify();
+            return;
+        }
+        self.held_send = None;
+        self.flush_deferred_image_chips(window, cx);
         let draft = self.collect_current_draft(cx);
         // Goal 模式（R5#7）：草稿是目标，不是消息（光秃秃的 `/goal` 例外，照常走下面的命令）
         if self.aux.goal_mode && !is_bare_goal_command(&draft.text) {
@@ -2530,6 +2700,9 @@ impl AgentSessionView {
                 self.composer_input.update(cx, |input, cx| {
                     input.set_value(String::new(), window, cx);
                 });
+                self.pending_image_insertions.clear();
+                self.deferred_image_chips.clear();
+                self.last_composer_text.clear();
                 self.store.read(cx).agent_manager().clear_draft(&self.id);
                 self.composer_notices.on_draft_cleared();
                 cx.notify();
@@ -2546,6 +2719,11 @@ impl AgentSessionView {
         self.new_divider = None;
 
         self.attachments.clear();
+        self.image_fingerprints.clear();
+        self.pending_image_insertions.clear();
+        self.deferred_image_chips.clear();
+        self.held_send = None;
+        self.bump_composer_draft_revision();
         self.completion = None;
         self.dismissed_trigger_key = None;
         self.draft_save_task = None;
@@ -2558,6 +2736,7 @@ impl AgentSessionView {
         self.composer_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
         });
+        self.last_composer_text.clear();
         self.suppress_history_exit = false;
 
         let mgr = self.store.read(cx).agent_manager();
@@ -2582,21 +2761,27 @@ impl AgentSessionView {
         }
     }
 
-    /// 草稿里有图片的文件已经不在（草稿恢复时没能带回来）：挡住发送并提示先移除，对齐 orca
-    /// `native-chat-image-reattach.ts` 的 `nativeChatImageSendBlock`（1 张 / 多张各一句）。
-    /// 返回 `true` 表示这次发送被挡下。
+    /// 草稿里有图片的文件已经不在，或全部图片总大小超过 80 MiB：挡住发送并提示，返回 `true`。
     fn block_send_for_missing_images(&self, cx: &mut Context<Self>) -> bool {
         let missing = count_missing_images(&self.attachments, |p| Path::new(p).is_file());
-        if missing == 0 {
-            return false;
+        if missing > 0 {
+            let key = if missing == 1 {
+                "removeImageToSend"
+            } else {
+                "removeImagesToSend"
+            };
+            self.toast(ToastKind::Error, t("agentSession", key).to_string(), cx);
+            return true;
         }
-        let key = if missing == 1 {
-            "removeImageToSend"
-        } else {
-            "removeImagesToSend"
-        };
-        self.toast(ToastKind::Error, t("agentSession", key).to_string(), cx);
-        true
+        if exceeds_total_image_bytes(self.current_image_attachment_bytes()) {
+            self.toast(
+                ToastKind::Error,
+                t("agentSession", "removeImagesTotalTooLarge").to_string(),
+                cx,
+            );
+            return true;
+        }
+        false
     }
 
     /// 自己发出去、马上出现在时间线末尾的消息：滚到最新并恢复跟随（orca 默认行为，
@@ -2783,6 +2968,7 @@ impl AgentSessionView {
             inp.set_value(content, window, cx);
             inp.set_selected_range(len..len, cx);
         });
+        self.sync_composer_text_after_set_value(false, cx);
         self.suppress_history_exit = false;
         self.schedule_draft_save(cx);
         self.focus_composer(window, cx);
@@ -2943,18 +3129,75 @@ impl AgentSessionView {
             let Some(chosen) = paths.into_iter().next() else {
                 return;
             };
+            let display_name = chosen
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image.png")
+                .to_string();
+            if classify_attachment_path(&chosen) != ImageIntakeKind::RasterImage {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.push_composer_notice(
+                        ComposerNoticeKind::Attachment,
+                        tr!(
+                            "agentSession",
+                            "imageUnsupportedFormat",
+                            name = display_name.as_str()
+                        ),
+                        cx,
+                    );
+                    this.focus_composer(window, cx);
+                });
+                return;
+            }
+            let chosen_for_bg = chosen.clone();
+            let name_for_bg = display_name.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    image_intake::prepare_image_for_agent(
+                        &chosen_for_bg,
+                        Some(&name_for_bg),
+                        false,
+                        true,
+                    )
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let normalized = normalize_image_for_agent(&chosen);
-                let name = chosen
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("image.png")
-                    .to_string();
-                let att = MessageAttachment::LocalImage {
-                    path: normalized.to_string_lossy().into_owned(),
-                    name,
-                };
-                this.replace_image_attachment(index, att, window, cx);
+                match result {
+                    Ok(prepared) => {
+                        let path_str = prepared.path.to_string_lossy().into_owned();
+                        this.image_fingerprints.record(
+                            path_str.clone(),
+                            &prepared.name,
+                            false,
+                            prepared.source_fingerprint,
+                            prepared.prepared_fingerprint,
+                        );
+                        let att = MessageAttachment::LocalImage {
+                            path: path_str,
+                            name: prepared.name,
+                        };
+                        this.replace_image_attachment(index, att, window, cx);
+                    }
+                    Err(image_intake::ImagePrepareError::Unreadable) => {
+                        this.push_composer_notice(
+                            ComposerNoticeKind::Attachment,
+                            tr!("agentSession", "imageUnreadable", name = display_name.as_str()),
+                            cx,
+                        );
+                    }
+                    Err(image_intake::ImagePrepareError::TooLarge) => {
+                        this.push_composer_notice(
+                            ComposerNoticeKind::Attachment,
+                            tr!(
+                                "agentSession",
+                                "imageTooLargeAfterCompress",
+                                name = display_name.as_str()
+                            ),
+                            cx,
+                        );
+                    }
+                }
                 this.focus_composer(window, cx);
             });
         }));
@@ -2992,20 +3235,42 @@ impl AgentSessionView {
                 self.pasted_preview = Some((path, line_count, content));
                 cx.notify();
             }
-            // 图片 chip 没有点击动作（点一下只选中它，orca `NativeChatImageReferencePill`）
-            InlinePillKind::Image { .. } | InlinePillKind::Skill { .. } => {}
+            // 行内图片 chip（对标 t3code `ImageContextChip`）：图片仍在附件栏且存在时打开大图查看器画廊
+            InlinePillKind::Image { path, .. } => {
+                self.open_inline_image_chip(&path, window, cx);
+            }
+            InlinePillKind::Skill { .. } => {}
         }
+    }
+
+    pub(super) fn open_inline_image_chip(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let in_row = self.attachments.iter().any(|a| {
+            matches!(a, MessageAttachment::LocalImage { path: p, .. } if p == path)
+        });
+        let p = Path::new(path);
+        if in_row && p.is_file() {
+            let (gallery, index) = self.composer_image_gallery(p);
+            if !gallery.is_empty() {
+                self.open_image_preview(gallery, index, window, cx);
+                return true;
+            }
+        }
+        false
     }
 
     /// 捕获粘贴（`Ctrl/Cmd+V` 或输入框右键「粘贴」）：
     /// 1. 剪贴板里的复制文件（资源管理器 `Ctrl+C` 图片/文件 → `ExternalPaths`）；
-    /// 2. 剪贴板位图/截图（Win+Shift+S / 微信 / QQ 的 `CF_DIB`/`CF_BITMAP` 及浏览器「复制图片」）；
-    /// 3. 单行本地现有图片路径（如资源管理器「复制文件地址」或终端截图路径）；
+    /// 2. 剪贴板位图/截图 + `CF_HTML` 图文决策（对标 T3 Code）：
+    ///    - Word/Excel/WPS 复制富文本附带文字快照（HTML 无 `<img>`）→ 只贴文字、绝不误贴文字截图；
+    ///    - 浏览器「复制图片」（HTML 仅 `<img>`、纯文本为 URL）→ 只附图片、不贴 URL；
+    ///    - QQ/微信图文混排（HTML 既有 `<img>` 又有文字）或无 HTML 元数据的双内容剪贴板 → 先插文字再附图；
+    /// 3. 单行/多行本地现有图片路径与 `file://` URI（兼容资源管理器「复制文件地址」带引号）；
     /// 4. 超过 32 KiB 的纯文本自动落保留目录并插入不可编辑「Pasted text」行内 pill（§5.6）。
-    ///
-    /// 截图与长文本都落在数据目录下的保留目录（[`agent_paste_dir`]，不自动清理）。文字与位图同在
-    /// 剪贴板时两样都要：照 orca 先插文字、再附图片（文字这时由这里自己插，返回 `true`）。
-    /// 富文本链接转 Markdown 与隐藏字符过滤留给 B4（gpui 剪贴板读不到 `CF_HTML`）。
     ///
     /// 返回 `true` 表示已消费，调用方应 `stop_propagation()` 阻止 `Textarea` 再插入原始文本。
     pub(super) fn try_paste_clipboard_attachment(
@@ -3013,12 +3278,35 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.try_paste_clipboard_attachment_with(false, window, cx)
+    }
+
+    /// 带 `bypass_auto_attachment` 标志的粘贴入口：`true` 时对应 `Ctrl/Cmd+Shift+V` 纯文本粘贴，
+    /// 跳过图片附件、路径识图与 32 KiB 长文本折叠，仅插入清理过隐藏字符的纯文本。
+    pub(super) fn try_paste_clipboard_attachment_with(
+        &mut self,
+        bypass_auto_attachment: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.has_blocking_interaction(cx) {
+            return false;
+        }
         let item = cx.read_from_clipboard();
-        // 跟位图一起来的文字；只是那张图自己的文件路径时不算（否则同一张图会再贴一遍路径）
-        let mixed_text = item
-            .as_ref()
-            .and_then(|it| it.text())
-            .filter(|t| !t.trim().is_empty() && parse_clipboard_image_file_path(t).is_none());
+        let plain_text = item.as_ref().and_then(|it| it.text());
+
+        // `Ctrl/Cmd+Shift+V` 纯文本粘贴且剪贴板有文字：绕过一切图片/文件/长文本自动附件
+        if bypass_auto_attachment
+            && let Some(text) = plain_text.as_deref().filter(|t| !t.is_empty())
+        {
+            let cleaned = self.strip_pasted_hidden_chars(text, cx);
+            self.composer_input.update(cx, |inp, cx| {
+                inp.replace(cleaned, window, cx);
+            });
+            self.schedule_draft_save(cx);
+            cx.notify();
+            return true;
+        }
 
         // 1. 资源管理器 / Finder 复制的文件（含图片与普通文件）
         if let Some(paths) = item.as_ref().and_then(|it| {
@@ -3033,49 +3321,82 @@ impl AgentSessionView {
             return true;
         }
 
-        // 2. 系统截图 / 浏览器复制图片（Win32 CF_DIB/CF_BITMAP 优先，再退 gpui Image entry）
-        match read_composer_clipboard_image(item.as_ref()) {
-            ClipboardImage::Saved(path) => {
-                // 先插文字（orca 顺序，去掉隐藏字符），再附图片
-                if let Some(text) = mixed_text.as_deref() {
-                    let text = self.strip_pasted_hidden_chars(text, cx);
-                    if !self.insert_large_paste_pill(&text, window, cx) {
-                        self.composer_input.update(cx, |inp, cx| {
-                            inp.replace(text, window, cx);
-                        });
+        let text_paths = plain_text
+            .as_deref()
+            .and_then(|t| parse_clipboard_image_paths(t, |p| p.is_file()));
+
+        // 2. 系统截图 / 浏览器复制图片 / 聊天软件图文混排（先按 CF_HTML 决策，再决定是否读位图）
+        let has_image = composer_clipboard_has_image(item.as_ref());
+        let html_image_content = if has_image
+            && plain_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            && text_paths.is_none()
+        {
+            self.read_composer_clipboard_html()
+                .map(|html| classify_clipboard_html(&html))
+        } else {
+            None
+        };
+
+        let decision = decide_clipboard_image_paste(ClipboardPasteInput {
+            has_image,
+            plain_text: plain_text.as_deref(),
+            html_image_content,
+            bypass_auto_attachment,
+            text_is_image_paths: text_paths.is_some(),
+        });
+
+        match decision {
+            ClipboardPasteDecision::ImageOnly => {
+                match read_composer_clipboard_image(item.as_ref()) {
+                    ClipboardImage::Saved(path) => {
+                        self.enqueue_images_for_preparation(vec![(path, None, true)], window, cx);
+                        return true;
                     }
+                    ClipboardImage::Unreadable => {
+                        if let Some(paths) = text_paths {
+                            self.attach_external_paths(&paths, window, cx);
+                            return true;
+                        }
+                        self.push_composer_notice(
+                            ComposerNoticeKind::PasteFailed,
+                            t("agentSession", "pasteImageFailed").to_string(),
+                            cx,
+                        );
+                        return true;
+                    }
+                    ClipboardImage::None => {}
                 }
-                let normalized = normalize_image_for_agent(&path);
-                if normalized != path {
-                    // 转码出了 PNG 副本：临时目录里那份原始位图没用了
-                    let _ = std::fs::remove_file(&path);
+            }
+            ClipboardPasteDecision::TextAndImage => {
+                match read_composer_clipboard_image(item.as_ref()) {
+                    ClipboardImage::Saved(path) => {
+                        // 先插文字（orca 顺序，去掉隐藏字符），再后台准备并附图片
+                        if let Some(text) = plain_text.as_deref() {
+                            let text = self.strip_pasted_hidden_chars(text, cx);
+                            if !self.insert_large_paste_pill(&text, window, cx) {
+                                self.composer_input.update(cx, |inp, cx| {
+                                    inp.replace(text, window, cx);
+                                });
+                            }
+                        }
+                        self.enqueue_images_for_preparation(vec![(path, None, true)], window, cx);
+                        return true;
+                    }
+                    // 位图读不出来、但还有文字：照常贴文字（往下走），不报图片错误
+                    ClipboardImage::Unreadable | ClipboardImage::None => {}
                 }
-                let kept = keep_pasted_file(&normalized);
-                let name = kept
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("image.png")
-                    .to_string();
-                self.attach_images_with_chips(vec![(kept, name)], window, cx);
-                return true;
             }
-            // 位图读不出来、但还有文字：照常贴文字（往下走），不报图片错误
-            ClipboardImage::Unreadable if mixed_text.is_none() => {
-                // 粘贴失败报在输入卡上方的提示条里（orca R1#34），不再弹 toast
-                self.push_composer_notice(
-                    ComposerNoticeKind::PasteFailed,
-                    t("agentSession", "pasteImageFailed").to_string(),
-                    cx,
-                );
-                return true;
-            }
-            ClipboardImage::Unreadable | ClipboardImage::None => {}
+            ClipboardPasteDecision::PlainTextOnly | ClipboardPasteDecision::NoImage => {}
         }
 
-        // 3. 单行本地已有图片文件路径（例如「复制文件地址」带引号的路径）
-        if let Some(text) = item.as_ref().and_then(|it| it.text()) {
-            if let Some(path) = parse_clipboard_image_file_path(&text) {
-                self.attach_external_paths(&[path], window, cx);
+        // 3. 本地已有图片文件路径（支持单行 / 多行、引号包裹与 `file://` URI）
+        if let Some(text) = plain_text {
+            if !bypass_auto_attachment
+                && let Some(paths) = text_paths
+            {
+                self.attach_external_paths(&paths, window, cx);
                 return true;
             }
 
@@ -3083,7 +3404,7 @@ impl AgentSessionView {
             let cleaned = self.strip_pasted_hidden_chars(&text, cx);
 
             // 5. >= 32 KiB 长纯文本：写保留目录并插入行内原子 PastedText pill
-            if self.insert_large_paste_pill(&cleaned, window, cx) {
+            if !bypass_auto_attachment && self.insert_large_paste_pill(&cleaned, window, cx) {
                 return true;
             }
             if cleaned.len() != text.len() {
@@ -3097,6 +3418,236 @@ impl AgentSessionView {
         }
 
         false
+    }
+
+    #[cfg(not(test))]
+    fn read_composer_clipboard_html(&self) -> Option<String> {
+        clipboard::read_clipboard_html()
+    }
+
+    #[cfg(test)]
+    fn read_composer_clipboard_html(&self) -> Option<String> {
+        self.test_clipboard_html.clone()
+    }
+
+    /// 将一批图片推入后台异步准备管线（解码校验 → EXIF 归正 → 2000px 缩放 → 10 MiB 分级压缩 →
+    /// 字节指纹去重 → 80 MiB 总量检查），立刻在附件栏占位并支持点击 × 中途取消与等待就绪自动发送。
+    pub(super) fn enqueue_images_for_preparation(
+        &mut self,
+        items: Vec<(PathBuf, Option<String>, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let mut reserved = local_image_count(&self.attachments) + self.preparing_images.len();
+        let mut queue: Vec<(u64, PathBuf, Option<String>, bool)> = Vec::new();
+        let mut hit_limit = false;
+
+        // 粘贴/选图触发当下立即捕获光标或选区锚点，确保后续继续打字或移开光标时 chip 仍落回原粘贴点
+        // （对齐 t3code `captureComposerAttachmentInsertion`）。
+        let (snapshot_text, capture_range) = {
+            let inp = self.composer_input.read(cx);
+            (inp.value().to_string(), inp.selected_range())
+        };
+        if !self.pending_image_insertions.is_empty() && self.last_composer_text != snapshot_text {
+            self.pending_image_insertions
+                .on_text_edit(&self.last_composer_text, &snapshot_text);
+        }
+        self.last_composer_text = snapshot_text;
+        let anchor_id = self.pending_image_insertions.capture(capture_range);
+
+        for (source, display_name, is_pasted) in items {
+            if reserved >= MAX_IMAGE_ATTACHMENTS_PER_MESSAGE {
+                hit_limit = true;
+                if is_pasted {
+                    let _ = std::fs::remove_file(&source);
+                }
+                continue;
+            }
+            reserved += 1;
+            self.next_preparing_image_id = self.next_preparing_image_id.wrapping_add(1);
+            let slot_id = self.next_preparing_image_id;
+            let slot_name = display_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    source
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| t("agentSession", "pastedImageName").to_string());
+            self.preparing_images.push(image_intake::PreparingImageSlot {
+                id: slot_id,
+                name: slot_name,
+                anchor_id,
+                hidden_duplicate: false,
+            });
+            queue.push((slot_id, source, display_name, is_pasted));
+        }
+
+        if hit_limit {
+            self.push_composer_notice(
+                ComposerNoticeKind::Attachment,
+                tr!(
+                    "agentSession",
+                    "imageCountLimit",
+                    max = MAX_IMAGE_ATTACHMENTS_PER_MESSAGE
+                ),
+                cx,
+            );
+        }
+
+        if queue.is_empty() {
+            self.release_anchor_if_unused(anchor_id);
+            cx.notify();
+            return;
+        }
+
+        // 新图入列时取消旧的「等待发送」挂起态，避免漏掉刚加入的图
+        self.held_send = None;
+        cx.notify();
+
+        let batch_id = queue[0].0;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            for (slot_id, source, display_name, is_pasted) in queue {
+                let still_pending = this
+                    .read_with(cx, |this, _| {
+                        this.preparing_images.iter().any(|s| s.id == slot_id)
+                    })
+                    .unwrap_or(false);
+                if !still_pending {
+                    if is_pasted {
+                        let _ = std::fs::remove_file(&source);
+                    }
+                    continue;
+                }
+
+                let src_for_bg = source.clone();
+                let name_for_bg = display_name.clone();
+                let prepared_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        image_intake::prepare_image_for_agent(
+                            &src_for_bg,
+                            name_for_bg.as_deref(),
+                            is_pasted,
+                            true,
+                        )
+                    })
+                    .await;
+
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let Some(pos) = this.preparing_images.iter().position(|s| s.id == slot_id)
+                    else {
+                        // 在后台准备途中已被用户点 × 取消或草稿已清空：静默清理产物，不报错误
+                        if let Ok(prep) = prepared_res {
+                            if prep.owned_temp_copy {
+                                let _ = std::fs::remove_file(&prep.path);
+                            }
+                        } else if is_pasted {
+                            let _ = std::fs::remove_file(&source);
+                        }
+                        return;
+                    };
+                    let slot = this.preparing_images.remove(pos);
+
+                    match prepared_res {
+                        Err(err) => {
+                            if is_pasted {
+                                let _ = std::fs::remove_file(&source);
+                            }
+                            this.held_send = None;
+                            let notice = match err {
+                                image_intake::ImagePrepareError::Unreadable => tr!(
+                                    "agentSession",
+                                    "imageUnreadable",
+                                    name = slot.name.as_str()
+                                ),
+                                image_intake::ImagePrepareError::TooLarge => tr!(
+                                    "agentSession",
+                                    "imageTooLargeAfterCompress",
+                                    name = slot.name.as_str()
+                                ),
+                            };
+                            this.push_composer_notice(ComposerNoticeKind::Attachment, notice, cx);
+                        }
+                        Ok(prep) => {
+                            // 字节内容去重：粘贴图按内容去重，磁盘图按文件名+内容去重
+                            if let Some(dup_path) = this.image_fingerprints.find_duplicate_path(
+                                &this.attachments,
+                                &prep.name,
+                                is_pasted,
+                                prep.source_fingerprint,
+                                prep.prepared_fingerprint,
+                            ) {
+                                if prep.owned_temp_copy && prep.path != Path::new(&dup_path) {
+                                    let _ = std::fs::remove_file(&prep.path);
+                                }
+                                this.attach_images_with_chips_at(
+                                    vec![(PathBuf::from(dup_path), prep.name)],
+                                    Some(slot.anchor_id),
+                                    window,
+                                    cx,
+                                );
+                                this.release_anchor_if_unused(slot.anchor_id);
+                                return;
+                            }
+
+                            // 80 MiB 单条消息图片总大小校验
+                            let total_after = this
+                                .current_image_attachment_bytes()
+                                .saturating_add(prep.byte_len);
+                            if exceeds_total_image_bytes(total_after) {
+                                if prep.owned_temp_copy {
+                                    let _ = std::fs::remove_file(&prep.path);
+                                }
+                                this.held_send = None;
+                                this.push_composer_notice(
+                                    ComposerNoticeKind::Attachment,
+                                    t("agentSession", "imageTotalSizeLimit").to_string(),
+                                    cx,
+                                );
+                                this.release_anchor_if_unused(slot.anchor_id);
+                                return;
+                            }
+
+                            let path_str = prep.path.to_string_lossy().into_owned();
+                            this.image_fingerprints.record(
+                                path_str,
+                                &prep.name,
+                                is_pasted,
+                                prep.source_fingerprint,
+                                prep.prepared_fingerprint,
+                            );
+                            this.attach_images_with_chips_at(
+                                vec![(prep.path, prep.name)],
+                                Some(slot.anchor_id),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    this.release_anchor_if_unused(slot.anchor_id);
+                    cx.notify();
+                });
+            }
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.preparing_image_tasks.remove(&batch_id);
+                this.release_anchor_if_unused(anchor_id);
+                if this.preparing_images.is_empty()
+                    && let Some(held) = this.held_send.take()
+                    && held.draft_revision == this.composer_draft_revision
+                {
+                    this.submit_composer(held.steer, window, cx);
+                }
+                cx.notify();
+            });
+        });
+        self.preparing_image_tasks.insert(batch_id, task);
     }
 
     /// 去掉粘贴文本里的隐藏字符；去掉了就推一条「隐藏字符」提示（草稿清空或关闭前一直在）。
@@ -3246,34 +3797,45 @@ impl AgentSessionView {
                 names = plan.too_large.join(", ")
             ));
         }
-        if !problems.is_empty() {
-            self.push_composer_notice(ComposerNoticeKind::Attachment, problems.join(" "), cx);
-        }
-
-        let mut images: Vec<(PathBuf, String)> = Vec::new();
+        let mut images: Vec<(PathBuf, Option<String>, bool)> = Vec::new();
         let mut files: Vec<usize> = Vec::new();
         for idx in plan.accepted {
             let p = &paths[idx];
             let candidate = &candidates[idx];
-            if !candidate.is_dir && is_image_extension(p) {
-                let normalized = normalize_image_for_agent(p);
-                let name = if candidate.name.is_empty() {
-                    normalized
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("image.png")
-                        .to_string()
-                } else {
-                    candidate.name.clone()
-                };
-                images.push((normalized, name));
-            } else {
+            if candidate.is_dir {
                 files.push(idx);
+                continue;
+            }
+            match classify_attachment_path(p) {
+                ImageIntakeKind::RasterImage => {
+                    if candidate.size == Some(0) {
+                        problems.push(tr!(
+                            "agentSession",
+                            "imageUnreadable",
+                            name = candidate.name.as_str()
+                        ));
+                        continue;
+                    }
+                    let name = (!candidate.name.is_empty()).then(|| candidate.name.clone());
+                    images.push((p.clone(), name, false));
+                }
+                ImageIntakeKind::UnsupportedImage => {
+                    problems.push(tr!(
+                        "agentSession",
+                        "imageUnsupportedFormat",
+                        name = candidate.name.as_str()
+                    ));
+                }
+                ImageIntakeKind::FileReference => {
+                    files.push(idx);
+                }
             }
         }
-        // 先附图片（缩略图 + 光标处的「Image #N」chip），再插文件引用（orca 的
-        // `appendImageAttachments` 在 `insertFileReferences` 之前）
-        self.attach_images_with_chips(images, window, cx);
+        if !problems.is_empty() {
+            self.push_composer_notice(ComposerNoticeKind::Attachment, problems.join(" "), cx);
+        }
+        // 光栅图进后台异步准备（校验 / EXIF / 2000px 缩放 / 10 MiB 压缩 / 去重），非图片（含 SVG）插文件 pill
+        self.enqueue_images_for_preparation(images, window, cx);
         for idx in files {
             let p = &paths[idx];
             let candidate = &candidates[idx];
@@ -3322,8 +3884,26 @@ impl AgentSessionView {
             cx.stop_propagation();
             return;
         }
+        // `Ctrl+Shift+V` / `Cmd+Shift+V`：以纯文本粘贴（跳过自动图片附件与 32 KiB 长文本折叠）
+        if is_paste_as_text_shortcut(
+            &ks.key,
+            ks.modifiers.control,
+            ks.modifiers.shift,
+            ks.modifiers.alt,
+            ks.modifiers.platform,
+            cfg!(target_os = "macos"),
+        ) && self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            && self.try_paste_clipboard_attachment_with(true, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         // Esc 严格优先级链（§5.6）：
-        // 1) 关闭补全菜单 → 2) 关闭查找条 → 3) 关闭模型/模式/外观/预览/回退浮层 → 4) 取消排队编辑 → 5) 清除回复引用 → 6) 运行中打断
+        // 1) 关闭补全菜单 → 2) 关闭查找条 → 3) 关闭模型/模式/外观/预览/回退浮层 → 4) 取消排队编辑 → 5) 取消等待图片发送 → 6) 清除回复引用 → 7) 运行中打断
         if ks.key.as_str() == "escape" {
             // 取消挂起的上下文环 150ms 悬停打开定时器，防止按 Esc 后突然弹出浮卡
             self.context_hover_task = None;
@@ -3345,6 +3925,10 @@ impl AgentSessionView {
             }
             if self.editing_queued.is_some() {
                 self.cancel_edit_queued(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.cancel_held_send(cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -3444,7 +4028,9 @@ impl AgentSessionView {
             // 有附件时不进历史浏览（取回会把附件晾在一边）。orca `use-native-chat-composer-keydown.ts`
             // 「attachments make the composer non-empty」：有附件就不算空，↑ ↓ 都不翻历史
             // （B5 E2E #14 报「带图片附件空输入 ↑ 不取回」，按 orca 口径这是对的，不改）
-            ComposerNavKey::Up if self.attachments.is_empty() => {
+            ComposerNavKey::Up
+                if self.attachments.is_empty() && self.preparing_images.is_empty() =>
+            {
                 let (cur_text, on_first_line) = {
                     let inp = self.composer_input.read(cx);
                     (inp.value().to_string(), inp.cursor_position().line == 0)
@@ -3460,7 +4046,9 @@ impl AgentSessionView {
                 false
             }
             ComposerNavKey::Down
-                if self.history_cursor.is_active() && self.attachments.is_empty() =>
+                if self.history_cursor.is_active()
+                    && self.attachments.is_empty()
+                    && self.preparing_images.is_empty() =>
             {
                 let on_last_line = {
                     let inp = self.composer_input.read(cx);
@@ -3489,6 +4077,7 @@ impl AgentSessionView {
             inp.set_value(text, window, cx);
             inp.set_selected_range(len..len, cx);
         });
+        self.sync_composer_text_after_set_value(true, cx);
         self.suppress_history_exit = false;
         cx.notify();
     }
@@ -3533,20 +4122,36 @@ impl AgentSessionView {
                 cx.notify();
                 return;
             }
+            if self.cancel_held_send(cx) {
+                cx.stop_propagation();
+                return;
+            }
         }
         if let Some(action) = chat_font_size_shortcut(ks) {
             self.apply_chat_font_size_action(action, cx);
             cx.stop_propagation();
             return;
         }
-        // Ctrl/Cmd+V：剪贴板里的图片 / 文件 / 长文本转附件（焦点在面板里任何位置都认，
-        // 消费掉这次按键，输入框自己的 `Paste` 不再重复贴）
+        // Ctrl/Cmd+V 与 Ctrl/Cmd+Shift+V：焦点不在查找条/排队编辑/弹层搜索框/浮层且无交互卡挡住时，
+        // 将粘贴导向主 Composer（消费掉按键，输入框自己的 `Paste` 不再重复贴）。
         let is_paste = ks.key.eq_ignore_ascii_case("v")
             && ((cfg!(target_os = "macos") && ks.modifiers.platform)
                 || (!cfg!(target_os = "macos") && ks.modifiers.control))
             && !ks.modifiers.alt
             && !ks.modifiers.shift;
-        if is_paste && self.try_paste_clipboard_attachment(window, cx) {
+        let is_paste_as_text = is_paste_as_text_shortcut(
+            &ks.key,
+            ks.modifiers.control,
+            ks.modifiers.shift,
+            ks.modifiers.alt,
+            ks.modifiers.platform,
+            cfg!(target_os = "macos"),
+        );
+        if (is_paste || is_paste_as_text)
+            && !self.sub_input_or_overlay_focused(window, cx)
+            && !self.has_blocking_interaction(cx)
+            && self.try_paste_clipboard_attachment_with(is_paste_as_text, window, cx)
+        {
             self.focus_composer(window, cx);
             cx.stop_propagation();
             return;
@@ -3946,6 +4551,7 @@ impl AgentSessionView {
                     input.set_value(next_text, window, cx);
                     input.set_selected_range(next_cursor..next_cursor, cx);
                 });
+                this.sync_composer_text_after_set_value(false, cx);
             };
 
         match action {
@@ -3992,6 +4598,7 @@ impl AgentSessionView {
                     self.composer_input.update(cx, |input, cx| {
                         input.set_value(text, window, cx);
                     });
+                    self.sync_composer_text_after_set_value(true, cx);
                     self.completion = None;
                     self.dismissed_trigger_key = None;
                     self.handle_composer_enter_action(false, false, window, cx);
@@ -4006,6 +4613,7 @@ impl AgentSessionView {
                         input.set_value(next_text, window, cx);
                         input.set_selected_range(next_cursor..next_cursor, cx);
                     });
+                    self.sync_composer_text_after_set_value(false, cx);
                     self.completion = None;
                     self.dismissed_trigger_key = None;
                     let cmd = match command {
@@ -5498,6 +6106,8 @@ impl AgentSessionView {
             .hash(&mut h);
         self.reply_quote.is_some().hash(&mut h);
         self.attachments.len().hash(&mut h);
+        self.preparing_images.len().hash(&mut h);
+        self.held_send.is_some().hash(&mut h);
         self.interaction_card.collapsed.hash(&mut h);
         self.interaction_card.details_expanded.hash(&mut h);
         self.interaction_card.question_step.hash(&mut h);
@@ -6587,85 +7197,49 @@ fn scan_project_files(root: &Path, limit: usize) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
-/// 判定本地路径是否为支持附加的图片扩展名。
-fn is_image_extension(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    matches!(
-        ext.as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico")
-    )
-}
-
-/// 把非 PNG/JPEG/GIF/WebP 格式（如 `.bmp`/`.tiff`/`.ico`）转码为 PNG，
-/// 确保 Claude API（仅接受四种 MIME）与 Codex 均能可靠读取。转码副本落在粘贴保留目录
-/// （不再落系统临时目录被 24h 清掉，草稿 / 排队消息里的引用才不会失效）。
-fn normalize_image_for_agent(path: &Path) -> PathBuf {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    if matches!(
-        ext.as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
-    ) {
-        return path.to_path_buf();
+/// 探测剪贴板里是否有光栅图片（不含 SVG）：生产态同时查 gpui 快照与 Win32 位图格式，
+/// 测试态只看 gpui 模拟剪贴板快照，避免受测试机真实系统剪贴板污染。
+#[cfg(not(test))]
+fn composer_clipboard_has_image(item: Option<&gpui::ClipboardItem>) -> bool {
+    let has_gpui_raster = item.is_some_and(|it| {
+        it.entries()
+            .iter()
+            .any(|e| matches!(e, gpui::ClipboardEntry::Image(img) if img.format != gpui::ImageFormat::Svg))
+    });
+    if has_gpui_raster {
+        return true;
     }
-    let Ok(img) = image::open(path) else {
-        return path.to_path_buf();
-    };
-    let mut png_bytes = Vec::new();
-    if img
-        .write_to(
-            &mut std::io::Cursor::new(&mut png_bytes),
-            image::ImageFormat::Png,
-        )
-        .is_err()
+    #[cfg(windows)]
     {
-        return path.to_path_buf();
+        clipboard::win::clipboard_has_bitmap()
     }
-    new_agent_paste_path(AGENT_CONVERTED_IMAGE_PREFIX, "png")
-        .and_then(|dest| std::fs::write(&dest, &png_bytes).map(|()| dest))
-        .unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// 识别剪贴板里的单行本地图片文件路径（兼容 Windows 资源管理器「复制文件地址」带双引号的形态）。
-fn parse_clipboard_image_file_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
-        return None;
-    }
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        })
-        .unwrap_or(trimmed);
-    let path = PathBuf::from(unquoted);
-    if is_image_extension(&path) && path.is_file() {
-        Some(path)
-    } else {
-        None
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
-/// 读取剪贴板图片。生产态走 `clipboard::read_clipboard_image`（Windows 优先 Win32 `CF_DIB`/`CF_BITMAP`）；
-/// 测试态只读 GPUI 模拟剪贴板快照，避免被测试机当前真实的系统剪贴板截图污染。
+#[cfg(test)]
+fn composer_clipboard_has_image(item: Option<&gpui::ClipboardItem>) -> bool {
+    item.is_some_and(|it| {
+        it.entries()
+            .iter()
+            .any(|e| matches!(e, gpui::ClipboardEntry::Image(img) if img.format != gpui::ImageFormat::Svg))
+    })
+}
+
+/// 读取剪贴板图片。生产态优先读 gpui 已编码的非 SVG 原图（保留透明度与 GIF 动图帧），
+/// 再退 Windows Win32 `CF_DIBV5` / `CF_DIB` / `CF_BITMAP`；测试态只读 GPUI 模拟剪贴板快照。
 #[cfg(not(test))]
 fn read_composer_clipboard_image(item: Option<&gpui::ClipboardItem>) -> ClipboardImage {
-    clipboard::read_clipboard_image(item)
+    clipboard::read_clipboard_image_prefer_encoded(item)
 }
 
 #[cfg(test)]
 fn read_composer_clipboard_image(item: Option<&gpui::ClipboardItem>) -> ClipboardImage {
     let Some(image) = item.and_then(|it| {
         it.entries().iter().find_map(|entry| match entry {
-            gpui::ClipboardEntry::Image(img) => Some(img),
+            gpui::ClipboardEntry::Image(img) if img.format != gpui::ImageFormat::Svg => Some(img),
             _ => None,
         })
     }) else {
@@ -6693,7 +7267,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 解析剪贴板单行图片路径兼容引号并排除多行与不存在文件() {
+    fn 解析剪贴板图片路径兼容引号多行与file_uri并排除不存在文件() {
         let dir = std::env::temp_dir().join(format!(
             "mini-term-agent-img-path-test-{}",
             std::process::id()
@@ -6705,21 +7279,30 @@ mod tests {
         std::fs::write(&txt, b"hello").unwrap();
 
         let quoted = format!("\"{}\"", png.display());
-        assert_eq!(parse_clipboard_image_file_path(&quoted), Some(png.clone()));
         assert_eq!(
-            parse_clipboard_image_file_path(&png.to_string_lossy()),
-            Some(png.clone())
+            parse_clipboard_image_paths(&quoted, |p| p.is_file()),
+            Some(vec![png.clone()])
         );
         assert_eq!(
-            parse_clipboard_image_file_path(&txt.to_string_lossy()),
+            parse_clipboard_image_paths(&png.to_string_lossy(), |p| p.is_file()),
+            Some(vec![png.clone()])
+        );
+        assert_eq!(
+            parse_clipboard_image_paths(&txt.to_string_lossy(), |p| p.is_file()),
             None
         );
         assert_eq!(
-            parse_clipboard_image_file_path(&format!("{}\n{}", png.display(), png.display())),
+            parse_clipboard_image_paths(&format!("{}\n{}", png.display(), png.display()), |p| {
+                p.is_file()
+            }),
+            Some(vec![png.clone(), png.clone()])
+        );
+        assert_eq!(
+            parse_clipboard_image_paths(&format!("{}\n普通文本", png.display()), |p| p.is_file()),
             None
         );
         assert_eq!(
-            parse_clipboard_image_file_path("C:\\not-exists-xyz-999.png"),
+            parse_clipboard_image_paths("C:\\not-exists-xyz-999.png", |p| p.is_file()),
             None
         );
 
@@ -6736,16 +7319,17 @@ mod tests {
         img.save_with_format(&bmp_path, image::ImageFormat::Bmp)
             .unwrap();
 
-        let normalized = normalize_image_for_agent(&bmp_path);
+        let prepared = image_intake::prepare_image_for_agent(&bmp_path, None, false, true)
+            .expect("BMP 应成功转为 PNG");
         assert_eq!(
-            normalized.extension().and_then(|s| s.to_str()),
+            prepared.path.extension().and_then(|s| s.to_str()),
             Some("png"),
             "BMP 应转为 PNG"
         );
-        let bytes = std::fs::read(&normalized).unwrap();
+        let bytes = std::fs::read(&prepared.path).unwrap();
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        let _ = std::fs::remove_file(&normalized);
+        let _ = std::fs::remove_file(&prepared.path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
