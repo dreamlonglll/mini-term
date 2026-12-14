@@ -473,15 +473,14 @@ enum Mode {
 /// 从 GUI 会话输入框底部分支芯片打开时的会话目标（[`open_for_session`]）。
 ///
 /// 有它时弹窗服务的是「这个会话」而不是激活项目：「当前」按会话工作目录认（最长匹配，
-/// 见 [`session_worktree_path`]）；会话还能切目录（发首条消息前）时，整行点击与「创建后
-/// 切换」都是把会话的工作目录换过去（会话仍归原项目，worktree 项目那边按目录关联显示），
-/// 不切激活项目。会话已开聊时行不可点，顶部说明不能再切，「创建后切换」回到项目口径。
+/// 见 [`session_worktree_path`]）；整行点击与「创建后切换」都是把会话的工作目录换过去
+/// （会话仍归原项目，worktree 项目那边按目录关联显示），不切激活项目。
+///
+/// 只在会话还能切目录（发首条消息前，`AgentThreadState::workspace_switchable`）时才开：
+/// 会话开始后芯片本身不可点。弹窗是模态的，开着期间发不了消息；真去切时管理器还会再核一次。
 pub struct SessionTarget {
     /// 会话打开弹窗那一刻的工作目录。
     pub cwd: String,
-    /// 会话此刻能否切换工作目录（`AgentThreadState::workspace_switchable`）。
-    /// 弹窗是模态的，开着期间发不了消息，取打开时的快照即可；真去切时管理器还会再核一次。
-    pub switchable: bool,
     /// 把会话工作目录换到给定路径。成功返回 `true`；失败由它自己报（toast），弹窗留着。
     pub switch: Rc<dyn Fn(String, &mut App) -> bool>,
 }
@@ -541,12 +540,9 @@ struct WorktreeModal {
 }
 
 impl WorktreeModal {
-    /// 会话能切目录时的切换回调（整行点击与「创建后切换」共用）。
+    /// 会话入口的切换回调（整行点击与「创建后切换」共用）；项目 / Git 面板入口为 `None`。
     fn session_switch(&self) -> Option<Rc<dyn Fn(String, &mut App) -> bool>> {
-        self.session
-            .as_ref()
-            .filter(|session| session.switchable)
-            .map(|session| session.switch.clone())
+        self.session.as_ref().map(|session| session.switch.clone())
     }
 }
 
@@ -1082,13 +1078,9 @@ fn render_body(state: &Entity<WorktreeModal>, window: &mut Window, cx: &mut App)
     if let Some(err) = &s.load_error {
         root = root.child(git_ui::error_block(err.clone()));
     }
-    // 会话入口:先说清楚点行是切会话的工作目录,还是会话已开聊、不能再切
-    if let Some(session) = &s.session {
-        root = root.child(if session.switchable {
-            git_ui::hint_line(t("agentSession", "workspacePickerHeader"))
-        } else {
-            git_ui::notice_line(t("agentSession", "workspaceLocked"), ui::color_warning())
-        });
+    // 会话入口:先说清楚点行是切会话的工作目录,不是切项目
+    if s.session.is_some() {
+        root = root.child(git_ui::hint_line(t("agentSession", "workspacePickerHeader")));
     }
     if groups.is_empty() && s.load_error.is_none() {
         return root
@@ -1529,9 +1521,8 @@ fn render_worktree_row(
     );
     let switch_target = if !wt.is_valid || is_current {
         None
-    } else if s.session.is_some() {
-        // 会话已开聊(不能切目录)时行不可点,不回落成切项目
-        s.session_switch().map(RowSwitch::Session)
+    } else if let Some(switch) = s.session_switch() {
+        Some(RowSwitch::Session(switch))
     } else {
         existing_project.map(RowSwitch::Project)
     };
@@ -2025,7 +2016,7 @@ fn render_create_section(
         &current_path,
     );
     let switch_after_create = s.switch_after_create;
-    // 会话入口且会话还能切目录:创建后切的是会话的工作目录,不是激活项目
+    // 会话入口:创建后切的是会话的工作目录,不是激活项目
     let switch_label = if s.session_switch().is_some() {
         t("worktree", "switchSessionAfterCreate")
     } else {
