@@ -26,23 +26,22 @@ use std::borrow::Cow;
 use gpui::Context;
 use mt_app_core::project_tree::worktree_project_containing;
 
-use crate::tree::{PaneState, SplitNode, StatusLight};
+use crate::tree::{PaneState, SplitNode, StatusLight, gen_id};
 
 use super::events::StoreChanged as _;
 use super::{AppStore, StoreEvent};
 
-/// 合成「关联」页签组叶子的 id 前缀(后接 worktree 项目 id)。不会与 `gen_id` 撞车。
-/// 只在 W 自己没有布局、整块只有关联页签时出现。
-const LINKED_LEAF_PREFIX: &str = "wtlink-leaf:";
-
-/// 这是不是合成的「关联」页签组叶子(终端区据此换成只读的关联组渲染)。
-pub fn is_linked_leaf_id(id: &str) -> bool {
-    id.starts_with(LINKED_LEAF_PREFIX)
-}
-
-/// worktree 项目 `project_id` 只有关联页签时那一组的叶子 id。
-pub(super) fn linked_leaf_id(project_id: &str) -> String {
-    format!("{LINKED_LEAF_PREFIX}{project_id}")
+/// 项目第一个面板的根叶子。`host_id` 是 [`AppStore::first_leaf_id_for`] 给的:屏上此刻只有
+/// 关联页签那一组时沿用它的 id,新建的页签就是在同一组里追加、而不是换了一组。
+pub(super) fn first_panel_leaf(host_id: Option<String>, pane: PaneState) -> SplitNode {
+    match host_id {
+        Some(id) => SplitNode::Leaf {
+            id,
+            active_pane_id: pane.id.clone(),
+            panes: vec![pane],
+        },
+        None => SplitNode::leaf(pane),
+    }
 }
 
 /// 用户点到前面来的那个关联页签。
@@ -153,6 +152,11 @@ impl AppStore {
     /// - 只有关联(worktree 项目自己没开过终端,最常见):整块就是一组关联页签;
     /// - 两边都有:关联页签排在宿主组(第一个分组)最前面,W 自己的页签跟在后面。宿主组显示
     ///   哪一页:用户点过关联页签且宿主组自己的活动页签此后没变 → 那个关联页签;否则照旧。
+    ///
+    /// 两种摆法之间来回(新建第一个终端 / 关掉最后一个)时,这一组的叶子 id 不变:合成的那一组
+    /// 沿用上次宿主组的 id(没有过就现起一个记下),新建第一个终端也落进这个 id(见
+    /// [`Self::first_leaf_id_for`])。终端区的页签补间 / 切页签推移都按叶子 id 记状态,id 一换
+    /// 就只剩生硬的整组替换。
     pub fn display_layout(&self, project_id: &str) -> Option<Cow<'_, SplitNode>> {
         let own = self
             .project_states
@@ -169,14 +173,26 @@ impl AppStore {
             .filter(|f| panes.iter().any(|p| p.id == f.pane_id));
         let Some(own) = own else {
             let active = front.map_or_else(|| panes[0].id.clone(), |f| f.pane_id.clone());
+            let id = self
+                .linked_host_ids
+                .borrow_mut()
+                .entry(project_id.to_string())
+                .or_insert_with(|| gen_id("leaf"))
+                .clone();
             return Some(Cow::Owned(SplitNode::Leaf {
-                id: linked_leaf_id(project_id),
+                id,
                 panes,
                 active_pane_id: active,
             }));
         };
         let mut tree = own.clone();
         let host_id = host_leaf(own).map(|leaf| leaf.id().to_string());
+        if let Some(id) = host_id.as_deref() {
+            let mut memo = self.linked_host_ids.borrow_mut();
+            if memo.get(project_id).map(String::as_str) != Some(id) {
+                memo.insert(project_id.to_string(), id.to_string());
+            }
+        }
         if let Some(SplitNode::Leaf {
             panes: host_panes,
             active_pane_id,
@@ -196,6 +212,14 @@ impl AppStore {
     /// 活动项目的 [`Self::display_layout`]。
     pub fn active_display_layout(&self) -> Option<Cow<'_, SplitNode>> {
         self.display_layout(self.active_project_id.as_deref()?)
+    }
+
+    /// 项目建第一个面板时根叶子该用的 id:屏上此刻是只有关联页签的那一组 → 沿用它的 id
+    /// (新建的页签追加在同一组里),否则 `None`(照常现起)。调用方在 `panels.is_empty()`
+    /// 的分支里用,配 [`first_panel_leaf`]。
+    pub(super) fn first_leaf_id_for(&self, project_id: &str) -> Option<String> {
+        let id = self.linked_host_ids.borrow().get(project_id).cloned()?;
+        (!self.linked_panes(project_id).is_empty()).then_some(id)
     }
 
     /// 点了某个关联页签:把它摆到前面(只有关联页签时是那一组的活动页,有宿主组时是宿主组的)。
@@ -419,13 +443,18 @@ mod tests {
             assert_eq!(linked[0].pane.id, pane_id);
             assert!(s.linked_panes("p").is_empty(), "属主自己不算关联");
             assert_eq!(s.project_light_with_links("w"), StatusLight::AiWorking);
-            match s.display_layout("w").as_deref() {
+            let linked_only_id = match s.display_layout("w").as_deref() {
                 Some(SplitNode::Leaf { id, panes, .. }) => {
-                    assert!(is_linked_leaf_id(id));
                     assert_eq!(panes[0].pty_id, Some(7));
+                    id.clone()
                 }
                 other => panic!("W 没有自己的布局时整块就是关联组: {other:?}"),
-            }
+            };
+            assert!(
+                matches!(s.display_layout("w").as_deref(), Some(n) if n.id() == linked_only_id),
+                "只有关联页签的那一组每次都是同一个叶子 id"
+            );
+            assert!(s.live_node_ids().contains(&linked_only_id));
             assert!(
                 s.project_states["w"].panels.is_empty(),
                 "关联不落进 W 的布局"
@@ -441,13 +470,16 @@ mod tests {
             assert_eq!(s.attention_target("p", &pane_id), ("w".to_string(), true));
             s.active_project_id = None;
 
-            // W 自己也有终端:关联页签并进 W 的那一组、排在最前面,W 自己的页签跟在后面;
-            // 宿主组照旧显示 W 自己的活动页签,W 的树里一个字都不多
+            // W 新建第一个终端:落进同一个叶子 id(页签进出的动画接得上),关联页签排在最前面、
+            // W 自己的页签跟在后面;宿主组照旧显示 W 自己的活动页签,W 的树里一个字都不多
             let own = terminal(8);
             let own_id = own.id.clone();
+            let host_id = s.first_leaf_id_for("w");
+            assert_eq!(host_id.as_deref(), Some(linked_only_id.as_str()));
             let wstate = s.project_states.get_mut("w").unwrap();
-            let panel = ProjectPanel::new(SplitNode::leaf(own));
+            let panel = ProjectPanel::new(first_panel_leaf(host_id, own));
             let own_leaf_id = panel.layout.id().to_string();
+            assert_eq!(own_leaf_id, linked_only_id);
             wstate.active_panel_id = Some(panel.id.clone());
             wstate.panels.push(panel);
             match s.display_layout("w").as_deref() {
@@ -507,6 +539,18 @@ mod tests {
             s.drop_linked_front_for("w", &added_id);
             assert!(!s.host_shows_linked("w"));
 
+            // W 关光了自己的终端:又只剩关联页签,仍是刚才那一组的叶子 id(关闭的动画接得上)
+            let wstate = s.project_states.get_mut("w").unwrap();
+            let saved = std::mem::take(&mut wstate.panels);
+            let saved_active = wstate.active_panel_id.take();
+            assert!(matches!(
+                s.display_layout("w").as_deref(),
+                Some(SplitNode::Leaf { id, panes, .. }) if id == &own_leaf_id && panes.len() == 1
+            ));
+            let wstate = s.project_states.get_mut("w").unwrap();
+            wstate.panels = saved;
+            wstate.active_panel_id = saved_active;
+
             // 会话结束:关联撤掉
             s.apply_ai_cwd(
                 mt_ai::PaneCwd {
@@ -516,10 +560,10 @@ mod tests {
                 cx,
             );
             assert!(s.linked_panes("w").is_empty());
-            assert!(matches!(
-                s.display_layout("w").as_deref(),
-                Some(SplitNode::Leaf { id, .. }) if !is_linked_leaf_id(id)
-            ));
+            assert!(
+                matches!(s.display_layout("w"), Some(Cow::Borrowed(_))),
+                "没有关联时原样借出 W 自己的布局"
+            );
             // 没关联了:完成标回到属主自己
             assert_eq!(s.attention_target("p", &pane_id), ("p".to_string(), false));
         });

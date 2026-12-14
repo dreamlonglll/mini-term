@@ -143,9 +143,11 @@ impl AppStore {
 
         // 缺省锚点与快捷键取目标同一条回落链(`active_pane_id`)
         let anchor = anchor_pane_id.or_else(|| self.active_pane_id(project_id));
+        // worktree 项目屏上只有关联页签时,第一个终端落进那一组(同一个叶子 id,见 `worktree_link`)
+        let host_id = self.first_leaf_id_for(project_id);
         let state = self.project_states.get_mut(project_id)?;
         if state.panels.is_empty() {
-            let panel = ProjectPanel::new(SplitNode::leaf(pane));
+            let panel = ProjectPanel::new(super::worktree_link::first_panel_leaf(host_id, pane));
             state.active_panel_id = Some(panel.id.clone());
             state.panels.push(panel);
         } else {

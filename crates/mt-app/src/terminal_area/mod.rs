@@ -822,7 +822,12 @@ impl Render for TerminalArea {
                 && prev_project == project_id
                 && self.animations_enabled(cx)
             {
-                let panel_changed = prev_panel != active_panel_id;
+                // 「没有面板」↔ 有面板不算切面板:只有 worktree 项目自己没开终端、屏上只有关联
+                // 页签时才会出现「没有面板」(否则早在上面空态那里就返回了)。新建第一个终端 /
+                // 关掉最后一个只是那一组多了 / 少了一个页签,该播的是页签的进出,不是整块推移
+                let panel_changed = prev_panel != active_panel_id
+                    && !prev_panel.is_empty()
+                    && !active_panel_id.is_empty();
                 let swap: Option<(f32, AreaMotion, AreaExitSrc)> = if panel_changed {
                     let old_i = panel_order.iter().position(|id| *id == prev_panel);
                     let new_i = panel_order.iter().position(|id| *id == active_panel_id);

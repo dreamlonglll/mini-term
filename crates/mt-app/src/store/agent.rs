@@ -335,9 +335,11 @@ impl AppStore {
             self.set_active_project(project_id, cx);
         }
         let anchor = anchor_pane_id.or_else(|| self.active_pane_id(project_id));
+        // worktree 项目屏上只有关联页签时,第一个会话落进那一组(同一个叶子 id,见 `worktree_link`)
+        let host_id = self.first_leaf_id_for(project_id);
         let state = self.project_states.get_mut(project_id)?;
         if state.panels.is_empty() {
-            let panel = ProjectPanel::new(SplitNode::leaf(pane));
+            let panel = ProjectPanel::new(super::worktree_link::first_panel_leaf(host_id, pane));
             state.active_panel_id = Some(panel.id.clone());
             state.panels.push(panel);
         } else {
@@ -467,10 +469,12 @@ impl AppStore {
         self.sync_agent_summaries();
         let pane = self.build_agent_pane(&created.id)?;
         let pane_id = pane.id.clone();
+        // worktree 项目屏上只有关联页签时,第一个会话落进那一组(同一个叶子 id,见 `worktree_link`)
+        let host_id = self.first_leaf_id_for(project_id);
 
         let state = self.project_states.get_mut(project_id)?;
         if state.panels.is_empty() {
-            let panel = ProjectPanel::new(SplitNode::leaf(pane));
+            let panel = ProjectPanel::new(super::worktree_link::first_panel_leaf(host_id, pane));
             state.active_panel_id = Some(panel.id.clone());
             state.panels.push(panel);
         } else {

@@ -16,7 +16,6 @@ use crate::tree::{ProjectPanel, SplitNode};
 
 use super::events::StoreChanged;
 use super::pure::collect_node_ids;
-use super::worktree_link::linked_leaf_id;
 use super::{AppStore, ConfigSection, StoreEvent};
 
 /// 提交详情栏的缺省宽度:比抽屉缺省的 340 宽一截,正文与带行数的文件行都摆得开。
@@ -69,6 +68,8 @@ impl AppStore {
         pane.custom_title = custom_title;
         let pane_id = pane.id.clone();
         let pty_id = pane.pty_id;
+        // worktree 项目屏上只有关联页签时,第一个终端落进那一组(同一个叶子 id,见 `worktree_link`)
+        let host_id = self.first_leaf_id_for(project_id);
 
         let Some(state) = self.project_states.get_mut(project_id) else {
             // 项目在起 PTY 期间被移除了 —— 新 PTY 无处安放,显式回收
@@ -79,7 +80,7 @@ impl AppStore {
         };
         if state.panels.is_empty() {
             // 项目还一个终端都没有:新建面板(含根叶子),否则终端区仍是空白
-            let panel = ProjectPanel::new(SplitNode::leaf(pane));
+            let panel = ProjectPanel::new(super::worktree_link::first_panel_leaf(host_id, pane));
             state.active_panel_id = Some(panel.id.clone());
             state.panels.push(panel);
         } else {
@@ -444,13 +445,14 @@ impl AppStore {
     /// 全部项目里活着的 split/leaf 节点 id —— 供 `TerminalArea` 回收分隔条状态。
     pub fn live_node_ids(&self) -> HashSet<String> {
         let mut out = HashSet::new();
-        for (project_id, state) in &self.project_states {
+        for state in self.project_states.values() {
             for layout in state.layouts() {
                 collect_node_ids(layout, &mut out);
             }
-            // worktree 项目里只有关联页签时合成的那一组:不在任何一棵树里,但页签栏的滚动状态要留着
-            out.insert(linked_leaf_id(project_id));
         }
+        // worktree 项目里只有关联页签时合成的那一组:不在任何一棵树里,但页签栏的滚动 / 补间状态
+        // 要留着(它与之后新建的第一个终端共用这个 id,见 `worktree_link`)
+        out.extend(self.linked_host_ids.borrow().values().cloned());
         out
     }
 

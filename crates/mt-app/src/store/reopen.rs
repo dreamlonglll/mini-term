@@ -138,6 +138,8 @@ impl AppStore {
         let pane = reopened_pane(&entry, reopen_resumes(&entry, auto_resume, remote));
         let pane_id = pane.id.clone();
         let focused = self.active_pane_id(project_id);
+        // worktree 项目屏上只有关联页签时,重开的这个落进那一组(同一个叶子 id,见 `worktree_link`)
+        let host_id = self.first_leaf_id_for(project_id);
         let Some(state) = self.project_states.get_mut(project_id) else {
             return;
         };
@@ -152,7 +154,9 @@ impl AppStore {
                 .node_mut(&leaf_id)
                 .is_some_and(|leaf| insert_into_leaf(leaf, pane, index)),
             ReopenSlot::NewPanel => {
-                let panel = ProjectPanel::new(SplitNode::leaf(pane));
+                let host_id = host_id.filter(|_| state.panels.is_empty());
+                let panel =
+                    ProjectPanel::new(super::worktree_link::first_panel_leaf(host_id, pane));
                 state.active_panel_id = Some(panel.id.clone());
                 state.panels.push(panel);
                 true

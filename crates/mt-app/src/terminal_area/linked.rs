@@ -5,13 +5,15 @@
 //! 发消息都和在属主那边一模一样。关联页签只是「借来看」的:不能拖、没有关闭钮,页签里带一枚
 //! 「关联」徽标、副段是属主项目名 —— 拖动 / 关闭归属主布局管,在这里做会把属主的树改乱。
 //!
-//! 两种摆法:
-//! - worktree 自己一个终端都没有:整块只有关联页签,走这里的 [`TerminalArea::render_linked_leaf`]
-//!   (页签后面的「+」新建归本 worktree 项目,右侧 `↗` 跳回属主);
-//! - worktree 有自己的布局:关联页签排在它第一个分组的最前面,那一组走普通渲染,只是遇到关联
-//!   页签改用 [`linked_tab_chip`] 画(见 `tab_bar.rs`),点了它这一组就临时显示它。
+//! 两种摆法都走普通分组的渲染(`leaf.rs` / `tab_bar.rs`),而且是**同一个叶子**(store 保证
+//! 两种摆法之间来回时叶子 id 不变),新建第一个终端 / 关掉最后一个时页签进出、切页签推移的
+//! 动画与普通分组一模一样:
+//! - worktree 自己一个终端都没有:整块只有关联页签,后面的「+」新建归本 worktree 项目;
+//! - worktree 有自己的布局:关联页签排在它第一个分组的最前面,自己的页签跟在后面。
+//!
+//! 普通渲染里靠 [`linked_owners`] 认出关联页签,改用 [`linked_tab_chip`] 画;点了它这一组就临时
+//! 显示它,右侧控件簇换成跳回属主的 `↗`([`TerminalArea::linked_jump_button`])。
 
-use super::leaf::{LeafBody, leaf_body_layer};
 use super::*;
 
 /// 一个关联页签胶囊要的全部东西(显示数据先从 store 摘成 owned,点击回调要往闭包里搬)。
@@ -62,34 +64,41 @@ impl<'a> LinkedChip<'a> {
 
 /// 这一组里拼进来的关联页签:pane id → 属主项目 id。
 ///
-/// - 只有关联页签的合成组(`is_linked_leaf_id`):全部都是;
-/// - 普通分组:显示的页签比本项目树里这一组多出来的那几个(只有宿主组会有)。绝大多数组一个都
-///   没有 —— 两边页签数一样就直接返回空表,不去算关联。
+/// - 这一组在本项目活动布局里:显示的页签比树里这一组多出来的那几个(只有宿主组会有)。绝大多数
+///   组一个都没有 —— 两边页签数一样就直接返回空表,不去算关联;
+/// - 不在(本项目还没有布局、屏上只有关联页签的那一组,或切面板时出场的旧面板):不在本项目
+///   任何面板里的那几个。出场的旧面板里的 pane 都在本项目里,一个也不算。
 pub(super) fn linked_owners(
     store: &AppStore,
     project_id: &str,
     leaf_id: &str,
     panes: &[PaneState],
 ) -> HashMap<String, String> {
-    let extra: Vec<&str> = if crate::store::is_linked_leaf_id(leaf_id) {
-        panes.iter().map(|p| p.id.as_str()).collect()
-    } else {
-        let own = store
-            .project_state(project_id)
-            .and_then(|s| s.active_layout())
-            .and_then(|l| l.node(leaf_id));
-        let Some(SplitNode::Leaf { panes: own, .. }) = own else {
-            return HashMap::new();
-        };
-        if own.len() == panes.len() {
-            return HashMap::new();
+    let state = store.project_state(project_id);
+    let extra: Vec<&str> = match state
+        .and_then(|s| s.active_layout())
+        .and_then(|l| l.node(leaf_id))
+    {
+        Some(SplitNode::Leaf { panes: own, .. }) => {
+            if own.len() == panes.len() {
+                return HashMap::new();
+            }
+            panes
+                .iter()
+                .filter(|p| !own.iter().any(|o| o.id == p.id))
+                .map(|p| p.id.as_str())
+                .collect()
         }
-        panes
+        Some(SplitNode::Split { .. }) => return HashMap::new(),
+        None => panes
             .iter()
-            .filter(|p| !own.iter().any(|o| o.id == p.id))
+            .filter(|p| state.is_none_or(|s| s.pane(&p.id).is_none()))
             .map(|p| p.id.as_str())
-            .collect()
+            .collect(),
     };
+    if extra.is_empty() {
+        return HashMap::new();
+    }
     let owners: HashMap<String, String> = store
         .linked_panes(project_id)
         .into_iter()
@@ -240,166 +249,5 @@ impl TerminalArea {
                     store.activate_pane(&jump_owner, &jump_pane, window, cx);
                 });
             }))
-    }
-
-    /// worktree 自己一个终端都没有时,整块只有关联页签的那一组。
-    pub(super) fn render_linked_leaf(
-        &mut self,
-        node: &SplitNode,
-        project_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let SplitNode::Leaf {
-            id: leaf_id,
-            panes,
-            active_pane_id,
-        } = node
-        else {
-            return div().into_any_element();
-        };
-        let Some(active) = panes
-            .iter()
-            .find(|p| &p.id == active_pane_id)
-            .or_else(|| panes.first())
-            .cloned()
-        else {
-            return div().into_any_element();
-        };
-
-        // GUI 会话视图懒建(冷恢复后属主还没显示过它时,视图实体还不存在)
-        if let Some(sid) = active.agent_session_id.as_ref()
-            && self.store.read(cx).agent_view(sid).is_none()
-        {
-            let sid = sid.clone();
-            self.store.update(cx, |store, cx| {
-                store.ensure_agent_view(&sid, window, cx);
-            });
-        }
-
-        // 状态灯先画好(转圈灯要可变借 `cx`,下面 store 一直借着 `*cx`)
-        let status_dots: Vec<Option<AnyElement>> = panes
-            .iter()
-            .map(|p| {
-                let light = p.light();
-                (light != StatusLight::Idle).then(|| {
-                    self.spin_dots
-                        .dot(format!("linked-tab:{}", p.id), light, px(11.0), cx)
-                })
-            })
-            .collect();
-
-        let store = self.store.read(cx);
-        let owners = linked_owners(store, project_id, leaf_id, panes);
-        let active_owner = owners.get(&active.id).cloned().unwrap_or_default();
-        let project_name = store
-            .project(project_id)
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        let body = if let Some(sid) = active.agent_session_id.as_ref() {
-            store.agent_view(sid).cloned().map(LeafBody::Agent)
-        } else {
-            active
-                .pty_id
-                .and_then(|id| store.terminal(id))
-                .cloned()
-                .map(LeafBody::Terminal)
-        };
-
-        // 不撑满:「+」要紧跟在最后一个页签后面(与普通分组同一个位置),页签多了再横向滚动
-        let mut strip = div()
-            .id(SharedString::from(format!("linked-strip-{leaf_id}")))
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .h_full()
-            .min_w(px(0.0))
-            .overflow_x_scroll();
-        for (pane, status) in panes.iter().zip(status_dots) {
-            let owner = owners.get(&pane.id).cloned().unwrap_or_default();
-            let mut spec = LinkedChip::collect(store, pane, project_id, owner);
-            let is_active = pane.id == active.id;
-            spec.is_active = is_active;
-            spec.elevated = is_active;
-            spec.status = status;
-            strip = strip.child(linked_tab_chip(spec, cx));
-        }
-
-        // 「+」:在**本 worktree 项目自己**的布局里新建终端 / AI 会话(与普通分组的「+」同一套
-        // 胶囊菜单)。没有它屏上就无处新建;建好后本项目有了自己的分组,关联页签并进那一组的最前面、
-        // 新建的跟在后面。不给锚点:这组的 pane 都归别的项目,按本项目的活动 pane 回落
-        let pid_new = project_id.to_string();
-        let new_btn = div()
-            .id(SharedString::from(format!("linked-new-{leaf_id}")))
-            .w(px(TAB_CHIP_H))
-            .h(px(TAB_CHIP_H))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(ui::radius_md())
-            .cursor_pointer()
-            .text_color(ui::text_muted())
-            .hover(|el| {
-                el.bg(ui::with_alpha(ui::text_muted(), 0.12))
-                    .text_color(ui::accent())
-            })
-            .wave_rounded(ui::radius_md())
-            .tip(tr!(
-                "terminalArea",
-                "linkedNewTip",
-                project = project_name.as_str()
-            ))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                open_new_item_menu(&this.store, &pid_new, None, event, window, cx);
-            }))
-            .child("+");
-
-        let jump_btn = self
-            .linked_jump_button(leaf_id, &active_owner, &active.id, cx)
-            .ml_auto();
-
-        let bar = div()
-            .id(SharedString::from(format!("linked-bar-{leaf_id}")))
-            .flex()
-            .items_center()
-            .flex_none()
-            .gap(px(4.0))
-            .px(px(6.0))
-            .h(px(TAB_BAR_H))
-            .border_b_1()
-            .border_color(ui::border_subtle())
-            .text_size(ui::font_px(12.0))
-            .child(strip)
-            .child(new_btn)
-            .child(jump_btn);
-
-        let focus_owner = active_owner;
-        let focus_pane = active.id.clone();
-        let is_agent = active.agent_session_id.is_some();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(bar)
-            .child(
-                div()
-                    .id(SharedString::from(format!("linked-body-{leaf_id}")))
-                    .flex_1()
-                    .relative()
-                    .overflow_hidden()
-                    // 终端主体:点一下记逻辑焦点(键盘焦点终端视图自己会抢)。GUI 会话视图
-                    // 自己管焦点,与普通分组同口径不挂
-                    .when(!is_agent, |el| {
-                        el.on_click(cx.listener(move |this, _event, window, cx| {
-                            this.store.update(cx, |store, cx| {
-                                store.focus_pane(&focus_owner, &focus_pane, window, cx)
-                            });
-                        }))
-                    })
-                    .child(leaf_body_layer(body, None, None)),
-            )
-            .into_any_element()
     }
 }

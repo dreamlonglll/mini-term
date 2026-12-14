@@ -469,6 +469,14 @@ impl TerminalArea {
         // worktree 项目的宿主组里拼进来的关联页签(见 `store::worktree_link`):排在最前面,
         // 换成只读的关联胶囊画(不能拖、没有 ×、带「关联」徽标)
         let linked = linked_owners(store, project_id, leaf_id, panes);
+        // 有关联页签的这一组,「+」点出来的归本 worktree 项目(不是那些页签的属主):提示里点明
+        let linked_new_tip = (!linked.is_empty()).then(|| {
+            let name = store
+                .project(project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            tr!("terminalArea", "linkedNewTip", project = name.as_str())
+        });
 
         for (idx, pane) in panes.iter().enumerate() {
             let is_active = pane.id == active.id;
@@ -907,6 +915,7 @@ impl TerminalArea {
                     .text_color(ui::accent())
             })
             .wave_rounded(ui::radius_md())
+            .when_some(linked_new_tip, |el, tip| el.tip(tip))
             // 左键单击直接弹「终端 / AI 会话 (GUI) / AI 启动器」胶囊分组菜单；
             // 仅剩唯一选项时（如远程项目单 shell）直开，不多点一下。
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {

@@ -705,11 +705,9 @@ impl TerminalArea {
         else {
             return div().into_any_element();
         };
-        // worktree 项目里合成的「关联」页签组:借属主的 pane 来显示,走只读的那套渲染
-        if crate::store::is_linked_leaf_id(leaf_id) {
-            return self.render_linked_leaf(node, project_id, window, cx);
-        }
-
+        // worktree 项目里的关联页签(只有关联页签的那一组也一样)走的就是这条普通渲染:同一个
+        // 叶子、同一套页签补间 / 切页签推移,新建第一个终端 / 关掉最后一个时动画才与普通分组
+        // 一致。关联页签的区别在 `linked_owners` 认出它们之后各处分别处理
         let active = panes
             .iter()
             .find(|p| &p.id == active_pane_id)
@@ -748,9 +746,14 @@ impl TerminalArea {
         // 出场层的旧实体(旧 pane 还没起 PTY/视图时出场层只好省略;旧 pane 已不在本组 ——
         // 关掉了 / 拖去别的组 —— 时过渡记录里压根没有它,只播进场)
         let exit_body = tab_swap.as_ref().and_then(|(_, _, old)| {
-            let old_pane = store
-                .project_state(project_id)
-                .and_then(|s| s.pane(old.as_deref()?))?;
+            let old = old.as_deref()?;
+            // 先在这一组显示的页签里找:关联页签不在本项目的树里(从关联页签切走 / 新建第一个
+            // 终端盖住它时,出场的就是它)
+            let old_pane = panes.iter().find(|p| p.id == old).or_else(|| {
+                store
+                    .project_state(project_id)
+                    .and_then(|s| s.pane(old))
+            })?;
             if let Some(sid) = old_pane.agent_session_id.as_ref() {
                 store.agent_view(sid).cloned().map(LeafBody::Agent)
             } else {

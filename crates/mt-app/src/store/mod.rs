@@ -91,7 +91,6 @@ pub use mt_service::store::{
 };
 pub use projects::worktree_dismiss_key;
 pub use ssh::SshSaveError;
-pub use worktree_link::is_linked_leaf_id;
 
 // 纯函数与它们的类型原本就住在 store.rs 顶层;拆进 `pure` 后原样再导出,
 // `crate::store::Xxx` 这条对外路径一字不变(全仓其它文件零改动的前提)。
@@ -183,6 +182,11 @@ pub struct AppStore {
     ai_cwds: HashMap<u32, String>,
     /// worktree 项目 id → 用户点到前面来的那个关联页签(纯运行时,见 `worktree_link::LinkedFront`)。
     linked_front: HashMap<String, worktree_link::LinkedFront>,
+    /// worktree 项目 id → 关联页签所在那一组(宿主组)的叶子 id(纯运行时)。只有关联页签时合成的
+    /// 那一组沿用它,新建第一个终端时也落进同一个 id —— 这一组从头到尾是同一个叶子,页签进出的
+    /// 动画才接得上(见 `worktree_link::AppStore::display_layout`)。`display_layout` 是读路径
+    /// (渲染时调),所以包一层 `RefCell`。
+    linked_host_ids: std::cell::RefCell<HashMap<String, String>>,
 
     next_pty_id: u32,
     ai: AiBridge,
@@ -420,6 +424,7 @@ impl AppStore {
             pending_forks: HashMap::new(),
             ai_cwds: HashMap::new(),
             linked_front: HashMap::new(),
+            linked_host_ids: Default::default(),
             next_pty_id: 1,
             ai,
             // 真正的配色在 `apply_theme_from_config` 里装配(要 `&mut App` 取系统
