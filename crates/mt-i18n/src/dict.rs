@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2739;
+pub const ZH_ENTRY_COUNT: usize = 2738;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2739;
+pub const EN_ENTRY_COUNT: usize = 2738;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -249,7 +249,6 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("noticeSetPermissionFailed", "切换权限模式失败：{err}"),
     ("noticeStopTaskFailed", "停止后台任务失败：{err}"),
     ("openFile", "打开文件"),
-    ("openInTerminal", "在终端打开"),
     ("partialDiff", "部分差异"),
     ("pasteImageFailed", "没能读取剪贴板里的图片"),
     ("pasteNotSaved", "粘贴未保存"),
@@ -839,7 +838,6 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("noticeSetPermissionFailed", "Couldn't change the permission mode: {err}"),
     ("noticeStopTaskFailed", "Couldn't stop the background task: {err}"),
     ("openFile", "Open file"),
-    ("openInTerminal", "Open in terminal"),
     ("partialDiff", "Partial diff"),
     ("pasteImageFailed", "Couldn't read the image on the clipboard"),
     ("pasteNotSaved", "Paste not saved"),

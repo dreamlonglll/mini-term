@@ -32,7 +32,7 @@ pub(super) const ICON_CHEVRON_DOWN: &[Shape] = &[Shape::line(
     Geom::Polyline(&[(u(4.0), u(6.0)), (u(8.0), u(10.0)), (u(12.0), u(6.0))]),
 )];
 
-/// 终端 `>_`（Shell 工具 & 顶栏在终端打开）。
+/// 终端 `>_`（Shell 工具 / 后台任务名册里的命令行）。
 pub(super) const ICON_TERMINAL: &[Shape] = &[
     Shape::line(
         Ink::Current,

@@ -6,7 +6,7 @@
 //!  ├─ Timeline (ChatScroller 虚拟列表 + 居中对话流 + 增量冻结 Markdown + 聚合 WorkLog + 右侧导航 rail
 //!  │            + 「回到最新」32px 圆钮；最小高度 clamp(20, 40%, 65) 个 spacing 单位)
 //!  ├─ Dock (分级收缩：任务清单 / diff / 交互卡 / 引用条 / 排队卡 / 输入框；有待处理交互时卡片顶替输入框)
-//!  ├─ Header (24px 透明叠加条，只有右侧图标钮：在终端打开 / ⚙ 聊天设置下拉菜单)
+//!  ├─ Header (24px 透明叠加条，只有右侧 ⚙ 聊天设置下拉菜单钮)
 //!  ├─ ChatFindBar (可选 Ctrl+F 会话内查找条)
 //!  └─ Overlays (Rewind 确认浮层 / 拖拽遮罩 / 图片大图预览 / pane 右键菜单)
 //! ```
@@ -165,7 +165,7 @@ use diff_view::DiffStateCache;
 use icons::{
     ICON_ALERT, ICON_ARROW_DOWN, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLIPBOARD, ICON_CLOSE,
     ICON_COPY, ICON_LIST_CHECKS, ICON_MESSAGE_SQUARE, ICON_MINUS, ICON_PAPERCLIP, ICON_PLUS,
-    ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, ICON_TERMINAL, icon,
+    ICON_RESET, ICON_REWIND, ICON_SEARCH, ICON_SETTINGS, icon,
 };
 use interaction::InteractionCardState;
 use scroller::ChatScrollerState;
@@ -5036,21 +5036,9 @@ impl AgentSessionView {
         });
     }
 
-    fn open_cwd_in_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(st) = self.snapshot(cx) else {
-            return;
-        };
-        let cwd_str = st.cwd.to_string_lossy().into_owned();
-        let pid = st.project_id.clone();
-        let anchor = Some(self.id.tracker_id());
-        self.store.update(cx, |store, cx| {
-            let _ = store.new_terminal_with_cwd(&pid, None, anchor, Some(cwd_str), window, cx);
-        });
-    }
-
     /// 24px 透明叠加顶栏（orca `NativeChatPaneHeader` + `.pane-title-bar[data-chromeless]`）。
     ///
-    /// 只有右侧图标钮簇（在终端打开 / ⚙ 聊天设置）：每枚 18×24、图标 12px，前景 50% → 悬停 100%；
+    /// 只有右侧一枚 ⚙ 聊天设置图标钮：18×24、图标 12px，前景 50% → 悬停 100%；
     /// 面板获焦（`data-active-pane`）或指针在顶栏上时显出，否则透明。图标后垫一圈画布色圆底，
     /// 压在首行文字上也看得清（`::before` 径向渐变的近似：外圈半透明 + 内圈实心）。
     fn render_header(
@@ -5140,14 +5128,6 @@ impl AgentSessionView {
                     .items_center()
                     .opacity(if active { 1.0 } else { 0.0 })
                     .group_hover(header_group, |s| s.opacity(1.0))
-                    .child(
-                        button("agent-open-terminal-btn", ICON_TERMINAL)
-                            .tip(t("agentSession", "openInTerminal"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_cwd_in_terminal(window, cx);
-                            })),
-                    )
                     .child(
                         button("agent-chat-settings-btn", ICON_SETTINGS)
                             .child(settings_probe)
@@ -5991,11 +5971,9 @@ impl AgentSessionView {
         } else {
             typo.sp(if compact { 2.0 } else { 6.0 })
         };
-        // 左右至少让出叠加顶栏右侧的按钮簇（`>_` / ⚙，两枚 18px + 顶栏 2px 内边距），两边对称保持居中：
+        // 左右至少让出叠加顶栏右侧的 ⚙ 按钮（18px + 顶栏 2px 内边距），两边对称保持居中：
         // 窄面板（约 200px）里空态标题贴顶排时右端会压到按钮下面（B5 E2E 200×220）
-        let pad_x = typo
-            .sp(6.0)
-            .max(px(2.0 * PANE_HEADER_BUTTON_WIDTH_PX + 4.0));
+        let pad_x = typo.sp(6.0).max(px(PANE_HEADER_BUTTON_WIDTH_PX + 4.0));
         div()
             .size_full()
             .min_h(px(0.0))
