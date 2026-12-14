@@ -209,7 +209,11 @@ fn 同一张截图连贴字节去重_不同像素截图独立保留(cx: &mut gpu
     }
 
     let after_dup = view.read_with(&*vcx, |v, _| image_row(&v.attachments));
-    assert_eq!(after_dup.len(), 1, "同一张截图连贴两次应字节去重为 1 张缩略图");
+    assert_eq!(
+        after_dup.len(),
+        1,
+        "同一张截图连贴两次应字节去重为 1 张缩略图"
+    );
     assert_eq!(composer_text(vcx, &view), "[Image #1] [Image #1] ");
 
     // 同尺寸不同像素截图：不得误去重
@@ -237,7 +241,9 @@ fn 同一张截图连贴字节去重_不同像素截图独立保留(cx: &mut gpu
 
 /// 4. SVG 走 `@file` 引用、`.heic` 报不支持格式、损坏/空 PNG 报无法读取且不进附件条。
 #[gpui::test]
-fn svg走文件引用_不支持格式与损坏图明确报错不进附件条(cx: &mut gpui::TestAppContext) {
+fn svg走文件引用_不支持格式与损坏图明确报错不进附件条(
+    cx: &mut gpui::TestAppContext,
+) {
     let dir = temp_test_dir("classify");
     let svg = dir.join("diagram.svg");
     std::fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
@@ -274,15 +280,20 @@ fn svg走文件引用_不支持格式与损坏图明确报错不进附件条(cx:
         )
     });
 
-    assert!(atts.is_empty(), "SVG、HEIC 与损坏 PNG 都不应作为光栅图附件入列");
     assert!(
-        tokens
-            .iter()
-            .any(|k| matches!(k, InlinePillKind::File { rel_path } if rel_path.ends_with("diagram.svg"))),
+        atts.is_empty(),
+        "SVG、HEIC 与损坏 PNG 都不应作为光栅图附件入列"
+    );
+    assert!(
+        tokens.iter().any(
+            |k| matches!(k, InlinePillKind::File { rel_path } if rel_path.ends_with("diagram.svg"))
+        ),
         "SVG 应转为 @file 行内引用: {tokens:?}"
     );
     assert!(
-        notices.iter().any(|(k, _)| *k == ComposerNoticeKind::Attachment),
+        notices
+            .iter()
+            .any(|(k, _)| *k == ComposerNoticeKind::Attachment),
         "HEIC / 损坏图应在输入卡提示条报错: {notices:?}"
     );
 
@@ -324,7 +335,9 @@ fn 超2000px大图后台自动缩放且不改原文件(cx: &mut gpui::TestAppCon
 
 /// 6. 准备中占位卡、等待发送（Held Send）、按 Esc 取消等待与点 × 取消占位卡都能正常渲染与生效。
 #[gpui::test]
-fn 准备中占位卡与等待发送横幅渲染及esc和取消交互(cx: &mut gpui::TestAppContext) {
+fn 准备中占位卡与等待发送横幅渲染及esc和取消交互(
+    cx: &mut gpui::TestAppContext,
+) {
     let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
     start_turn(&mgr, &id, "第一问");
     settle(vcx, &view);
@@ -371,7 +384,8 @@ fn 准备中占位卡与等待发送横幅渲染及esc和取消交互(cx: &mut g
         });
         let _ = window.draw(cx);
     });
-    assert!(view.read_with(&*vcx, |v, _| v.preparing_images.is_empty() && v.held_send.is_none()));
+    assert!(view.read_with(&*vcx, |v, _| v.preparing_images.is_empty()
+        && v.held_send.is_none()));
 }
 
 /// 7. 焦点停在会话内查找条时按 `Ctrl/Cmd+V`，根节点不得把剪贴板图片抢进主 Composer。
@@ -395,7 +409,8 @@ fn 查找条持焦时粘贴不被主输入框劫持(cx: &mut gpui::TestAppContex
     vcx.run_until_parked();
 
     assert!(
-        view.read_with(&*vcx, |v, _| v.attachments.is_empty() && v.preparing_images.is_empty()),
+        view.read_with(&*vcx, |v, _| v.attachments.is_empty()
+            && v.preparing_images.is_empty()),
         "查找条持焦时主 Composer 不应偷接剪贴板图片"
     );
 }
@@ -430,7 +445,11 @@ fn 多行路径与file_uri一次粘贴附多张图(cx: &mut gpui::TestAppContext
     vcx.run_until_parked();
 
     assert_eq!(composer_text(vcx, &view), "[Image #1] [Image #2] ");
-    assert_eq!(view.read_with(&*vcx, |v, _| image_row(&v.attachments)).len(), 2);
+    assert_eq!(
+        view.read_with(&*vcx, |v, _| image_row(&v.attachments))
+            .len(),
+        2
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -438,7 +457,9 @@ fn 多行路径与file_uri一次粘贴附多张图(cx: &mut gpui::TestAppContext
 /// 9. 先输入一堆文本再粘贴图片：覆盖文本中间空格前、选区替换、换行前与闭合代码围栏后插图，
 /// 确保无双空格、光标落在合理位置且不破坏 Markdown 代码块。
 #[gpui::test]
-fn 先输入文本再在中间末尾选区与代码围栏后粘贴图片(cx: &mut gpui::TestAppContext) {
+fn 先输入文本再在中间末尾选区与代码围栏后粘贴图片(
+    cx: &mut gpui::TestAppContext,
+) {
     let (view, vcx, _mgr, _id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
     settle(vcx, &view);
 
@@ -528,7 +549,9 @@ fn 先输入文本再在中间末尾选区与代码围栏后粘贴图片(cx: &mu
 /// 先输入文本 → 粘贴图片（捕获锚点）→ 后台准备期间继续打字 / 移开光标选中别处 → 图片就绪后 chip
 /// 精准落回原粘贴点，且用户实时光标与选区保持原位不被抢走。
 #[gpui::test]
-fn 粘贴图片准备期间继续打字_chip精准落回原粘贴点且不抢光标(cx: &mut gpui::TestAppContext) {
+fn 粘贴图片准备期间继续打字_chip精准落回原粘贴点且不抢光标(
+    cx: &mut gpui::TestAppContext,
+) {
     let dir = temp_test_dir("anchor-typing");
     let a = dir.join("shot.png");
     let b = dir.join("shot2.png");
@@ -634,7 +657,9 @@ fn 粘贴图片准备期间继续打字_chip精准落回原粘贴点且不抢光
 
 /// 11. 中文 IME 正在组字时后台图片准备完成：不再静默丢弃 chip，而是暂存并在组字提交后自动补插回原粘贴点。
 #[gpui::test]
-fn ime组字期间图片就绪不丢chip_组字提交后自动补插回原粘贴点(cx: &mut gpui::TestAppContext) {
+fn ime组字期间图片就绪不丢chip_组字提交后自动补插回原粘贴点(
+    cx: &mut gpui::TestAppContext,
+) {
     use gpui::EntityInputHandler as _;
 
     let dir = temp_test_dir("ime-defer");
@@ -689,7 +714,10 @@ fn ime组字期间图片就绪不丢chip_组字提交后自动补插回原粘贴
         "组字提交后暂存队列应已清空"
     );
     assert!(
-        view.read_with(&*vcx, |v, _| v.pending_image_insertions.resolve(anchor_id, "先看这里 [Image #1] 你好").is_none()),
+        view.read_with(&*vcx, |v, _| v
+            .pending_image_insertions
+            .resolve(anchor_id, "先看这里 [Image #1] 你好")
+            .is_none()),
         "补插完成后锚点应自动释放"
     );
 
@@ -698,7 +726,9 @@ fn ime组字期间图片就绪不丢chip_组字提交后自动补插回原粘贴
 
 /// 12. 同一批拖入/粘贴「图片 + 普通文件」时图片 chip 落在文件引用之前，且点击行内图片 chip 可打开大图查看器。
 #[gpui::test]
-fn 图文混拖图片落于文件引用之前_点击行内图片chip打开大图预览(cx: &mut gpui::TestAppContext) {
+fn 图文混拖图片落于文件引用之前_点击行内图片chip打开大图预览(
+    cx: &mut gpui::TestAppContext,
+) {
     let dir = temp_test_dir("mixed-and-click");
     let shot = dir.join("ui.png");
     let doc = dir.join("spec.md");
@@ -730,7 +760,10 @@ fn 图文混拖图片落于文件引用之前_点击行内图片chip打开大图
             v.open_inline_image_chip(&shot.to_string_lossy(), window, cx)
         })
     });
-    assert!(opened, "图片仍在附件栏且存在时，点击行内 chip 应打开大图预览");
+    assert!(
+        opened,
+        "图片仍在附件栏且存在时，点击行内 chip 应打开大图预览"
+    );
     assert!(
         view.read_with(&*vcx, |v, _| v.media_lightbox.is_some()),
         "点击行内图片 chip 后应呈现大图灯箱"

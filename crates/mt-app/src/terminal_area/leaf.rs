@@ -749,11 +749,10 @@ impl TerminalArea {
             let old = old.as_deref()?;
             // 先在这一组显示的页签里找:关联页签不在本项目的树里(从关联页签切走 / 新建第一个
             // 终端盖住它时,出场的就是它)
-            let old_pane = panes.iter().find(|p| p.id == old).or_else(|| {
-                store
-                    .project_state(project_id)
-                    .and_then(|s| s.pane(old))
-            })?;
+            let old_pane = panes
+                .iter()
+                .find(|p| p.id == old)
+                .or_else(|| store.project_state(project_id).and_then(|s| s.pane(old)))?;
             if let Some(sid) = old_pane.agent_session_id.as_ref() {
                 store.agent_view(sid).cloned().map(LeafBody::Agent)
             } else {

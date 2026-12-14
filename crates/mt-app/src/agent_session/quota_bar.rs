@@ -633,7 +633,11 @@ pub(super) fn render_subscription_quota_bar(
             } else {
                 win.used_compact
             };
-            let reset_text = layout.density.show_reset().then_some(win.reset_text).flatten();
+            let reset_text = layout
+                .density
+                .show_reset()
+                .then_some(win.reset_text)
+                .flatten();
             let sub_els = layout.show_subs.then(|| {
                 win.subs
                     .into_iter()
@@ -1103,7 +1107,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn 合并7d子桶与分支芯片在默认宽与窄分屏下都保持单行不换行(cx: &mut TestAppContext) {
+    fn 合并7d子桶与分支芯片在默认宽与窄分屏下都保持单行不换行(
+        cx: &mut TestAppContext,
+    ) {
         cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
         cx.update(crate::toast::init);
@@ -1202,7 +1208,10 @@ mod tests {
         let same_row = |a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>| {
             a.top() < b.bottom() && b.top() < a.bottom()
         };
-        assert!(same_row(branch, w0), "分支与 5h 同行：branch={branch:?} w0={w0:?}");
+        assert!(
+            same_row(branch, w0),
+            "分支与 5h 同行：branch={branch:?} w0={w0:?}"
+        );
         assert!(same_row(w0, w1), "5h 与 7d 同行：w0={w0:?} w1={w1:?}");
         assert!(
             same_row(w1, fable_sub),
@@ -1212,8 +1221,14 @@ mod tests {
             fable_sub.left() >= w1.left() && fable_sub.right() <= w1.right() + px(1.0),
             "Fable 子项应落在 7d 窗口内：w1={w1:?} sub={fable_sub:?}"
         );
-        assert!(branch.right() <= w0.left(), "分支在 5h 左侧：branch={branch:?} w0={w0:?}");
-        assert!(w0.right() <= w1.left(), "5h 在 7d 左侧：w0={w0:?} w1={w1:?}");
+        assert!(
+            branch.right() <= w0.left(),
+            "分支在 5h 左侧：branch={branch:?} w0={w0:?}"
+        );
+        assert!(
+            w0.right() <= w1.left(),
+            "5h 在 7d 左侧：w0={w0:?} w1={w1:?}"
+        );
         assert!(
             bar.right() <= card.right() + px(1.0),
             "额度条不溢出输入卡右缘：bar={bar:?} card={card:?}"

@@ -1390,7 +1390,8 @@ mod tests {
 
         // 引用块内的闭合围栏同样另起一行
         let quoted_fence = "> ~~~\n> x\n> ~~~";
-        let plan_qf = plan_image_chip_insertion(quoted_fence, quoted_fence.len()..quoted_fence.len());
+        let plan_qf =
+            plan_image_chip_insertion(quoted_fence, quoted_fence.len()..quoted_fence.len());
         assert_eq!(plan_qf.leading, ChipLeadingBoundary::Newline);
     }
 

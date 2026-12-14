@@ -454,13 +454,12 @@ fn is_single_line_image_url(raw: &str) -> bool {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return false;
     }
-    let path_part = lower
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
-    [".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".bmp", ".ico"]
-        .iter()
-        .any(|ext| path_part.ends_with(ext))
+    let path_part = lower.split(['?', '#']).next().unwrap_or("");
+    [
+        ".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".bmp", ".ico",
+    ]
+    .iter()
+    .any(|ext| path_part.ends_with(ext))
 }
 
 // ─── 5. 剪贴板图片路径与 `file://` URI 解析 ──────────────────────────
@@ -483,11 +482,7 @@ pub fn decode_file_uri_to_path(raw: &str) -> Option<PathBuf> {
     let decoded = percent_decode_utf8(&without_host)?;
     // Windows 盘符 URI：`file:///C:/dir/a.png` 解码成 `/C:/dir/a.png`，去掉前导 `/`
     let bytes = decoded.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         return Some(PathBuf::from(&decoded[1..]));
     }
     if decoded.is_empty() {
@@ -758,8 +753,7 @@ fn compute_single_text_edit(old_text: &str, new_text: &str) -> (usize, usize, us
 
     let max_suffix = (old_b.len() - prefix).min(new_b.len() - prefix);
     let mut suffix = 0;
-    while suffix < max_suffix
-        && old_b[old_b.len() - 1 - suffix] == new_b[new_b.len() - 1 - suffix]
+    while suffix < max_suffix && old_b[old_b.len() - 1 - suffix] == new_b[new_b.len() - 1 - suffix]
     {
         suffix += 1;
     }
@@ -885,7 +879,9 @@ mod tests {
 
     #[test]
     fn classifies_raster_svg_and_unsupported_images() {
-        for ext in ["png", "jpg", "jpeg", "JFIF", "gif", "webp", "bmp", "tif", "tiff", "ico"] {
+        for ext in [
+            "png", "jpg", "jpeg", "JFIF", "gif", "webp", "bmp", "tif", "tiff", "ico",
+        ] {
             assert_eq!(
                 classify_attachment_path(Path::new(&format!("a.{ext}"))),
                 ImageIntakeKind::RasterImage,
@@ -915,8 +911,14 @@ mod tests {
     fn fits_long_edge_to_2000px_and_builds_compression_ladder() {
         assert_eq!(fit_image_attachment_size(1920, 1080, 2000), None);
         assert_eq!(fit_image_attachment_size(2000, 2000, 2000), None);
-        assert_eq!(fit_image_attachment_size(4000, 2000, 2000), Some((2000, 1000)));
-        assert_eq!(fit_image_attachment_size(1000, 3000, 2000), Some((667, 2000)));
+        assert_eq!(
+            fit_image_attachment_size(4000, 2000, 2000),
+            Some((2000, 1000))
+        );
+        assert_eq!(
+            fit_image_attachment_size(1000, 3000, 2000),
+            Some((667, 2000))
+        );
         assert_eq!(fit_image_attachment_size(10000, 1, 2000), Some((2000, 1)));
         assert_eq!(fit_image_attachment_size(0, 100, 2000), None);
 
@@ -1115,10 +1117,18 @@ mod tests {
         assert!(exceeds_total_image_bytes(total));
         assert!(!exceeds_total_image_bytes(MAX_TOTAL_IMAGE_ATTACHMENT_BYTES));
 
-        assert!(is_paste_as_text_shortcut("v", true, true, false, false, false));
-        assert!(is_paste_as_text_shortcut("V", false, true, false, true, true));
-        assert!(!is_paste_as_text_shortcut("v", true, false, false, false, false));
-        assert!(!is_paste_as_text_shortcut("v", true, true, true, false, false));
+        assert!(is_paste_as_text_shortcut(
+            "v", true, true, false, false, false
+        ));
+        assert!(is_paste_as_text_shortcut(
+            "V", false, true, false, true, true
+        ));
+        assert!(!is_paste_as_text_shortcut(
+            "v", true, false, false, false, false
+        ));
+        assert!(!is_paste_as_text_shortcut(
+            "v", true, true, true, false, false
+        ));
     }
 
     #[test]

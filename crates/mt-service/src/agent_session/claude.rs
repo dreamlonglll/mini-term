@@ -4785,10 +4785,7 @@ mod tests {
 
     #[test]
     fn claude_image_block_uses_magic_bytes_mime_over_mismatched_extension() {
-        let dir = std::env::temp_dir().join(format!(
-            "mt-claude-magic-mime-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("mt-claude-magic-mime-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let fake_png = dir.join("actually-jpeg.png");
         // JPEG 魔数 FF D8 FF，后缀却误写成 .png
@@ -4804,7 +4801,9 @@ mod tests {
             reply_to: None,
         };
         let payload = build_claude_user_content(&sub, &[]);
-        let arr = payload.as_array().expect("带图片时应输出 content block 数组");
+        let arr = payload
+            .as_array()
+            .expect("带图片时应输出 content block 数组");
         assert_eq!(
             arr[0]["source"]["media_type"].as_str(),
             Some("image/jpeg"),

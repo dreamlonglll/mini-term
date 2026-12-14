@@ -192,7 +192,11 @@ pub(super) fn linked_tab_chip(
             },
         ))
         .child(linked_badge())
-        .child(tab_label(primary.into(), Some(owner_name.into()), is_active))
+        .child(tab_label(
+            primary.into(),
+            Some(owner_name.into()),
+            is_active,
+        ))
         // 与普通页签同理:别让这一下冒到 tab 栏的「双击空白处最大化」上
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             cx.stop_propagation();

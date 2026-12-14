@@ -237,9 +237,11 @@ impl AppStore {
             pane_id: pane_id.to_string(),
             own_active,
         };
-        if self.linked_front.get(project_id).is_some_and(|f| {
-            f.pane_id == front.pane_id && f.own_active == front.own_active
-        }) {
+        if self
+            .linked_front
+            .get(project_id)
+            .is_some_and(|f| f.pane_id == front.pane_id && f.own_active == front.own_active)
+        {
             return;
         }
         self.linked_front.insert(project_id.to_string(), front);

@@ -383,7 +383,9 @@ pub(super) fn render_composer(
     let dock_tight =
         view.dock_fit.level() >= mt_app_core::agent_session::chat_layout::DockFitLevel::Composer;
     let workspace_chip = (!dock_tight)
-        .then(|| super::workspace_chip::render_workspace_chip(view, state, tokens, typo, window, cx))
+        .then(|| {
+            super::workspace_chip::render_workspace_chip(view, state, tokens, typo, window, cx)
+        })
         .flatten();
     let quota_bar = super::quota_bar::render_subscription_quota_bar(
         state,
@@ -1477,11 +1479,11 @@ fn render_attachments_bar(
                     .items_center()
                     .justify_center()
                     .child(super::pulse::breathe(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(super::icons::ICON_IMAGE, 18.0, tokens.text_muted)),
+                        div().flex().items_center().justify_center().child(icon(
+                            super::icons::ICON_IMAGE,
+                            18.0,
+                            tokens.text_muted,
+                        )),
                         std::time::Duration::from_secs(2),
                         super::pulse::pulse_curve,
                     ))
@@ -1502,7 +1504,9 @@ fn render_attachments_bar(
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("agent-img-prep-cancel-{slot_id}")))
+                            .id(SharedString::from(format!(
+                                "agent-img-prep-cancel-{slot_id}"
+                            )))
                             .absolute()
                             .top(px(2.0))
                             .right(px(2.0))

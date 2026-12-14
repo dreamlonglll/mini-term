@@ -150,15 +150,18 @@ impl AgentSessionView {
             return;
         };
         let path = state.cwd.to_string_lossy().into_owned();
-        let (view_for_branch, view_for_path) =
-            (cx.entity().downgrade(), cx.entity().downgrade());
+        let (view_for_branch, view_for_path) = (cx.entity().downgrade(), cx.entity().downgrade());
         let entries = vec![
             menu::item(
                 t("agentSession", "workspaceCopyBranch"),
                 move |_window, cx| {
                     let branch = branch.clone();
                     let _ = view_for_branch.update(cx, |this, cx| {
-                        this.copy_with_toast(branch, t("agentSession", "workspaceBranchCopied"), cx);
+                        this.copy_with_toast(
+                            branch,
+                            t("agentSession", "workspaceBranchCopied"),
+                            cx,
+                        );
                     });
                 },
             ),
@@ -273,7 +276,11 @@ pub(super) fn render_workspace_chip(
                 // 点击水波纹:与输入框其它可点芯片同口径(只读态不挂,免得像能点)
                 .wave_rounded(px(5.0))
                 // 箭头不缩:分支名太长时让名字截断,点开弹窗的提示始终看得见
-                .child(div().flex_none().child(icon(ICON_CHEVRON_DOWN, 10.0, tokens.text_hint)))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(icon(ICON_CHEVRON_DOWN, 10.0, tokens.text_hint)),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -286,12 +293,7 @@ pub(super) fn render_workspace_chip(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                this.show_workspace_copy_menu(
-                    branch_for_menu.clone(),
-                    event.position,
-                    window,
-                    cx,
-                );
+                this.show_workspace_copy_menu(branch_for_menu.clone(), event.position, window, cx);
             }),
         );
 

@@ -125,15 +125,14 @@ impl AgentSessionView {
                 inp.scroll_offset(),
             )
         };
-        let (anchor, caret_at_anchor) = match anchor_id
-            .and_then(|id| self.pending_image_insertions.resolve(id, &value))
-        {
-            Some(range) => {
-                let at_anchor = live_sel == range;
-                (range, at_anchor)
-            }
-            None => (live_sel.clone(), true),
-        };
+        let (anchor, caret_at_anchor) =
+            match anchor_id.and_then(|id| self.pending_image_insertions.resolve(id, &value)) {
+                Some(range) => {
+                    let at_anchor = live_sel == range;
+                    (range, at_anchor)
+                }
+                None => (live_sel.clone(), true),
+            };
 
         let plan = plan_image_chip_insertion(&value, anchor);
         let target_range = plan.replace_start..plan.replace_end;
@@ -176,7 +175,8 @@ impl AgentSessionView {
                 new_len,
             );
         } else if !self.pending_image_insertions.is_empty() {
-            self.pending_image_insertions.on_text_edit(&value, &next_text);
+            self.pending_image_insertions
+                .on_text_edit(&value, &next_text);
         }
         true
     }

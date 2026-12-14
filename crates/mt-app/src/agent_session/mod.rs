@@ -51,9 +51,8 @@ use mt_app_core::agent_session::{
     LARGE_PASTE_THRESHOLD_BYTES, MAX_ATTACHMENTS_PER_INTAKE, MAX_IMAGE_ATTACHMENTS_PER_MESSAGE,
     MessageAttachment, ModelArgMatch, ModelPickerRow, NewRowsAnchor, NewRowsLeftAt, NoticeAction,
     PendingImageInsertionTracker, PendingInteraction, PermissionMode, PlanStep, QueuedEditOutcome,
-    ReplyQuote,
-    STEER_CHORD_HOLD_MS, SkillSourceKind, SlashMenuItem, SteerPreview, TimelineItem, ToolbarFit,
-    TurnStatus, append_draft_text, classify_attachment_path, classify_clipboard_html,
+    ReplyQuote, STEER_CHORD_HOLD_MS, SkillSourceKind, SlashMenuItem, SteerPreview, TimelineItem,
+    ToolbarFit, TurnStatus, append_draft_text, classify_attachment_path, classify_clipboard_html,
     composer_placeholder, count_missing_images, decide_clipboard_image_paste, decode_pill_token_id,
     detect_composer_trigger, encode_pill_token_id, exceeds_total_image_bytes,
     extend_replacement_range_for_trailing_space, extract_candidate_file_paths, fork_command_target,
@@ -2338,7 +2337,11 @@ impl AgentSessionView {
     }
 
     pub(super) fn cancel_preparing_image(&mut self, slot_id: u64, cx: &mut Context<Self>) {
-        if let Some(pos) = self.preparing_images.iter().position(|slot| slot.id == slot_id) {
+        if let Some(pos) = self
+            .preparing_images
+            .iter()
+            .position(|slot| slot.id == slot_id)
+        {
             let removed = self.preparing_images.remove(pos);
             self.release_anchor_if_unused(removed.anchor_id);
             self.held_send = None;
@@ -2410,7 +2413,12 @@ impl AgentSessionView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window))
-            || self.rail.filter.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .rail
+                .filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || self.rewind_dialog.is_some()
             || self.pasted_preview.is_some()
             || self.media_lightbox.is_some()
@@ -3193,7 +3201,11 @@ impl AgentSessionView {
                     Err(image_intake::ImagePrepareError::Unreadable) => {
                         this.push_composer_notice(
                             ComposerNoticeKind::Attachment,
-                            tr!("agentSession", "imageUnreadable", name = display_name.as_str()),
+                            tr!(
+                                "agentSession",
+                                "imageUnreadable",
+                                name = display_name.as_str()
+                            ),
                             cx,
                         );
                     }
@@ -3260,9 +3272,10 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let in_row = self.attachments.iter().any(|a| {
-            matches!(a, MessageAttachment::LocalImage { path: p, .. } if p == path)
-        });
+        let in_row = self
+            .attachments
+            .iter()
+            .any(|a| matches!(a, MessageAttachment::LocalImage { path: p, .. } if p == path));
         let p = Path::new(path);
         if in_row && p.is_file() {
             let (gallery, index) = self.composer_image_gallery(p);
@@ -3339,9 +3352,7 @@ impl AgentSessionView {
         // 2. 系统截图 / 浏览器复制图片 / 聊天软件图文混排（先按 CF_HTML 决策，再决定是否读位图）
         let has_image = composer_clipboard_has_image(item.as_ref());
         let html_image_content = if has_image
-            && plain_text
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
+            && plain_text.as_deref().is_some_and(|t| !t.trim().is_empty())
             && text_paths.is_none()
         {
             self.read_composer_clipboard_html()
@@ -3404,9 +3415,7 @@ impl AgentSessionView {
 
         // 3. 本地已有图片文件路径（支持单行 / 多行、引号包裹与 `file://` URI）
         if let Some(text) = plain_text {
-            if !bypass_auto_attachment
-                && let Some(paths) = text_paths
-            {
+            if !bypass_auto_attachment && let Some(paths) = text_paths {
                 self.attach_external_paths(&paths, window, cx);
                 return true;
             }
@@ -3490,12 +3499,13 @@ impl AgentSessionView {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| t("agentSession", "pastedImageName").to_string());
-            self.preparing_images.push(image_intake::PreparingImageSlot {
-                id: slot_id,
-                name: slot_name,
-                anchor_id,
-                hidden_duplicate: false,
-            });
+            self.preparing_images
+                .push(image_intake::PreparingImageSlot {
+                    id: slot_id,
+                    name: slot_name,
+                    anchor_id,
+                    hidden_duplicate: false,
+                });
             queue.push((slot_id, source, display_name, is_pasted));
         }
 
@@ -7338,7 +7348,8 @@ mod tests {
             Some(vec![png.clone(), png.clone()])
         );
         assert_eq!(
-            parse_clipboard_image_paths(&format!("{}\n普通文本", png.display()), |p| p.is_file()),
+            parse_clipboard_image_paths(&format!("{}\n普通文本", png.display()), |p| p
+                .is_file()),
             None
         );
         assert_eq!(

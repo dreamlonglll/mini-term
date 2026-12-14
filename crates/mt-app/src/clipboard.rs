@@ -935,15 +935,18 @@ pub mod win {
             buf[HDR + 8..HDR + 12].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
             // 像素: R=0x12, G=0x34, B=0x56, X=0x00
             buf[HDR + 12..HDR + 16].copy_from_slice(&0x0012_3456u32.to_le_bytes());
-            let img = unsafe { parse_dib(buf.as_ptr(), buf.len()).expect("BI_BITFIELDS 应解析成功") };
+            let img = unsafe {
+                parse_dib(buf.as_ptr(), buf.len()).expect("BI_BITFIELDS 应解析成功")
+            };
             assert_eq!(*img.get_pixel(0, 0), image::Rgba([0x12, 0x34, 0x56, 255]));
 
             // BI_RGB 32bpp 全零 alpha（BGRX）同样修正为 255
             let rgb_hdr = make_header(1, 1, 32);
             let mut rgb_buf = buf_with_header(&rgb_hdr, HDR + 4);
             rgb_buf[HDR..HDR + 4].copy_from_slice(&[0x56, 0x34, 0x12, 0x00]);
-            let rgb_img =
-                unsafe { parse_dib(rgb_buf.as_ptr(), rgb_buf.len()).expect("BGRX 应解析成功") };
+            let rgb_img = unsafe {
+                parse_dib(rgb_buf.as_ptr(), rgb_buf.len()).expect("BGRX 应解析成功")
+            };
             assert_eq!(
                 *rgb_img.get_pixel(0, 0),
                 image::Rgba([0x12, 0x34, 0x56, 255])

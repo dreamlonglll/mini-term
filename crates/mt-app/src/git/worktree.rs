@@ -1080,7 +1080,10 @@ fn render_body(state: &Entity<WorktreeModal>, window: &mut Window, cx: &mut App)
     }
     // 会话入口:先说清楚点行是切会话的工作目录,不是切项目
     if s.session.is_some() {
-        root = root.child(git_ui::hint_line(t("agentSession", "workspacePickerHeader")));
+        root = root.child(git_ui::hint_line(t(
+            "agentSession",
+            "workspacePickerHeader",
+        )));
     }
     if groups.is_empty() && s.load_error.is_none() {
         return root
@@ -1140,9 +1143,9 @@ fn render_body(state: &Entity<WorktreeModal>, window: &mut Window, cx: &mut App)
         let s = state.read(cx);
         let store = s.store.read(cx);
         let current = match &s.session {
-            Some(session) => {
-                Current::SessionPath(session_worktree_path(&groups, &session.cwd).map(str::to_string))
-            }
+            Some(session) => Current::SessionPath(
+                session_worktree_path(&groups, &session.cwd).map(str::to_string),
+            ),
             None => Current::ActiveProject(store.active_project_id.clone()),
         };
         (backend_project_ids(store.projects(), &s.context), current)
