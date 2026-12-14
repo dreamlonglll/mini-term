@@ -574,13 +574,19 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::Terminal));
     }
 
-    /// 把当前的终端字号/字族下发给**全部**已开终端。
+    /// 把当前的终端字号/字族下发给**全部**已开终端(连同 GUI 会话的 SSH 交互浮层,它的命令与
+    /// 输出也用终端字族)。
     fn apply_terminal_style(&mut self, cx: &mut Context<Self>) {
         let style = self.terminal_style();
         let entities: Vec<Entity<TerminalPane>> = self.terminals.values().cloned().collect();
         for entity in entities {
             let style = style.clone();
             entity.update(cx, |pane, cx| pane.set_style(style, cx));
+        }
+        let ssh_views: Vec<_> = self.agent_ssh_activity.values().cloned().collect();
+        for view in ssh_views {
+            let font = style.font_family.clone();
+            view.update(cx, |view, cx| view.set_mono_font(font, cx));
         }
     }
 

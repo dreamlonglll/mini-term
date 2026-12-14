@@ -14,6 +14,7 @@ use mt_service::agent_session::{AgentManagerEvent, AgentSessionManager};
 
 use crate::agent_session::{AgentSessionView, AgentViewEvent};
 use crate::notify::StatusTransition;
+use crate::ssh_activity::SshActivityView;
 use crate::tree::{AiSessionRef, PaneState, PaneStatus, ProjectPanel, SplitNode, StatusLight};
 
 use super::events::StoreChanged;
@@ -87,6 +88,40 @@ impl AppStore {
 
     pub fn agent_view(&self, id: &AgentSessionId) -> Option<&Entity<AgentSessionView>> {
         self.agent_views.get(id)
+    }
+
+    /// 某个 GUI 会话的 SSH 交互浮层；还没有过记录时 `None`（标题栏不画按钮、聊天区不挂浮层）。
+    pub fn agent_ssh_activity(&self, id: &AgentSessionId) -> Option<&Entity<SshActivityView>> {
+        self.agent_ssh_activity.get(id)
+    }
+
+    /// 第一条记录到达时给会话建浮层。会话已经不在了返回 `None`（事件丢弃）。
+    pub fn ensure_agent_ssh_activity(
+        &mut self,
+        id: &AgentSessionId,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SshActivityView>> {
+        if let Some(existing) = self.agent_ssh_activity.get(id) {
+            return Some(existing.clone());
+        }
+        if !self.agent_summaries.contains_key(id) && self.agent_manager.snapshot(id).is_none() {
+            return None;
+        }
+        let mono_font = self.terminal_style().font_family;
+        // 视图已经建过就把输入框当焦点归宿；还没建的等 `ensure_agent_view` 补上
+        let focus = self
+            .agent_views
+            .get(id)
+            .map(|view| view.read(cx).composer_focus_handle(cx));
+        let key = format!("agent-{id}");
+        let view = cx.new(|_| SshActivityView::new(key, focus, mono_font));
+        self.agent_ssh_activity.insert(id.clone(), view.clone());
+        // 新建的浮层还没挂进树里，它自己的 notify 传不到标题栏：让会话视图重画（沿视图路径连同
+        // 标题栏所在的终端区一起），浮层随之挂上、按钮随之出现
+        if let Some(agent_view) = self.agent_views.get(id) {
+            agent_view.update(cx, |agent_view, cx| agent_view.mount_ssh_activity(cx));
+        }
+        Some(view)
     }
 
     /// 按底层 CLI session id 查找是否正开在某个 GUI 会话 tab 里（供 `SessionPanel` 活会话去重）。
@@ -263,6 +298,11 @@ impl AppStore {
         );
         self.agent_subs.insert(id.clone(), sub);
         self.agent_views.insert(id.clone(), view.clone());
+        // 视图建好之前就有过 SSH 交互记录（后台会话）：按钮点完的焦点归宿补成输入框
+        if let Some(ssh) = self.agent_ssh_activity.get(id).cloned() {
+            let focus = view.read(cx).composer_focus_handle(cx);
+            ssh.update(cx, |ssh, _| ssh.set_return_focus(focus));
+        }
         Some(view)
     }
 
@@ -550,6 +590,8 @@ impl AppStore {
     pub(super) fn dispose_agent_session(&mut self, id: &AgentSessionId, cx: &mut Context<Self>) {
         self.agent_views.remove(id);
         self.agent_subs.remove(id);
+        // SSH 交互记录随页签一起清掉（抄送地址由 `close_tab` 注销）
+        self.agent_ssh_activity.remove(id);
         self.agent_summaries.remove(id);
         self.done.forget(&id.tracker_id());
         self.agent_manager.close_tab(id);
@@ -567,6 +609,7 @@ impl AppStore {
         for sid in &sids {
             self.agent_views.remove(sid);
             self.agent_subs.remove(sid);
+            self.agent_ssh_activity.remove(sid);
             self.done.forget(&sid.tracker_id());
         }
         self.agent_manager.remove_project_sessions(project_id);

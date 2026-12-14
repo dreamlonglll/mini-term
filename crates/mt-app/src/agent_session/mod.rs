@@ -1174,6 +1174,17 @@ impl AgentSessionView {
             .focus(window, cx);
     }
 
+    /// 输入框的焦点句柄（SSH 交互按钮点完把焦点还给它，见 `crate::ssh_activity`）。
+    pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.composer_input.read(cx).focus_handle(cx)
+    }
+
+    /// 本会话第一次有了 SSH 交互记录（store 刚建好浮层）：重画一次把浮层挂进右上角那一列 ——
+    /// 沿视图路径连同标题栏所在的终端区一起重画，标题栏的 SSH 按钮随之出现。
+    pub fn mount_ssh_activity(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.contains_focused(window, cx)
             || self.timeline_focus.is_focused(window)
@@ -6711,6 +6722,14 @@ impl Render for AgentSessionView {
         let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
         let drop_overlay = self.render_drop_overlay(tokens, typo);
         let find_bar = self.render_find_bar(tokens, typo, self.panel_width_px, cx);
+        // SSH 交互浮层（本会话有过 AI 经 mt-ssh-cli 的调用才有，由 store 按会话保管）：淡底取
+        // 聊天画布色，悬浮框的尺寸按本视图的框算（探针报上去）
+        let ssh_activity = self.store.read(cx).agent_ssh_activity(&self.id).cloned();
+        if let Some(ssh) = &ssh_activity {
+            ssh.update(cx, |ssh, _| ssh.set_idle_base(tokens.canvas_solid));
+        }
+        let ssh_probe = ssh_activity.clone().map(ssh_activity_bounds_probe);
+        let top_right = find::top_right_column(find_bar, ssh_activity, typo);
         let rewind_here_overlay = self.render_rewind_here_overlay(tokens, typo, chat_busy, cx);
         let header = self.render_header(self.contains_focus(window, cx), tokens, cx);
 
@@ -6875,10 +6894,11 @@ impl Render for AgentSessionView {
                 }),
             )
             .child(self.render_size_probe(cx))
+            .children(ssh_probe)
             .child(timeline_area)
             .child(bottom_dock)
             .child(header)
-            .children(find_bar)
+            .children(top_right)
             .children(subagent_sheet_el)
             .children(pasted_preview_overlay)
             // 图片查看器整窗浮层（deferred，不受祖先裁剪）
@@ -6888,6 +6908,26 @@ impl Render for AgentSessionView {
             .child(fit_observer)
             .into_any_element()
     }
+}
+
+/// 把聊天面板的窗口坐标报给 SSH 交互浮层（悬浮框的宽 / 最大高按它算，同终端 pane 的
+/// `pane::ssh_activity_probe`）。坐标变了且框开着时下一帧重画浮层。
+fn ssh_activity_bounds_probe(
+    view: Entity<crate::ssh_activity::SshActivityView>,
+) -> impl IntoElement {
+    canvas(
+        move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            if view.update(cx, |view, _| view.note_pane_bounds(bounds)) {
+                let target = view.clone();
+                window.on_next_frame(move |_, cx| target.update(cx, |_, cx| cx.notify()));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// 提取无 ctrl/alt/platform 修饰的单个可打印字符，供交互卡“直接打字进理由框”使用。
@@ -10554,6 +10594,83 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         assert_eq!(view.read_with(&*vcx, |v, _| v.rail.list_mode()), None);
         assert!(vcx.update(|window, cx| view.read(cx).rail.focus.is_focused(window)));
+    }
+
+    /// GUI 会话的 SSH 交互浮层：没有记录时什么都不挂；第一条记录到达时 store 建浮层，聊天视图
+    /// 把它挂进右上角那一列（探针报上面板坐标、淡底取聊天画布色）；按钮状态带着条数与「在跑」；
+    /// 打开后悬浮框真画出来，查找条开着时落在查找条下方。
+    #[gpui::test]
+    fn ssh交互记录到达后浮层挂进聊天区右上角(cx: &mut gpui::TestAppContext) {
+        use crate::ssh_activity::wire::{FeedEvent, FeedOwner, Op, StartInfo};
+
+        let (view, vcx, store, _mgr, id) = b1_view(cx);
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(vcx);
+        assert!(
+            store.read_with(&*vcx, |s, _| s.agent_ssh_activity(&id).is_none()),
+            "没有过记录：不建浮层"
+        );
+
+        let ssh = vcx.update(|_, cx| {
+            store
+                .update(cx, |s, cx| s.ensure_agent_ssh_activity(&id, cx))
+                .expect("会话还在，建得出浮层")
+        });
+        vcx.update(|_, cx| {
+            ssh.update(cx, |ssh, cx| {
+                ssh.apply(
+                    vec![FeedEvent::Start {
+                        owner: FeedOwner::Agent(std::sync::Arc::from(id.as_str())),
+                        call: 1,
+                        info: StartInfo {
+                            op: Op::Exec,
+                            connection: "prod".into(),
+                            command: Some("uptime".into()),
+                            cwd: None,
+                            timeout_secs: None,
+                            local_path: None,
+                            remote_path: None,
+                        },
+                    }],
+                    cx,
+                )
+            });
+        });
+        draw(vcx);
+        let button = ssh.read_with(&*vcx, |ssh, _| ssh.button_state());
+        assert_eq!(
+            button.map(|b| (b.count, b.running, b.open)),
+            Some((1, true, false))
+        );
+        let (pane, top, idle) = ssh.read_with(&*vcx, |ssh, _| ssh.mount_state_for_test());
+        assert!(pane.is_some(), "聊天视图挂了浮层的探针");
+        assert!(top.is_none(), "关着时不画悬浮框");
+        assert!(idle.is_some(), "淡底取聊天画布色");
+
+        // 打开：悬浮框画出来
+        vcx.update(|window, cx| ssh.update(cx, |ssh, cx| ssh.toggle(window, cx)));
+        draw(vcx);
+        draw(vcx);
+        let top_alone = ssh
+            .read_with(&*vcx, |ssh, _| ssh.mount_state_for_test().1)
+            .expect("打开后悬浮框画出来了");
+
+        // 查找条开着时悬浮框排在它下方
+        vcx.update(|window, cx| view.update(cx, |v, cx| v.open_chat_find_bar(window, cx)));
+        draw(vcx);
+        draw(vcx);
+        let top_below_find = ssh
+            .read_with(&*vcx, |ssh, _| ssh.mount_state_for_test().1)
+            .expect("查找条开着时悬浮框照样在");
+        assert!(
+            top_below_find > top_alone,
+            "查找条在上、悬浮框在下：{top_alone:?} → {top_below_find:?}"
+        );
     }
 
     /// R5#4：会话内查找走真实按键分发 —— Ctrl+F（全局「终端内查找」键位）在聊天里打开查找条、

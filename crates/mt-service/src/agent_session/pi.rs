@@ -180,17 +180,23 @@ impl PiModel {
 }
 
 impl PiSessionProcess {
+    /// `ssh_feed`：本会话的 SSH 交互抄送地址（见 `crate::ssh_activity`），有就注入进程环境。
     pub async fn spawn_and_initialize(
         binary_override: Option<&Path>,
         cwd: &Path,
         source: PiSessionSource<'_>,
         model: Option<&str>,
         effort: Option<&str>,
+        ssh_feed: Option<&str>,
         tx: mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<PiInitResult> {
         let mut args = vec!["--mode".to_string(), "rpc".to_string()];
         args.extend(source.args());
-        let transport = spawn_stdio_process("pi", &args, cwd, binary_override, &[])?;
+        let env: Vec<(&str, &str)> = ssh_feed
+            .map(|feed| (crate::ssh_activity::feed_env_name(), feed))
+            .into_iter()
+            .collect();
+        let transport = spawn_stdio_process("pi", &args, cwd, binary_override, &env)?;
 
         let generation = format!("{:x}", chrono::Utc::now().timestamp_millis());
         let proc_arc = Arc::new(Self {

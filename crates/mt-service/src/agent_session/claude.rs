@@ -150,6 +150,7 @@ pub struct ClaudeInitResult {
 impl ClaudeSessionProcess {
     /// `resume_at`：只续到这条 assistant transcript 条目为止（`--resume-session-at`，需配合
     /// `--resume`；「回到此处」用，总是同时 `--fork-session`，原会话不被改写）。
+    /// `ssh_feed`：本会话的 SSH 交互抄送地址（见 `crate::ssh_activity`），有就注入进程环境。
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_and_initialize(
         binary_override: Option<&Path>,
@@ -161,6 +162,7 @@ impl ClaudeSessionProcess {
         effort: Option<&str>,
         permission_mode: PermissionMode,
         prompt_suggestions: bool,
+        ssh_feed: Option<&str>,
         tx: mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<ClaudeInitResult> {
         let mut args = vec![
@@ -195,13 +197,11 @@ impl ClaudeSessionProcess {
 
         // 让 CLI 报 `system/session_state_changed`（running / idle / requires_action）：idle 是权威的
         // 回合结束，`result` 缺席时靠它收尾（orca `CLAUDE_SESSION_STATE_EVENTS_ENV`）
-        let transport = spawn_stdio_process(
-            "claude",
-            &args,
-            cwd,
-            binary_override,
-            &[(CLAUDE_SESSION_STATE_EVENTS_ENV, "1")],
-        )?;
+        let mut env = vec![(CLAUDE_SESSION_STATE_EVENTS_ENV, "1")];
+        if let Some(feed) = ssh_feed {
+            env.push((crate::ssh_activity::feed_env_name(), feed));
+        }
+        let transport = spawn_stdio_process("claude", &args, cwd, binary_override, &env)?;
 
         let stdin = Arc::new(AsyncMutex::new(Some(transport.stdin)));
         let pending_ctrl: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>> =

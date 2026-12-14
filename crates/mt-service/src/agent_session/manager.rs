@@ -2476,6 +2476,31 @@ impl AgentSessionManager {
         });
     }
 
+    /// 多个会话共用的 agent 进程（`key`，目前只有 agy，见 [`crate::ssh_activity::AGY_SHARED_KEY`]）
+    /// 上的一次 SSH 调用该记到哪个 GUI 会话：候选是连着这个进程的全部会话，按它们最后一个回合
+    /// 此刻在跑的工具判（口径见 `mt_app_core::ssh_activity::route`）。判不出来返回 `None`。
+    pub fn route_shared_ssh_call(
+        &self,
+        key: &str,
+        info: &crate::ssh_activity::wire::StartInfo,
+    ) -> Option<AgentSessionId> {
+        use crate::ssh_activity::route::{RouteCandidate, pick_session};
+        if key != crate::ssh_activity::AGY_SHARED_KEY {
+            return None;
+        }
+        let candidates: Vec<RouteCandidate<AgentSessionId>> = self
+            .sessions
+            .read()
+            .values()
+            .filter_map(|slot| {
+                let st = slot.state.read();
+                (st.driver == AgentDriverKind::AgyAcp && st.status != AgentRunStatus::Detached)
+                    .then(|| RouteCandidate::from_last_turn(st.id.clone(), st.turns.last()))
+            })
+            .collect();
+        pick_session(&candidates, info)
+    }
+
     /// 关闭一个 GUI 会话页签（中止进行中的回合、停止活动进程并标记 `is_open_tab = false`，历史快照保留）。
     ///
     /// 回合还在跑（或卡在审批 / 提问上）时先让驱动中断它：Codex / Antigravity 是共享进程，
@@ -2484,6 +2509,8 @@ impl AgentSessionManager {
         let removed = self.sessions.write().remove(id);
         self.persist.set_tab_open(id.clone(), false);
         self.codex_unread_suggestion_turns.lock().remove(id);
+        // SSH 交互抄送地址作废：之后还有 CLI 拿着它连上来一律断开（已在跑的那次不受影响）
+        crate::ssh_activity::forget_agent(id.as_str());
         let Some(slot) = removed else {
             return;
         };
@@ -2726,6 +2753,10 @@ impl AgentSessionManager {
             old_abort.abort();
         }
 
+        // 本会话的 SSH 交互抄送地址（会话活着期间不变；agy 走进程级共享地址，见 `ssh_activity`）
+        let ssh_feed = (driver != AgentDriverKind::AgyAcp)
+            .then(|| crate::ssh_activity::agent_feed_value(id.as_str()))
+            .flatten();
         let attached = self
             .attach_driver(
                 driver,
@@ -2737,6 +2768,7 @@ impl AgentSessionManager {
                 model.as_deref(),
                 effort.as_deref(),
                 mode,
+                ssh_feed.as_deref(),
                 drv_tx.clone(),
             )
             .await;
@@ -2763,6 +2795,7 @@ impl AgentSessionManager {
                         model.as_deref(),
                         effort.as_deref(),
                         mode,
+                        ssh_feed.as_deref(),
                         drv_tx.clone(),
                     )
                     .await;
@@ -2953,6 +2986,9 @@ impl AgentSessionManager {
     }
 
     /// 按驱动种类连接底层会话，返回驱动句柄与连上后要归约的事件（历史回灌、`Initialized`）。
+    ///
+    /// `ssh_feed`：本会话的 SSH 交互抄送地址。Claude / pi 注入进程环境，Codex 按线程经 `config`
+    /// 注入；agy 不用它（进程级共享地址在拉起 `agy acp` 时注入，见 `agy` 模块）。
     #[allow(clippy::too_many_arguments)]
     async fn attach_driver(
         &self,
@@ -2965,6 +3001,7 @@ impl AgentSessionManager {
         model: Option<&str>,
         effort: Option<&str>,
         mode: PermissionMode,
+        ssh_feed: Option<&str>,
         drv_tx: mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<(ActiveDriverHandle, Vec<DriverEvent>)> {
         match driver {
@@ -2972,7 +3009,7 @@ impl AgentSessionManager {
                 let res = self
                     .codex_pool
                     .attach_thread(
-                        cwd, resume_id, fork, fork_at, model, mode, ephemeral, drv_tx,
+                        cwd, resume_id, fork, fork_at, model, mode, ephemeral, ssh_feed, drv_tx,
                     )
                     .await
                     .context("连接 Codex app-server 失败")?;
@@ -3021,6 +3058,7 @@ impl AgentSessionManager {
                     effort,
                     mode,
                     self.prompt_suggestions_enabled(),
+                    ssh_feed,
                     drv_tx,
                 )
                 .await
@@ -3103,6 +3141,7 @@ impl AgentSessionManager {
                     source,
                     model,
                     effort,
+                    ssh_feed,
                     drv_tx,
                 )
                 .await

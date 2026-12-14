@@ -474,6 +474,7 @@ impl CodexServerPool {
     ///
     /// `fork_last_turn_id`：fork 时只带到这个回合为止（含），之后的回合不进新线程
     /// （「回到此处」用；`thread/rollback` 已被官方标为弃用）。
+    /// `ssh_feed`：本会话的 SSH 交互抄送地址，按线程注入命令环境（见 [`codex_thread_config`]）。
     #[allow(clippy::too_many_arguments)]
     pub async fn attach_thread(
         &self,
@@ -484,11 +485,19 @@ impl CodexServerPool {
         model: Option<&str>,
         mode: PermissionMode,
         ephemeral: bool,
+        ssh_feed: Option<&str>,
         tx: mpsc::UnboundedSender<DriverEvent>,
     ) -> Result<CodexAttachResult> {
         let proc_arc = self.ensure_process(cwd).await?;
         let approval = mode.as_codex_approval_policy();
         let sandbox = mode.as_codex_sandbox();
+        let thread_config = codex_thread_config(ssh_feed);
+        let with_config = |mut params: Value| {
+            if let Some(config) = &thread_config {
+                params["config"] = config.clone();
+            }
+            params
+        };
 
         let (
             thread_id,
@@ -508,17 +517,17 @@ impl CodexServerPool {
                 if let Some(last) = fork_last_turn_id.filter(|s| !s.is_empty()) {
                     params["lastTurnId"] = Value::String(last.to_string());
                 }
-                proc_arc.request("thread/fork", params).await?
+                proc_arc.request("thread/fork", with_config(params)).await?
             } else {
                 proc_arc
                     .request(
                         "thread/resume",
-                        json!({
+                        with_config(json!({
                             "threadId": existing_id,
                             "cwd": cwd.to_string_lossy(),
                             "approvalPolicy": approval,
                             "sandbox": sandbox,
-                        }),
+                        })),
                     )
                     .await?
             };
@@ -551,7 +560,9 @@ impl CodexServerPool {
             if let Some(m) = model.filter(|s| !s.is_empty()) {
                 params["model"] = Value::String(m.to_string());
             }
-            let res = proc_arc.request("thread/start", params).await?;
+            let res = proc_arc
+                .request("thread/start", with_config(params))
+                .await?;
             let tid = extract_thread_id(&res)
                 .ok_or_else(|| anyhow!("codex thread/start 未返回 threadId"))?;
             let m = res.get("model").and_then(Value::as_str).map(String::from);
@@ -766,6 +777,25 @@ impl CodexServerPool {
             proc_arc.shutdown().await;
         }
     }
+}
+
+/// 线程级 `config` 覆盖：把本会话的 SSH 交互抄送地址注入这条线程跑命令时的环境。
+///
+/// app-server 是全部 Codex GUI 会话共用的一个进程，进程环境分不出会话；`config` 覆盖却是按线程
+/// 生效的（0.177 实测：同一进程两条线程的 `thread/shellCommand` 各拿到各的值）。键是点分路径，
+/// 只写 `shell_environment_policy.set` 下这一个叶子 —— 用户 `config.toml` 里别的 `set` 项与
+/// `inherit` / 排除规则照旧（`set` 在过滤之后叠上，变量名也刻意避开了默认排除的 KEY / TOKEN 类）。
+fn codex_thread_config(ssh_feed: Option<&str>) -> Option<Value> {
+    let feed = ssh_feed?;
+    let mut config = serde_json::Map::new();
+    config.insert(
+        format!(
+            "shell_environment_policy.set.{}",
+            crate::ssh_activity::feed_env_name()
+        ),
+        Value::String(feed.to_string()),
+    );
+    Some(Value::Object(config))
 }
 
 /// 停掉一条线程还在跑的后台终端（orca `stopListedTerminals`），尽力而为、失败只记日志。
@@ -2469,6 +2499,17 @@ fn codex_available_decisions(params: &Value) -> Vec<String> {
 #[cfg(test)]
 mod sandbox_policy_tests {
     use super::*;
+
+    /// SSH 交互抄送地址按线程经 `config` 的点分键注入；没有地址时不带 `config`。
+    #[test]
+    fn thread_config_injects_ssh_feed_leaf_only() {
+        assert_eq!(codex_thread_config(None), None);
+        let feed = "127.0.0.1:1/0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            codex_thread_config(Some(feed)),
+            Some(serde_json::json!({ "shell_environment_policy.set.MINITERM_SSH_FEED": feed }))
+        );
+    }
 
     /// R4#22：`delivery: async` 的 agent 消息除了正文，另报一组待答提问；普通消息不报。
     #[test]

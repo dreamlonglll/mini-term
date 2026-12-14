@@ -228,6 +228,9 @@ pub struct AppStore {
     agent_views: HashMap<AgentSessionId, Entity<AgentSessionView>>,
     /// GUI 会话视图的焦点事件订阅，与 `agent_views` 同生命周期。
     agent_subs: HashMap<AgentSessionId, Subscription>,
+    /// GUI 会话的 SSH 交互浮层（第一条记录到达时才建，见 `crate::ssh_activity`）。不挂在会话
+    /// 视图上：后台项目里没显示过的会话也可能在跑 SSH 命令，视图还没建，记录不能丢。
+    agent_ssh_activity: HashMap<AgentSessionId, Entity<crate::ssh_activity::SshActivityView>>,
     /// App 级事件泵：持续把 `AgentSessionManager` 事件送回 `AppStore` 与提醒中心。
     _agent_event_pump: Task<()>,
     /// 哪些 GUI 会话正显示着变了就重推提示建议的读者（[`Self::sync_prompt_suggestion_readers`]）。
@@ -442,6 +445,7 @@ impl AppStore {
             agent_summaries: HashMap::new(),
             agent_views: HashMap::new(),
             agent_subs: HashMap::new(),
+            agent_ssh_activity: HashMap::new(),
             _agent_event_pump: agent_event_pump,
             _agent_readers_sub: agent_readers_sub,
             save_generation: 0,

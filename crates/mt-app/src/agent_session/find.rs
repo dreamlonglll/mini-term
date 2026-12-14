@@ -292,6 +292,32 @@ fn row_plain_texts(row: &TimelineRow) -> Vec<(String, Vec<String>)> {
     }
 }
 
+/// 聊天区右上角那一列：会话内查找条（开着时）在上，SSH 交互悬浮框在下 —— 与终端 pane 右上角
+/// 「查找条 → SSH 悬浮框」同一摆法（见 `crate::ssh_activity` 模块注释）。两样都没有时不画。
+///
+/// 浮层实体一旦存在就恒挂（关着时它自己画空 div）：它的 notify 要沿这条视图路径传到标题栏。
+pub(super) fn top_right_column(
+    find_bar: Option<gpui::Stateful<gpui::Div>>,
+    ssh_activity: Option<Entity<crate::ssh_activity::SshActivityView>>,
+    typo: ChatTypography,
+) -> Option<gpui::Div> {
+    if find_bar.is_none() && ssh_activity.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .absolute()
+            .top(px(PANE_HEADER_HEIGHT_PX) + typo.sp(2.0))
+            .right(typo.sp(4.0))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(6.0))
+            .children(find_bar)
+            .children(ssh_activity),
+    )
+}
+
 impl AgentSessionView {
     /// 打开查找条（Ctrl/Cmd+F 或右键菜单）。已经开着就把焦点拉回输入框、保留当前匹配。
     pub(super) fn open_chat_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -878,6 +904,8 @@ impl AgentSessionView {
 
     /// 查找条（orca `NativeChatFindBar`）：顶栏下 8px、距右 16px、宽 340（最宽占满减 2rem），
     /// 无边框输入框 + 状态（n/m · No results）+ 竖线 + ↑↓ + 竖线 + ✕。
+    ///
+    /// 定位不在这里：由聊天根节点右上角那一列（[`top_right_column`]）摆，SSH 交互悬浮框排在它下方。
     pub(super) fn render_find_bar(
         &self,
         tokens: ChatTokens,
@@ -937,9 +965,6 @@ impl AgentSessionView {
         Some(
             div()
                 .id("agent-chat-find-bar")
-                .absolute()
-                .top(px(PANE_HEADER_HEIGHT_PX) + typo.sp(2.0))
-                .right(typo.sp(4.0))
                 .w(px(width))
                 .px(px(8.0))
                 .py(px(4.0))

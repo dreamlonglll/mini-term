@@ -266,7 +266,16 @@ struct AgyAcpProcess {
 impl AgyAcpProcess {
     async fn spawn_and_initialize(binary_override: Option<&Path>, cwd: &Path) -> Result<Arc<Self>> {
         let args = vec!["acp".to_string()];
-        let transport = spawn_stdio_process("agy", &args, cwd, binary_override, &[])?;
+        // SSH 交互抄送：全部 agy 会话共用这一个进程、ACP 也不收会话级环境变量，只能注入
+        // 进程级的共享地址；一次调用归哪个会话由宿主按在跑的工具判（`ssh_activity::route`）
+        let feed =
+            crate::ssh_activity::shared_agent_feed_value(crate::ssh_activity::AGY_SHARED_KEY);
+        let env: Vec<(&str, &str)> = feed
+            .as_deref()
+            .map(|feed| (crate::ssh_activity::feed_env_name(), feed))
+            .into_iter()
+            .collect();
+        let transport = spawn_stdio_process("agy", &args, cwd, binary_override, &env)?;
 
         let stdin = Arc::new(AsyncMutex::new(Some(transport.stdin)));
         let pending_rpc: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>> =

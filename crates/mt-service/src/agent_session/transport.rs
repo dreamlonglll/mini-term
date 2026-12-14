@@ -1,8 +1,12 @@
 //! 结构化 Agent CLI 的非 PTY 子进程传输层（JSONL over stdio）。
 //!
 //! 关键防坑措施（来自本机 Codex / Claude Spike 实测）：
-//! 1. **强制移除 `MINITERM_PTY_ID`**：Codex `app-server` 与 Claude `stream-json` 都会照常
-//!    触发用户全局注册的 hooks（含 `miniterm-hook`），移除该变量防止把 GUI 会话事件串入终端。
+//! 1. **强制移除宿主终端的 `MINITERM_PTY_ID` 与 `MINITERM_SSH_FEED`**：mini-term 自己从
+//!    mini-term 终端里启动时，进程环境里带着宿主那个 pane 的这两个变量。Codex `app-server` 与
+//!    Claude `stream-json` 都会照常触发用户全局注册的 hooks（含 `miniterm-hook`），前者不移除会把
+//!    GUI 会话事件串入那个终端；后者不移除，GUI 会话里 AI 调 `mt-ssh-cli` 的命令会被抄送到宿主
+//!    实例那个终端的 SSH 交互浮层上。GUI 会话自己的抄送地址由驱动经 `extra_env` 另行注入
+//!    （见 `crate::ssh_activity` 模块注释）。
 //! 2. **Windows 按 `PATH` 顺序解析，与终端一致**：PATH 上可能同时存在 npm shim（`codex.ps1` /
 //!    `codex.cmd`）与原生安装版（`codex.exe`）；`CreateProcessW` 不能直接运行 `.ps1`，故只认
 //!    `.exe` / `.bat` / `.cmd`，第一个命中的目录胜出（目录内 `.exe` 优先），`.cmd`/`.bat` 经
@@ -371,11 +375,19 @@ pub(crate) fn env_lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&
         .map(|(_, v)| v.as_str())
 }
 
-/// 子进程要覆盖上的基础环境：剔除 `MINITERM_PTY_ID`——基础环境取自本进程，mini-term 自己
-/// 从 mini-term 终端里启动时会带着它，原样覆盖回去就等于又继承了。
+/// 宿主终端注给本进程、绝不能再传给 GUI 会话子进程的变量（见模块注释第 1 条）。
+const HOST_PANE_ENV: [&str; 2] = ["MINITERM_PTY_ID", mt_app_core::ssh_activity::wire::FEED_ENV];
+
+fn is_host_pane_env(key: &str) -> bool {
+    HOST_PANE_ENV
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+}
+
+/// 子进程要覆盖上的基础环境：剔除 [`HOST_PANE_ENV`]——基础环境取自本进程，mini-term 自己
+/// 从 mini-term 终端里启动时会带着它们，原样覆盖回去就等于又继承了。
 fn base_env_overrides(base: Vec<(String, String)>) -> impl Iterator<Item = (String, String)> {
-    base.into_iter()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("MINITERM_PTY_ID"))
+    base.into_iter().filter(|(k, _)| !is_host_pane_env(k))
 }
 
 /// 拉起结构化协议子进程（非 PTY）。
@@ -413,10 +425,13 @@ pub fn spawn_stdio_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        // 严禁把宿主终端的 MINITERM_PTY_ID 继承给 GUI Session 子进程
-        .env_remove("MINITERM_PTY_ID");
+        .kill_on_drop(true);
+    // 严禁把宿主终端的 MINITERM_PTY_ID / MINITERM_SSH_FEED 继承给 GUI Session 子进程
+    for name in HOST_PANE_ENV {
+        cmd.env_remove(name);
+    }
 
+    // 驱动自己要注入的（含 GUI 会话自己的抄送地址）在剔除之后叠上
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -537,15 +552,21 @@ mod tests {
     }
 
     #[test]
-    fn base_env_overrides_drop_host_pty_id_in_any_case() {
+    fn base_env_overrides_drop_host_pane_env_in_any_case() {
         let base = vec![
             ("Path".to_string(), "C:\\bin".to_string()),
             ("MINITERM_PTY_ID".to_string(), "7".to_string()),
             ("miniterm_pty_id".to_string(), "8".to_string()),
+            (
+                "MINITERM_SSH_FEED".to_string(),
+                "127.0.0.1:1/0123456789abcdef0123456789abcdef".to_string(),
+            ),
+            ("Miniterm_Ssh_Feed".to_string(), "x".to_string()),
+            ("MINITERM_HOOK_PORT".to_string(), "9".to_string()),
             ("HOME".to_string(), "C:\\Users\\me".to_string()),
         ];
         let kept: Vec<String> = base_env_overrides(base).map(|(k, _)| k).collect();
-        assert_eq!(kept, ["Path", "HOME"]);
+        assert_eq!(kept, ["Path", "MINITERM_HOOK_PORT", "HOME"]);
     }
 
     #[test]
@@ -698,6 +719,34 @@ mod tests {
                     assert_eq!(g, e, "PATH 第 {i} 条不一致");
                 }
             }
+        });
+    }
+
+    /// 端到端：驱动经 `extra_env` 注入的抄送地址在剔除宿主变量之后叠上，子进程拿得到。
+    #[cfg(windows)]
+    #[test]
+    fn spawned_child_gets_injected_ssh_feed() {
+        let feed = "127.0.0.1:1/0123456789abcdef0123456789abcdef";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let args = ["/d", "/c", "set", "MINITERM_SSH_FEED"].map(String::from);
+            let mut t = spawn_stdio_process(
+                "cmd",
+                &args,
+                &std::env::temp_dir(),
+                None,
+                &[(mt_app_core::ssh_activity::wire::FEED_ENV, feed)],
+            )
+            .expect("spawn cmd");
+            let mut buf = Vec::new();
+            let mut lines = Vec::new();
+            while let Some(line) = read_jsonl_line(&mut t.stdout, &mut buf).await.unwrap() {
+                lines.push(line.trim_end_matches('\r').to_string());
+            }
+            assert_eq!(lines, [format!("MINITERM_SSH_FEED={feed}")]);
         });
     }
 }

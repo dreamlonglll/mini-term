@@ -1,8 +1,10 @@
-//! 抄送通道的服务端:本机 TCP 监听 + NDJSON 帧解码 + nonce 认 pane。
+//! 抄送通道的服务端:本机 TCP 监听 + NDJSON 帧解码 + nonce 认归属([`FeedOwner`])。
 //!
 //! 线协议的权威口径在 `docs/specs/ssh-activity-overlay-v1.md` 的「通道与线协议」一节,
 //! 这里只记实现上的取舍:
 //!
+//! - **nonce 认的是「谁的浮层」**:本地终端 pane、单个 GUI 会话,或多个 GUI 会话共用的
+//!   agent 进程(agy)。线协议不变 —— CLI 只管把变量里的 nonce 原样带回来。
 //! - **一次调用一条连接**:第一帧必须是 `start`,且要在连上之后 [`START_DEADLINE`] 之内到;
 //!   nonce 不认识 / 首帧不是 `start` / 解析失败 / 版本号不认识 → 直接断开,**不产生任何记录**。
 //!   `start` 认过之后再出错(超长行、帧解析失败、`end` 之前断开)一律按「已中断」收尾。
@@ -32,7 +34,7 @@ use serde_json::{Map, Value};
 
 use super::model::RECORD_OUTPUT_CAP;
 
-/// 注入给本地 pane 的环境变量名,值是 `127.0.0.1:<port>/<nonce>`。
+/// 注入给本地 pane / GUI 会话 agent 的环境变量名,值是 `127.0.0.1:<port>/<nonce>`。
 ///
 /// 名字刻意避开 `KEY` / `SECRET` / `TOKEN`:Codex 的 shell 环境策略可能按名字过滤这类变量。
 /// `MINITERM_` 是保留前缀,用户 / 项目环境变量覆盖不了(见 `mt_pty::PtyOptions::user_env`)。
@@ -105,42 +107,64 @@ pub struct EndInfo {
     pub truncated: bool,
 }
 
+/// 一个抄送地址(nonce)登记给谁。事件带着它,宿主据此找到显示记录的那个浮层。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FeedOwner {
+    /// 本地终端 pane(键是 `pty_id`)。
+    Pty(u32),
+    /// 一个 GUI 会话(键是会话 id):地址只交给这个会话的 agent —— Claude / pi 每会话一个
+    /// 进程,Codex 按线程注入(`shell_environment_policy.set`)。
+    Agent(Arc<str>),
+    /// 多个 GUI 会话共用的 agent 进程(键是驱动名,如 `agy`):地址只认得出进程,
+    /// 宿主按「谁在跑这次调用」把事件归到会话(见 [`super::route`])。
+    SharedAgent(Arc<str>),
+}
+
 /// 交给 UI 线程的事件。`call` 是本进程内每条连接一个的编号,同一次调用的事件共用它。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedEvent {
     Start {
-        pty_id: u32,
+        owner: FeedOwner,
         call: u64,
         info: StartInfo,
     },
     Output {
-        pty_id: u32,
+        owner: FeedOwner,
         call: u64,
         stream: Stream,
         data: Vec<u8>,
     },
     /// 收到 `end`。`dropped` = 这一层因为 1 MiB 上限丢过输出。
     End {
-        pty_id: u32,
+        owner: FeedOwner,
         call: u64,
         end: EndInfo,
         dropped: bool,
     },
     /// `start` 认过之后、`end` 之前连接没了(CLI 被杀 / Bash 工具超时 / 帧非法)。
     Interrupted {
-        pty_id: u32,
+        owner: FeedOwner,
         call: u64,
         dropped: bool,
     },
 }
 
 impl FeedEvent {
-    pub fn pty_id(&self) -> u32 {
+    pub fn owner(&self) -> &FeedOwner {
         match self {
-            FeedEvent::Start { pty_id, .. }
-            | FeedEvent::Output { pty_id, .. }
-            | FeedEvent::End { pty_id, .. }
-            | FeedEvent::Interrupted { pty_id, .. } => *pty_id,
+            FeedEvent::Start { owner, .. }
+            | FeedEvent::Output { owner, .. }
+            | FeedEvent::End { owner, .. }
+            | FeedEvent::Interrupted { owner, .. } => owner,
+        }
+    }
+
+    pub fn call(&self) -> u64 {
+        match self {
+            FeedEvent::Start { call, .. }
+            | FeedEvent::Output { call, .. }
+            | FeedEvent::End { call, .. }
+            | FeedEvent::Interrupted { call, .. } => *call,
         }
     }
 }
@@ -355,13 +379,13 @@ pub enum Served {
 
 /// 处理一条连接的全部帧。与 socket 无关,单测直接喂内存里的字节。
 ///
-/// - `resolve`:nonce → pty_id(只读 nonce 表);
+/// - `resolve`:nonce → 归属(只读 nonce 表);
 /// - `lift_deadline`:`start` 认过之后调一次,撤掉首帧期限(真 socket 上是取消读超时);
 /// - `sink`:事件出口。
 pub fn serve<R: Read>(
     reader: &mut BufReader<R>,
     call: u64,
-    resolve: &dyn Fn(&str) -> Option<u32>,
+    resolve: &dyn Fn(&str) -> Option<FeedOwner>,
     lift_deadline: &mut dyn FnMut(&mut R),
     sink: &dyn Fn(FeedEvent),
 ) -> Served {
@@ -379,17 +403,21 @@ pub fn serve<R: Read>(
         Err(FrameError::Version) => return Served::Rejected("协议版本不认识"),
         Err(_) => return Served::Rejected("首帧解析失败"),
     };
-    let Some(pty_id) = resolve(&nonce) else {
+    let Some(owner) = resolve(&nonce) else {
         return Served::Rejected("nonce 不认识");
     };
     lift_deadline(reader.get_mut());
-    sink(FeedEvent::Start { pty_id, call, info });
+    sink(FeedEvent::Start {
+        owner: owner.clone(),
+        call,
+        info,
+    });
 
     let mut forwarded = 0usize;
     let mut dropped = false;
     let interrupted = |dropped: bool, why: &'static str| {
         sink(FeedEvent::Interrupted {
-            pty_id,
+            owner: owner.clone(),
             call,
             dropped,
         });
@@ -416,7 +444,7 @@ pub fn serve<R: Read>(
                 if !data.is_empty() {
                     forwarded += data.len();
                     sink(FeedEvent::Output {
-                        pty_id,
+                        owner: owner.clone(),
                         call,
                         stream,
                         data,
@@ -425,7 +453,7 @@ pub fn serve<R: Read>(
             }
             Ok(Frame::End(end)) => {
                 sink(FeedEvent::End {
-                    pty_id,
+                    owner: owner.clone(),
                     call,
                     end,
                     dropped,
@@ -468,11 +496,11 @@ impl Read for DeadlineStream {
 // 监听
 // ---------------------------------------------------------------------------
 
-/// nonce ↔ pty_id 双向表。监听线程只读 `by_nonce` 做认证。
+/// nonce ↔ 归属双向表。监听线程只读 `by_nonce` 做认证。
 #[derive(Default)]
 struct NonceTable {
-    by_nonce: HashMap<String, u32>,
-    by_pty: HashMap<u32, String>,
+    by_nonce: HashMap<String, FeedOwner>,
+    by_owner: HashMap<FeedOwner, String>,
 }
 
 type Sink = dyn Fn(FeedEvent) + Send + Sync;
@@ -522,29 +550,42 @@ impl FeedServer {
         self.port
     }
 
-    /// 给一个 PTY 登记新 nonce,返回要注入的变量值 `127.0.0.1:<port>/<nonce>`。
-    /// 同一 PTY 再登记会顶掉旧的。随机源出错返回 `None`(不注入)。
-    pub fn register(&self, pty_id: u32) -> Option<String> {
+    /// 给一个归属登记新 nonce,返回要注入的变量值 `127.0.0.1:<port>/<nonce>`。
+    /// 同一归属再登记会顶掉旧的(新起的 PTY 用这个)。随机源出错返回 `None`(不注入)。
+    pub fn register(&self, owner: FeedOwner) -> Option<String> {
         let nonce = new_nonce()?;
         let mut table = self.shared.table.lock();
-        if let Some(old) = table.by_pty.insert(pty_id, nonce.clone()) {
+        if let Some(old) = table.by_owner.insert(owner.clone(), nonce.clone()) {
             table.by_nonce.remove(&old);
         }
-        table.by_nonce.insert(nonce.clone(), pty_id);
-        Some(format!("127.0.0.1:{}/{nonce}", self.port))
+        table.by_nonce.insert(nonce.clone(), owner);
+        Some(self.value(&nonce))
     }
 
-    /// 注销一个 PTY 的 nonce。之后用它连上来的一律断开(已在跑的连接不受影响)。
-    pub fn forget(&self, pty_id: u32) {
+    /// 已登记过就沿用原来的 nonce,没有才新登记。GUI 会话用它:agent 进程重连 / Codex 线程
+    /// 重新挂上时拿到的值不变 —— 已经在跑的 agent(连同它拉起的 CLI)手里那份地址一直有效。
+    pub fn ensure(&self, owner: FeedOwner) -> Option<String> {
+        if let Some(nonce) = self.shared.table.lock().by_owner.get(&owner) {
+            return Some(self.value(nonce));
+        }
+        self.register(owner)
+    }
+
+    fn value(&self, nonce: &str) -> String {
+        format!("127.0.0.1:{}/{nonce}", self.port)
+    }
+
+    /// 注销一个归属的 nonce。之后用它连上来的一律断开(已在跑的连接不受影响)。
+    pub fn forget(&self, owner: &FeedOwner) {
         let mut table = self.shared.table.lock();
-        if let Some(nonce) = table.by_pty.remove(&pty_id) {
+        if let Some(nonce) = table.by_owner.remove(owner) {
             table.by_nonce.remove(&nonce);
         }
     }
 
     #[cfg(test)]
-    fn is_registered(&self, pty_id: u32) -> bool {
-        self.shared.table.lock().by_pty.contains_key(&pty_id)
+    fn is_registered(&self, owner: &FeedOwner) -> bool {
+        self.shared.table.lock().by_owner.contains_key(owner)
     }
 }
 
@@ -584,7 +625,7 @@ fn handle_connection(stream: TcpStream, shared: &Shared) {
         inner: stream,
         deadline: Some(Instant::now() + shared.start_deadline),
     });
-    let resolve = |nonce: &str| shared.table.lock().by_nonce.get(nonce).copied();
+    let resolve = |nonce: &str| shared.table.lock().by_nonce.get(nonce).cloned();
     let sink = |event: FeedEvent| (shared.sink)(event);
     let served = serve(
         &mut reader,
@@ -626,7 +667,7 @@ mod tests {
     fn run(input: &str) -> (Served, Vec<FeedEvent>) {
         let events = std::cell::RefCell::new(Vec::new());
         let mut reader = BufReader::new(Cursor::new(input.as_bytes().to_vec()));
-        let resolve = |nonce: &str| (nonce == NONCE).then_some(7u32);
+        let resolve = |nonce: &str| (nonce == NONCE).then_some(FeedOwner::Pty(7));
         let mut lifted = false;
         let served = serve(&mut reader, 42, &resolve, &mut |_| lifted = true, &|ev| {
             events.borrow_mut().push(ev)
@@ -767,12 +808,12 @@ mod tests {
         assert_eq!(served, Served::Completed);
         assert_eq!(events.len(), 4);
         assert!(
-            matches!(&events[0], FeedEvent::Start { pty_id: 7, call: 42, info } if info.command.as_deref() == Some("ls -la"))
+            matches!(&events[0], FeedEvent::Start { owner: FeedOwner::Pty(7), call: 42, info } if info.command.as_deref() == Some("ls -la"))
         );
         assert_eq!(
             events[1],
             FeedEvent::Output {
-                pty_id: 7,
+                owner: FeedOwner::Pty(7),
                 call: 42,
                 stream: Stream::Stdout,
                 data: b"hello\n".to_vec(),
@@ -898,7 +939,7 @@ mod tests {
     #[test]
     fn 端到端_真监听收到完整序列() {
         let (server, rx) = server(START_DEADLINE);
-        let value = server.register(3).expect("登记 nonce");
+        let value = server.register(FeedOwner::Pty(3)).expect("登记 nonce");
         assert!(value.starts_with(&format!("127.0.0.1:{}/", server.port())));
         let nonce = nonce_of(&value).to_string();
         assert!(is_nonce(&nonce));
@@ -915,7 +956,13 @@ mod tests {
 
         let timeout = Duration::from_secs(5);
         let ev = rx.recv_timeout(timeout).unwrap();
-        assert!(matches!(ev, FeedEvent::Start { pty_id: 3, .. }));
+        assert!(matches!(
+            ev,
+            FeedEvent::Start {
+                owner: FeedOwner::Pty(3),
+                ..
+            }
+        ));
         let ev = rx.recv_timeout(timeout).unwrap();
         assert!(matches!(&ev, FeedEvent::Output { data, .. } if data == "中文".as_bytes()));
         let ev = rx.recv_timeout(timeout).unwrap();
@@ -925,7 +972,7 @@ mod tests {
     #[test]
     fn 端到端_首帧超时与注销后的nonce都被断开() {
         let (server, rx) = server(Duration::from_millis(200));
-        let value = server.register(5).unwrap();
+        let value = server.register(FeedOwner::Pty(5)).unwrap();
         let nonce = nonce_of(&value).to_string();
 
         // 连上不说话:期限一到被断开
@@ -945,8 +992,8 @@ mod tests {
         assert!(wait_closed(&mut drip));
 
         // 注销之后同一个 nonce 不再认
-        server.forget(5);
-        assert!(!server.is_registered(5));
+        server.forget(&FeedOwner::Pty(5));
+        assert!(!server.is_registered(&FeedOwner::Pty(5)));
         let mut late = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
         late.write_all((start_line(&nonce) + "\n").as_bytes())
             .unwrap();
@@ -961,7 +1008,8 @@ mod tests {
     #[test]
     fn 端到端_客户端中途断开记成已中断() {
         let (server, rx) = server(START_DEADLINE);
-        let value = server.register(9).unwrap();
+        let owner = FeedOwner::Agent("sess-9".into());
+        let value = server.register(owner.clone()).unwrap();
         let nonce = nonce_of(&value).to_string();
         {
             let mut client = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
@@ -973,22 +1021,45 @@ mod tests {
         let timeout = Duration::from_secs(5);
         assert!(matches!(
             rx.recv_timeout(timeout).unwrap(),
-            FeedEvent::Start { pty_id: 9, .. }
+            FeedEvent::Start { owner: ref got, .. } if *got == owner
         ));
         assert!(matches!(
             rx.recv_timeout(timeout).unwrap(),
-            FeedEvent::Interrupted { pty_id: 9, .. }
+            FeedEvent::Interrupted { owner: ref got, .. } if *got == owner
         ));
     }
 
     #[test]
     fn 重新登记顶掉旧nonce() {
         let (server, _rx) = server(START_DEADLINE);
-        let a = server.register(1).unwrap();
-        let b = server.register(1).unwrap();
+        let a = server.register(FeedOwner::Pty(1)).unwrap();
+        let b = server.register(FeedOwner::Pty(1)).unwrap();
         assert_ne!(a, b);
         let table = server.shared.table.lock();
         assert_eq!(table.by_nonce.len(), 1);
-        assert_eq!(table.by_nonce.get(nonce_of(&b)), Some(&1));
+        assert_eq!(table.by_nonce.get(nonce_of(&b)), Some(&FeedOwner::Pty(1)));
+    }
+
+    #[test]
+    fn ensure沿用已登记的nonce_注销后才换新的() {
+        let (server, _rx) = server(START_DEADLINE);
+        let agent = FeedOwner::Agent("sess-1".into());
+        let shared = FeedOwner::SharedAgent("agy".into());
+        let a = server.ensure(agent.clone()).unwrap();
+        assert_eq!(server.ensure(agent.clone()).unwrap(), a, "重连拿到同一个值");
+        let s = server.ensure(shared.clone()).unwrap();
+        assert_ne!(nonce_of(&a), nonce_of(&s), "不同归属各有各的 nonce");
+        // 与 pty 的同名键互不相干
+        let p = server.register(FeedOwner::Pty(1)).unwrap();
+        assert_ne!(nonce_of(&p), nonce_of(&a));
+
+        server.forget(&agent);
+        assert!(!server.is_registered(&agent));
+        assert!(server.is_registered(&shared));
+        let b = server.ensure(agent.clone()).unwrap();
+        assert_ne!(a, b, "注销之后再登记是新 nonce,旧值作废");
+        let table = server.shared.table.lock();
+        assert!(!table.by_nonce.contains_key(nonce_of(&a)));
+        assert_eq!(table.by_nonce.get(nonce_of(&b)), Some(&agent));
     }
 }

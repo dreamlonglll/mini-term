@@ -286,7 +286,7 @@ impl TerminalPane {
         let ssh_activity = {
             let focus = focus.clone();
             let mono_font = style.font_family.clone();
-            cx.new(|_| SshActivityView::new(pty_id, focus, mono_font))
+            cx.new(|_| SshActivityView::new(pty_id.to_string(), Some(focus), mono_font))
         };
 
         Self {

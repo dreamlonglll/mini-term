@@ -142,6 +142,18 @@ mt-app ssh_activity 监听线程 → 按 nonce 认 pane → mpsc → GPUI 任务
 - 动画：v1 可以不做开合动画；若做，必须是方向性位移（自按钮向下展开）+ 零尺寸变化，不做透明度淡入。
 - 文案全部走 i18n：新增 `crates/mt-i18n/locales/sshActivity.ts`（zh / en），在 `index.ts` 注册，`node crates/mt-i18n/tools/gen_from_ts.mjs` 重新生成，`tests/consistency.rs` 的对账常量随之更新。**禁止手改 `dict.rs`。**
 
+## 扩展：GUI 会话页签（2026-12-14）
+
+GUI AI 会话（`agent_session`，非 PTY 的结构化驱动）里 AI 调 `mt-ssh-cli` 同样进浮层。线协议与 CLI 一字不改，只扩了「nonce 认谁」：
+
+- **nonce 归属**泛化成 `FeedOwner`（`mt-app-core::ssh_activity::wire`）：`Pty(pty_id)` / `Agent(会话 id)` / `SharedAgent(驱动名)`。GUI 会话的 nonce 用 `FeedServer::ensure` 登记（已有就沿用：重连、Codex 线程重新挂上时值不变），关页签（`AgentSessionManager::close_tab`）时注销。
+- **地址怎么交到 agent 手里**（`mt-service::agent_session::manager::attach_driver`）：
+  - Claude / pi：每会话一个进程，拉起时注入进程环境；
+  - Codex：全部会话共用一个 app-server，进程环境分不出会话 → 经 `thread/start|resume|fork` 的 `config` 覆盖 `shell_environment_policy.set.MINITERM_SSH_FEED` 按线程注入（codex 0.177 实测：同一进程两条线程的 `thread/shellCommand` 各拿到各的值）；
+  - agy：全部会话共用一个 `agy acp` 进程，ACP 的 `session/new` 不收环境变量 → 拉起进程时注入 `SharedAgent("agy")` 的共享地址；一次调用归哪个会话由 `start` 帧到达时「谁在跑提到 `mt-ssh-cli` 的工具、连接名 / 远端命令对不对得上」判定（`mt-app-core::ssh_activity::route`，判不出来退到有回合在跑的会话，仍判不出则丢弃），同一次调用的后续帧按连接编号跟着走。**多个 agy 会话同时调用时可能记错会话**（用户已接受）。
+- **宿主环境隔离**：`transport::spawn_stdio_process` 剔除宿主进程环境里的 `MINITERM_SSH_FEED`（与 `MINITERM_PTY_ID` 同口径）—— mini-term 从另一个 mini-term 的终端里启动时，GUI 会话的调用不会被抄送到宿主实例那个终端的浮层上；驱动自己的地址经 `extra_env` 在剔除之后叠上。
+- **界面**：浮层实体由 `AppStore::agent_ssh_activity` 按会话保管（第一条记录到达时才建，后台没显示过的会话也不丢记录）；按钮同样在标题栏控件簇（该组 active 的是会话页签时读这一份）；悬浮框挂在聊天区右上角那一列（`agent_session::find::top_right_column`：会话内查找条在上、悬浮框在下），淡底取聊天画布色，按钮点完焦点回到输入框。
+
 ## 安全与隐私
 
 - 威胁模型与 hook server 同档：不防同一账户下的本机进程。监听只绑 `127.0.0.1`；nonce 128 bit 挡伪造；CLI 只发往环境变量里那个端口（PTY 是主程序的子进程，主程序活着端口就在它手里），不读端口文件。

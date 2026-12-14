@@ -1,4 +1,5 @@
-//! SSH 交互记录的内存模型:每个 pane 一份按时间排序的记录队列,不落盘、不进日志。
+//! SSH 交互记录的内存模型:每个 pane(终端 pane 或 GUI 会话页签)一份按时间排序的记录队列,
+//! 不落盘、不进日志。
 //!
 //! # 输出怎么变成「行」
 //!
@@ -673,7 +674,7 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh_activity::wire::Op;
+    use crate::ssh_activity::wire::{FeedOwner, Op};
 
     fn clean(chunks: &[&[u8]]) -> String {
         let mut decoder = StreamDecoder::default();
@@ -699,7 +700,7 @@ mod tests {
 
     fn start(call: u64) -> FeedEvent {
         FeedEvent::Start {
-            pty_id: 1,
+            owner: FeedOwner::Pty(1),
             call,
             info: info(),
         }
@@ -707,7 +708,7 @@ mod tests {
 
     fn out(call: u64, stream: Stream, data: &[u8]) -> FeedEvent {
         FeedEvent::Output {
-            pty_id: 1,
+            owner: FeedOwner::Pty(1),
             call,
             stream,
             data: data.to_vec(),
@@ -716,7 +717,7 @@ mod tests {
 
     fn end(call: u64, end: EndInfo) -> FeedEvent {
         FeedEvent::End {
-            pty_id: 1,
+            owner: FeedOwner::Pty(1),
             call,
             end,
             dropped: false,
@@ -870,7 +871,7 @@ mod tests {
         activity.apply(out(5, Stream::Stdout, b"half\r"), now);
         activity.apply(
             FeedEvent::Interrupted {
-                pty_id: 1,
+                owner: FeedOwner::Pty(1),
                 call: 5,
                 dropped: false,
             },
@@ -941,7 +942,7 @@ mod tests {
         activity.apply(start(2), now);
         activity.apply(
             FeedEvent::End {
-                pty_id: 1,
+                owner: FeedOwner::Pty(1),
                 call: 2,
                 end: EndInfo::default(),
                 dropped: true,

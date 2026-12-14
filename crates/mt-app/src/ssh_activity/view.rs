@@ -16,6 +16,11 @@
 //! `terminal_area::cached_terminal`、再往上的 TerminalArea 都在这条路上)。标题栏按钮就靠这条路
 //! 刷新 —— 本视图得一直在树上,第一条记录到达时这一下 notify 才传得到标题栏。
 //!
+//! **GUI 会话页签**同一套:实体由 `AppStore` 按会话 id 保管(`AppStore::agent_ssh_activity`,
+//! 第一条记录到达时才建),按钮照样在标题栏控件簇里(对应该组 active 的会话页签),悬浮框挂在
+//! 聊天区右上角那一列(会话内查找条开着时落在它下方)。淡底取聊天画布色
+//! ([`SshActivityView::set_idle_base`]),按钮点完把焦点还给输入框。
+//!
 //! # 刷新节流
 //!
 //! 事件到达只改模型,`notify` 走 [`REFRESH_PERIOD`] 的前沿节流(≤ 10Hz):空闲时第一次当场画,
@@ -31,7 +36,8 @@
 //!
 //! # 底色
 //!
-//! 鼠标不在框上:终端底色 × [`IDLE_BG_ALPHA`] + 细边框、无阴影;移入:实底 `bg_elevated` + 阴影。
+//! 鼠标不在框上:终端底色(GUI 会话是聊天画布色)× [`IDLE_BG_ALPHA`] + 细边框、无阴影;
+//! 移入:实底 `bg_elevated` + 阴影。
 //! 文字颜色两态一致。gpui 没有实时 backdrop blur(见 `frost.rs` 模块注释),淡底就是带 alpha 的底色。
 //!
 //! # 开合动画
@@ -43,8 +49,8 @@
 //!
 //! # 焦点
 //!
-//! 标题栏按钮点完把键盘焦点还给该 pane 的终端;悬浮框本身不 `track_focus`,点它不抢焦点。
-//! 点框外不关,只有再点按钮或点框内 ✕ 才关。开关是 pane 级运行时态,不持久化。
+//! 标题栏按钮点完把键盘焦点还给该 pane 的终端(GUI 会话是输入框);悬浮框本身不 `track_focus`,
+//! 点它不抢焦点。点框外不关,只有再点按钮或点框内 ✕ 才关。开关是 pane 级运行时态,不持久化。
 
 use std::time::{Duration, Instant};
 
@@ -354,11 +360,14 @@ enum CopyTarget {
     Output(u64),
 }
 
-/// 一个 pane 的 SSH 交互按钮 + 悬浮框。
+/// 一个 pane(终端或 GUI 会话页签)的 SSH 交互按钮 + 悬浮框。
 pub struct SshActivityView {
-    pty_id: u32,
-    /// 终端的焦点句柄:按钮点完把键盘焦点还回去。
-    terminal_focus: FocusHandle,
+    /// 元素 id 的后缀(终端是 `pty_id`,GUI 会话是 `agent-<会话 id>`),同屏多个浮层互不撞 id。
+    key: SharedString,
+    /// 按钮点完把键盘焦点还给谁(终端 / 聊天输入框);`None` = 不动焦点。
+    return_focus: Option<FocusHandle>,
+    /// 淡底的底色;`None` = 终端底色。
+    idle_base: Option<gpui::Hsla>,
     /// 命令与输出用终端的等宽字族(随终端字体设置走)。
     mono_font: SharedString,
     activity: Activity,
@@ -384,10 +393,15 @@ pub struct SshActivityView {
 }
 
 impl SshActivityView {
-    pub fn new(pty_id: u32, terminal_focus: FocusHandle, mono_font: SharedString) -> Self {
+    pub fn new(
+        key: impl Into<SharedString>,
+        return_focus: Option<FocusHandle>,
+        mono_font: SharedString,
+    ) -> Self {
         Self {
-            pty_id,
-            terminal_focus,
+            key: key.into(),
+            return_focus,
+            idle_base: None,
             mono_font,
             activity: Activity::default(),
             open: false,
@@ -419,6 +433,24 @@ impl SshActivityView {
             failed: self.activity.last_failed(),
             open: self.open,
         })
+    }
+
+    /// 按钮点完把键盘焦点还给谁(GUI 会话的视图建好之后才拿得到输入框的焦点句柄)。
+    pub fn set_return_focus(&mut self, focus: FocusHandle) {
+        self.return_focus = Some(focus);
+    }
+
+    /// 单测用:宿主的探针报过的 pane 坐标、悬浮框量到的顶边(画出来过才有)、淡底的底色。
+    #[cfg(test)]
+    pub(crate) fn mount_state_for_test(
+        &self,
+    ) -> (Option<Bounds<Pixels>>, Option<Pixels>, Option<gpui::Hsla>) {
+        (self.pane_bounds, self.popover_top, self.idle_base)
+    }
+
+    /// 淡底的底色(宿主每帧画之前报一次;GUI 会话是聊天画布色)。只记下,同一帧里本视图随后就画。
+    pub fn set_idle_base(&mut self, color: gpui::Hsla) {
+        self.idle_base = Some(color);
     }
 
     /// 终端字族变了(设置页「字体」)。
@@ -508,10 +540,12 @@ impl SshActivityView {
         cx.notify();
     }
 
-    /// 标题栏按钮的落点:开 / 关悬浮框,然后把键盘焦点还给该 pane 的终端。
+    /// 标题栏按钮的落点:开 / 关悬浮框,然后把键盘焦点还给该 pane 的终端(GUI 会话是输入框)。
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_open(!self.open, cx);
-        window.focus(&self.terminal_focus, cx);
+        if let Some(focus) = &self.return_focus {
+            window.focus(focus, cx);
+        }
     }
 
     /// 开 / 关悬浮框,带开合动画(见 [`crate::popover_reveal`])。
@@ -621,7 +655,7 @@ impl SshActivityView {
     }
 
     fn render_title(&self, cx: &mut Context<Self>) -> Div {
-        let pty_id = self.pty_id;
+        let key = self.key.clone();
         let copied_all = self.copied == Some(CopyTarget::All);
         div()
             .flex()
@@ -651,7 +685,7 @@ impl SshActivityView {
             .child(div().flex_1())
             .child(
                 tool_button(
-                    SharedString::from(format!("ssh-activity-copy-all-{pty_id}")),
+                    SharedString::from(format!("ssh-activity-copy-all-{key}")),
                     if copied_all {
                         t("sshActivity", "copied")
                     } else {
@@ -665,7 +699,7 @@ impl SshActivityView {
             )
             .child(
                 tool_button(
-                    SharedString::from(format!("ssh-activity-clear-{pty_id}")),
+                    SharedString::from(format!("ssh-activity-clear-{key}")),
                     t("sshActivity", "clear"),
                     ui::color_error(),
                 )
@@ -673,7 +707,7 @@ impl SshActivityView {
             )
             .child(
                 tool_button(
-                    SharedString::from(format!("ssh-activity-close-{pty_id}")),
+                    SharedString::from(format!("ssh-activity-close-{key}")),
                     "✕",
                     ui::text_primary(),
                 )
@@ -698,7 +732,10 @@ impl SshActivityView {
     ) -> impl IntoElement {
         let (width, max_h) = self.popover_limits();
         let height = self.box_height(max_h, window);
-        let idle_bg = ui::with_alpha(ui::bg_terminal(), IDLE_BG_ALPHA);
+        let idle_bg = ui::with_alpha(
+            self.idle_base.unwrap_or_else(ui::bg_terminal),
+            IDLE_BG_ALPHA,
+        );
         // 量悬浮框顶边(最终矩形的,开合动画里不动):最大高要扣掉它上面的查找条,
         // 不能伸出 pane 底边
         let this = cx.entity();
@@ -717,10 +754,11 @@ impl SshActivityView {
         )
         .absolute()
         .size_full();
-        let pty_id = self.pty_id;
+        let key = self.key.clone();
+        let scrollbar_id = SharedString::from(format!("ssh-activity-scrollbar-{key}"));
         // 内容:最终尺寸,四周让出框体边框那 1px
         let content = div()
-            .id(SharedString::from(format!("ssh-activity-popover-{pty_id}")))
+            .id(SharedString::from(format!("ssh-activity-popover-{key}")))
             .relative()
             .flex_none()
             .w(px(width))
@@ -749,9 +787,7 @@ impl SshActivityView {
                             .left_0()
                             .right_0()
                             .bottom_0()
-                            .child(Scrollbar::vertical(&self.list).id(SharedString::from(
-                                format!("ssh-activity-scrollbar-{pty_id}"),
-                            ))),
+                            .child(Scrollbar::vertical(&self.list).id(scrollbar_id)),
                     ),
             );
         reveal_frame(
@@ -801,8 +837,8 @@ impl SshActivityView {
 
     fn render_header(&self, record: &Record, first: bool, cx: &Context<Self>) -> AnyElement {
         let seq = record.seq;
-        let pty_id = self.pty_id;
-        let group = SharedString::from(format!("ssh-activity-rec-{pty_id}-{seq}"));
+        let key = self.key.clone();
+        let group = SharedString::from(format!("ssh-activity-rec-{key}-{seq}"));
         let copied_cmd = self.copied == Some(CopyTarget::Command(seq));
         let copied_out = self.copied == Some(CopyTarget::Output(seq));
         let is_exec = record.info.op == Op::Exec;
@@ -831,7 +867,7 @@ impl SshActivityView {
             })
             .child(
                 tool_button(
-                    SharedString::from(format!("ssh-activity-copy-cmd-{pty_id}-{seq}")),
+                    SharedString::from(format!("ssh-activity-copy-cmd-{key}-{seq}")),
                     label(copied_cmd, "copyCommand"),
                     ui::text_primary(),
                 )
@@ -842,7 +878,7 @@ impl SshActivityView {
             .when(is_exec, |el| {
                 el.child(
                     tool_button(
-                        SharedString::from(format!("ssh-activity-copy-out-{pty_id}-{seq}")),
+                        SharedString::from(format!("ssh-activity-copy-out-{key}-{seq}")),
                         label(copied_out, "copyOutput"),
                         ui::text_primary(),
                     )
@@ -1019,11 +1055,11 @@ impl Render for SshActivityView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh_activity::wire::{EndInfo, StartInfo};
+    use crate::ssh_activity::wire::{EndInfo, FeedOwner, StartInfo};
 
     fn start(call: u64) -> FeedEvent {
         FeedEvent::Start {
-            pty_id: 1,
+            owner: FeedOwner::Pty(1),
             call,
             info: StartInfo {
                 op: Op::Exec,
@@ -1039,7 +1075,7 @@ mod tests {
 
     fn out(call: u64, data: &[u8]) -> FeedEvent {
         FeedEvent::Output {
-            pty_id: 1,
+            owner: FeedOwner::Pty(1),
             call,
             stream: Stream::Stdout,
             data: data.to_vec(),
@@ -1048,7 +1084,7 @@ mod tests {
 
     fn end(call: u64) -> FeedEvent {
         FeedEvent::End {
-            pty_id: 1,
+            owner: FeedOwner::Pty(1),
             call,
             end: EndInfo {
                 exit_code: Some(0),
@@ -1137,7 +1173,7 @@ mod tests {
         activity.apply(out(1, b"a\nb\n"), now);
         activity.apply(
             FeedEvent::End {
-                pty_id: 1,
+                owner: FeedOwner::Pty(1),
                 call: 1,
                 end: EndInfo {
                     truncated: true,
@@ -1211,7 +1247,7 @@ mod tests {
             activity.apply(start(call), now);
             activity.apply(
                 FeedEvent::End {
-                    pty_id: 1,
+                    owner: FeedOwner::Pty(1),
                     call,
                     end,
                     dropped: false,

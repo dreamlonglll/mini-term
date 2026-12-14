@@ -1088,12 +1088,18 @@ impl TerminalArea {
                 .child(div().child(marker_count.to_string()))
                 .child(probe)
         });
-        // SSH 交互(该组 active pane 的 AI SSH 调用记录)。没有记录时整个不画 —— 用
-        // `children(Option)` 而不是画一个空占位,簇里不多出一格 gap、别的图标不挪位。
-        // 按钮状态读自 pane 的 `SshActivityView`;它只在条数 / 在跑 / 失败 / 开合变了时
+        // SSH 交互(该组 active pane 的 AI SSH 调用记录;GUI 会话页签读 store 按会话保管的那份)。
+        // 没有记录时整个不画 —— 用 `children(Option)` 而不是画一个空占位,簇里不多出一格 gap、
+        // 别的图标不挪位。按钮状态读自 `SshActivityView`;它只在条数 / 在跑 / 失败 / 开合变了时
         // notify(经视图路径把这里标脏),输出分片不惊动这一层,见 `ssh_activity` 模块注释
-        let ssh_btn = active.pty_id.and_then(|pty_id| {
-            let view = store.terminal(pty_id)?.read(cx).ssh_activity().clone();
+        let ssh_view = match (active.pty_id, active.agent_session_id.as_ref()) {
+            (Some(pty_id), _) => store
+                .terminal(pty_id)
+                .map(|pane| pane.read(cx).ssh_activity().clone()),
+            (None, Some(sid)) => store.agent_ssh_activity(sid).cloned(),
+            (None, None) => None,
+        };
+        let ssh_btn = ssh_view.and_then(|view| {
             let state = view.read(cx).button_state()?;
             Some(ssh_activity_button(leaf_id, view, state))
         });
