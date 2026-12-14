@@ -887,57 +887,11 @@ impl TerminalArea {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 // 与 tab 同理:别让这一下冒到 tab 栏的「双击空白处最大化」上
                 cx.stop_propagation();
-                let data = pane_actions::new_terminal_menu_data(this.store.read(cx), &pid_new);
-                if !data.should_show_menu() {
-                    this.store.update(cx, |store, cx| {
-                        store.new_terminal(&pid_new, None, Some(anchor_new.clone()), window, cx);
-                    });
-                    return;
-                }
-                let reopen = reopen_closed_compact_item(&this.store, &pid_new, cx);
-                pane_actions::show_new_terminal_menu(
-                    click_position(event, window),
-                    data,
-                    {
-                        let store = this.store.clone();
-                        let (pid, anchor) = (pid_new.clone(), anchor_new.clone());
-                        move |shell, window, cx| {
-                            let (pid, anchor) = (pid.clone(), anchor.clone());
-                            store.update(cx, |store, cx| {
-                                store.new_terminal(&pid, Some(shell), Some(anchor), window, cx);
-                            });
-                        }
-                    },
-                    {
-                        let (pid, anchor) = (pid_new.clone(), anchor_new.clone());
-                        move |driver, window, cx| {
-                            crate::agent_session::open_gui_session(
-                                Some(pid.clone()),
-                                driver,
-                                Some(anchor.clone()),
-                                false,
-                                window,
-                                cx,
-                            );
-                        }
-                    },
-                    {
-                        let store = this.store.clone();
-                        let (pid, anchor) = (pid_new.clone(), anchor_new.clone());
-                        move |launcher, window, cx| {
-                            let (pid, anchor) = (pid.clone(), anchor.clone());
-                            store.update(cx, |store, cx| {
-                                store.new_terminal_from_launcher(
-                                    &pid,
-                                    &launcher,
-                                    Some(anchor),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    },
-                    Some(reopen),
+                open_new_item_menu(
+                    &this.store,
+                    &pid_new,
+                    Some(anchor_new.clone()),
+                    event,
                     window,
                     cx,
                 );

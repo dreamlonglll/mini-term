@@ -459,7 +459,8 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 新增 `worktree.switchSessionAfterCreate` 与芯片右键菜单 `agentSession.workspaceCopyBranch`（+2），
 /// 回收不再使用的 `agentSession.workspaceBranchTip`（−1），`workspace{PickerHeader,SwitchTip,LockedTip}`
 /// 改文案不改键 → 2739。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2739;
+/// worktree「关联」页签组补上「+」新建（归本 worktree 项目）：`terminalArea.linkedNewTip`（+1）→ 2740。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2740;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

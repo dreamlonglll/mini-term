@@ -497,6 +497,66 @@ pub(crate) fn click_position(event: &ClickEvent, window: &Window) -> gpui::Point
     }
 }
 
+/// 「新建」那颗钮的点击:页签栏 `+`、关光终端后的空态按钮、worktree 关联组的 `+` 共用。
+/// 弹「终端 / AI 会话 (GUI) / AI 启动器」胶囊分组菜单,只剩唯一选项时(如远程项目单 shell)
+/// 直开、不多点一下。新项一律落进 `project_id` 自己的布局;`anchor` 是要贴着开的 pane,
+/// `None` 时按活动 pane 回落(落不上就开新面板,见 `AppStore::new_terminal_with_cwd`)。
+fn open_new_item_menu(
+    store: &Entity<AppStore>,
+    project_id: &str,
+    anchor: Option<String>,
+    event: &ClickEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let data = pane_actions::new_terminal_menu_data(store.read(cx), project_id);
+    if !data.should_show_menu() {
+        store.update(cx, |store, cx| {
+            store.new_terminal(project_id, None, anchor, window, cx);
+        });
+        return;
+    }
+    let reopen = reopen_closed_compact_item(store, project_id, cx);
+    let pid = project_id.to_string();
+    pane_actions::show_new_terminal_menu(
+        click_position(event, window),
+        data,
+        {
+            let store = store.clone();
+            let (pid, anchor) = (pid.clone(), anchor.clone());
+            move |shell, window, cx| {
+                store.update(cx, |store, cx| {
+                    store.new_terminal(&pid, Some(shell), anchor.clone(), window, cx);
+                });
+            }
+        },
+        {
+            let (pid, anchor) = (pid.clone(), anchor.clone());
+            move |driver, window, cx| {
+                crate::agent_session::open_gui_session(
+                    Some(pid.clone()),
+                    driver,
+                    anchor.clone(),
+                    false,
+                    window,
+                    cx,
+                );
+            }
+        },
+        {
+            let store = store.clone();
+            move |launcher, window, cx| {
+                store.update(cx, |store, cx| {
+                    store.new_terminal_from_launcher(&pid, &launcher, anchor.clone(), window, cx);
+                });
+            }
+        },
+        Some(reopen),
+        window,
+        cx,
+    );
+}
+
 /// 布局从 `prev` 变到 `now`,叶子是不是**只少不多**:关掉了一个分屏(或把独占一组的
 /// tab 并进了别的组)。有增有减的(拖出去分屏)与没增没减的(切 tab、改比例)都不算 ——
 /// 关分屏后邻居扩张(见 [`fx`])只认这一种。
@@ -656,57 +716,7 @@ impl Render for TerminalArea {
                         .hover(|el| el.border_color(ui::accent()).text_color(ui::accent()))
                         // 空态那颗按钮与页签栏「+」共用同一套胶囊分组菜单（终端 / AI GUI / AI 启动器）
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            let data =
-                                pane_actions::new_terminal_menu_data(this.store.read(cx), &pid);
-                            if !data.should_show_menu() {
-                                this.store.update(cx, |store, cx| {
-                                    store.new_terminal(&pid, None, None, window, cx);
-                                });
-                                return;
-                            }
-                            let reopen = reopen_closed_compact_item(&this.store, &pid, cx);
-                            pane_actions::show_new_terminal_menu(
-                                click_position(event, window),
-                                data,
-                                {
-                                    let store = this.store.clone();
-                                    let pid = pid.clone();
-                                    move |shell, window, cx| {
-                                        let pid = pid.clone();
-                                        store.update(cx, |store, cx| {
-                                            store.new_terminal(&pid, Some(shell), None, window, cx);
-                                        });
-                                    }
-                                },
-                                {
-                                    let pid = pid.clone();
-                                    move |driver, window, cx| {
-                                        crate::agent_session::open_gui_session(
-                                            Some(pid.clone()),
-                                            driver,
-                                            None,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                },
-                                {
-                                    let store = this.store.clone();
-                                    let pid = pid.clone();
-                                    move |launcher, window, cx| {
-                                        let pid = pid.clone();
-                                        store.update(cx, |store, cx| {
-                                            store.new_terminal_from_launcher(
-                                                &pid, &launcher, None, window, cx,
-                                            );
-                                        });
-                                    }
-                                },
-                                Some(reopen),
-                                window,
-                                cx,
-                            );
+                            open_new_item_menu(&this.store, &pid, None, event, window, cx);
                         }))
                         .child(format!("+ {}", t("terminalArea", "newTerminal"))),
                 )

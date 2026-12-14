@@ -4,7 +4,8 @@
 //! 画的是**同一个视图实体**(`terminals` / `agent_views` 两张表与项目无关),所以打字、滚动、
 //! 发消息都和在属主那边一模一样。这一组只是「借来看」的:不能拖、不能分屏、不能最大化、
 //! 没有关闭钮 —— 那些都归属主布局管,在这里做会把属主的树改乱。页签上标着属主项目,右侧
-//! 一颗钮跳回属主。
+//! 一颗钮跳回属主。页签后面照样有「+」,但新建的终端 / 会话归**本 worktree 项目**,落在它
+//! 自己的分组里(worktree 自己没开终端时屏上只有这一组,不给「+」就无处新建)。
 
 use super::leaf::{LeafBody, leaf_body_layer};
 use super::*;
@@ -79,6 +80,12 @@ impl TerminalArea {
                 .map(LeafBody::Terminal)
         };
 
+        // 本 worktree 项目的名字(「+」的提示用)
+        let project_name = store
+            .project(project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        // 不撑满:「+」要紧跟在最后一个页签后面(与普通分组同一个位置),页签多了再横向滚动
         let mut strip = div()
             .id(SharedString::from(format!("linked-strip-{leaf_id}")))
             .flex()
@@ -86,7 +93,6 @@ impl TerminalArea {
             .gap(px(4.0))
             .h_full()
             .min_w(px(0.0))
-            .flex_1()
             .overflow_x_scroll();
         for (pane, status) in panes.iter().zip(status_dots) {
             let is_active = pane.id == active.id;
@@ -154,10 +160,43 @@ impl TerminalArea {
             strip = strip.child(chip);
         }
 
+        // 「+」:在**本 worktree 项目自己**的布局里新建终端 / AI 会话(与普通分组的「+」
+        // 同一套胶囊菜单)。worktree 自己一个终端都没有时屏上只剩这一组,没有它就无处新建;
+        // 新建的那个不进这一组(这一组只放别的项目借来的 pane),落在左侧本项目的分组里。
+        // 不给锚点:这组的 pane 都归别的项目,按本项目的活动 pane 回落
+        let pid_new = project_id.to_string();
+        let new_btn = div()
+            .id(SharedString::from(format!("linked-new-{leaf_id}")))
+            .w(px(TAB_CHIP_H))
+            .h(px(TAB_CHIP_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(ui::radius_md())
+            .cursor_pointer()
+            .text_color(ui::text_muted())
+            .hover(|el| {
+                el.bg(ui::with_alpha(ui::text_muted(), 0.12))
+                    .text_color(ui::accent())
+            })
+            .wave_rounded(ui::radius_md())
+            .tip(tr!(
+                "terminalArea",
+                "linkedNewTip",
+                project = project_name.as_str()
+            ))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                open_new_item_menu(&this.store, &pid_new, None, event, window, cx);
+            }))
+            .child("+");
+
         // 跳回属主项目、把这个页签在那边激活
         let (jump_owner, jump_pane) = (active_owner.clone(), active.id.clone());
         let jump_btn = div()
             .id(SharedString::from(format!("linked-jump-{leaf_id}")))
+            .ml_auto()
             .w(px(TAB_CHIP_H))
             .h(px(TAB_CHIP_H))
             .flex_none()
@@ -210,6 +249,7 @@ impl TerminalArea {
                     .child(t("terminalArea", "linkedGroupLabel")),
             )
             .child(strip)
+            .child(new_btn)
             .child(jump_btn);
 
         let focus_owner = active_owner;
