@@ -453,6 +453,12 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 等待图片就绪后自动发送横幅（`agentSession.{imagePreparing,cancelPreparingImage,imageUnreadable,
 /// imageUnsupportedFormat,imageTooLargeAfterCompress,imageCountLimit,imageTotalSizeLimit,
 /// heldSendPreparingOne,heldSendPreparingMany,heldSendCancelHint,removeImagesTotalTooLarge}`，+11）→ 2739。
+/// 移除项目右键「新建 AI 会话 (GUI)」子菜单（入口已有 `+` 胶囊与快捷键）：回收
+/// `projectList.menu.newAgentSession`（−1）→ 2738。
+/// GUI 会话分支芯片点击改为弹出 Worktree 管理（切换 / 新建 worktree 作用在会话工作目录）：
+/// 新增 `worktree.switchSessionAfterCreate` 与芯片右键菜单 `agentSession.workspaceCopyBranch`（+2），
+/// 回收不再使用的 `agentSession.workspaceBranchTip`（−1），`workspace{PickerHeader,SwitchTip,LockedTip}`
+/// 改文案不改键 → 2739。
 const EXPECTED_ENTRIES_PER_LANG: usize = 2739;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。

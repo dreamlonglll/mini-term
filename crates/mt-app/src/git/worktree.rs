@@ -1,11 +1,15 @@
 //! Worktree 管理弹窗。对应 `src/components/GitWorktreeModal.tsx`(833 行)。
 //!
-//! # 两个入口(语义不同)
+//! # 三个入口(语义不同)
 //!
 //! | 入口 | `discover_repos` | `on_changed` |
 //! |---|---|---|
 //! | Git 面板仓库栏右键「Worktree 管理」 | `false`(单仓库,`repo_path` 就是仓库根) | 刷新仓库列表 |
 //! | 项目列表右键「Worktrees」 | `true`(项目根未必是仓库,向下发现) | 空函数(后端已失效缓存) |
+//! | GUI 会话输入框底部分支芯片([`open_for_session`]) | `true`(会话所属项目) | 空函数 |
+//!
+//! 会话入口带 [`SessionTarget`]:「当前」按会话工作目录认,整行点击与「创建后切换」把
+//! 会话的工作目录换过去,不切激活项目。
 //!
 //! # 三处顺序不能调换
 //!
@@ -466,6 +470,22 @@ enum Mode {
     New,
 }
 
+/// 从 GUI 会话输入框底部分支芯片打开时的会话目标（[`open_for_session`]）。
+///
+/// 有它时弹窗服务的是「这个会话」而不是激活项目：「当前」按会话工作目录认（最长匹配，
+/// 见 [`session_worktree_path`]）；会话还能切目录（发首条消息前）时，整行点击与「创建后
+/// 切换」都是把会话的工作目录换过去（会话仍归原项目，worktree 项目那边按目录关联显示），
+/// 不切激活项目。会话已开聊时行不可点，顶部说明不能再切，「创建后切换」回到项目口径。
+pub struct SessionTarget {
+    /// 会话打开弹窗那一刻的工作目录。
+    pub cwd: String,
+    /// 会话此刻能否切换工作目录（`AgentThreadState::workspace_switchable`）。
+    /// 弹窗是模态的，开着期间发不了消息，取打开时的快照即可；真去切时管理器还会再核一次。
+    pub switchable: bool,
+    /// 把会话工作目录换到给定路径。成功返回 `true`；失败由它自己报（toast），弹窗留着。
+    pub switch: Rc<dyn Fn(String, &mut App) -> bool>,
+}
+
 // ─── 弹窗状态 ─────────────────────────────────────────────────
 
 struct WorktreeModal {
@@ -515,7 +535,36 @@ struct WorktreeModal {
     create_results: Vec<(String, String)>,
     pruning_key: Option<String>,
     on_changed: Rc<dyn Fn(&mut App)>,
+    /// 从 GUI 会话打开时的会话目标（见 [`SessionTarget`]）；项目 / Git 面板入口为 `None`。
+    session: Option<SessionTarget>,
     _subs: Vec<Subscription>,
+}
+
+impl WorktreeModal {
+    /// 会话能切目录时的切换回调（整行点击与「创建后切换」共用）。
+    fn session_switch(&self) -> Option<Rc<dyn Fn(String, &mut App) -> bool>> {
+        self.session
+            .as_ref()
+            .filter(|session| session.switchable)
+            .map(|session| session.switch.clone())
+    }
+}
+
+/// 会话工作目录落在哪个 worktree 里：按路径包含取**最长**匹配（主仓库目录里套着
+/// `.worktrees/x` 时认更深的那个），失效条目不认。返回该 worktree 的路径。
+fn session_worktree_path<'a>(groups: &'a [RepoGroup], cwd: &str) -> Option<&'a str> {
+    groups
+        .iter()
+        .filter(|group| group.error.is_none())
+        .flat_map(|group| {
+            group
+                .worktrees
+                .iter()
+                .filter(|wt| wt.is_valid && backend_path_within(&group.context, cwd, &wt.path))
+                .map(move |wt| (group, wt))
+        })
+        .max_by_key(|(group, wt)| path_key(group.context.is_remote(), &wt.path).len())
+        .map(|(_, wt)| wt.path.as_str())
 }
 
 /// 「检出现有分支」/「新分支起点」下拉的选项缓存。
@@ -638,6 +687,47 @@ pub fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_with(
+        context,
+        discover_repos,
+        project_id,
+        on_changed,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// 从 GUI 会话输入框底部的分支芯片打开：切换 / 新建 worktree 作用在会话的工作目录上
+/// （见 [`SessionTarget`]）。`context` 是会话所属项目的 Git 上下文，与项目右键入口同口径
+/// 向下发现仓库。
+pub fn open_for_session(
+    context: GitContext,
+    project_id: Option<String>,
+    session: SessionTarget,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_with(
+        context,
+        true,
+        project_id,
+        |_cx| {},
+        Some(session),
+        window,
+        cx,
+    );
+}
+
+fn open_with(
+    context: GitContext,
+    discover_repos: bool,
+    project_id: Option<String>,
+    on_changed: impl Fn(&mut App) + 'static,
+    session: Option<SessionTarget>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let store = AppStore::global(cx);
     let source_project_id = context
         .project_id()
@@ -751,6 +841,7 @@ pub fn open(
             create_results: Vec::new(),
             pruning_key: None,
             on_changed: Rc::new(on_changed),
+            session,
             _subs: vec![sub_branch, sub_path],
         }
     });
@@ -991,6 +1082,14 @@ fn render_body(state: &Entity<WorktreeModal>, window: &mut Window, cx: &mut App)
     if let Some(err) = &s.load_error {
         root = root.child(git_ui::error_block(err.clone()));
     }
+    // 会话入口:先说清楚点行是切会话的工作目录,还是会话已开聊、不能再切
+    if let Some(session) = &s.session {
+        root = root.child(if session.switchable {
+            git_ui::hint_line(t("agentSession", "workspacePickerHeader"))
+        } else {
+            git_ui::notice_line(t("agentSession", "workspaceLocked"), ui::color_warning())
+        });
+    }
     if groups.is_empty() && s.load_error.is_none() {
         return root
             .child(git_ui::empty_state(
@@ -1043,14 +1142,18 @@ fn render_body(state: &Entity<WorktreeModal>, window: &mut Window, cx: &mut App)
         );
     }
 
-    // 路径 → 项目 id + 当前激活项目 id，用于整行点击切换与「当前」高亮
-    let (projects, active_project_id) = {
+    // 「当前」认谁:项目入口 = 激活项目(路径 → 项目 id 用于整行点击切换);
+    // 会话入口 = 会话工作目录所在的 worktree
+    let (projects, current) = {
         let s = state.read(cx);
         let store = s.store.read(cx);
-        (
-            backend_project_ids(store.projects(), &s.context),
-            store.active_project_id.clone(),
-        )
+        let current = match &s.session {
+            Some(session) => {
+                Current::SessionPath(session_worktree_path(&groups, &session.cwd).map(str::to_string))
+            }
+            None => Current::ActiveProject(store.active_project_id.clone()),
+        };
+        (backend_project_ids(store.projects(), &s.context), current)
     };
     let mut list = div()
         .id("worktree-list-scroll")
@@ -1061,13 +1164,7 @@ fn render_body(state: &Entity<WorktreeModal>, window: &mut Window, cx: &mut App)
         .overflow_y_scroll();
     for index in 0..groups.len() {
         list = list.child(render_group(
-            state,
-            &groups,
-            index,
-            multi_repo,
-            &projects,
-            active_project_id.as_deref(),
-            cx,
+            state, &groups, index, multi_repo, &projects, &current, cx,
         ));
     }
     root = root.child(list);
@@ -1237,6 +1334,27 @@ fn reset_form_on_selection(s: &mut WorktreeModal) {
     s.create_results.clear();
 }
 
+/// 列表里「当前」那一行按什么认。
+enum Current {
+    /// 项目 / Git 面板入口:指向激活项目的那一行。
+    ActiveProject(Option<String>),
+    /// 会话入口:会话工作目录所在的 worktree 路径（[`session_worktree_path`]）。
+    SessionPath(Option<String>),
+}
+
+impl Current {
+    fn matches(&self, remote: bool, wt_path: &str, existing_project: Option<&str>) -> bool {
+        match self {
+            Current::ActiveProject(active) => {
+                existing_project.is_some_and(|id| active.as_deref() == Some(id))
+            }
+            Current::SessionPath(path) => path
+                .as_deref()
+                .is_some_and(|path| path_key(remote, path) == path_key(remote, wt_path)),
+        }
+    }
+}
+
 /// 同 backend 的项目路径 → 项目 id,同一路径取最先的那个。
 fn backend_project_ids(
     projects: &[ProjectConfig],
@@ -1261,7 +1379,7 @@ fn render_group(
     index: usize,
     multi_repo: bool,
     projects: &HashMap<String, String>,
-    active_project_id: Option<&str>,
+    current: &Current,
     cx: &mut App,
 ) -> AnyElement {
     let group = &groups[index];
@@ -1347,13 +1465,7 @@ fn render_group(
     let mut rows = div().flex().flex_col().gap(px(2.0)).p(px(4.0));
     for idx in 0..group.worktrees.len() {
         rows = rows.child(render_worktree_row(
-            state,
-            groups,
-            index,
-            idx,
-            projects,
-            active_project_id,
-            cx,
+            state, groups, index, idx, projects, current, cx,
         ));
     }
     block = block.child(rows);
@@ -1384,15 +1496,24 @@ fn render_group(
     block.into_any_element()
 }
 
+/// 行被点时做什么（[`render_worktree_row`]）。
+enum RowSwitch {
+    /// 项目入口:切到指向这个 worktree 的项目。
+    Project(String),
+    /// 会话入口:把会话的工作目录换到这个 worktree。
+    Session(Rc<dyn Fn(String, &mut App) -> bool>),
+}
+
 /// 第 `group_index` 组的第 `idx` 个 worktree。项目只匹配同 backend。
-/// 整行点击直接切换到对应项目（当前项目常驻高亮不可点）；右侧仅保留紧凑图标按钮。
+/// 整行点击直接切换到对应项目（会话入口则是把会话工作目录换过去；当前行常驻高亮不可点）；
+/// 右侧仅保留紧凑图标按钮。
 fn render_worktree_row(
     state: &Entity<WorktreeModal>,
     groups: &Rc<Vec<RepoGroup>>,
     group_index: usize,
     idx: usize,
     projects: &HashMap<String, String>,
-    active_project_id: Option<&str>,
+    current: &Current,
     cx: &mut App,
 ) -> AnyElement {
     let s = state.read(cx);
@@ -1401,13 +1522,21 @@ fn render_worktree_row(
     let existing_project = projects
         .get(&path_key(group.context.is_remote(), &wt.path))
         .cloned();
-    let is_current = existing_project
-        .as_deref()
-        .is_some_and(|id| active_project_id == Some(id));
-    let switch_target = (wt.is_valid && !is_current)
-        .then_some(existing_project)
-        .flatten();
+    let is_current = current.matches(
+        group.context.is_remote(),
+        &wt.path,
+        existing_project.as_deref(),
+    );
+    let switch_target = if !wt.is_valid || is_current {
+        None
+    } else if s.session.is_some() {
+        // 会话已开聊(不能切目录)时行不可点,不回落成切项目
+        s.session_switch().map(RowSwitch::Session)
+    } else {
+        existing_project.map(RowSwitch::Project)
+    };
     let store_for_switch = s.store.clone();
+    let path_for_switch = wt.path.clone();
 
     // 胶囊全走共用的语义胶囊:当前 = accent、主仓库 = 中性、分支 = 本地分支色(带分支图标)、
     // 失效 = 错误、锁定 = 警告（worktree 自动同步为项目，不再展示「已是项目」标记）
@@ -1527,15 +1656,23 @@ fn render_worktree_row(
         .when(is_current, |el| {
             el.bg(ui::accent_subtle()).child(git_ui::selection_bar())
         })
-        .when_some(switch_target, |el, target_project_id| {
+        .when_some(switch_target, |el, target| {
             el.cursor_pointer()
                 .hover(|el| el.bg(git_ui::hover_bg()))
                 .wave_rounded(px(4.0))
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    store_for_switch.update(cx, |store, cx| {
-                        store.open_added_project(&target_project_id, window, cx);
-                    });
-                    crate::prompt::close_guarded(kind::GIT_WORKTREE, window, cx);
+                .on_click(move |_: &ClickEvent, window, cx| match &target {
+                    RowSwitch::Project(target_project_id) => {
+                        store_for_switch.update(cx, |store, cx| {
+                            store.open_added_project(target_project_id, window, cx);
+                        });
+                        crate::prompt::close_guarded(kind::GIT_WORKTREE, window, cx);
+                    }
+                    RowSwitch::Session(switch) => {
+                        // 切失败时回调自己报原因,弹窗留着好换一个
+                        if switch(path_for_switch.clone(), cx) {
+                            crate::prompt::close_guarded(kind::GIT_WORKTREE, window, cx);
+                        }
+                    }
                 })
         })
         .child(git_ui::icon(
@@ -1888,6 +2025,12 @@ fn render_create_section(
         &current_path,
     );
     let switch_after_create = s.switch_after_create;
+    // 会话入口且会话还能切目录:创建后切的是会话的工作目录,不是激活项目
+    let switch_label = if s.session_switch().is_some() {
+        t("worktree", "switchSessionAfterCreate")
+    } else {
+        t("worktree", "switchAfterCreate")
+    };
     let state_for_check = state.clone();
     let state_for_create = state.clone();
     let groups_for_create = groups.clone();
@@ -1902,7 +2045,7 @@ fn render_create_section(
                 git_ui::check_row(
                     "worktree-switch-project",
                     switch_after_create,
-                    t("worktree", "switchAfterCreate"),
+                    switch_label,
                     false,
                 )
                 .on_click(move |_: &ClickEvent, _window, cx| {
@@ -1999,6 +2142,7 @@ fn dropdown(
 // ─── 创建 / 删除 / 清理 ───────────────────────────────────────
 
 fn create(state: &Entity<WorktreeModal>, groups: &[RepoGroup], window: &mut Window, cx: &mut App) {
+    let session_switch = state.read(cx).session_switch();
     let (branch, targets, create_branch, base, switch_after_create) = {
         let s = state.read(cx);
         let branch = match s.mode {
@@ -2150,8 +2294,19 @@ fn create(state: &Entity<WorktreeModal>, groups: &[RepoGroup], window: &mut Wind
                     return;
                 }
 
+                // 会话入口:创建后把会话的工作目录换到第一个新 worktree(它同时已作为项目
+                // 添加,会话按目录关联显示过去);切失败时回调自己报原因,落到下面的复位分支
+                let session_switched = switch_after_create
+                    && session_switch.as_ref().is_some_and(|switch| {
+                        successes
+                            .first()
+                            .is_some_and(|(_, target)| switch(target.clone(), cx))
+                    });
                 match first_new {
-                    Some(id) if switch_after_create => {
+                    _ if session_switched => {
+                        crate::prompt::close_guarded(kind::GIT_WORKTREE, window, cx);
+                    }
+                    Some(id) if switch_after_create && session_switch.is_none() => {
                         let store = state.read(cx).store.clone();
                         store.update(cx, |store, cx| store.open_added_project(&id, window, cx));
                         crate::prompt::close_guarded(kind::GIT_WORKTREE, window, cx);
@@ -2675,6 +2830,83 @@ mod tests {
             confirmed_missing_paths(&remote_context("ssh1"), &candidates, Ok(&existing)),
             vec![&candidates[1]]
         );
+    }
+
+    fn wt_info(name: &str, path: &str, is_main: bool, is_valid: bool) -> WorktreeInfo {
+        WorktreeInfo {
+            name: name.into(),
+            path: path.into(),
+            branch: Some(name.into()),
+            is_main,
+            is_valid,
+            is_locked: false,
+        }
+    }
+
+    fn group_of(context: GitContext, worktrees: Vec<WorktreeInfo>) -> RepoGroup {
+        let main_path = worktrees
+            .iter()
+            .find(|w| w.is_main)
+            .map(|w| w.path.clone())
+            .unwrap_or_default();
+        RepoGroup {
+            key: path_key(context.is_remote(), &main_path),
+            name: "repo".into(),
+            main_path,
+            context,
+            worktrees,
+            has_dot_worktrees: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn 会话当前_worktree_取最长包含且不认失效条目() {
+        let groups = vec![group_of(
+            GitContext::local(r"D:\Git\repo"),
+            vec![
+                wt_info("main", r"D:\Git\repo", true, true),
+                wt_info("feat", r"D:\Git\repo\.worktrees\feat", false, true),
+                wt_info("gone", r"D:\Git\repo\.worktrees\gone", false, false),
+                wt_info("sib", r"D:\Git\repo-sib", false, true),
+            ],
+        )];
+        assert_eq!(
+            session_worktree_path(&groups, r"D:\Git\repo"),
+            Some(r"D:\Git\repo")
+        );
+        assert_eq!(
+            session_worktree_path(&groups, r"d:/git/repo/.worktrees/feat/src"),
+            Some(r"D:\Git\repo\.worktrees\feat"),
+            "套在主仓库里的 worktree 认更深的那个,大小写 / 分隔符不计"
+        );
+        assert_eq!(
+            session_worktree_path(&groups, r"D:\Git\repo\.worktrees\gone"),
+            Some(r"D:\Git\repo"),
+            "失效条目不认,回落到外层主仓库"
+        );
+        assert_eq!(
+            session_worktree_path(&groups, r"D:\Git\repo-sib"),
+            Some(r"D:\Git\repo-sib"),
+            "repo-sib 不算在 repo 里"
+        );
+        assert_eq!(session_worktree_path(&groups, r"D:\Other"), None);
+    }
+
+    #[test]
+    fn 当前行按入口分别认激活项目或会话目录() {
+        let active = Current::ActiveProject(Some("p1".into()));
+        assert!(active.matches(false, r"D:\Git\repo", Some("p1")));
+        assert!(!active.matches(false, r"D:\Git\repo", Some("p2")));
+        assert!(!active.matches(false, r"D:\Git\repo", None));
+
+        let session = Current::SessionPath(Some(r"D:\Git\repo\.worktrees\feat".into()));
+        assert!(session.matches(false, r"d:/git/repo/.worktrees/feat", Some("p2")));
+        assert!(
+            !session.matches(false, r"D:\Git\repo", Some("p1")),
+            "会话入口不看激活项目"
+        );
+        assert!(!Current::SessionPath(None).matches(false, r"D:\Git\repo", Some("p1")));
     }
 
     fn remote_context(connection_id: &str) -> GitContext {

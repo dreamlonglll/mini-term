@@ -1429,8 +1429,6 @@ enum ProjectMenuAction {
     EditDescription,
     OpenInFolder,
     CopyAbsolutePath,
-    /// 新建非终端 GUI AI 会话([`crate::agent_session`])。
-    NewAgentSession,
     /// 「关联 SSH」弹窗([`crate::ssh_assoc`])。
     AssociateSsh,
     /// 项目环境变量弹窗([`crate::env_vars`])。
@@ -1454,7 +1452,6 @@ fn project_menu_actions(is_remote: bool) -> Vec<Option<ProjectMenuAction>> {
     out.push(Some(CopyAbsolutePath));
     if !is_remote {
         out.push(None);
-        out.push(Some(NewAgentSession));
         out.push(Some(AssociateSsh));
         out.push(Some(EnvVars));
         out.push(Some(Worktrees));
@@ -1786,66 +1783,6 @@ fn project_menu(
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                     },
                 )
-            }
-            ProjectMenuAction::NewAgentSession => {
-                let id = row.id.clone();
-                let drivers = {
-                    let s = store.read(cx);
-                    s.refresh_available_gui_drivers();
-                    s.available_gui_drivers()
-                };
-                match drivers.as_slice() {
-                    [] => MenuItem::new(t("projectList", "menu.newAgentSession"))
-                        .disabled(true)
-                        .tooltip(t("agentSession", "noAvailableGuiDriver"))
-                        .into(),
-                    [only] => {
-                        let driver = *only;
-                        menu::item(
-                            t("projectList", "menu.newAgentSession"),
-                            move |window, cx| {
-                                crate::agent_session::open_gui_session(
-                                    Some(id.clone()),
-                                    driver,
-                                    None,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                    }
-                    many => {
-                        let sub = many
-                            .iter()
-                            .map(|&driver| {
-                                let id = id.clone();
-                                let vendor = crate::agent_session::driver_vendor(driver);
-                                MenuItem::new(driver.label())
-                                    .icon(move |_, _| {
-                                        BrandIcon::new(Some(vendor))
-                                            .size(px(14.0))
-                                            .color(ui::text_primary())
-                                            .into_any_element()
-                                    })
-                                    .on_click(move |window, cx| {
-                                        crate::agent_session::open_gui_session(
-                                            Some(id.clone()),
-                                            driver,
-                                            None,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                    .into()
-                            })
-                            .collect();
-                        MenuItem::new(t("projectList", "menu.newAgentSession"))
-                            .submenu(sub)
-                            .into()
-                    }
-                }
             }
             ProjectMenuAction::AssociateSsh => {
                 let store = store.clone();
@@ -6406,7 +6343,6 @@ mod tests {
                 Some(OpenInFolder),
                 Some(CopyAbsolutePath),
                 None,
-                Some(NewAgentSession),
                 Some(AssociateSsh),
                 Some(EnvVars),
                 Some(Worktrees),

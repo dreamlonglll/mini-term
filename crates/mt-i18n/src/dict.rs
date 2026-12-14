@@ -594,16 +594,16 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("workLogWorked", "已执行"),
     ("workLogWorking", "正在执行"),
     ("workspaceBranchCopied", "已复制分支名"),
-    ("workspaceBranchTip", "分支 {branch} · 点击复制"),
+    ("workspaceCopyBranch", "复制分支名"),
     ("workspaceCopyPath", "复制路径"),
     ("workspaceKindMain", "主检出"),
     ("workspaceKindWorktree", "Worktree"),
     ("workspaceLocked", "会话开始后不能切换工作目录"),
-    ("workspaceLockedTip", "{path}\n会话开始后不能切换工作目录 · 点击复制路径"),
+    ("workspaceLockedTip", "{path}\n会话开始后不能切换工作目录 · 点击管理 worktree · 右键复制"),
     ("workspacePathCopied", "已复制路径"),
-    ("workspacePickerHeader", "工作目录（发出第一条消息前可切换）"),
+    ("workspacePickerHeader", "点击 worktree 把会话的工作目录切换过去（发出第一条消息前可切换）"),
     ("workspaceSwitchFailed", "切换工作目录失败：{err}"),
-    ("workspaceSwitchTip", "{path}\n点击切换到项目里的其它 worktree"),
+    ("workspaceSwitchTip", "{path}\n点击切换或新建 worktree · 右键复制"),
     ("wrapLines", "自动换行"),
 ];
 #[rustfmt::skip]
@@ -1184,16 +1184,16 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("workLogWorked", "Worked"),
     ("workLogWorking", "Working"),
     ("workspaceBranchCopied", "Branch name copied"),
-    ("workspaceBranchTip", "Branch {branch} · Click to copy"),
+    ("workspaceCopyBranch", "Copy branch name"),
     ("workspaceCopyPath", "Copy path"),
     ("workspaceKindMain", "Main checkout"),
     ("workspaceKindWorktree", "Worktree"),
     ("workspaceLocked", "The working directory can't change after the chat starts"),
-    ("workspaceLockedTip", "{path}\nThe working directory can't change after the chat starts · Click to copy the path"),
+    ("workspaceLockedTip", "{path}\nThe working directory can't change after the chat starts · Click to manage worktrees · Right-click to copy"),
     ("workspacePathCopied", "Path copied"),
-    ("workspacePickerHeader", "Working directory (switchable before the first message)"),
+    ("workspacePickerHeader", "Click a worktree to move the session's working directory there (switchable before the first message)"),
     ("workspaceSwitchFailed", "Couldn't switch the working directory: {err}"),
-    ("workspaceSwitchTip", "{path}\nClick to switch to another worktree of the project"),
+    ("workspaceSwitchTip", "{path}\nClick to switch or create a worktree · Right-click to copy"),
     ("wrapLines", "Wrap"),
 ];
 
@@ -3820,7 +3820,6 @@ static PROJECT_LIST_ZH: &[(&str, &str)] = &[
     ("menu.moveOutOfGroup", "移出分组"),
     ("menu.moveToGroup", "移动到分组"),
     ("menu.moveToThisGroup", "移动到此分组"),
-    ("menu.newAgentSession", "新建 AI 会话 (GUI)"),
     ("menu.newSubgroup", "新建子组"),
     ("menu.openInFolder", "在文件夹中打开"),
     ("menu.projectKind", "项目类型"),
@@ -3906,7 +3905,6 @@ static PROJECT_LIST_EN: &[(&str, &str)] = &[
     ("menu.moveOutOfGroup", "Move Out of Group"),
     ("menu.moveToGroup", "Move to Group"),
     ("menu.moveToThisGroup", "Move to This Group"),
-    ("menu.newAgentSession", "New AI Session (GUI)"),
     ("menu.newSubgroup", "New Subgroup"),
     ("menu.openInFolder", "Reveal in Folder"),
     ("menu.projectKind", "Project Type"),
@@ -5725,6 +5723,7 @@ static WORKTREE_ZH: &[(&str, &str)] = &[
     ("selectRepoHint", "请先勾选要新建 worktree 的仓库"),
     ("selectedCount", "已勾选 {count} 个"),
     ("switchAfterCreate", "创建后切换到该项目"),
+    ("switchSessionAfterCreate", "创建后将会话切换到该 worktree"),
     ("title", "Worktree 管理 — {name}"),
 ];
 #[rustfmt::skip]
@@ -5771,6 +5770,7 @@ static WORKTREE_EN: &[(&str, &str)] = &[
     ("selectRepoHint", "Check at least one repository first"),
     ("selectedCount", "{count} selected"),
     ("switchAfterCreate", "Switch to project after creation"),
+    ("switchSessionAfterCreate", "Switch the session to this worktree after creation"),
     ("title", "Worktrees — {name}"),
 ];
 
