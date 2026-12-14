@@ -119,8 +119,6 @@ mod new_dialog;
 mod popover_motion;
 #[cfg(test)]
 mod prerelease_fix_tests;
-#[cfg(test)]
-mod t3_image_paste_tests;
 mod prompt_suggestion;
 mod pulse;
 mod queue_room;
@@ -132,6 +130,8 @@ mod scroller;
 mod side_chat;
 mod skills_menu;
 mod subagent_sheet;
+#[cfg(test)]
+mod t3_image_paste_tests;
 pub(crate) mod theme;
 mod timeline;
 pub(crate) mod tool_words;

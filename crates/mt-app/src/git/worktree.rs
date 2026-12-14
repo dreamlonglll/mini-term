@@ -482,8 +482,11 @@ pub struct SessionTarget {
     /// 会话打开弹窗那一刻的工作目录。
     pub cwd: String,
     /// 把会话工作目录换到给定路径。成功返回 `true`；失败由它自己报（toast），弹窗留着。
-    pub switch: Rc<dyn Fn(String, &mut App) -> bool>,
+    pub switch: SessionSwitch,
 }
+
+/// 把会话工作目录换到给定路径的回调（[`SessionTarget::switch`]）。
+pub type SessionSwitch = Rc<dyn Fn(String, &mut App) -> bool>;
 
 // ─── 弹窗状态 ─────────────────────────────────────────────────
 
@@ -541,7 +544,7 @@ struct WorktreeModal {
 
 impl WorktreeModal {
     /// 会话入口的切换回调（整行点击与「创建后切换」共用）；项目 / Git 面板入口为 `None`。
-    fn session_switch(&self) -> Option<Rc<dyn Fn(String, &mut App) -> bool>> {
+    fn session_switch(&self) -> Option<SessionSwitch> {
         self.session.as_ref().map(|session| session.switch.clone())
     }
 }
@@ -1496,7 +1499,7 @@ enum RowSwitch {
     /// 项目入口:切到指向这个 worktree 的项目。
     Project(String),
     /// 会话入口:把会话的工作目录换到这个 worktree。
-    Session(Rc<dyn Fn(String, &mut App) -> bool>),
+    Session(SessionSwitch),
 }
 
 /// 第 `group_index` 组的第 `idx` 个 worktree。项目只匹配同 backend。
