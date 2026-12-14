@@ -699,7 +699,10 @@ impl AppStore {
         if let Some(notice) = ev.status_notice {
             let tracker_id = ev.session_id.tracker_id();
             let pane_focused = self.focused_pane_id.as_deref() == Some(tracker_id.as_str());
-            let project_active = self.active_project_id.as_deref() == Some(ev.project_id.as_str());
+            // 会话关联进了 worktree 项目时,完成标挂在 worktree 行上、两边哪个是活动项目都算
+            // 正看着(见 `worktree_link::attention_target`)
+            let (attention_project, project_active) =
+                self.attention_target(&ev.project_id, &tracker_id);
             let plan = self.done.apply(
                 &StatusTransition {
                     pane_id: &tracker_id,
@@ -714,7 +717,7 @@ impl AppStore {
                 &self.notify_prefs(),
             );
             if plan.mark_needs_attention
-                && let Some(pstate) = self.project_states.get_mut(&ev.project_id)
+                && let Some(pstate) = self.project_states.get_mut(&attention_project)
             {
                 pstate.needs_attention = true;
             }

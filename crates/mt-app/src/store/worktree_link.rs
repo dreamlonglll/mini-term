@@ -84,6 +84,24 @@ impl AppStore {
         worktree_project_containing(&self.config.projects, owner, cwd)
     }
 
+    /// 属主 `owner` 树里的 `pane_id` 此刻关联到哪个 worktree 项目(pane 不在 / 没关联 = `None`)。
+    pub(super) fn link_target_of(&self, owner: &str, pane_id: &str) -> Option<String> {
+        let pane = self.project_states.get(owner)?.pane(pane_id)?;
+        self.pane_link_target(owner, pane)
+    }
+
+    /// 完成提醒要的两样:「完成」标挂在哪个项目、用户此刻算不算正看着它。
+    ///
+    /// pane 关联进了某个 worktree 项目时,完成标**只挂在那个 worktree 行上**(AI 是在那里干的活,
+    /// 属主行再挂一枚就是同一件事报两遍);属主或那个 worktree 是活动项目都算正看着 —— 两边
+    /// 都把这个 pane 显示着。没关联时就是属主自己。
+    pub(super) fn attention_target(&self, owner: &str, pane_id: &str) -> (String, bool) {
+        let link = self.link_target_of(owner, pane_id);
+        let active = self.active_project_id.as_deref();
+        let watching = active == Some(owner) || (link.is_some() && active == link.as_deref());
+        (link.unwrap_or_else(|| owner.to_string()), watching)
+    }
+
     /// 关联进 `project_id` 的全部 pane(属主按项目表顺序、pane 按面板 × 树内顺序)。
     pub fn linked_panes(&self, project_id: &str) -> Vec<LinkedPane> {
         // 绝大多数时候一个关联都没有:先看有没有「可能关联出去」的 pane,免得每帧逐 pane 算映射
@@ -414,6 +432,15 @@ mod tests {
             );
             assert_eq!(s.owner_of_pane(&pane_id).as_deref(), Some("p"));
 
+            // 完成标只挂在 worktree 行上;属主或 worktree 是活动项目都算正看着
+            s.active_project_id = None;
+            assert_eq!(s.attention_target("p", &pane_id), ("w".to_string(), false));
+            s.active_project_id = Some("w".into());
+            assert_eq!(s.attention_target("p", &pane_id), ("w".to_string(), true));
+            s.active_project_id = Some("p".into());
+            assert_eq!(s.attention_target("p", &pane_id), ("w".to_string(), true));
+            s.active_project_id = None;
+
             // W 自己也有终端:关联页签并进 W 的那一组、排在最前面,W 自己的页签跟在后面;
             // 宿主组照旧显示 W 自己的活动页签,W 的树里一个字都不多
             let own = terminal(8);
@@ -493,6 +520,8 @@ mod tests {
                 s.display_layout("w").as_deref(),
                 Some(SplitNode::Leaf { id, .. }) if !is_linked_leaf_id(id)
             ));
+            // 没关联了:完成标回到属主自己
+            assert_eq!(s.attention_target("p", &pane_id), ("p".to_string(), false));
         });
     }
 

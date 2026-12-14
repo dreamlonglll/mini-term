@@ -409,7 +409,9 @@ impl AppStore {
                     change.pty_id,
                     matches!(status, PaneStatus::AiWorking | PaneStatus::AiIdle),
                 );
-                let project_active = self.active_project_id.as_deref() == Some(owner.as_str());
+                // pane 关联进了 worktree 项目时,完成标挂在 worktree 行上、两边哪个是活动项目
+                // 都算正看着(见 `worktree_link::attention_target`)
+                let (attention_project, project_active) = self.attention_target(&owner, &pane_id);
                 let pane_focused = self.focused_pane_id.as_deref() == Some(pane_id.as_str());
 
                 // 这个 pane 在完成账本里的那一格(未读 / 未看 / 完成序 / 移动端完成计数)。
@@ -439,7 +441,7 @@ impl AppStore {
                 let ledger_changed = ledger(&self.done) != ledger_before;
                 let mut flag_raised = false;
                 if plan.mark_needs_attention
-                    && let Some(state) = self.project_states.get_mut(&owner)
+                    && let Some(state) = self.project_states.get_mut(&attention_project)
                 {
                     flag_raised = !state.needs_attention;
                     state.needs_attention = true;
