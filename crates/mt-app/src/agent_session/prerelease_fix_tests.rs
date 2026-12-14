@@ -183,13 +183,70 @@ fn 旧回复的悬停操作行不盖住紧跟着的系统提示(cx: &mut gpui::T
         gpui::Modifiers::none(),
     );
     draw(vcx);
+    let host = vcx
+        .debug_bounds("asst-hover-host")
+        .expect("旧回复正文容器画出来了");
     let controls = vcx
         .debug_bounds("asst-hover-controls")
         .expect("旧回复的操作行画出来了");
+    let copy_btn = vcx
+        .debug_bounds("asst-hover-copy-btn")
+        .expect("旧回复的复制按钮画出来了");
     let notice = vcx.debug_bounds("agent-event-row").expect("提示行画出来了");
     assert!(
-        controls.bottom() <= notice.top() + px(0.5),
-        "操作行 {controls:?} 不压到提示行 {notice:?}"
+        (controls.top() - host.bottom()).abs() <= px(0.5),
+        "操作槽 {controls:?} 顶边紧贴旧回复底边 {host:?} 以桥接悬停 hitbox"
+    );
+    assert!(
+        copy_btn.top() >= host.bottom() + px(1.5),
+        "复制按钮（含水波纹）{copy_btn:?} 不向上穿入旧回复底边 {host:?}"
+    );
+    assert!(
+        controls.bottom() <= notice.top() + px(0.5) && copy_btn.bottom() <= notice.top() + px(0.5),
+        "操作行 {controls:?} 与按钮 {copy_btn:?} 不压到提示行 {notice:?}"
+    );
+}
+
+/// 悬停操作条按钮（及其水波纹）不能向上穿透用户气泡底边框，也不能向下压住紧随其后的行；
+/// 同时外层悬停槽顶边须紧贴气泡底边以无缝桥接 hover hitbox。
+#[gpui::test]
+fn 用户气泡悬停操作按钮不穿入气泡底边且不压下一行(cx: &mut gpui::TestAppContext) {
+    let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
+    finished_turn(&mgr, &id, 1, "检查悬停操作按钮和水波纹边界", "收到。");
+    settle(vcx, &view);
+    settle(vcx, &view);
+
+    let bubble = vcx
+        .debug_bounds("user-bubble-box")
+        .expect("用户气泡画出来了");
+    // 悬停在用户气泡内，触发悬停 meta 显示
+    vcx.simulate_mouse_move(bubble.center(), None, gpui::Modifiers::none());
+    draw(vcx);
+
+    let bubble = vcx
+        .debug_bounds("user-bubble-box")
+        .expect("用户气泡仍在视口内");
+    let meta = vcx
+        .debug_bounds("user-hover-meta")
+        .expect("用户悬停 meta 槽画出来了");
+    let copy_btn = vcx
+        .debug_bounds("user-hover-copy-btn")
+        .expect("用户悬停复制按钮画出来了");
+    let status = vcx
+        .debug_bounds("turn-status-row")
+        .expect("紧随用户气泡的回合状态条画出来了");
+
+    assert!(
+        (meta.top() - bubble.bottom()).abs() <= px(0.5),
+        "悬停 meta 槽 {meta:?} 顶边紧贴气泡底边 {bubble:?}，避免鼠标移下时丢失 hover"
+    );
+    assert!(
+        copy_btn.top() >= bubble.bottom() + px(1.5),
+        "复制按钮（含水波纹）{copy_btn:?} 顶边须位于气泡底边 {bubble:?} 下方，不穿模"
+    );
+    assert!(
+        copy_btn.bottom() <= status.top() - px(1.0),
+        "复制按钮 {copy_btn:?} 底边须位于下一行 {status:?} 上方，不向下重叠"
     );
 }
 

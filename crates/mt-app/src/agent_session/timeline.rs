@@ -4,7 +4,7 @@
 //! - 居中内容列：默认 46rem（736px），外观设置支持 Wide（960px）与 Full；
 //! - 列内间距：普通行间 16px，同一回合连续 agent 行收成 8px；
 //! - 用户气泡：右对齐、最大宽 80%、14/10 内边距、Markdown 正文；超 8 行或 600 字折叠到 176px +
-//!   底部渐隐；下方 16px 槽里悬停出 meta（复制 ✓ 1.5s / 回复 / 时间 / 回到此处）；
+//!   底部渐隐；下方 22px 槽（2px 上缝 + 20px 按钮）里悬停出 meta（复制 ✓ 1.5s / 回复 / 时间 / 回到此处）；
 //! - 助手正文：每条一行、整段 Markdown、流式逐词淡入；单 `~` 不当删除线；每回合一个操作行
 //!   （最新常显，旧的悬停显示），见 [`super::message_rows`]；
 //! - 回合状态条紧跟用户气泡：`Working for Xs` → `Worked for Xs` / `Interrupted after Xs` / `Failed after Xs`；
@@ -108,7 +108,7 @@ pub(super) enum TimelineRow {
         phase: HistoryLoaderPhase,
     },
     /// 离开期间到达的新消息之前插入的「NEW」细分隔线（§5.1：一输入即消失）。
-    NewDivider { key: String },
+    NewDivider { key: String, compact_top: bool },
     /// 分叉会话继承的历史之后那条「Forked from」分隔线（orca `NativeChatForkedFromRow`，R3#34）。
     ForkedFrom {
         key: String,
@@ -118,6 +118,7 @@ pub(super) enum TimelineRow {
         source_forked: bool,
         /// 源会话已不在库里：只写「Forked from another chat」，不可点。
         source_missing: bool,
+        compact_top: bool,
     },
     UserBubble {
         key: String,
@@ -262,7 +263,7 @@ impl KeyedRow for TimelineRow {
     fn row_key(&self) -> &str {
         match self {
             Self::HistoryLoader { key, .. }
-            | Self::NewDivider { key }
+            | Self::NewDivider { key, .. }
             | Self::ForkedFrom { key, .. }
             | Self::UserBubble { key, .. }
             | Self::TurnStatusBar { key, .. }
@@ -292,11 +293,10 @@ impl TimelineRow {
             | Self::AssistantMessage { compact_top, .. }
             | Self::CompactionDivider { compact_top, .. }
             | Self::ContextCleared { compact_top, .. }
-            | Self::SystemNotice { compact_top, .. } => Some(compact_top),
-            Self::HistoryLoader { .. }
-            | Self::NewDivider { .. }
-            | Self::ForkedFrom { .. }
-            | Self::ActivityLine { .. } => None,
+            | Self::SystemNotice { compact_top, .. }
+            | Self::NewDivider { compact_top, .. }
+            | Self::ForkedFrom { compact_top, .. } => Some(compact_top),
+            Self::HistoryLoader { .. } | Self::ActivityLine { .. } => None,
         }
     }
 
@@ -466,6 +466,7 @@ pub(super) fn project_rows_with_options(
             source_title: title,
             source_forked: origin.source_forked,
             source_missing: missing,
+            compact_top: true,
         }
     });
     let fork_through = state.forked_from.as_ref().map(|o| o.through_seq);
@@ -857,6 +858,7 @@ pub(super) fn project_rows_with_options(
             insert_at,
             TimelineRow::NewDivider {
                 key: "new-divider".into(),
+                compact_top: true,
             },
         );
     }
@@ -865,9 +867,10 @@ pub(super) fn project_rows_with_options(
     rows
 }
 
-/// 旧回复的操作行悬停才出、绝对定位在正文下方 16px 高的空隙里（[`row_top_gap`] 的整档）；
-/// 紧跟着的那一行要是贴着上一行（8px），操作行一出来就盖住它的上半截（预览版 E2E：盖住紧跟着的
-/// 系统提示行）。这种时候那一行退回整档间距，把操作行的位置让出来。
+/// 带底部悬停操作行的行（用户气泡、旧回复）的操作条绝对定位在正文 / 气泡下方 22px 槽
+/// （2px 上缝与 20px 按钮）里，本行外层自带 8px 底部留白；紧跟着的那一行要是贴着上一行（8px），
+/// 合计只有 16px，操作行一出来就会压到它（预览版 E2E：盖住紧跟着的系统提示行）。这里把紧跟其后的
+/// 行退回整档间距（16px，合计 24px），操作行上下各有 2px 呼吸缝，既不穿上方底边也不压下一行。
 fn make_room_for_hover_controls(rows: &mut [TimelineRow]) {
     for ix in 1..rows.len() {
         let hover_controls_above = matches!(
@@ -877,6 +880,9 @@ fn make_room_for_hover_controls(rows: &mut [TimelineRow]) {
                     is_latest: false,
                     ..
                 }),
+                ..
+            } | TimelineRow::UserBubble {
+                send_failed: None,
                 ..
             }
         );
@@ -1640,6 +1646,7 @@ pub(super) fn render_row(
             source_title,
             source_forked,
             source_missing,
+            compact_top,
             ..
         } => {
             return render_forked_from_row(
@@ -1647,19 +1654,21 @@ pub(super) fn render_row(
                 source_title,
                 *source_forked,
                 *source_missing,
+                *compact_top,
                 env,
                 view,
             );
         }
 
-        TimelineRow::NewDivider { .. } => {
+        TimelineRow::NewDivider { compact_top, .. } => {
             // orca `NativeChatNewRowsMarker`：左侧「NEW」11px 半粗大写、右侧一条 50% 细线，
             // chat-unread 色，300ms 淡入；不接点击
             return centered(
                 typo,
                 div()
                     .w_full()
-                    .py(px(8.0))
+                    .pt(if *compact_top { px(8.0) } else { px(16.0) })
+                    .pb(px(8.0))
                     .flex()
                     .items_center()
                     .gap(px(12.0))

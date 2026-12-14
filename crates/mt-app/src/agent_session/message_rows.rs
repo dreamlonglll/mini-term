@@ -6,7 +6,7 @@
 //! - 助手正文：每条 `AssistantText` 一行、稳定 key，`gpui_base::TextView` 直接渲染整段 Markdown
 //!   （流式时 300ms 逐词淡入、相邻词错开 10ms、EaseOut；结束后才把已验证的文件路径变成链接）；
 //! - 每回合一个操作行（复制 ✓1.5s / 回复 / 把这条消息滚到顶部 / 时间戳），挂在回合最后一段正文
-//!   下面、回合进行中不出；最新回复常显，旧回复的悬停才显（绝对定位在正文下方 16px 内）；
+//!   下面、回合进行中不出；最新回复常显，旧回复的悬停才显（绝对定位在正文下方 22px 槽内）；
 //! - 用户气泡：Markdown 正文、引用条只显示首行（点了跳回原消息）、悬停 meta（复制 / 回复 /
 //!   时间 / 回到此处）、发送失败行；已发附件画成文件卡 / 图片缩略图；
 //! - 回合状态条紧跟在用户气泡后（零步骤回合也一样），`›` 在文字后、展开转 90°；
@@ -59,9 +59,21 @@ const STREAM_FADE_STAGGER: Duration = Duration::from_millis(10);
 /// 代码块上内边距：gpui-base 把操作条固定画在右上角（`top_2` = 8px）且按钮 24px 高，
 /// 正文要从 34px 起才不被压住（orca 是 30px 头部 + 2px，见报告里的 GPUI 限制）。
 pub(super) const CODE_BLOCK_TOP_PAD: f32 = 34.0;
-/// 操作行按钮（orca `size-6` = 24px、`size-3.5` 图标）。
-const CONTROL_BUTTON_PX: f32 = 24.0;
+/// 操作行按钮（20×20px 紧凑方钮，内放 14px 图标与 5px 圆角；与最新回复 20px 操作槽等高，
+/// 悬停槽内从气泡底边下推 2px 起画，避免按钮底色与水波纹向上穿入气泡 / 卡片底边框）。
+const CONTROL_BUTTON_PX: f32 = 20.0;
+const CONTROL_BUTTON_RADIUS_PX: f32 = 5.0;
 const CONTROL_ICON_PX: f32 = 14.0;
+/// 按钮里 14px 图标相对按钮边缘的留白，用于把最边缘的图标（以及 `px(3)` 的时间戳）视觉对齐消息边界。
+const CONTROL_EDGE_ALIGN_PX: f32 = (CONTROL_BUTTON_PX - CONTROL_ICON_PX) * 0.5;
+/// 悬停操作行里按钮与上方气泡 / 卡片底边的呼吸缝（放在外层槽的 `pt` 上，槽本身紧贴 `top(100%)`
+/// 无缝桥接悬停 hitbox，鼠标从消息移向按钮不留死区）。
+const HOVER_CONTROLS_TOP_GAP_PX: f32 = 2.0;
+/// 悬停操作行外层槽高（2px 上缝 + 20px 按钮 = 22px）。
+const HOVER_CONTROLS_SLOT_PX: f32 = HOVER_CONTROLS_TOP_GAP_PX + CONTROL_BUTTON_PX;
+/// 带悬停操作行的行外层额外底部留白：与下一行整档 `row_top_gap`（16px）合计 24px，
+/// 20px 按钮落在 `[2px, 22px]`，上下各有 2px 呼吸缝，既不穿上方底边也不压下一行。
+const HOVER_CONTROLS_EXTRA_BOTTOM_PX: f32 = 8.0;
 
 /// 消息正文的 gpui-base Markdown 样式（一帧算一次，按行挑）。
 #[derive(Clone)]
@@ -283,7 +295,7 @@ fn message_timestamp(
     )
 }
 
-/// 操作行 / 用户 meta 的方形图标钮（orca `size-6 rounded-md`，14px 图标，弱色，悬停 accent 底）。
+/// 操作行 / 用户 meta 的方形图标钮（20×20px、5px 圆角、14px 图标，弱色，悬停 accent 底）。
 fn control_btn(
     id: String,
     shapes: &'static [mt_ui::icons::Shape],
@@ -295,13 +307,13 @@ fn control_btn(
         .id(SharedString::from(id))
         .flex_none()
         .size(px(CONTROL_BUTTON_PX))
-        .rounded(px(6.0))
+        .rounded(px(CONTROL_BUTTON_RADIUS_PX))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(move |s| s.bg(tokens.hover_bg))
-        .wave_rounded(px(6.0))
+        .wave_rounded(px(CONTROL_BUTTON_RADIUS_PX))
         .tip(tip)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             gpui_component::GlobalState::suppress_text_selection(cx)
@@ -318,10 +330,10 @@ fn copy_to_clipboard(text: &str, cx: &mut App) {
 /// `-inset-1 rounded-md ring-2 ring-ring`）。环是挂在行（`group` 那一层）里的绝对定位覆盖层，
 /// 不改行高（虚拟列表量过的高度不用重测）。
 ///
-/// `controls_below`：这一行的操作行悬停才出、落在下方 16px 的空隙里（旧回复、用户消息）。
+/// `controls_below`：这一行的操作行悬停才出、落在下方 22px 的槽里（旧回复、用户消息）。
 /// 操作行露出来时（悬停所在行，或复制后常显 `controls_shown`）环的下边跟着下移、把它圈进来，
 /// 不从按钮中间横穿（orca `hover:after:-bottom-4`；12-10 E2E：环的下边压在操作行上）。这里的
-/// 操作槽是 16px、24px 的按钮居中溢出上下各 4px，图标在槽内 1–15px，下移到 18px 才不压图标。
+/// 操作槽是 2px 上缝 + 20px 按钮（占 2–22px），下移到 24px 留 2px 余量完整圈住按钮与水波纹。
 fn landing_ring(
     landing: bool,
     group: &SharedString,
@@ -330,7 +342,7 @@ fn landing_ring(
     tokens: ChatTokens,
 ) -> Option<AnyElement> {
     const INSET: f32 = -4.0;
-    const AROUND_CONTROLS: f32 = -18.0;
+    const AROUND_CONTROLS: f32 = -(HOVER_CONTROLS_SLOT_PX + 2.0);
     landing.then(|| {
         div()
             .absolute()
@@ -497,15 +509,19 @@ pub(super) fn render_assistant_message(
         )
     });
     // 旧回复的操作行悬停才出、在正文下方的空隙里；最新回复的操作行在流里，环本来就圈着它
+    let has_hover_controls = actions.is_some_and(|a| !a.is_latest);
     let ring = landing_ring(
         env.landing_key == Some(key),
         &group,
-        actions.is_some_and(|a| !a.is_latest),
+        has_hover_controls,
         env.copied_msg_id == Some(format!("asst:{message_id}").as_str()),
         tokens,
     );
     let message = div()
         .id(SharedString::from(format!("asst-msg-{message_id}-{ix}")))
+        .when(has_hover_controls, |el| {
+            el.debug_selector(|| "asst-hover-host".into())
+        })
         .group(group)
         .relative()
         .w_full()
@@ -544,13 +560,16 @@ pub(super) fn render_assistant_message(
         div()
             .w_full()
             .pt(row_top_gap(ix, compact_top))
+            .when(has_hover_controls, |el| {
+                el.pb(px(HOVER_CONTROLS_EXTRA_BOTTOM_PX))
+            })
             .child(wrap_search_highlight(message, search_match, tokens)),
     )
     .into_any_element()
 }
 
 /// 每回合一个的操作行（orca `NativeChatAgentControls`）：复制 · 回复 · Fork · 滚到顶部 · 时间戳。
-/// 最新回复常显（20px、左移 5px、间距 4px）；旧回复的绝对定位在正文下方 16px、悬停才显。
+/// 最新回复常显（20px、左移 3px、间距 4px）；旧回复的绝对定位在正文下方 22px 槽（2px 上缝 + 20px 按钮），悬停才显。
 #[allow(clippy::too_many_arguments)]
 fn render_agent_controls(
     row_key: &str,
@@ -590,6 +609,9 @@ fn render_agent_controls(
                 if is_copied { tokens.success } else { faint },
                 tokens,
             )
+            .when(!actions.is_latest, |el| {
+                el.debug_selector(|| "asst-hover-copy-btn".into())
+            })
             .on_click(move |_, _window, cx| {
                 copy_to_clipboard(&copy_text, cx);
                 view.update(cx, |this, cx| this.mark_message_copied(copy_id.clone(), cx));
@@ -643,9 +665,9 @@ fn render_agent_controls(
 
     if actions.is_latest {
         div()
-            .h(px(20.0))
+            .h(px(CONTROL_BUTTON_PX))
             .mt(px(6.0))
-            .ml(px(-5.0))
+            .ml(px(-CONTROL_EDGE_ALIGN_PX))
             .flex()
             .items_center()
             .child(buttons)
@@ -655,10 +677,11 @@ fn render_agent_controls(
             .id(SharedString::from(format!("asst-ctl-{message_id}-{ix}")))
             .debug_selector(|| "asst-hover-controls".into())
             .absolute()
-            .left(px(-5.0))
+            .left(px(-CONTROL_EDGE_ALIGN_PX))
             .right_0()
             .top(relative(1.0))
-            .h(px(16.0))
+            .pt(px(HOVER_CONTROLS_TOP_GAP_PX))
+            .h(px(HOVER_CONTROLS_SLOT_PX))
             .flex()
             .items_center()
             .opacity(if is_copied { 1.0 } else { 0.0 })
@@ -718,6 +741,7 @@ pub(super) fn render_forked_from_row(
     source_title: &str,
     source_forked: bool,
     source_missing: bool,
+    compact_top: bool,
     env: &RowEnv<'_>,
     view: Entity<AgentSessionView>,
 ) -> AnyElement {
@@ -784,7 +808,8 @@ pub(super) fn render_forked_from_row(
         typo,
         div()
             .w_full()
-            .py(px(8.0))
+            .pt(if compact_top { px(8.0) } else { px(16.0) })
+            .pb(px(8.0))
             .flex()
             .items_center()
             .gap(px(12.0))
@@ -941,6 +966,7 @@ pub(super) fn render_user_bubble(
     let is_bubble = matches!(user_style, mt_ui::theme_bridge::ChatUserStyle::Bubble);
     let is_stripe = matches!(user_style, mt_ui::theme_bridge::ChatUserStyle::Stripe);
     let bubble = div()
+        .debug_selector(|| "user-bubble-box".into())
         .relative()
         .when(is_bubble, |el| el.max_w(relative(0.8)))
         .when(!is_bubble, |el| el.w_full())
@@ -980,7 +1006,8 @@ pub(super) fn render_user_bubble(
         .when(!text.is_empty(), |el| el.child(text_body))
         .children(toggle);
 
-    // 悬停 meta：绝对定位在气泡下方的 16px 槽里（不占布局），自身悬停也保持可见
+    // 悬停 meta：绝对定位在气泡下方的 22px 槽（2px 上缝 + 20px 按钮，不占气泡本体高度），
+    // 外层顶边无缝贴合气泡底边以桥接悬停 hitbox，按钮底色与水波纹从底边下方 2px 起画不穿模
     let meta = {
         let copy_text = text.to_string();
         let reply_text = text.to_string();
@@ -990,10 +1017,12 @@ pub(super) fn render_user_bubble(
         let view_rw = view.clone();
         div()
             .id(SharedString::from(format!("user-meta-{id}-{ix}")))
+            .debug_selector(|| "user-hover-meta".into())
             .absolute()
-            .right(px(-5.0))
+            .right(px(-CONTROL_EDGE_ALIGN_PX))
             .top(relative(1.0))
-            .h(px(16.0))
+            .pt(px(HOVER_CONTROLS_TOP_GAP_PX))
+            .h(px(HOVER_CONTROLS_SLOT_PX))
             .flex()
             .items_center()
             .justify_end()
@@ -1014,6 +1043,7 @@ pub(super) fn render_user_bubble(
                         if is_copied { tokens.success } else { faint },
                         tokens,
                     )
+                    .debug_selector(|| "user-hover-copy-btn".into())
                     .on_click(move |_, _window, cx| {
                         copy_to_clipboard(&copy_text, cx);
                         view_copy
@@ -1118,6 +1148,9 @@ pub(super) fn render_user_bubble(
         div()
             .w_full()
             .pt(row_top_gap(ix, compact_top))
+            .when(send_failed.is_none(), |el| {
+                el.pb(px(HOVER_CONTROLS_EXTRA_BOTTOM_PX))
+            })
             .child(wrap_search_highlight(row, search_match, tokens)),
     )
     .into_any_element()
@@ -1558,6 +1591,7 @@ pub(super) fn render_turn_status_bar(
         div().w_full().pt(row_top_gap(ix, compact_top)).child(
             div()
                 .id(SharedString::from(format!("turn-status-row-{seq}-{ix}")))
+                .debug_selector(|| "turn-status-row".into())
                 .group(group)
                 .w_full()
                 .flex()
