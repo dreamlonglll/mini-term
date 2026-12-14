@@ -231,7 +231,7 @@ impl LeafFocusFrame {
 /// **是底线不是顶线**:顶线是「哪一页在前台」的标识,归上面那条工作台页签条独占(见
 /// chip 上那段「这一层不画 accent 顶线」);也不是整圈描边 —— 那是早先删掉的方案
 /// (`d3b6aa30`:真机上整圈橙线喧宾夺主)。
-fn focus_underline() -> gpui::Div {
+pub(super) fn focus_underline() -> gpui::Div {
     let inset = ui::radius_md().min(px(TAB_CHIP_ROUND + 2.0));
     div()
         .absolute()
@@ -466,8 +466,33 @@ impl TerminalArea {
             }
         }
 
+        // worktree 项目的宿主组里拼进来的关联页签(见 `store::worktree_link`):排在最前面,
+        // 换成只读的关联胶囊画(不能拖、没有 ×、带「关联」徽标)
+        let linked = linked_owners(store, project_id, leaf_id, panes);
+
         for (idx, pane) in panes.iter().enumerate() {
             let is_active = pane.id == active.id;
+            if let Some(owner) = linked.get(&pane.id) {
+                let mut spec = LinkedChip::collect(store, pane, project_id, owner.clone());
+                spec.is_active = is_active;
+                spec.elevated = is_active && leaf_focus != LeafFocus::Unfocused;
+                spec.underline = leaf_focus == LeafFocus::Focused;
+                spec.status = status_dots.get_mut(idx).and_then(Option::take);
+                let chip = linked_tab_chip(spec, cx);
+                strip = if self.rendering_exit {
+                    strip.child(chip)
+                } else {
+                    strip.child(fx::flip_slot(
+                        chip,
+                        self.fx.clone(),
+                        format!("{leaf_id}\u{1}{}", pane.id),
+                        Some(idx),
+                        scroll_handle.clone(),
+                        reflow,
+                    ))
+                };
+                continue;
+            }
             let pane_id = pane.id.clone();
             let pane_id_key = pane.id.clone();
             let pane_id_hover = pane.id.clone();

@@ -373,10 +373,13 @@ impl TerminalArea {
             return div().into_any_element();
         };
         let store = self.store.read(cx);
-        let Some(active_id) = panes
-            .iter()
+        // 宿主组拼进来的关联页签不进折叠条:这一条上的点击 / 右键菜单都按本项目的 pane 走
+        // (接管铺满、关闭、重命名……),关联 pane 在本项目里找不到(见 `store::worktree_link`)
+        let linked = linked_owners(store, project_id, leaf_id, panes);
+        let own_panes = || panes.iter().filter(|p| !linked.contains_key(&p.id));
+        let Some(active_id) = own_panes()
             .find(|p| &p.id == active_pane_id)
-            .or_else(|| panes.first())
+            .or_else(|| own_panes().next())
             .map(|p| p.id.clone())
         else {
             return div().into_any_element();
@@ -397,8 +400,7 @@ impl TerminalArea {
             vendor: Option<AiVendor>,
             unseen: bool,
         }
-        let tabs: Vec<CollapsedTab> = panes
-            .iter()
+        let tabs: Vec<CollapsedTab> = own_panes()
             .map(|pane| {
                 // 品牌图标的取值口径与展开态 tab 逐字一致(见 render_leaf 的 vendors)
                 let vendor = pane
@@ -773,20 +775,53 @@ impl TerminalArea {
                 .map(|id| store.is_pty_exited(id))
                 .unwrap_or(false);
 
+        // worktree 项目的宿主组正摆着一个关联页签(见 `store::worktree_link`):它不在本项目的
+        // 树里,按 pane 操作的入口(聚焦 / 拖文件写入)要按属主找它;按组操作的入口(最大化 /
+        // pane 拖进来分屏并组)锚点换成本组自己的活动页签 —— 拿关联 pane 当锚点在本项目里找不到
+        let linked_owner = linked_owners(store, project_id, leaf_id, panes).remove(&active.id);
+        let active_linked = linked_owner.is_some();
+        let (active_owner, own_anchor) = if let Some(owner) = linked_owner {
+            let own_active = store
+                .project_state(project_id)
+                .and_then(|s| s.active_layout())
+                .and_then(|l| l.node(leaf_id))
+                .and_then(|node| match node {
+                    SplitNode::Leaf { active_pane_id, .. } => Some(active_pane_id.clone()),
+                    SplitNode::Split { .. } => None,
+                })
+                .unwrap_or_else(|| active.id.clone());
+            (owner, own_active)
+        } else {
+            (project_id.to_string(), active.id.clone())
+        };
+
         let active_id = active.id.clone();
         let pid = project_id.to_string();
         let leaf = leaf_id.clone();
         // 拖拽相关的三份视图状态一律与它与门(见字段注释)
         let dragging = cx.has_active_drag();
 
-        // tab 栏 = 本体 + 右侧控件簇,外面再包一层落点层(理由见那个方法)
+        // tab 栏 = 本体 + 右侧控件簇,外面再包一层落点层(理由见那个方法)。摆着关联页签时控件簇
+        // (查找 / 分屏 / 关组……)作用的是本组自己被盖住的那页,换成一颗跳回属主的 `↗`
         let mut bar = self.render_leaf_tab_bar(panes, active, project_id, leaf_id, dragging, cx);
-        bar = bar.child(self.render_leaf_controls(panes, active, project_id, leaf_id, cx));
+        bar = if active_linked {
+            bar.child(
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(CTRL_CLUSTER_PAD))
+                    .child(self.linked_jump_button(leaf_id, &active_owner, &active_id, cx)),
+            )
+        } else {
+            bar.child(self.render_leaf_controls(panes, active, project_id, leaf_id, cx))
+        };
         // 双击 tab 栏**空白处**最大化 / 还原。原版靠 `e.target.closest('[data-pane-tab],button')`
         // 排除 tab 与按钮;gpui 侧改由那些子元素自己 `stop_propagation`(见各处注释)
         // —— 效果相同,而且不需要在这里维护一张「哪些子元素算控件」的名单。
         let pid_dblclick = pid.clone();
-        let anchor_dblclick = active_id.clone();
+        let anchor_dblclick = own_anchor.clone();
         bar = bar.on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
             if click_count(event) < 2 {
                 return;
@@ -798,9 +833,10 @@ impl TerminalArea {
         }));
         let bar_layer = self.render_leaf_drop_layer(bar, project_id, leaf_id, dragging, cx);
 
-        let pid_focus = pid.clone();
+        // 聚焦 / 拖文件写入按 pane 的属主走(摆着关联页签时属主是别的项目)
+        let pid_focus = active_owner.clone();
         let active_for_focus = active_id.clone();
-        let pid_drop = pid.clone();
+        let pid_drop = active_owner;
         let drop_pane_id = active_id.clone();
         // 拖拽中断(松手在窗外)后 gpui 会清 active_drag 并重画,与它与门就不必
         // 到处补清理 —— 与 `project_list.rs` 里那份高亮同一套判据。
@@ -825,7 +861,7 @@ impl TerminalArea {
         let leaf_for_body = leaf.clone();
         let leaf_for_body_drop = leaf.clone();
         let pid_pane_drop = pid.clone();
-        let anchor_pane_drop = active_id.clone();
+        let anchor_pane_drop = own_anchor;
 
         // ⚠️ 不刷底色:终端区着色**只保留 TerminalArea 根容器一层**(见 render 尾部
         // 那句 `.bg(ui::bg_terminal())`)。原版同款口径 —— `styles.css:151` 与

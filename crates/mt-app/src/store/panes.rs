@@ -512,6 +512,9 @@ impl AppStore {
         if let Some(panel_id) = owner_panel {
             self.set_active_panel(project_id, &panel_id, cx);
         }
+        // worktree 项目里点回宿主组自己的页签:摆在前面的关联页签让位(见 `worktree_link`)。
+        // 布局变化由下面那条 `LayoutChanged` 一并带出
+        self.drop_linked_front_for(project_id, pane_id);
         if let Some(state) = self.project_states.get_mut(project_id)
             && let Some(layout) = state.layout_of_pane_mut(pane_id)
         {
@@ -814,10 +817,6 @@ impl AppStore {
         sizes: Vec<f64>,
         cx: &mut Context<Self>,
     ) {
-        // worktree 项目里「自己的布局 | 关联组」那道合成分隔:不属于任何落盘的树
-        if self.set_linked_split_sizes(node_id, &sizes, cx) {
-            return;
-        }
         let changed = self
             .project_states
             .get_mut(project_id)

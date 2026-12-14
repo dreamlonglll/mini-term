@@ -85,6 +85,7 @@ mod tab_menu;
 use dnd::*;
 use icons::*;
 use layout::*;
+use linked::{LinkedChip, linked_owners, linked_tab_chip};
 use motion::*;
 use popovers::*;
 use tab_bar::*;

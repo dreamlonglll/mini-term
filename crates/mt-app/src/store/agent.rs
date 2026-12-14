@@ -130,7 +130,12 @@ impl AppStore {
         let Some(panel) = state.active_panel() else {
             return false;
         };
+        // worktree 项目的宿主组正摆着关联页签时,这一组自己的活动页被盖住、不在屏上
+        let host_hidden = self.host_shows_linked(&project_id);
         let leaf_shows_pane = |node: &SplitNode| -> bool {
+            if host_hidden && self.is_host_leaf(&project_id, node.id()) {
+                return false;
+            }
             let SplitNode::Leaf {
                 panes,
                 active_pane_id,
@@ -178,17 +183,21 @@ impl AppStore {
     }
 
     fn visible_own_agent_sessions(&self) -> Vec<AgentSessionId> {
-        let Some(state) = self
-            .active_project_id
-            .as_deref()
-            .and_then(|pid| self.project_states.get(pid))
-        else {
+        let Some(project_id) = self.active_project_id.as_deref() else {
+            return Vec::new();
+        };
+        let Some(state) = self.project_states.get(project_id) else {
             return Vec::new();
         };
         let Some(panel) = state.active_panel() else {
             return Vec::new();
         };
+        // 宿主组正摆着关联页签:这一组自己的活动页不在屏上(关联那个由调用方另算)
+        let host_hidden = self.host_shows_linked(project_id);
         let shown = |leaf: &SplitNode| -> Option<AgentSessionId> {
+            if host_hidden && self.is_host_leaf(project_id, leaf.id()) {
+                return None;
+            }
             let SplitNode::Leaf {
                 panes,
                 active_pane_id,

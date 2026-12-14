@@ -1021,9 +1021,20 @@ impl Workspace {
     /// 当前该操作哪个 pane。键盘焦点在不在终端上(文件树、项目列表里按快捷键)都按同一条
     /// 回落链取:逻辑焦点 → 这个项目上次聚焦的 → 第一个分组的激活页签
     /// (`AppStore::active_pane_id`)。
+    ///
+    /// 逻辑焦点在 worktree 项目里借来显示的关联页签上时返回 `None`:它不归本项目,回落链会落到
+    /// 本项目被它盖住、此刻不在屏上的那页,关闭 / 分屏 / 最大化等快捷键就作用到看不见的终端上了。
+    /// 关联页签本来就只读(见 `store::worktree_link`),这些快捷键对它一律不动。
     fn target_pane(&self, cx: &App) -> Option<(String, String)> {
         let store = self.store.read(cx);
         let project_id = store.active_project_id.clone()?;
+        if store
+            .focused_pane_id
+            .as_deref()
+            .is_some_and(|id| store.is_linked_into_active(id))
+        {
+            return None;
+        }
         let pane_id = store.active_pane_id(&project_id)?;
         Some((project_id, pane_id))
     }

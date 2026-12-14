@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2740;
+pub const ZH_ENTRY_COUNT: usize = 2739;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2740;
+pub const EN_ENTRY_COUNT: usize = 2739;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -5399,9 +5399,8 @@ static TERMINAL_AREA_ZH: &[(&str, &str)] = &[
     ("emptyTitle", "「{project}」还没有打开终端"),
     ("guiSessions", "AI 会话 (GUI)"),
     ("linkedGroupLabel", "关联"),
-    ("linkedGroupTip", "这些终端 / 会话里的 AI 正在本 worktree 中工作。它们属于各自的项目，这里显示的是同一个终端 / 会话"),
     ("linkedNewTip", "在「{project}」中新建终端 / AI 会话"),
-    ("linkedTabTip", "属于「{project}」 · {path}"),
+    ("linkedTabTip", "关联自「{project}」：其中的 AI 正在本 worktree 中工作，与「{project}」里的是同一个终端 / 会话\n{path}"),
     ("manageLaunchers", "管理启动器…"),
     ("manageShort", "管理…"),
     ("newPanel", "新建终端面板"),
@@ -5420,9 +5419,8 @@ static TERMINAL_AREA_EN: &[(&str, &str)] = &[
     ("emptyTitle", "No terminal open in \"{project}\""),
     ("guiSessions", "AI Sessions (GUI)"),
     ("linkedGroupLabel", "Linked"),
-    ("linkedGroupTip", "The AI in these terminals / sessions is working in this worktree. They belong to their own projects; this is the same terminal / session, shown here too"),
     ("linkedNewTip", "New terminal / AI session in \"{project}\""),
-    ("linkedTabTip", "From \"{project}\" · {path}"),
+    ("linkedTabTip", "Linked from \"{project}\": its AI is working in this worktree. Same terminal / session as in \"{project}\"\n{path}"),
     ("manageLaunchers", "Manage launchers…"),
     ("manageShort", "Manage…"),
     ("newPanel", "New terminal panel"),

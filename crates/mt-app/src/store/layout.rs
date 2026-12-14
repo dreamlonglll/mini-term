@@ -16,6 +16,7 @@ use crate::tree::{ProjectPanel, SplitNode};
 
 use super::events::StoreChanged;
 use super::pure::collect_node_ids;
+use super::worktree_link::linked_leaf_id;
 use super::{AppStore, ConfigSection, StoreEvent};
 
 /// 提交详情栏的缺省宽度:比抽屉缺省的 340 宽一截,正文与带行数的文件行都摆得开。
@@ -447,8 +448,8 @@ impl AppStore {
             for layout in state.layouts() {
                 collect_node_ids(layout, &mut out);
             }
-            // worktree 项目里合成的关联组 / 分隔:不在任何一棵树里,但分隔条的拖动状态要留着
-            out.extend(self.linked_node_ids(project_id));
+            // worktree 项目里只有关联页签时合成的那一组:不在任何一棵树里,但页签栏的滚动状态要留着
+            out.insert(linked_leaf_id(project_id));
         }
         out
     }
