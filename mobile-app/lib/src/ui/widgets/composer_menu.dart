@@ -47,7 +47,7 @@ class ComposerMenuButton extends StatefulWidget {
   final String closeLabel;
   final Listenable? dismissOn;
 
-  /// 与发送键同高同宽，左右对称。
+  /// 与单行输入框、停止键同高。
   static const double size = 42;
 
   @override

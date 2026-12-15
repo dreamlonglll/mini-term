@@ -107,7 +107,6 @@ export const mirror = {
     },
     inputPlaceholder: "输入指令，将写入桌面终端…",
     agentInputPlaceholder: "发送消息给桌面 GUI 会话…",
-    send: "发送",
     sending: "发送中…",
     receiptOk: "已写入桌面终端",
     agentReceiptOk: "已发送到桌面会话",
@@ -171,6 +170,7 @@ export const mirror = {
     composerMenu: {
       open: "添加内容",
       close: "收起菜单",
+      newline: "换行",
     },
     attach: {
       add: "添加附件（图片或文件）",
@@ -309,7 +309,6 @@ export const mirror = {
     },
     inputPlaceholder: "Type a command to write into the desktop terminal…",
     agentInputPlaceholder: "Message the desktop GUI session…",
-    send: "Send",
     sending: "Sending…",
     receiptOk: "Written to desktop terminal",
     agentReceiptOk: "Sent to desktop session",
@@ -373,6 +372,7 @@ export const mirror = {
     composerMenu: {
       open: "Add to message",
       close: "Close menu",
+      newline: "New line",
     },
     attach: {
       add: "Attach images or files",

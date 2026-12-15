@@ -26,7 +26,7 @@ import {
   useUploadStore,
 } from './relay';
 import { draftAfterReceipt } from './relay/commandSlot';
-import { AttachmentStrip, PaperclipIcon } from './ComposerAttachments';
+import { AttachmentStrip, NewlineIcon, PaperclipIcon } from './ComposerAttachments';
 import { ComposerMenu, type ComposerMenuItem } from './ComposerMenu';
 import { useT } from './i18n';
 import { RenameSheet } from './RenameSheet';
@@ -241,6 +241,8 @@ const CommandComposer = memo(function CommandComposer() {
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  /** 物理 Shift 是否按着。不看回车事件的 shiftKey:软键盘的大写状态可能也算进去,那样就发不出去了 */
+  const shiftDown = useRef(false);
   /** 最近一次发出去、还没等到落定的指令:回执对上它才决定草稿去留 */
   const inflight = useRef<{ commandId: string; text: string } | null>(null);
 
@@ -371,6 +373,8 @@ const CommandComposer = memo(function CommandComposer() {
       if (!el) return;
       el.focus();
       el.setSelectionRange(nextCaret, nextCaret);
+      // 代码改文本不会自动滚动:超过可见行数时把末尾新行带进视野
+      if (nextCaret === el.value.length) el.scrollTop = el.scrollHeight;
     });
   }, []);
 
@@ -401,6 +405,20 @@ const CommandComposer = memo(function CommandComposer() {
     [trigger, skillsState, paneId, applyReplacement],
   );
 
+  /** 选中浮层里高亮的那一项(Tab / 物理键盘回车) */
+  const pickActiveCandidate = () => {
+    if (trigger?.kind === 'file') {
+      const item = fileItems[activeIndex];
+      if (item) pickFile(item.path);
+    } else if (trigger?.kind === 'slash') {
+      const entry = slashItems[activeIndex];
+      if (entry) pickSlashEntry(entry);
+    } else {
+      const skill = matchedSkills[activeIndex];
+      if (skill) pickSkill(skill);
+    }
+  };
+
   /** 手机虚拟键盘免切符号页：一键在光标处插入 `@` 或 `/` 并立即呼出补全浮层。 */
   const insertTriggerChar = useCallback(
     (ch: '@' | '/') => {
@@ -415,6 +433,12 @@ const CommandComposer = memo(function CommandComposer() {
     [assistEnabled, text, applyReplacement],
   );
 
+  /** 在光标处换行。软键盘的回车键已经是「发送」,换行从「+」菜单走。 */
+  const insertNewline = () => {
+    const el = inputRef.current;
+    applyReplacement(el?.selectionStart ?? text.length, el?.selectionEnd ?? text.length, '\n');
+  };
+
   // 发出去之前不清空输入框:等回执说写进去了才清(见上面的落定 effect)。
   // 附件全部就绪才能发,正文可空;附件的去留由 upload.ts 按回执处理
   const submit = () => {
@@ -425,6 +449,34 @@ const CommandComposer = memo(function CommandComposer() {
     );
     if (commandId) inflight.current = { commandId, text };
   };
+
+  /**
+   * 回车 = 发送(没有发送按钮,这是唯一入口)。触屏上键帽写的就是「发送」,补全浮层开着也照发,
+   * 候选用点的;鼠标 / 物理键盘为主的设备上,浮层开着时回车先选中高亮的候选。
+   */
+  const onEnter = () => {
+    if (trigger && candidateCount > 0 && !window.matchMedia('(pointer: coarse)').matches) {
+      pickActiveCandidate();
+      return;
+    }
+    submit();
+  };
+
+  // 部分安卓输入法的回车不发 key=Enter 的 keydown(只有 229),而是直接要求插入换行:
+  // 在 beforeinput 里接住。按住物理 Shift 的换行放行
+  const onEnterRef = useRef(onEnter);
+  onEnterRef.current = onEnter;
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const onBeforeInput = (e: InputEvent) => {
+      if (e.inputType !== 'insertLineBreak' || e.isComposing || shiftDown.current) return;
+      e.preventDefault();
+      onEnterRef.current();
+    };
+    el.addEventListener('beforeinput', onBeforeInput);
+    return () => el.removeEventListener('beforeinput', onBeforeInput);
+  }, []);
 
   /** 「+」菜单里点附件:在这次点击(用户手势)里同步打开系统文件选择器 */
   const openFilePicker = () => {
@@ -486,7 +538,7 @@ const CommandComposer = memo(function CommandComposer() {
     return source ?? '';
   };
 
-  // 「+」菜单:附件(系统选择器自带拍照 / 相册 / 文件三个来源)、`@` 文件引用、`/` 命令与技能
+  // 「+」菜单:附件(系统选择器自带拍照 / 相册 / 文件三个来源)、`@` 文件引用、`/` 命令与技能、换行
   const menuItems: ComposerMenuItem[] = [];
   if (supportsAttachments) {
     menuItems.push({
@@ -516,8 +568,20 @@ const CommandComposer = memo(function CommandComposer() {
     );
   }
 
+  menuItems.push({
+    key: 'newline',
+    icon: <NewlineIcon />,
+    label: t('mirror.composerMenu.newline'),
+    enabled: !disabled,
+    onSelect: insertNewline,
+  });
+
   return (
     <div className="composer">
+      {sending && <div className="composer-sending" aria-hidden="true" />}
+      <span className="composer-sr" role="status">
+        {sending ? t('mirror.sending') : ''}
+      </span>
       {trigger && (
         <div className="assist-popover" role="listbox">
           <div className="assist-head">
@@ -671,12 +735,13 @@ const CommandComposer = memo(function CommandComposer() {
       )}
       <AttachmentStrip paneId={paneId} attachments={attachments} locked={sending} />
       <div className="composer-row">
-        {menuItems.length > 0 && <ComposerMenu items={menuItems} draft={text} />}
+        <ComposerMenu items={menuItems} draft={text} />
         <textarea
           ref={inputRef}
           className="composer-input"
           value={text}
           rows={1}
+          enterKeyHint="send"
           placeholder={t(isAgentSession ? 'mirror.agentInputPlaceholder' : 'mirror.inputPlaceholder')}
           disabled={disabled}
           onChange={(e) => {
@@ -684,9 +749,17 @@ const CommandComposer = memo(function CommandComposer() {
             setCaret(e.target.selectionStart ?? e.target.value.length);
           }}
           onClick={(e) => setCaret(e.currentTarget.selectionStart ?? text.length)}
-          onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? text.length)}
+          onBlur={() => {
+            shiftDown.current = false;
+          }}
+          onKeyUp={(e) => {
+            if (e.key === 'Shift') shiftDown.current = false;
+            setCaret(e.currentTarget.selectionStart ?? text.length);
+          }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'Shift') shiftDown.current = true;
+            // 229 = 输入法占用的按键。Safari 用回车上屏拼音时 isComposing 已是 false,只能靠它认
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (trigger) {
               if (e.key === 'Escape') {
                 e.preventDefault();
@@ -704,25 +777,16 @@ const CommandComposer = memo(function CommandComposer() {
                   setActiveIndex((prev) => (prev - 1 + candidateCount) % candidateCount);
                   return;
                 }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                if (e.key === 'Tab') {
                   e.preventDefault();
-                  if (trigger.kind === 'file') {
-                    const item = fileItems[activeIndex];
-                    if (item) pickFile(item.path);
-                  } else if (trigger.kind === 'slash') {
-                    const entry = slashItems[activeIndex];
-                    if (entry) pickSlashEntry(entry);
-                  } else {
-                    const skill = matchedSkills[activeIndex];
-                    if (skill) pickSkill(skill);
-                  }
+                  pickActiveCandidate();
                   return;
                 }
               }
             }
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (e.key === 'Enter' && !shiftDown.current) {
               e.preventDefault();
-              submit();
+              onEnter();
             }
           }}
         />
@@ -737,13 +801,6 @@ const CommandComposer = memo(function CommandComposer() {
             {t('mirror.stop')}
           </button>
         )}
-        <button
-          className="composer-send"
-          disabled={sendBlocked || sendGate !== 'ok'}
-          onClick={submit}
-        >
-          {sending ? t('mirror.sending') : t('mirror.send')}
-        </button>
       </div>
       {supportsAttachments && (
         // 视觉隐藏而不是 display:none:老 iOS Safari 对 display:none 的 file input 调 click() 不弹选择器。

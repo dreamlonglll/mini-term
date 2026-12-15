@@ -26,6 +26,7 @@ class FakeRelayClient implements MobileRelayClient {
   final List<int> remoteScrollCalls = [];
   int scrollToBottomCalls = 0;
   int interruptCalls = 0;
+  final List<(String, List<String>)> sentCommands = [];
   UiTerminalViewport? fakeViewport;
   UiTerminalViewport? Function(int maxRows)? viewportBuilder;
   String fakeTerminalText = '';
@@ -68,6 +69,15 @@ class FakeRelayClient implements MobileRelayClient {
   }) async {
     approvalCalls.add((requestId, action, reason, suggestionPayload));
     return true;
+  }
+
+  @override
+  Future<String?> sendCommand({
+    required String text,
+    required List<String> attachments,
+  }) async {
+    sentCommands.add((text, attachments));
+    return 'cmd-${sentCommands.length}';
   }
 
   @override
@@ -480,8 +490,10 @@ UiMirrorState mirrorState({
   UiMirrorViewMode viewMode = UiMirrorViewMode.chat,
   UiTerminalScreen? terminalScreen,
   bool terminalLoaded = false,
+  String? pendingCommandId,
 }) =>
     UiMirrorState(
+      pendingCommandId: pendingCommandId,
       paneId: paneId,
       title: 'Claude',
       sessionKind: sessionKind,

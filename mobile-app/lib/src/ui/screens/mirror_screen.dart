@@ -251,6 +251,22 @@ class _MirrorScreenState extends State<MirrorScreen> {
     _applyAssistReplacement(start, end, needSpace ? ' $ch' : ch);
   }
 
+  /// 在光标处换行。键盘的回车键已经是「发送」，换行从「+」菜单走。
+  void _insertNewline() {
+    final text = _inputController.text;
+    final sel = _inputController.selection;
+    final start = sel.isValid ? sel.start.clamp(0, text.length) : text.length;
+    final end = sel.isValid ? sel.end.clamp(start, text.length) : text.length;
+    _applyAssistReplacement(start, end, '\n');
+    // 代码改文本不会自动滚动：超过可见行数时把新行带进视野
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _inputFocus.context
+          ?.findAncestorStateOfType<EditableTextState>()
+          ?.bringIntoView(_inputController.selection.extent);
+    });
+  }
+
   void _onControllerUpdate() {
     final mirror = widget.controller.state.mirror;
 
@@ -339,13 +355,14 @@ class _MirrorScreenState extends State<MirrorScreen> {
     }
   }
 
-  /// 输入栏「+」菜单的内容：三种附件来源 + `@` 文件引用 + `/` 命令与技能。
+  /// 输入栏「+」菜单的内容：三种附件来源 + `@` 文件引用 + `/` 命令与技能 + 换行。
   List<ComposerMenuAction> _composerActions({
     required AppStrings s,
     required UiState st,
     required String paneId,
     required bool attachEnabled,
     required bool assistEnabled,
+    required bool newlineEnabled,
   }) {
     ComposerMenuAction attach(
       IconData icon,
@@ -399,6 +416,13 @@ class _MirrorScreenState extends State<MirrorScreen> {
           onSelected: () => _insertTriggerChar('/'),
         ),
       ],
+      ComposerMenuAction(
+        icon: Icons.keyboard_return_rounded,
+        label: s.composerNewline,
+        enabled: newlineEnabled,
+        dividerAbove: st.supportsAttachments && !st.supportsInputAssist,
+        onSelected: _insertNewline,
+      ),
     ];
   }
 
@@ -1097,177 +1121,165 @@ class _MirrorScreenState extends State<MirrorScreen> {
                     ),
 
                   // 底部输入与附件容器
-                  Container(
-                    decoration: BoxDecoration(
-                      color: c.bgSurface,
-                      border: Border(
-                        top: BorderSide(color: c.borderSubtle, width: 0.75),
-                      ),
-                    ),
-                    child: SafeArea(
-                      top: false,
-                      child: ValueListenableBuilder<TextEditingValue>(
-                        valueListenable: _inputController,
-                        builder: (context, value, _) {
-                          final sendGate =
-                              attachmentSendGate(value.text, attachments);
-                          final sendEnabled =
-                              canSend && sendGate == AttachmentSendGate.ok;
+                  Stack(
+                    children: [
+                      Container(
+                        decoration: BoxDecoration(
+                          color: c.bgSurface,
+                          border: Border(
+                            top: BorderSide(color: c.borderSubtle, width: 0.75),
+                          ),
+                        ),
+                        child: SafeArea(
+                          top: false,
+                          child: ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: _inputController,
+                            builder: (context, value, _) {
+                              final sendGate =
+                                  attachmentSendGate(value.text, attachments);
 
-                          return Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (attachWaitingForLink)
-                                _ComposerHintLine(
-                                  text: s.attachResumeAfterReconnect,
-                                  color: c.textMuted,
-                                )
-                              else if (!disabled &&
-                                  sendGate == AttachmentSendGate.pending)
-                                _ComposerHintLine(
-                                  text: s.attachWaitBeforeSend,
-                                  color: c.textMuted,
-                                )
-                              else if (!disabled &&
-                                  sendGate == AttachmentSendGate.failed)
-                                _ComposerHintLine(
-                                  text: s.attachFailedBeforeSend,
-                                  color: c.attention,
-                                ),
-                              AttachmentStrip(
-                                paneId: mirror.paneId,
-                                attachments: attachments,
-                                locked: sending,
-                                strings: s,
-                                onRemove: (id) => widget.controller
-                                    .removeAttachment(mirror.paneId, id),
-                                onRetry: (id) => widget.controller
-                                    .retryAttachment(mirror.paneId, id),
-                              ),
-                              Padding(
-                                padding:
-                                    const EdgeInsets.fromLTRB(10, 8, 10, 10),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.end,
-                                  children: [
-                                    if (st.supportsAttachments ||
-                                        st.supportsInputAssist) ...[
-                                      ComposerMenuButton(
-                                        // 换会话就重建：开着的菜单不带到别的会话
-                                        key: ValueKey(
-                                          'composer-menu-${mirror.paneId}',
-                                        ),
-                                        openLabel: s.composerMenuOpen,
-                                        closeLabel: s.composerMenuClose,
-                                        dismissOn: _inputController,
-                                        actions: _composerActions(
-                                          s: s,
-                                          st: st,
-                                          paneId: mirror.paneId,
-                                          attachEnabled: attachEnabled,
-                                          assistEnabled: assistEnabled,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                    ],
-                                    Expanded(
-                                      child: TextField(
-                                        controller: _inputController,
-                                        focusNode: _inputFocus,
-                                        enabled: !mirror.closed,
-                                        minLines: 1,
-                                        maxLines: 5,
-                                        textInputAction:
-                                            TextInputAction.newline,
-                                        decoration: InputDecoration(
-                                          hintText: placeholder,
-                                          // 默认跟 maxLines(5) 走：窄屏上提示文字折行会把空输入框撑成两行
-                                          hintMaxLines: 1,
-                                          isDense: true,
-                                          contentPadding:
-                                              const EdgeInsets.symmetric(
-                                            horizontal: 13,
-                                            vertical: 10,
+                              return Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (attachWaitingForLink)
+                                    _ComposerHintLine(
+                                      text: s.attachResumeAfterReconnect,
+                                      color: c.textMuted,
+                                    )
+                                  else if (!disabled &&
+                                      sendGate == AttachmentSendGate.pending)
+                                    _ComposerHintLine(
+                                      text: s.attachWaitBeforeSend,
+                                      color: c.textMuted,
+                                    )
+                                  else if (!disabled &&
+                                      sendGate == AttachmentSendGate.failed)
+                                    _ComposerHintLine(
+                                      text: s.attachFailedBeforeSend,
+                                      color: c.attention,
+                                    ),
+                                  AttachmentStrip(
+                                    paneId: mirror.paneId,
+                                    attachments: attachments,
+                                    locked: sending,
+                                    strings: s,
+                                    onRemove: (id) => widget.controller
+                                        .removeAttachment(mirror.paneId, id),
+                                    onRetry: (id) => widget.controller
+                                        .retryAttachment(mirror.paneId, id),
+                                  ),
+                                  Padding(
+                                    padding:
+                                        const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                                    child: Row(
+                                      crossAxisAlignment: CrossAxisAlignment.end,
+                                      children: [
+                                        ComposerMenuButton(
+                                          // 换会话就重建：开着的菜单不带到别的会话
+                                          key: ValueKey(
+                                            'composer-menu-${mirror.paneId}',
+                                          ),
+                                          openLabel: s.composerMenuOpen,
+                                          closeLabel: s.composerMenuClose,
+                                          dismissOn: _inputController,
+                                          actions: _composerActions(
+                                            s: s,
+                                            st: st,
+                                            paneId: mirror.paneId,
+                                            attachEnabled: attachEnabled,
+                                            assistEnabled: assistEnabled,
+                                            newlineEnabled: !disabled,
                                           ),
                                         ),
-                                        style: TextStyle(
-                                          fontSize: 15,
-                                          color: c.textPrimary,
-                                          height: 1.4,
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: TextField(
+                                            controller: _inputController,
+                                            focusNode: _inputFocus,
+                                            enabled: !mirror.closed,
+                                            minLines: 1,
+                                            maxLines: 5,
+                                            // 没有发送按钮，键盘的回车键就是「发送」。
+                                            // 必须是 text 而不是 multiline：后者会让
+                                            // Android 输入法固定给换行键；长文照样折行
+                                            keyboardType: TextInputType.text,
+                                            textInputAction: TextInputAction.send,
+                                            // 接管默认收尾：默认会让输入框失焦、收起键盘
+                                            onEditingComplete:
+                                                _inputController.clearComposing,
+                                            onSubmitted: (_) {
+                                              if (canSend) {
+                                                unawaited(_send(attachments));
+                                              }
+                                            },
+                                            decoration: InputDecoration(
+                                              hintText: placeholder,
+                                              // 默认跟 maxLines(5) 走：窄屏上提示文字折行会把空输入框撑成两行
+                                              hintMaxLines: 1,
+                                              isDense: true,
+                                              contentPadding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 13,
+                                                vertical: 10,
+                                              ),
+                                            ),
+                                            style: TextStyle(
+                                              fontSize: 15,
+                                              color: c.textPrimary,
+                                              height: 1.4,
+                                            ),
+                                          ),
                                         ),
-                                      ),
-                                    ),
-                                    if (canStopAgent) ...[
-                                      const SizedBox(width: 8),
-                                      SizedBox(
-                                        width: 42,
-                                        height: 42,
-                                        child: IconButton.filledTonal(
-                                          tooltip: s.stopTooltip,
-                                          style: IconButton.styleFrom(
-                                            backgroundColor:
-                                                c.error.withValues(alpha: 0.16),
-                                            foregroundColor: c.error,
-                                            shape: RoundedRectangleBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(12),
-                                              side: BorderSide(
-                                                color: c.error.withValues(
-                                                  alpha: 0.5,
+                                        if (canStopAgent) ...[
+                                          const SizedBox(width: 8),
+                                          SizedBox(
+                                            width: 42,
+                                            height: 42,
+                                            child: IconButton.filledTonal(
+                                              tooltip: s.stopTooltip,
+                                              style: IconButton.styleFrom(
+                                                backgroundColor:
+                                                    c.error.withValues(alpha: 0.16),
+                                                foregroundColor: c.error,
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(12),
+                                                  side: BorderSide(
+                                                    color: c.error.withValues(
+                                                      alpha: 0.5,
+                                                    ),
+                                                  ),
                                                 ),
+                                              ),
+                                              onPressed: () {
+                                                HapticFeedback.mediumImpact();
+                                                widget.controller.interruptSession();
+                                              },
+                                              icon: const Icon(
+                                                Icons.stop_rounded,
+                                                size: 21,
                                               ),
                                             ),
                                           ),
-                                          onPressed: () {
-                                            HapticFeedback.mediumImpact();
-                                            widget.controller.interruptSession();
-                                          },
-                                          icon: const Icon(
-                                            Icons.stop_rounded,
-                                            size: 21,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                    const SizedBox(width: 8),
-                                    SizedBox(
-                                      width: 42,
-                                      height: 42,
-                                      child: FilledButton(
-                                        style: FilledButton.styleFrom(
-                                          padding: EdgeInsets.zero,
-                                          shape: RoundedRectangleBorder(
-                                            borderRadius:
-                                                BorderRadius.circular(12),
-                                          ),
-                                        ),
-                                        onPressed: sendEnabled
-                                            ? () => _send(attachments)
-                                            : null,
-                                        child: sending
-                                            ? const SizedBox(
-                                                width: 18,
-                                                height: 18,
-                                                child:
-                                                    CircularProgressIndicator(
-                                                  strokeWidth: 2,
-                                                  color: Colors.white,
-                                                ),
-                                              )
-                                            : const Icon(
-                                                Icons.arrow_upward_rounded,
-                                                size: 21,
-                                              ),
-                                      ),
+                                        ],
+                                      ],
                                     ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          );
-                        },
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ),
                       ),
-                    ),
+                      // 发送中：顶边一条细进度，不占位、不挤动输入框
+                      if (sending)
+                        const Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: _SendingBar(),
+                        ),
+                    ],
                   ),
                 ],
               ],
@@ -1713,6 +1725,26 @@ class _ComposerHintLine extends StatelessWidget {
       child: Text(
         text,
         style: TextStyle(fontSize: 11.5, color: color),
+      ),
+    );
+  }
+}
+
+/// 指令在途的细进度条。多数指令一两百毫秒就有回执，晚一拍再淡入，免得每发一条都闪一下。
+class _SendingBar extends StatelessWidget {
+  const _SendingBar();
+
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 300),
+      curve: const Interval(0.5, 1),
+      builder: (_, t, child) => Opacity(opacity: t, child: child),
+      child: LinearProgressIndicator(
+        minHeight: 2,
+        color: context.appColors.accent,
+        backgroundColor: Colors.transparent,
       ),
     );
   }

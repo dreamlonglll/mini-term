@@ -29,6 +29,26 @@ export function PaperclipIcon() {
   );
 }
 
+/** 换行符号(↵),「+」菜单里用 */
+export function NewlineIcon() {
+  return (
+    <svg
+      className="composer-attach-icon"
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M20 5v6a3 3 0 0 1-3 3H5M9 10l-4 4 4 4" />
+    </svg>
+  );
+}
+
 function statusText(a: Attachment, t: ReturnType<typeof useT>): string {
   switch (a.state) {
     case 'preparing':

@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mini_term_mobile/src/rust/api/types.dart';
 import 'package:mini_term_mobile/src/state/app_controller.dart';
 import 'package:mini_term_mobile/src/ui/screens/mirror_screen.dart';
 import 'package:mini_term_mobile/src/ui/widgets/composer_menu.dart';
@@ -50,6 +51,7 @@ void main() {
       s.attachPickFiles,
       s.assistFilesTitle,
       s.assistCommandsTitle,
+      s.composerNewline,
     ];
 
     expect(_plus, findsOneWidget);
@@ -209,7 +211,7 @@ void main() {
       (tester) async {
     final client = FakeRelayClient();
     final controller = await _openMirror(tester, client);
-    final label = controller.strings.assistCommandsTitle;
+    final label = controller.strings.composerNewline;
 
     await tester.tap(_plus);
     await tester.pumpAndSettle();
@@ -274,5 +276,126 @@ void main() {
     expect(tester.getRect(find.text(label)), during);
 
     await tearDownTestApp(tester, controller);
+  });
+
+  group('keyboard send key', () {
+    Future<void> pressSend(WidgetTester tester) async {
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+    }
+
+    testWidgets('replaces the send button and keeps the keyboard up',
+        (tester) async {
+      final client = FakeRelayClient();
+      final controller = await _openMirror(tester, client);
+
+      expect(find.byType(FilledButton), findsNothing);
+      await tester.showKeyboard(find.byType(TextField));
+      // 键盘拿到的配置：回车键是「发送」，且不是 multiline（否则 Android 固定给换行键）
+      final config = tester.testTextInput.setClientArgs!;
+      expect(config['inputAction'], 'TextInputAction.send');
+      expect((config['inputType'] as Map)['name'], 'TextInputType.text');
+
+      await tester.enterText(find.byType(TextField), '  hello  ');
+      await pressSend(tester);
+      expect(client.sentCommands, hasLength(1));
+      expect(client.sentCommands.single.$1, 'hello');
+      expect(_input(tester).focusNode!.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+      // 等回执说写进去了才清空，草稿先留着
+      expect(_input(tester).controller!.text, '  hello  ');
+
+      await tearDownTestApp(tester, controller);
+    });
+
+    testWidgets('ignores empty input, in-flight commands and a dropped link',
+        (tester) async {
+      final client = FakeRelayClient();
+      final controller = await _openMirror(tester, client);
+      final rows = [messageRow(1), messageRow(2)];
+
+      await tester.showKeyboard(find.byType(TextField));
+      await pressSend(tester);
+      expect(client.sentCommands, isEmpty, reason: '空输入');
+
+      await tester.enterText(find.byType(TextField), 'again');
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      client.push(
+        connectedState(mirror: mirrorState(rows: rows, pendingCommandId: 'x')),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      await pressSend(tester);
+      expect(client.sentCommands, isEmpty, reason: '上一条还在途');
+
+      client.push(
+        connectedState(
+          phase: UiPhase.reconnecting,
+          mirror: mirrorState(rows: rows),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      await pressSend(tester);
+      expect(client.sentCommands, isEmpty, reason: '重连中');
+      expect(_input(tester).controller!.text, 'again');
+
+      client.push(connectedState(mirror: mirrorState(rows: rows)));
+      await tester.pump();
+      await tester.pump();
+      await pressSend(tester);
+      expect(client.sentCommands.single.$1, 'again');
+
+      await tearDownTestApp(tester, controller);
+    });
+
+    testWidgets('New Line entry inserts a line break and scrolls it into view',
+        (tester) async {
+      final client = FakeRelayClient();
+      final controller = await _openMirror(tester, client);
+      final s = controller.strings;
+
+      await tester.showKeyboard(find.byType(TextField));
+      await tester.enterText(find.byType(TextField), 'ab');
+      _input(tester).controller!.selection =
+          const TextSelection.collapsed(offset: 1);
+      await tester.pump();
+
+      await tester.tap(_plus);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(s.composerNewline));
+      await tester.pumpAndSettle();
+      expect(_input(tester).controller!.text, 'a\nb');
+      expect(_input(tester).controller!.selection.extentOffset, 2);
+      expect(_input(tester).focusNode!.hasFocus, isTrue);
+
+      // 超过 5 行可见高度：换行后新行要在视野里
+      await tester.enterText(
+        find.byType(TextField),
+        [for (var i = 0; i < 8; i++) 'line $i'].join('\n'),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(_plus);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(s.composerNewline));
+      await tester.pumpAndSettle();
+      final pos = tester
+          .state<ScrollableState>(
+            find.descendant(
+              of: find.byType(EditableText),
+              matching: find.byType(Scrollable),
+            ),
+          )
+          .position;
+      expect(pos.maxScrollExtent, greaterThan(0));
+      expect(pos.pixels, moreOrLessEquals(pos.maxScrollExtent, epsilon: 2));
+
+      // 多行草稿整条发出
+      await pressSend(tester);
+      expect(client.sentCommands.single.$1, startsWith('line 0\nline 1'));
+
+      await tearDownTestApp(tester, controller);
+    });
   });
 }
