@@ -210,7 +210,9 @@ fn 旧回复的悬停操作行不盖住紧跟着的系统提示(cx: &mut gpui::T
 /// 悬停操作条按钮（及其水波纹）不能向上穿透用户气泡底边框，也不能向下压住紧随其后的行；
 /// 同时外层悬停槽顶边须紧贴气泡底边以无缝桥接 hover hitbox。
 #[gpui::test]
-fn 用户气泡悬停操作按钮不穿入气泡底边且不压下一行(cx: &mut gpui::TestAppContext) {
+fn 用户气泡悬停操作按钮不穿入气泡底边且不压下一行(
+    cx: &mut gpui::TestAppContext,
+) {
     let (view, vcx, mgr, id) = open_view_with(cx, AgentDriverKind::ClaudeStream);
     finished_turn(&mgr, &id, 1, "检查悬停操作按钮和水波纹边界", "收到。");
     settle(vcx, &view);
