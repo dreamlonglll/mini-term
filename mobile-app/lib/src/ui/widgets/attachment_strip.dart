@@ -107,66 +107,21 @@ bool get _pickerReturnsAppOwnedCopies => Platform.isAndroid || Platform.isIOS;
 Future<String> _adoptIfAppOwnedCopy(String path) =>
     _pickerReturnsAppOwnedCopies ? adoptPickerTempFile(path) : Future.value(path);
 
-/// 底部弹出附件来源选择抽屉：拍照 / 从相册选图 / 选择任意文件。
+/// 附件来源（输入栏「+」菜单里的三项）。
+enum AttachmentSource { camera, gallery, files }
+
+/// 按 [source] 拉起系统相机 / 相册 / 文件选择器，选中的文件加进该会话的附件并开始上传。
 ///
 /// - 图片来源使用 `ImagePicker` 原生按长边 2048、JPEG 质量 85 压缩；
 /// - 任意文件来源使用 Flutter 官方 `file_selector`（`openFiles`），若 Android SAF
 ///   返回 `content://` URI 或非常规文件路径则按 `openRead()` 字节流拷贝至应用临时目录，
 ///   再交给 Rust Core 256KiB 停等分块上传。
-Future<void> showAttachmentSourceSheet({
+Future<void> pickAttachments({
   required BuildContext context,
   required AppController controller,
   required String paneId,
+  required AttachmentSource source,
 }) async {
-  final c = context.appColors;
-  final s = controller.strings;
-
-  final source = await showModalBottomSheet<_AttachSource>(
-    context: context,
-    builder: (ctx) => SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 2, 4, 10),
-              child: Text(
-                s.attachAdd,
-                style: TextStyle(
-                  fontSize: 16.5,
-                  fontWeight: FontWeight.w700,
-                  color: c.textPrimary,
-                ),
-              ),
-            ),
-            _SourceTile(
-              icon: Icons.photo_camera_outlined,
-              label: s.attachTakePhoto,
-              onTap: () => Navigator.of(ctx).pop(_AttachSource.camera),
-            ),
-            const SizedBox(height: 8),
-            _SourceTile(
-              icon: Icons.photo_library_outlined,
-              label: s.attachPickPhotos,
-              onTap: () => Navigator.of(ctx).pop(_AttachSource.gallery),
-            ),
-            const SizedBox(height: 8),
-            _SourceTile(
-              icon: Icons.folder_open_outlined,
-              label: s.attachPickFiles,
-              onTap: () => Navigator.of(ctx).pop(_AttachSource.files),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-
-  if (source == null || !context.mounted) return;
-
   try {
     final inputs = await controller.runExternalActivity(
       () => _pickForSource(source),
@@ -180,18 +135,16 @@ Future<void> showAttachmentSourceSheet({
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text('${s.attachFailReason('readFailed')}: $e'),
+          content: Text('${controller.strings.attachFailReason('readFailed')}: $e'),
         ),
       );
   }
 }
 
-enum _AttachSource { camera, gallery, files }
-
-Future<List<UiUploadFileInput>> _pickForSource(_AttachSource source) async {
+Future<List<UiUploadFileInput>> _pickForSource(AttachmentSource source) async {
   final picker = ImagePicker();
   switch (source) {
-    case _AttachSource.camera:
+    case AttachmentSource.camera:
       final photo = await picker.pickImage(
         source: ImageSource.camera,
         maxWidth: 2048,
@@ -206,7 +159,7 @@ Future<List<UiUploadFileInput>> _pickForSource(_AttachSource source) async {
           mime: photo.mimeType ?? 'image/jpeg',
         ),
       ];
-    case _AttachSource.gallery:
+    case AttachmentSource.gallery:
       final photos = await picker.pickMultiImage(
         maxWidth: 2048,
         maxHeight: 2048,
@@ -223,7 +176,7 @@ Future<List<UiUploadFileInput>> _pickForSource(_AttachSource source) async {
         );
       }
       return out;
-    case _AttachSource.files:
+    case AttachmentSource.files:
       final picked = await openFiles();
       if (picked.isEmpty) return const [];
       final out = <UiUploadFileInput>[];
@@ -302,54 +255,6 @@ Future<String?> _materializeXFile(XFile file) async {
     return null;
   } finally {
     await sink.close();
-  }
-}
-
-class _SourceTile extends StatelessWidget {
-  const _SourceTile({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.appColors;
-    return Material(
-      color: c.bgBase,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(13),
-        side: BorderSide(color: c.borderSubtle, width: 0.9),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-          child: Row(
-            children: [
-              Icon(icon, size: 20, color: c.accent),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w500,
-                    color: c.textPrimary,
-                  ),
-                ),
-              ),
-              Icon(Icons.chevron_right_rounded, size: 18, color: c.textMuted),
-            ],
-          ),
-        ),
-      ),
-    );
   }
 }
 

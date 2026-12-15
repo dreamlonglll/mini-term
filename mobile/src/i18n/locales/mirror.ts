@@ -168,6 +168,10 @@ export const mirror = {
         readFailed: "桌面端读取目录失败",
       },
     },
+    composerMenu: {
+      open: "添加内容",
+      close: "收起菜单",
+    },
     attach: {
       add: "添加附件（图片或文件）",
       listLabel: "待发送的附件",
@@ -365,6 +369,10 @@ export const mirror = {
         notSupported: "Local file & skill completion is unavailable for SSH remote projects",
         readFailed: "Failed to read project directory on desktop",
       },
+    },
+    composerMenu: {
+      open: "Add to message",
+      close: "Close menu",
     },
     attach: {
       add: "Attach images or files",

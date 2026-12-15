@@ -13,6 +13,7 @@ import '../../utils/input_assist.dart';
 import '../../utils/mirror_guidance.dart';
 import '../widgets/assist_popover.dart';
 import '../widgets/attachment_strip.dart';
+import '../widgets/composer_menu.dart';
 import '../widgets/mirror_widgets.dart';
 import '../widgets/rename_session_dialog.dart';
 import '../widgets/status_dot.dart';
@@ -336,6 +337,69 @@ class _MirrorScreenState extends State<MirrorScreen> {
       _lastSentCommandId = cmdId;
       _lastSentText = text;
     }
+  }
+
+  /// 输入栏「+」菜单的内容：三种附件来源 + `@` 文件引用 + `/` 命令与技能。
+  List<ComposerMenuAction> _composerActions({
+    required AppStrings s,
+    required UiState st,
+    required String paneId,
+    required bool attachEnabled,
+    required bool assistEnabled,
+  }) {
+    ComposerMenuAction attach(
+      IconData icon,
+      String label,
+      AttachmentSource source,
+    ) =>
+        ComposerMenuAction(
+          icon: icon,
+          label: label,
+          enabled: attachEnabled,
+          onSelected: () => unawaited(
+            pickAttachments(
+              context: context,
+              controller: widget.controller,
+              paneId: paneId,
+              source: source,
+            ),
+          ),
+        );
+
+    return [
+      if (st.supportsAttachments) ...[
+        attach(
+          Icons.photo_camera_outlined,
+          s.attachTakePhoto,
+          AttachmentSource.camera,
+        ),
+        attach(
+          Icons.photo_library_outlined,
+          s.attachPickPhotos,
+          AttachmentSource.gallery,
+        ),
+        attach(
+          Icons.folder_open_outlined,
+          s.attachPickFiles,
+          AttachmentSource.files,
+        ),
+      ],
+      if (st.supportsInputAssist) ...[
+        ComposerMenuAction(
+          glyph: '@',
+          label: s.assistFilesTitle,
+          enabled: assistEnabled,
+          dividerAbove: st.supportsAttachments,
+          onSelected: () => _insertTriggerChar('@'),
+        ),
+        ComposerMenuAction(
+          glyph: '/',
+          label: s.assistCommandsTitle,
+          enabled: assistEnabled,
+          onSelected: () => _insertTriggerChar('/'),
+        ),
+      ],
+    ];
   }
 
   void _switchToTerminal() {
@@ -1047,7 +1111,6 @@ class _MirrorScreenState extends State<MirrorScreen> {
                         builder: (context, value, _) {
                           final sendGate =
                               attachmentSendGate(value.text, attachments);
-                          final trigger = _currentAssistTrigger();
                           final sendEnabled =
                               canSend && sendGate == AttachmentSendGate.ok;
 
@@ -1087,36 +1150,25 @@ class _MirrorScreenState extends State<MirrorScreen> {
                                 child: Row(
                                   crossAxisAlignment: CrossAxisAlignment.end,
                                   children: [
-                                    if (st.supportsAttachments)
-                                      _ComposerIconBtn(
-                                        icon: Icons.attach_file_rounded,
-                                        tooltip: s.attachAdd,
-                                        enabled: attachEnabled,
-                                        onTap: () => showAttachmentSourceSheet(
-                                          context: context,
-                                          controller: widget.controller,
+                                    if (st.supportsAttachments ||
+                                        st.supportsInputAssist) ...[
+                                      ComposerMenuButton(
+                                        // 换会话就重建：开着的菜单不带到别的会话
+                                        key: ValueKey(
+                                          'composer-menu-${mirror.paneId}',
+                                        ),
+                                        openLabel: s.composerMenuOpen,
+                                        closeLabel: s.composerMenuClose,
+                                        dismissOn: _inputController,
+                                        actions: _composerActions(
+                                          s: s,
+                                          st: st,
                                           paneId: mirror.paneId,
+                                          attachEnabled: attachEnabled,
+                                          assistEnabled: assistEnabled,
                                         ),
                                       ),
-                                    if (st.supportsInputAssist) ...[
-                                      _ComposerTextBtn(
-                                        label: '@',
-                                        tooltip: s.assistFilesTitle,
-                                        enabled: assistEnabled,
-                                        active: trigger?.kind ==
-                                            AssistTriggerKind.file,
-                                        onTap: () => _insertTriggerChar('@'),
-                                      ),
-                                      _ComposerTextBtn(
-                                        label: '/',
-                                        tooltip: s.assistCommandsTitle,
-                                        enabled: assistEnabled,
-                                        active: trigger?.kind ==
-                                                AssistTriggerKind.slash ||
-                                            trigger?.kind ==
-                                                AssistTriggerKind.skill,
-                                        onTap: () => _insertTriggerChar('/'),
-                                      ),
+                                      const SizedBox(width: 8),
                                     ],
                                     Expanded(
                                       child: TextField(
@@ -1661,113 +1713,6 @@ class _ComposerHintLine extends StatelessWidget {
       child: Text(
         text,
         style: TextStyle(fontSize: 11.5, color: color),
-      ),
-    );
-  }
-}
-
-class _ComposerIconBtn extends StatelessWidget {
-  const _ComposerIconBtn({
-    required this.icon,
-    required this.tooltip,
-    required this.enabled,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final bool enabled;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.appColors;
-    return Padding(
-      padding: const EdgeInsets.only(right: 5),
-      child: Tooltip(
-        message: tooltip,
-        child: Material(
-          color: c.bgBase,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: BorderSide(color: c.borderSubtle, width: 0.85),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: enabled ? onTap : null,
-            child: SizedBox(
-              width: 36,
-              height: 42,
-              child: Icon(
-                icon,
-                size: 19,
-                color: enabled
-                    ? c.textSecondary
-                    : c.textMuted.withValues(alpha: 0.4),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ComposerTextBtn extends StatelessWidget {
-  const _ComposerTextBtn({
-    required this.label,
-    required this.tooltip,
-    required this.enabled,
-    required this.active,
-    required this.onTap,
-  });
-
-  final String label;
-  final String tooltip;
-  final bool enabled;
-  final bool active;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.appColors;
-    return Padding(
-      padding: const EdgeInsets.only(right: 5),
-      child: Tooltip(
-        message: tooltip,
-        child: Material(
-          color: active ? c.accentSoft : c.bgBase,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: BorderSide(
-              color: active ? c.accent : c.borderSubtle,
-              width: 0.85,
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: enabled ? onTap : null,
-            child: SizedBox(
-              width: 32,
-              height: 42,
-              child: Center(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                    color: !enabled
-                        ? c.textMuted.withValues(alpha: 0.4)
-                        : active
-                            ? c.accent
-                            : c.textSecondary,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
       ),
     );
   }

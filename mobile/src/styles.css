@@ -32,6 +32,8 @@
   --ansi-13: #da9bf0;
   --ansi-14: #76d4df;
   --ansi-15: #ffffff;
+  /* 强 ease-out:进场与退场都用它(起步快、收尾稳) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 * {
@@ -2731,37 +2733,169 @@ body {
   position: relative;
 }
 
-.composer-assist-btns {
-  display: flex;
-  gap: 4px;
-  flex-shrink: 0;
-  align-self: flex-end;
-  padding-bottom: 2px;
+/* ===== 输入框左侧的「+」与向上弹出的菜单(ComposerMenu) ===== */
+
+/* 盖住整屏的透明垫层:点外面只收菜单,不误触底下的审批 / 作答按钮。
+   压过补全浮层(25)与顶栏(20 / 30) */
+.composer-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
 }
 
-.composer-assist-btn {
-  width: 34px;
-  height: 36px;
-  border-radius: 8px;
+.composer-menu {
+  position: relative;
+  flex-shrink: 0;
+  align-self: flex-end;
+}
+
+.composer-menu[data-open] {
+  z-index: 36;
+}
+
+.composer-menu-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 10px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-base);
   color: var(--text-secondary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 14px;
-  font-weight: 600;
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 160ms var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
 }
 
-.composer-assist-btn.is-active {
+.composer-menu-btn:active {
+  transform: scale(0.97);
+}
+
+.composer-menu-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.composer-menu[data-open] .composer-menu-btn {
   border-color: var(--accent);
   color: var(--accent);
   background: rgba(74, 158, 255, 0.14);
 }
 
-.composer-assist-btn:disabled {
-  opacity: 0.35;
+/* 转 45°:同一个「+」变成「×」,不换图标 */
+.composer-menu-plus {
+  display: block;
+  transition: transform 150ms var(--ease-out);
+}
+
+.composer-menu[data-open] .composer-menu-plus {
+  transform: rotate(45deg);
+  transition-duration: 200ms;
+}
+
+/* 缩放原点落在「+」的上沿中点(按钮宽 42、间距 8):菜单是从按钮里长出来的。
+   收起用 visibility 而不是 display:退场也有过渡,且藏起来后不进 Tab 序 */
+.composer-menu-panel {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  min-width: 208px;
+  max-width: calc(100vw - 24px);
+  padding: 6px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--bg-surface);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  transform-origin: 21px calc(100% + 8px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(8px) scale(0.95);
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out),
+    visibility 0s linear 150ms;
+}
+
+.composer-menu[data-open] .composer-menu-panel {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out),
+    visibility 0s;
+}
+
+.composer-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 16px 8px 14px;
+  border: none;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.composer-menu-item:active {
+  background: var(--bg-elevated);
+}
+
+.composer-menu-item:disabled {
+  opacity: 0.4;
   cursor: default;
+}
+
+.composer-menu-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  flex-shrink: 0;
+  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.composer-menu-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 只留淡入淡出,去掉位移 / 缩放 / 旋转 */
+  .composer-menu-panel {
+    transform: none;
+  }
+
+  .composer-menu-plus,
+  .composer-menu-btn {
+    transition: none;
+  }
+
+  .composer-menu-btn:active {
+    transform: none;
+  }
 }
 
 .assist-popover {
@@ -2887,17 +3021,6 @@ body {
 }
 
 /* ===== 输入区附件上传 ===== */
-
-/* 回形针:沿用 @ / / 按钮的尺寸与 touch-action,单独占一格放在最左 */
-.composer-attach-btn {
-  flex-shrink: 0;
-  align-self: flex-end;
-  margin-bottom: 2px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-}
 
 .composer-attach-icon {
   display: block;

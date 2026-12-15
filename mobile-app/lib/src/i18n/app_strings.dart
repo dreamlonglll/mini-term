@@ -681,7 +681,8 @@ class AppStrings {
   }
 
   // ── 附件上传（阶段 2） ──
-  String get attachAdd => isZh ? '添加附件' : 'Attach';
+  String get composerMenuOpen => isZh ? '添加内容' : 'Add to message';
+  String get composerMenuClose => isZh ? '收起菜单' : 'Close menu';
   String get attachTakePhoto => isZh ? '拍照' : 'Take Photo';
   String get attachPickPhotos => isZh ? '从相册选图' : 'Photo Library';
   String get attachPickFiles => isZh ? '选择任意文件' : 'Choose Files';

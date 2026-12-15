@@ -218,6 +218,16 @@ class AppColors extends ThemeExtension<AppColors> {
   }
 }
 
+/// 动效令牌：界面动画的曲线与时长统一从这里取。
+abstract final class AppMotion {
+  /// 强 ease-out：进场与退场都用它（起步快、收尾稳）。
+  static const Curve easeOut = Cubic(0.23, 1, 0.32, 1);
+
+  /// 锚在按钮上的弹层：进场略慢、退场更快（退场只是系统收尾，不该让人等）。
+  static const Duration popoverIn = Duration(milliseconds: 200);
+  static const Duration popoverOut = Duration(milliseconds: 150);
+}
+
 extension AppColorsBuildContext on BuildContext {
   AppColors get appColors =>
       Theme.of(this).extension<AppColors>() ?? AppColors.dark;

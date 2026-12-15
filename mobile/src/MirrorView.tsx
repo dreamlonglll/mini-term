@@ -27,6 +27,7 @@ import {
 } from './relay';
 import { draftAfterReceipt } from './relay/commandSlot';
 import { AttachmentStrip, PaperclipIcon } from './ComposerAttachments';
+import { ComposerMenu, type ComposerMenuItem } from './ComposerMenu';
 import { useT } from './i18n';
 import { RenameSheet } from './RenameSheet';
 import { isAtBottom, MirrorRowList, MirrorSkeleton } from './MirrorContent';
@@ -425,7 +426,7 @@ const CommandComposer = memo(function CommandComposer() {
     if (commandId) inflight.current = { commandId, text };
   };
 
-  /** 点回形针:在这次点击(用户手势)里同步打开系统文件选择器 */
+  /** 「+」菜单里点附件:在这次点击(用户手势)里同步打开系统文件选择器 */
   const openFilePicker = () => {
     if (!attachEnabled) return;
     fileInputRef.current?.click();
@@ -484,6 +485,36 @@ const CommandComposer = memo(function CommandComposer() {
     if (source === 'system') return t('mirror.assist.sourceSystem');
     return source ?? '';
   };
+
+  // 「+」菜单:附件(系统选择器自带拍照 / 相册 / 文件三个来源)、`@` 文件引用、`/` 命令与技能
+  const menuItems: ComposerMenuItem[] = [];
+  if (supportsAttachments) {
+    menuItems.push({
+      key: 'attach',
+      icon: <PaperclipIcon />,
+      label: t('mirror.attach.add'),
+      enabled: attachEnabled,
+      onSelect: openFilePicker,
+    });
+  }
+  if (supportsInputAssist) {
+    menuItems.push(
+      {
+        key: 'file',
+        icon: '@',
+        label: t('mirror.assist.filesTitle'),
+        enabled: assistEnabled,
+        onSelect: () => insertTriggerChar('@'),
+      },
+      {
+        key: 'slash',
+        icon: '/',
+        label: t('mirror.assist.commandsTitle'),
+        enabled: assistEnabled,
+        onSelect: () => insertTriggerChar('/'),
+      },
+    );
+  }
 
   return (
     <div className="composer">
@@ -640,46 +671,7 @@ const CommandComposer = memo(function CommandComposer() {
       )}
       <AttachmentStrip paneId={paneId} attachments={attachments} locked={sending} />
       <div className="composer-row">
-        {supportsAttachments && (
-          <button
-            type="button"
-            className="composer-assist-btn composer-attach-btn"
-            disabled={!attachEnabled}
-            title={t('mirror.attach.add')}
-            aria-label={t('mirror.attach.add')}
-            // 只防输入框失焦(键盘不收起);不影响随后的 click,文件选择器在 click 里打开
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={openFilePicker}
-          >
-            <PaperclipIcon />
-          </button>
-        )}
-        {supportsInputAssist && (
-          <div className="composer-assist-btns">
-            <button
-              type="button"
-              className={`composer-assist-btn${trigger?.kind === 'file' ? ' is-active' : ''}`}
-              disabled={!assistEnabled}
-              title={t('mirror.assist.filesTitle')}
-              aria-label={t('mirror.assist.filesTitle')}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => insertTriggerChar('@')}
-            >
-              @
-            </button>
-            <button
-              type="button"
-              className={`composer-assist-btn${trigger?.kind === 'slash' || trigger?.kind === 'skill' ? ' is-active' : ''}`}
-              disabled={!assistEnabled}
-              title={t('mirror.assist.commandsTitle')}
-              aria-label={t('mirror.assist.commandsTitle')}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => insertTriggerChar('/')}
-            >
-              /
-            </button>
-          </div>
-        )}
+        {menuItems.length > 0 && <ComposerMenu items={menuItems} draft={text} />}
         <textarea
           ref={inputRef}
           className="composer-input"
