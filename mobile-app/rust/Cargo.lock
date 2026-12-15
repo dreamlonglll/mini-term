@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "mt-terminal"
-version = "1.14.28-pre"
+version = "1.14.29-pre"
 dependencies = [
  "alacritty_terminal",
  "base64",
