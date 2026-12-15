@@ -222,9 +222,10 @@ export function readPairingCode(): string | null {
 /**
  * 通知深链(`#pane=ID`):桌面端远程通知里附的那条,点开直接进该会话的对话镜像。
  * 只读不清 —— 清 hash 由调用方统一做(与配对码同在一条 URL 里时不能先被抹掉)。
+ * 字符集要含冒号:GUI AI 会话的 pane id 是 `agent:<uuid>`,漏了会被截成 `agent`。
  */
 export function readPaneLink(): string | null {
-  const m = /[#&]pane=([A-Za-z0-9_-]+)/.exec(window.location.hash);
+  const m = /[#&]pane=([A-Za-z0-9_:-]+)/.exec(window.location.hash);
   return m ? m[1] : null;
 }
 

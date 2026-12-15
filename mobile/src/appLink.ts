@@ -46,8 +46,8 @@ export const APP_BANNER_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** 与 `pairing.rs::is_valid_desktop_id` 一致。 */
 const DESKTOP_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-/** 与 `pairing.rs::is_valid_pane_id` 一致。 */
-const PANE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/** 与 `pairing.rs::is_valid_pane_id` 一致(冒号:GUI AI 会话的 id 是 `agent:<uuid>`)。 */
+const PANE_ID_RE = /^[A-Za-z0-9_:-]{1,128}$/;
 
 /** `window.location` 里用到的三个字段（单测里传普通对象）。 */
 export interface LocationLike {

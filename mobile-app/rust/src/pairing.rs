@@ -40,13 +40,16 @@ fn is_valid_pairing_code(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// 校验 paneId 格式。
+/// 校验 paneId 格式：`^[A-Za-z0-9_:-]{1,128}$`。
+///
+/// 冒号必须放行：桌面端 GUI AI 会话的 pane id 是 `agent:<uuid>`（终端 pane 是 `pane-*`），
+/// 拒掉它点通知就只会打开 App、进不了会话。PWA 的 `appLink.ts` / `relay/auth.ts` 同口径。
 fn is_valid_pane_id(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 128
         && raw
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
 }
 
 /// 构造多中转多桌面端的本地复合唯一键。
@@ -500,6 +503,14 @@ mod tests {
             "wss://xn--fsqu00a.xn--0zwm56d/mt/ws/mobile",
             "desk-1",
             Some("pane-7"),
+        ),
+        // GUI AI 会话：pane id 是 `agent:<uuid>`，带冒号
+        (
+            "miniterm://open?url=wss%3A%2F%2Frelay.example.com%2Fws%2Fmobile%3Fdesktop%3Ddesk-1%23pane%3Dagent%3A0b9f6c1e-5d2a-4c7e-9a51-3f0e8d7c6b5a",
+            "https://relay.example.com/?desktop=desk-1#pair=AB12-CD34",
+            "wss://relay.example.com/ws/mobile",
+            "desk-1",
+            Some("agent:0b9f6c1e-5d2a-4c7e-9a51-3f0e8d7c6b5a"),
         ),
     ];
 

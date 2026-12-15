@@ -3940,6 +3940,44 @@ mod tests {
         assert_eq!(state.snapshot().alerts.last().map(|a| a.seq), Some(2));
     }
 
+    /// GUI AI 会话的 pane id 是 `agent:<uuid>`（带冒号）：点它的通知同样要直达该会话，
+    /// 连接还在（直接打开）与连接已断（重连后等快照打开）两条路都要通。
+    #[tokio::test]
+    async fn gui_会话的通知深链可直达该会话() {
+        const PANE: &str = "agent:0b9f6c1e-5d2a-4c7e-9a51-3f0e8d7c6b5a";
+        let gui_snapshot = |done_seq: u64| {
+            let mut msg = snapshot_with_pane(PANE);
+            if let RelayToMobile::SessionsSnapshot { projects, .. } = &mut msg {
+                let pane = &mut projects[0].panes[0];
+                pane.session_kind = Some("agent".into());
+                pane.driver = Some("claude".into());
+                pane.done_seq = done_seq;
+            }
+            msg
+        };
+        let assert_gui_mirror_open = |state: &ActorState| {
+            let mirror = state.mirror.as_ref().expect("应打开 GUI 会话的镜像");
+            assert_eq!(mirror.pane_id, PANE);
+            assert_eq!(mirror.session_kind.as_deref(), Some("agent"));
+        };
+
+        // 1) App 仍连着：直接打开
+        let (mut state, _out) = connected_actor("desk-a", &[]);
+        state.handle_ws_message(conn_id(&state), gui_snapshot(0));
+        state.handle_ws_message(conn_id(&state), gui_snapshot(1));
+        let link = state.snapshot().alerts[0].open_link.clone();
+        pair_with_link(&mut state, &link).unwrap();
+        assert_gui_mirror_open(&state);
+
+        // 2) 列表里还没有它（刚启动 / 刚重连）：挂起目标，等快照到了再打开
+        let (mut state, _out) = connected_actor("desk-a", &[]);
+        pair_with_link(&mut state, &link).unwrap();
+        assert_eq!(state.pending_pane_id.as_deref(), Some(PANE));
+        ack(&mut state, "desk-a");
+        state.handle_ws_message(conn_id(&state), gui_snapshot(1));
+        assert_gui_mirror_open(&state);
+    }
+
     #[tokio::test]
     async fn 通知窗口有上限且_seq_单调() {
         let (mut state, _out) = connected_actor("desk-a", &[]);

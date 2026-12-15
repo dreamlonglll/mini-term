@@ -1280,7 +1280,7 @@ test('App 深链:带与不带 pane,非法 id 省略', { skip }, async () => {
   for (const bad of ['', 'desk 1', 'desk.1', 'desk/1', 'desk&x=1', 'a'.repeat(65), null, undefined]) {
     assert.equal(buildAppInnerLink(E, bad, 'pane-7'), `${E}#pane=pane-7`, String(bad));
   }
-  // pane id:与 is_valid_pane_id 同口径(^[A-Za-z0-9_-]{1,128}$),不合法就省略 #pane=
+  // pane id:与 is_valid_pane_id 同口径(^[A-Za-z0-9_:-]{1,128}$),不合法就省略 #pane=
   assert.equal(buildAppInnerLink(E, 'desk-1', 'p'.repeat(128)), `${E}?desktop=desk-1#pane=${'p'.repeat(128)}`);
   for (const bad of ['pane 7', 'pane#7', 'pane&pair=AB12', '../x', 'p'.repeat(129)]) {
     assert.equal(buildAppInnerLink(E, 'desk-1', bad), `${E}?desktop=desk-1`, bad);
@@ -1291,6 +1291,26 @@ test('App 深链:带与不带 pane,非法 id 省略', { skip }, async () => {
   assert.equal(buildAppDeepLink(loc, 'desk-1', 'pane-7'), `${home}%23pane%3Dpane-7`);
   assert.equal(buildAppDeepLink(loc, 'desk-1', 'bad pane'), home);
   assert.equal(buildAppDeepLink({ protocol: 'file:', host: '', pathname: '/' }, 'desk-1'), null);
+});
+
+test('通知深链 #pane=:终端 pane 与 GUI 会话(agent:<uuid>)都整段读出', { skip }, async () => {
+  const { readPaneLink } = await load('relay/auth.ts');
+  const prev = globalThis.window;
+  const read = (hash) => {
+    globalThis.window = { location: { hash } };
+    return readPaneLink();
+  };
+  try {
+    const gui = 'agent:0b9f6c1e-5d2a-4c7e-9a51-3f0e8d7c6b5a';
+    assert.equal(read('#pane=pane-7'), 'pane-7');
+    assert.equal(read(`#pane=${gui}`), gui);
+    assert.equal(read(`#desktop=desk-1&pane=${gui}&pair=AB12`), gui);
+    assert.equal(read('#pair=AB12'), null);
+    assert.equal(read(''), null);
+  } finally {
+    if (prev === undefined) delete globalThis.window;
+    else globalThis.window = prev;
+  }
 });
 
 test('App 深链:+ 与 # 的编码(App 按 form-urlencoded 解码 url 参数)', { skip }, async () => {
