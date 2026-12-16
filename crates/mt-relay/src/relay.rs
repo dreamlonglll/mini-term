@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
 use mt_ai::AgentKind;
+use mt_ai::submit::{SUBMIT_DELAY, paste_burst_breaker, prompt_body};
 use mt_core::path_key::windows_eq_key;
 use mt_relay_protocol::{
     ApprovalAction, AssistFailReason, CommandFailReason, DesktopRejectReason, DesktopToRelay,
@@ -63,27 +64,6 @@ const TERMINAL_POLL_STEADY: Duration = Duration::from_millis(400);
 const TERMINAL_POLL_SLOWEST: Duration = Duration::from_millis(800);
 /// 连续推了这么多轮新画面才降一档(最快档 5 轮 ≈ 1s,第二档 5 轮 ≈ 2s)。
 const TERMINAL_BACKOFF_ROUNDS: u32 = 5;
-
-/// 移动端指令:正文写进 PTY 之后、单独补写提交回车之前的间隔。
-///
-/// 正文与回车**分两次写、中间隔一段**,模仿真人「粘贴 → 按回车」。此前一次写入
-/// `正文\r`,长指令的回车被当成正文里的换行、没有提交(E2E:约 30 字正常,121 字
-/// 中文、约 230 字的 curl 只进了输入框)。根因在 Claude Code(2.1.292)的 stdin 分词:
-/// 一次读到的数据 ≥ 64 个 UTF-16 码元时,控制字符(退格除外)不再切成单独的按键,
-/// `\r` 留在文本块里被输入框当换行插入 —— 30 字 + `\r` 不到 64,长指令超了。
-/// 所以回车必须落在 agent 的**另一次读**里:
-/// - bracketed paste 开着(Claude Code 会开;实测便携与系统 ConPTY 都把 `?2004h`
-///   透给终端、把 `ESC[200~` / `ESC[201~` 原样交给 agent):正文包成
-///   `ESC[200~ … ESC[201~`,结束标记之后的 `\r` 必定切成独立的回车键,与读的批次
-///   无关(Claude Code 自己往 PTY 里给会话回话也是「包裹正文 → 10ms 后单独写 `\r`」);
-/// - 没开:只能靠间隔让 agent 先把正文读走 —— 事件循环被渲染占住期间到的输入,
-///   下一次读会并成一块。实测(ConPTY + Bun 回显探针,事件循环每 100ms 忙 80ms):
-///   间隔 30ms 时 10 次里并块 5 次,150ms 时 0 次;空闲时 1ms 就分得开。取 150ms,
-///   比真人粘贴后按回车还快,只多压回执一拍。
-///
-/// 经 ConPTY 的 Codex 光靠间隔不够(要等多久随正文长度涨),回车之前另补一个键,见
-/// [`MobileRelayManager::paste_burst_breaker`]。
-const MOBILE_SUBMIT_DELAY: Duration = Duration::from_millis(150);
 
 /// 桌面端 ↔ 中转长连的保活与探活参数(生产恒为 [`KEEPALIVE`],单测改短)。
 #[derive(Debug, Clone, Copy)]
@@ -504,7 +484,7 @@ pub struct MobileRelayManager {
     /// 上一条移动端指令写完(含提交回车)的信号:指令按到达顺序串行写入,
     /// 见 [`handle_mobile_command`]
     command_tail: Mutex<Option<oneshot::Receiver<()>>>,
-    /// 指令正文与提交回车之间的间隔:生产恒为 [`MOBILE_SUBMIT_DELAY`],单测改短
+    /// 指令正文与提交回车之间的间隔:生产恒为 [`SUBMIT_DELAY`],单测改短
     submit_delay: Duration,
     /// 移动端附件登记表(分块接收 / 就绪 / 回收,见 [`upload`])
     uploads: upload::UploadRegistry,
@@ -541,7 +521,7 @@ impl MobileRelayManager {
             history_preview_cache: Mutex::new(None),
             recent_mobile_cmds: Mutex::new(HashMap::new()),
             command_tail: Mutex::new(None),
-            submit_delay: MOBILE_SUBMIT_DELAY,
+            submit_delay: SUBMIT_DELAY,
             uploads: upload::UploadRegistry::new(),
             keepalive: KEEPALIVE,
             host,
@@ -941,35 +921,25 @@ impl MobileRelayManager {
         });
     }
 
-    /// 提交回车之前要先补的按键:只有输入经过 ConPTY 的 Codex 需要,其余返回 None。
-    ///
-    /// 便携 ConPTY 下 Codex(0.177.3 实测)不开控制台的 VT input,conhost 把
-    /// `ESC[200~` / `ESC[201~` 丢掉,正文到它手里只是一串快速按键。它靠自带的粘贴突发检测
-    /// 认粘贴:处理完最后一个字之后约 120ms 内的回车算正文里的换行。处理一个字约 1ms,
-    /// [`MOBILE_SUBMIT_DELAY`] 因此只够短句用 —— 36 字时好时坏,126 字从不提交(issue #117)。
-    ///
-    /// End 是非字符键,Codex 读到它就结束突发,后面的回车照常提交;靠的是按键先后而不是
-    /// 时长,与正文多长无关(实测到 4000 字)。光标本来就在末尾,没有别的效果。
-    ///
+    /// 提交回车之前要先补的按键(为什么、哪些情况要补见 [`paste_burst_breaker`])。
     /// agent 以 hook 上报的为准,没有再看输入检测,最后才是 pane 上记着的会话身份。
-    fn paste_burst_breaker(&self, pty_id: u32) -> Option<&'static str> {
-        if !self.host.win32_input_mode(pty_id) {
-            return None;
-        }
+    fn submit_prelude(&self, pty_id: u32) -> Option<&'static str> {
         let agent = self
             .host
             .hook_session(pty_id)
             .and_then(|s| s.agent)
             .or_else(|| self.host.ai_session_agent(pty_id))
-            .or_else(|| self.host.pane_session(pty_id).and_then(|s| s.agent))?;
-        (AgentKind::parse(&agent) == Some(AgentKind::Codex)).then(|| {
-            assist::encode_terminal_key(TerminalKey::End, self.host.app_cursor_mode(pty_id))
-        })
+            .or_else(|| self.host.pane_session(pty_id).and_then(|s| s.agent));
+        paste_burst_breaker(
+            agent.as_deref().and_then(AgentKind::parse),
+            self.host.win32_input_mode(pty_id),
+            self.host.app_cursor_mode(pty_id),
+        )
     }
 
     /// 把一条移动端指令写穿到 pane:附件 → 正文 → 等 [`Self::submit_delay`] → 单独一个
-    /// `\r`(为什么分开写见 [`MOBILE_SUBMIT_DELAY`];Codex 在回车之前多一个 End,见
-    /// [`Self::paste_burst_breaker`])。全写同一个 PTY;回车写不进去
+    /// `\r`(为什么分开写见 [`SUBMIT_DELAY`];Codex 在回车之前多一个 End,见
+    /// [`paste_burst_breaker`])。全写同一个 PTY;回车写不进去
     /// 同样算失败 —— 正文停在输入框里没提交,回执不能报成功。
     ///
     /// 带附件时先整体校验([`Self::claim_attachments`]):任一附件不存在 / 未就绪 / 属于
@@ -995,7 +965,7 @@ impl MobileRelayManager {
         };
         let bracketed = self.host.bracketed_paste(pty_id);
         for insert in &inserts {
-            let mut body = mobile_command_body(insert, bracketed);
+            let mut body = prompt_body(insert, bracketed);
             body.push(' ');
             self.host
                 .write_pty(pty_id, body)
@@ -1003,13 +973,13 @@ impl MobileRelayManager {
             tokio::time::sleep(self.submit_delay).await;
         }
         if !text.is_empty() {
-            let body = mobile_command_body(text, bracketed);
+            let body = prompt_body(text, bracketed);
             self.host
                 .write_pty(pty_id, body)
                 .map_err(|_| CommandFailReason::WriteFailed)?;
             tokio::time::sleep(self.submit_delay).await;
         }
-        if let Some(key) = self.paste_burst_breaker(pty_id) {
+        if let Some(key) = self.submit_prelude(pty_id) {
             self.host
                 .write_pty(pty_id, key.into())
                 .map_err(|_| CommandFailReason::WriteFailed)?;
@@ -2338,7 +2308,7 @@ fn resolve_launcher(
 /// 自身的输入缓冲。回执仅表示"已写入 PTY"(附件、正文与回车都写进去了),AI 真正
 /// 接收以镜像回流为准。
 ///
-/// 正文与回车之间要隔一段([`MOBILE_SUBMIT_DELAY`]),不能在连接循环里干等:整条
+/// 正文与回车之间要隔一段([`SUBMIT_DELAY`]),不能在连接循环里干等:整条
 /// 丢进运行时异步写。多条指令**按到达顺序串行**——每条先等上一条连同回车写完
 /// 再动手,否则紧挨着到的两条会交错成「正文A 正文B \r \r」。接龙(换上自己的完成
 /// 信号、拿走上一条的)在这里同步做,连接循环又是逐条处理消息,队序即到达序。
@@ -2501,22 +2471,6 @@ fn handle_mobile_command(
     });
 }
 
-/// 移动端指令正文 → 写进 PTY 的那一段(不含提交回车)。
-///
-/// - bracketed paste 开着:与桌面端粘贴(mt-ui `paste_to_bytes`)共用
-///   [`mt_core::paste::bracketed_paste`] —— 换行归一成 `\r`、剔掉正文里的开始 /
-///   结束标记(含剔掉之后重新拼出来的;防正文提前「结束粘贴」、后半段被当按键)、
-///   包上 `ESC[200~ … ESC[201~`。多行指令因此整块是粘贴内容,中途不会提交;
-/// - 没开:裸写,换行一律归一成 `\n`(LF = Ctrl+J,Claude Code 输入框里是「插入
-///   换行」),只让随后单独写的那个 `\r` 承担提交。
-fn mobile_command_body(text: &str, bracketed: bool) -> String {
-    if bracketed {
-        mt_core::paste::bracketed_paste(text)
-    } else {
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    }
-}
-
 /// 移动端点选作答:回执复用 CommandReceipt,成功时登记选中项供回流改标来源。
 fn handle_answer_question(
     manager: &Arc<MobileRelayManager>,
@@ -2676,9 +2630,9 @@ fn answer_step_pause_duration(submit_delay: Duration, pause: AnswerStepPause) ->
 /// 若第一拍就写入失败则回滚进度允许重试,中途失败不回滚(PTY 状态已前移,应由终端视图兜底)。
 ///
 /// 自定义文本拍([`AnswerStepKind::Text`])与 [`MobileRelayManager::write_mobile_command`]
-/// 写指令正文完全同口径:经 [`mobile_command_body`] 编码(终端开着 bracketed paste 就包裹),
+/// 写指令正文完全同口径:经 [`prompt_body`] 编码(终端开着 bracketed paste 就包裹),
 /// 等 `submit_delay`,提交回车是计划里单独的下一拍——一次写入 `文本\r` 时,稍长的回答在
-/// Claude Code 里只会停在输入框不提交(见 [`MOBILE_SUBMIT_DELAY`])。
+/// Claude Code 里只会停在输入框不提交(见 [`SUBMIT_DELAY`])。
 async fn try_answer_question_batch(
     manager: &Arc<MobileRelayManager>,
     pane_id: &str,
@@ -2719,9 +2673,7 @@ async fn try_answer_question_batch(
     for (idx, step) in plan.steps.iter().enumerate() {
         let data = match step.kind {
             AnswerStepKind::Keys => step.keys.clone(),
-            AnswerStepKind::Text => {
-                mobile_command_body(&step.keys, manager.host.bracketed_paste(pty_id))
-            }
+            AnswerStepKind::Text => prompt_body(&step.keys, manager.host.bracketed_paste(pty_id)),
         };
         if manager.host.write_pty(pty_id, data).is_err() {
             if idx == 0
@@ -4154,30 +4106,6 @@ mod tests {
         );
         assert!(fx.writes().is_empty());
         assert!(fx.manager.recent_mobile_cmds.lock().is_empty());
-    }
-
-    /// 正文编码:裸写时换行一律归一成 LF(只让最后单独的 `\r` 提交);包裹时与
-    /// 桌面粘贴同口径 —— 换行归一成 CR、剔掉内嵌的开始 / 结束标记。
-    #[test]
-    fn mobile_command_body_encoding() {
-        assert_eq!(mobile_command_body("a\r\nb\rc\nd", false), "a\nb\nc\nd");
-        assert_eq!(
-            mobile_command_body("a\r\nb\nc", true),
-            "\x1b[200~a\rb\rc\x1b[201~"
-        );
-        assert_eq!(
-            mobile_command_body("x\x1b[201~y", true),
-            "\x1b[200~xy\x1b[201~"
-        );
-        // 删掉一个标记后拼出来的结束标记同样剔掉,后半段不会溢出成按键
-        assert_eq!(
-            mobile_command_body("x\x1b[201\x1b[201~~\nrm -rf ~", true),
-            "\x1b[200~x\rrm -rf ~\x1b[201~"
-        );
-        assert_eq!(
-            mobile_command_body("x\x1b[200~y", true),
-            "\x1b[200~xy\x1b[201~"
-        );
     }
 
     /// 新版 Claude 的立即执行本地命令(`/usage`)命令行记在 system 行:镜像里显示成

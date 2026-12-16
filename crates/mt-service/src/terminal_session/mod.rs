@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
+use mt_ai::{AgentKind, submit};
 use mt_app_core::ai::AiBridge;
 use mt_app_core::markers::{self, MarkerBatch, MarkerSubmit};
 use mt_app_core::output_gate::{GateState, OutputGate};
@@ -679,6 +680,40 @@ impl TerminalSession {
             Sink::Overlay => self.write_overlay(bytes),
             Sink::Base | Sink::Discard => self.write_base(bytes),
         }
+    }
+
+    /// 把 `text` 当作一条完整消息提交给正在跑的 AI CLI：正文先写，回车隔一拍单独写。
+    /// 步骤与原因见 [`mt_ai::submit`]；普通 shell 不走这里，`命令\r` 一次 [`Self::write`] 即可。
+    pub fn submit_prompt(self: &Arc<Self>, text: &str) {
+        let bracketed = self.emulator.mode().contains(TermMode::BRACKETED_PASTE);
+        self.write(submit::prompt_body(text, bracketed).as_bytes());
+        let weak = Arc::downgrade(self);
+        runtime_handle().spawn(async move {
+            tokio::time::sleep(submit::SUBMIT_DELAY).await;
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            if let Some(key) = session.submit_prelude() {
+                session.write(key.as_bytes());
+            }
+            session.write(b"\r");
+        });
+    }
+
+    /// 提交回车之前要先补的按键，见 [`submit::paste_burst_breaker`]。
+    /// agent 以 hook 上报的为准，没有再看输入检测。
+    fn submit_prelude(&self) -> Option<&'static str> {
+        let ai = self.ai.perception();
+        let agent = ai
+            .hooks()
+            .session_of(self.pty_id)
+            .and_then(|s| s.agent)
+            .or_else(|| ai.tracker().ai_session_agent(self.pty_id));
+        submit::paste_burst_breaker(
+            agent.as_deref().and_then(AgentKind::parse),
+            self.emulator.win32_input_mode(),
+            self.emulator.mode().contains(TermMode::APP_CURSOR),
+        )
     }
 
     fn write_base(self: &Arc<Self>, bytes: &[u8]) {
@@ -1430,6 +1465,65 @@ mod tests {
             clear_buffer_plan(false, false, false, true, false),
             ClearBufferPlan::ShellRedraw
         );
+    }
+
+    /// 提交一条消息 = 正文一次、回车隔一拍另一次;经 ConPTY 的 Codex 中间多一个 End。
+    /// 多行正文只提交一次,AI 旁路看到的是整条原文。
+    #[test]
+    fn 提交给_ai_的消息正文与回车分开写() {
+        for (agent, win32_input, writes_after_body) in
+            [("claude", true, 1), ("codex", true, 2), ("codex", false, 1)]
+        {
+            let (ai, _ai_rx) = AiBridge::new(false);
+            let (session, mut events) = TerminalSession::start(SessionConfig {
+                pty_id: 9002,
+                // 不起进程:写入照常过 AI 旁路并发 `UserInput`,数它就知道写了几次
+                start: SessionStart::Pty(Box::new(|| Err("测试不起进程".into()))),
+                user_env: Vec::new(),
+                scrollback: 1000,
+                remote: false,
+                palette: TerminalPalette::default(),
+                osc52_write: false,
+                osc52_read: false,
+                ai: ai.clone(),
+            });
+            ai.perception().tracker().mark_ai_session(9002, agent);
+            session.emulator().advance(b"\x1b[?2004h");
+            if win32_input {
+                session.emulator().advance(b"\x1b[?9001h");
+            }
+            // 非 Windows 不跟踪 win32-input-mode,Codex 也就不补 End
+            let expected = if session.emulator().win32_input_mode() {
+                writes_after_body
+            } else {
+                1
+            };
+
+            let count = |events: &mut mpsc::UnboundedReceiver<SessionEvent>| {
+                let (mut inputs, mut lines) = (0, Vec::new());
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        SessionEvent::UserInput => inputs += 1,
+                        SessionEvent::AiMarks(batch) => {
+                            lines.extend(batch.submits.into_iter().map(|s| s.line));
+                        }
+                        _ => {}
+                    }
+                }
+                (inputs, lines)
+            };
+            session.submit_prompt("第一行\n第二行");
+            assert_eq!(count(&mut events), (1, vec![]), "{agent}: 正文不带回车");
+            std::thread::sleep(submit::SUBMIT_DELAY + Duration::from_millis(400));
+            let (inputs, lines) = count(&mut events);
+            assert_eq!(inputs, expected, "{agent} win32={win32_input}");
+            assert_eq!(lines.len(), 1, "{agent}: 只提交一次");
+            assert!(
+                lines[0].contains("第一行") && lines[0].contains("第二行"),
+                "{lines:?}"
+            );
+            session.shutdown();
+        }
     }
 
     #[test]

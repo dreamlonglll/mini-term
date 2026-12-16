@@ -796,19 +796,30 @@ impl AppStore {
         text: &str,
         _cx: &mut Context<Self>,
     ) -> bool {
-        let Some(pty_id) = self
-            .project_states
-            .get(project_id)
-            .and_then(|s| s.pane(pane_id))
-            .and_then(|p| p.pty_id)
-        else {
-            return false;
-        };
-        let Some(session) = self.sessions.get(&pty_id).cloned() else {
+        let Some(session) = self.session_of_pane(project_id, pane_id) else {
             return false;
         };
         session.write(text.as_bytes());
         true
+    }
+
+    /// 把一段文本当作一条完整消息提交给某个 pane 里正在跑的 AI
+    /// (`TerminalSession::submit_prompt`)。普通 shell 用 [`Self::write_to_pane`]。
+    pub fn submit_to_pane(&self, project_id: &str, pane_id: &str, text: &str) -> bool {
+        let Some(session) = self.session_of_pane(project_id, pane_id) else {
+            return false;
+        };
+        session.submit_prompt(text);
+        true
+    }
+
+    fn session_of_pane(&self, project_id: &str, pane_id: &str) -> Option<Arc<TerminalSession>> {
+        let pty_id = self
+            .project_states
+            .get(project_id)
+            .and_then(|s| s.pane(pane_id))
+            .and_then(|p| p.pty_id)?;
+        self.sessions.get(&pty_id).cloned()
     }
 
     /// 分屏分隔条拖动后的比例回写。

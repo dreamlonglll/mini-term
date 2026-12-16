@@ -8,7 +8,8 @@
 use gpui::Context;
 use mt_config::{CommandLibrary, SavedCommand};
 
-use crate::command_library::{merge_groups_on_rename, normalize_group, run_payload};
+use crate::command_library::{RunPlan, merge_groups_on_rename, normalize_group, run_plan};
+use crate::pane_actions::is_ai_alive;
 
 use super::events::StoreChanged;
 use super::{AppStore, ConfigSection, StoreEvent};
@@ -112,7 +113,8 @@ impl AppStore {
     /// `false` 只把命令敲进去、光标停在行尾等用户改参数(Ctrl+↵)。
     ///
     /// 走 [`write_to_pane`](Self::write_to_pane) 而不是裸 PTY 写 —— 与用户自己
-    /// 敲这条命令同一条链路,AI 输入检测那一路看得见它。返回是否真写进去了
+    /// 敲这条命令同一条链路,AI 输入检测那一路看得见它。终端里正跑着 AI 时运行改走
+    /// [`submit_to_pane`](Self::submit_to_pane),口径见 [`run_plan`]。返回是否真写进去了
     /// (pane 没 pty / 已关时 `false`,调用方据此决定要不要收浮层)。
     pub fn run_saved_command(
         &mut self,
@@ -122,10 +124,14 @@ impl AppStore {
         newline: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let payload = run_payload(command, newline);
-        if payload.is_empty() {
-            return false;
+        let ai_alive = self
+            .project_state(project_id)
+            .and_then(|s| s.pane(pane_id))
+            .is_some_and(|p| is_ai_alive(p.status));
+        match run_plan(command, newline, ai_alive) {
+            None => false,
+            Some(RunPlan::Write(text)) => self.write_to_pane(project_id, pane_id, &text, cx),
+            Some(RunPlan::Prompt(text)) => self.submit_to_pane(project_id, pane_id, &text),
         }
-        self.write_to_pane(project_id, pane_id, &payload, cx)
     }
 }

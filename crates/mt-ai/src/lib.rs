@@ -77,6 +77,7 @@ pub mod scan_scope;
 pub mod sessions;
 pub mod skills;
 pub mod ssh_registry;
+pub mod submit;
 pub mod tracker;
 mod util;
 

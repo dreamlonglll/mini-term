@@ -17,7 +17,8 @@
 //! # 运行语义
 //!
 //! 走 `AppStore::write_to_pane`,与用户自己敲这条命令**同一条链路**:AI 输入检测
-//! 看得见它,pane 因此能正常进入 AI 会话状态(ADR 0002 的纪律)。`Ctrl+↵` /
+//! 看得见它,pane 因此能正常进入 AI 会话状态(ADR 0002 的纪律)。终端里正跑着 AI 时
+//! 改走 `AppStore::submit_to_pane`,当作一条消息提交(见 [`run_plan`])。`Ctrl+↵` /
 //! `Ctrl+点击` 只敲命令不回车 —— 给「先改个参数再跑」留口子。
 
 use std::cell::RefCell;
@@ -211,19 +212,32 @@ pub fn merge_groups_on_rename(groups: &[String], old_name: &str, new_name: &str)
     out
 }
 
-/// 真正写进 PTY 的字节串。命令两头的空白去掉(尾部换行尤其要去:用户从别处
-/// 粘进来的命令常带一个 `\n`,留着就是「回车两次」);`newline` 时补一个 `\r`
-/// —— 终端里的回车是 CR,与 `store::write_launcher_command` 同款。空命令返回空串。
-pub fn run_payload(command: &str, newline: bool) -> String {
+/// 点一条命令之后怎么写进终端。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunPlan {
+    /// 原样一次写入。
+    Write(String),
+    /// 当作一条消息提交给正在跑的 AI(`TerminalSession::submit_prompt`)。
+    Prompt(String),
+}
+
+/// 命令两头的空白去掉(尾部换行尤其要去:用户从别处粘进来的命令常带一个 `\n`,
+/// 留着就是「回车两次」),空命令返回 `None`。`newline = false` 只敲命令;要运行时:
+///
+/// - 普通 shell:补一个 `\r` 一次写入 —— 终端里的回车是 CR,与
+///   `store::write_launcher_command` 同款;
+/// - 终端里正跑着 AI(`ai_alive`):回车不能跟正文一起写,Codex 一律、Claude Code 超过
+///   64 字就把它当成正文里的换行,消息停在输入框里(原因见 [`mt_ai::submit`])。
+pub fn run_plan(command: &str, newline: bool, ai_alive: bool) -> Option<RunPlan> {
     let body = command.trim();
     if body.is_empty() {
-        return String::new();
+        return None;
     }
-    if newline {
-        format!("{body}\r")
-    } else {
-        body.to_string()
-    }
+    Some(match (newline, ai_alive) {
+        (false, _) => RunPlan::Write(body.to_string()),
+        (true, false) => RunPlan::Write(format!("{body}\r")),
+        (true, true) => RunPlan::Prompt(body.to_string()),
+    })
 }
 
 // ─── 图标(viewBox 16 归一化,描边口径与 terminal_area 的控件簇一致)───
@@ -750,10 +764,16 @@ mod tests {
     }
 
     #[test]
-    fn 运行载荷_去两头空白_按需补回车() {
-        assert_eq!(run_payload("  ls -la \n", true), "ls -la\r");
-        assert_eq!(run_payload("ls -la\n", false), "ls -la");
-        assert_eq!(run_payload("   \n", true), "");
+    fn 运行载荷_去两头空白_按需补回车_ai_里按消息提交() {
+        let write = |s: &str| Some(RunPlan::Write(s.into()));
+        assert_eq!(run_plan("  ls -la \n", true, false), write("ls -la\r"));
+        assert_eq!(run_plan("ls -la\n", false, false), write("ls -la"));
+        // AI 正跑着:运行走提交,只敲不回车照旧
+        let prompt = Some(RunPlan::Prompt("总结\n要点".into()));
+        assert_eq!(run_plan(" 总结\n要点\n", true, true), prompt);
+        assert_eq!(run_plan("总结\n", false, true), write("总结"));
+        assert_eq!(run_plan("   \n", true, false), None);
+        assert_eq!(run_plan("   \n", true, true), None);
     }
 
     #[test]

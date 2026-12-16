@@ -1,5 +1,5 @@
-//! bracketed paste 的编码 —— 桌面端粘贴(mt-ui `paste_to_bytes`)与移动端指令
-//! (mt-relay `mobile_command_body`)共用这一份。
+//! bracketed paste 的编码 —— 桌面端粘贴(mt-ui `paste_to_bytes`)、移动端指令
+//! 与命令库提交给 AI 的正文(mt-ai `submit::prompt_body`)共用这一份。
 //!
 //! 程序开了 bracketed paste(`CSI ? 2004 h`)时,粘贴内容要包成
 //! `ESC[200~ … ESC[201~`,shell / TUI 据此把中间整段当文本而不是按键。正文里要是

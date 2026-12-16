@@ -111,7 +111,7 @@ pub enum AnswerStepPause {
     /// 选中 Other 后等待文本输入框挂载
     InputMode,
     /// 自定义文本写入后、单独补写提交回车前的间隔:与移动端指令正文 → 回车同口径,
-    /// 由写入方取它的 `submit_delay`(为什么必须分两次写见 relay.rs 的 `MOBILE_SUBMIT_DELAY`)
+    /// 由写入方取它的 `submit_delay`(为什么必须分两次写见 `mt_ai::submit::SUBMIT_DELAY`)
     Submit,
 }
 
