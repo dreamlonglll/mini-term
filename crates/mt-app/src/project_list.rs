@@ -6344,9 +6344,7 @@ impl ProjectList {
                 .child(VectorIcon::new(ICON_BRANCH, px(12.0)).ink(branch_icon_color))
                 .child(self.child_row_label(editing.as_ref(), display, is_active, query_lower))
                 // 固定（Pin）图标：已固定常驻、未固定悬停浮现，置于右侧状态区之前防抖动
-                .children(
-                    show_pin.then(|| self.project_pin_button(&row.id, row.pinned, 11.0, cx)),
-                )
+                .children(show_pin.then(|| self.project_pin_button(&row.id, row.pinned, 11.0, cx)))
                 // 远程子 worktree 正常态继承父项目连接，仅断链时单独标红提示
                 .children(
                     row.remote
@@ -6961,7 +6959,11 @@ mod tests {
                     "g_root",
                     true,
                     vec![
-                        tree_group("g_nested", true, vec![tree_proj("p_work"), tree_proj("p_idle")]),
+                        tree_group(
+                            "g_nested",
+                            true,
+                            vec![tree_proj("p_work"), tree_proj("p_idle")],
+                        ),
                         tree_proj("p_pin"),
                     ],
                 ),
@@ -6981,13 +6983,8 @@ mod tests {
                 .find(|p| p.id == pid)
                 .is_some_and(|p| project_visible_when_hiding_non_working(pid, p.pinned, &working))
         };
-        let ordered = project_tree::filter_ordered_tree(
-            &config,
-            &status_ok,
-            false,
-            &|_| false,
-            &|_| false,
-        );
+        let ordered =
+            project_tree::filter_ordered_tree(&config, &status_ok, false, &|_| false, &|_| false);
 
         let summary: Vec<(&str, usize, bool)> = ordered
             .iter()
@@ -7632,7 +7629,11 @@ mod tests {
                     "g_root",
                     false,
                     vec![
-                        tree_group("g_nested", false, vec![tree_proj("p_work"), tree_proj("p_idle")]),
+                        tree_group(
+                            "g_nested",
+                            false,
+                            vec![tree_proj("p_work"), tree_proj("p_idle")],
+                        ),
                         tree_proj("p_pin"),
                     ],
                 ),
@@ -7647,7 +7648,11 @@ mod tests {
     fn open_project_list_e2e(
         cx: &mut gpui::TestAppContext,
         config: mt_config::AppConfig,
-    ) -> (Entity<AppStore>, Entity<ProjectList>, &mut gpui::VisualTestContext) {
+    ) -> (
+        Entity<AppStore>,
+        Entity<ProjectList>,
+        &mut gpui::VisualTestContext,
+    ) {
         cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
         cx.update(crate::toast::init);
@@ -7752,9 +7757,7 @@ mod tests {
         assert!(vcx.debug_bounds("pin-project-wt_pin").is_none());
 
         // 1. 悬停常规项目 p_pin -> 显现 Pin -> 点击固定
-        let row_pin = vcx
-            .debug_bounds("project-p_pin")
-            .expect("p_pin 行应已渲染");
+        let row_pin = vcx.debug_bounds("project-p_pin").expect("p_pin 行应已渲染");
         vcx.simulate_mouse_move(row_pin.center(), None, gpui::Modifiers::none());
         draw_project_list_frames(vcx, 2);
         let pin_btn = vcx
@@ -7776,7 +7779,11 @@ mod tests {
         draw_project_list_frames(vcx, 2);
 
         // 3. 移走鼠标到空白区 -> 已固定项目的实心图钉保持常驻，活动项目未被误切
-        vcx.simulate_mouse_move(gpui::point(px(150.0), px(680.0)), None, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(
+            gpui::point(px(150.0), px(680.0)),
+            None,
+            gpui::Modifiers::none(),
+        );
         draw_project_list_frames(vcx, 2);
 
         vcx.read(|cx| {

@@ -1385,15 +1385,19 @@ mod tests {
         cx.update(|cx| {
             store.update(cx, |store, _| {
                 let mut st_working = ProjectState::new();
-                st_working
-                    .panels
-                    .push(panel(vec![ai_pane(PaneStatus::AiWorking, None, Some("claude"))]));
+                st_working.panels.push(panel(vec![ai_pane(
+                    PaneStatus::AiWorking,
+                    None,
+                    Some("claude"),
+                )]));
                 store.project_states.insert("p_working".into(), st_working);
 
                 let mut st_ai_idle = ProjectState::new();
-                st_ai_idle
-                    .panels
-                    .push(panel(vec![ai_pane(PaneStatus::AiIdle, None, Some("codex"))]));
+                st_ai_idle.panels.push(panel(vec![ai_pane(
+                    PaneStatus::AiIdle,
+                    None,
+                    Some("codex"),
+                )]));
                 store.project_states.insert("p_ai_idle".into(), st_ai_idle);
 
                 let mut st_ssh = ProjectState::new();

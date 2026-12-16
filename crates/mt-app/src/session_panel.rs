@@ -3263,7 +3263,9 @@ mod tests {
 
     /// 端到端回归：会话列表超出视口时同样提供常显纵向滚动条并可拖动。
     #[gpui::test]
-    fn 视图e2e_会话列表超出视口时显现滚动条并可拖动(cx: &mut gpui::TestAppContext) {
+    fn 视图e2e_会话列表超出视口时显现滚动条并可拖动(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let (panel, vcx) = open_session_panel_e2e(cx);
         let sessions: Vec<AiSession> = (0..PAGE_SIZE)
             .map(|i| AiSession {
