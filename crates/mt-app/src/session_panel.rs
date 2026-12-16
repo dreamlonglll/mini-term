@@ -87,13 +87,14 @@
 //!   不受影响)。
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::FluentBuilder,
-    px,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{TextView, TextViewStyle};
 use mt_ai::sessions::{AiSession, AiSessionMessage, LineageEdge, SessionDeleteError};
 use mt_app_core::worktree_sessions::{
@@ -129,6 +130,117 @@ const PAGE_SIZE: usize = 20;
 /// 丢后台),且每个 TextView 常驻一前一后两个 task。一个长会话上千条消息全铺
 /// 出去就是开面板即卡窗口 —— 所以按页给,底下留「加载更多」。
 const PREVIEW_PAGE_SIZE: usize = 40;
+
+/// 溢出多少才算「真溢出」(值来自 `ScrollHandle::max_offset`)。
+///
+/// 同 `menu.rs::SCROLLBAR_EPSILON`:内容高与容器高分两路算,小数取整可能差出零点几像素,
+/// 按 0 判会在刚好一屏时误留右侧空槽与轨道。
+const SCROLLBAR_EPSILON: Pixels = px(1.0);
+
+/// 常显纵向滚动条的轨道宽(`gpui_component::scroll::Scrollbar` 整宽为
+/// `THUMB_ACTIVE_INSET * 2 + THUMB_ACTIVE_WIDTH = 16px`,同 `menu.rs::SCROLLBAR_GUTTER`)。
+const SCROLLBAR_GUTTER_PX: f32 = 16.0;
+
+/// 对话明细左右默认内边距,以及滚动条出现时右侧让位边距(16px 轨道 + 4px 呼吸缝隙,
+/// 避免轨道压住消息卡片圆角与右上角「复制」按钮)。
+const PREVIEW_PAD_X: Pixels = px(10.0);
+const PREVIEW_SCROLLBAR_PAD_RIGHT: Pixels = px(SCROLLBAR_GUTTER_PX + 4.0);
+
+/// 会话列表左右默认内边距,以及滚动条出现时右侧让位边距(16px 轨道 + 2px 缝隙)。
+const LIST_PAD_X: Pixels = px(6.0);
+const LIST_SCROLLBAR_PAD_RIGHT: Pixels = px(SCROLLBAR_GUTTER_PX + 2.0);
+
+fn is_overflow_y(max_offset_y: Pixels) -> bool {
+    max_offset_y > SCROLLBAR_EPSILON
+}
+
+fn is_scroll_overflowing(handle: &ScrollHandle) -> bool {
+    is_overflow_y(handle.max_offset().y)
+}
+
+fn preview_body_id(scroll_key: u64) -> SharedString {
+    SharedString::from(format!("session-preview-body-{scroll_key}"))
+}
+
+fn preview_scrollbar_id(scroll_key: u64) -> SharedString {
+    SharedString::from(format!("session-preview-scrollbar-{scroll_key}"))
+}
+
+/// 把可纵向滚动的内容容器包进带常显可拖动滚动条的壳。
+///
+/// - 外层必须 `.flex_1().min_h(px(0.0))`:缺少 `min_h(0)` 时 flex 子项会按内容撑高,
+///   把顶栏挤扁并废掉内部滚动;
+/// - 只有真实溢出(`max_offset().y > SCROLLBAR_EPSILON`)时才叠加 `Scrollbar` 并把右侧
+///   边距让给轨道,不满一屏时不画轨道也不留空槽;
+/// - `max_offset()` 来自上一帧的排版结果:交互层(`interactive = true`)在内容之后挂
+///   一片零开销 `canvas` 探针,本帧 prepaint 后若溢出态相对本帧翻转(加载完成、点「加载
+///   更多」、过滤词变化或窗口缩放),约下一帧补刷一次即同步;退场动画层不挂探针;
+/// - 显式 `.mode(ScrollbarMode::Always)`:长对话打开即可直接看到并按住拖动,不依赖系统
+///   「自动隐藏滚动条」或先滚一下滚轮才现身。
+#[allow(clippy::too_many_arguments)]
+fn scroll_body_with_bar(
+    content: gpui::Stateful<gpui::Div>,
+    handle: &ScrollHandle,
+    scrollbar_id: impl Into<ElementId>,
+    base_pad_left: Pixels,
+    base_pad_right: Pixels,
+    overflow_pad_right: Pixels,
+    interactive: bool,
+    cx: &Context<SessionPanel>,
+) -> gpui::Div {
+    let overflowing = is_scroll_overflowing(handle);
+    let body = content
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(handle)
+        .pl(base_pad_left)
+        .pr(if overflowing {
+            overflow_pad_right
+        } else {
+            base_pad_right
+        });
+    let mut shell = div().relative().flex_1().min_h(px(0.0)).child(body);
+    if interactive {
+        let probe_handle = handle.clone();
+        let panel = cx.entity();
+        shell = shell.child(
+            gpui::canvas(
+                move |_bounds, _window, cx| {
+                    if is_scroll_overflowing(&probe_handle) != overflowing {
+                        let panel = panel.clone();
+                        cx.defer(move |cx| {
+                            panel.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .w_0()
+            .h_0(),
+        );
+    }
+    if overflowing {
+        let scrollbar_id: ElementId = scrollbar_id.into();
+        let debug_tag = scrollbar_id.to_string();
+        shell = shell.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .debug_selector(move || debug_tag.clone())
+                .child(
+                    Scrollbar::vertical(handle)
+                        .id(scrollbar_id)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+        );
+    }
+    shell
+}
 
 /// 该会话对应的 resume 命令;不支持续接的 agent / id 形态异常返回 `None`。
 ///
@@ -416,6 +528,14 @@ struct Preview {
     /// element id —— 光按序号编的话,换一个会话看会命中上一个会话同序号那条
     /// 的缓存状态,首帧显示的是别人的正文。
     session_id: String,
+    /// 单调递增的预览实例序号:给正文滚动容器与滚动条拼跨次打开不撞的 element id,
+    /// 防止复用上一次的 `ScrollbarState`(拖动 / 悬停 / last_scroll_offset)。
+    scroll_key: u64,
+    /// 预览正文的滚动位置句柄。挂在单次 `Preview` 上:
+    /// - 新开会话 / 重开同一会话时新建句柄,天然从顶部起看;
+    /// - 点「加载更多」或切抽屉页签(`会话` ↔ `Git`)后仍归同一份预览,进度不丢失;
+    /// - 返回动画里 `preview_exit` 带着原句柄平滑退场,不会闪回顶部。
+    scroll: ScrollHandle,
     title: String,
     loading: bool,
     error: Option<String>,
@@ -678,6 +798,8 @@ pub struct SessionPanel {
     /// 断链的远程项目:列表恒空,头部给一句断链提示。
     remote_broken: bool,
     preview: Option<Preview>,
+    /// 每次打开预览递增,传给 [`Preview::scroll_key`]。
+    preview_seq: u64,
     /// 正文代码块「复制」按钮刚复制过哪一块(见 `file_viewer::code_copy`)。
     code_copy: Entity<CodeCopyFeedback>,
     /// 「列表 ↔ 详情」下钻的横向 push:进详情内容向左推,返回向右推(`motion_kit`,
@@ -802,6 +924,7 @@ impl SessionPanel {
             remote: false,
             remote_broken: false,
             preview: None,
+            preview_seq: 0,
             code_copy: cx.new(|_| CodeCopyFeedback::default()),
             drill: KeyedSwap::new(mt_ui::motion::PANEL_SWAP),
             preview_exit: None,
@@ -1567,8 +1690,11 @@ impl SessionPanel {
         let Some(project_path) = self.session_path(session) else {
             return;
         };
+        self.preview_seq += 1;
         self.preview = Some(Preview {
             session_id: session.id.clone(),
+            scroll_key: self.preview_seq,
+            scroll: ScrollHandle::new(),
             title: session.title.clone(),
             loading: true,
             error: None,
@@ -1643,7 +1769,12 @@ impl SessionPanel {
     /// 所以每条消息头上留一颗「复制」、顶上留一颗「复制全文」把整条/整份兜住。
     ///
     /// `preview` 通常就是 `self.preview`;返回动画里是刚退出的那一份(`preview_exit`)。
-    fn render_preview(&self, preview: &Preview, cx: &mut Context<Self>) -> AnyElement {
+    fn render_preview(
+        &self,
+        preview: &Preview,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let preview_title = preview.title.clone();
         let loading = preview.loading;
         let error = preview.error.clone();
@@ -1655,10 +1786,7 @@ impl SessionPanel {
         let text_style = preview_text_style(cx);
 
         let mut body = div()
-            .id("session-preview-body")
-            .flex_1()
-            .overflow_y_scroll()
-            .px(px(10.0))
+            .id(preview_body_id(preview.scroll_key))
             .flex()
             .flex_col()
             .gap(px(8.0));
@@ -1724,6 +1852,7 @@ impl SessionPanel {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("session-msg-copy-{ix}")))
+                                    .debug_selector(move || format!("session-msg-copy-{ix}"))
                                     .px(px(4.0))
                                     .rounded(px(3.0))
                                     .cursor_pointer()
@@ -1778,12 +1907,24 @@ impl SessionPanel {
             );
         }
 
+        let body = scroll_body_with_bar(
+            body,
+            &preview.scroll,
+            preview_scrollbar_id(preview.scroll_key),
+            PREVIEW_PAD_X,
+            PREVIEW_PAD_X,
+            PREVIEW_SCROLLBAR_PAD_RIGHT,
+            interactive,
+            cx,
+        );
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -1865,8 +2006,8 @@ impl Render for SessionPanel {
             self.preview_exit = None;
         }
         let current = match self.preview.as_ref() {
-            Some(preview) => self.render_preview(preview, cx),
-            None => self.render_list(window, cx),
+            Some(preview) => self.render_preview(preview, true, cx),
+            None => self.render_list(window, true, cx),
         };
         let Some((was_detail, progress, dir)) = swap else {
             return container.child(current);
@@ -1874,9 +2015,9 @@ impl Render for SessionPanel {
         let leaving = if was_detail {
             self.preview_exit
                 .as_ref()
-                .map(|preview| self.render_preview(preview, cx))
+                .map(|preview| self.render_preview(preview, false, cx))
         } else {
-            Some(self.render_list(window, cx))
+            Some(self.render_list(window, false, cx))
         };
         container.child(push_pair(
             current,
@@ -1891,7 +2032,12 @@ impl Render for SessionPanel {
 impl SessionPanel {
     /// 会话列表(标题行 + 过滤框 + 列表)。下钻动画里它与详情同帧各画一份(一边进场、
     /// 一边出场),列表本身一帧至多一份 —— 过滤框的输入框实体不会被挂两次。
-    fn render_list(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list(
+        &mut self,
+        _window: &mut Window,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let needle = self.filter_needle(cx);
         let filtering = needle.is_some();
         let (rows, total) = self.rows(needle.as_deref());
@@ -1945,14 +2091,7 @@ impl SessionPanel {
                 .unwrap_or_default()
         };
 
-        let mut list = div()
-            .id("session-list")
-            .flex_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
-            .px(px(6.0))
-            .flex()
-            .flex_col();
+        let mut list = div().id("session-list").flex().flex_col();
 
         if remote_broken {
             // 断链:列表恒空 + 一句明确提示(原版是静默空表,见模块注释)
@@ -2238,12 +2377,24 @@ impl SessionPanel {
             );
         }
 
+        let list = scroll_body_with_bar(
+            list,
+            &self.list_scroll,
+            "session-list-scrollbar",
+            LIST_PAD_X,
+            LIST_PAD_X,
+            LIST_SCROLLBAR_PAD_RIGHT,
+            interactive,
+            cx,
+        );
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2348,6 +2499,7 @@ impl SessionPanel {
             .when(has_project && !remote_broken, |el| {
                 el.child(
                     div()
+                        .flex_none()
                         .px(px(10.0))
                         .py(px(6.0))
                         .border_b_1()
@@ -2574,6 +2726,8 @@ mod tests {
         };
         let mut preview = Preview {
             session_id: "s1".into(),
+            scroll_key: 1,
+            scroll: ScrollHandle::new(),
             title: "t".into(),
             loading: true,
             error: Some("旧错误".into()),
@@ -2606,6 +2760,8 @@ mod tests {
         };
         let preview = Preview {
             session_id: "s1".into(),
+            scroll_key: 1,
+            scroll: ScrollHandle::new(),
             title: "t".into(),
             loading: false,
             error: None,
@@ -2638,6 +2794,8 @@ mod tests {
             .collect();
         let preview = Preview {
             session_id: "s1".into(),
+            scroll_key: 1,
+            scroll: ScrollHandle::new(),
             title: "t".into(),
             loading: false,
             error: None,
@@ -2738,5 +2896,359 @@ mod tests {
         ] {
             assert!(!delete_error_message(&err).is_empty(), "{err:?}");
         }
+    }
+
+    #[test]
+    fn 溢出阈值过滤零点几像素误差() {
+        assert!(!is_overflow_y(px(0.0)));
+        assert!(!is_overflow_y(px(0.5)));
+        assert!(!is_overflow_y(SCROLLBAR_EPSILON));
+        assert!(is_overflow_y(px(1.5)));
+        assert!(is_overflow_y(px(500.0)));
+    }
+
+    #[test]
+    fn 预览滚动容器与滚动条_id_跨次打开互不碰撞() {
+        assert_ne!(preview_body_id(1), preview_body_id(2));
+        assert_ne!(preview_scrollbar_id(1), preview_scrollbar_id(2));
+        assert_ne!(preview_body_id(1), preview_scrollbar_id(1));
+    }
+
+    fn open_session_panel_e2e(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<SessionPanel>, &mut gpui::VisualTestContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(crate::toast::init);
+        cx.update(crate::menu::init);
+        cx.update(crate::hotkeys::bind_keys);
+        let store = cx.new(|cx| AppStore::git_test_store(mt_config::AppConfig::default(), cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let store_for_panel = store.clone();
+        let (panel, vcx) =
+            cx.add_window_view(|window, cx| SessionPanel::new(store_for_panel, window, cx));
+        vcx.simulate_resize(gpui::size(px(420.0), px(520.0)));
+        draw_session_panel_frames(vcx, 3);
+        (panel, vcx)
+    }
+
+    fn draw_session_panel_frames(vcx: &mut gpui::VisualTestContext, n: usize) {
+        for _ in 0..n {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+    }
+
+    fn make_long_messages(count: usize) -> (Vec<AiSessionMessage>, Vec<String>) {
+        let mut messages = Vec::with_capacity(count);
+        let mut rendered = Vec::with_capacity(count);
+        for i in 0..count {
+            let text = format!(
+                "第 {i} 条对话内容：\n\n- 关键检查项 A\n- 关键检查项 B\n- 详细说明文字用于撑高消息卡片高度，确保超过一屏视口高度。"
+            );
+            messages.push(AiSessionMessage {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: text.clone(),
+                timestamp: "2026-12-16T09:00:00+08:00".to_string(),
+            });
+            rendered.push(text);
+        }
+        (messages, rendered)
+    }
+
+    /// 端到端回归（issue #118）：长对话明细自动显现常显纵向滚动条，
+    /// 鼠标拖动滑块与点击轨道都能平滑上下滚动，点击「加载更多」保持滚动位置，
+    /// 切到短对话时不显示滚动条且重置回顶部。
+    #[gpui::test]
+    fn 视图e2e_对话明细长内容可拖动滚动条并支持点轨道与加载更多保位(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (panel, vcx) = open_session_panel_e2e(cx);
+        let (messages, rendered) = make_long_messages(PREVIEW_PAGE_SIZE + 10);
+
+        // 1. 先进入加载态（此时仅一行「加载中」，不满一屏，不应渲染滚动条），
+        //    再经 `apply_loaded` 灌入长消息：不依赖任何滚轮/悬停，探针应自动显现常显滚动条
+        panel.update(vcx, |p, cx| {
+            p.preview_seq += 1;
+            p.preview = Some(Preview {
+                session_id: "long-session".into(),
+                scroll_key: p.preview_seq,
+                scroll: ScrollHandle::new(),
+                title: "长对话".into(),
+                loading: true,
+                error: None,
+                messages: Vec::new(),
+                rendered_messages: Vec::new(),
+                shown: PREVIEW_PAGE_SIZE,
+                command: None,
+            });
+            p.drill.jump(&true);
+            cx.notify();
+        });
+        draw_session_panel_frames(vcx, 2);
+        assert!(
+            vcx.debug_bounds("session-preview-scrollbar-1").is_none(),
+            "加载态仅一行提示，不应提前画出滚动条"
+        );
+
+        panel.update(vcx, |p, cx| {
+            p.preview
+                .as_mut()
+                .unwrap()
+                .apply_loaded(Ok((messages, rendered)));
+            cx.notify();
+        });
+        // 首帧排版后探针约下一帧补上滚动条与让位，画 3 帧稳定
+        draw_session_panel_frames(vcx, 3);
+
+        let bar_bounds = vcx
+            .debug_bounds("session-preview-scrollbar-1")
+            .expect("长对话明细应自动渲染常显纵向滚动条");
+        assert!(
+            bar_bounds.right() <= px(420.5) && bar_bounds.size.height > px(300.0),
+            "稳态下滚动条应落在视口内并铺满正文区高度，实际={bar_bounds:?}"
+        );
+        let copy_bounds = vcx
+            .debug_bounds("session-msg-copy-0")
+            .expect("首条消息的复制按钮应已渲染");
+        let track_left = bar_bounds.right() - px(SCROLLBAR_GUTTER_PX);
+        assert!(
+            copy_bounds.right() <= track_left,
+            "右侧让位应避免滚动条轨道压住消息复制按钮：copy_right={:?}, track_left={:?}",
+            copy_bounds.right(),
+            track_left
+        );
+
+        let max_y_initial = panel.read_with(&*vcx, |p, _| {
+            f32::from(p.preview.as_ref().unwrap().scroll.max_offset().y)
+        });
+        assert!(
+            max_y_initial > 200.0,
+            "长对话应明显超出视口，实际 max_offset.y = {max_y_initial}"
+        );
+
+        // 2. 鼠标按住顶部滑块向下拖动：滚动偏移应明显下移
+        let thumb_x = bar_bounds.right() - px(6.0);
+        let thumb_start_y = bar_bounds.top() + px(16.0);
+        let drag_mid_y = bar_bounds.top() + bar_bounds.size.height * 0.45;
+        let drag_bottom_y = bar_bounds.bottom() - px(8.0);
+
+        vcx.simulate_mouse_move(
+            gpui::point(thumb_x, thumb_start_y),
+            None,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_down(
+            gpui::point(thumb_x, thumb_start_y),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        draw_session_panel_frames(vcx, 2);
+        vcx.simulate_mouse_move(
+            gpui::point(thumb_x, drag_mid_y),
+            Some(MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        draw_session_panel_frames(vcx, 2);
+
+        let mid_scroll_y = panel.read_with(&*vcx, |p, _| {
+            -f32::from(p.preview.as_ref().unwrap().scroll.offset().y)
+        });
+        assert!(
+            mid_scroll_y > 100.0,
+            "向下拖动滚动条滑块后应向下滚动，实际 scroll_y = {mid_scroll_y}"
+        );
+
+        // 继续拖到接近底部再松开
+        vcx.simulate_mouse_move(
+            gpui::point(thumb_x, drag_bottom_y),
+            Some(MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            gpui::point(thumb_x, drag_bottom_y),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        draw_session_panel_frames(vcx, 2);
+
+        let bottom_scroll_y = panel.read_with(&*vcx, |p, _| {
+            -f32::from(p.preview.as_ref().unwrap().scroll.offset().y)
+        });
+        assert!(
+            bottom_scroll_y > mid_scroll_y,
+            "拖至底部时滚动位置应进一步增大：mid={mid_scroll_y}, bottom={bottom_scroll_y}"
+        );
+
+        // 3. 点击轨道上部空白处：应向上跳转
+        let track_upper_y = bar_bounds.top() + px(24.0);
+        vcx.simulate_mouse_move(
+            gpui::point(thumb_x, track_upper_y),
+            None,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_down(
+            gpui::point(thumb_x, track_upper_y),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            gpui::point(thumb_x, track_upper_y),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        draw_session_panel_frames(vcx, 2);
+
+        let jumped_scroll_y = panel.read_with(&*vcx, |p, _| {
+            -f32::from(p.preview.as_ref().unwrap().scroll.offset().y)
+        });
+        assert!(
+            jumped_scroll_y < bottom_scroll_y - 100.0,
+            "点击滚动条轨道上部应跳回较靠前位置：before={bottom_scroll_y}, after={jumped_scroll_y}"
+        );
+
+        // 4. 扩页（等价于点击「加载更多」）：max_offset 增长，当前滚动位置不跳回顶部
+        let before_more_y = panel.read_with(&*vcx, |p, _| {
+            let s = &p.preview.as_ref().unwrap().scroll;
+            s.set_offset(gpui::point(px(0.0), px(-300.0)));
+            -f32::from(s.offset().y)
+        });
+        draw_session_panel_frames(vcx, 2);
+        panel.update(vcx, |p, cx| {
+            p.preview.as_mut().unwrap().shown += PREVIEW_PAGE_SIZE;
+            cx.notify();
+        });
+        draw_session_panel_frames(vcx, 3);
+
+        let (after_more_y, max_y_after_more) = panel.read_with(&*vcx, |p, _| {
+            let s = &p.preview.as_ref().unwrap().scroll;
+            (-f32::from(s.offset().y), f32::from(s.max_offset().y))
+        });
+        assert!(
+            max_y_after_more > max_y_initial + 50.0,
+            "加载更多后内容总滚动范围应变大：before={max_y_initial}, after={max_y_after_more}"
+        );
+        assert!(
+            (after_more_y - before_more_y).abs() < 1.0,
+            "加载更多不应丢失当前滚动位置：before={before_more_y}, after={after_more_y}"
+        );
+
+        // 5. 切到一条不满一屏的短对话（约 140px 高，520px 视口远不满一屏）：
+        //    滚动回顶部且不显示滚动条
+        let short_text = "简短提问第一行\n\n简短提问第二行\n\n简短提问第三行\n\n简短提问第四行";
+        let short_msg = AiSessionMessage {
+            role: "user".into(),
+            content: short_text.into(),
+            timestamp: String::new(),
+        };
+        panel.update(vcx, |p, cx| {
+            p.preview_seq += 1;
+            p.preview = Some(Preview {
+                session_id: "short-session".into(),
+                scroll_key: p.preview_seq,
+                scroll: ScrollHandle::new(),
+                title: "短对话".into(),
+                loading: false,
+                error: None,
+                messages: vec![short_msg],
+                rendered_messages: vec![short_text.into()],
+                shown: PREVIEW_PAGE_SIZE,
+                command: None,
+            });
+            cx.notify();
+        });
+        draw_session_panel_frames(vcx, 3);
+
+        assert!(
+            vcx.debug_bounds("session-preview-scrollbar-2").is_none(),
+            "不满一屏的短对话不应画滚动条"
+        );
+        let short_offset_y = panel.read_with(&*vcx, |p, _| {
+            f32::from(p.preview.as_ref().unwrap().scroll.offset().y)
+        });
+        assert!(
+            short_offset_y.abs() < 0.5,
+            "切换新会话后滚动位置应归零，实际={short_offset_y}"
+        );
+
+        // 6. 窗口缩放翻转溢出态：短会话压矮到溢出 -> 自动显出滚动条；再拉高回不满一屏 -> 自动收起
+        vcx.simulate_resize(gpui::size(px(420.0), px(120.0)));
+        draw_session_panel_frames(vcx, 3);
+        let resized_max_y = panel.read_with(&*vcx, |p, _| {
+            f32::from(p.preview.as_ref().unwrap().scroll.max_offset().y)
+        });
+        assert!(
+            vcx.debug_bounds("session-preview-scrollbar-2").is_some(),
+            "视口压矮导致溢出后应自动显现滚动条，实际 max_offset.y={resized_max_y}"
+        );
+        vcx.simulate_resize(gpui::size(px(420.0), px(520.0)));
+        draw_session_panel_frames(vcx, 3);
+        assert!(
+            vcx.debug_bounds("session-preview-scrollbar-2").is_none(),
+            "视口拉高恢复不满一屏后应自动收起滚动条"
+        );
+    }
+
+    /// 端到端回归：会话列表超出视口时同样提供常显纵向滚动条并可拖动。
+    #[gpui::test]
+    fn 视图e2e_会话列表超出视口时显现滚动条并可拖动(cx: &mut gpui::TestAppContext) {
+        let (panel, vcx) = open_session_panel_e2e(cx);
+        let sessions: Vec<AiSession> = (0..PAGE_SIZE)
+            .map(|i| AiSession {
+                id: format!("s-{i}"),
+                session_type: "claude".into(),
+                title: format!("第 {i} 条历史会话标题"),
+                timestamp: "2026-12-16T09:00:00+08:00".into(),
+                model: None,
+                wsl_distro: None,
+                ssh_connection_id: None,
+                project_path: None,
+            })
+            .collect();
+
+        panel.update(vcx, |p, cx| {
+            p.project_path = Some("D:/test".into());
+            p.host = sessions;
+            cx.notify();
+        });
+        draw_session_panel_frames(vcx, 3);
+
+        let bar_bounds = vcx
+            .debug_bounds("session-list-scrollbar")
+            .expect("会话列表超出视口时应渲染纵向滚动条");
+        let thumb_x = bar_bounds.right() - px(6.0);
+        let thumb_start_y = bar_bounds.top() + px(16.0);
+        let drag_to_y = bar_bounds.bottom() - px(16.0);
+
+        vcx.simulate_mouse_move(
+            gpui::point(thumb_x, thumb_start_y),
+            None,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_down(
+            gpui::point(thumb_x, thumb_start_y),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        draw_session_panel_frames(vcx, 2);
+        vcx.simulate_mouse_move(
+            gpui::point(thumb_x, drag_to_y),
+            Some(MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            gpui::point(thumb_x, drag_to_y),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        draw_session_panel_frames(vcx, 2);
+
+        let scrolled_y = panel.read_with(&*vcx, |p, _| -f32::from(p.list_scroll.offset().y));
+        assert!(
+            scrolled_y > 50.0,
+            "拖动会话列表滚动条应向下滚动，实际 scroll_y = {scrolled_y}"
+        );
     }
 }
