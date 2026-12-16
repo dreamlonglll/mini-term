@@ -20,10 +20,21 @@ export const projectList = {
     worktreeToggleExpand: "展开 {count} 个 worktree",
     remoteBrokenBadge: "断链",
     header: {
+      hideNonWorkingTip: "隐藏非工作的项目（仅展示工作中与已固定项目）",
+      showAllProjectsTip: "显示全部项目（当前已隐藏非工作项目）",
       filterTip: "按名称、分支或状态筛选项目（列表聚焦时按 /）",
       collapseAll: "全部折叠",
       expandAll: "全部展开",
       addTip: "添加项目或新建分组",
+    },
+    pin: {
+      pinTip: "固定项目（隐藏非工作项目时仍显示）",
+      unpinTip: "取消固定",
+    },
+    workingEmpty: {
+      title: "暂无工作中的项目",
+      hint: "开启 AI 会话、连接 SSH，或固定常用项目",
+      showAll: "显示全部项目",
     },
     filter: {
       placeholder: "过滤项目、分支或分组…",
@@ -124,10 +135,21 @@ export const projectList = {
     worktreeToggleExpand: "Expand {count} worktree(s)",
     remoteBrokenBadge: "broken",
     header: {
+      hideNonWorkingTip: "Hide non-working projects (show working & pinned only)",
+      showAllProjectsTip: "Show all projects (non-working hidden)",
       filterTip: "Filter by name, branch, or status (press / when focused)",
       collapseAll: "Collapse all",
       expandAll: "Expand all",
       addTip: "Add project or new group",
+    },
+    pin: {
+      pinTip: "Pin project (always visible when hiding non-working)",
+      unpinTip: "Unpin project",
+    },
+    workingEmpty: {
+      title: "No working projects",
+      hint: "Start an AI session, connect SSH, or pin projects",
+      showAll: "Show all projects",
     },
     filter: {
       placeholder: "Filter projects, branches, or groups…",

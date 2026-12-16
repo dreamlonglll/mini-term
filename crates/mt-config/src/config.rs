@@ -405,6 +405,9 @@ pub struct AppConfig {
     /// `nativeChatPromptSuggestions`，Tab 接受）：`None` / `Some(true)` = 开。每条建议是一次模型请求。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_prompt_suggestions: Option<bool>,
+    /// 项目列表是否隐藏非工作项目（仅展示与顶部下拉列表同口径的工作中项目及已固定项目）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_non_working_projects: bool,
 }
 
 /// 远程通知配置(`remoteNotify`)。
@@ -775,6 +778,9 @@ pub struct ProjectConfig {
     /// 项目类型徽标覆盖:`None` = 自动探测,"none" = 不显示,其余为技术栈 key。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind_override: Option<String>,
+    /// 是否在项目列表中固定（开启「隐藏非工作的项目」时仍始终展示）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// 本版本不认识的字段(多半是更新的版本写的),原样带着往返 —— 旧版本存一次
     /// 配置不该把新版本的项目字段抹掉(口径见 [`crate::db`] 的「前向兼容」段)。
     ///
@@ -1188,6 +1194,7 @@ impl Default for AppConfig {
             chat_mark_new_messages: None,
             chat_show_turn_diffs: None,
             chat_prompt_suggestions: None,
+            hide_non_working_projects: false,
         }
     }
 }
@@ -3997,7 +4004,7 @@ mod tests {
                 })
                 .unwrap();
             let mut project: serde_json::Value = serde_json::from_str(&raw).unwrap();
-            project["pinned"] = serde_json::Value::Bool(true);
+            project["futureBadge"] = serde_json::Value::Bool(true);
             db.execute(
                 "UPDATE projects SET data = ?1 WHERE id = 'p1'",
                 [project.to_string()],
@@ -4008,7 +4015,7 @@ mod tests {
         let loaded = store.load().expect("坏值不许让整库加载失败");
         assert_eq!(loaded.config.ui_font_size, default_ui_font_size());
         assert_eq!(
-            loaded.config.projects[0].extra.get("pinned"),
+            loaded.config.projects[0].extra.get("futureBadge"),
             Some(&serde_json::Value::Bool(true))
         );
         let mut next = loaded.config;
@@ -4034,7 +4041,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert!(raw.contains(r#""pinned":true"#), "{raw}");
+        assert!(raw.contains(r#""futureBadge":true"#), "{raw}");
         let conn_raw: String = db
             .query_row(
                 "SELECT data FROM ssh_connections WHERE id = 'c1'",
@@ -4488,5 +4495,42 @@ mod tests {
         );
         let back: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(back.chat_prompt_suggestions, Some(false));
+    }
+
+    #[test]
+    fn 隐藏非工作项目与项目固定开关_缺省省略且驼峰往返() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.hide_non_working_projects);
+        let default_json = serde_json::to_value(&cfg).unwrap();
+        assert!(default_json.get("hideNonWorkingProjects").is_none());
+
+        let proj_default = ProjectConfig::new("p1", "Demo", "/tmp/demo");
+        assert!(!proj_default.pinned);
+        assert!(
+            serde_json::to_value(&proj_default)
+                .unwrap()
+                .get("pinned")
+                .is_none()
+        );
+
+        let mut pinned = ProjectConfig::new("p1", "Demo", "/tmp/demo");
+        pinned.pinned = true;
+        let active = AppConfig {
+            hide_non_working_projects: true,
+            projects: vec![pinned],
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_value(&active).unwrap();
+        assert_eq!(
+            json.get("hideNonWorkingProjects"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            json["projects"][0].get("pinned"),
+            Some(&serde_json::json!(true))
+        );
+        let back: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(back.hide_non_working_projects);
+        assert!(back.projects[0].pinned);
     }
 }

@@ -1114,19 +1114,7 @@ impl Render for TitleBar {
             // `title_bar_snapshot` 的签名与它那几条单测。
             let (_light, projects) = store.title_bar_snapshot();
             // 按配置里的项目序收集右键 SSH 已连接的项目,与 AI 列表合并(AI 优先)
-            let ssh_projects: Vec<(String, String, String, String)> = store
-                .projects()
-                .iter()
-                .filter_map(|p| {
-                    let (pane_id, conn_name) = store.project_state(&p.id)?.ssh_connected_pane()?;
-                    Some((
-                        p.id.clone(),
-                        p.name.clone(),
-                        pane_id.to_string(),
-                        conn_name.to_string(),
-                    ))
-                })
-                .collect();
+            let ssh_projects = store.ssh_connected_projects();
             (
                 merge_switcher_entries(projects.entries, ssh_projects),
                 store.active_project().map(|p| p.name.clone()),

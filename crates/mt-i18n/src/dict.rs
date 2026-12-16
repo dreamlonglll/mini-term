@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2738;
+pub const ZH_ENTRY_COUNT: usize = 2745;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2738;
+pub const EN_ENTRY_COUNT: usize = 2745;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -3800,6 +3800,8 @@ static PROJECT_LIST_ZH: &[(&str, &str)] = &[
     ("header.collapseAll", "全部折叠"),
     ("header.expandAll", "全部展开"),
     ("header.filterTip", "按名称、分支或状态筛选项目（列表聚焦时按 /）"),
+    ("header.hideNonWorkingTip", "隐藏非工作的项目（仅展示工作中与已固定项目）"),
+    ("header.showAllProjectsTip", "显示全部项目（当前已隐藏非工作项目）"),
     ("menu.addProject", "添加项目"),
     ("menu.addRemoteProject", "添加远程项目"),
     ("menu.associateSsh", "关联 SSH"),
@@ -3839,6 +3841,8 @@ static PROJECT_LIST_ZH: &[(&str, &str)] = &[
     ("pathNotDirectory", "目录不存在或不是文件夹。"),
     ("pathPlaceholder", "项目目录，如 D:\\Git\\mini-term"),
     ("pathRequired", "请输入项目目录的路径。"),
+    ("pin.pinTip", "固定项目（隐藏非工作项目时仍显示）"),
+    ("pin.unpinTip", "取消固定"),
     ("preview.disconnected", "已断开"),
     ("preview.neverOpened", "尚未打开过终端"),
     ("preview.notStarted", "未启动"),
@@ -3852,6 +3856,9 @@ static PROJECT_LIST_ZH: &[(&str, &str)] = &[
     ("removeConfirm.messagePrefix", "确定要移除项目「"),
     ("removeConfirm.messageSuffix", "」吗？此操作仅从列表中移除，不会删除文件。"),
     ("removeConfirm.title", "移除项目"),
+    ("workingEmpty.hint", "开启 AI 会话、连接 SSH，或固定常用项目"),
+    ("workingEmpty.showAll", "显示全部项目"),
+    ("workingEmpty.title", "暂无工作中的项目"),
     ("worktreeBadgeTitle", "Git worktree · 分支 {branch}"),
     ("worktreeToggleCollapse", "折叠 {count} 个 worktree"),
     ("worktreeToggleExpand", "展开 {count} 个 worktree"),
@@ -3885,6 +3892,8 @@ static PROJECT_LIST_EN: &[(&str, &str)] = &[
     ("header.collapseAll", "Collapse all"),
     ("header.expandAll", "Expand all"),
     ("header.filterTip", "Filter by name, branch, or status (press / when focused)"),
+    ("header.hideNonWorkingTip", "Hide non-working projects (show working & pinned only)"),
+    ("header.showAllProjectsTip", "Show all projects (non-working hidden)"),
     ("menu.addProject", "Add Project"),
     ("menu.addRemoteProject", "Add Remote Project"),
     ("menu.associateSsh", "Associate SSH"),
@@ -3924,6 +3933,8 @@ static PROJECT_LIST_EN: &[(&str, &str)] = &[
     ("pathNotDirectory", "The directory does not exist or is not a folder."),
     ("pathPlaceholder", "Project directory, e.g. D:\\Git\\mini-term"),
     ("pathRequired", "Enter the path of the project directory."),
+    ("pin.pinTip", "Pin project (always visible when hiding non-working)"),
+    ("pin.unpinTip", "Unpin project"),
     ("preview.disconnected", "Disconnected"),
     ("preview.neverOpened", "No terminal opened yet"),
     ("preview.notStarted", "Not started"),
@@ -3937,6 +3948,9 @@ static PROJECT_LIST_EN: &[(&str, &str)] = &[
     ("removeConfirm.messagePrefix", "Remove project “"),
     ("removeConfirm.messageSuffix", "”? This only removes it from the list and won't delete any files."),
     ("removeConfirm.title", "Remove Project"),
+    ("workingEmpty.hint", "Start an AI session, connect SSH, or pin projects"),
+    ("workingEmpty.showAll", "Show all projects"),
+    ("workingEmpty.title", "No working projects"),
     ("worktreeBadgeTitle", "Git worktree · branch {branch}"),
     ("worktreeToggleCollapse", "Collapse {count} worktree(s)"),
     ("worktreeToggleExpand", "Expand {count} worktree(s)"),

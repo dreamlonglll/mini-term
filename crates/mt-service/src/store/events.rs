@@ -260,6 +260,7 @@ impl StoreEvent {
                 | Self::PaneSshStatusChanged
                 | Self::PaneSessionChanged
                 | Self::PaneRenamed
+                | Self::DoneChanged
                 | Self::DirKindsChanged
                 | Self::Config(
                     ConfigSection::Appearance
@@ -664,6 +665,7 @@ mod tests {
         assert!(!StoreEvent::AgentSessionsChanged.touches_file_tree());
         assert!(!StoreEvent::AgentSessionsChanged.touches_git_panel());
         assert!(StoreEvent::DoneChanged.touches_title_bar());
+        assert!(StoreEvent::DoneChanged.touches_project_list());
         assert!(StoreEvent::DoneChanged.touches_workspace());
     }
 

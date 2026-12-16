@@ -6,6 +6,8 @@
 //! 逻辑一行未改。终端回收(`dispose_terminal` 一族)跟着标记段一起来 ——
 //! 它做的正是「清 AI 感知痕迹」,原文件里也紧挨着标记段。
 
+use std::collections::HashSet;
+
 use gpui::Context;
 use mt_ai::AgentKind;
 use mt_config::{SavedProjectLayout, SavedSplitNode};
@@ -677,6 +679,40 @@ impl AppStore {
         (light, self.ai_projects_of(&panes, DoneScope::All))
     }
 
+    /// 存在右键「SSH 连接」已连接终端的项目列表 `(project_id, project_name, pane_id, conn_name)`，
+    /// 按配置里的项目顺序排列。供顶部标题栏项目切换胶囊与项目列表「隐藏非工作的项目」共用。
+    pub fn ssh_connected_projects(&self) -> Vec<(String, String, String, String)> {
+        self.config
+            .projects
+            .iter()
+            .filter_map(|p| {
+                let (pane_id, conn_name) = self.project_state(&p.id)?.ssh_connected_pane()?;
+                Some((
+                    p.id.clone(),
+                    p.name.clone(),
+                    pane_id.to_string(),
+                    conn_name.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    /// 与页面顶部标题栏项目切换胶囊完全同源的「工作中项目」ID 集合：
+    /// 进入 AI 会话（待确认/异常/处理中/已完成/AI 空闲，done 判据同 [`DoneScope::All`]）
+    /// 或存在右键「SSH 连接」已连接终端的项目。
+    pub fn working_project_ids(&self) -> HashSet<String> {
+        let mut ids: HashSet<String> = self
+            .ai_projects(DoneScope::All)
+            .entries
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        for (id, _, _, _) in self.ssh_connected_projects() {
+            ids.insert(id);
+        }
+        ids
+    }
+
     /// 页签上那颗「做完了还没看」的绿点(见 [`crate::notify::DoneTracker`] 的
     /// `unseen`:按 pane 逐个看过才消,窗口聚焦不清)。
     pub fn is_pane_unseen_done(&self, pane_id: &str) -> bool {
@@ -1327,5 +1363,87 @@ mod tests {
             assert_eq!(pane.status, PaneStatus::AiWorking);
         });
         crate::git::watch::forget_pane(PTY);
+    }
+
+    /// 项目列表「隐藏非工作的项目」所用的 `working_project_ids()` 必须与页面顶部
+    /// 标题栏项目切换胶囊的条目 ID 集合完全一致（AI 四档 + 错误/待确认 + 右键 SSH 已连接）。
+    #[gpui::test]
+    fn 工作中项目集合与顶部下拉选项目完全一致(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use std::collections::HashSet;
+
+        let config = mt_config::AppConfig {
+            projects: vec![
+                mt_config::ProjectConfig::new("p_working", "Working", "/w"),
+                mt_config::ProjectConfig::new("p_ai_idle", "AiIdle", "/i"),
+                mt_config::ProjectConfig::new("p_ssh", "Ssh", "/s"),
+                mt_config::ProjectConfig::new("p_plain", "Plain", "/p"),
+            ],
+            ..mt_config::AppConfig::default()
+        };
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| {
+            store.update(cx, |store, _| {
+                let mut st_working = ProjectState::new();
+                st_working
+                    .panels
+                    .push(panel(vec![ai_pane(PaneStatus::AiWorking, None, Some("claude"))]));
+                store.project_states.insert("p_working".into(), st_working);
+
+                let mut st_ai_idle = ProjectState::new();
+                st_ai_idle
+                    .panels
+                    .push(panel(vec![ai_pane(PaneStatus::AiIdle, None, Some("codex"))]));
+                store.project_states.insert("p_ai_idle".into(), st_ai_idle);
+
+                let mut st_ssh = ProjectState::new();
+                let mut ssh_pane = ai_pane(PaneStatus::Idle, None, None);
+                ssh_pane.ssh_connected = Some("prod-vps".into());
+                st_ssh.panels.push(panel(vec![ssh_pane]));
+                store.project_states.insert("p_ssh".into(), st_ssh);
+
+                let mut st_plain = ProjectState::new();
+                st_plain
+                    .panels
+                    .push(panel(vec![ai_pane(PaneStatus::Idle, None, None)]));
+                store.project_states.insert("p_plain".into(), st_plain);
+            });
+
+            let store_ref = store.read(cx);
+            let (_light, ai_projects) = store_ref.title_bar_snapshot();
+            let top_entries = crate::title_bar::merge_switcher_entries(
+                ai_projects.entries,
+                store_ref.ssh_connected_projects(),
+            );
+            let top_ids: HashSet<String> = top_entries.into_iter().map(|e| e.id).collect();
+            let working_ids = store_ref.working_project_ids();
+
+            assert_eq!(working_ids, top_ids);
+            assert!(working_ids.contains("p_working"));
+            assert!(working_ids.contains("p_ai_idle"));
+            assert!(working_ids.contains("p_ssh"));
+            assert!(!working_ids.contains("p_plain"));
+        });
+
+        // 顺带验证固定（Pin）与「隐藏非工作的项目」开关的状态读写与事件派发
+        cx.update(|cx| {
+            assert!(!store.read(cx).hide_non_working_projects());
+            assert!(!store.read(cx).project("p_plain").unwrap().pinned);
+
+            store.update(cx, |store, cx| {
+                store.toggle_project_pinned("p_plain", cx);
+                store.set_hide_non_working_projects(true, cx);
+            });
+
+            assert!(store.read(cx).hide_non_working_projects());
+            assert!(store.read(cx).project("p_plain").unwrap().pinned);
+
+            store.update(cx, |store, cx| {
+                store.toggle_project_pinned("p_plain", cx);
+                store.set_hide_non_working_projects(false, cx);
+            });
+            assert!(!store.read(cx).hide_non_working_projects());
+            assert!(!store.read(cx).project("p_plain").unwrap().pinned);
+        });
     }
 }

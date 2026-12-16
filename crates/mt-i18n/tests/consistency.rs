@@ -463,7 +463,10 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 关联页签并进 worktree 自己的第一个分组、「关联」改成页签内徽标：回收组标签的提示
 /// `terminalArea.linkedGroupTip`（−1，说明并进 `linkedTabTip`，改文案不改键）→ 2739。
 /// 移除 GUI 会话右上角的「在终端打开」图标钮：回收 `agentSession.openInTerminal`（−1）→ 2738。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2738;
+/// 项目块新增「隐藏非工作的项目」开关、项目固定（Pin）图标与无工作项目轻空态：
+/// 新增 `projectList.header.{hideNonWorkingTip,showAllProjectsTip}`、`projectList.pin.{pinTip,unpinTip}`
+/// 与 `projectList.workingEmpty.{title,hint,showAll}`（+7）→ 2745。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2745;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[

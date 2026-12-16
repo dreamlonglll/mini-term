@@ -1291,7 +1291,7 @@ mod tests {
             "INSERT INTO projects(id, ord, data) VALUES(?1, 0, ?2)",
             &[
                 "p1",
-                r#"{"id":"p1","name":"甲","path":"D:/p1","pinned":true,"layoutHints":{"x":1}}"#,
+                r#"{"id":"p1","name":"甲","path":"D:/p1","pinned":true,"futureBadge":true,"layoutHints":{"x":1}}"#,
             ],
         );
         put_raw(
@@ -1304,8 +1304,10 @@ mod tests {
         );
 
         let mut back = db.load().unwrap().unwrap();
+        assert!(back.projects[0].pinned, "pinned 已成为正式字段");
+        assert!(!back.projects[0].extra.contains_key("pinned"));
         assert_eq!(
-            back.projects[0].extra.get("pinned"),
+            back.projects[0].extra.get("futureBadge"),
             Some(&Value::Bool(true))
         );
         assert_eq!(
@@ -1324,6 +1326,7 @@ mod tests {
             serde_json::from_str(&row_raw(&db, "projects", "p1").unwrap()).unwrap();
         assert_eq!(project["name"], "甲改");
         assert_eq!(project["pinned"], true);
+        assert_eq!(project["futureBadge"], true);
         assert_eq!(project["layoutHints"]["x"], 1);
 
         let raw_conn = row_raw(&db, "ssh_connections", "c1").unwrap();

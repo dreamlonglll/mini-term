@@ -273,6 +273,134 @@ const ICON_CLOSE_SM: &[mt_ui::icons::vector::Shape] = &[
     ),
 ];
 
+/// 睁眼图标（栏头「隐藏非工作的项目」未开启态，Lucide `Eye`，viewBox 24×24）。
+const ICON_EYE: &[mt_ui::icons::vector::Shape] = &[
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Path {
+            d: "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0",
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    ),
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Circle {
+            c: (12.0 / 24.0, 12.0 / 24.0),
+            r: 3.0 / 24.0,
+        },
+    ),
+];
+
+/// 斜杠眼图标（栏头「隐藏非工作的项目」已开启态，Lucide `EyeOff`，viewBox 24×24）。
+const ICON_EYE_OFF: &[mt_ui::icons::vector::Shape] = &[
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Path {
+            d: "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49",
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    ),
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Path {
+            d: "M14.084 14.158a3 3 0 0 1-4.242-4.242",
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    ),
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Path {
+            d: "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143",
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    ),
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Path {
+            d: "m2 2 20 20",
+            view: (0.0, 0.0, 24.0),
+            even_odd: false,
+        },
+    ),
+];
+
+/// 未固定态线框图钉（16×16 轴对称 45° 斜置，小尺寸下轮廓锐利）。
+const ICON_PIN: &[mt_ui::icons::vector::Shape] = &[
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Polyline(&[
+            (u16_norm(9.9), u16_norm(2.3)),
+            (u16_norm(13.7), u16_norm(6.1)),
+        ]),
+    ),
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Polygon(&[
+            (u16_norm(10.4), u16_norm(2.8)),
+            (u16_norm(7.5), u16_norm(6.3)),
+            (u16_norm(5.2), u16_norm(6.2)),
+            (u16_norm(4.6), u16_norm(6.8)),
+            (u16_norm(9.2), u16_norm(11.4)),
+            (u16_norm(9.8), u16_norm(10.8)),
+            (u16_norm(9.7), u16_norm(8.5)),
+            (u16_norm(13.2), u16_norm(5.6)),
+        ]),
+    ),
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        ICON_STROKE_16,
+        mt_ui::icons::vector::Geom::Polyline(&[
+            (u16_norm(6.9), u16_norm(9.1)),
+            (u16_norm(2.8), u16_norm(13.2)),
+        ]),
+    ),
+];
+
+/// 已固定态实心图钉（与 [`ICON_PIN`] 同构，实心钉身提供清晰状态反差）。
+const ICON_PIN_FILLED: &[mt_ui::icons::vector::Shape] = &[
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        1.8 / 16.0,
+        mt_ui::icons::vector::Geom::Polyline(&[
+            (u16_norm(9.7), u16_norm(2.1)),
+            (u16_norm(13.9), u16_norm(6.3)),
+        ]),
+    ),
+    mt_ui::icons::vector::Shape::fill(
+        mt_ui::icons::vector::Ink::Current,
+        mt_ui::icons::vector::Geom::Polygon(&[
+            (u16_norm(10.3), u16_norm(2.7)),
+            (u16_norm(7.5), u16_norm(6.3)),
+            (u16_norm(5.1), u16_norm(6.1)),
+            (u16_norm(4.4), u16_norm(6.8)),
+            (u16_norm(9.2), u16_norm(11.6)),
+            (u16_norm(9.9), u16_norm(10.9)),
+            (u16_norm(9.7), u16_norm(8.5)),
+            (u16_norm(13.3), u16_norm(5.7)),
+        ]),
+    ),
+    mt_ui::icons::vector::Shape::line(
+        mt_ui::icons::vector::Ink::Current,
+        1.5 / 16.0,
+        mt_ui::icons::vector::Geom::Polyline(&[
+            (u16_norm(6.9), u16_norm(9.1)),
+            (u16_norm(2.6), u16_norm(13.4)),
+        ]),
+    ),
+];
+
 /// SSH 远程项目的领位图标 —— lucide 的 `Server`(原版 `<Server size={14}/>`)。
 ///
 /// mt-ui 的图标表里没有对应项,用同一套形状 DSL 在宿主侧拼一份(与
@@ -598,6 +726,16 @@ fn is_ai_active_project(light: StatusLight, needs_attention: bool, is_active: bo
             light,
             StatusLight::AiWorking | StatusLight::Attention | StatusLight::Error
         )
+}
+
+/// 开启「隐藏非工作的项目」时，某个项目本身是否命中展示条件：
+/// 要么被用户固定（`pinned`），要么处于与顶部下拉选项目同源的「工作中项目」集合。
+fn project_visible_when_hiding_non_working(
+    id: &str,
+    pinned: bool,
+    working_ids: &HashSet<String>,
+) -> bool {
+    pinned || working_ids.contains(id)
 }
 
 /// 带关键词高亮与省略号截断的单行文本：空查询直接返回纯文本，有查询走 `StyledText`。
@@ -1373,6 +1511,8 @@ struct Row {
     /// SSH 远程项目的领位图标 + 行尾徽章;`None` = 本地项目。
     /// **同时是右键菜单的远程 gate 判据**(见 [`project_menu_actions`])。
     remote: Option<RemoteBadge>,
+    /// 是否已固定（开启「隐藏非工作的项目」时仍始终展示）。
+    pinned: bool,
 }
 
 /// 分组行要画的东西。
@@ -2132,6 +2272,8 @@ pub struct ProjectList {
     hovered: Option<String>,
     /// 鼠标当前是否停在行尾悬浮操作浮层 / 折叠胶囊上：停在按钮上时不弹 520px 大预览卡。
     hover_on_action: bool,
+    /// 鼠标当前悬停在哪个项目行的固定（Pin）图标上，用于未固定图钉同帧提亮。
+    hovered_pin: Option<String>,
     /// 单击切换、双击已激活行重命名的连点守卫（防切过来紧接一下误触重命名）。
     row_click: SwitchClickGuard,
     /// 拖放到列表底部弹性空白区的落点高亮态。
@@ -2291,6 +2433,7 @@ impl ProjectList {
             editing: None,
             hovered: None,
             hover_on_action: false,
+            hovered_pin: None,
             row_click: SwitchClickGuard::default(),
             drop_to_root_end: false,
             spring_open_group: None,
@@ -2393,9 +2536,35 @@ impl ProjectList {
             .unwrap_or_default()
     }
 
-    /// 行内筛选是否正在生效（有状态芯片过滤或非空关键词）。
-    fn is_filtering(&self, cx: &App) -> bool {
+    /// 行内筛选（放大镜搜索框 / 状态芯片）是否正在生效。
+    fn is_inline_filtering(&self, cx: &App) -> bool {
         self.filter_mode != ProjectFilterMode::All || !self.filter_query_lower(cx).is_empty()
+    }
+
+    /// 项目列表是否处于剪枝过滤视图（「隐藏非工作的项目」或行内筛选任一生效）。
+    fn is_filtered_view(&self, cx: &App) -> bool {
+        self.store.read(cx).hide_non_working_projects() || self.is_inline_filtering(cx)
+    }
+
+    /// 切换栏头「隐藏非工作的项目」开关。
+    fn toggle_hide_non_working(&mut self, cx: &mut Context<Self>) {
+        let next = !self.store.read(cx).hide_non_working_projects();
+        self.folds.clear();
+        self.close_preview(cx);
+        self.store.update(cx, |store, cx| {
+            store.set_hide_non_working_projects(next, cx);
+        });
+    }
+
+    /// 切换指定项目的固定（Pin）状态。
+    fn toggle_project_pinned(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.hovered_pin.as_deref() == Some(id) {
+            self.hovered_pin = None;
+        }
+        self.close_preview(cx);
+        self.store.update(cx, |store, cx| {
+            store.toggle_project_pinned(id, cx);
+        });
     }
 
     /// 懒建行内筛选输入框并订阅变更与回车事件。
@@ -2510,13 +2679,15 @@ impl ProjectList {
 
     /// 当前侧栏可见的展平列表：
     /// - 常规态：在 `get_ordered_tree` 基础上裁掉折叠着的 worktree 子项；
-    /// - 筛选态：以临时全展开视角按状态芯片与关键词剪枝，绝不改写原树折叠态。
+    /// - 过滤态（「隐藏非工作的项目」或行内筛选生效）：以临时全展开视角保留树形结构并剪枝，
+    ///   绝不改写原树折叠态。
     ///
     /// 渲染、揭示行号、焦点同步、完成标同步与键盘导航共用同一份结果。
     fn visible_ordered(&self, store: &AppStore, cx: &App) -> Vec<OrderedItem> {
         let query_lower = self.filter_query_lower(cx);
         let text_active = !query_lower.is_empty();
-        if self.filter_mode == ProjectFilterMode::All && !text_active {
+        let hide_non_working = store.hide_non_working_projects();
+        if !hide_non_working && self.filter_mode == ProjectFilterMode::All && !text_active {
             let ordered = project_tree::get_ordered_tree(store.config());
             return project_tree::filter_collapsed_worktrees(
                 ordered,
@@ -2524,12 +2695,18 @@ impl ProjectList {
                 &self.collapsed_worktrees,
             );
         }
+        let working_ids = hide_non_working.then(|| store.working_project_ids());
         let active_id = store.active_project_id.as_deref();
         let mode = self.filter_mode;
         let status_ok = |pid: &str| -> bool {
             let Some(p) = store.project(pid) else {
                 return false;
             };
+            if let Some(working) = working_ids.as_ref()
+                && !project_visible_when_hiding_non_working(pid, p.pinned, working)
+            {
+                return false;
+            }
             match mode {
                 ProjectFilterMode::All => true,
                 ProjectFilterMode::Remote => crate::ssh_conn::is_remote_project(p),
@@ -2698,7 +2875,7 @@ impl ProjectList {
         for ancestor in ancestors {
             self.collapsed_worktrees.remove(&ancestor);
         }
-        if self.is_filtering(cx) {
+        if self.is_inline_filtering(cx) {
             let visible = self.visible_ordered(self.store.read(cx), cx);
             if reveal_row_index(&visible, &project_id).is_none() {
                 self.filter_mode = ProjectFilterMode::All;
@@ -2862,7 +3039,7 @@ impl ProjectList {
                 cx.stop_propagation();
                 self.open_filter(window, cx);
             }
-            "escape" if self.filter_open || self.is_filtering(cx) => {
+            "escape" if self.filter_open || self.is_inline_filtering(cx) => {
                 cx.stop_propagation();
                 self.close_filter(true, window, cx);
             }
@@ -2870,7 +3047,9 @@ impl ProjectList {
                 let has_children =
                     !project_tree::worktree_descendants(self.store.read(cx).projects(), id)
                         .is_empty();
-                if has_children && !self.collapsed_worktrees.contains(id) && !self.is_filtering(cx)
+                if has_children
+                    && !self.collapsed_worktrees.contains(id)
+                    && !self.is_filtered_view(cx)
                 {
                     cx.stop_propagation();
                     self.toggle_worktree_collapse(id, cx);
@@ -2883,7 +3062,10 @@ impl ProjectList {
                 let has_children =
                     !project_tree::worktree_descendants(self.store.read(cx).projects(), id)
                         .is_empty();
-                if has_children && self.collapsed_worktrees.contains(id) && !self.is_filtering(cx) {
+                if has_children
+                    && self.collapsed_worktrees.contains(id)
+                    && !self.is_filtered_view(cx)
+                {
                     cx.stop_propagation();
                     self.toggle_worktree_collapse(id, cx);
                 } else if has_children {
@@ -2914,7 +3096,7 @@ impl ProjectList {
         match event.keystroke.key.as_str() {
             "enter" | "space" => {
                 cx.stop_propagation();
-                if !self.is_filtering(cx) {
+                if !self.is_filtered_view(cx) {
                     self.toggle_group_with_anim(id, collapsed, cx);
                 }
             }
@@ -2922,13 +3104,13 @@ impl ProjectList {
                 cx.stop_propagation();
                 self.open_filter(window, cx);
             }
-            "escape" if self.filter_open || self.is_filtering(cx) => {
+            "escape" if self.filter_open || self.is_inline_filtering(cx) => {
                 cx.stop_propagation();
                 self.close_filter(true, window, cx);
             }
             "left" if plain => {
                 cx.stop_propagation();
-                if !collapsed && !self.is_filtering(cx) {
+                if !collapsed && !self.is_filtered_view(cx) {
                     self.toggle_group_with_anim(id, false, cx);
                 } else {
                     self.move_row_focus(id, RowNav::Parent, window, cx);
@@ -2936,7 +3118,7 @@ impl ProjectList {
             }
             "right" if plain => {
                 cx.stop_propagation();
-                if collapsed && !self.is_filtering(cx) {
+                if collapsed && !self.is_filtered_view(cx) {
                     self.toggle_group_with_anim(id, true, cx);
                 } else {
                     self.move_row_focus(id, RowNav::FirstChild, window, cx);
@@ -3878,7 +4060,9 @@ impl Render for ProjectList {
         }
         let dragging = self.dragging.clone();
         let external = self.external.as_ref().map(|e| e.kind);
-        let filtering = self.is_filtering(cx);
+        let inline_filtering = self.is_inline_filtering(cx);
+        let hide_non_working = self.store.read(cx).hide_non_working_projects();
+        let filtered_view = hide_non_working || inline_filtering;
         let query_lower = self.filter_query_lower(cx);
 
         let (ordered, total_projects, has_any_tree_item) = {
@@ -3939,7 +4123,13 @@ impl Render for ProjectList {
         self.sync_done_tags(&ordered, window, cx);
         self.chevrons.drive(window);
         let preview = self.render_preview(window, cx);
-        let header = self.render_list_header(total_projects, matched_projects, filtering, cx);
+        let header = self.render_list_header(
+            total_projects,
+            matched_projects,
+            hide_non_working,
+            inline_filtering,
+            cx,
+        );
         let filter_bar = self.filter_reveal.is_mounted().then(|| {
             self.filter_reveal
                 .render(self.render_filter_bar(cx), window)
@@ -3947,14 +4137,16 @@ impl Render for ProjectList {
 
         let body: AnyElement = if !has_any_tree_item {
             self.render_empty_state(cx).into_any_element()
-        } else if filtering && ordered.is_empty() {
+        } else if inline_filtering && ordered.is_empty() {
             self.render_filter_empty_state(cx).into_any_element()
+        } else if hide_non_working && ordered.is_empty() {
+            self.render_working_empty_state(cx).into_any_element()
         } else {
             self.render_rows(
                 ordered,
                 dragging.as_deref(),
                 drag_active,
-                filtering,
+                filtered_view,
                 &query_lower,
                 window,
                 cx,
@@ -4224,7 +4416,7 @@ impl ProjectList {
                     return;
                 }
                 // 编辑态与过滤态里点分组不切换真实折叠状态
-                if this.editing.is_some() || this.is_filtering(cx) {
+                if this.editing.is_some() || this.is_filtered_view(cx) {
                     return;
                 }
                 this.toggle_group_with_anim(&id_toggle, collapsed, cx);
@@ -4705,6 +4897,7 @@ impl ProjectList {
                             self.worktree_branches.get(&p.path).cloned()
                         },
                         remote,
+                        pinned: p.pinned,
                     };
                     let is_active = active.as_deref() == Some(row.id.as_str());
                     prepared.push(PreparedRow::Project {
@@ -4953,16 +5146,18 @@ impl ProjectList {
     }
 
     /// 顶部栏头（严格保持 `ui::PANEL_HEADER_H = 30px`，与右侧文档页工具栏底边线齐平）：
-    /// 左侧标题 + 轻量计数胶囊，右侧精炼工具按钮组（筛选 / 全部折叠展开 / `+` 添加菜单）。
+    /// 左侧标题 + 轻量计数胶囊，右侧精炼工具按钮组（隐藏非工作项目 / 筛选 / 全部折叠展开 / `+` 添加菜单）。
     fn render_list_header(
         &self,
         total_projects: usize,
         matched_projects: usize,
-        filtering: bool,
+        hide_non_working: bool,
+        inline_filtering: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let (has_foldable, any_expanded) = self.any_foldable_expanded(self.store.read(cx));
-        let filter_active = self.filter_open || filtering;
+        let filtered_view = hide_non_working || inline_filtering;
+        let filter_active = self.filter_open || inline_filtering;
 
         let header_btn = |id: &'static str, active: bool| {
             div()
@@ -4980,7 +5175,7 @@ impl ProjectList {
                 .wave_rounded(px(4.0))
         };
 
-        let count_text = if filtering {
+        let count_text = if filtered_view {
             format!("{matched_projects}/{total_projects}")
         } else {
             total_projects.to_string()
@@ -5026,14 +5221,14 @@ impl ProjectList {
                                 .px(px(5.0))
                                 .py(px(0.5))
                                 .rounded_full()
-                                .bg(if filtering {
+                                .bg(if filtered_view {
                                     ui::accent_subtle()
                                 } else {
                                     ui::border_subtle()
                                 })
                                 .text_size(ui::font_px(9.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if filtering {
+                                .text_color(if filtered_view {
                                     ui::accent()
                                 } else {
                                     ui::text_muted()
@@ -5048,23 +5243,10 @@ impl ProjectList {
                     .items_center()
                     .flex_none()
                     .gap(px(2.0))
-                    .when(total_projects > 0, |el| {
-                        el.child(
-                            header_btn("project-header-filter", filter_active)
-                                .tip(t("projectList", "header.filterTip"))
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    this.toggle_filter(window, cx);
-                                }))
-                                .child(VectorIcon::new(ICON_SEARCH, px(12.5)).ink(
-                                    if filter_active {
-                                        ui::accent()
-                                    } else {
-                                        ui::text_muted()
-                                    },
-                                )),
-                        )
-                    })
-                    .when(has_foldable && !filtering, |el| {
+                    // 条件显隐的「折叠/展开全部」放在最左侧：右侧工具栏右对齐，
+                    // 这样点击「隐藏非工作」或「搜索」触发 `filtered_view` 时，
+                    // 眼睛 / 放大镜 / + 三颗高频按钮原地不动（零布局位移）。
+                    .when(has_foldable && !filtered_view, |el| {
                         let (icon, tip) = if any_expanded {
                             (ICON_COLLAPSE_ALL, t("projectList", "header.collapseAll"))
                         } else {
@@ -5077,6 +5259,42 @@ impl ProjectList {
                                     this.toggle_all_folds(cx);
                                 }))
                                 .child(VectorIcon::new(icon, px(12.5)).ink(ui::text_muted())),
+                        )
+                    })
+                    .when(total_projects > 0, |el| {
+                        let (hide_icon, hide_tip) = if hide_non_working {
+                            (ICON_EYE_OFF, t("projectList", "header.showAllProjectsTip"))
+                        } else {
+                            (ICON_EYE, t("projectList", "header.hideNonWorkingTip"))
+                        };
+                        el.child(
+                            header_btn("project-header-hide-non-working", hide_non_working)
+                                .debug_selector(|| "project-header-hide-non-working".into())
+                                .tip(hide_tip)
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.toggle_hide_non_working(cx);
+                                }))
+                                .child(VectorIcon::new(hide_icon, px(13.0)).ink(
+                                    if hide_non_working {
+                                        ui::accent()
+                                    } else {
+                                        ui::text_muted()
+                                    },
+                                )),
+                        )
+                        .child(
+                            header_btn("project-header-filter", filter_active)
+                                .tip(t("projectList", "header.filterTip"))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.toggle_filter(window, cx);
+                                }))
+                                .child(VectorIcon::new(ICON_SEARCH, px(12.5)).ink(
+                                    if filter_active {
+                                        ui::accent()
+                                    } else {
+                                        ui::text_muted()
+                                    },
+                                )),
                         )
                     })
                     .child(
@@ -5098,10 +5316,17 @@ impl ProjectList {
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let (ai_active_count, remote_count) = {
             let store = self.store.read(cx);
+            let hide_non_working = store.hide_non_working_projects();
+            let working_ids = hide_non_working.then(|| store.working_project_ids());
             let active_id = store.active_project_id.as_deref();
             let mut ai_cnt = 0usize;
             let mut rem_cnt = 0usize;
             for p in store.projects() {
+                if let Some(working) = working_ids.as_ref()
+                    && !project_visible_when_hiding_non_working(&p.id, p.pinned, working)
+                {
+                    continue;
+                }
                 if crate::ssh_conn::is_remote_project(p) {
                     rem_cnt += 1;
                 }
@@ -5481,6 +5706,55 @@ impl ProjectList {
             )
     }
 
+    /// 开启「隐藏非工作的项目」但当前无工作项目且无固定项目时的轻空态 + 一键恢复显示全部按钮。
+    fn render_working_empty_state(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .p(px(16.0))
+            .child(
+                VectorIcon::new(ICON_EYE_OFF, px(20.0)).ink(ui::with_alpha(ui::text_muted(), 0.7)),
+            )
+            .child(
+                div()
+                    .text_size(ui::font_px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ui::text_secondary())
+                    .child(t("projectList", "workingEmpty.title")),
+            )
+            .child(
+                div()
+                    .text_size(ui::font_px(11.0))
+                    .text_color(ui::text_muted())
+                    .text_center()
+                    .child(t("projectList", "workingEmpty.hint")),
+            )
+            .child(
+                div()
+                    .id("project-working-empty-show-all")
+                    .debug_selector(|| "project-working-empty-show-all".into())
+                    .mt(px(4.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(ui::border_default())
+                    .cursor_pointer()
+                    .text_size(ui::font_px(11.0))
+                    .text_color(ui::text_secondary())
+                    .hover(|el| el.border_color(ui::accent()).text_color(ui::accent()))
+                    .wave_rounded(px(5.0))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_hide_non_working(cx);
+                    }))
+                    .child(t("projectList", "workingEmpty.showAll")),
+            )
+    }
+
     /// 项目行的名字位:编辑态换成内联输入框；否则主行（支持关键词高亮与激活加粗），
     /// 若设置了需求描述则自然折为紧凑副行，不与项目名抢水平空间。
     fn project_row_label(
@@ -5642,6 +5916,75 @@ impl ProjectList {
             )
     }
 
+    /// 项目行上的固定（Pin）图标按钮：
+    /// - 已固定：常驻显示实心高亮图钉（`accent` 色），点击取消固定；
+    /// - 未固定：行悬停时显现线框图钉，悬停按钮本身同帧提亮，点击固定。
+    ///
+    /// 悬停时抑制 520px 大预览卡；按下与点击均阻止冒泡，避免误切项目或起拖拽。
+    fn project_pin_button(
+        &self,
+        project_id: &str,
+        pinned: bool,
+        icon_size: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id_pin = project_id.to_string();
+        let id_hover = project_id.to_string();
+        let id_sel = project_id.to_string();
+        let btn_hovered = self.hovered_pin.as_deref() == Some(project_id);
+        let (icon, ink, hover_bg, tip) = if pinned {
+            (
+                ICON_PIN_FILLED,
+                ui::accent(),
+                ui::accent_subtle(),
+                t("projectList", "pin.unpinTip"),
+            )
+        } else {
+            (
+                ICON_PIN,
+                if btn_hovered {
+                    ui::text_primary()
+                } else {
+                    ui::text_muted()
+                },
+                ui::with_alpha(ui::text_primary(), 0.12),
+                t("projectList", "pin.pinTip"),
+            )
+        };
+        div()
+            .id(SharedString::from(format!("pin-project-{project_id}")))
+            .debug_selector(move || format!("pin-project-{id_sel}"))
+            .w(px(18.0))
+            .h(px(18.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(move |el| el.bg(hover_bg))
+            .wave_rounded(px(4.0))
+            .tip(tip)
+            .on_hover(cx.listener(move |this, entered: &bool, _window, cx| {
+                this.hover_on_action = *entered;
+                if *entered {
+                    this.hovered_pin = Some(id_hover.clone());
+                    this.close_preview(cx);
+                } else if this.hovered_pin.as_deref() == Some(id_hover.as_str()) {
+                    this.hovered_pin = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_project_pinned(&id_pin, cx);
+            }))
+            .child(VectorIcon::new(icon, px(icon_size)).ink(ink))
+    }
+
     /// 项目行共用的交互挂载（焦点 / 键盘 / 悬停 / 拖放 / 单击切换+双击改名 / 右键菜单 / 路径 tooltip），
     /// 样式壳由调用方（常规行 vs worktree 子项行）各自定制。
     #[allow(clippy::too_many_arguments)]
@@ -5666,6 +6009,7 @@ impl ProjectList {
         let id_key = id.clone();
         let id_focus = id.clone();
         let id_hover = id.clone();
+        let id_sel = id.clone();
         let name_drag = row.name.clone();
         let row_for_menu = row.clone();
         let tree_for_menu: Vec<ProjectTreeItem> = tree.to_vec();
@@ -5679,6 +6023,7 @@ impl ProjectList {
 
         div()
             .id(SharedString::from(format!("project-{id}")))
+            .debug_selector(move || format!("project-{id_sel}"))
             .group(SharedString::from(format!("project-row-{id}")))
             // 行级焦点 + tab 停靠点(原版每行 `tabIndex={0}`)。
             // 整栏是一个 tab group,组内序号从 0 起,不与别处的 tab 序打架
@@ -5708,6 +6053,9 @@ impl ProjectList {
                     }
                     this.hovered = None;
                     this.hover_on_action = false;
+                    if this.hovered_pin.as_deref() == Some(id_hover.as_str()) {
+                        this.hovered_pin = None;
+                    }
                     // 移出即关(原版 onMouseLeave 的 closePreview)
                     this.close_preview(cx);
                 }
@@ -5969,6 +6317,7 @@ impl ProjectList {
                 },
             );
 
+            let show_pin = editing.is_none() && (row.pinned || (hovered && !drag_active));
             let pill = div()
                 .relative()
                 .flex_1()
@@ -5994,6 +6343,10 @@ impl ProjectList {
                 // 领位换成轻量的矢量分支图标（不再重复父项目的大号技术栈图标）
                 .child(VectorIcon::new(ICON_BRANCH, px(12.0)).ink(branch_icon_color))
                 .child(self.child_row_label(editing.as_ref(), display, is_active, query_lower))
+                // 固定（Pin）图标：已固定常驻、未固定悬停浮现，置于右侧状态区之前防抖动
+                .children(
+                    show_pin.then(|| self.project_pin_button(&row.id, row.pinned, 11.0, cx)),
+                )
                 // 远程子 worktree 正常态继承父项目连接，仅断链时单独标红提示
                 .children(
                     row.remote
@@ -6127,6 +6480,7 @@ impl ProjectList {
             &mut |light| self.spin_dots.dot(format!("row:{id}"), light, px(11.0), cx),
         );
 
+        let show_pin = editing.is_none() && (row.pinned || (hovered && !drag_active));
         let row_el = self
             .project_row_shell(
                 &row,
@@ -6160,6 +6514,8 @@ impl ProjectList {
                 is_active,
                 query_lower,
             ))
+            // 固定（Pin）图标：已固定常驻、未固定悬停浮现，置于徽章与右侧状态区之前防抖动
+            .children(show_pin.then(|| self.project_pin_button(id, row.pinned, 11.5, cx)))
             // 独立（已脱离父项目或单独加入）linked worktree 的矢量分支徽章
             .children(worktree_branch.map(|branch| worktree_badge_chip(&row.id, branch)))
             // 远程徽章:连接名(柔润 info 配色，断链时 error 配色)
@@ -6562,6 +6918,10 @@ mod tests {
             ("ICON_COLLAPSE_ALL", ICON_COLLAPSE_ALL),
             ("ICON_EXPAND_ALL", ICON_EXPAND_ALL),
             ("ICON_CLOSE_SM", ICON_CLOSE_SM),
+            ("ICON_EYE", ICON_EYE),
+            ("ICON_EYE_OFF", ICON_EYE_OFF),
+            ("ICON_PIN", ICON_PIN),
+            ("ICON_PIN_FILLED", ICON_PIN_FILLED),
         ] {
             let mut pts_count = 0usize;
             for shape in shapes {
@@ -6575,6 +6935,113 @@ mod tests {
                 }
             }
             assert!(pts_count > 0, "{name} 不应为空图形");
+        }
+    }
+
+    #[test]
+    fn 隐藏非工作项目保留树形结构并始终展示固定项() {
+        let mut pinned_idle = project("p_pin", r"D:\pin", None);
+        pinned_idle.pinned = true;
+        let mut wt_pin = project("wt_pin", r"D:\repo\wt-pin", Some("p_parent_idle"));
+        wt_pin.pinned = true;
+
+        let config = mt_config::AppConfig {
+            projects: vec![
+                project("p_work", r"D:\work", None),
+                project("p_idle", r"D:\idle", None),
+                pinned_idle,
+                project("p_parent_idle", r"D:\repo", None),
+                wt_pin,
+                project("wt_idle", r"D:\repo\wt-idle", Some("p_parent_idle")),
+                project("p_empty_grp_idle", r"D:\empty-grp", None),
+            ],
+            project_tree: Some(vec![
+                // 嵌套折叠分组含工作项与固定项 → 保留整条祖先分组链，空分支裁掉
+                tree_group(
+                    "g_root",
+                    true,
+                    vec![
+                        tree_group("g_nested", true, vec![tree_proj("p_work"), tree_proj("p_idle")]),
+                        tree_proj("p_pin"),
+                    ],
+                ),
+                // 父项目本身非工作也未固定，但子 worktree 被固定 → 保留父项目上下文头与命中的子项
+                tree_group("g_wt", false, vec![tree_proj("p_parent_idle")]),
+                // 全非工作且无固定项的分组 → 整组隐藏
+                tree_group("g_hidden", false, vec![tree_proj("p_empty_grp_idle")]),
+            ]),
+            ..mt_config::AppConfig::default()
+        };
+
+        let working: HashSet<String> = ["p_work".to_string()].into_iter().collect();
+        let status_ok = |pid: &str| {
+            config
+                .projects
+                .iter()
+                .find(|p| p.id == pid)
+                .is_some_and(|p| project_visible_when_hiding_non_working(pid, p.pinned, &working))
+        };
+        let ordered = project_tree::filter_ordered_tree(
+            &config,
+            &status_ok,
+            false,
+            &|_| false,
+            &|_| false,
+        );
+
+        let summary: Vec<(&str, usize, bool)> = ordered
+            .iter()
+            .map(|item| match item {
+                OrderedItem::Group { id, depth, .. } => (id.as_str(), *depth, false),
+                OrderedItem::Project {
+                    id,
+                    depth,
+                    is_child,
+                    ..
+                } => (id.as_str(), *depth, *is_child),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("g_root", 0, false),
+                ("g_nested", 1, false),
+                ("p_work", 2, false),
+                ("p_pin", 1, false),
+                ("g_wt", 0, false),
+                ("p_parent_idle", 1, false),
+                ("wt_pin", 2, true),
+            ]
+        );
+        // 保留的分组计数等于其下可见项目数
+        assert!(matches!(
+            ordered[0],
+            OrderedItem::Group {
+                ref id,
+                collapsed: false,
+                count: 2,
+                ..
+            } if id == "g_root"
+        ));
+    }
+
+    #[test]
+    fn 隐藏非工作与固定相关文案_key_齐全() {
+        for key in [
+            "header.hideNonWorkingTip",
+            "header.showAllProjectsTip",
+            "pin.pinTip",
+            "pin.unpinTip",
+            "workingEmpty.title",
+            "workingEmpty.hint",
+            "workingEmpty.showAll",
+        ] {
+            for locale in mt_i18n::Locale::ALL {
+                assert!(
+                    mt_i18n::lookup(locale, "projectList", key).is_some(),
+                    "字典缺条目 projectList.{key}({locale})"
+                );
+            }
         }
     }
 
@@ -7145,5 +7612,266 @@ mod tests {
                 collapsed_chip_bg.a
             );
         }
+    }
+
+    // ─── GPUI 视图级鼠标交互 E2E 回归测试（隐藏非工作项目 + Pin 固定） ────
+
+    fn project_list_e2e_config() -> mt_config::AppConfig {
+        mt_config::AppConfig {
+            projects: vec![
+                project("p_work", r"D:\e2e\work", None),
+                project("p_idle", r"D:\e2e\idle", None),
+                project("p_pin", r"D:\e2e\pin", None),
+                project("p_parent", r"D:\e2e\repo", None),
+                project("wt_pin", r"D:\e2e\repo-wt-pin", Some("p_parent")),
+                project("wt_idle", r"D:\e2e\repo-wt-idle", Some("p_parent")),
+                project("p_other", r"D:\e2e\other", None),
+            ],
+            project_tree: Some(vec![
+                tree_group(
+                    "g_root",
+                    false,
+                    vec![
+                        tree_group("g_nested", false, vec![tree_proj("p_work"), tree_proj("p_idle")]),
+                        tree_proj("p_pin"),
+                    ],
+                ),
+                tree_group("g_wt", false, vec![tree_proj("p_parent")]),
+                tree_group("g_other", false, vec![tree_proj("p_other")]),
+            ]),
+            last_active_project_id: Some("p_work".into()),
+            ..mt_config::AppConfig::default()
+        }
+    }
+
+    fn open_project_list_e2e(
+        cx: &mut gpui::TestAppContext,
+        config: mt_config::AppConfig,
+    ) -> (Entity<AppStore>, Entity<ProjectList>, &mut gpui::VisualTestContext) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        cx.update(crate::toast::init);
+        cx.update(crate::menu::init);
+        cx.update(crate::hotkeys::bind_keys);
+        let store = cx.new(|cx| AppStore::git_test_store(config, cx));
+        cx.update(|cx| AppStore::set_global(store.clone(), cx));
+        let store_for_view = store.clone();
+        let (view, vcx) = cx.add_window_view(|_window, cx| ProjectList::new(store_for_view, cx));
+        vcx.simulate_resize(gpui::size(px(300.0), px(720.0)));
+        draw_project_list_frames(vcx, 3);
+        (store, view, vcx)
+    }
+
+    fn draw_project_list_frames(vcx: &mut gpui::VisualTestContext, n: usize) {
+        for _ in 0..n {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+    }
+
+    fn make_test_pane(
+        status: crate::tree::PaneStatus,
+        agent: Option<&str>,
+    ) -> crate::tree::PaneState {
+        let mut p = crate::tree::PaneState::new("pwsh");
+        p.status = status;
+        p.detected_agent = agent.map(str::to_string);
+        p
+    }
+
+    /// 真机 E2E 回归：开启「隐藏非工作的项目」时条件显示的「折叠全部」按钮消失，
+    /// 眼睛开关必须留在原位（0px 位移），原地二次点击可立即还原，空态恢复按钮也有效。
+    #[gpui::test]
+    fn 视图e2e_栏头隐藏非工作按钮切换时零位移且支持空态恢复(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (store, _view, vcx) = open_project_list_e2e(cx, project_list_e2e_config());
+
+        let eye_before = vcx
+            .debug_bounds("project-header-hide-non-working")
+            .expect("栏头隐藏非工作按钮应已渲染");
+        assert!(
+            vcx.debug_bounds("project-p_work").is_some(),
+            "初始全量视图应展示项目行"
+        );
+
+        // 点击眼睛进入隐藏态（此时无工作项且无固定项 → 进入专属空态）
+        vcx.simulate_click(eye_before.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 3);
+
+        assert!(store.read_with(&*vcx, |s, _| s.hide_non_working_projects()));
+        assert!(
+            vcx.debug_bounds("project-working-empty-show-all").is_some(),
+            "无工作且无固定项时应展示空态恢复按钮"
+        );
+        assert!(
+            vcx.debug_bounds("project-p_work").is_none(),
+            "空态下不应渲染非工作项目行"
+        );
+
+        let eye_after = vcx
+            .debug_bounds("project-header-hide-non-working")
+            .expect("隐藏态下栏头眼睛按钮仍存在");
+        assert!(
+            (f32::from(eye_after.origin.x) - f32::from(eye_before.origin.x)).abs() < 0.5,
+            "点击眼睛切换隐藏态时按钮 X 坐标不应位移：before={:?} after={:?}",
+            eye_before,
+            eye_after
+        );
+
+        // 原地直接再点原坐标：应一击恢复全量视图
+        vcx.simulate_click(eye_before.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 3);
+        assert!(!store.read_with(&*vcx, |s, _| s.hide_non_working_projects()));
+        assert!(vcx.debug_bounds("project-p_work").is_some());
+
+        // 再进空态，点击空态内的「显示全部项目」恢复按钮
+        vcx.simulate_click(eye_before.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 3);
+        let show_all_btn = vcx
+            .debug_bounds("project-working-empty-show-all")
+            .expect("空态恢复按钮应已渲染");
+        vcx.simulate_click(show_all_btn.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 3);
+
+        assert!(!store.read_with(&*vcx, |s, _| s.hide_non_working_projects()));
+        assert!(vcx.debug_bounds("project-p_work").is_some());
+    }
+
+    /// 悬停未固定项目行（含常规项目与 worktree 子项）显现 Pin 按钮；
+    /// 点击 Pin 固定后按钮常驻，且点击事件不冒泡、不误切当前活动项目。
+    #[gpui::test]
+    fn 视图e2e_悬停显现固定图标并点击固定不误切活动项目(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (store, _view, vcx) = open_project_list_e2e(cx, project_list_e2e_config());
+
+        assert!(vcx.debug_bounds("pin-project-p_pin").is_none());
+        assert!(vcx.debug_bounds("pin-project-wt_pin").is_none());
+
+        // 1. 悬停常规项目 p_pin -> 显现 Pin -> 点击固定
+        let row_pin = vcx
+            .debug_bounds("project-p_pin")
+            .expect("p_pin 行应已渲染");
+        vcx.simulate_mouse_move(row_pin.center(), None, gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 2);
+        let pin_btn = vcx
+            .debug_bounds("pin-project-p_pin")
+            .expect("悬停 p_pin 时应显现 Pin 图标");
+        vcx.simulate_click(pin_btn.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 2);
+
+        // 2. 悬停 worktree 子项 wt_pin -> 显现 Pin -> 点击固定
+        let row_wt = vcx
+            .debug_bounds("project-wt_pin")
+            .expect("wt_pin 子行应已渲染");
+        vcx.simulate_mouse_move(row_wt.center(), None, gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 2);
+        let wt_pin_btn = vcx
+            .debug_bounds("pin-project-wt_pin")
+            .expect("悬停 wt_pin 时应显现 Pin 图标");
+        vcx.simulate_click(wt_pin_btn.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 2);
+
+        // 3. 移走鼠标到空白区 -> 已固定项目的实心图钉保持常驻，活动项目未被误切
+        vcx.simulate_mouse_move(gpui::point(px(150.0), px(680.0)), None, gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 2);
+
+        vcx.read(|cx| {
+            let s = store.read(cx);
+            assert!(s.project("p_pin").unwrap().pinned);
+            assert!(s.project("wt_pin").unwrap().pinned);
+            assert_eq!(
+                s.active_project_id.as_deref(),
+                Some("p_work"),
+                "点击固定图标不应切换当前活动项目"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("pin-project-p_pin").is_some(),
+            "已固定的常规项目移走鼠标后 Pin 应常驻"
+        );
+        assert!(
+            vcx.debug_bounds("pin-project-wt_pin").is_some(),
+            "已固定的 worktree 子项移走鼠标后 Pin 应常驻"
+        );
+    }
+
+    /// 开启「隐藏非工作的项目」后保留分组与 worktree 父子结构，展示 working ∪ pinned；
+    /// 隐藏态下取消固定或 AI 退出工作时实时移除对应行。
+    #[gpui::test]
+    fn 视图e2e_隐藏非工作保留树形结构并随固定与状态实时联动(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut config = project_list_e2e_config();
+        config.projects.iter_mut().for_each(|p| {
+            if p.id == "p_pin" || p.id == "wt_pin" {
+                p.pinned = true;
+            }
+        });
+        let (store, _view, vcx) = open_project_list_e2e(cx, config);
+
+        // 将 p_work 设为 AI 工作中
+        vcx.update(|_, cx| {
+            store.update(cx, |s, cx| {
+                s.set_test_layout(
+                    "p_work",
+                    crate::tree::SplitNode::leaf(make_test_pane(
+                        crate::tree::PaneStatus::AiWorking,
+                        Some("claude"),
+                    )),
+                    cx,
+                );
+            });
+        });
+        draw_project_list_frames(vcx, 2);
+
+        // 点击栏头眼睛开启隐藏非工作
+        let eye = vcx
+            .debug_bounds("project-header-hide-non-working")
+            .expect("栏头眼睛按钮存在");
+        vcx.simulate_click(eye.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 3);
+
+        // working(p_work) + pinned(p_pin, wt_pin) + worktree 父上下文头(p_parent) 可见
+        assert!(vcx.debug_bounds("project-p_work").is_some());
+        assert!(vcx.debug_bounds("project-p_pin").is_some());
+        assert!(vcx.debug_bounds("project-p_parent").is_some());
+        assert!(vcx.debug_bounds("project-wt_pin").is_some());
+        // 其余非工作且未固定项全部隐藏
+        assert!(vcx.debug_bounds("project-p_idle").is_none());
+        assert!(vcx.debug_bounds("project-wt_idle").is_none());
+        assert!(vcx.debug_bounds("project-p_other").is_none());
+
+        // 隐藏态直接点击 p_pin 的常驻图钉取消固定 -> 即时从界面消失
+        let pin_btn = vcx
+            .debug_bounds("pin-project-p_pin")
+            .expect("p_pin 实心图钉常驻可见");
+        vcx.simulate_click(pin_btn.center(), gpui::Modifiers::none());
+        draw_project_list_frames(vcx, 3);
+        assert!(
+            vcx.debug_bounds("project-p_pin").is_none(),
+            "隐藏态取消固定非工作项目应即时消失"
+        );
+
+        // p_work 回到普通 idle -> 实时消失，仅保留固定 worktree 簇
+        vcx.update(|_, cx| {
+            store.update(cx, |s, cx| {
+                s.set_test_layout(
+                    "p_work",
+                    crate::tree::SplitNode::leaf(make_test_pane(
+                        crate::tree::PaneStatus::Idle,
+                        None,
+                    )),
+                    cx,
+                );
+            });
+        });
+        draw_project_list_frames(vcx, 3);
+        assert!(vcx.debug_bounds("project-p_work").is_none());
+        assert!(vcx.debug_bounds("project-p_parent").is_some());
+        assert!(vcx.debug_bounds("project-wt_pin").is_some());
     }
 }

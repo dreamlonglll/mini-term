@@ -66,6 +66,23 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::View));
     }
 
+    // === 项目列表「隐藏非工作的项目」偏好 ===
+
+    /// 项目列表是否隐藏非工作项目（仅展示工作中与已固定项目）。
+    pub fn hide_non_working_projects(&self) -> bool {
+        self.config.hide_non_working_projects
+    }
+
+    /// 设置项目列表是否隐藏非工作项目。
+    pub fn set_hide_non_working_projects(&mut self, hide: bool, cx: &mut Context<Self>) {
+        if self.config.hide_non_working_projects == hide {
+            return;
+        }
+        self.config.hide_non_working_projects = hide;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::View));
+    }
+
     // === 原生 GUI 聊天界面外观与交互偏好 ===
 
     pub fn chat_font_size(&self) -> u32 {

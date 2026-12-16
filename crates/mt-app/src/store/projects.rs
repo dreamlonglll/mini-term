@@ -561,6 +561,33 @@ impl AppStore {
         cx.changed(StoreEvent::ProjectsChanged);
     }
 
+    /// 设置项目的固定（Pin）状态。固定后的项目在开启「隐藏非工作的项目」时仍始终展示。
+    pub fn set_project_pinned(&mut self, id: &str, pinned: bool, cx: &mut Context<Self>) {
+        let Some(project) = self.config.projects.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        if project.pinned == pinned {
+            return;
+        }
+        project.pinned = pinned;
+        self.save_config_soon(cx);
+        cx.changed(StoreEvent::ProjectsChanged);
+    }
+
+    /// 切换项目的固定（Pin）状态。
+    pub fn toggle_project_pinned(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(next) = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| !p.pinned)
+        else {
+            return;
+        };
+        self.set_project_pinned(id, next, cx);
+    }
+
     /// 移除项目:先原子撤销 Git 来源/授权,再回收 pane 的 PTY 和布局状态。
     pub fn remove_project(&mut self, id: &str, cx: &mut Context<Self>) {
         let source_change = mt_remote::remote_git_source_change_guard();
