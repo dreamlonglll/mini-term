@@ -114,6 +114,7 @@ use crate::notify::ToastKind;
 use crate::prompt::{Confirm, show_alert};
 use crate::session_branch::{
     TreeNode, build_session_tree, flatten_session_tree, merge_lineage_edges, prune_session_tree,
+    single_line_title,
 };
 use crate::store::{AppStore, StoreEvent};
 use crate::toast;
@@ -1775,7 +1776,8 @@ impl SessionPanel {
         interactive: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let preview_title = preview.title.clone();
+        let preview_title = single_line_title(&preview.title);
+        let preview_title_tip = preview.title.clone();
         let loading = preview.loading;
         let error = preview.error.clone();
         let command = preview.command.clone();
@@ -1948,10 +1950,14 @@ impl SessionPanel {
                     )
                     .child(
                         div()
+                            .id("session-preview-title")
+                            .debug_selector(|| "session-preview-title".into())
                             .flex_1()
-                            .overflow_hidden()
+                            .min_w(px(0.0))
+                            .truncate()
                             .text_size(ui::font_px(12.0))
                             .text_color(ui::text_primary())
+                            .tip(preview_title_tip)
                             .child(preview_title),
                     )
                     .when(has_messages, |el| {
@@ -2209,6 +2215,7 @@ impl SessionPanel {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("session-row-{key}")))
+                    .debug_selector(|| format!("session-row-{key}"))
                     .flex()
                     .items_start()
                     .gap(px(8.0))
@@ -2296,7 +2303,7 @@ impl SessionPanel {
                                             } else {
                                                 ui::text_secondary()
                                             })
-                                            .child(display_title.clone()),
+                                            .child(single_line_title(&display_title)),
                                     ),
                             )
                             .child(
@@ -3188,6 +3195,69 @@ mod tests {
         assert!(
             vcx.debug_bounds("session-preview-scrollbar-2").is_none(),
             "视口拉高恢复不满一屏后应自动收起滚动条"
+        );
+    }
+
+    /// 回归：会话首条消息带换行时，标题折成一行显示，不再把详情顶栏与列表行撑高。
+    #[gpui::test]
+    fn 视图e2e_多行标题不撑高顶栏与列表行(cx: &mut gpui::TestAppContext) {
+        const MULTI_LINE: &str = "@docs/plan.md\n\n按这个改\n1. 第一步\n2. 第二步\n3. 第三步";
+        let (panel, vcx) = open_session_panel_e2e(cx);
+        let session = |id: &str, title: &str| AiSession {
+            id: id.into(),
+            session_type: "claude".into(),
+            title: title.into(),
+            timestamp: "2026-12-16T09:00:00+08:00".into(),
+            model: None,
+            wsl_distro: None,
+            ssh_connection_id: None,
+            project_path: None,
+        };
+
+        panel.update(vcx, |p, cx| {
+            p.project_path = Some("D:/test".into());
+            p.host = vec![session("one", "单行标题"), session("multi", MULTI_LINE)];
+            cx.notify();
+        });
+        draw_session_panel_frames(vcx, 3);
+        let one = vcx.debug_bounds("session-row-claude-host-one").unwrap();
+        let multi = vcx.debug_bounds("session-row-claude-host-multi").unwrap();
+        assert_eq!(
+            multi.size.height, one.size.height,
+            "多行标题的列表行应与单行标题等高"
+        );
+
+        let mut title_height = |title: &str| {
+            let title = title.to_string();
+            panel.update(vcx, |p, cx| {
+                p.preview_seq += 1;
+                p.preview = Some(Preview {
+                    session_id: "s".into(),
+                    scroll_key: p.preview_seq,
+                    scroll: ScrollHandle::new(),
+                    title,
+                    loading: true,
+                    error: None,
+                    messages: Vec::new(),
+                    rendered_messages: Vec::new(),
+                    shown: PREVIEW_PAGE_SIZE,
+                    command: None,
+                });
+                p.drill.jump(&true);
+                cx.notify();
+            });
+            draw_session_panel_frames(vcx, 2);
+            vcx.debug_bounds("session-preview-title")
+                .unwrap()
+                .size
+                .height
+        };
+        let one = title_height("单行标题");
+        assert_eq!(title_height(MULTI_LINE), one, "多行标题不应撑高详情顶栏");
+        assert_eq!(
+            title_height(&"很长的标题".repeat(40)),
+            one,
+            "超长标题应截断而不是折行"
         );
     }
 

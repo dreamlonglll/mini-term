@@ -64,6 +64,7 @@ use mt_usage::{
 use crate::i18n::{t, tr};
 use crate::menu;
 use crate::pricing;
+use crate::session_branch::single_line_title;
 use crate::store::{AppStore, StoreEvent, UsagePrefs};
 use crate::ui;
 use mt_ui::wave::WaveExt as _;
@@ -2840,7 +2841,7 @@ impl UsagePanel {
             let title = if s.title.is_empty() {
                 t("usageStats", "untitled").to_string()
             } else {
-                s.title.clone()
+                single_line_title(&s.title)
             };
             rows = rows.child(
                 div()
@@ -2931,7 +2932,8 @@ impl UsagePanel {
         let Some(preview) = self.preview.as_ref() else {
             return div().into_any_element();
         };
-        let title = preview.title.clone();
+        let title = single_line_title(&preview.title);
+        let title_tip = preview.title.clone();
         let mut body = div()
             .id("usage-preview-body")
             .flex_1()
@@ -3014,10 +3016,13 @@ impl UsagePanel {
                     )
                     .child(
                         div()
+                            .id("usage-preview-title")
                             .flex_1()
-                            .overflow_hidden()
+                            .min_w(px(0.0))
+                            .truncate()
                             .text_size(ui::font_px(12.0))
                             .text_color(ui::text_primary())
+                            .tip(title_tip)
                             .child(title),
                     ),
             )

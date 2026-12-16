@@ -46,7 +46,7 @@ use crate::menu;
 use crate::pane_actions;
 use crate::session_branch::{
     BranchMenuSegment, build_session_tree, find_family_root, flatten_session_tree,
-    merge_lineage_edges,
+    merge_lineage_edges, single_line_title,
 };
 use crate::session_panel::jump_to_session;
 use crate::store::AppStore;
@@ -398,7 +398,7 @@ impl BranchFamilyPanel {
                     .min_w(px(0.0))
                     .truncate()
                     .text_color(ui::text_secondary())
-                    .child(row.title),
+                    .child(single_line_title(&row.title)),
             )
             .when(is_current, |el| {
                 el.child(

@@ -291,6 +291,18 @@ pub fn flatten_session_tree(roots: &[TreeNode]) -> Vec<FlatRow> {
     out
 }
 
+// ─── 行标题 ───────────────────────────────────────────────────
+
+/// 会话标题在**一行里**显示时的文字:换行与连续空白折成一个空格。
+///
+/// 标题取自用户的第一句话,经常是多行(`@文件` 一行、正文另起一段)。gpui 的
+/// `truncate()` 只关掉自动折行,文字自带的 `\n` 照样换行,不折就会把行 / 顶栏撑高;
+/// 手机网页端靠 CSS `white-space: nowrap` 折空白,两边看到的文字一致。
+/// 悬停提示不要用它 —— 那里要给完整原文。
+pub fn single_line_title(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +327,16 @@ mod tests {
 
     fn order<'a>(rows: &[FlatRow], ids: &'a [String]) -> Vec<&'a str> {
         rows.iter().map(|r| ids[r.index].as_str()).collect()
+    }
+
+    #[test]
+    fn 单行标题把换行与连续空白折成一个空格() {
+        assert_eq!(
+            single_line_title("@plan.md\r\n\n  按这个\t改  \n"),
+            "@plan.md 按这个 改"
+        );
+        assert_eq!(single_line_title("普通标题"), "普通标题");
+        assert_eq!(single_line_title(" \n "), "");
     }
 
     /// 磁盘边压过自记账边(同一个 child 两边都有时,磁盘那条留下)。
