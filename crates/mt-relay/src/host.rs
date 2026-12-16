@@ -199,6 +199,12 @@ pub trait RelayHost: Send + Sync + 'static {
         false
     }
 
+    /// 目标 PTY 此刻是否开着 win32-input-mode。Windows 本地 ConPTY 一启动就会请求它,
+    /// 据此认「输入要先经过 ConPTY」;非 Windows 平台不跟踪,恒为 false。
+    fn win32_input_mode(&self, _pty_id: u32) -> bool {
+        false
+    }
+
     /// 写入一个移动端终端应急按键。`legacy` 是 [`crate::assist::encode_terminal_key`]
     /// 给出的**传统字节**;宿主可按该终端此刻的输入协议改写编码后再写穿,语义同
     /// [`Self::write_pty`]。

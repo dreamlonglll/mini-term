@@ -80,6 +80,9 @@ const TERMINAL_BACKOFF_ROUNDS: u32 = 5;
 ///   下一次读会并成一块。实测(ConPTY + Bun 回显探针,事件循环每 100ms 忙 80ms):
 ///   间隔 30ms 时 10 次里并块 5 次,150ms 时 0 次;空闲时 1ms 就分得开。取 150ms,
 ///   比真人粘贴后按回车还快,只多压回执一拍。
+///
+/// 经 ConPTY 的 Codex 光靠间隔不够(要等多久随正文长度涨),回车之前另补一个键,见
+/// [`MobileRelayManager::paste_burst_breaker`]。
 const MOBILE_SUBMIT_DELAY: Duration = Duration::from_millis(150);
 
 /// 桌面端 ↔ 中转长连的保活与探活参数(生产恒为 [`KEEPALIVE`],单测改短)。
@@ -938,8 +941,35 @@ impl MobileRelayManager {
         });
     }
 
+    /// 提交回车之前要先补的按键:只有输入经过 ConPTY 的 Codex 需要,其余返回 None。
+    ///
+    /// 便携 ConPTY 下 Codex(0.177.3 实测)不开控制台的 VT input,conhost 把
+    /// `ESC[200~` / `ESC[201~` 丢掉,正文到它手里只是一串快速按键。它靠自带的粘贴突发检测
+    /// 认粘贴:处理完最后一个字之后约 120ms 内的回车算正文里的换行。处理一个字约 1ms,
+    /// [`MOBILE_SUBMIT_DELAY`] 因此只够短句用 —— 36 字时好时坏,126 字从不提交(issue #117)。
+    ///
+    /// End 是非字符键,Codex 读到它就结束突发,后面的回车照常提交;靠的是按键先后而不是
+    /// 时长,与正文多长无关(实测到 4000 字)。光标本来就在末尾,没有别的效果。
+    ///
+    /// agent 以 hook 上报的为准,没有再看输入检测,最后才是 pane 上记着的会话身份。
+    fn paste_burst_breaker(&self, pty_id: u32) -> Option<&'static str> {
+        if !self.host.win32_input_mode(pty_id) {
+            return None;
+        }
+        let agent = self
+            .host
+            .hook_session(pty_id)
+            .and_then(|s| s.agent)
+            .or_else(|| self.host.ai_session_agent(pty_id))
+            .or_else(|| self.host.pane_session(pty_id).and_then(|s| s.agent))?;
+        (AgentKind::parse(&agent) == Some(AgentKind::Codex)).then(|| {
+            assist::encode_terminal_key(TerminalKey::End, self.host.app_cursor_mode(pty_id))
+        })
+    }
+
     /// 把一条移动端指令写穿到 pane:附件 → 正文 → 等 [`Self::submit_delay`] → 单独一个
-    /// `\r`(为什么分开写见 [`MOBILE_SUBMIT_DELAY`])。全写同一个 PTY;回车写不进去
+    /// `\r`(为什么分开写见 [`MOBILE_SUBMIT_DELAY`];Codex 在回车之前多一个 End,见
+    /// [`Self::paste_burst_breaker`])。全写同一个 PTY;回车写不进去
     /// 同样算失败 —— 正文停在输入框里没提交,回执不能报成功。
     ///
     /// 带附件时先整体校验([`Self::claim_attachments`]):任一附件不存在 / 未就绪 / 属于
@@ -978,6 +1008,11 @@ impl MobileRelayManager {
                 .write_pty(pty_id, body)
                 .map_err(|_| CommandFailReason::WriteFailed)?;
             tokio::time::sleep(self.submit_delay).await;
+        }
+        if let Some(key) = self.paste_burst_breaker(pty_id) {
+            self.host
+                .write_pty(pty_id, key.into())
+                .map_err(|_| CommandFailReason::WriteFailed)?;
         }
         self.host
             .write_pty(pty_id, "\r".into())
@@ -3893,12 +3928,16 @@ mod tests {
     // ── 移动端指令写穿:正文与提交回车分两次写 ──
 
     /// 记下每一次 PTY 写入的宿主。`bracketed` 模拟终端里的 agent 开没开
-    /// bracketed paste,`reject` 让写入一律失败(PTY 已没了)。
+    /// bracketed paste,`reject` 让写入一律失败(PTY 已没了);`hook_agent` /
+    /// `input_agent` 是 hook 与输入检测各自认出的 agent,`win32_input` 模拟输入经过 ConPTY。
     #[derive(Default)]
     struct RecordingHost {
         writes: Mutex<Vec<(u32, String)>>,
         bracketed: bool,
         reject: bool,
+        hook_agent: Option<&'static str>,
+        input_agent: Option<&'static str>,
+        win32_input: bool,
     }
 
     impl RelayHost for RecordingHost {
@@ -3918,11 +3957,17 @@ mod tests {
         fn bracketed_paste(&self, _pty_id: u32) -> bool {
             self.bracketed
         }
+        fn win32_input_mode(&self, _pty_id: u32) -> bool {
+            self.win32_input
+        }
         fn hook_session(&self, _pty_id: u32) -> Option<HookSessionId> {
-            None
+            self.hook_agent.map(|agent| HookSessionId {
+                agent: Some(agent.into()),
+                session_id: "sid".into(),
+            })
         }
         fn ai_session_agent(&self, _pty_id: u32) -> Option<String> {
-            None
+            self.input_agent.map(Into::into)
         }
         fn ai_session_started_at(&self, _pty_id: u32) -> Option<SystemTime> {
             None
@@ -4038,6 +4083,41 @@ mod tests {
         fx.send("pane-1", "c1", "第一行\n第二行");
         assert_eq!(fx.receipts(1), [ok_receipt("c1")]);
         assert_eq!(fx.writes(), ["\x1b[200~第一行\r第二行\x1b[201~", "\r"]);
+    }
+
+    /// issue #117:经 ConPTY 的 Codex 靠粘贴突发检测认粘贴,紧跟着正文的回车会被当成
+    /// 换行 —— 提交回车之前先补一个 End 结束突发。别家 agent、不经 ConPTY 的 Codex
+    /// 一个字节都不多写;hook 认出的 agent 优先于输入检测的。
+    #[test]
+    fn mobile_command_ends_codex_paste_burst_before_enter() {
+        let body = "\x1b[200~第一行\r第二行\x1b[201~";
+        let plain: &[&str] = &[body, "\r"];
+        let with_end: &[&str] = &[body, "\x1b[F", "\r"];
+        for (hook_agent, input_agent, win32_input, expected) in [
+            (None, Some("codex"), true, with_end),
+            (Some("codex"), None, true, with_end),
+            (Some("codex"), Some("claude"), true, with_end),
+            (Some("claude"), Some("codex"), true, plain),
+            (None, Some("claude"), true, plain),
+            (None, None, true, plain),
+            (Some("codex"), Some("codex"), false, plain),
+        ] {
+            let host = RecordingHost {
+                bracketed: true,
+                hook_agent,
+                input_agent,
+                win32_input,
+                ..Default::default()
+            };
+            let mut fx = CommandFixture::new(host, Duration::from_millis(1));
+            fx.send("pane-1", "c1", "第一行\n第二行");
+            assert_eq!(fx.receipts(1), [ok_receipt("c1")]);
+            assert_eq!(
+                fx.writes(),
+                expected,
+                "hook={hook_agent:?} input={input_agent:?} win32={win32_input}"
+            );
+        }
     }
 
     /// 紧挨着到的几条指令不交错:每条等上一条连同回车写完才动手,回执也按到达序。

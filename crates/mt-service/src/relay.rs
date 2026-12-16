@@ -307,6 +307,10 @@ impl RelayHost for HostImpl {
         app_cursor_mode_of(&self.mirror, pty_id)
     }
 
+    fn win32_input_mode(&self, pty_id: u32) -> bool {
+        win32_input_mode_of(&self.mirror, pty_id)
+    }
+
     fn terminal_stream_acquire(&self, pty_id: u32) -> bool {
         let Some(emulator) = self.mirror.lock().emulators.get(&pty_id).cloned() else {
             return false;
