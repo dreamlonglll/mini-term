@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.14.29--pre-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-1.14.30-blue" alt="version">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4" alt="platform">
   <img src="https://img.shields.io/badge/macOS%20%7C%20Linux-experimental-lightgrey" alt="platform-experimental">
   <img src="https://img.shields.io/badge/GPUI-native-8A2BE2" alt="gpui">
@@ -99,7 +99,7 @@ https://github.com/user-attachments/assets/8a9c1dca-7289-4ab6-af1f-5158df7368a4
 | **启动零网络请求** | 原生渲染无 Web 资源，启动不发任何网络请求（价格表按天拉取，拉不到用缓存）；启动时配置只读一次、备份挪到后台，首帧出得更快 |
 | **刷屏不卡界面** | PTY 字节在后台线程直喂 VT 状态机、UI 按帧取格子渲染——单进程零 IPC，没有中间缓冲可堆积，`cat` 大文件也拖不垮界面；终端刷屏只重绘终端自己，闲置的分屏终端直接复用上一帧，窗口最小化时渲染整个停掉、一帧不画；终端重绘帧率可在「系统 → 性能」里调（前台 10~240、默认 30，失焦 1~60、默认 5），高刷屏想更顺就调高，笔记本想省电就调低，改完即时生效 |
 | **新版 ConPTY** | Windows 下随包附带 Windows Terminal 1.24 的 `conpty.dll` + `OpenConsole.exe` 并在启动时预载，绕开老版本系统 conhost 的宽字符列宽、换行回绕、resize 丢行等已知缺陷；怀疑显示问题出在它身上时，设环境变量 `MT_DISABLE_PORTABLE_CONPTY=1` 即回落系统 ConPTY |
-| **项目栏筛选** | 栏头工具组：筛选、一键全部折叠 / 展开、新建（添加项目 / 分组 / 远程项目收进栏头 `+` 菜单与空白处右键）；`/` 呼出行内筛选条，按「全部 / AI 活跃 / 远程」过滤、多字段搜索并高亮命中，命中项所在的折叠分组临时展开；折叠的分组汇总组内状态，拖项目在分组上悬停片刻即自动展开 |
+| **项目栏筛选** | 栏头工具组：隐藏非工作的项目、筛选、一键全部折叠 / 展开、新建（添加项目 / 分组 / 远程项目收进栏头 `+` 菜单与空白处右键）；`/` 呼出行内筛选条，按「全部 / AI 活跃 / 远程」过滤、多字段搜索并高亮命中，命中项所在的折叠分组临时展开；折叠的分组汇总组内状态，拖项目在分组上悬停片刻即自动展开；点眼睛图标只留正在跑 AI 或连着 SSH 的项目，常用项目悬停点图钉固定后始终显示 |
 | **添加项目即打开** | 弹窗、分组右键、拖目录进列表、SSH 远程、新建 Worktree——任何一条入口添加完直接切过去并开好第一个终端，不必再面对空态页点一次「新建终端」 |
 | **Worktree 子项目** | 本地仓库的 worktree 自动挂到主项目下作子项目：终端里 `git worktree add` 或 AI 新建后自动出现在列表里，外部删除后自动移除，手动移除过的不会再被加回来。主项目与它的 worktree 收进同一个带树形连线的分组框，子项直接以分支名显示；主项目行上的计数徽标一键折叠整组，折叠后子项的 AI 状态汇总到主项目行上，不会漏看。终端或 GUI 会话里的 agent 进了某个 worktree 的目录，这个 pane 就同时以带「关联」徽标的页签出现在那个 worktree 项目第一个分组的最前面（复用同一视图、不另开进程），后面的「+」照常新建终端与 AI 会话；它做完时「完成」标只挂在 worktree 项目行上；会话面板也一并列出 worktree 子项目里的历史会话 |
 | **项目行悬停预览** | 悬停 250ms 弹出该项目正在运行的 AI Session 终端区；GUI AI 会话画成微缩对话画布 |
