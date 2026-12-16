@@ -625,6 +625,46 @@ mod tests {
         }
     }
 
+    /// 常显滚动条的滑块得看得见:内置明暗与仓库分发的每套皮肤,滑块叠在轨道上
+    /// 静息不低于 2:1、悬停不低于 3:1(WCAG 对界面部件的要求)。
+    #[test]
+    fn 滚动条滑块在每套主题上都看得清() {
+        fn color(value: &Option<gpui::SharedString>) -> gpui::Hsla {
+            theme_bridge::parse_color(value.as_ref().expect("滚动条色位应已映射"))
+                .unwrap()
+                .into()
+        }
+
+        let mut configs: Vec<_> = [Appearance::Dark, Appearance::Light]
+            .into_iter()
+            .map(|appearance| {
+                let tokens = builtin_tokens(&builtin_palette(appearance));
+                let name = format!("内置 {appearance:?}");
+                theme_bridge::build_theme_config(&name, appearance, &tokens, 1.0)
+            })
+            .collect();
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../theme");
+        for entry in std::fs::read_dir(shipped).unwrap().flatten() {
+            let Ok(json) = std::fs::read_to_string(entry.path().join("theme.json")) else {
+                continue;
+            };
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let def = theme_bridge::parse_theme_pack(&id, &json).unwrap();
+            configs.push(theme_bridge::to_gpui_theme_config(&def, false));
+        }
+        assert!(configs.len() > 2, "没读到仓库分发的皮肤");
+
+        for config in &configs {
+            let track = opaque(color(&config.colors.scrollbar));
+            let ratio = |thumb: gpui::Hsla| contrast(mix_rgb(track, opaque(thumb), thumb.a), track);
+            let idle = ratio(color(&config.colors.scrollbar_thumb));
+            let hover = ratio(color(&config.colors.scrollbar_thumb_hover));
+            let name = &config.name;
+            assert!(idle >= 2.0, "{name} 静息滑块对比度 {idle:.2}");
+            assert!(hover >= 3.0, "{name} 悬停滑块对比度 {hover:.2}");
+        }
+    }
+
     fn minimal_pack_json(extra: &str) -> String {
         format!(
             r##"{{

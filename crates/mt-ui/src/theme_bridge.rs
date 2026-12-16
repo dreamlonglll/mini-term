@@ -1152,6 +1152,13 @@ pub fn to_gpui_theme_config(def: &ThemePackDef, with_background: bool) -> ThemeC
     )
 }
 
+/// 组件库滚动条滑块的不透明度(正文色 × 它,静息 / 悬停与拖动)。
+///
+/// 取**正文色**而不是分隔线色:分隔线在内置主题里是 8% ~ 10% 的白 / 黑,拿来画滑块与
+/// 轨道只差 1.2:1,常显的滑块几乎看不出来;正文色对面板底的反差是每套皮肤自己保证的。
+const SCROLLBAR_THUMB_ALPHA: f32 = 0.40;
+const SCROLLBAR_THUMB_HOVER_ALPHA: f32 = 0.60;
+
 /// 一组语义色 → gpui-component 的 [`ThemeConfig`]（**那份 82 条 token 的映射**）。
 ///
 /// `surface_alpha` 是面板不透明度：带背景图的皮肤 < 1（图要透上来），
@@ -1262,8 +1269,14 @@ pub fn build_theme_config(
     put("switch.thumb.background", background);
     put("skeleton.background", panel_alt_surface);
     put("scrollbar.background", panel_alt_surface);
-    put("scrollbar.thumb.background", with_alpha(line, 0.8));
-    put("scrollbar.thumb.hover.background", line);
+    put(
+        "scrollbar.thumb.background",
+        with_alpha(text, SCROLLBAR_THUMB_ALPHA),
+    );
+    put(
+        "scrollbar.thumb.hover.background",
+        with_alpha(text, SCROLLBAR_THUMB_HOVER_ALPHA),
+    );
     put("accordion.background", panel_surface);
     put("accordion.hover.background", panel_alt_surface);
     put("tiles.background", background);
