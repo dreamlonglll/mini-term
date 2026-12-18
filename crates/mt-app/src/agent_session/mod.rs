@@ -7582,14 +7582,17 @@ mod tests {
             ephemeral: true,
         });
 
-        // 等待后台冷态扫描完成
-        for _ in 0..40 {
-            if mgr
-                .snapshot(&created.id)
-                .is_some_and(|s| s.available_skills.iter().any(|k| k.name == "demo-release"))
-            {
-                break;
-            }
+        // 等待后台冷态扫描完成。扫描跑在服务层的真线程上，机器忙时（全量并行跑测试、
+        // 同时开着游戏）1s 不够，固定只等 1s 时这条测试会时好时坏
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !mgr
+            .snapshot(&created.id)
+            .is_some_and(|s| s.available_skills.iter().any(|k| k.name == "demo-release"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "10s 内没有扫到 .agents/skills 里的 demo-release"
+            );
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
 
