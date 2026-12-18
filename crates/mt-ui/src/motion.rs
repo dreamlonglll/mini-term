@@ -212,7 +212,7 @@ pub const SMOOTH_PULSE_FPS: RangeInclusive<u32> = 10..=60;
 static SMOOTH_FPS: AtomicU32 = AtomicU32::new(DEFAULT_SMOOTH_PULSE_FPS);
 
 /// 设顺滑档帧率(宿主跟着设置页的「前台帧率」下发,越界钳进 [`SMOOTH_PULSE_FPS`])。
-/// 下一拍起生效,不必重启泵。
+/// 下一拍起生效,不必重启泵。水波纹(`crate::wave`)的重绘帧率同一个值。
 pub fn set_smooth_pulse_fps(fps: u32) {
     SMOOTH_FPS.store(clamp_smooth_fps(fps), Ordering::Relaxed);
 }
@@ -221,8 +221,8 @@ fn clamp_smooth_fps(fps: u32) -> u32 {
     fps.clamp(*SMOOTH_PULSE_FPS.start(), *SMOOTH_PULSE_FPS.end())
 }
 
-/// 顺滑档一拍的时长。
-fn smooth_tick() -> Duration {
+/// 顺滑档一拍的时长。点击 / 移入水波纹的限帧也按它走(见 `crate::wave` 的「限帧重绘」)。
+pub(crate) fn smooth_tick() -> Duration {
     smooth_tick_of(SMOOTH_FPS.load(Ordering::Relaxed))
 }
 

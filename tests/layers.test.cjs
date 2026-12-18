@@ -339,7 +339,50 @@ function checkSidecars(graph, r) {
   return out;
 }
 
-/** 整张图里只许有一份 gpui 引擎:不许出现 gpui-ce / crates.io 的 gpui / 真 gpui-pre,gpui-fast 只许一个版本。 */
+/** 发布用的桌面平台。查「真正会编译什么」时逐个平台问 cargo tree。 */
+const DESKTOP_TARGETS = [
+  'x86_64-pc-windows-msvc',
+  'aarch64-apple-darwin',
+  'x86_64-apple-darwin',
+  'x86_64-unknown-linux-gnu',
+];
+
+/** 上游那套引擎本体(不含 gpui-pre-util 之类 gpui-fast 自己也用的公共小 crate)。 */
+const PRE_ENGINE = new Set([
+  'gpui-pre',
+  'gpui-pre-platform',
+  'gpui-pre-windows',
+  'gpui-pre-macos',
+  'gpui-pre-linux',
+]);
+
+/** 某平台上真正参与编译的包名。 */
+function compiledPackages(target) {
+  const out = execFileSync(
+    'cargo',
+    ['tree', '--workspace', '--target', target, '-e', 'normal,build,dev', '--prefix', 'none', '--format', '{p}'],
+    { cwd: projectRoot, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 },
+  );
+  return new Set(out.split('\n').map((line) => line.split(' ')[0]).filter(Boolean));
+}
+
+/**
+ * 不许编进第二套引擎 gpui-pre。
+ *
+ * ⚠️ 这一条不能拿 `cargo metadata` 的图判:gpui-kit 的 `x11 = ["gpui_platform?/x11"]` 是弱依赖特性,
+ * metadata 会把没启用的 `gpui_platform`(= gpui-pre-platform)也连进图里,实际并不编译。
+ */
+function checkNoPreEngine(target, names) {
+  return [...names]
+    .filter((name) => PRE_ENGINE.has(name))
+    .map(
+      (name) =>
+        `${target} 上会编译 ${name}。违反规则:只许保留唯一的 gpui-fast 引擎,` +
+        'gpui-component 等组件包必须 default-features = false。来源:根 Cargo.toml GPUI 栈注释',
+    );
+}
+
+/** 整张图里只许有一份 gpui 引擎:不许出现 gpui-ce / crates.io 的 gpui,gpui-fast 只许一个版本。 */
 function checkSingleGpui(meta) {
   const out = [];
   const inGraph = new Set(meta.resolve.nodes.map((n) => n.id));
@@ -349,19 +392,6 @@ function checkSingleGpui(meta) {
       out.push(
         `依赖图里出现了 ${p.name} ${p.version}。违反规则:只许用 gpui-fast 这一份 gpui 引擎,` +
           '混用会出现两个类型不互通的 gpui crate。来源:根 Cargo.toml GPUI 栈注释',
-      );
-    }
-    if (
-      (p.name === 'gpui-pre' ||
-        p.name === 'gpui-pre-platform' ||
-        p.name === 'gpui-pre-windows' ||
-        p.name === 'gpui-pre-macos' ||
-        p.name === 'gpui-pre-linux') &&
-      p.source !== null
-    ) {
-      out.push(
-        `依赖图里出现了来自 registry 的 ${p.name} ${p.version}。违反规则:只许保留唯一的 gpui-fast 引擎,` +
-          '上游残留的 gpui-pre 必须由 patches/ 空壳 stub 拦截。来源:根 Cargo.toml [patch.crates-io]',
       );
     }
   }
@@ -412,6 +442,10 @@ test('分层:与 sidecar 共用的 mt-ssh 只依赖 mt-core / mt-secret', () => 
 test('分层:依赖图里只有一份 gpui', () => {
   root();
   assertClean(checkSingleGpui(rootMeta));
+});
+
+test('分层:四个发布平台都不编第二套引擎 gpui-pre', () => {
+  assertClean(DESKTOP_TARGETS.flatMap((target) => checkNoPreEngine(target, compiledPackages(target))));
 });
 
 test('分层:sidecar 工作区只链接 mt-core / mt-ssh / mt-secret', () => {
@@ -473,17 +507,9 @@ test('分层:判定逻辑能抓到构造的违规', () => {
 
   assert.equal(checkSingleGpui(meta).length, 1);
 
-  // 来自 crates.io 的真 gpui-pre 必须被拦下,本地 stub(source: null) 放行
-  const withRealPre = {
-    packages: [pkg('gpui-pre', reg), pkg('gpui-fast', reg)],
-    resolve: { nodes: [{ id: 'gpui-pre 0.1.0', deps: [] }, { id: 'gpui-fast 0.1.0', deps: [] }] },
-  };
-  assert.equal(checkSingleGpui(withRealPre).length, 1);
-  const withStubPre = {
-    packages: [pkg('gpui-pre', null), pkg('gpui-fast', reg)],
-    resolve: { nodes: [{ id: 'gpui-pre 0.1.0', deps: [] }, { id: 'gpui-fast 0.1.0', deps: [] }] },
-  };
-  assert.equal(checkSingleGpui(withStubPre).length, 0);
+  // 组件包漏写 default-features = false 时会带进来的第二套引擎必须被拦下;公共小 crate 放行
+  assert.equal(checkNoPreEngine('t', new Set(['gpui-fast', 'gpui-pre', 'gpui-pre-windows'])).length, 2);
+  assert.equal(checkNoPreEngine('t', new Set(['gpui-fast', 'gpui-pre-util'])).length, 0);
 
   // cfg(windows) 下的 windows-sys 放行
   const ok = buildGraph({

@@ -75,6 +75,7 @@ mod heap_profiler;
 mod height_reveal;
 mod hook_hint;
 mod hotkeys;
+mod hover_pace;
 mod i18n;
 mod image_lightbox;
 mod logfile;
@@ -654,6 +655,9 @@ fn main() {
         // 不拦启动(dev 实例由注册器自己跳过)。本机没有 mt-ssh-cli(从随包 sidecar 的旧版本
         // 升级上来)时先后台下载 ssh-tools 扩展,装好后再校正(升级自愈,见该函数注释)。
         store.read(cx).heal_ssh_tools_on_startup(cx);
+
+        // 悬停移动时给整窗出帧封顶(Windows;高刷屏上划过列表不至于把 GPU 打满)
+        let _ = window.update(cx, |_, window, _| hover_pace::install(window));
 
         // 帧剖析叠层(度量工具)。挂在窗口建好之后:叠层状态住在 `Window` 上,
         // 不是 App 级的。`MT_FRAME_OVERLAY` 没设时这一行什么都不做。

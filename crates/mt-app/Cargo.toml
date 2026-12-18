@@ -13,7 +13,7 @@ path = "src/main.rs"
 # dev-only 度量工具:打开 gpui-fast 内置的帧剖析叠层(`src/frame_profiler.rs`)。
 # **默认关**,发布构建一行代码、一个依赖都不带。
 #
-# 透传到 `gpui/profiler`(gpui-fast 0.1.17 的非默认 feature):
+# 透传到 `gpui/profiler`(gpui-fast 的非默认 feature):
 # 上游整套 `debug_overlay` 模块、`Window::set_debug_frame_overlay_mode`、
 # `App::foreground_journal` 与 `WindowInvalidator` 里那两个计数字段全由它挂着,
 # 不开就根本不编译;它唯一的新依赖是 `hdrhistogram`(上游拿它存帧耗时直方图)。
@@ -210,8 +210,7 @@ raw-window-handle = "0.6"
 [target.'cfg(windows)'.dependencies]
 # 任务栏闪烁(FlashWindowEx)、提示音(MessageBeep / PlaySoundW)与系统托盘。
 # 版本跟随 gpui 已经在用的那个,不给依赖树引入第二份 windows crate
-# (gpui-fast 0.1.17 用 0.62;此前这里停在 0.61,等于多编一整套 windows 0.61 家族。
-# 依赖树里另有一份 0.58 是 gpui-component / gpui-base 带进来的,本仓对不齐)。
+# (gpui-fast 用 0.62;此前这里停在 0.61,等于多编一整套 windows 0.61 家族)。
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     # 装机版日志落盘(logfile.rs):GetStdHandle 判「有没有 stderr」,
@@ -267,10 +266,10 @@ windows = { version = "0.62", features = [
 ] }
 # PDF 页签藏掉 Edge 阅读器的保存按钮要直接调 WebView2 的 COM 接口
 # (ICoreWebView2Settings7,见 file_viewer::webview)。两个都是 wry 已经带进依赖树的
-# 那一份,不新增编译量;windows-core 钉 0.61 是因为 webview2-com 的接口挂在它上面
-# (`cast` 要它的 Interface trait),与上面 0.62 那份不通用。
-webview2-com = "0.38"
-webview2-windows-core = { package = "windows-core", version = "0.61" }
+# 那一份,不新增编译量;`cast` 要的 Interface trait 来自 windows-core,版本跟 webview2-com
+# 挂的那份走(0.39 起是 0.62,与上面的 windows 0.62 同源)。
+webview2-com = "0.39"
+webview2-windows-core = { package = "windows-core", version = "0.62" }
 
 [target.'cfg(windows)'.build-dependencies]
 # exe 图标与版本资源嵌入(见 build.rs)。build-dependencies 的 cfg 判的是

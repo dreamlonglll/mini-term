@@ -140,7 +140,7 @@ fn build_arc_path(
     radius: f32,
     ratio: f32,
     stroke_width: Pixels,
-) -> Option<gpui::Path<Pixels>> {
+) -> Option<gpui::Path> {
     let clamped = ratio.clamp(0.0, 1.0);
     if clamped <= 0.0 {
         return None;

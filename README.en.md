@@ -112,7 +112,7 @@ The whole application is **native Rust**:
 
 | Layer | Implementation |
 |---|---|
-| Shell / rendering | GPUI (gpui-fast 0.1.17 + gpui-kit 0.10.0 — retained-mode GPU-native rendering, single process; only the HTML / PDF previews embed the system WebView on demand) |
+| Shell / rendering | GPUI (gpui-fast 0.1.20 + gpui-kit 0.12.0 — retained-mode GPU-native rendering, single process; only the HTML / PDF previews embed the system WebView on demand) |
 | UI | Pure Rust: gpui-component + hand-drawn widgets |
 | Terminal | alacritty_terminal (in-process VT parsing — zero IPC, zero serialization) · portable-pty · bundled ConPTY on Windows (Windows Terminal 1.24) |
 | State / layout | Single store · recursive SplitNode tree |

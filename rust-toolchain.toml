@@ -8,6 +8,6 @@
 # 在本地构建时也吃这一份;relay-server 的 Docker 镜像只拷 `relay-server/` 进
 # 构建目录,不受影响。
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
