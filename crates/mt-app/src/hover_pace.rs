@@ -68,8 +68,9 @@ fn hover_fps_of(foreground_fps: u32) -> u32 {
     foreground_fps.max(MIN_HOVER_FPS)
 }
 
-/// 悬停期间一拍的时长。
-#[cfg(any(windows, test))]
+/// 悬停期间一拍的时长。只有 Windows 的子类化回调用它(单测直接给拍长),
+/// 写成 `any(windows, test)` 会让 Linux / macOS 的测试构建报 dead_code。
+#[cfg(windows)]
 fn hover_tick() -> Duration {
     Duration::from_micros(1_000_000 / u64::from(HOVER_FPS.load(Ordering::Relaxed).max(1)))
 }
