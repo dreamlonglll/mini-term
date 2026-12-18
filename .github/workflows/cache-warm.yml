@@ -25,12 +25,15 @@ name: Cache warm
 #   键变。依赖变了键才变;tag 先于这里重建跑到时,rust-cache 退回同前缀(同工具链与
 #   环境)下最新的一份做部分恢复,大部分依赖照样不用重编。
 #   ⚠️ 反过来,只改根 Cargo.toml 的 [profile.*] / [workspace.dependencies] 的 feature、
-#   或改了下面的编译命令时键**不变**,缓存内容不会自动跟上(精确命中就不再保存):
-#   这种时候给受影响那组(shared-key 相同)的 rust-cache 一起换 prefix-key 强制换代
-#   (默认是 v0-rust;两组都受影响就六处一起换)。只动 [profile.dev] 不影响 release 组,
-#   别顺手换它 —— 换了前缀就没法从旧缓存做部分恢复,macos-15-intel 要冷编一轮。
-#   当前取值:ci 组 v1-rust(dev profile 改为只留行号表时换代,共四处:本文件 ci-linux /
-#   ci-windows 与 ci.yml 的两个作业),release 组仍是默认 v0-rust。
+#   改 `.cargo/config.toml`(rustflags),或改了下面的编译命令时键**不变**,缓存内容
+#   不会自动跟上(精确命中就不再保存):这种时候给受影响那组(shared-key 相同)的
+#   rust-cache 一起换 prefix-key 强制换代(默认是 v0-rust;两组都受影响就七处一起换)。
+#   只动 [profile.dev] 不影响 release 组,别顺手换它 —— 换了前缀就没法从旧缓存做部分
+#   恢复,macos-15-intel 要冷编一轮。
+#   当前取值(`.cargo/config.toml` 关 LLVM DFA jump threading 时两组一起换代):
+#   ci 组 v2-rust,共四处:本文件 ci-linux / ci-windows 与 ci.yml 的两个作业;
+#   release 组 v1-rust,共三处:本文件 release 与 release.yml 的 remote-git-helpers /
+#   build-desktop 两个作业。
 #   `--locked` 只拦 Cargo.lock 与清单对不上,不改变产物,不用换代(两边命令照样逐字一致)。
 #
 # 预热范围:release 四个平台全做 —— publish 要等最慢的那个,macos-15-intel 冷编约 40
@@ -56,6 +59,7 @@ on:
       - 'Cargo.lock'
       - 'crates/*/Cargo.toml'
       - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
       - 'sidecars/Cargo.lock'
       - 'sidecars/Cargo.toml'
       - 'relay-server/Cargo.lock'
@@ -119,7 +123,7 @@ jobs:
         id: rust-cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           shared-key: ci
           workspaces: |
             . -> target
@@ -172,7 +176,7 @@ jobs:
         id: rust-cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           shared-key: ci
           workspaces: |
             . -> target
@@ -252,6 +256,7 @@ jobs:
         id: rust-cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
+          prefix-key: v1-rust
           shared-key: release
           workspaces: |
             . -> target

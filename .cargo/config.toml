@@ -1,0 +1,18 @@
+# ⚠️ 关掉 LLVM 的 DFA jump threading:rustc 1.100.1 自带的 LLVM 23 在 opt-level 2/3 下
+# 默认跑这个 pass,会把正常的 Rust 代码编错(1.98.1 / LLVM 22 没有)。实测:
+# `mt-project` git status 的「更改」视图把工作区一侧的条目(已修改 / 未跟踪)整条丢掉,
+# 远端 Git helper 与桌面版 release 都中招,debug 与 `codegen-units` > 1 时碰巧不触发;
+# opt-bisect 定位到 `dfa-jump-threading on changes_view`,关掉这个 pass 即恢复。
+# 不是只在那一处:同一个 pass 在别的函数上也可能出错,所以全局关,不在代码里绕。
+#
+# 写在 `target.'cfg(all())'` 而不是 `build.rustflags`:后者在任何 `target.*.rustflags`
+# 生效时整个被忽略(`scripts/build-git-helper-musl.sh` 就设了
+# `CARGO_TARGET_<triple>_RUSTFLAGS`),这里的 cfg 条目会与之合并。设了 `RUSTFLAGS` 环境
+# 变量时 cargo 不读任何配置里的 rustflags —— 本仓 CI 不设它,手动设时记得把这一条带上。
+#
+# 改这里会让所有产物重编:CI 的 rust-cache 键不看本文件,要给 cache-warm.yml 里的各组
+# 一起换 prefix-key(见该文件头部注释)。以后升级工具链想拿掉它,先去掉这一条用 release
+# 编远端 helper 跑一遍冒烟(`scripts/smoke-git-helper-old-glibc.py`,CI 的 Remote Git musl
+# 作业就是它),过了再拿掉。
+[target.'cfg(all())']
+rustflags = ["-C", "llvm-args=-enable-dfa-jump-thread=false"]
