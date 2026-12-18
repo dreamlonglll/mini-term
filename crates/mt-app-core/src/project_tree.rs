@@ -948,22 +948,57 @@ pub fn compute_cluster_roles(
     roles
 }
 
-// ─── 行内过滤展平（临时全展开，不改动原树折叠态） ────────────
+/// 展平表里某个项目名下**实际带着**几行 worktree 子项（含多层嵌套）。
+///
+/// 剪枝视图（「隐藏非工作的项目」）下挂着的 worktree 可能被滤掉一部分甚至全部，折叠胶囊的
+/// 计数与「有没有东西可折」得按这个数来，不能按配置里的后代总数。传进来的表必须是**还没**经
+/// [`filter_collapsed_worktrees`] 裁过的那一份，否则折着的簇恒为 0。
+pub fn worktree_rows_under(ordered: &[OrderedItem], project_id: &str) -> usize {
+    let Some((at, own_depth)) = ordered.iter().enumerate().find_map(|(i, item)| match item {
+        OrderedItem::Project { id, depth, .. } if id == project_id => Some((i, *depth)),
+        _ => None,
+    }) else {
+        return 0;
+    };
+    ordered[at + 1..]
+        .iter()
+        .take_while(|item| {
+            matches!(item, OrderedItem::Project { depth, is_child: true, .. } if *depth > own_depth)
+        })
+        .count()
+}
+
+// ─── 过滤展平（行内筛选 / 隐藏非工作的项目） ────────────
+
+/// [`filter_ordered_tree`] 怎么对待分组的折叠态（两种都不改写配置里的 `collapsed`）。
+#[derive(Debug, Clone, Copy)]
+pub enum FilterFolds<'a> {
+    /// 全展开视角：折叠分组里的命中项也铺出来，保留的分组行 `collapsed` 恒为 `false`。
+    /// 行内筛选用 —— 它是临时的，命中项必须一眼看得见。
+    ExpandAll,
+    /// 认真实折叠态：折着的分组只留组名行（`collapsed` 为真实值，`count` 仍是剪枝后的
+    /// 项目数）。「隐藏非工作的项目」用 —— 它是长期开着的浏览视图，折叠得照常能用。
+    ///
+    /// `force_open` 里的折叠分组临时照样输出子项，供收起动画画最后一程（同
+    /// [`get_ordered_tree_with_open_groups`]）。
+    Respect { force_open: &'a HashSet<String> },
+}
 
 /// 按状态条件与关键词过滤项目树，返回剪枝后的展平列表。
 ///
 /// 语义要点：
-/// - **以全展开视角遍历**：折叠分组与折叠 worktree 簇若包含命中项会自动呈现，但不改写
-///   配置里的 `collapsed`；
+/// - 分组折叠态按 `folds` 处理（见 [`FilterFolds`]）；worktree 簇一律铺开，要认折叠由调用方
+///   再过一道 [`filter_collapsed_worktrees`]；
 /// - `status_ok(project_id)`：项目是否满足状态芯片筛选（如「全部」「AI 活跃」「远程」）；
 /// - `text_active` + `project_text_match` / `group_text_match`：
 ///   - 分组名命中关键词时，该分组下所有满足 `status_ok` 的项目均视为命中；
 ///   - 父项目命中时，连同旗下满足 `status_ok` 的 worktree 后代一并保留；
 ///   - 仅 worktree 子项目命中时，保留其祖先父项目作为上下文头，仅挂命中的子项；
-/// - 不含任何保留项目的分组整组裁掉；保留的分组行 `collapsed` 恒为 `false`，`count` 为
-///   当前过滤结果中该分组保留的项目总数（含子组与保留的 worktree）。
+/// - 不含任何保留项目的分组整组裁掉；保留的分组行 `count` 为当前过滤结果中该分组保留的
+///   项目总数（含子组与保留的 worktree，与折叠与否无关）。
 pub fn filter_ordered_tree(
     config: &AppConfig,
+    folds: FilterFolds<'_>,
     status_ok: &dyn Fn(&str) -> bool,
     text_active: bool,
     project_text_match: &dyn Fn(&str) -> bool,
@@ -1047,6 +1082,7 @@ pub fn filter_ordered_tree(
         parent_group_id: Option<&str>,
         inherited_group_hit: bool,
         config: &AppConfig,
+        folds: FilterFolds<'_>,
         children_by_parent: &[(String, Vec<String>)],
         status_ok: &dyn Fn(&str) -> bool,
         text_active: bool,
@@ -1068,6 +1104,7 @@ pub fn filter_ordered_tree(
                         Some(&group.id),
                         group_hit,
                         config,
+                        folds,
                         children_by_parent,
                         status_ok,
                         text_active,
@@ -1076,15 +1113,24 @@ pub fn filter_ordered_tree(
                         seen,
                     );
                     if kept > 0 {
+                        let (collapsed, show_children) = match folds {
+                            FilterFolds::ExpandAll => (false, true),
+                            FilterFolds::Respect { force_open } => (
+                                group.collapsed,
+                                !group.collapsed || force_open.contains(&group.id),
+                            ),
+                        };
                         out.push(OrderedItem::Group {
                             id: group.id.clone(),
                             name: group.name.clone(),
-                            collapsed: false,
+                            collapsed,
                             count: kept,
                             depth,
                             parent_group_id: parent_group_id.map(str::to_string),
                         });
-                        out.extend(child_rows);
+                        if show_children {
+                            out.extend(child_rows);
+                        }
                         total_projects += kept;
                     }
                 }
@@ -1121,6 +1167,7 @@ pub fn filter_ordered_tree(
         None,
         false,
         config,
+        folds,
         &children_by_parent,
         status_ok,
         text_active,
@@ -2184,8 +2231,14 @@ mod tests {
         let config = config_with(projects, Some(tree));
 
         // 1) 仅 worktree 子项命中：带出折叠的 g_work 与父项目 p_main，仅挂 wt_hit；裁掉 g_empty 与 p_solo
-        let filtered =
-            filter_ordered_tree(&config, &|_| true, true, &|id| id == "wt_hit", &|_| false);
+        let filtered = filter_ordered_tree(
+            &config,
+            FilterFolds::ExpandAll,
+            &|_| true,
+            true,
+            &|id| id == "wt_hit",
+            &|_| false,
+        );
         assert_eq!(
             filtered.iter().map(|i| i.id()).collect::<Vec<_>>(),
             vec!["g_work", "p_main", "wt_hit"]
@@ -2202,6 +2255,7 @@ mod tests {
         // 2) 分组名命中 + 状态过滤：保留该组所有满足状态的项目及其 worktree
         let by_group = filter_ordered_tree(
             &config,
+            FilterFolds::ExpandAll,
             &|id| id == "p_other" || id == "wt_hit",
             true,
             &|_| false,
@@ -2215,6 +2269,7 @@ mod tests {
         // 3) 纯状态过滤（无关键词）：仅父项目满足状态，不带出未满足状态的子项
         let by_status = filter_ordered_tree(
             &config,
+            FilterFolds::ExpandAll,
             &|id| id == "p_main" || id == "p_solo",
             false,
             &|_| false,
@@ -2224,5 +2279,114 @@ mod tests {
             by_status.iter().map(|i| i.id()).collect::<Vec<_>>(),
             vec!["g_work", "p_main", "p_solo"]
         );
+    }
+
+    #[test]
+    fn 过滤认折叠态时折着的组只留组名行且计数不变() {
+        let tree = vec![
+            collapsed_group(
+                "g_shut",
+                vec![
+                    proj("p_main"),
+                    proj("p_miss"),
+                    collapsed_group("g_inner", vec![proj("p_deep")]),
+                ],
+            ),
+            group("g_open", vec![proj("p_open")]),
+            collapsed_group("g_empty", vec![proj("p_miss2")]),
+        ];
+        let projects = vec![
+            project_cfg("p_main", None),
+            project_cfg("wt_hit", Some("p_main")),
+            project_cfg("wt_miss", Some("p_main")),
+            project_cfg("p_miss", None),
+            project_cfg("p_deep", None),
+            project_cfg("p_open", None),
+            project_cfg("p_miss2", None),
+        ];
+        let config = config_with(projects, Some(tree));
+        let status_ok = |id: &str| matches!(id, "p_main" | "wt_hit" | "p_deep" | "p_open");
+        let rows = |folds: FilterFolds<'_>| {
+            filter_ordered_tree(&config, folds, &status_ok, false, &|_| false, &|_| false)
+        };
+        let ids = |rows: &[OrderedItem]| {
+            rows.iter()
+                .map(|i| i.id().to_string())
+                .collect::<Vec<String>>()
+        };
+
+        // 折着的组：子项不铺、也不会被兜底逻辑当孤儿甩到列表底部；没有命中项的组照样裁掉
+        let none = HashSet::new();
+        let shut = rows(FilterFolds::Respect { force_open: &none });
+        assert_eq!(ids(&shut), vec!["g_shut", "g_open", "p_open"]);
+        assert!(matches!(
+            shut[0],
+            OrderedItem::Group {
+                collapsed: true,
+                count: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            shut[1],
+            OrderedItem::Group {
+                collapsed: false,
+                count: 1,
+                ..
+            }
+        ));
+
+        // 收起动画最后一程：只放开点名的那一层，仍标记收起态、仍只出剪枝后的行
+        let force: HashSet<String> = ["g_shut".to_string()].into_iter().collect();
+        let closing = rows(FilterFolds::Respect { force_open: &force });
+        assert_eq!(
+            ids(&closing),
+            vec!["g_shut", "p_main", "wt_hit", "g_inner", "g_open", "p_open"]
+        );
+        assert!(matches!(
+            closing[0],
+            OrderedItem::Group {
+                collapsed: true,
+                count: 3,
+                ..
+            }
+        ));
+
+        // 全展开视角不受折叠态影响
+        assert_eq!(
+            ids(&rows(FilterFolds::ExpandAll)),
+            vec![
+                "g_shut", "p_main", "wt_hit", "g_inner", "p_deep", "g_open", "p_open"
+            ]
+        );
+    }
+
+    #[test]
+    fn 展平表里数得出某项目实际带着几行worktree() {
+        let projects = vec![
+            project_cfg("p", None),
+            project_cfg("wt1", Some("p")),
+            project_cfg("wt1_sub", Some("wt1")),
+            project_cfg("wt2", Some("p")),
+            project_cfg("q", None),
+        ];
+        let config = config_with(projects, Some(vec![proj("p"), proj("q")]));
+        let all = get_ordered_tree(&config);
+        assert_eq!(worktree_rows_under(&all, "p"), 3);
+        assert_eq!(worktree_rows_under(&all, "wt1"), 1);
+        assert_eq!(worktree_rows_under(&all, "wt2"), 0);
+        assert_eq!(worktree_rows_under(&all, "q"), 0);
+        assert_eq!(worktree_rows_under(&all, "查无此项"), 0);
+
+        // 剪掉一部分后按剩下的数
+        let kept = filter_ordered_tree(
+            &config,
+            FilterFolds::ExpandAll,
+            &|id| matches!(id, "p" | "wt2"),
+            false,
+            &|_| false,
+            &|_| false,
+        );
+        assert_eq!(worktree_rows_under(&kept, "p"), 1);
     }
 }

@@ -87,7 +87,7 @@ use crate::i18n::{t, tr};
 use crate::menu::{self, MenuEntry, MenuItem};
 use crate::modal;
 use crate::pane_preview::{self, MiniLayout};
-use crate::project_tree::{self, MAX_DEPTH, OrderedItem, ProjectClusterRole};
+use crate::project_tree::{self, FilterFolds, MAX_DEPTH, OrderedItem, ProjectClusterRole};
 use crate::store::{AppStore, StoreEvent};
 use crate::terminal_area::{SwitchClick, SwitchClickGuard, click_count, click_position};
 use crate::tree::StatusLight;
@@ -2541,8 +2541,12 @@ impl ProjectList {
         self.filter_mode != ProjectFilterMode::All || !self.filter_query_lower(cx).is_empty()
     }
 
-    /// 项目列表是否处于剪枝过滤视图（「隐藏非工作的项目」或行内筛选任一生效）。
-    fn is_filtered_view(&self, cx: &App) -> bool {
+    /// 项目列表是否处于剪枝视图（「隐藏非工作的项目」或行内筛选任一生效）：有行没铺出来，
+    /// 拖放一律禁用，免得照着残缺的列表拖乱真实树序。
+    ///
+    /// ⚠️ 折叠**不看**这个：只有行内筛选（[`Self::is_inline_filtering`]）才临时全展开、禁折叠。
+    /// 「隐藏非工作的项目」会长期开着，折叠照常能用，与常规态共用同一份折叠状态。
+    fn is_pruned_view(&self, cx: &App) -> bool {
         self.store.read(cx).hide_non_working_projects() || self.is_inline_filtering(cx)
     }
 
@@ -2679,23 +2683,54 @@ impl ProjectList {
 
     /// 当前侧栏可见的展平列表：
     /// - 常规态：在 `get_ordered_tree` 基础上裁掉折叠着的 worktree 子项；
-    /// - 过滤态（「隐藏非工作的项目」或行内筛选生效）：以临时全展开视角保留树形结构并剪枝，
+    /// - 「隐藏非工作的项目」：剪掉非工作项目，分组与 worktree 的折叠照常生效；
+    /// - 行内筛选生效（与上一条叠加时以它为准）：以临时全展开视角保留树形结构并剪枝，
     ///   绝不改写原树折叠态。
     ///
     /// 渲染、揭示行号、焦点同步、完成标同步与键盘导航共用同一份结果。
     fn visible_ordered(&self, store: &AppStore, cx: &App) -> Vec<OrderedItem> {
+        self.folded_rows(store, &HashSet::new(), &self.collapsed_worktrees, cx)
+    }
+
+    /// [`Self::visible_ordered`] 的本体，折叠口径由调用方给：`open_groups` 里的折叠分组临时
+    /// 照样铺出子项（收起动画最后一程），`collapsed_worktrees` 是按收起处理的 worktree 父项目。
+    fn folded_rows(
+        &self,
+        store: &AppStore,
+        open_groups: &HashSet<String>,
+        collapsed_worktrees: &HashSet<String>,
+        cx: &App,
+    ) -> Vec<OrderedItem> {
+        if self.is_inline_filtering(cx) {
+            return self.pruned_rows(store, FilterFolds::ExpandAll, cx);
+        }
+        let rows = if store.hide_non_working_projects() {
+            let folds = FilterFolds::Respect {
+                force_open: open_groups,
+            };
+            self.pruned_rows(store, folds, cx)
+        } else {
+            project_tree::get_ordered_tree_with_open_groups(store.config(), open_groups)
+        };
+        project_tree::filter_collapsed_worktrees(rows, store.projects(), collapsed_worktrees)
+    }
+
+    /// 只有「隐藏非工作的项目」在生效（没叠行内筛选）时，把留下来的行不看折叠全铺开的那份表：
+    /// 栏头命中数、worktree 胶囊计数、折叠聚合灯与「有没有东西可折」都按它算，折叠不影响这些数，
+    /// 藏起来的项目也不计入。其余情形 `None`。
+    fn hide_only_rows(&self, store: &AppStore, cx: &App) -> Option<Vec<OrderedItem>> {
+        (store.hide_non_working_projects() && !self.is_inline_filtering(cx))
+            .then(|| self.pruned_rows(store, FilterFolds::ExpandAll, cx))
+    }
+
+    /// 按「隐藏非工作的项目」与行内筛选条件剪枝后的展平表，分组折叠口径由 `folds` 定，
+    /// worktree 簇一律铺开。
+    fn pruned_rows(&self, store: &AppStore, folds: FilterFolds<'_>, cx: &App) -> Vec<OrderedItem> {
         let query_lower = self.filter_query_lower(cx);
         let text_active = !query_lower.is_empty();
-        let hide_non_working = store.hide_non_working_projects();
-        if !hide_non_working && self.filter_mode == ProjectFilterMode::All && !text_active {
-            let ordered = project_tree::get_ordered_tree(store.config());
-            return project_tree::filter_collapsed_worktrees(
-                ordered,
-                store.projects(),
-                &self.collapsed_worktrees,
-            );
-        }
-        let working_ids = hide_non_working.then(|| store.working_project_ids());
+        let working_ids = store
+            .hide_non_working_projects()
+            .then(|| store.working_project_ids());
         let active_id = store.active_project_id.as_deref();
         let mode = self.filter_mode;
         let status_ok = |pid: &str| -> bool {
@@ -2753,6 +2788,7 @@ impl ProjectList {
         };
         project_tree::filter_ordered_tree(
             store.config(),
+            folds,
             &status_ok,
             text_active,
             &project_text_match,
@@ -2762,8 +2798,33 @@ impl ProjectList {
 
     /// 栏头「全部折叠 / 全部展开」的当前方向：`true` = 存在任意展开分组或展开 worktree 簇
     /// （点一下全部折叠），`false` = 已全折（点一下全部展开）。
-    fn any_foldable_expanded(&self, store: &AppStore) -> (bool, bool) {
+    ///
+    /// 「隐藏非工作的项目」开着时只看留下来的分组与 worktree 簇，免得方向被看不见的组带偏、
+    /// 点下去眼前没动静；真正执行时仍是全部一起翻（折叠状态两边共用）。
+    fn any_foldable_expanded(&self, store: &AppStore, cx: &App) -> (bool, bool) {
         let tree = store.config().project_tree.as_deref().unwrap_or(&[]);
+        if let Some(rows) = self.hide_only_rows(store, cx) {
+            let mut has_any = false;
+            let mut any_expanded = false;
+            for item in &rows {
+                let expanded = match item {
+                    OrderedItem::Group { id, .. } => {
+                        project_tree::find_group_in_tree(tree, id).is_some_and(|g| !g.collapsed)
+                    }
+                    OrderedItem::Project {
+                        id,
+                        is_child: false,
+                        ..
+                    } if project_tree::worktree_rows_under(&rows, id) > 0 => {
+                        !self.collapsed_worktrees.contains(id)
+                    }
+                    OrderedItem::Project { .. } => continue,
+                };
+                has_any = true;
+                any_expanded |= expanded;
+            }
+            return (has_any, any_expanded);
+        }
         let has_group = project_tree::has_any_group(tree);
         let wt_parents: Vec<&str> = store
             .projects()
@@ -2787,7 +2848,7 @@ impl ProjectList {
 
     /// 一键全部折叠或全部展开（同步驱动全部分组与 worktree 簇的箭头与抽屉动画）。
     fn toggle_all_folds(&mut self, cx: &mut Context<Self>) {
-        let (has_any, any_expanded) = self.any_foldable_expanded(self.store.read(cx));
+        let (has_any, any_expanded) = self.any_foldable_expanded(self.store.read(cx), cx);
         if !has_any {
             return;
         }
@@ -2844,6 +2905,16 @@ impl ProjectList {
         self.close_preview(cx);
         self.store
             .update(cx, |store, cx| store.toggle_group_collapse(id, cx));
+    }
+
+    /// 这个项目名下有没有可折的 worktree 子项。「隐藏非工作的项目」开着时只数留下来的：
+    /// 子项全被藏起来的父项目没东西可折。
+    fn has_worktree_rows(&self, project_id: &str, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        match self.hide_only_rows(store, cx) {
+            Some(rows) => project_tree::worktree_rows_under(&rows, project_id) > 0,
+            None => !project_tree::worktree_descendants(store.projects(), project_id).is_empty(),
+        }
     }
 
     /// 折叠 / 展开某个父项目下挂的 worktree 子项，同步触发箭头旋转与微容器高度抽屉动画。
@@ -3044,12 +3115,10 @@ impl ProjectList {
                 self.close_filter(true, window, cx);
             }
             "left" if !event.keystroke.modifiers.modified() => {
-                let has_children =
-                    !project_tree::worktree_descendants(self.store.read(cx).projects(), id)
-                        .is_empty();
+                let has_children = self.has_worktree_rows(id, cx);
                 if has_children
                     && !self.collapsed_worktrees.contains(id)
-                    && !self.is_filtered_view(cx)
+                    && !self.is_inline_filtering(cx)
                 {
                     cx.stop_propagation();
                     self.toggle_worktree_collapse(id, cx);
@@ -3059,12 +3128,10 @@ impl ProjectList {
                 }
             }
             "right" if !event.keystroke.modifiers.modified() => {
-                let has_children =
-                    !project_tree::worktree_descendants(self.store.read(cx).projects(), id)
-                        .is_empty();
+                let has_children = self.has_worktree_rows(id, cx);
                 if has_children
                     && self.collapsed_worktrees.contains(id)
-                    && !self.is_filtered_view(cx)
+                    && !self.is_inline_filtering(cx)
                 {
                     cx.stop_propagation();
                     self.toggle_worktree_collapse(id, cx);
@@ -3096,7 +3163,7 @@ impl ProjectList {
         match event.keystroke.key.as_str() {
             "enter" | "space" => {
                 cx.stop_propagation();
-                if !self.is_filtered_view(cx) {
+                if !self.is_inline_filtering(cx) {
                     self.toggle_group_with_anim(id, collapsed, cx);
                 }
             }
@@ -3110,7 +3177,7 @@ impl ProjectList {
             }
             "left" if plain => {
                 cx.stop_propagation();
-                if !collapsed && !self.is_filtered_view(cx) {
+                if !collapsed && !self.is_inline_filtering(cx) {
                     self.toggle_group_with_anim(id, false, cx);
                 } else {
                     self.move_row_focus(id, RowNav::Parent, window, cx);
@@ -3118,7 +3185,7 @@ impl ProjectList {
             }
             "right" if plain => {
                 cx.stop_propagation();
-                if collapsed && !self.is_filtered_view(cx) {
+                if collapsed && !self.is_inline_filtering(cx) {
                     self.toggle_group_with_anim(id, true, cx);
                 } else {
                     self.move_row_focus(id, RowNav::FirstChild, window, cx);
@@ -4062,7 +4129,6 @@ impl Render for ProjectList {
         let external = self.external.as_ref().map(|e| e.kind);
         let inline_filtering = self.is_inline_filtering(cx);
         let hide_non_working = self.store.read(cx).hide_non_working_projects();
-        let filtered_view = hide_non_working || inline_filtering;
         let query_lower = self.filter_query_lower(cx);
 
         let (ordered, total_projects, has_any_tree_item) = {
@@ -4097,7 +4163,11 @@ impl Render for ProjectList {
             self.filter_reveal.jump(false);
             self.pending_filter_focus = false;
         }
-        let matched_projects = ordered
+        // 命中数按「留下来多少」算，与折没折起来无关
+        let hide_only_rows = self.hide_only_rows(self.store.read(cx), cx);
+        let matched_projects = hide_only_rows
+            .as_ref()
+            .unwrap_or(&ordered)
             .iter()
             .filter(|item| matches!(item, OrderedItem::Project { .. }))
             .count();
@@ -4144,9 +4214,10 @@ impl Render for ProjectList {
         } else {
             self.render_rows(
                 ordered,
+                hide_only_rows.as_deref(),
                 dragging.as_deref(),
                 drag_active,
-                filtered_view,
+                inline_filtering,
                 &query_lower,
                 window,
                 cx,
@@ -4271,6 +4342,7 @@ impl ProjectList {
         let id_empty_move = id.clone();
         let id_empty_drop = id.clone();
         let id_add_btn = id.clone();
+        let id_sel = id.clone();
         let name_drag = name.clone();
         let row_menu = row.clone();
         let this = cx.entity();
@@ -4308,10 +4380,12 @@ impl ProjectList {
         };
 
         let show_actions = hovered && editing.is_none() && !drag_active;
+        let reorderable = !self.is_pruned_view(cx);
         let show_empty_hint = !collapsed && count == 0 && !filtering;
 
         let group_bar = div()
             .id(SharedString::from(format!("group-{id}")))
+            .debug_selector(move || format!("group-{id_sel}"))
             .relative()
             // 分组行同样可 Tab 可聚焦(原版 `tabIndex={0}` + `role=treeitem`)
             .when_some(focus, |el, focus| el.track_focus(&focus).tab_index(0))
@@ -4379,7 +4453,7 @@ impl ProjectList {
                 })
             })
             .wave_rounded(px(6.0))
-            .when(!filtering, |el| {
+            .when(reorderable, |el| {
                 let id_drag_payload = id_drag.clone();
                 let id_move = id_move.clone();
                 let id_drop = id_drop.clone();
@@ -4415,8 +4489,8 @@ impl ProjectList {
                 if event.is_keyboard() {
                     return;
                 }
-                // 编辑态与过滤态里点分组不切换真实折叠状态
-                if this.editing.is_some() || this.is_filtered_view(cx) {
+                // 编辑态与行内筛选（临时全展开）里点分组不切换真实折叠状态
+                if this.editing.is_some() || this.is_inline_filtering(cx) {
                     return;
                 }
                 this.toggle_group_with_anim(&id_toggle, collapsed, cx);
@@ -4682,10 +4756,14 @@ impl ProjectList {
     /// 列表本体:`get_ordered_tree` 展平出来的分组行 / 项目行逐条铺开。
     /// 静止时 1:1 扁平输出（不破坏 `scroll_to_item` 行号）；仅刚翻态仍在飞的分组与
     /// worktree 簇临时包进 `HeightReveal` 裁剪窗；尾部附带弹性空白区（右键 / 顶层末尾拖放）。
+    ///
+    /// `filtering` 只指行内筛选（临时全展开、折叠停用）；「隐藏非工作的项目」单独生效时
+    /// 折叠照常，`hide_only_rows` 是那时留下来的全部行（见 [`Self::hide_only_rows`]）。
     #[allow(clippy::too_many_arguments)]
     fn render_rows(
         &self,
         ordered: Vec<OrderedItem>,
+        hide_only_rows: Option<&[OrderedItem]>,
         dragging: Option<&str>,
         drag_active: bool,
         filtering: bool,
@@ -4718,25 +4796,47 @@ impl ProjectList {
             for pid in &closing_wt {
                 effective_wt.remove(pid);
             }
-            let base = if closing_groups.is_empty() {
-                project_tree::get_ordered_tree(store_ref.config())
-            } else {
-                project_tree::get_ordered_tree_with_open_groups(store_ref.config(), &closing_groups)
-            };
-            let filtered =
-                project_tree::filter_collapsed_worktrees(base, store_ref.projects(), &effective_wt);
-            (filtered, effective_wt)
+            let rows = self.folded_rows(store_ref, &closing_groups, &effective_wt, cx);
+            (rows, effective_wt)
         } else if filtering {
             (ordered, HashSet::new())
         } else {
             (ordered, self.collapsed_worktrees.clone())
         };
 
-        let roles = project_tree::compute_cluster_roles(
+        let mut roles = project_tree::compute_cluster_roles(
             &render_ordered,
             store_ref.projects(),
             &effective_collapsed_wt,
         );
+        // 「隐藏非工作的项目」下，胶囊计数改按留下来的 worktree 数；一个都没留下就没东西可折，
+        // 当普通独立项目画
+        if let Some(rows) = hide_only_rows {
+            for (item, role) in render_ordered.iter().zip(roles.iter_mut()) {
+                let OrderedItem::Project { id, .. } = item else {
+                    continue;
+                };
+                if let Some(
+                    ProjectClusterRole::ExpandedParent { child_count }
+                    | ProjectClusterRole::CollapsedParent { child_count },
+                ) = role
+                {
+                    *child_count = project_tree::worktree_rows_under(rows, id);
+                    if *child_count == 0 {
+                        *role = Some(ProjectClusterRole::Standalone);
+                    }
+                }
+            }
+        }
+        // 折叠聚合灯只汇总展开后看得到的项目，免得亮着灯点开却找不到是谁
+        let kept_ids: Option<HashSet<&str>> =
+            hide_only_rows.map(|rows| rows.iter().map(ordered_item_id).collect());
+        let keep_visible = |mut ids: Vec<String>| -> Vec<String> {
+            if let Some(kept) = kept_ids.as_ref() {
+                ids.retain(|id| kept.contains(id.as_str()));
+            }
+            ids
+        };
         // 活动项目落在某个展开微容器内（父项目或其任意可见子项）→ 给该微容器外框叠微弱 accent
         let active_clusters: HashSet<String> = active
             .as_deref()
@@ -4788,11 +4888,11 @@ impl ProjectList {
                     ..
                 } => {
                     let collapsed_summary = if collapsed && !filtering {
-                        let desc_ids = project_tree::group_descendant_project_ids(
+                        let desc_ids = keep_visible(project_tree::group_descendant_project_ids(
                             &tree_snapshot,
                             store_ref.projects(),
                             &id,
-                        );
+                        ));
                         Self::summarize_projects(store_ref, active.as_deref(), &desc_ids)
                     } else {
                         CollapsedSummary::default()
@@ -4862,7 +4962,8 @@ impl ProjectList {
                     };
                     let collapsed_summary = if !filtering && self.collapsed_worktrees.contains(&id)
                     {
-                        let desc_ids = project_tree::worktree_descendants(store.projects(), &id);
+                        let desc_ids =
+                            keep_visible(project_tree::worktree_descendants(store.projects(), &id));
                         Self::summarize_projects(store, active.as_deref(), &desc_ids)
                     } else {
                         CollapsedSummary::default()
@@ -5073,7 +5174,8 @@ impl ProjectList {
             cx,
         );
 
-        let bottom_zone = (!filtering).then(|| self.render_bottom_drop_zone(drag_active, cx));
+        let bottom_zone =
+            (!self.is_pruned_view(cx)).then(|| self.render_bottom_drop_zone(drag_active, cx));
 
         div()
             .id("project-list-rows")
@@ -5155,7 +5257,7 @@ impl ProjectList {
         inline_filtering: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (has_foldable, any_expanded) = self.any_foldable_expanded(self.store.read(cx));
+        let (has_foldable, any_expanded) = self.any_foldable_expanded(self.store.read(cx), cx);
         let filtered_view = hide_non_working || inline_filtering;
         let filter_active = self.filter_open || inline_filtering;
 
@@ -5244,9 +5346,9 @@ impl ProjectList {
                     .flex_none()
                     .gap(px(2.0))
                     // 条件显隐的「折叠/展开全部」放在最左侧：右侧工具栏右对齐，
-                    // 这样点击「隐藏非工作」或「搜索」触发 `filtered_view` 时，
+                    // 这样行内筛选生效、或「隐藏非工作」后没剩下可折的东西而收起它时，
                     // 眼睛 / 放大镜 / + 三颗高频按钮原地不动（零布局位移）。
-                    .when(has_foldable && !filtered_view, |el| {
+                    .when(has_foldable && !inline_filtering, |el| {
                         let (icon, tip) = if any_expanded {
                             (ICON_COLLAPSE_ALL, t("projectList", "header.collapseAll"))
                         } else {
@@ -5254,6 +5356,7 @@ impl ProjectList {
                         };
                         el.child(
                             header_btn("project-header-fold-all", false)
+                                .debug_selector(|| "project-header-fold-all".into())
                                 .tip(tip)
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.toggle_all_folds(cx);
@@ -5841,6 +5944,7 @@ impl ProjectList {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let id_toggle = parent_id.to_string();
+        let id_sel = parent_id.to_string();
         let chevron_key = format!("wt:{parent_id}");
         let turns =
             self.chevrons
@@ -5870,6 +5974,7 @@ impl ProjectList {
 
         div()
             .id(SharedString::from(format!("wt-toggle-{parent_id}")))
+            .debug_selector(move || format!("wt-toggle-{id_sel}"))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -5994,7 +6099,6 @@ impl ProjectList {
         is_active: bool,
         tooltip: String,
         dragging: Option<&str>,
-        filtering: bool,
         tree: &[ProjectTreeItem],
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -6061,8 +6165,8 @@ impl ProjectList {
                 }
                 cx.notify();
             }))
-            // 筛选激活时禁拖放，防止在残缺视图里拖乱真实树序
-            .when(!filtering, |el| {
+            // 剪枝视图里禁拖放，防止照着残缺的列表拖乱真实树序
+            .when(!self.is_pruned_view(cx), |el| {
                 let id_drag = id.clone();
                 let id_move = id_move.clone();
                 let id_drop = id_drop.clone();
@@ -6157,7 +6261,6 @@ impl ProjectList {
         in_expanded_cluster: bool,
         show_done_tag: bool,
         dragging: Option<&str>,
-        filtering: bool,
         tree: &[ProjectTreeItem],
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -6188,40 +6291,32 @@ impl ProjectList {
             ui::text_secondary()
         };
 
-        self.project_row_interactions(
-            row,
-            is_active,
-            row.path.clone(),
-            dragging,
-            filtering,
-            tree,
-            cx,
-        )
-        .relative()
-        .flex()
-        .items_center()
-        .gap(px(7.0))
-        .pl(px(pl))
-        .pr(px(pr))
-        .py(px(if in_expanded_cluster { 5.0 } else { 5.5 }))
-        // 微容器内父行不再画底部硬分隔线：透明 1px 内框保证与普通项目行左右像素级对齐，
-        // 树形竖轨直接从父图标下方自然承接，键盘聚焦时则完整浮现四边聚焦环
-        .rounded(px(if in_expanded_cluster {
-            CLUSTER_INNER_RADIUS
-        } else {
-            6.0
-        }))
-        .border_1()
-        .border_color(border_color)
-        .text_size(ui::font_px(13.0))
-        .text_color(text_color)
-        .when_some(row_tint, |el, bg| el.bg(bg))
-        .when(!is_active, |el| {
-            el.hover(|el| {
-                el.bg(ui::with_alpha(ui::text_primary(), 0.045))
-                    .text_color(ui::text_primary())
+        self.project_row_interactions(row, is_active, row.path.clone(), dragging, tree, cx)
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .pl(px(pl))
+            .pr(px(pr))
+            .py(px(if in_expanded_cluster { 5.0 } else { 5.5 }))
+            // 微容器内父行不再画底部硬分隔线：透明 1px 内框保证与普通项目行左右像素级对齐，
+            // 树形竖轨直接从父图标下方自然承接，键盘聚焦时则完整浮现四边聚焦环
+            .rounded(px(if in_expanded_cluster {
+                CLUSTER_INNER_RADIUS
+            } else {
+                6.0
+            }))
+            .border_1()
+            .border_color(border_color)
+            .text_size(ui::font_px(13.0))
+            .text_color(text_color)
+            .when_some(row_tint, |el, bg| el.bg(bg))
+            .when(!is_active, |el| {
+                el.hover(|el| {
+                    el.bg(ui::with_alpha(ui::text_primary(), 0.045))
+                        .text_color(ui::text_primary())
+                })
             })
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6355,7 +6450,7 @@ impl ProjectList {
                 .children(right_status);
 
             let row_el = self
-                .project_row_interactions(&row, is_active, tooltip, dragging, filtering, tree, cx)
+                .project_row_interactions(&row, is_active, tooltip, dragging, tree, cx)
                 .relative()
                 .flex()
                 .items_center()
@@ -6487,7 +6582,6 @@ impl ProjectList {
                 is_expanded_parent,
                 show_done_tag,
                 dragging,
-                filtering,
                 tree,
                 cx,
             )
@@ -6563,7 +6657,7 @@ impl ProjectList {
                     .child(row_el),
             )
             // 子项目不是落点,指示线自然也不该出现在它上下
-            .when(!is_child && !filtering, |el| {
+            .when(!is_child && !self.is_pruned_view(cx), |el| {
                 el.children(self.drop_line(&row.id, DropPosition::Before, group_depth, drag_active))
                     .children(self.drop_line(
                         &row.id,
@@ -6983,8 +7077,14 @@ mod tests {
                 .find(|p| p.id == pid)
                 .is_some_and(|p| project_visible_when_hiding_non_working(pid, p.pinned, &working))
         };
-        let ordered =
-            project_tree::filter_ordered_tree(&config, &status_ok, false, &|_| false, &|_| false);
+        let ordered = project_tree::filter_ordered_tree(
+            &config,
+            FilterFolds::ExpandAll,
+            &status_ok,
+            false,
+            &|_| false,
+            &|_| false,
+        );
 
         let summary: Vec<(&str, usize, bool)> = ordered
             .iter()
@@ -7686,7 +7786,7 @@ mod tests {
         p
     }
 
-    /// 真机 E2E 回归：开启「隐藏非工作的项目」时条件显示的「折叠全部」按钮消失，
+    /// 真机 E2E 回归：开启「隐藏非工作的项目」后没剩下可折的东西时「折叠全部」按钮消失，
     /// 眼睛开关必须留在原位（0px 位移），原地二次点击可立即还原，空态恢复按钮也有效。
     #[gpui::test]
     fn 视图e2e_栏头隐藏非工作按钮切换时零位移且支持空态恢复(
@@ -7880,5 +7980,140 @@ mod tests {
         assert!(vcx.debug_bounds("project-p_work").is_none());
         assert!(vcx.debug_bounds("project-p_parent").is_some());
         assert!(vcx.debug_bounds("project-wt_pin").is_some());
+    }
+
+    /// 等折叠抽屉动画播完（按真实时钟走）；途中逐帧确认藏起来的项目没闪出来。测试窗口没有
+    /// 平台帧循环，`request_animation_frame` 的回调要自己递送，否则收起的最后一程永远停在那。
+    fn settle_folds_without_flash(vcx: &mut gpui::VisualTestContext, hidden: &[&'static str]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            vcx.update(|window, cx| window.simulate_next_frame(cx));
+            draw_project_list_frames(vcx, 1);
+            for row in hidden {
+                assert!(
+                    vcx.debug_bounds(row).is_none(),
+                    "折叠动画途中不该铺出已隐藏的 {row}"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        draw_project_list_frames(vcx, 2);
+    }
+
+    fn click_project_list(vcx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let target = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} 应已渲染"));
+        vcx.simulate_click(target.center(), gpui::Modifiers::none());
+    }
+
+    /// 「隐藏非工作的项目」开着时分组照样能折能展，与常规态共用同一份折叠状态；
+    /// 收起动画途中不闪出被藏起来的项目，命中数不随折叠变化。
+    #[gpui::test]
+    fn 视图e2e_隐藏非工作时分组可折叠并与常规态共用折叠状态(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut config = project_list_e2e_config();
+        config.projects.iter_mut().for_each(|p| {
+            p.pinned = matches!(p.id.as_str(), "p_work" | "p_pin" | "wt_pin");
+        });
+        let (store, view, vcx) = open_project_list_e2e(cx, config);
+        let group_collapsed = |vcx: &gpui::VisualTestContext, id: &str| {
+            store.read_with(vcx, |s, _| {
+                let tree = s.config().project_tree.as_deref().unwrap_or(&[]);
+                project_tree::find_group_in_tree(tree, id)
+                    .expect("分组存在")
+                    .collapsed
+            })
+        };
+        let hidden = ["project-p_idle", "project-wt_idle", "project-p_other"];
+
+        click_project_list(vcx, "project-header-hide-non-working");
+        draw_project_list_frames(vcx, 3);
+        assert!(vcx.debug_bounds("project-p_work").is_some());
+        assert!(
+            vcx.debug_bounds("group-g_other").is_none(),
+            "没留下项目的组整组隐藏"
+        );
+
+        // 点外层组收起：组名行还在，里面的行（含嵌套组）收走，别的组不受影响
+        click_project_list(vcx, "group-g_root");
+        settle_folds_without_flash(vcx, &hidden);
+        assert!(group_collapsed(vcx, "g_root"));
+        assert!(vcx.debug_bounds("group-g_root").is_some());
+        assert!(vcx.debug_bounds("group-g_nested").is_none());
+        assert!(vcx.debug_bounds("project-p_work").is_none());
+        assert!(vcx.debug_bounds("project-p_pin").is_none());
+        assert!(vcx.debug_bounds("project-wt_pin").is_some());
+        // 命中数按留下来的算：p_work / p_pin / p_parent（上下文头）/ wt_pin
+        let matched = view.read_with(vcx, |v, cx| {
+            let rows = v.hide_only_rows(v.store.read(cx), cx).expect("隐藏态");
+            rows.iter()
+                .filter(|item| matches!(item, OrderedItem::Project { .. }))
+                .count()
+        });
+        assert_eq!(matched, 4);
+
+        // 关掉隐藏：同一份折叠状态，组仍收着
+        click_project_list(vcx, "project-header-hide-non-working");
+        draw_project_list_frames(vcx, 3);
+        assert!(vcx.debug_bounds("project-p_other").is_some());
+        assert!(vcx.debug_bounds("project-p_work").is_none());
+
+        // 再开隐藏、点开：行回来
+        click_project_list(vcx, "project-header-hide-non-working");
+        draw_project_list_frames(vcx, 3);
+        click_project_list(vcx, "group-g_root");
+        settle_folds_without_flash(vcx, &hidden);
+        assert!(!group_collapsed(vcx, "g_root"));
+        assert!(vcx.debug_bounds("project-p_work").is_some());
+        assert!(vcx.debug_bounds("project-p_pin").is_some());
+    }
+
+    /// 「隐藏非工作的项目」开着时 worktree 胶囊与栏头「全部折叠 / 展开」照常可用；
+    /// 子项全被藏起来的父项目不画胶囊。
+    #[gpui::test]
+    fn 视图e2e_隐藏非工作时worktree胶囊与全部折叠可用(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut config = project_list_e2e_config();
+        config.projects.iter_mut().for_each(|p| {
+            p.pinned = matches!(p.id.as_str(), "p_pin" | "p_parent" | "wt_pin");
+        });
+        let (store, _view, vcx) = open_project_list_e2e(cx, config);
+        let hidden = ["project-p_idle", "project-wt_idle", "project-p_other"];
+
+        click_project_list(vcx, "project-header-hide-non-working");
+        draw_project_list_frames(vcx, 3);
+
+        // 胶囊收起 / 展开 worktree 子项
+        click_project_list(vcx, "wt-toggle-p_parent");
+        settle_folds_without_flash(vcx, &hidden);
+        assert!(vcx.debug_bounds("project-p_parent").is_some());
+        assert!(vcx.debug_bounds("project-wt_pin").is_none());
+        click_project_list(vcx, "wt-toggle-p_parent");
+        settle_folds_without_flash(vcx, &hidden);
+        assert!(vcx.debug_bounds("project-wt_pin").is_some());
+
+        // 栏头全部折叠 → 只剩组名行；再点一次全部展开
+        click_project_list(vcx, "project-header-fold-all");
+        settle_folds_without_flash(vcx, &hidden);
+        assert!(vcx.debug_bounds("group-g_root").is_some());
+        assert!(vcx.debug_bounds("group-g_wt").is_some());
+        assert!(vcx.debug_bounds("project-p_pin").is_none());
+        assert!(vcx.debug_bounds("project-p_parent").is_none());
+        click_project_list(vcx, "project-header-fold-all");
+        settle_folds_without_flash(vcx, &hidden);
+        assert!(vcx.debug_bounds("project-p_pin").is_some());
+        assert!(vcx.debug_bounds("project-wt_pin").is_some());
+
+        // 唯一留下的 worktree 取消固定 → 父项目还在，但没东西可折，胶囊不画
+        vcx.update(|_, cx| {
+            store.update(cx, |s, cx| s.toggle_project_pinned("wt_pin", cx));
+        });
+        draw_project_list_frames(vcx, 3);
+        assert!(vcx.debug_bounds("project-p_parent").is_some());
+        assert!(vcx.debug_bounds("project-wt_pin").is_none());
+        assert!(vcx.debug_bounds("wt-toggle-p_parent").is_none());
     }
 }
