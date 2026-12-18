@@ -440,10 +440,11 @@ impl Element for VectorIcon {
         for shape in self.shapes.iter().chain(self.overlay.iter()) {
             let subpaths = shape.geom.subpaths();
             let mut builder = match shape.pen {
-                Pen::Fill if shape.geom.even_odd() => PathBuilder::fill()
-                    .with_style(PathStyle::Fill(
-                        FillOptions::default().with_fill_rule(FillRule::EvenOdd),
-                    )),
+                Pen::Fill if shape.geom.even_odd() => {
+                    PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+                        fill_rule: FillRule::EvenOdd,
+                    }))
+                }
                 Pen::Fill => PathBuilder::fill(),
                 // 线宽小于 0.5px 时 lyon 会 tessellate 出近乎空的三角带,
                 // 高 DPI 下反而看不见 —— 兜一个下限

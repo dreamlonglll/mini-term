@@ -114,7 +114,7 @@ https://github.com/user-attachments/assets/8a9c1dca-7289-4ab6-af1f-5158df7368a4
 
 | 层 | 实现 |
 |---|---|
-| 壳 / 渲染 | GPUI（gpui-fast 0.1.17 + gpui-kit 0.10.0；保留模式 GPU 原生渲染，单进程；仅 HTML / PDF 预览按需嵌入系统 WebView） |
+| 壳 / 渲染 | GPUI（gpui-fast 0.1.20 + gpui-kit 0.12.0；保留模式 GPU 原生渲染，单进程；仅 HTML / PDF 预览按需嵌入系统 WebView） |
 | UI | 纯 Rust：gpui-component + 自绘组件 |
 | 终端 | alacritty_terminal（进程内 VT 解析，零 IPC、零序列化）· portable-pty · Windows 随包 ConPTY（Windows Terminal 1.24） |
 | 状态 / 布局 | 单一 Store · 递归 SplitNode 分屏树 |

@@ -7845,6 +7845,41 @@ mod tests {
         assert!(vcx.debug_bounds("project-p_work").is_some());
     }
 
+    /// 水波纹不许按屏幕刷新率要帧（320Hz 屏 + 核显上能把 GPU 顶满）：移入后没有
+    /// `request_animation_frame` 回调，重绘只由限帧节拍推，拍数不超过设定帧率。
+    #[gpui::test]
+    fn 视图e2e_移入水波纹按限帧节拍重绘_不逐帧要帧(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        mt_ui::motion::set_smooth_pulse_fps(60);
+        let (_store, view, vcx) = open_project_list_e2e(cx, project_list_e2e_config());
+        let row = vcx.debug_bounds("project-p_idle").expect("项目行应已渲染");
+        vcx.update(|window, cx| window.simulate_next_frame(cx));
+        vcx.run_until_parked();
+
+        let notified = Rc::new(std::cell::Cell::new(0usize));
+        let counter = notified.clone();
+        let _watch =
+            vcx.update(|_, cx| cx.observe(&view, move |_, _| counter.set(counter.get() + 1)));
+        vcx.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "水波纹不该登记逐帧回调"
+        );
+
+        // 一次推 1ms，共 100ms：60fps 下是 6 拍
+        notified.set(0);
+        for _ in 0..100 {
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(1));
+            vcx.run_until_parked();
+        }
+        let ticks = notified.get();
+        assert!((3..=7).contains(&ticks), "100ms 内重绘了 {ticks} 次");
+    }
+
     /// 悬停未固定项目行（含常规项目与 worktree 子项）显现 Pin 按钮；
     /// 点击 Pin 固定后按钮常驻，且点击事件不冒泡、不误切当前活动项目。
     #[gpui::test]

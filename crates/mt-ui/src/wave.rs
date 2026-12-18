@@ -13,8 +13,9 @@
 //!   `ContentMask` 裁剪，圆角 / 胶囊 / 圆形按钮的扩散波按真实圆角轮廓做凸多边形裁剪，杜绝四角溢出
 //!   成圆角正方形（不要求父元素加 `overflow_hidden`，子菜单/角标/悬浮标签完全不受影响）；hitbox 用
 //!   `HitboxBehavior::Normal` 且监听不 `stop_propagation`；状态挂在 `window.with_element_state`
-//!   随元素生命周期自动回收；只在动画进行中调用 `request_animation_frame`，静止悬停或播完后
-//!   立刻回到 0 帧开销；服从 [`crate::motion::animations_enabled`] 总开关。
+//!   随元素生命周期自动回收；只在动画进行中要下一帧，静止悬停或播完后立刻回到 0 帧开销；
+//!   服从 [`crate::motion::animations_enabled`] 总开关。
+//! - **限帧**：重绘跟随设置页的「前台帧率」、封顶 60fps，不跟屏幕刷新率走（见下文「限帧重绘」）。
 //! - **嵌套防双波纹**：父行与行内小按钮都挂了波纹时，点击事件在 Bubble 阶段由最内层认领并按
 //!   坐标去重，点击小按钮时绝不连带把整行震出一圈波纹。
 
@@ -23,16 +24,16 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element,
-    ElementId, FillOptions, FillRule, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent,
+    AnyElement, App, AsyncApp, BorderStyle, Bounds, ContentMask, Corners, DispatchPhase, Edges,
+    Element, ElementId, EntityId, FillOptions, FillRule, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels, Point, Position,
     ScrollEvent, StatefulInteractiveElement, Style, Styled, Window, fill, point, px, quad, size,
 };
 
 use crate::motion::{
     Easing, WAVE_CLICK_DURATION, WAVE_HOVER_DURATION, WAVE_HOVER_IN_DURATION,
-    WAVE_HOVER_OUT_DURATION, animations_enabled, ease,
+    WAVE_HOVER_OUT_DURATION, animations_enabled, ease, smooth_tick,
 };
 use crate::terminal::rgb8;
 
@@ -80,6 +81,8 @@ thread_local! {
     static WAVE_PALETTE: Cell<WavePalette> = Cell::new(WavePalette::default());
     /// 最近一次被最内层 `WaveLayer` / `WaveBox` 认领的左键按下（嵌套防双波纹）。
     static LAST_CLICK_CLAIM: RefCell<Option<ClickClaim>> = const { RefCell::new(None) };
+    /// 全部波纹共用的限帧节拍（见「限帧重绘」）。
+    static WAVE_FRAMES: RefCell<WaveFrames> = RefCell::new(WaveFrames::default());
 }
 
 /// 同步当前主题的波动配色（与 `ui::set_palette` 同入口）。
@@ -587,6 +590,117 @@ impl WaveState {
 
 type SharedWaveState = Rc<RefCell<WaveState>>;
 
+// ─── 限帧重绘 ────────────────────────────────────────────────
+//
+// 波纹**不用** `Window::request_animation_frame`:它按屏幕刷新率要帧,而一帧就是整窗重画
+// 一遍。鼠标在项目列表 / 文件树上移动时,上一行的波没播完下一行又起,等于一直满帧 ——
+// 320Hz 屏 + 核显上实测能把 GPU 顶到 90% 以上(2026-12-17)。
+//
+// 换成一条全局共用的节拍:还在播的波纹重绘时把自己所在的视图登记进来,到拍一起 notify
+// (同一拍合成一帧),没播完的在那次重绘里重新登记;一拍下来没人登记就收摊,不留常驻定时器。
+// 拍长 = [`smooth_tick`],跟随设置页的「前台帧率」、封顶 60fps,改设置下一拍就生效。
+//
+// 波形按墙钟采样([`click_ripple_frame`] 等只吃已播毫秒数),帧率高低只影响细腻程度,不影响
+// 播多久。移入 / 移出 / 按下那一刻的重绘不经这里、当场画,手感不受限帧影响。
+
+/// 等着下一拍重绘的视图,与它上一次画波纹的时刻。
+#[derive(Default)]
+struct WaveFrames {
+    running: bool,
+    views: Vec<(EntityId, Instant)>,
+}
+
+impl WaveFrames {
+    /// 登记一个还在播波纹的视图;返回要不要起一条新节拍。
+    fn request(&mut self, view: EntityId, now: Instant) -> bool {
+        match self.views.iter_mut().find(|(v, _)| *v == view) {
+            Some((_, painted)) => *painted = now,
+            None => self.views.push((view, now)),
+        }
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    /// 到拍:取走该重绘的视图。`None` = 没人登记了,节拍收摊。
+    ///
+    /// 半拍之内刚画过的(鼠标换行、终端出字之类别的原因带着重绘了)留到下一拍,
+    /// 免得两帧挤在一起、总帧数超出上限。
+    fn take_due(&mut self, now: Instant, tick: Duration) -> Option<Vec<EntityId>> {
+        if self.views.is_empty() {
+            self.running = false;
+            return None;
+        }
+        let mut due = Vec::new();
+        self.views.retain(|(view, painted)| {
+            let hold = now.saturating_duration_since(*painted) < tick / 2;
+            if !hold {
+                due.push(*view);
+            }
+            hold
+        });
+        Some(due)
+    }
+}
+
+/// 离下一拍还有多久。拍点落在 `epoch + k × tick` 的固定网格上,醒晚了的那一点不会逐拍累积;
+/// 不足半拍就跳到再下一拍。
+fn until_next_tick(since_epoch: Duration, tick: Duration) -> Duration {
+    let tick_ns = tick.as_nanos().max(1) as u64;
+    let into = (since_epoch.as_nanos() % u128::from(tick_ns)) as u64;
+    let left = tick_ns - into;
+    Duration::from_nanos(if left < tick_ns / 2 {
+        left + tick_ns
+    } else {
+        left
+    })
+}
+
+/// 要这个视图在下一拍重绘。必须在它的 paint 里调(取的是 `current_view`)。
+fn request_wave_frame(window: &Window, cx: &mut App) {
+    let now = cx.background_executor().now();
+    let start = WAVE_FRAMES.with(|frames| frames.borrow_mut().request(window.current_view(), now));
+    if !start {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let epoch = now;
+        loop {
+            let now = cx.background_executor().now();
+            let wait = until_next_tick(now.saturating_duration_since(epoch), smooth_tick());
+            sleep_for_tick(wait, cx).await;
+            let more = cx.update(|cx| {
+                let now = cx.background_executor().now();
+                let due = WAVE_FRAMES.with(|f| f.borrow_mut().take_due(now, smooth_tick()));
+                // notify 已释放的 view 是无害 no-op
+                for view in due.iter().flatten() {
+                    cx.notify(*view);
+                }
+                due.is_some()
+            });
+            if !more {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// 睡一拍。
+///
+/// ⚠️ Windows 上不能用 `BackgroundExecutor::timer`:它底下是线程池定时器,只按约 15.6ms 的
+/// 系统时钟粒度醒,要 16.7ms 实得约 28ms —— 60fps 会变成 35fps 上下、而且忽快忽慢。
+/// 标准库的 `sleep` 走高精度定时器,误差约 1ms。占住的是一条后台线程,只在有波纹时才有。
+/// 单测里时钟是假的,照用 `timer`,不真睡。
+async fn sleep_for_tick(wait: Duration, cx: &AsyncApp) {
+    let executor = cx.background_executor();
+    if cfg!(windows) && !executor.is_test() {
+        executor
+            .spawn(async move { std::thread::sleep(wait) })
+            .await;
+    } else {
+        executor.timer(wait).await;
+    }
+}
+
 // ─── 共用绘制与事件接线 ──────────────────────────────────────
 
 fn clamped_radius(radius: Pixels, bounds: Bounds<Pixels>) -> Pixels {
@@ -989,9 +1103,9 @@ fn paint_clipped_ellipse_wave(
         if outer_well_inside {
             // 整圈光环完全落在圆角内部：两道同心不相交轮廓用 EvenOdd 一次画完
             let inner = ellipse_polygon(origin, rx_in, ry_in, outer.len());
-            let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(
-                FillOptions::default().with_fill_rule(FillRule::EvenOdd),
-            ));
+            let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+                fill_rule: FillRule::EvenOdd,
+            }));
             push_closed_polygon(&mut builder, bounds.origin, outer);
             push_closed_polygon(&mut builder, bounds.origin, &inner);
             if let Ok(path) = builder.build() {
@@ -1013,6 +1127,7 @@ fn paint_clipped_ellipse_wave(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_wave_effects(
     state_rc: &SharedWaveState,
     hitbox: &Hitbox,
@@ -1021,6 +1136,7 @@ fn paint_wave_effects(
     tint: Option<Hsla>,
     clickable: bool,
     window: &mut Window,
+    cx: &mut App,
 ) {
     if !animations_enabled() {
         return;
@@ -1161,7 +1277,7 @@ fn paint_wave_effects(
 
     // 只在有活跃动效时要下一帧；播完立刻停帧
     if animating {
-        window.request_animation_frame();
+        request_wave_frame(window, cx);
     }
 
     // 挂事件监听：不拦鼠标、不吞事件，只在跨边界或点击时 notify 当前视图
@@ -1355,7 +1471,7 @@ impl Element for WaveLayer {
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
         paint_wave_effects(
             &prepaint.state,
@@ -1365,6 +1481,7 @@ impl Element for WaveLayer {
             self.tint,
             self.clickable,
             window,
+            cx,
         );
     }
 }
@@ -1458,6 +1575,7 @@ impl Element for WaveBox {
             self.tint,
             self.clickable,
             window,
+            cx,
         );
     }
 }
@@ -1620,6 +1738,61 @@ mod tests {
             t0 + Duration::from_millis(4 * 40) + WAVE_CLICK_DURATION + Duration::from_millis(10);
         assert!(!st.prune_and_is_animating(after));
         assert!(st.ripples.is_empty());
+    }
+
+    #[test]
+    fn 限帧_没人登记就收摊_再登记重新起拍() {
+        let tick = Duration::from_micros(16_667);
+        let (a, b) = (EntityId::from(1), EntityId::from(2));
+        let t0 = Instant::now();
+        let mut frames = WaveFrames::default();
+
+        assert!(frames.request(a, t0), "第一个登记的起拍");
+        assert!(!frames.request(b, t0), "在跑就不再起第二条");
+        assert!(!frames.request(a, t0), "同一视图不重复登记");
+        // 到拍一起取走,合成一帧
+        assert_eq!(frames.take_due(t0 + tick, tick), Some(vec![a, b]));
+        // 波播完了没人再登记:收摊
+        assert_eq!(frames.take_due(t0 + tick * 2, tick), None);
+        assert!(frames.request(a, t0 + tick * 3), "收摊后再登记要重新起拍");
+    }
+
+    #[test]
+    fn 限帧_半拍内刚画过的留到下一拍() {
+        let tick = Duration::from_millis(16);
+        let (a, b) = (EntityId::from(1), EntityId::from(2));
+        let t0 = Instant::now();
+        let mut frames = WaveFrames::default();
+        frames.request(a, t0);
+        frames.request(b, t0);
+        // 鼠标换行让 b 在拍点前 4ms 又画了一遍
+        frames.request(b, t0 + Duration::from_millis(12));
+        assert_eq!(frames.take_due(t0 + tick, tick), Some(vec![a]));
+        assert_eq!(frames.take_due(t0 + tick * 2, tick), Some(vec![b]));
+    }
+
+    #[test]
+    fn 限帧_拍点落在固定网格上_醒晚了不累积() {
+        let tick = Duration::from_millis(16);
+        // 起拍那一刻:睡满一拍
+        assert_eq!(until_next_tick(Duration::ZERO, tick), tick);
+        // 晚醒 2ms:下一觉少睡 2ms,仍落回网格
+        assert_eq!(
+            until_next_tick(Duration::from_millis(18), tick),
+            Duration::from_millis(14)
+        );
+        // 晚到不足半拍:跳到再下一拍,不连着画两帧
+        assert_eq!(
+            until_next_tick(Duration::from_millis(29), tick),
+            Duration::from_millis(19)
+        );
+        // 模拟每次都晚醒 1.5ms 跑一秒:拍数仍是 62(1000 / 16)
+        let (mut at, mut ticks) = (Duration::ZERO, 0);
+        while at < Duration::from_secs(1) {
+            at += until_next_tick(at, tick) + Duration::from_micros(1_500);
+            ticks += 1;
+        }
+        assert!((61..=63).contains(&ticks), "一秒 {ticks} 拍");
     }
 
     #[test]
