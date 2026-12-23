@@ -35,19 +35,22 @@
 //! | [`prepare_save`](DocumentSession::prepare_save) | 保存中 / 草稿与 `saved` 相同 | 不存 |
 //! | | 远程刷新在飞 | 代次 +1 作废它 |
 //! | [`begin_save`](DocumentSession::begin_save) | 连接身份失效 | 不存 |
-//! | | 否则 | `saving = true`;清保存错误 / 警告与远程冲突;交出代次与落盘文本(先还原 Tab 再还原行尾) |
+//! | | 否则 | `saving = true`;清保存错误 / 警告与远程冲突;交出代次、落盘文本(先还原 Tab 再还原行尾)与写之前要核对的磁盘指纹(「保留我的」之后、孤儿不核对) |
 //! | [`abort_save_read_only`](DocumentSession::abort_save_read_only) | 远程没有基线 | 撤销保存中,报只读 |
 //! | [`abort_save_source_invalid`](DocumentSession::abort_save_source_invalid) | 取不到当前连接 | 撤销保存中,身份失效 |
 //! | [`settle_save`](DocumentSession::settle_save) | 代次不符 | 丢弃(`saving` 不动) |
 //! | | 相符 | `saving = false` |
-//! | [`on_local_save_result`](DocumentSession::on_local_save_result) | 成功 / 失败 | 收尾 / `save_error` |
+//! | [`on_local_save_result`](DocumentSession::on_local_save_result) | 写成功 | 收尾(换新的磁盘指纹) |
+//! | | 磁盘与指纹对不上 | 没写;外部改动提示条改说「刚才没有保存」,草稿照旧是脏的 |
+//! | | 失败 | `save_error` |
 //! | [`on_remote_save_result`](DocumentSession::on_remote_save_result) | — | 只有写成功才清刷新警告 |
 //! | | 写成功 | 收尾(换新基线,带上清理警告) |
 //! | | 远端已变 | 挂远程冲突 |
 //! | | 失败 | `save_error` |
 //! | 收尾 | — | 按写回文本重算 Tab 映射;`saved = disk = 文本`;记保存时刻;新基线(没有就沿用);清冲突;`save_warning = 清理警告`;按最新草稿重算脏;清外部改动;清孤儿标记 |
 //! | [`on_fs_change`](DocumentSession::on_fs_change) | 还没内容 / 保存后或路径改动后 [`ECHO_WINDOW`] 内 / 已是孤儿 | 不理 |
-//! | | 草稿与 `saved` 不同,或保存中 | 挂外部改动提示条 |
+//! | | 草稿与 `saved` 不同,或保存中 | 挂外部改动提示条;先前那次「保留我的」作废 |
+//! | [`keep_mine`](DocumentSession::keep_mine) | — | 收起外部改动提示条;下一次保存不核对磁盘 |
 //! | | 其余 | 视图静默重载 |
 //! | [`expect_path_change`](DocumentSession::expect_path_change) | — | 记回声时刻(文件树马上要改它的路径) |
 //! | [`on_path_moved`](DocumentSession::on_path_moved) | — | 记回声时刻;清外部改动(孤儿标记留着) |
@@ -66,7 +69,7 @@
 use std::time::{Duration, Instant};
 
 use mt_project::encoding::TextEncoding;
-use mt_project::fs::FileContentResult;
+use mt_project::fs::{DiskStamp, FileContentResult};
 use mt_remote::{RemoteFileBaseline, RemoteFileReadResult, RemoteFileSaveResult};
 
 use crate::i18n::t;
@@ -149,9 +152,9 @@ fn refresh_warning_after_remote_save(
 /// 自己落盘的回声窗口:保存后 2s 内的 `fs-change` 不算「外部修改」
 /// (`FileViewerModal.tsx:280`)。
 ///
-/// 已知边界(原版就有,照抄不改):这 2s 内**真正的**外部修改也会被吞掉
-/// (保存后立刻被 formatter / pre-commit 改写)。不改成内容比对 ——
-/// 那会引入「外部改写结果恰好等于刚保存的内容」的另一类误判。
+/// 已知边界(原版就有,照抄不改):这 2s 内**真正的**外部修改不会马上提示
+/// (保存后立刻被 formatter / pre-commit / agent 改写)。漏掉的由下一次保存兜住 ——
+/// 写之前先核对磁盘指纹,对不上就不写(见 [`LocalSave::ExternalChange`])。
 const ECHO_WINDOW: Duration = Duration::from_millis(2000);
 
 // ─── 远程内容的接缝 ─────────────────────────────────────────────
@@ -198,6 +201,24 @@ impl From<RemoteFileSaveResult> for RemoteSave<RemoteFileReadResult> {
     }
 }
 
+/// 本地写盘的结论(失败另走 `Err`)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LocalSave {
+    /// 写进去了,磁盘现在的指纹
+    Saved(DiskStamp),
+    /// 磁盘上已经不是读进来的那一版,**一个字都没写**
+    ExternalChange,
+}
+
+/// 外部改动提示条为什么挂着。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ExtChange {
+    /// 监听报的
+    Noticed,
+    /// 按了保存,写之前核对出来的:这次没有保存
+    SaveBlocked,
+}
+
 // ─── 状态机 ───────────────────────────────────────────────────
 
 /// [`DocumentSession::begin_load`] 的结论:这次载入走哪条路。
@@ -218,6 +239,8 @@ pub(super) struct SaveStart {
     pub(super) on_disk: String,
     /// 按什么编码写回(读进来时识别的那个;远程文档的编码在基线里,不看这个)
     pub(super) encoding: TextEncoding,
+    /// 写之前磁盘上应当还是这一版;`None` = 直接覆盖(远程文档另有基线,不看这个)
+    pub(super) expected: Option<DiskStamp>,
 }
 
 /// [`DocumentSession::on_refresh_loaded`] 的结论。
@@ -280,7 +303,12 @@ pub(super) struct DocumentSession<R: RemoteContent = RemoteFileReadResult> {
     saving: bool,
     save_error: Option<String>,
     save_warning: Option<String>,
-    ext_changed: bool,
+    ext_changed: Option<ExtChange>,
+    /// 本地文件最后一次读到 / 写进去的那一版的指纹。监听有漏的时候(回声窗口、目录没挂上、
+    /// 事件还在路上),保存靠它认出「磁盘上已经不是我改的那一版」。
+    disk_stamp: Option<DiskStamp>,
+    /// 用户点过「保留我的」:下一次保存不核对 [`Self::disk_stamp`]。之后又有新的外部改动就作废。
+    overwrite_acked: bool,
     last_save_at: Option<Instant>,
     /// 文件树改这个文件路径的时刻(改之前打招呼、改完改指向都记)。之后 [`ECHO_WINDOW`]
     /// 内的监听事件是那次操作自己的回声:旧路径的「删除」、新路径的「新建」都不算外部改动。
@@ -314,7 +342,9 @@ impl<R: RemoteContent> DocumentSession<R> {
             saving: false,
             save_error: None,
             save_warning: None,
-            ext_changed: false,
+            ext_changed: None,
+            disk_stamp: None,
+            overwrite_acked: false,
             last_save_at: None,
             path_echo_at: None,
             orphan: None,
@@ -380,7 +410,7 @@ impl<R: RemoteContent> DocumentSession<R> {
         self.save_warning.as_deref()
     }
 
-    pub(super) fn ext_changed(&self) -> bool {
+    pub(super) fn ext_changed(&self) -> Option<ExtChange> {
         self.ext_changed
     }
 
@@ -407,9 +437,10 @@ impl<R: RemoteContent> DocumentSession<R> {
     }
 
     /// 外部改动提示条的「保留我的」:收起提示条、草稿照旧,下次保存覆盖磁盘上的版本
-    /// (本地保存不比对基线,本来就是覆盖写)。
+    /// (不再核对磁盘指纹)。
     pub(super) fn keep_mine(&mut self) {
-        self.ext_changed = false;
+        self.ext_changed = None;
+        self.overwrite_acked = true;
     }
 
     // ── 文件树改了路径(重命名 / 移动 / 删除,见模块注释「孤儿」) ──────
@@ -428,14 +459,14 @@ impl<R: RemoteContent> DocumentSession<R> {
     /// (新路径上同样没有它)/ 被顶掉的(顶它的那个文件也一起挪了过去)。
     pub(super) fn on_path_moved(&mut self, now: Instant) {
         self.path_echo_at = Some(now);
-        self.ext_changed = false;
+        self.ext_changed = None;
     }
 
     /// 文件被删 / 被顶掉,而页签上还有未保存的修改:标成孤儿,提示条换成那一条。
     pub(super) fn mark_orphan(&mut self, kind: Orphan, now: Instant) {
         self.orphan = Some(kind);
         self.path_echo_at = Some(now);
-        self.ext_changed = false;
+        self.ext_changed = None;
     }
 
     pub(super) fn remote_source_invalid(&self) -> bool {
@@ -541,7 +572,9 @@ impl<R: RemoteContent> DocumentSession<R> {
         self.saved = text.clone();
         self.disk = text.clone();
         self.dirty = false;
-        self.ext_changed = false;
+        self.ext_changed = None;
+        self.disk_stamp = res.stamp;
+        self.overwrite_acked = false;
         self.orphan = None;
         self.save_error = None;
         self.save_warning = None;
@@ -688,10 +721,13 @@ impl<R: RemoteContent> DocumentSession<R> {
         self.save_error = None;
         self.save_warning = None;
         self.remote_conflict = None;
+        // 孤儿的提示条已经说清楚保存会重建 / 覆盖,磁盘上本来就不是读进来的那一版
+        let overwrite = self.overwrite_acked || self.orphan.is_some();
         Some(SaveStart {
             generation: self.load_generation,
             on_disk: self.to_disk_form(text),
             encoding: self.encoding(),
+            expected: self.disk_stamp.filter(|_| !overwrite),
         })
     }
 
@@ -721,12 +757,17 @@ impl<R: RemoteContent> DocumentSession<R> {
     pub(super) fn on_local_save_result(
         &mut self,
         text: String,
-        outcome: Result<(), String>,
+        outcome: Result<LocalSave, String>,
         now: Instant,
         editor_text: impl FnOnce() -> Option<String>,
     ) {
         match outcome {
-            Ok(()) => self.finish_save(text, None, None, now, editor_text),
+            Ok(LocalSave::Saved(stamp)) => {
+                self.disk_stamp = Some(stamp);
+                self.finish_save(text, None, None, now, editor_text);
+            }
+            // 草稿一字未动、仍是脏的;由提示条上的「重新加载 / 对比 / 保留我的」决定去留
+            Ok(LocalSave::ExternalChange) => self.ext_changed = Some(ExtChange::SaveBlocked),
             Err(err) => self.save_error = Some(err),
         }
     }
@@ -773,7 +814,8 @@ impl<R: RemoteContent> DocumentSession<R> {
         self.save_warning = warning;
         // 保存期间用户可能又敲了字:按**最新**草稿重新比对。
         self.dirty = self.draft(editor_text()) != text;
-        self.ext_changed = false;
+        self.ext_changed = None;
+        self.overwrite_acked = false;
         // 写成功了,这个路径上的文件就是它了(删掉的已建回来 / 顶掉的已被覆盖)
         self.orphan = None;
     }
@@ -804,7 +846,9 @@ impl<R: RemoteContent> DocumentSession<R> {
         }
         if self.draft(editor_text()) != self.saved || self.saving {
             // 脏或正在保存:先挂提示条，不能在旧写入尚未收口时重建编辑器。
-            self.ext_changed = true;
+            // 已经在说「刚才没有保存」的不改口:那次保存的改动事件往往随后才到
+            self.ext_changed.get_or_insert(ExtChange::Noticed);
+            self.overwrite_acked = false;
             FsChange::Flagged
         } else {
             // 干净:静默重载跟上磁盘

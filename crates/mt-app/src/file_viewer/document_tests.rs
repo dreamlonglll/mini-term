@@ -135,6 +135,19 @@ fn text(content: &str) -> FileContentResult {
     FileContentResult::text(content.to_string(), TextEncoding::Utf8)
 }
 
+/// 本地写成功的结论。
+fn written(content: &str) -> LocalSave {
+    LocalSave::Saved(DiskStamp::of(content.as_bytes()))
+}
+
+/// 读盘得来的内容:带着那一版的指纹。
+fn from_disk(content: &str) -> FileContentResult {
+    FileContentResult {
+        stamp: Some(DiskStamp::of(content.as_bytes())),
+        ..text(content)
+    }
+}
+
 fn remote(content: &str, baseline: u32) -> FakeRemote {
     FakeRemote {
         content: text(content),
@@ -276,7 +289,7 @@ fn 会话_落基线_归一行尾展开_tab_并清脏与各类提示() {
     doc.on_local_save_result("a!".into(), Err("磁盘满".into()), Instant::now(), || {
         None
     });
-    assert!(doc.is_dirty() && doc.ext_changed() && doc.save_error().is_some());
+    assert!(doc.is_dirty() && doc.ext_changed().is_some() && doc.save_error().is_some());
 
     let Some(LoadStart::Read { generation }) = doc.begin_load(false) else {
         panic!();
@@ -288,7 +301,7 @@ fn 会话_落基线_归一行尾展开_tab_并清脏与各类提示() {
     assert_eq!(doc.disk(), editor);
     assert!(doc.indents_with_tabs());
     assert!(!doc.is_dirty());
-    assert!(!doc.ext_changed());
+    assert_eq!(doc.ext_changed(), None);
     assert!(doc.save_error().is_none() && doc.save_warning().is_none());
     assert!(doc.refresh_warning().is_none());
     assert!(doc.result().is_some());
@@ -592,21 +605,25 @@ fn 会话_本地保存_成功收尾按最新草稿算脏_失败只报错() {
     let save = start_save(&mut doc, "b");
     assert!(doc.settle_save(save.generation));
     // 保存期间用户又敲了一个字
-    doc.on_local_save_result("b".into(), Ok(()), Instant::now(), || Some("bc".into()));
+    doc.on_local_save_result("b".into(), Ok(written("b")), Instant::now(), || {
+        Some("bc".into())
+    });
     assert_eq!(doc.saved(), "b");
     assert_eq!(doc.disk(), "b");
     assert!(doc.is_dirty(), "按最新草稿比对");
-    assert!(!doc.ext_changed(), "收尾清外部改动提示");
+    assert_eq!(doc.ext_changed(), None, "收尾清外部改动提示");
 
     let mut doc = loaded_local("a");
     let save = start_save(&mut doc, "b");
     assert!(doc.settle_save(save.generation));
-    doc.on_local_save_result("b".into(), Ok(()), Instant::now(), || Some("b".into()));
+    doc.on_local_save_result("b".into(), Ok(written("b")), Instant::now(), || {
+        Some("b".into())
+    });
     assert!(!doc.is_dirty());
     // 没有编辑器实体时草稿按基线算,收尾后不脏
     let save = start_save(&mut doc, "c");
     assert!(doc.settle_save(save.generation));
-    doc.on_local_save_result("c".into(), Ok(()), Instant::now(), || None);
+    doc.on_local_save_result("c".into(), Ok(written("c")), Instant::now(), || None);
     assert!(!doc.is_dirty());
 
     let save = start_save(&mut doc, "d");
@@ -616,6 +633,82 @@ fn 会话_本地保存_成功收尾按最新草稿算脏_失败只报错() {
     });
     assert_eq!(doc.save_error(), Some("磁盘满"));
     assert_eq!(doc.saved(), "c", "失败不动基线");
+}
+
+/// 本地保存先核对磁盘:读进来 / 上次写进去的那一版作数;对不上就没写,草稿留着、提示条改口,
+/// 「保留我的」之后才覆盖。
+#[test]
+fn 会话_本地保存_磁盘已被外部改过就不写_保留我的才覆盖() {
+    let mut doc = Session::new();
+    settled_load(&mut doc);
+    doc.apply_local_content(from_disk("a"));
+    doc.on_edit("b");
+    let save = start_save(&mut doc, "b");
+    assert_eq!(save.expected, Some(DiskStamp::of(b"a")));
+    assert!(doc.settle_save(save.generation));
+    doc.on_local_save_result("b".into(), Ok(written("b")), Instant::now(), || {
+        Some("b".into())
+    });
+
+    // 回声窗口里 agent 又改了:监听没提示,这次保存核对出来
+    doc.on_edit("bc");
+    let save = start_save(&mut doc, "bc");
+    assert_eq!(save.expected, Some(DiskStamp::of(b"b")), "换成刚写的那一版");
+    assert!(doc.settle_save(save.generation));
+    doc.on_local_save_result(
+        "bc".into(),
+        Ok(LocalSave::ExternalChange),
+        Instant::now(),
+        || panic!("没写成,不收尾"),
+    );
+    assert_eq!(doc.ext_changed(), Some(ExtChange::SaveBlocked));
+    assert!(doc.is_dirty(), "草稿还没存");
+    assert_eq!(doc.saved(), "b", "基线不动");
+    assert_eq!(doc.save_error(), None, "由提示条说明,不另挂保存错误");
+    // 那次改动的监听事件随后才到:不改口
+    let later = Instant::now() + ECHO_WINDOW;
+    assert_eq!(
+        doc.on_fs_change(later, || Some("bc".into())),
+        FsChange::Flagged
+    );
+    assert_eq!(doc.ext_changed(), Some(ExtChange::SaveBlocked));
+
+    // 没点「保留我的」就再按一次保存:照样核对
+    let save = start_save(&mut doc, "bc");
+    assert_eq!(save.expected, Some(DiskStamp::of(b"b")));
+    assert!(doc.settle_save(save.generation));
+    doc.on_local_save_result(
+        "bc".into(),
+        Ok(LocalSave::ExternalChange),
+        Instant::now(),
+        || None,
+    );
+
+    doc.keep_mine();
+    assert_eq!(doc.ext_changed(), None);
+    // 点完之后又有新的改动:那次「保留我的」说的不是这一版,作废
+    assert_eq!(
+        doc.on_fs_change(later, || Some("bc".into())),
+        FsChange::Flagged
+    );
+    assert_eq!(doc.ext_changed(), Some(ExtChange::Noticed));
+    let save = start_save(&mut doc, "bc");
+    assert!(save.expected.is_some());
+    assert!(doc.settle_save(save.generation));
+
+    doc.keep_mine();
+    let save = start_save(&mut doc, "bc");
+    assert_eq!(save.expected, None, "直接覆盖");
+    assert!(doc.settle_save(save.generation));
+    doc.on_local_save_result("bc".into(), Ok(written("bc")), Instant::now(), || {
+        Some("bc".into())
+    });
+    let save = start_save(&mut doc, "bcd");
+    assert_eq!(
+        save.expected,
+        Some(DiskStamp::of(b"bc")),
+        "只管一次,写成功后重新核对"
+    );
 }
 
 #[test]
@@ -682,13 +775,13 @@ fn 会话_外部改动_回声窗口内不理_脏或保存中挂提示_干净重�
         FsChange::Reload,
         "没有编辑器按基线算,也是干净"
     );
-    assert!(!doc.ext_changed());
+    assert_eq!(doc.ext_changed(), None);
     // 草稿比的是编辑器里的最新值,不是订阅回调里记的脏位
     assert_eq!(
         doc.on_fs_change(Instant::now(), || Some("a!".into())),
         FsChange::Flagged
     );
-    assert!(doc.ext_changed());
+    assert_eq!(doc.ext_changed(), Some(ExtChange::Noticed));
 
     // 保存中:草稿与基线相同也只挂提示,不重建
     let mut doc = loaded_local("a");
@@ -703,7 +796,7 @@ fn 会话_外部改动_回声窗口内不理_脏或保存中挂提示_干净重�
     let save = start_save(&mut doc, "b");
     assert!(doc.settle_save(save.generation));
     let saved_at = Instant::now();
-    doc.on_local_save_result("b".into(), Ok(()), saved_at, || Some("b".into()));
+    doc.on_local_save_result("b".into(), Ok(written("b")), saved_at, || Some("b".into()));
     assert_eq!(
         doc.on_fs_change(saved_at + Duration::from_millis(1999), || {
             panic!("回声窗口内不该取草稿")
@@ -744,7 +837,7 @@ fn 会话_路径改动_回声窗口内不理_改指向收掉外部改动() {
     );
     let moved_at = Instant::now();
     doc.on_path_moved(moved_at);
-    assert!(!doc.ext_changed());
+    assert_eq!(doc.ext_changed(), None);
     assert!(doc.is_dirty(), "草稿原样留着");
     assert_eq!(
         doc.on_fs_change(moved_at, || Some("a!".into())),
@@ -756,14 +849,16 @@ fn 会话_路径改动_回声窗口内不理_改指向收掉外部改动() {
 /// 已删除的保存「草稿没变也照存」(建回来);保存成功或重新落基线都清掉标记。
 #[test]
 fn 会话_孤儿_删除与顶掉的标记与保存口径() {
-    let mut doc = loaded_local("a");
+    let mut doc = Session::new();
+    settled_load(&mut doc);
+    doc.apply_local_content(from_disk("a"));
     doc.on_edit("a!");
     doc.on_fs_change(Instant::now(), || Some("a!".into()));
-    assert!(doc.ext_changed());
+    assert_eq!(doc.ext_changed(), Some(ExtChange::Noticed));
     let at = Instant::now();
     doc.mark_orphan(Orphan::Deleted, at);
     assert_eq!(doc.orphan(), Some(Orphan::Deleted));
-    assert!(!doc.ext_changed(), "两条提示只留孤儿那一条");
+    assert_eq!(doc.ext_changed(), None, "两条提示只留孤儿那一条");
     assert_eq!(
         doc.on_fs_change(at + ECHO_WINDOW, || Some("a!".into())),
         FsChange::Ignore
@@ -772,8 +867,11 @@ fn 会话_孤儿_删除与顶掉的标记与保存口径() {
     doc.on_edit("a");
     assert!(doc.prepare_save("a"));
     let save = doc.begin_save("a").unwrap();
+    assert_eq!(save.expected, None, "孤儿:磁盘上本来就不是那一版,不核对");
     assert!(doc.settle_save(save.generation));
-    doc.on_local_save_result("a".into(), Ok(()), Instant::now(), || Some("a".into()));
+    doc.on_local_save_result("a".into(), Ok(written("a")), Instant::now(), || {
+        Some("a".into())
+    });
     assert_eq!(doc.orphan(), None, "建回来了就不再是孤儿");
 
     // 被顶掉的:草稿与基线相同就不存(覆盖成同样的内容没有意义);重新加载清掉标记

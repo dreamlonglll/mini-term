@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2745;
+pub const ZH_ENTRY_COUNT: usize = 2746;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2745;
+pub const EN_ENTRY_COUNT: usize = 2746;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -1877,6 +1877,7 @@ static FILE_VIEWER_ZH: &[(&str, &str)] = &[
     ("save", "保存"),
     ("saveAllAndClose", "全部保存并关闭"),
     ("saveAndClose", "保存并关闭"),
+    ("saveBlockedByChange", "没有保存：文件已被外部修改，保存会覆盖那些改动"),
     ("saveFailed", "保存失败"),
     ("saveWarning", "已保存，但需要注意"),
     ("saving", "保存中…"),
@@ -1966,6 +1967,7 @@ static FILE_VIEWER_EN: &[(&str, &str)] = &[
     ("save", "Save"),
     ("saveAllAndClose", "Save All and Close"),
     ("saveAndClose", "Save and Close"),
+    ("saveBlockedByChange", "Not saved: the file was modified externally and saving would overwrite those changes"),
     ("saveFailed", "Save failed"),
     ("saveWarning", "Saved with a warning"),
     ("saving", "Saving…"),
