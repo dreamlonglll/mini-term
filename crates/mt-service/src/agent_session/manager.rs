@@ -16,10 +16,10 @@ use mt_app_core::agent_session::{
     InteractionReply, MessageAttachment, NewSessionDefaults, NoticeKind, NoticeLevel,
     PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
     QueuedEditOutcome, RailOutlineEntry, ReplyQuote, StatusChangeNotice, SubscriptionQuota,
-    TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus, build_fork_catch_up_prompt,
-    collect_edit_touched_paths, compact_command_instructions, fork_mode, inherit_turns_for_fork,
-    is_compact_command, is_skill_reload_command, reconcile_interrupted_on_load,
-    reduce_events_batch, with_history_catch_up,
+    ThreadGoalStatus, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
+    build_fork_catch_up_prompt, collect_edit_touched_paths, compact_command_instructions,
+    fork_mode, inherit_turns_for_fork, is_compact_command, is_skill_reload_command,
+    reconcile_interrupted_on_load, reduce_events_batch, with_history_catch_up,
 };
 use mt_project::git::{CheckpointNamespace, CheckpointPhase};
 use parking_lot::RwLock;
@@ -1721,10 +1721,41 @@ impl AgentSessionManager {
                         }
                     }
                 }
+                ActiveDriverHandle::Codex { thread_id } => {
+                    // 自己发的回合每次都带权限；这里管的是 Codex 自己开的回合（在跑的目标）。
+                    // 持着句柄锁取**此刻**的档位：连着切几次时各任务拿到锁的先后不保证同序
+                    let (mode, goal_running) = {
+                        let st = slot.state.read();
+                        let running = st
+                            .thread_goal
+                            .as_ref()
+                            .is_some_and(|g| g.status == ThreadGoalStatus::Active);
+                        (st.permission_mode, running)
+                    };
+                    if let Err(err) = mgr
+                        .codex_pool
+                        .sync_thread_permissions(&cwd, thread_id, mode)
+                        .await
+                    {
+                        eprintln!("[agent-session] 更新 Codex 线程权限失败: {err:#}");
+                        // 没有目标在跑时下一条消息自会带上新档；有的话它还按旧权限干活，得说一声
+                        if goal_running {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: mt_i18n::tr!(
+                                        "agentSession",
+                                        "noticeSetPermissionFailed",
+                                        err = format!("{err:#}")
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                }
                 // pi 没有权限档（只有完全访问），无事可做
-                ActiveDriverHandle::Codex { .. }
-                | ActiveDriverHandle::Pi(_)
-                | ActiveDriverHandle::None => {}
+                ActiveDriverHandle::Pi(_) | ActiveDriverHandle::None => {}
             }
         });
     }

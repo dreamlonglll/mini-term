@@ -8,7 +8,8 @@
 //! - Stop：先把在跑的目标暂停，否则打断当前回合后 Codex 马上又开下一回合。
 //!
 //! 与 orca 的差异：orca 在开始干活的改动前先把输入框选的模型 / effort 装到线程上
-//! （`appliedSettings.install`）；这里线程沿用上一回合 `turn/start` 带过去的设置。
+//! （`appliedSettings.install`）；这里只装权限档（`CodexServerPool::sync_thread_permissions`，
+//! 由 manager 在设定 / 恢复目标前调），模型与强度沿用上一回合 `turn/start` 带过去的设置。
 
 use std::path::Path;
 

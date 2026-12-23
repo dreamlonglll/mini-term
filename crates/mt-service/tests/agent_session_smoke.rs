@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mt_app_core::agent_session::{
-    AgentDriverKind, AgentRunStatus, ApprovalDecision, ComposerSubmission, InteractionReply,
-    PendingInteraction, PendingRewind, PermissionMode, TimelineItem, TurnDiffRef,
+    AgentDriverKind, AgentRunStatus, ApprovalDecision, ComposerSubmission, GoalChange,
+    GoalStatusChange, InteractionReply, PendingInteraction, PendingRewind, PermissionMode,
+    TimelineItem, TurnDiffRef,
 };
 use mt_app_core::agent_session::{QueuedEditOutcome, ToolStatus};
 use mt_service::agent_session::{
@@ -2211,7 +2212,17 @@ rl.on('line', (line) => {
     case 'model/list': ok({ data: [] }); break;
     case 'skills/list': ok({ data: [] }); break;
     case 'thread/start':
+      if (msg.params.sandbox === 'danger-full-access') {
+        ok({ thread: { id: 'thr-orig' }, model: 'm', approvalPolicy: 'never', sandbox: { type: 'dangerFullAccess' } });
+        break;
+      }
       ok({ thread: { id: 'thr-orig' }, model: 'm', approvalPolicy: 'untrusted', sandbox: threadSandbox });
+      break;
+    case 'thread/settings/update': log({ method: 'thread/settings/update', params: msg.params }); ok({}); break;
+    case 'thread/goal/set':
+      log({ method: 'thread/goal/set', params: msg.params });
+      ok({ goal: { threadId: msg.params.threadId, objective: msg.params.objective ?? 'g', status: msg.params.status,
+                   tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 } });
       break;
     case 'thread/fork':
       log({ method: 'thread/fork', params: msg.params });
@@ -2783,6 +2794,78 @@ fn codex_plan_sandbox_per_turn_and_rewind_forks_at_last_kept_turn() {
         assert_eq!(snap.pending_rewind, None);
         // fork 回推的（有损）历史与本地保留的回合等长：保留本地富信息，不整段顶替
         assert_eq!(snap.turns[0].id, first_turn_id);
+        mgr.close_tab(&s.id);
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 从「完全访问」降档：自己发的回合进沙箱；Codex 自己开的回合（会话目标）沿用线程上的设置，
+/// 所以降档当时、以及开目标之前都要用 `thread/settings/update` 把新档装到线程上。
+#[test]
+fn codex_leaving_full_access_reaches_turns_and_goals() {
+    let dir = make_temp_dir("codex-downgrade");
+    let bin = write_node_mock_bin(&dir, "mock-codex-downgrade", MOCK_CODEX_REWIND_JS);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mgr = AgentSessionManager::open_in_memory(
+            DriverBinaryConfig {
+                codex_path: Some(bin),
+                claude_path: None,
+                agy_path: None,
+                pi_path: None,
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let s = mgr.create_session(CreateSessionRequest {
+            project_id: "p".into(),
+            driver: AgentDriverKind::CodexAppServer,
+            cwd: dir.clone(),
+            worktree_branch: None,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::FullAccess,
+            warm_connect: false,
+            ephemeral: true,
+        });
+        send_and_wait_idle(&mgr, &s.id, "q1", 1).await;
+        mgr.change_thread_goal(&s.id, GoalChange::Set("全绿".into()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        mgr.set_permission_mode(&s.id, PermissionMode::Auto);
+        mgr.change_thread_goal(&s.id, GoalChange::Status(GoalStatusChange::Resume))
+            .await
+            .unwrap()
+            .unwrap();
+        send_and_wait_idle(&mgr, &s.id, "q2", 2).await;
+
+        let write = serde_json::json!({ "type": "workspaceWrite" });
+        let calls: Vec<_> = read_jsonl(&dir.join("calls.log"))
+            .into_iter()
+            .map(|c| {
+                let method = c["method"].as_str().unwrap().to_string();
+                (method, c["params"]["sandboxPolicy"].clone())
+            })
+            .collect();
+        let full = serde_json::json!({ "type": "dangerFullAccess" });
+        assert_eq!(
+            calls,
+            [
+                ("turn/start".to_string(), full),
+                // 线程上本来就是完全访问，开目标前不必再装一遍
+                ("thread/goal/set".to_string(), serde_json::Value::Null),
+                // 降档只装一次：切档与恢复目标谁先到都行，另一个发现已经一致就不发
+                ("thread/settings/update".to_string(), write.clone()),
+                ("thread/goal/set".to_string(), serde_json::Value::Null),
+                ("turn/start".to_string(), write),
+            ]
+        );
         mgr.close_tab(&s.id);
     });
     let _ = fs::remove_dir_all(&dir);
