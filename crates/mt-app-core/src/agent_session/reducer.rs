@@ -907,12 +907,18 @@ pub fn reduce_event(state: &mut AgentThreadState, event: DriverEvent) -> ReduceE
             effects.content_changed = true;
             effects.persist_delta.mark_item(seq, idx);
         }
-        DriverEvent::TurnDiffUpdated { diff } => {
-            let (turn, _) = ensure_active_turn(state);
-            let seq = turn.seq;
-            turn.turn_diff = Some(diff);
-            effects.content_changed = true;
-            effects.persist_delta.mark_turn(seq);
+        DriverEvent::TurnDiffUpdated { turn_seq, diff } => {
+            let turn = match turn_seq {
+                Some(seq) => state.turns.iter_mut().find(|t| t.seq == seq),
+                None => Some(ensure_active_turn(state).0),
+            };
+            // 指名的回合已经不在了（拍照期间被「回到此处」截掉）：丢弃，不能挂到别的回合上
+            if let Some(turn) = turn {
+                let seq = turn.seq;
+                turn.turn_diff = Some(diff);
+                effects.content_changed = true;
+                effects.persist_delta.mark_turn(seq);
+            }
         }
         DriverEvent::InteractionRequested(mut interaction) => {
             explicit_cause = Some(interaction.attention_cause());
@@ -2439,6 +2445,47 @@ mod tests {
         );
         assert_eq!(st.permission_mode, PermissionMode::FullAccess);
         assert_eq!(st.pre_plan_mode, None);
+    }
+
+    /// 回合后的快照拍完时，排队的下一回合已经开了：差异要挂回它自己的回合；那个回合若已被
+    /// 截掉就丢弃。挂错的话「回到此处」会拿上一回合的快照去回滚这一回合。
+    #[test]
+    fn turn_diff_attaches_to_the_named_turn_not_the_latest() {
+        let diff = |patch: &str| TurnDiffRef::UnifiedPatch {
+            patch: patch.into(),
+        };
+        let mut st = new_state(AgentDriverKind::ClaudeStream);
+        st.turns = vec![plain_turn("t1", 1), plain_turn("t2", 2)];
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::TurnDiffUpdated {
+                turn_seq: Some(1),
+                diff: diff("one"),
+            },
+        );
+        assert!(fx.content_changed);
+        assert_eq!(st.turns[0].turn_diff, Some(diff("one")));
+        assert_eq!(st.turns[1].turn_diff, None);
+
+        let fx = reduce_event(
+            &mut st,
+            DriverEvent::TurnDiffUpdated {
+                turn_seq: Some(9),
+                diff: diff("gone"),
+            },
+        );
+        assert!(!fx.content_changed);
+        assert_eq!(st.turns.len(), 2);
+        assert_eq!(st.turns[1].turn_diff, None);
+
+        reduce_event(
+            &mut st,
+            DriverEvent::TurnDiffUpdated {
+                turn_seq: None,
+                diff: diff("current"),
+            },
+        );
+        assert_eq!(st.turns[1].turn_diff, Some(diff("current")));
     }
 
     /// B5 E2E：连接中（新建 / 分叉会话后台握手）发的消息进了队，连上（`Initialized`）就冲刷；

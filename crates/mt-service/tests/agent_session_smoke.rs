@@ -1781,6 +1781,7 @@ fn m5_rewind_to_turn_and_concurrent_session_guard_and_pagination() {
                 duration_ms: Some(50),
             },
             DriverEvent::TurnDiffUpdated {
+                turn_seq: None,
                 diff: TurnDiffRef::GitCheckpoint {
                     before_ref: before_cp.ref_name.clone(),
                     after_ref: Some(after_cp.ref_name.clone()),
@@ -2111,6 +2112,7 @@ fn rewind_with_bash_only_turn_spares_files_changed_after_the_turn() {
                 duration_ms: Some(10),
             },
             DriverEvent::TurnDiffUpdated {
+                turn_seq: None,
                 diff: TurnDiffRef::GitCheckpoint {
                     before_ref: before.ref_name.clone(),
                     after_ref: Some(after.ref_name.clone()),

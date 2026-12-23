@@ -1730,6 +1730,7 @@ fn parse_notification_with_compactions(
                 return None;
             }
             vec![DriverEvent::TurnDiffUpdated {
+                turn_seq: None,
                 diff: TurnDiffRef::UnifiedPatch { patch },
             }]
         }

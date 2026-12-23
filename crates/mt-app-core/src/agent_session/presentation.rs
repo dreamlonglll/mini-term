@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::model::{AgentTurn, TimelineItem, ToolCategory};
+use super::model::{AgentTurn, TimelineItem, ToolCategory, ToolStatus};
 
 pub const CHAT_FONT_SIZE_DEFAULT: u32 = 13;
 pub const CHAT_FONT_SIZE_MIN: u32 = 12;
@@ -556,6 +556,7 @@ fn split_token_wrappers(token: &str) -> (&str, &str, &str) {
 }
 
 /// 收集 `seq >= from_seq` 所有回合里编辑类工具触及的文件路径（供 P0-6 Rewind 安全回滚范围收窄）。
+/// 被拒绝、失败、还在等批准的编辑没有落到文件上，不算。
 pub fn collect_edit_touched_paths(turns: &[AgentTurn], from_seq: u64) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -565,10 +566,17 @@ pub fn collect_edit_touched_paths(turns: &[AgentTurn], from_seq: u64) -> Vec<Str
                 category,
                 summary,
                 file_diff,
+                status,
                 ..
             } = item
             {
                 if *category != ToolCategory::Edit && file_diff.is_none() {
+                    continue;
+                }
+                if matches!(
+                    status,
+                    ToolStatus::Denied | ToolStatus::Failed | ToolStatus::WaitingApproval
+                ) {
                     continue;
                 }
                 if let Some(diff) = file_diff {
@@ -923,5 +931,25 @@ mod tests {
             },
         ];
         assert_eq!(collect_edit_touched_paths(&turns, 2), vec!["new.rs"]);
+
+        // 没改成的编辑不算碰过这个文件
+        for (status, touched) in [
+            (ToolStatus::Denied, false),
+            (ToolStatus::Failed, false),
+            (ToolStatus::WaitingApproval, false),
+            (ToolStatus::Interrupted, true),
+        ] {
+            let mut turns = turns.clone();
+            for item in &mut turns[1].items {
+                if let TimelineItem::ToolCall { status: s, .. } = item {
+                    *s = status;
+                }
+            }
+            assert_eq!(
+                !collect_edit_touched_paths(&turns, 2).is_empty(),
+                touched,
+                "{status:?}"
+            );
+        }
     }
 }

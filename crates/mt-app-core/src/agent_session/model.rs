@@ -1913,6 +1913,9 @@ pub enum DriverEvent {
         steps: Vec<PlanStep>,
     },
     TurnDiffUpdated {
+        /// 差异属于哪个回合（[`AgentTurn::seq`]）；`None` = 当前回合。回合后的快照是异步拍的，
+        /// 拍完时排队的下一回合多半已经开了，不能按「当前」认。
+        turn_seq: Option<u64>,
         diff: TurnDiffRef,
     },
     InteractionRequested(PendingInteraction),
