@@ -108,7 +108,7 @@ pub(crate) fn guard_image_bytes(bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
 pub(crate) fn load_image(
     source: Resource,
     cx: &mut App,
-) -> impl Future<Output = LoadedImage> + Send + 'static + use<> {
+) -> impl Future<Output = LoadedImage> + Send + 'static {
     let renderer = cx.svg_renderer();
     let plain = <ImageAssetLoader as gpui::Asset>::load(source.clone(), cx);
     async move {

@@ -55,7 +55,7 @@ impl ReadGate {
         // 读到一半恰好放开(`lift`)时保持「不限」,不能把它减成一个有限的额度
         let _ = self
             .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
                 (left != UNLIMITED).then(|| left.saturating_sub(read as u64))
             });
     }
