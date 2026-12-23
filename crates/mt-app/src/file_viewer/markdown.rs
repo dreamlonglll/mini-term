@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gpui::http_client::Url;
 use markdown::{ParseOptions, mdast::Node as MarkdownNode};
 
+use super::md_parse::parse_markdown;
+
 // ─── markdown 分段(表格与图片自绘,见 render_markdown) ─────────────
 //
 // gpui-component 0.5.1 的 TextView 表格是**写死的单行截断**:列宽按字符数
@@ -203,7 +205,7 @@ fn frontmatter_range(node: &MarkdownNode, source: &str) -> Option<(usize, usize)
 /// 文首的 frontmatter 先切成第 0 块([`MdSegment::Frontmatter`]),不进大纲;整篇
 /// 只能交回 TextView 的几种退路也保留这一刀(见 [`MdDocument::text_only`])。
 pub(super) fn split_md_document(source: &str) -> MdDocument {
-    let Ok(ast) = markdown::to_mdast(source, &split_parse_options()) else {
+    let Some(ast) = parse_markdown(source, &split_parse_options()) else {
         return MdDocument::text_only(source, None);
     };
     let Some(children) = ast.children() else {
@@ -406,7 +408,7 @@ pub(super) struct MdDefinitions(HashMap<String, (String, Option<String>)>);
 
 impl MdDefinitions {
     pub(super) fn from_source(source: &str) -> Self {
-        markdown::to_mdast(source, &ParseOptions::gfm())
+        parse_markdown(source, &ParseOptions::gfm())
             .map(|ast| Self::from_ast(&ast))
             .unwrap_or_default()
     }
@@ -697,7 +699,7 @@ fn markdown_image_markup(alt: &str, url: &str, title: Option<&str>) -> String {
 }
 
 pub(super) fn rewrite_md_image_urls(source: &str, base_dir: &Path) -> String {
-    let Ok(ast) = markdown::to_mdast(source, &ParseOptions::gfm()) else {
+    let Some(ast) = parse_markdown(source, &ParseOptions::gfm()) else {
         return source.to_string();
     };
     let mut replacements = Vec::new();
@@ -1149,7 +1151,7 @@ pub(super) fn parse_single_html_img(html: &str) -> Option<MdImage> {
 /// 从 `MdBlock::Text` / `MdBlock::Table` 的本地源码里收集所有会经 `TextView` 图片插件交给
 /// `ViewerImage` 的图片 URL,供资源持有账本对账([`super::images::md_image_resources`])。
 pub(super) fn collect_markdown_image_urls(source: &str, out: &mut Vec<String>) {
-    let Ok(ast) = markdown::to_mdast(source, &ParseOptions::gfm()) else {
+    let Some(ast) = parse_markdown(source, &ParseOptions::gfm()) else {
         return;
     };
     let defs = MdDefinitions::from_ast(&ast);

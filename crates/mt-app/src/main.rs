@@ -274,6 +274,10 @@ pub fn app_data_dir() -> PathBuf {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Markdown 解析器的 panic 会被就地接住、按源文本显示,由那边记一行日志
+        if file_viewer::in_guarded_markdown_parse() {
+            return;
+        }
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("<unnamed>");
         let location = info
