@@ -1830,27 +1830,36 @@ impl ConfigStore {
                 }
             }
         }
-        self.seal_legacy_archive(&vault);
+        // 旧版本留下的整份 JSON 配置:迁移时另存的存档,以及更早的「覆写前留一代」备份
+        // (`read_config_from` 在主文件损坏时还会读它)。两份都没人再写,明文会一直躺着
+        for path in [
+            self.legacy_archive_path(),
+            self.path.with_extension("json.bak"),
+        ] {
+            Self::seal_legacy_json(&path, &vault);
+        }
         mt_secret::install(vault);
     }
 
-    /// 存量存档 `config.json.pre-sqlite` 里的 `sshConnections[].password` 与
-    /// `mobileRelay.desktopKey` 同样封存。存档的其余内容不动(它是回退旧版本的
-    /// 凭据),只改这两个字段;没有明文就不写。
-    fn seal_legacy_archive(&self, vault: &Vault) {
-        let path = self.legacy_archive_path();
-        let raw = match fs::read_to_string(&path) {
+    /// 旧版本留下的整份 JSON 配置(`config.json.pre-sqlite` / `config.json.bak`)里的
+    /// `sshConnections[].password` 与 `mobileRelay.desktopKey` 同样封存。其余内容不动
+    /// (存档是回退旧版本的凭据),只改这两个字段;没有明文就不写。
+    fn seal_legacy_json(path: &Path, vault: &Vault) {
+        let raw = match fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
             Err(err) => {
-                tracing::warn!("[config] 读存档失败,跳过密码封存: {err}");
+                tracing::warn!("[config] 读 {} 失败,跳过密码封存: {err}", path.display());
                 return;
             }
         };
         let mut root: serde_json::Value = match serde_json::from_str(&raw) {
             Ok(root) => root,
             Err(err) => {
-                tracing::warn!("[config] 存档不是合法 JSON,跳过密码封存: {err}");
+                tracing::warn!(
+                    "[config] {} 不是合法 JSON,跳过密码封存: {err}",
+                    path.display()
+                );
                 return;
             }
         };
@@ -1866,9 +1875,9 @@ impl ConfigStore {
                 return;
             }
         };
-        match atomic_write(&path, json.as_bytes()) {
+        match atomic_write(path, json.as_bytes()) {
             Ok(()) => tracing::warn!(
-                "[config] 已把存档 {} 里的 {sealed} 条凭据(SSH 密码 / 中转密钥)封存",
+                "[config] 已把 {} 里的 {sealed} 条凭据(SSH 密码 / 中转密钥)封存",
                 path.display()
             ),
             Err(err) => tracing::warn!("[config] 存档密码封存写盘失败: {err}"),
@@ -4089,7 +4098,7 @@ mod tests {
             };
             db.save(&config).unwrap();
         }
-        // 存量存档里也放一份明文
+        // 存量存档里也放一份明文,更早的 .bak 同样
         let archive = root.join("config.json.pre-sqlite");
         let legacy = serde_json::json!({
             "uiFontSize": 15.5,
@@ -4099,6 +4108,7 @@ mod tests {
             ]
         });
         fs::write(&archive, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        fs::copy(&archive, root.join("config.json.bak")).unwrap();
 
         let store = ConfigStore::at(&path);
         let loaded = store.load().unwrap();
@@ -4118,6 +4128,7 @@ mod tests {
             "config.db.bak",
             "config.json",
             "config.json.pre-sqlite",
+            "config.json.bak",
         ] {
             let bytes = fs::read(root.join(file)).unwrap();
             assert!(
@@ -4217,6 +4228,7 @@ mod tests {
             "mobileRelay": {"relayUrl": "wss://relay.example.com", "desktopKey": PLAIN}
         });
         fs::write(&archive, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        fs::copy(&archive, root.join("config.json.bak")).unwrap();
 
         let store = ConfigStore::at(&path);
         let loaded = store.load().unwrap();
@@ -4237,6 +4249,7 @@ mod tests {
             "config.db.bak",
             "config.json",
             "config.json.pre-sqlite",
+            "config.json.bak",
         ] {
             let bytes = fs::read(root.join(file)).unwrap();
             assert!(
