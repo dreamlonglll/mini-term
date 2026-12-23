@@ -121,7 +121,7 @@ impl gpui::Asset for ChatImageAsset {
         let svg = resource_is_svg(&key.resource);
         // 解码原样借 `ImageAssetLoader` 的（读盘 / 拉网、格式、svg 栅格化都在里面）；它返回的 future
         // 连同下面的缩放整个在后台线程跑，原图只在这里活一下（口径同设置页的 `ThemeThumbnail`）
-        let decode = <ImageAssetLoader as gpui::Asset>::load(key.resource.clone(), cx);
+        let decode = crate::svg_guard::load_image(key.resource.clone(), cx);
         async move {
             let full = decode
                 .await
@@ -143,7 +143,7 @@ impl gpui::Asset for ChatFullImage {
         source: Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        <ImageAssetLoader as gpui::Asset>::load(source, cx)
+        crate::svg_guard::load_image(source, cx)
     }
 }
 

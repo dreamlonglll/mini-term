@@ -554,7 +554,8 @@ fn codex_shell_cmd(name: &str, obj: &serde_json::Value) -> Option<String> {
 
 /// 解析一个 Codex rollout 文件（一文件一会话）。
 /// usage 优先取每条 token_count 的 `last_token_usage`（自带该轮 timestamp）；
-/// 缺失时对 `total_token_usage` 做相邻差分兜底。Codex 无 message id，不参与
+/// 缺失时对 `total_token_usage` 做相邻差分兜底；两者都在而累计值没动的是重发，不计。
+/// Codex 无 message id，不参与
 /// 聚合层去重；fork/resume 复制进来的父会话历史在本函数内按「早于本文件
 /// session_meta 时刻」前缀跳过（时间戳被改写的复制块另按 LINEAGE_EPSILON_MS
 /// 截断），防止跨 rollout 重复计费。
@@ -686,21 +687,30 @@ pub(crate) fn parse_codex_session(
                 let Some(info) = obj.pointer("/payload/info") else {
                     continue;
                 };
+                let total = info
+                    .get("total_token_usage")
+                    .filter(|v| v.is_object())
+                    .map(usage_from_codex);
+                // 累计值与上一条相同 = 这段时间没有新的模型调用,本条只是把上一轮的
+                // `last_token_usage` 原样重发(Codex 在额度读数刷新、回合起止时都会补发,
+                // 时间戳是新的,下面的相邻同时间戳判据认不出来)。累计值每条都要推进
+                let repeats_last = total.is_some_and(|cur| cur.total() > 0 && cur == prev_total);
+                let baseline = prev_total;
+                if let Some(cur) = total {
+                    prev_total = cur;
+                }
                 let usage = if let Some(last) = info.get("last_token_usage") {
                     usage_from_codex(last)
-                } else if let Some(total) = info.get("total_token_usage") {
+                } else if let Some(cur) = total {
                     // 累计口径差分；累计值回卷(compact 等)时跳过该条
-                    let cur = usage_from_codex(total);
-                    let delta = UsageTotals {
-                        input: cur.input.saturating_sub(prev_total.input),
-                        output: cur.output.saturating_sub(prev_total.output),
-                        reasoning: cur.reasoning.saturating_sub(prev_total.reasoning),
-                        cache_read: cur.cache_read.saturating_sub(prev_total.cache_read),
+                    UsageTotals {
+                        input: cur.input.saturating_sub(baseline.input),
+                        output: cur.output.saturating_sub(baseline.output),
+                        reasoning: cur.reasoning.saturating_sub(baseline.reasoning),
+                        cache_read: cur.cache_read.saturating_sub(baseline.cache_read),
                         cache_write: 0,
                         cache_write_1h: 0,
-                    };
-                    prev_total = cur;
-                    delta
+                    }
                 } else {
                     continue;
                 };
@@ -726,6 +736,10 @@ pub(crate) fn parse_codex_session(
                             continue;
                         }
                     }
+                }
+                // 重发的读数不是新调用。放在血缘判据之后:复制来的重发行仍要推进簇尾
+                if repeats_last {
+                    continue;
                 }
                 // 同一事件被重复写入(相邻行同时间戳同用量)只算一次;
                 // 非相邻/跨文件的巧合碰撞不再误伤
@@ -1997,6 +2011,75 @@ mod tests {
         // 不再合成内容指纹,不参与聚合层去重
         assert!(pa.turns.iter().all(|t| t.message_id.is_none()));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 一条带累计值的 token_count:`total` 是累计输入,`last` 是本轮输入 / 输出。
+    fn codex_token_line(ts: &str, total: (u64, u64), last: (u64, u64)) -> String {
+        format!(
+            r#"{{"type":"event_msg","timestamp":"{ts}","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{},"output_tokens":{}}},"last_token_usage":{{"input_tokens":{},"output_tokens":{}}}}}}}}}"#,
+            total.0, total.1, last.0, last.1
+        )
+    }
+
+    fn parse_codex_text(tag: &str, text: &str) -> ParsedSession {
+        let root = std::env::temp_dir().join(format!(
+            "mini-term-codex-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("rollout.jsonl");
+        std::fs::write(&path, text).unwrap();
+        let parsed = parse_codex_session(&path, &HashMap::new()).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+        parsed
+    }
+
+    /// Codex 会把上一轮的读数换个时间戳再发一遍(额度刷新、回合起止),累计值不动:
+    /// 只能算一次。此前每条都计,本机 347 个会话合计多算了约 37%。
+    #[test]
+    fn codex_reemitted_token_count_is_counted_once() {
+        let meta = r#"{"type":"session_meta","timestamp":"2026-08-01T09:00:00.000Z","payload":{"id":"s","cwd":"/p"}}"#;
+        let user = r#"{"type":"event_msg","timestamp":"2026-08-01T10:00:06.000Z","payload":{"type":"user_message","message":"继续"}}"#;
+        let text = [
+            meta.to_string(),
+            codex_token_line("2026-08-01T10:00:00.000Z", (100, 50), (100, 50)),
+            codex_token_line("2026-08-01T10:00:05.000Z", (100, 50), (100, 50)),
+            user.to_string(),
+            codex_token_line("2026-08-01T10:00:07.000Z", (100, 50), (100, 50)),
+            codex_token_line("2026-08-01T10:00:10.000Z", (300, 60), (200, 10)),
+            // 与上一轮用量恰好相同、但累计值在涨:是真实调用,照计
+            codex_token_line("2026-08-01T10:00:20.000Z", (500, 70), (200, 10)),
+            codex_token_line("2026-08-01T10:00:21.000Z", (500, 70), (200, 10)),
+        ]
+        .join("\n");
+        let parsed = parse_codex_text("reemit", &text);
+        let inputs: Vec<u64> = parsed.turns.iter().map(|t| t.usage.input).collect();
+        assert_eq!(inputs, [100, 200, 200]);
+        assert_eq!(inputs.iter().sum::<u64>(), 500, "合计要等于末条累计值");
+        assert_eq!(
+            parsed.turns[1].duration_ms,
+            Some(4000),
+            "重发的那条不能把本轮的耗时起点吃掉"
+        );
+    }
+
+    /// 有 `last_token_usage` 的行也要推进累计基线,否则后面只带累计值的行会把整段
+    /// 历史重新差分一遍;`total_token_usage: null` 不许把基线清零。
+    #[test]
+    fn codex_total_baseline_advances_on_every_reading() {
+        let text = [
+            r#"{"type":"session_meta","timestamp":"2026-08-01T09:00:00.000Z","payload":{"id":"s","cwd":"/p"}}"#.to_string(),
+            codex_token_line("2026-08-01T10:00:00.000Z", (1000, 0), (1000, 0)),
+            r#"{"type":"event_msg","timestamp":"2026-08-01T10:00:05.000Z","payload":{"type":"token_count","info":{"total_token_usage":null,"last_token_usage":null}}}"#.to_string(),
+            r#"{"type":"event_msg","timestamp":"2026-08-01T10:00:10.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"output_tokens":0}}}}"#.to_string(),
+        ]
+        .join("\n");
+        let parsed = parse_codex_text("baseline", &text);
+        let inputs: Vec<u64> = parsed.turns.iter().map(|t| t.usage.input).collect();
+        assert_eq!(inputs, [1000, 200]);
     }
 
     #[test]

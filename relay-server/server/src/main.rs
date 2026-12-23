@@ -11,11 +11,10 @@
 //!   连接的对端都是反代自己;没有反代改写该头时**不要**配(客户端可自报任意值)。
 
 use std::io::IsTerminal as _;
-use std::net::SocketAddr;
 use std::str::FromStr as _;
 
 use axum::http::HeaderName;
-use mt_relay_server::{app_with_pwa, RelayLimits, RelayState};
+use mt_relay_server::{app_with_pwa, GatedListener, PeerConn, RelayLimits, RelayState};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -130,10 +129,11 @@ async fn main() {
         limits.outbound_queue
     );
 
-    // 带上对端地址:按 IP 计数没配 RELAY_CLIENT_IP_HEADER 时就用它
+    // 带上对端地址(按 IP 计数没配 RELAY_CLIENT_IP_HEADER 时就用它)与这条连接的读闸
+    // (没过鉴权的连接至多读进一条 hello)
     axum::serve(
-        listener,
-        app_with_pwa(state, &pwa_dir).into_make_service_with_connect_info::<SocketAddr>(),
+        GatedListener::new(listener),
+        app_with_pwa(state, &pwa_dir).into_make_service_with_connect_info::<PeerConn>(),
     )
     .await
     .expect("relay server crashed");

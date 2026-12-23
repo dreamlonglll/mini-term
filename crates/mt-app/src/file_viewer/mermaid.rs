@@ -110,6 +110,9 @@ fn render_mermaid_image(
     renderer: &gpui::SvgRenderer,
 ) -> Result<Arc<gpui::RenderImage>, MermaidError> {
     let svg = render_mermaid_svg(key)?;
+    // 图表文本里的样式值会原样落进 SVG 属性,能拼出别的标签来
+    let svg = crate::svg_guard::strip_external_refs(&svg)
+        .map_err(|err| MermaidError(err.to_string().into()))?;
     // 倍率传 1.0:`render_parsed` 自己再乘一道 `SMOOTH_SVG_SCALE_FACTOR`,
     // 位图尺寸因此与本地 svg 图片那条路一致,[`image_display_width`] 按同一个
     // 常量除回去。

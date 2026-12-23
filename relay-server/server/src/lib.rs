@@ -9,13 +9,18 @@
 //! # 资源上限(公网服务,未鉴权的连接也要先占资源)
 //!
 //! - **单条消息**:按端点分开设([`DESKTOP_MAX_MESSAGE_BYTES`] / [`MOBILE_MAX_MESSAGE_BYTES`]),
-//!   取代 axum 默认的 64 MiB。限额在升级时定死,握手前的那条 hello 也受它约束。
+//!   取代 axum 默认的 64 MiB。限额在升级时定死,只管鉴权之后。
+//! - **鉴权之前**:一条连接最多读进 [`HANDSHAKE_READ_BUDGET`](64 KiB)就断开,见 [`read_gate`];
+//!   hello 解析之前再按同一个数量级卡一道([`parse_hello`])。
 //! - **连接数**:全局 + 按客户端 IP 两道闸([`RelayLimits`]),在 WebSocket 升级**之前**判,
 //!   超限直接回 HTTP 503 / 429,不进握手。
 //! - **出站队列**:每条连接有界([`RelayLimits::outbound_queue`]),满了 = 对端消费太慢,
 //!   断开该连接而不是丢帧,理由见 [`ConnSlot::send`]。
 
+mod read_gate;
+
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,11 +28,12 @@ use std::time::{Duration, Instant};
 
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
-use axum::{Extension, Router};
+use axum::Router;
 use mt_relay_protocol::{
     AssistFailReason, CommandFailReason, DesktopRejectReason, DesktopToRelay, HistoryFailReason,
     MobileRejectReason, MobileToRelay, RelayToDesktop, RelayToMobile, StartSessionFailReason,
@@ -35,6 +41,9 @@ use mt_relay_protocol::{
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Notify};
+
+use read_gate::ReadGate;
+pub use read_gate::{GatedListener, PeerConn, HANDSHAKE_READ_BUDGET};
 
 /// 握手超时:连上后必须在此时限内送达 hello,否则直接断开。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,8 +65,9 @@ const PAIRING_CODE_TTL: Duration = Duration::from_secs(10 * 60);
 /// user / assistant **文本**,外加工具调用的一行摘要(工具名 + 截到 160 字的目标,
 /// 单条几百字节,不计入那 50 条、单页总数另有封顶;不含工具输出)。
 /// 常见一页几十 KB 到几百 KB;极端情况是用户往 AI 里贴过大段日志,一页 50 条里带几条 MB 级正文,也就几 MB。16 MiB 给这种
-/// 极端情况留出三倍以上余量,同时比默认的 64 MiB 收紧四倍 —— 升级前的这一跳谁都能连,
-/// 默认值等于允许任何人让中转为每条连接先攒 64 MiB。
+/// 极端情况留出三倍以上余量,同时比默认的 64 MiB 收紧四倍。
+///
+/// 只有通过鉴权的桌面端用得上这么大:之前谁都能连,那一段由 [`HANDSHAKE_READ_BUDGET`] 管。
 pub const DESKTOP_MAX_MESSAGE_BYTES: usize = 16 << 20;
 
 /// 移动端单条入站消息上限:1 MiB。
@@ -84,8 +94,8 @@ const MAX_DESKTOP_NAME_CHARS: usize = 64;
 /// 全局并发 WebSocket 连接数上限的默认值(`RELAY_MAX_CONNECTIONS`)。
 ///
 /// 单个中转支持接入多台桌面端(每台桌面端各自最多绑定一部手机):64 足以支撑
-/// 二三十台桌面端同时在线与重连瞬时冗余,又把「每条连接先攒一条最大消息」的
-/// 最坏内存压在 64 × 16 MiB = 1 GiB 以内。
+/// 二三十台桌面端同时在线与重连瞬时冗余,又把「每条已鉴权的连接先攒一条最大消息」的
+/// 最坏内存压在 64 × 16 MiB = 1 GiB 以内(没过鉴权的每条至多 [`HANDSHAKE_READ_BUDGET`])。
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 /// 单个客户端 IP 并发连接数上限的默认值(`RELAY_MAX_CONNECTIONS_PER_IP`)。
@@ -504,10 +514,9 @@ impl RelayState {
         &self,
         side: &str,
         headers: &HeaderMap,
-        peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        peer: &PeerInfo,
     ) -> Result<ConnPermit, AdmitError> {
-        let peer = peer.map(|Extension(ConnectInfo(addr))| addr);
-        let ip = client_ip(&self.limits, headers, peer);
+        let ip = client_ip(&self.limits, headers, peer.addr);
         self.admit(ip).inspect_err(|reason| match reason {
             AdmitError::Global => tracing::warn!(
                 "[relay] {side} connection rejected: global limit ({}) reached",
@@ -609,36 +618,92 @@ fn random_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// 请求来自哪条连接。`main.rs` 用 [`GatedListener`] + [`PeerConn`] 起服务,两样都有;进程内测试
+/// 只挂对端地址、或直接 serve `app()` 时,缺的那样就是空的(按头部 / 共用桶计数、没有读闸)。
+#[derive(Default)]
+struct PeerInfo {
+    addr: Option<SocketAddr>,
+    gate: Option<Arc<ReadGate>>,
+}
+
+impl PeerInfo {
+    /// 升级之前调:从这里到鉴权通过,只许再读一条 hello 那么多。
+    fn arm_handshake_gate(self) -> HandshakeGate {
+        if let Some(gate) = &self.gate {
+            gate.arm(HANDSHAKE_READ_BUDGET);
+        }
+        HandshakeGate(self.gate)
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerInfo {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
+        let ext = &parts.extensions;
+        if let Some(ConnectInfo(conn)) = ext.get::<ConnectInfo<PeerConn>>() {
+            return Ok(Self {
+                addr: Some(conn.addr),
+                gate: Some(conn.gate.clone()),
+            });
+        }
+        Ok(Self {
+            addr: ext.get::<ConnectInfo<SocketAddr>>().map(|info| info.0),
+            gate: None,
+        })
+    }
+}
+
+/// 还没过鉴权的连接手里的读闸(见 [`read_gate`])。
+struct HandshakeGate(Option<Arc<ReadGate>>);
+
+impl HandshakeGate {
+    /// 鉴权通过。
+    fn lift(self) {
+        if let Some(gate) = self.0 {
+            gate.lift();
+        }
+    }
+}
+
+/// 解析第一条消息。超过 [`HANDSHAKE_READ_BUDGET`] 的不解析:带标签的枚举要先把整段 JSON 缓存成
+/// 中间结构,`[0,0,0,…]` 这样的正文会放大十几倍(实测 16 MiB → 280 MB)。
+fn parse_hello<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    if text.len() as u64 > HANDSHAKE_READ_BUDGET {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
 // ─── 桌面端连接 ───
 
-/// `peer` 只有经 `into_make_service_with_connect_info` 起服务时才有(`main.rs`);
-/// 进程内测试直接 serve `app()`,拿不到时按头部 / 共用桶计数。
 async fn desktop_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<RelayState>,
     headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: PeerInfo,
 ) -> Response {
-    let permit = match state.admit_request("desktop", &headers, peer) {
+    let permit = match state.admit_request("desktop", &headers, &peer) {
         Ok(permit) => permit,
         Err(reason) => return reason.into_response(),
     };
+    let gate = peer.arm_handshake_gate();
     ws.max_message_size(DESKTOP_MAX_MESSAGE_BYTES)
         .max_frame_size(DESKTOP_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             // 名额随连接任务活到连接结束
             let _permit = permit;
-            handle_desktop(socket, state).await;
+            handle_desktop(socket, state, gate).await;
         })
 }
 
 /// 桌面端连接生命周期:握手(版本 → 密钥 → 桌面端标识)→ 按房间注册(同 id 顶替旧连接)→ 消息循环 → 注销。
-async fn handle_desktop(mut socket: WebSocket, state: RelayState) {
+async fn handle_desktop(mut socket: WebSocket, state: RelayState, gate: HandshakeGate) {
     // ── 握手:第一条消息必须是 hello,且版本匹配、密钥正确、desktop_id 合法 ──
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.recv()).await;
     let (actual_version, desktop_key, raw_desktop_id, raw_desktop_name) = match first {
-        Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<DesktopToRelay>(&text) {
-            Ok(DesktopToRelay::Hello {
+        Ok(Some(Ok(Message::Text(text)))) => match parse_hello::<DesktopToRelay>(&text) {
+            Some(DesktopToRelay::Hello {
                 protocol_version,
                 desktop_key,
                 desktop_id,
@@ -651,7 +716,9 @@ async fn handle_desktop(mut socket: WebSocket, state: RelayState) {
             }
         },
         _ => {
-            tracing::warn!("[relay] desktop handshake failed: timeout or non-text frame");
+            tracing::warn!(
+                "[relay] desktop handshake failed: timeout, oversized or non-text frame"
+            );
             let _ = socket.send(Message::Close(None)).await;
             return;
         }
@@ -684,6 +751,9 @@ async fn handle_desktop(mut socket: WebSocket, state: RelayState) {
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
+
+    // 密钥对上了,往后按桌面端的单条上限收
+    gate.lift();
 
     let desktop_id = match normalize_desktop_id(raw_desktop_id.as_deref()) {
         Ok(id) => id,
@@ -1316,17 +1386,18 @@ async fn mobile_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<RelayState>,
     headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    peer: PeerInfo,
 ) -> Response {
-    let permit = match state.admit_request("mobile", &headers, peer) {
+    let permit = match state.admit_request("mobile", &headers, &peer) {
         Ok(permit) => permit,
         Err(reason) => return reason.into_response(),
     };
+    let gate = peer.arm_handshake_gate();
     ws.max_message_size(MOBILE_MAX_MESSAGE_BYTES)
         .max_frame_size(MOBILE_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            handle_mobile(socket, state).await;
+            handle_mobile(socket, state, gate).await;
         })
 }
 
@@ -1423,11 +1494,11 @@ fn authenticate_and_register_mobile(
 }
 
 /// 移动端连接生命周期:握手(配对码兑换/凭证校验)→ 注册 → 消息循环 → 注销。
-async fn handle_mobile(mut socket: WebSocket, state: RelayState) {
+async fn handle_mobile(mut socket: WebSocket, state: RelayState, gate: HandshakeGate) {
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.recv()).await;
     let (version, pairing_code, credential) = match first {
-        Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<MobileToRelay>(&text) {
-            Ok(MobileToRelay::Hello {
+        Ok(Some(Ok(Message::Text(text)))) => match parse_hello::<MobileToRelay>(&text) {
+            Some(MobileToRelay::Hello {
                 protocol_version,
                 pairing_code,
                 credential,
@@ -1439,7 +1510,7 @@ async fn handle_mobile(mut socket: WebSocket, state: RelayState) {
             }
         },
         _ => {
-            tracing::warn!("[relay] mobile handshake failed: timeout or non-text frame");
+            tracing::warn!("[relay] mobile handshake failed: timeout, oversized or non-text frame");
             let _ = socket.send(Message::Close(None)).await;
             return;
         }
@@ -1481,6 +1552,7 @@ async fn handle_mobile(mut socket: WebSocket, state: RelayState) {
                 issued_credential,
             } => (desktop_id, desktop_name, desktop_online, issued_credential),
         };
+    gate.lift();
     tracing::info!("[relay] mobile connected (desktop {desktop_id}, gen {generation})");
 
     // 握手成功:ack + 当前桌面端 presence;桌面端在线则请它回发最新结构快照

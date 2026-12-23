@@ -4,9 +4,11 @@
 //! # P0-6 安全不变量
 //! 1. **永不改写用户暂存区**：拍快照走纯内存 `git2::Index::new()`，回滚强制 `CheckoutBuilder::update_index(false)`；
 //! 2. **保护大文件（>16 MiB）**：拍照时记录跳过的大文件列表且不把旧版大文件留在快照树中，回滚时显式排除，避免把工作区大文件覆盖回 HEAD；
-//! 3. **回滚范围收窄**：回滚只动调用方给出的路径集合（mt-service 逐回合确定：有编辑类工具记录的回合取其
-//!    触及路径，没有的回合取其前后快照差异，见 [`changed_paths_between`]），集合之外的文件——用户回合中途
-//!    或之后的手改、新建——一律不碰；不存在「不给范围就按整个工作区差异回滚」的兜底；
+//! 3. **回滚范围收窄**：范围由 [`plan_restore`] 逐回合确定——该回合前后快照之间真的变了的文件，有编辑类
+//!    工具记录时再与其触及路径取交集。范围之外的文件——用户回合中途或之后的手改、新建，被 `.gitignore`
+//!    忽略的文件——一律不碰；不存在「不给范围就按整个工作区差异回滚」的兜底；
+//!    **只删证明得了是回合新建的文件**：回合前的快照里没有、回合后的快照里有。单凭「回合前的快照里没有」
+//!    不行——忽略文件（`.env`）、超大文件从来不进快照，那样会把用户早就有的文件删掉；
 //! 4. **Ref 指向 commit 并治理生命周期**：引用指向孤立 commit（满足 Git GC 可达性），每会话上限 30 回合，
 //!    关闭/删除会话时清理，启动时清理孤儿引用。写 ref 失败即整次快照失败，不留「快照在、ref 不在」的半成品。
 //!
@@ -22,8 +24,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use git2::{
-    DiffFormat, DiffOptions, FileMode, Index, IndexEntry, IndexTime, Oid, Repository, Signature,
-    Status, StatusOptions, Tree, build::CheckoutBuilder,
+    DiffFormat, DiffOptions, FileMode, Index, IndexEntry, IndexTime, ObjectType, Oid, Repository,
+    Signature, Status, StatusOptions, Tree, build::CheckoutBuilder,
 };
 
 /// 单个文件跳过快照的体积上限（16 MiB），避免误把超大二进制构建产物塞进对象库。
@@ -314,15 +316,119 @@ pub fn changed_paths_between(cwd: &Path, before_hex: &str, after_hex: &str) -> R
     Ok(out.into_iter().collect())
 }
 
-/// P0-6 安全回滚：把 `paths` 里的文件恢复成 `before_tree` 中的样子。
+/// 一个要撤销的回合，见 [`plan_restore`]。
+#[derive(Clone, Debug, Default)]
+pub struct DiscardedTurn {
+    /// 回合的工作目录：在哪棵工作树上拍的照；`touched` 里的相对路径也以它为准。
+    pub cwd: PathBuf,
+    /// 回合前的快照树；`None` = 这一回合没有快照。
+    pub before_tree: Option<String>,
+    /// 回合后的快照树；`None` = 没拍成。
+    pub after_tree: Option<String>,
+    /// 编辑类工具成功改过的路径（绝对，或相对 `cwd`）；空 = 没有这类记录（改动来自 Bash 等）。
+    pub touched: Vec<String>,
+}
+
+/// 回滚计划里的一个文件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreEntry {
+    /// 相对仓库根的路径（正斜杠）。
+    pub path: String,
+    /// 恢复成这棵树里的样子。
+    pub before_tree: String,
+    /// 改它的那一回合收尾时的树。只有「这里有、`before_tree` 里没有」才算回合新建、可以删；
+    /// `None` = 不知道，一律不删。
+    pub after_tree: Option<String>,
+}
+
+/// 逐回合定出回滚要动哪些文件、各自恢复成哪一刻的样子。`turns` 是要撤销的全部回合，由旧到新；
+/// `cwd` 是最早那个（目标回合）的工作目录。
+///
+/// - 前后快照齐全的回合：取两张快照之间真的变了的文件，有编辑工具记录时再与触及路径取交集——
+///   工具说改了、快照里却没变的（被忽略的文件、嵌套仓库、改完又改回去的）不动；
+/// - 只有回合前快照的，或整个回合都没有快照的（取之前离它最近的一张）：只恢复触及路径，不删；
+/// - 同一个文件被几个回合改过：恢复成**最早**改它的那一回合之前的样子。更早的快照里它可能是另一副
+///   模样，但那之间的差别不是要撤销的回合造成的，是用户自己改的；
+/// - 拍照的工作树与 `cwd` 不是同一棵的回合（会话中途进出过 worktree）整个跳过。
+pub fn plan_restore(cwd: &Path, turns: &[DiscardedTurn]) -> Result<Vec<RestoreEntry>> {
+    let repo = Repository::discover(cwd)?;
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| anyhow!("裸仓库不支持恢复工作区"))?;
+    let root = git_workdir_root(cwd);
+    let ignore_case = repo
+        .config()
+        .and_then(|c| c.get_bool("core.ignorecase"))
+        .unwrap_or(cfg!(windows));
+    let fold = |path: &str| {
+        if ignore_case {
+            path.to_lowercase()
+        } else {
+            path.to_string()
+        }
+    };
+
+    let mut plan = Vec::new();
+    // 前面的回合已经认领的文件
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut latest_tree: Option<String> = None;
+    for turn in turns {
+        if turn.cwd != cwd && git_workdir_root(&turn.cwd) != root {
+            continue;
+        }
+        let touched: BTreeSet<String> = turn
+            .touched
+            .iter()
+            .filter_map(|raw| rel_to_workdir(raw, &turn.cwd, workdir))
+            .collect();
+        let (basis, scope) = match (&turn.before_tree, &turn.after_tree) {
+            (Some(before), Some(after)) => {
+                let mut changed = changed_paths_between(cwd, before, after)?;
+                if !turn.touched.is_empty() {
+                    let touched: HashSet<String> = touched.iter().map(|p| fold(p)).collect();
+                    changed.retain(|p| touched.contains(&fold(p)));
+                }
+                (Some(before.clone()), changed)
+            }
+            (before, _) => (
+                before.clone().or_else(|| latest_tree.clone()),
+                touched.into_iter().collect(),
+            ),
+        };
+        if let Some(basis) = basis {
+            // 先整回合比对再登记：只改大小写的重命名在同一回合里是「新旧两条路径」，不能互相顶掉
+            let fresh: Vec<String> = scope
+                .into_iter()
+                .filter(|p| !claimed.contains(&fold(p)))
+                .collect();
+            claimed.extend(fresh.iter().map(|p| fold(p)));
+            // 前后两张成对才比得出「回合新建」
+            let after = turn
+                .after_tree
+                .clone()
+                .filter(|_| turn.before_tree.is_some());
+            plan.extend(fresh.into_iter().map(|path| RestoreEntry {
+                path,
+                before_tree: basis.clone(),
+                after_tree: after.clone(),
+            }));
+        }
+        if let Some(tree) = turn.after_tree.as_ref().or(turn.before_tree.as_ref()) {
+            latest_tree = Some(tree.clone());
+        }
+    }
+    Ok(plan)
+}
+
+/// P0-6 安全回滚：把 `entries` 里的文件恢复成各自 `before_tree` 中的样子，返回实际动了几个。
 /// - `update_index(false)`：绝不改写用户 `.git/index` 暂存区；
 /// - `skipped_large_files`：跳过的大文件绝不被覆盖或删除；
-/// - `paths`：回滚范围，`before_tree` 里有的检出恢复、没有的（被回滚回合新建的）删除；
-///   范围之外的文件一律不碰。`paths` 为空就什么也不做。
+/// - `before_tree` 里有的检出恢复；没有的，只有 `after_tree` 里有（= 回合新建）才删除；
+/// - `entries` 之外的文件一律不碰，为空就什么也不做；
+/// - 快照对象取不到（引用被裁剪后又 gc 了）在动文件之前就报错，不会恢复到一半。
 pub fn restore_checkpoint_safe(
     cwd: &Path,
-    before_tree_hex: &str,
-    paths: &[String],
+    entries: &[RestoreEntry],
     skipped_large_files: &[String],
 ) -> Result<usize> {
     let repo = Repository::discover(cwd)?;
@@ -330,43 +436,99 @@ pub fn restore_checkpoint_safe(
         .workdir()
         .ok_or_else(|| anyhow!("裸仓库不支持恢复工作区"))?
         .to_path_buf();
-    let before_tree = resolve_oid_to_tree(&repo, before_tree_hex)?;
-
     let skip_set: HashSet<String> = skipped_large_files
         .iter()
-        .map(|p| normalize_path_against_workdir(p, &workdir))
+        .map(|p| normalize_rel_path(p))
         .collect();
 
-    let mut restored = 0usize;
-    let mut paths_to_checkout: Vec<String> = Vec::new();
+    let mut trees: BTreeMap<&str, Tree<'_>> = BTreeMap::new();
+    for hex in entries
+        .iter()
+        .flat_map(|e| std::iter::once(&e.before_tree).chain(&e.after_tree))
+    {
+        if !trees.contains_key(hex.as_str()) {
+            trees.insert(hex, resolve_oid_to_tree(&repo, hex)?);
+        }
+    }
+    let kind_in = |hex: &str, rel: &str| {
+        trees
+            .get(hex)
+            .and_then(|tree| tree.get_path(Path::new(rel)).ok())
+            .and_then(|entry| entry.kind())
+    };
+
+    let mut to_checkout: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut to_delete: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for raw in paths {
-        let rel = normalize_path_against_workdir(raw, &workdir);
+    for entry in entries {
+        let rel = normalize_rel_path(&entry.path);
         if rel.is_empty() || !seen.insert(rel.clone()) || skip_set.contains(&rel) {
             continue;
         }
-        if before_tree.get_path(Path::new(&rel)).is_ok() {
-            paths_to_checkout.push(rel);
-        } else {
-            // before_tree 里没有 → 是被回滚的回合新建的文件，删掉
-            let target = workdir.join(&rel);
-            if target.is_file() && std::fs::remove_file(&target).is_ok() {
-                restored += 1;
+        match kind_in(&entry.before_tree, &rel) {
+            Some(ObjectType::Blob) => to_checkout
+                .entry(entry.before_tree.as_str())
+                .or_default()
+                .push(rel),
+            // 子模块、目录：不归文件回滚管
+            Some(_) => {}
+            None => {
+                let created_by_turn = entry
+                    .after_tree
+                    .as_deref()
+                    .is_some_and(|after| kind_in(after, &rel) == Some(ObjectType::Blob));
+                if created_by_turn {
+                    to_delete.push(rel);
+                }
             }
         }
     }
 
-    if !paths_to_checkout.is_empty() {
+    // 先删后检出：只改大小写的重命名在 Windows / macOS 上新旧是同一个文件，反过来会把刚恢复的删掉
+    let mut restored = 0usize;
+    for rel in &to_delete {
+        let target = workdir.join(rel);
+        if target.is_file() && std::fs::remove_file(&target).is_ok() {
+            restored += 1;
+        }
+    }
+    for (hex, rels) in &to_checkout {
+        let Some(tree) = trees.get(hex) else {
+            continue;
+        };
         let mut cb = CheckoutBuilder::new();
         cb.force().allow_conflicts(false).update_index(false);
-        for rel in &paths_to_checkout {
-            cb.path(rel);
+        for rel in rels {
+            cb.path(exact_pathspec(rel));
         }
-        repo.checkout_tree(before_tree.as_object(), Some(&mut cb))?;
-        restored += paths_to_checkout.len();
+        repo.checkout_tree(tree.as_object(), Some(&mut cb))?;
+        restored += rels.len();
     }
 
     Ok(restored)
+}
+
+/// 把一条字面路径写成只匹配它自己的 pathspec。
+///
+/// `CheckoutBuilder::path` 收的是 **pathspec 而不是路径**（libgit2 有关掉匹配的开关，git2 没有
+/// 导出）：`[id].tsx` 会连带匹配 `i.tsx` / `d.tsx`；`#` 开头的整条被当注释丢掉，而一条规则都不剩
+/// 时等于没给范围、**整个工作区**都会被强制检出。用字符组转义而不用反斜杠：git2 在 Windows 上把
+/// 反斜杠一律换成 `/`。
+fn exact_pathspec(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len());
+    let last = rel.chars().count().saturating_sub(1);
+    for (i, c) in rel.chars().enumerate() {
+        match c {
+            '[' | '*' | '?' => out.extend(['[', c, ']']),
+            '#' if i == 0 => out.push_str("[#]"),
+            // `[!]` 是取反，垫一个 Windows 文件名里不可能有的引号
+            '!' if i == 0 => out.push_str("[\"!]"),
+            // 行尾空格会被裁掉
+            ' ' if i == last => out.push_str("[ ]"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn prune_session_checkpoints_in_repo(
@@ -510,37 +672,60 @@ fn normalize_rel_path(raw: &str) -> String {
         .to_string()
 }
 
-fn normalize_path_against_workdir(raw: &str, workdir: &Path) -> String {
-    let p = Path::new(raw.trim());
-    if p.is_absolute() {
-        if let Ok(rel) = p.strip_prefix(workdir) {
-            return normalize_rel_path(&rel.to_string_lossy());
-        }
-        if let (Ok(cp), Ok(cw)) = (
-            mt_core::path::canonicalize(p),
-            mt_core::path::canonicalize(workdir),
-        ) && let Ok(rel) = cp.strip_prefix(&cw)
-        {
-            return normalize_rel_path(&rel.to_string_lossy());
-        }
-        // Windows 大小写不敏感前缀剥离兜底
-        let raw_norm = raw.replace('\\', "/");
-        let wd_norm = workdir.to_string_lossy().replace('\\', "/");
-        let wd_prefix = if wd_norm.ends_with('/') {
-            wd_norm
-        } else {
-            format!("{wd_norm}/")
-        };
-        if cfg!(windows)
-            && raw_norm
-                .to_ascii_lowercase()
-                .starts_with(&wd_prefix.to_ascii_lowercase())
-        {
-            return normalize_rel_path(&raw_norm[wd_prefix.len()..]);
-        }
-        return String::new();
+/// 把工具报的路径换算成相对仓库根的路径；不在这棵工作树里的返回 `None`。
+///
+/// 相对路径以回合的工作目录 `cwd` 为准，不是仓库根（会话可能开在仓库的子目录里）。文件可能已经
+/// 不在了，所以只解析它所在的目录：软链接、8.3 短名、盘符大小写都在这一步对齐。
+fn rel_to_workdir(raw: &str, cwd: &Path, workdir: &Path) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
     }
-    normalize_rel_path(raw)
+    let abs = lexically_normalized(&cwd.join(raw));
+    let rel = match abs.strip_prefix(workdir) {
+        Ok(rel) => rel.to_path_buf(),
+        Err(_) => {
+            let name = abs.file_name()?;
+            let dir = resolve_existing_dir(abs.parent()?);
+            let root = mt_core::path::canonicalize(workdir).ok()?;
+            dir.strip_prefix(&root).ok()?.join(name)
+        }
+    };
+    let rel = normalize_rel_path(&rel.to_string_lossy());
+    (!rel.is_empty()).then_some(rel)
+}
+
+/// 只按字面消掉 `.` 与 `..`，不碰文件系统。
+fn lexically_normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 解析目录的真实路径；目录已经不在时，取还在的最近一级上级来解析、其余原样接回去。
+fn resolve_existing_dir(dir: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    loop {
+        if let Ok(real) = mt_core::path::canonicalize(cur) {
+            return missing.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) else {
+            return dir.to_path_buf();
+        };
+        missing.push(name);
+        cur = parent;
+    }
 }
 
 #[cfg(test)]
@@ -645,8 +830,8 @@ mod tests {
                 .any(|s| s.path() == Some("added.txt") && s.status().contains(Status::WT_NEW))
         );
 
-        let paths = changed_paths_between(&dir, &before.tree_oid, &after.tree_oid).unwrap();
-        restore_checkpoint_safe(&dir, &before.tree_oid, &paths, &[]).unwrap();
+        let plan = plan_restore(&dir, &[turn(&dir, &before, Some(&after), &[])]).unwrap();
+        restore_checkpoint_safe(&dir, &plan, &[]).unwrap();
         assert_eq!(std::fs::read_to_string(&f1).unwrap().trim(), "v1");
         assert!(!dir.join("added.txt").exists());
 
@@ -701,16 +886,20 @@ mod tests {
         std::fs::write(dir.join("hello.txt"), "ai-modified\n").unwrap();
         std::fs::write(dir.join("ai_created.txt"), "by ai\n").unwrap();
         std::fs::write(dir.join("user_note.txt"), "by user\n").unwrap();
-
-        // 执行 P0-6 安全回滚：只把 AI 触及的 hello.txt 与 ai_created.txt 传进回滚范围
-        let touched = vec!["hello.txt".to_string(), "ai_created.txt".to_string()];
-        restore_checkpoint_safe(
+        let after = create_checkpoint_snapshot_with_limit(
             &dir,
-            &before.tree_oid,
-            &touched,
-            &before.skipped_large_files,
+            &ns(),
+            "s-safe",
+            1,
+            CheckpointPhase::After,
+            1024,
         )
         .unwrap();
+
+        // 执行 P0-6 安全回滚：编辑工具只碰过 hello.txt 与 ai_created.txt（big.bin 混进来也不许动）
+        let touched = ["hello.txt", "ai_created.txt", "big.bin"];
+        let plan = plan_restore(&dir, &[turn(&dir, &before, Some(&after), &touched)]).unwrap();
+        restore_checkpoint_safe(&dir, &plan, &before.skipped_large_files).unwrap();
 
         // 1. AI 改的文件恢复、AI 新建的文件删除
         assert_eq!(
@@ -767,8 +956,8 @@ mod tests {
         std::fs::write(dir.join("notes.md"), "user edited later\n").unwrap();
         std::fs::write(dir.join("later.txt"), "user file\n").unwrap();
 
-        let paths = changed_paths_between(&dir, &before.tree_oid, &after.tree_oid).unwrap();
-        let restored = restore_checkpoint_safe(&dir, &before.tree_oid, &paths, &[]).unwrap();
+        let plan = plan_restore(&dir, &[turn(&dir, &before, Some(&after), &[])]).unwrap();
+        let restored = restore_checkpoint_safe(&dir, &plan, &[]).unwrap();
         assert_eq!(restored, 2);
         assert_eq!(
             std::fs::read_to_string(dir.join("hello.txt"))
@@ -784,12 +973,174 @@ mod tests {
         assert!(dir.join("later.txt").exists());
 
         // 空范围什么也不做
-        assert_eq!(
-            restore_checkpoint_safe(&dir, &before.tree_oid, &[], &[]).unwrap(),
-            0
-        );
+        assert_eq!(restore_checkpoint_safe(&dir, &[], &[]).unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(dir: &Path, rel: &str) -> Option<String> {
+        std::fs::read_to_string(dir.join(rel))
+            .ok()
+            .map(|s| s.replace("\r\n", "\n"))
+    }
+
+    fn turn(
+        cwd: &Path,
+        before: &CheckpointSnapshot,
+        after: Option<&CheckpointSnapshot>,
+        touched: &[&str],
+    ) -> DiscardedTurn {
+        DiscardedTurn {
+            cwd: cwd.to_path_buf(),
+            before_tree: Some(before.tree_oid.clone()),
+            after_tree: after.map(|s| s.tree_oid.clone()),
+            touched: touched.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    /// 被 `.gitignore` 忽略的文件从来不进快照：「回合前的快照里没有它」不等于「回合新建的」。
+    /// 此前就是按前者判的，编辑工具碰过一次 `.env`，「回到此处」就把它删了。
+    #[test]
+    fn restore_never_deletes_files_the_snapshots_do_not_cover() {
+        let (dir, _repo) = init_test_repo("ignored");
+        write(&dir, ".gitignore", ".env\n");
+        write(&dir, ".env", "SECRET=1\n");
+        let before = snap(&dir, "s", 1, CheckpointPhase::Before);
+        write(&dir, ".env", "SECRET=2\n");
+        write(&dir, "new.txt", "by ai\n");
+        let after = snap(&dir, "s", 1, CheckpointPhase::After);
+        let touched = [".env", "new.txt"];
+
+        // 回合后的快照没拍成：分不清是不是回合新建的，一个都不删
+        let plan = plan_restore(&dir, &[turn(&dir, &before, None, &touched)]).unwrap();
+        assert_eq!(restore_checkpoint_safe(&dir, &plan, &[]).unwrap(), 0);
+        assert!(read(&dir, "new.txt").is_some());
+
+        let plan = plan_restore(&dir, &[turn(&dir, &before, Some(&after), &touched)]).unwrap();
+        assert_eq!(restore_checkpoint_safe(&dir, &plan, &[]).unwrap(), 1);
+        assert_eq!(read(&dir, ".env").as_deref(), Some("SECRET=2\n"));
+        assert_eq!(read(&dir, "new.txt"), None, "回合新建的照删");
+
+        // 计划之外直接传进来的条目也守同一条线
+        let forged = RestoreEntry {
+            path: ".env".into(),
+            before_tree: before.tree_oid,
+            after_tree: Some(after.tree_oid),
+        };
+        assert_eq!(restore_checkpoint_safe(&dir, &[forged], &[]).unwrap(), 0);
+        assert!(read(&dir, ".env").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 撤销多个回合：每个文件恢复成最早改它的那一回合之前，两个回合之间用户自己改的、建的都留着。
+    #[test]
+    fn plan_uses_the_earliest_turn_that_touched_each_file() {
+        let (dir, _repo) = init_test_repo("multi-turn");
+        let b1 = snap(&dir, "s", 1, CheckpointPhase::Before);
+        write(&dir, "a.txt", "turn 1\n");
+        let a1 = snap(&dir, "s", 1, CheckpointPhase::After);
+        // 回合之间：用户改了 hello.txt、新建了 mine.txt
+        write(&dir, "hello.txt", "user edit\n");
+        write(&dir, "mine.txt", "user file\n");
+        let b2 = snap(&dir, "s", 2, CheckpointPhase::Before);
+        for rel in ["a.txt", "hello.txt", "mine.txt"] {
+            write(&dir, rel, "turn 2\n");
+        }
+        let a2 = snap(&dir, "s", 2, CheckpointPhase::After);
+        // 第 3 回合没有快照：只能恢复触及路径，依据是之前最近的一张
+        write(&dir, "hello.txt", "turn 3\n");
+        write(&dir, "late.txt", "turn 3\n");
+        let bare = DiscardedTurn {
+            cwd: dir.clone(),
+            touched: vec!["hello.txt".into(), "late.txt".into()],
+            ..Default::default()
+        };
+
+        let turns = [
+            turn(&dir, &b1, Some(&a1), &["a.txt"]),
+            turn(&dir, &b2, Some(&a2), &["a.txt", "hello.txt", "mine.txt"]),
+            bare,
+        ];
+        let plan = plan_restore(&dir, &turns).unwrap();
+        restore_checkpoint_safe(&dir, &plan, &[]).unwrap();
+        assert_eq!(read(&dir, "a.txt"), None, "第 1 回合新建的");
+        assert_eq!(read(&dir, "hello.txt").as_deref(), Some("user edit\n"));
+        assert_eq!(read(&dir, "mine.txt").as_deref(), Some("user file\n"));
+        assert_eq!(
+            read(&dir, "late.txt").as_deref(),
+            Some("turn 3\n"),
+            "没有快照的回合新建了什么无从证明，留着"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 工具报的路径：绝对、相对会话目录（不是仓库根）、带 `..`，都要落到同一个文件上；
+    /// 仓库外的、别的工作树里的不参与。
+    #[test]
+    fn plan_resolves_touched_paths_against_the_turn_directory() {
+        let (dir, _repo) = init_test_repo("subdir-cwd");
+        let sub = dir.join("pkg");
+        write(&dir, "pkg/lib.rs", "v1\n");
+        write(&dir, "lib.rs", "root v1\n");
+        let before = snap(&dir, "s", 1, CheckpointPhase::Before);
+        for rel in ["pkg/lib.rs", "lib.rs", "hello.txt", "abs.txt"] {
+            write(&dir, rel, "ai\n");
+        }
+        let after = snap(&dir, "s", 1, CheckpointPhase::After);
+
+        let abs = dir.join("abs.txt").to_string_lossy().into_owned();
+        let outside = std::env::temp_dir().join("elsewhere.txt");
+        let touched = [
+            "lib.rs",
+            "../hello.txt",
+            abs.as_str(),
+            outside.to_str().unwrap(),
+        ];
+        let plan = plan_restore(&sub, &[turn(&sub, &before, Some(&after), &touched)]).unwrap();
+        let paths: Vec<&str> = plan.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["abs.txt", "hello.txt", "pkg/lib.rs"]);
+
+        let (other, _) = init_test_repo("other-worktree");
+        let elsewhere = turn(&other, &before, Some(&after), &[]);
+        assert!(plan_restore(&dir, &[elsewhere]).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// 检出路径在 libgit2 里是 pathspec：文件名里的通配字符不许连累别的文件，`#` 开头的不许
+    /// 变成「没给范围」、把整个工作区都还原了。
+    #[test]
+    fn restore_treats_file_names_literally() {
+        for (tag, name) in [
+            ("glob", "[id].tsx"),
+            ("hash", "#notes.md"),
+            ("bang", "!a.md"),
+        ] {
+            let (dir, _repo) = init_test_repo(tag);
+            for rel in [name, "i.tsx", "notes.md", "a.md"] {
+                write(&dir, rel, "v1\n");
+            }
+            let before = snap(&dir, "s", 1, CheckpointPhase::Before);
+            write(&dir, name, "ai\n");
+            let after = snap(&dir, "s", 1, CheckpointPhase::After);
+            for rel in ["hello.txt", "i.tsx", "notes.md", "a.md"] {
+                write(&dir, rel, "user\n");
+            }
+
+            let plan = plan_restore(&dir, &[turn(&dir, &before, Some(&after), &[name])]).unwrap();
+            assert_eq!(restore_checkpoint_safe(&dir, &plan, &[]).unwrap(), 1);
+            assert_eq!(read(&dir, name).as_deref(), Some("v1\n"), "{name}");
+            for rel in ["hello.txt", "i.tsx", "notes.md", "a.md"] {
+                assert_eq!(read(&dir, rel).as_deref(), Some("user\n"), "{name} / {rel}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

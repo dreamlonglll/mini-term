@@ -16,10 +16,10 @@ use mt_app_core::agent_session::{
     InteractionReply, MessageAttachment, NewSessionDefaults, NoticeKind, NoticeLevel,
     PendingInteraction, PendingRewind, PermissionMode, PlanRecordOutcome, QuestionRecordAnswer,
     QueuedEditOutcome, RailOutlineEntry, ReplyQuote, StatusChangeNotice, SubscriptionQuota,
-    TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus, build_fork_catch_up_prompt,
-    collect_edit_touched_paths, compact_command_instructions, fork_mode, inherit_turns_for_fork,
-    is_compact_command, is_skill_reload_command, reconcile_interrupted_on_load,
-    reduce_events_batch, with_history_catch_up,
+    ThreadGoalStatus, TimelineItem, TurnDiffRef, TurnOutcome, TurnStatus,
+    build_fork_catch_up_prompt, collect_edit_touched_paths, compact_command_instructions,
+    fork_mode, inherit_turns_for_fork, is_compact_command, is_skill_reload_command,
+    reconcile_interrupted_on_load, reduce_events_batch, with_history_catch_up,
 };
 use mt_project::git::{CheckpointNamespace, CheckpointPhase};
 use parking_lot::RwLock;
@@ -166,10 +166,9 @@ fn checkpoint_dir(
         .unwrap_or_else(|| session_cwd.to_path_buf())
 }
 
-/// 回滚工作区文件所需的全部信息：回到 `before_tree`，只动 `paths`，跳过 `skipped_large_files`。
+/// 回滚工作区文件所需的全部信息：只动 `entries` 里的文件，跳过 `skipped_large_files`。
 struct RollbackPlan {
-    before_tree: String,
-    paths: Vec<String>,
+    entries: Vec<mt_project::git::RestoreEntry>,
     skipped_large_files: Vec<String>,
 }
 
@@ -1721,10 +1720,41 @@ impl AgentSessionManager {
                         }
                     }
                 }
+                ActiveDriverHandle::Codex { thread_id } => {
+                    // 自己发的回合每次都带权限；这里管的是 Codex 自己开的回合（在跑的目标）。
+                    // 持着句柄锁取**此刻**的档位：连着切几次时各任务拿到锁的先后不保证同序
+                    let (mode, goal_running) = {
+                        let st = slot.state.read();
+                        let running = st
+                            .thread_goal
+                            .as_ref()
+                            .is_some_and(|g| g.status == ThreadGoalStatus::Active);
+                        (st.permission_mode, running)
+                    };
+                    if let Err(err) = mgr
+                        .codex_pool
+                        .sync_thread_permissions(&cwd, thread_id, mode)
+                        .await
+                    {
+                        eprintln!("[agent-session] 更新 Codex 线程权限失败: {err:#}");
+                        // 没有目标在跑时下一条消息自会带上新档；有的话它还按旧权限干活，得说一声
+                        if goal_running {
+                            mgr.apply_driver_event(
+                                &sid,
+                                DriverEvent::Notice {
+                                    level: NoticeLevel::Warning,
+                                    text: mt_i18n::tr!(
+                                        "agentSession",
+                                        "noticeSetPermissionFailed",
+                                        err = format!("{err:#}")
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                }
                 // pi 没有权限档（只有完全访问），无事可做
-                ActiveDriverHandle::Codex { .. }
-                | ActiveDriverHandle::Pi(_)
-                | ActiveDriverHandle::None => {}
+                ActiveDriverHandle::Pi(_) | ActiveDriverHandle::None => {}
             }
         });
     }
@@ -2279,12 +2309,7 @@ impl AgentSessionManager {
         };
         self.ensure_no_concurrent_active_session_in_same_repo(id, &cwd)?;
         let plan = rollback_plan(&cwd, &tail_turns, turn_seq)?;
-        mt_project::git::restore_checkpoint_safe(
-            &cwd,
-            &plan.before_tree,
-            &plan.paths,
-            &plan.skipped_large_files,
-        )
+        mt_project::git::restore_checkpoint_safe(&cwd, &plan.entries, &plan.skipped_large_files)
     }
 
     /// §5.2「回到此处（Rewind）」：
@@ -2377,8 +2402,7 @@ impl AgentSessionManager {
             let plan = rollback_plan(&cwd, &tail_turns, turn_seq)?;
             restored_files_count = mt_project::git::restore_checkpoint_safe(
                 &cwd,
-                &plan.before_tree,
-                &plan.paths,
+                &plan.entries,
                 &plan.skipped_large_files,
             )?;
         }
@@ -3242,6 +3266,8 @@ impl AgentSessionManager {
             let mgr = Arc::clone(self);
             let sid = id.clone();
             let ns = self.checkpoint_ns.clone();
+            // 拍照期间会话可能被「回到此处」截断、又开出同一个序号的新回合：连开始时刻一起认
+            let started_at = turn_started_at(&slot.state.read().turns, cp.turn_seq);
             self.runtime.spawn(async move {
                 let sid_str = sid.as_str().to_string();
                 let turn_seq = cp.turn_seq;
@@ -3274,12 +3300,13 @@ impl AgentSessionManager {
                     .read()
                     .get(&sid)
                     .map(|s| {
-                        s.state
-                            .read()
-                            .turns
-                            .iter()
-                            .find(|t| t.seq == cp.turn_seq)
-                            .is_some_and(|t| t.turn_diff.is_none())
+                        let st = s.state.read();
+                        turn_started_at(&st.turns, cp.turn_seq) == started_at
+                            && st
+                                .turns
+                                .iter()
+                                .find(|t| t.seq == cp.turn_seq)
+                                .is_some_and(|t| t.turn_diff.is_none())
                     })
                     .unwrap_or(false);
                 if should_set {
@@ -3290,6 +3317,7 @@ impl AgentSessionManager {
                     mgr.apply_driver_event(
                         &sid,
                         DriverEvent::TurnDiffUpdated {
+                            turn_seq: Some(cp.turn_seq),
                             diff: TurnDiffRef::GitCheckpoint {
                                 before_ref: cp.before_ref,
                                 after_ref: Some(after_snap.ref_name),
@@ -3474,6 +3502,10 @@ fn random_checkpoint_ns() -> CheckpointNamespace {
 }
 
 /// 克隆 `seq >= from_seq` 的回合（回滚只看这一段；克隆后释放会话读锁，再做 git 操作）。
+fn turn_started_at(turns: &[mt_app_core::agent_session::AgentTurn], seq: u64) -> Option<i64> {
+    turns.iter().find(|t| t.seq == seq).map(|t| t.started_at_ms)
+}
+
 fn turns_from(
     turns: &[mt_app_core::agent_session::AgentTurn],
     from_seq: u64,
@@ -3485,13 +3517,8 @@ fn turns_from(
         .collect()
 }
 
-/// 「把工作区回滚到 `turn_seq` 执行前」的计划：回到目标回合的回合前快照，回滚范围逐回合确定——
-/// - 回合里有编辑类工具记录：只取这些工具触及的路径（P0-6：用户在回合进行中自己新建 / 改动的
-///   无关文件不受影响）；
-/// - 回合里没有任何编辑类工具记录（例如只用 Bash 改了文件）：退而取该回合前后快照的差异路径。
-///
-/// 范围只按 agent 的回合算，绝不按「工作区相对回合前快照的全部差异」回滚：用户在回合结束之后的
-/// 手改、手建文件都不在其中。`tail_turns` 只需包含 `seq >= turn_seq` 的回合。含 git 读操作。
+/// 「把工作区回滚到 `turn_seq` 执行前」的计划：把要撤销的各回合（快照、编辑工具碰过的路径）交给
+/// [`mt_project::git::plan_restore`] 定范围，规则见它的注释。
 fn rollback_plan(
     cwd: &Path,
     tail_turns: &[mt_app_core::agent_session::AgentTurn],
@@ -3501,34 +3528,40 @@ fn rollback_plan(
         .iter()
         .find(|t| t.seq == turn_seq)
         .ok_or_else(|| anyhow!("回合不存在"))?;
-    let Some(TurnDiffRef::GitCheckpoint { before_tree, .. }) = &target.turn_diff else {
+    if !matches!(&target.turn_diff, Some(TurnDiffRef::GitCheckpoint { .. })) {
         anyhow::bail!("该回合没有可回滚的 Git Checkpoint");
-    };
-    let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    }
+    let mut discarded = Vec::new();
     let mut skipped: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // 没有快照的回合不知道在哪棵工作树上跑的，沿用前一个回合的
+    let mut turn_cwd = cwd.to_path_buf();
     for turn in tail_turns.iter().filter(|t| t.seq >= turn_seq) {
-        let touched = collect_edit_touched_paths(std::slice::from_ref(turn), turn.seq);
-        let checkpoint = match &turn.turn_diff {
-            Some(TurnDiffRef::GitCheckpoint {
-                before_tree: before,
-                after_tree,
-                skipped_large_files,
-                ..
-            }) => {
+        let (before_tree, after_tree) = match &turn.turn_diff {
+            Some(
+                diff @ TurnDiffRef::GitCheckpoint {
+                    before_tree,
+                    after_tree,
+                    skipped_large_files,
+                    ..
+                },
+            ) => {
                 skipped.extend(skipped_large_files.iter().cloned());
-                after_tree.as_deref().map(|after| (before.as_str(), after))
+                if let Some(dir) = diff.checkpoint_cwd() {
+                    turn_cwd = dir;
+                }
+                (Some(before_tree.clone()), after_tree.clone())
             }
-            _ => None,
+            _ => (None, None),
         };
-        if !touched.is_empty() {
-            paths.extend(touched);
-        } else if let Some((before, after)) = checkpoint {
-            paths.extend(mt_project::git::changed_paths_between(cwd, before, after)?);
-        }
+        discarded.push(mt_project::git::DiscardedTurn {
+            cwd: turn_cwd.clone(),
+            before_tree,
+            after_tree,
+            touched: collect_edit_touched_paths(std::slice::from_ref(turn), turn.seq),
+        });
     }
     Ok(RollbackPlan {
-        before_tree: before_tree.clone(),
-        paths: paths.into_iter().collect(),
+        entries: mt_project::git::plan_restore(cwd, &discarded)?,
         skipped_large_files: skipped.into_iter().collect(),
     })
 }

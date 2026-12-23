@@ -38,21 +38,27 @@ pub(super) const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const NETWORK_HINT: &str =
     "，可能在等待凭证或网络故障，请确认已配置凭证管理器或 SSH key";
 
-/// git 命令超时的说明:「git push 超时（120s），可能在等待凭证…。」,删过残留的
-/// `index.lock` 时另起一行写明。展示给用户看的整句,标点全用全角(E2E r4 A10:原先
+/// git 命令超时的说明:「git push 超时（120s），可能在等待凭证…。」,`index.lock` 删了
+/// 或留着没动都另起一行写明。展示给用户看的整句,标点全用全角(E2E r4 A10:原先
 /// 「超时(120s),可能…。请确认…SSH key」半角括号 / 逗号混排、句末无句号)。
 pub(super) fn timeout_message(
     op_label: &str,
     secs: u64,
     hint: &str,
-    removed_lock: Option<&Path>,
+    lock: &LeftoverLock,
 ) -> String {
     let mut message = format!("git {op_label} 超时（{secs}s）{hint}。");
-    if let Some(lock) = removed_lock {
-        message.push_str(&format!(
+    match lock {
+        LeftoverLock::Absent => {}
+        LeftoverLock::Removed(lock) => message.push_str(&format!(
             "\n已终止 git 及其子进程，并删除了它留下的 {}",
             lock.display()
-        ));
+        )),
+        LeftoverLock::Kept(lock) => message.push_str(&format!(
+            "\n已终止 git 及其子进程。仓库仍被锁定，可能有别的 git 正在使用，所以没有动锁文件；\
+             确认没有 git 在运行后可手动删除 {}",
+            lock.display()
+        )),
     }
     message
 }
@@ -224,9 +230,9 @@ pub(super) const GIT_USAGE_ERROR: i32 = 129;
 /// 这类可能继承了管道句柄的后代 —— 等不到就按已读到的算。
 pub(super) const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// 判断 index.lock 是不是「本次启动之后才出现」时对启动时刻的放宽量:文件时间戳取自
-/// 粗粒度的系统时钟(Windows 上一拍约 15ms),可能比启动前读到的精确时刻还早一点。
-pub(super) const LOCK_MTIME_SLACK: Duration = Duration::from_millis(100);
+/// Unix 上超时后先发 SIGTERM,给 git 这么久收尾(删自己建的锁与临时文件),再 SIGKILL。
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// 边读边攒的管道输出。读线程把读到的每一块追加进共享缓冲,读到 EOF 再发信号;
 /// 等不到 EOF(孙进程攥着管道不放)时取走已经攒下的那部分 —— 旧实现读完才整块交出,
@@ -278,8 +284,9 @@ impl PipeDrain {
 ///   `TerminateJobObject` 一把收掉。**不**设 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`:那样
 ///   正常结束时一关句柄就连带杀掉合法地留在后台的后代(凭证缓存守护进程之类)。
 ///   spawn 与入 Job 之间有极短的窗口,git 在那之前还没起任何子进程。
-/// - Unix:spawn 时 `process_group(0)` 让 git 自成一个进程组(pgid = pid),超时对整组
-///   发 SIGKILL(本 crate 不依赖 libc,借系统的 `kill` 命令)。
+/// - Unix:spawn 时 `process_group(0)` 让 git 自成一个进程组(pgid = pid),超时对整组先发
+///   SIGTERM、过了 [`TERM_GRACE`] 再发 SIGKILL(本 crate 不依赖 libc,借系统的 `kill` 命令)。
+///   git 收到 SIGTERM 会删掉自己建的 `index.lock`,这一步省不得(见 [`super::index_lock`])。
 pub(super) struct ProcessTree {
     #[cfg(windows)]
     job: Option<job_object::Job>,
@@ -314,12 +321,18 @@ impl ProcessTree {
             use std::process::{Command, Stdio};
             // process_group(0) 之后 pgid 就是 git 的 pid;负号 = 发给整个进程组
             let group = format!("-{}", child.id());
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", group.as_str()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let signal = |name: &str| {
+                let _ = Command::new("kill")
+                    .args([name, "--", group.as_str()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            };
+            signal("-TERM");
+            let _ = wait_child_until(child, Instant::now() + TERM_GRACE);
+            // git 走了,不理 SIGTERM 的 hook 也得一起收掉
+            signal("-KILL");
         }
         // 兜底(没挂进 Job / 系统里没有 kill 命令):至少把 git 自己杀掉
         let _ = child.kill();
@@ -364,26 +377,6 @@ pub(super) mod job_object {
             unsafe { CloseHandle(self.0) };
         }
     }
-}
-
-/// 超时被杀的 git 留下的 `<gitdir>/index.lock`:只认**本次启动之后**才出现的那个(更早的
-/// 属于别的 git 进程,不归这里管)。gitdir 走 git2 求 —— linked worktree 的 `.git` 是个
-/// 文件,锁在 `<主仓库>/.git/worktrees/<名字>/` 下。返回删掉的路径。
-pub(super) fn remove_fresh_index_lock(repo_path: &Path, started: SystemTime) -> Option<PathBuf> {
-    let lock = Repository::open(repo_path).ok()?.path().join("index.lock");
-    let since = started.checked_sub(LOCK_MTIME_SLACK).unwrap_or(started);
-    if std::fs::metadata(&lock).ok()?.modified().ok()? < since {
-        return None;
-    }
-    // Windows 上被终止的进程要过一会儿才真正放开文件句柄:删不掉就稍等再试
-    for _ in 0..20 {
-        match std::fs::remove_file(&lock) {
-            Ok(()) => return Some(lock),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-    None
 }
 
 /// 等子进程退出,最多等到 `deadline`:退出了是 `Ok(Some(状态))`,到点还没退是 `Ok(None)`
@@ -468,7 +461,7 @@ pub(super) fn spawn_git_with_input(
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    // 超时后据此认出「本次留下的」index.lock(见 remove_fresh_index_lock)
+    // 超时后据此认出「本次启动之后才出现」的 index.lock(见 settle_index_lock)
     let started = SystemTime::now();
     let mut cmd = Command::new("git");
     cmd.args(args)
@@ -505,10 +498,12 @@ pub(super) fn spawn_git_with_input(
         Ok(Some(status)) => status,
         Ok(None) => {
             tree.kill(&mut child);
-            let lock = remove_fresh_index_lock(repo_path, started);
+            let lock = settle_index_lock(repo_path, args, started, |written| {
+                other_git_may_hold(repo_path, written)
+            });
             bail!(
                 "{}",
-                timeout_message(op_label, timeout.as_secs(), timeout_hint, lock.as_deref())
+                timeout_message(op_label, timeout.as_secs(), timeout_hint, &lock)
             );
         }
         Err(e) => bail!("git {} 等待失败:{}", op_label, e),

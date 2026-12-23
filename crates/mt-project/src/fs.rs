@@ -9,12 +9,14 @@
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::{DefaultHasher, Hasher as _};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use ignore::gitignore::Gitignore;
+use mt_core::path_key::is_foreign_share;
 use serde::Serialize;
 
 use crate::encoding::{Decoded, TextEncoding};
@@ -231,6 +233,10 @@ pub fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
 /// 返回校验后的绝对路径(Windows 上已剥 `\\?\` 前缀),后续 IO 直接用它,
 /// 避免重复访问磁盘。
 ///
+/// target 是别的主机上的网络共享时**不碰盘直接拒绝**([`mt_core::path_key::is_foreign_share`]):
+/// 终端里 Ctrl+悬停、预览里点链接都拿不可信的路径来问,stat 一下就等于去连那台主机。
+/// 项目在映射盘上时 canonical root 是 UNC,两种写法的根都算自己人。
+///
 /// `pub(crate)`:目录监听([`crate::watch::FsWatcher::watch`])要用同一把尺子
 /// 校验待监听目录,不再单独造一份口径不同的实现。
 pub(crate) fn verify_under_project_root(
@@ -240,6 +246,17 @@ pub(crate) fn verify_under_project_root(
 ) -> Result<PathBuf> {
     let root = mt_core::path::canonicalize(project_root)
         .map_err(|e| anyhow!("项目根目录无效: {}: {}", project_root.display(), e))?;
+
+    let raw = target.to_string_lossy();
+    if is_foreign_share(&raw, &project_root.to_string_lossy())
+        && is_foreign_share(&raw, &root.to_string_lossy())
+    {
+        bail!(
+            "路径不在项目根目录内: {} (root={})",
+            target.display(),
+            root.display()
+        );
+    }
 
     // project_root 自己可能是 symlink。调用方把根本身(包括 `root/.`)作为
     // target 时必须返回 canonical root;普通叶子只 canonicalize 父目录。
@@ -318,10 +335,7 @@ pub fn external_viewable_file(project_root: &Path, path: &Path) -> Option<PathBu
     if !path.is_absolute() {
         return None;
     }
-    if cfg!(windows)
-        && let Some(share) = unc_share(&path.to_string_lossy())
-        && unc_share(&project_root.to_string_lossy()).as_deref() != Some(share.as_str())
-    {
+    if is_foreign_share(&path.to_string_lossy(), &project_root.to_string_lossy()) {
         return None;
     }
     if is_viewable_file(project_root, path) {
@@ -329,25 +343,6 @@ pub fn external_viewable_file(project_root: &Path, path: &Path) -> Option<PathBu
     }
     let real = mt_core::path::canonicalize(path).ok()?;
     real.is_file().then_some(real)
-}
-
-/// Windows 网络路径的 `server\share`(小写),不是网络路径返回 `None`。`\\?\C:\` 这类本机的
-/// 扩展长度写法不算,`\\?\UNC\server\share` 算。
-fn unc_share(path: &str) -> Option<String> {
-    let rest = if let Some(rest) = path
-        .strip_prefix(r"\\?\")
-        .or_else(|| path.strip_prefix("//?/"))
-    {
-        rest.strip_prefix(r"UNC\")
-            .or_else(|| rest.strip_prefix("UNC/"))?
-    } else {
-        path.strip_prefix(r"\\")
-            .or_else(|| path.strip_prefix("//"))?
-    };
-    let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
-    let server = parts.next()?;
-    let share = parts.next().unwrap_or("");
-    Some(format!("{server}\\{share}").to_lowercase())
 }
 
 /// 过滤出有效的目录路径（用于拖拽添加项目时验证）
@@ -401,7 +396,45 @@ pub struct FileContentResult {
     /// 文本的编码(见 [`crate::encoding`])。二进制 / 过大的记 [`TextEncoding::Utf8`]
     /// (没有内容,无所谓);[`TextEncoding::Lossy`] = 只读。
     pub encoding: TextEncoding,
+    /// 读到的是磁盘上的哪一版,存回去时拿它核对([`save_file_content_within`])。只有本地
+    /// 读盘([`read_file_content_within`])才有;远程文档另有自己的基线。
+    #[serde(skip)]
+    pub stamp: Option<DiskStamp>,
 }
+
+/// 文件内容某一版的指纹(长度 + 64 位哈希)。只在本进程内比对,不落盘。
+///
+/// 不用修改时间:文件系统的时间粒度、保留时间戳的写入工具都会让它漏报,只碰了一下时间戳
+/// 又会误报。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    len: u64,
+    hash: u64,
+}
+
+impl DiskStamp {
+    pub fn of(bytes: &[u8]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(bytes);
+        Self {
+            len: bytes.len() as u64,
+            hash: hasher.finish(),
+        }
+    }
+}
+
+/// [`save_file_content_within`] 发现磁盘上已经不是读进来的那一版,没有写。界面用
+/// `anyhow::Error::is` 认出来,换成自己的提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalChange;
+
+impl std::fmt::Display for ExternalChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("文件已被外部修改,没有写入")
+    }
+}
+
+impl std::error::Error for ExternalChange {}
 
 impl FileContentResult {
     /// 一份文本内容。
@@ -411,6 +444,7 @@ impl FileContentResult {
             is_binary: false,
             too_large: false,
             encoding,
+            stamp: None,
         }
     }
 
@@ -421,6 +455,7 @@ impl FileContentResult {
             is_binary: true,
             too_large: false,
             encoding: TextEncoding::Utf8,
+            stamp: None,
         }
     }
 
@@ -431,6 +466,7 @@ impl FileContentResult {
             is_binary: false,
             too_large: true,
             encoding: TextEncoding::Utf8,
+            stamp: None,
         }
     }
 
@@ -484,7 +520,12 @@ pub fn read_file_content_within(
     if metadata.len() > max_bytes {
         return Ok(FileContentResult::too_large());
     }
-    Ok(FileContentResult::from_bytes(fs::read(&p)?))
+    let bytes = fs::read(&p)?;
+    let stamp = DiskStamp::of(&bytes);
+    Ok(FileContentResult {
+        stamp: Some(stamp),
+        ..FileContentResult::from_bytes(bytes)
+    })
 }
 
 /// 按 UTF-8 写回(`content` 的字节原样落盘),即
@@ -501,7 +542,8 @@ pub fn write_file_content_as(
     content: &str,
     encoding: TextEncoding,
 ) -> Result<()> {
-    write_file_content_within(project_root, path, content, encoding, MAX_FILE_VIEW_SIZE)
+    write_file_content_within(project_root, path, content, encoding, MAX_FILE_VIEW_SIZE)?;
+    Ok(())
 }
 
 /// 按编码编成落盘字节,并卡住与读侧同一个上限 `max_bytes`。
@@ -526,20 +568,52 @@ fn encode_within(content: &str, encoding: TextEncoding, max_bytes: u64) -> Resul
 /// 编码表示不了 `content` 里的字符、或文件是只读打开的([`TextEncoding::Lossy`]),
 /// 在**碰盘之前**报 [`crate::encoding::EncodeError`](界面 `downcast_ref` 出来换成
 /// 本地化文案),原文件一字不动 —— 绝不静默写出一个与编辑器里不一样的文件。
+///
+/// 不管磁盘上现在是什么,直接覆盖;要先核对的走 [`save_file_content_within`]。返回写进去的
+/// 那一版的指纹。
 pub fn write_file_content_within(
     project_root: &Path,
     path: &Path,
     content: &str,
     encoding: TextEncoding,
     max_bytes: u64,
-) -> Result<()> {
+) -> Result<DiskStamp> {
+    save_file_content_within(project_root, path, content, encoding, max_bytes, None)
+}
+
+/// 编辑器的保存:磁盘上还是 `expected` 那一版才写,否则一个字节都不动,报 [`ExternalChange`]。
+///
+/// 目录监听不足以挡住「保存盖掉别人刚写的内容」:事件有延迟、保存后的回声窗口会吞、监听
+/// 目录可能没挂上;而 agent 与人同时改一个文件正是这个应用的日常。磁盘上恰好已经是要写的
+/// 内容时不算冲突。`expected` 为 `None` = 不核对(见 [`write_file_content_within`])。
+///
+/// 核对与写入之间仍有一小段空隙(没有可移植的「内容没变才替换」),只在毫秒级。
+pub fn save_file_content_within(
+    project_root: &Path,
+    path: &Path,
+    content: &str,
+    encoding: TextEncoding,
+    max_bytes: u64,
+    expected: Option<DiskStamp>,
+) -> Result<DiskStamp> {
     let bytes = encode_within(content, encoding, max_bytes)?;
     let p = verify_followed_under_project_root(project_root, path)?;
     if !p.is_file() {
         bail!("不是文件: {}", path.display());
     }
+    if let Some(expected) = expected {
+        // 长度两头都对不上就不必读全文(可能已经被换成很大的文件)
+        let len = fs::metadata(&p)?.len();
+        let unchanged = (len == expected.len || len == bytes.len() as u64) && {
+            let disk = fs::read(&p)?;
+            disk == bytes || DiskStamp::of(&disk) == expected
+        };
+        if !unchanged {
+            return Err(ExternalChange.into());
+        }
+    }
     atomic_write(&p, &bytes)?;
-    Ok(())
+    Ok(DiskStamp::of(&bytes))
 }
 
 pub fn create_file(project_root: &Path, path: &Path) -> Result<()> {
@@ -1386,7 +1460,8 @@ pub fn recreate_file_content_as(
     content: &str,
     encoding: TextEncoding,
 ) -> Result<()> {
-    recreate_file_content_within(project_root, path, content, encoding, MAX_FILE_VIEW_SIZE)
+    recreate_file_content_within(project_root, path, content, encoding, MAX_FILE_VIEW_SIZE)?;
+    Ok(())
 }
 
 /// 文件页签「文件已被删除」之后的保存:按原路径把文件重新建出来,再按编码写入 —— 这是
@@ -1402,7 +1477,7 @@ pub fn recreate_file_content_within(
     content: &str,
     encoding: TextEncoding,
     max_bytes: u64,
-) -> Result<()> {
+) -> Result<DiskStamp> {
     encode_within(content, encoding, max_bytes)?;
     if !path_entry_exists(path)? {
         let parent = path
@@ -1693,36 +1768,27 @@ mod tests {
     }
 
     /// 网络共享:只认与项目根同一个共享下的(WSL 项目即同一发行版),别的主机不 stat。
+    /// 斜杠混写、设备命名空间写法都不能绕过去。
+    #[cfg(windows)]
     #[test]
-    fn 网络共享路径只认项目根同一个共享() {
-        assert_eq!(
-            unc_share(r"\\wsl.localhost\Ubuntu\home\u\proj").as_deref(),
-            Some(r"wsl.localhost\ubuntu")
-        );
-        assert_eq!(
-            unc_share("//Server/Share/a/b.md").as_deref(),
-            Some(r"server\share")
-        );
-        assert_eq!(
-            unc_share(r"\\?\UNC\server\share\x").as_deref(),
-            Some(r"server\share")
-        );
-        assert_eq!(unc_share(r"\\?\C:\x\y.md"), None, "本机扩展长度写法不算");
-        assert_eq!(unc_share(r"C:\x\y.md"), None);
-        assert_eq!(unc_share("/home/u/x.md"), None);
-
-        #[cfg(windows)]
-        {
-            let (root, _) = make_test_project();
-            // 别的主机:不 stat、直接不认(这台主机不存在,真去连会卡上好几秒)
-            let started = std::time::Instant::now();
-            assert_eq!(
-                external_viewable_file(&root, Path::new(r"\\mt-no-such-host\share\x.md")),
-                None
-            );
-            assert!(started.elapsed() < std::time::Duration::from_secs(1));
-            fs::remove_dir_all(&root).ok();
+    fn 别的主机上的网络共享不碰盘直接拒绝() {
+        let (root, _) = make_test_project();
+        // 这台主机不存在,真去连会卡上好几秒
+        let started = std::time::Instant::now();
+        for raw in [
+            r"\\mt-no-such-host\share\x.md",
+            "//mt-no-such-host/share/x.md",
+            r"/\mt-no-such-host\share\x.md",
+            r"\\.\UNC\mt-no-such-host\share\x.md",
+        ] {
+            let path = Path::new(raw);
+            assert_eq!(external_viewable_file(&root, path), None, "{raw}");
+            assert!(!is_viewable_file(&root, path), "{raw}");
+            let err = verify_under_project_root(&root, path, true).unwrap_err();
+            assert!(err.to_string().contains("不在项目根目录内"), "{raw}: {err}");
         }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1731,6 +1797,48 @@ mod tests {
         write_file_content(&root, &file, "新内容\r\n第二行").unwrap();
         // CRLF 原样落盘:行尾保真由编辑器负责,这一层不做任何归一
         assert_eq!(fs::read_to_string(&file).unwrap(), "新内容\r\n第二行");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 编辑器的保存:磁盘上还是读进来的那一版才写;被别人改过就一个字节都不动。
+    #[test]
+    fn 保存前核对磁盘_被外部改过就不写() {
+        let (root, file) = make_test_project();
+        let save = |content: &str, expected| {
+            save_file_content_within(
+                &root,
+                &file,
+                content,
+                TextEncoding::Utf8,
+                MAX_FILE_VIEW_SIZE,
+                expected,
+            )
+        };
+        let opened = read_file_content(&root, &file).unwrap().stamp;
+        assert!(opened.is_some());
+
+        // 没人动过:写得进去,交回新的一版;接着拿它再存一次也行
+        let first = save("mine 1", opened).unwrap();
+        assert_eq!(read_file_content(&root, &file).unwrap().stamp, Some(first));
+        let second = save("mine 2", Some(first)).unwrap();
+
+        // agent 在这之后改了(长度相同也认得出来):不写
+        fs::write(&file, "agent2").unwrap();
+        let err = save("mine 3", Some(second)).unwrap_err();
+        assert!(err.is::<ExternalChange>(), "{err:#}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "agent2");
+        // 长度不同、内容更长的同理
+        fs::write(&file, "agent wrote a longer version").unwrap();
+        assert!(save("mine 3", Some(second)).is_err());
+
+        // 磁盘上恰好已经是要写的内容:不算冲突
+        fs::write(&file, "mine 3").unwrap();
+        save("mine 3", Some(second)).unwrap();
+
+        // 用户选了「保留我的」:不核对,直接覆盖
+        fs::write(&file, "agent again").unwrap();
+        save("mine 4", None).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine 4");
         fs::remove_dir_all(&root).ok();
     }
 

@@ -525,22 +525,28 @@ fn run_git_output_reports_failure_without_err() {
 }
 
 /// 超时说明整句全角标点、句末有句号(E2E r4 A10:「超时(120s),…。请确认…SSH key」
-/// 半角括号 / 逗号混排、句末无句号);删过 index.lock 时另起一行。
+/// 半角括号 / 逗号混排、句末无句号);index.lock 删了、留着没动都另起一行。
 #[test]
 fn 超时说明全角标点() {
-    let push = timeout_message("push", 120, NETWORK_HINT, None);
+    let push = timeout_message("push", 120, NETWORK_HINT, &LeftoverLock::Absent);
     assert_eq!(
         push,
         "git push 超时（120s），可能在等待凭证或网络故障，请确认已配置凭证管理器或 SSH key。"
     );
-    let bare = timeout_message("commit", 60, "", None);
+    let bare = timeout_message("commit", 60, "", &LeftoverLock::Absent);
     assert_eq!(bare, "git commit 超时（60s）。");
-    let locked = timeout_message("add", 30, "", Some(Path::new("/r/.git/index.lock")));
+    let lock = PathBuf::from("/r/.git/index.lock");
+    let locked = timeout_message("add", 30, "", &LeftoverLock::Removed(lock.clone()));
     assert!(
         locked.starts_with("git add 超时（30s）。\n已终止 git 及其子进程，"),
         "{locked}"
     );
-    for text in [&push, &bare, &locked] {
+    let kept = timeout_message("add", 30, "", &LeftoverLock::Kept(lock));
+    assert!(
+        kept.contains("没有动锁文件") && kept.ends_with("/r/.git/index.lock"),
+        "{kept}"
+    );
+    for text in [&push, &bare, &locked, &kept] {
         // 写给人看的部分不出现半角括号与逗号(git 原文与路径不在其中)
         let prose = text.split("index.lock").next().unwrap();
         assert!(

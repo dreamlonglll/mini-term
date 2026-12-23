@@ -107,12 +107,14 @@ mod secrets;
 mod segment_slider;
 mod session_panel;
 mod settings;
+mod single_instance;
 mod spin_dot;
 mod ssh_activity;
 mod ssh_assoc;
 mod ssh_panel;
 mod ssh_quick_connect;
 mod store;
+mod svg_guard;
 mod syntax_languages;
 mod syntax_pack;
 mod tab_expansion;
@@ -274,12 +276,17 @@ pub fn app_data_dir() -> PathBuf {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("<unnamed>");
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "<unknown>".to_string());
+        // Markdown 解析器的 panic 会被就地接住、按源文本显示,记一行就够
+        if file_viewer::is_caught_markdown_panic(info.location().map(|l| l.file())) {
+            file_viewer::report_caught_markdown_panic(&location);
+            return;
+        }
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
         eprintln!(
             "[panic] thread={} at {}: {}",
             name,
@@ -318,6 +325,11 @@ fn main() {
     if let Some(code) = cli::run_if_requested() {
         std::process::exit(code);
     }
+    // 同一个数据目录只许一个实例:已经有在跑的,就把它的窗口叫到前面、自己退出。排在日志
+    // 接管之前 —— 多出来的那个不该去轮转别人正写着的日志。`instance` 握着锁,活到 `main` 结束。
+    let Some(instance) = single_instance::claim(&app_data_dir()) else {
+        return;
+    };
     // 装机版没有控制台,stderr 先接到 `mini-term.log`(见 `logfile` 模块注释)。
     // 必须排在埋点之前:`startup_trace::init` 自己就要打第一条 `run() enter`。
     // 有控制台时它是空操作,dev 实例的日志照旧附着当前终端。
@@ -325,6 +337,7 @@ fn main() {
     // 紧随 stderr 重定向之后安装全局 tracing 订阅器:日志统一带级别 / 目标 / 时间戳
     // 写入 stderr(装机版自动落进 `mini-term.log`),支持 `RUST_LOG` 覆写。
     logfile::init_tracing();
+    instance.report();
     // 启动链路埋点的 T0。**紧随日志接管之后** —— 往后每个 `startup_trace::mark`
     // 打的都是相对这一刻的偏移(装机版 `lib.rs::run()` 同位置);上面那一步只是
     // 打开一个文件,毫秒级,不影响埋点的可比性。
@@ -646,6 +659,7 @@ fn main() {
             }
         };
         cx.activate(true);
+        single_instance::serve(window.into(), &app_data_dir(), cx);
         // 装机版最后一个节点是前端的 `show() call (main UI first frame done)`;
         // GPUI 侧窗口一建出来元素树就已经构造完(`Workspace::new` 是同步的),
         // 差的只有 GPU 那一帧,于是收在这里。

@@ -10,7 +10,8 @@ use mt_relay_protocol::{
     UPLOAD_CHUNK_BYTES,
 };
 use mt_relay_server::{
-    app, RelayLimits, RelayState, DESKTOP_MAX_MESSAGE_BYTES, MOBILE_MAX_MESSAGE_BYTES,
+    app, GatedListener, PeerConn, RelayLimits, RelayState, DESKTOP_MAX_MESSAGE_BYTES,
+    HANDSHAKE_READ_BUDGET, MOBILE_MAX_MESSAGE_BYTES,
 };
 use std::future::IntoFuture;
 use std::net::SocketAddr;
@@ -51,7 +52,21 @@ async fn spawn_relay(limits: RelayLimits) -> SocketAddr {
     addr
 }
 
-/// 与 `main.rs` 同款:带上对端地址(`into_make_service_with_connect_info`)。
+/// 与 `main.rs` 同款:监听器带读闸,连接信息是对端地址 + 读闸。
+async fn spawn_gated_relay(limits: RelayLimits) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            GatedListener::new(listener),
+            app(relay_state(limits)).into_make_service_with_connect_info::<PeerConn>(),
+        )
+        .into_future(),
+    );
+    addr
+}
+
+/// 只带对端地址、没有读闸。
 async fn spawn_relay_with_peer_addr(limits: RelayLimits) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -280,10 +295,103 @@ async fn per_client_limit_keys_on_configured_header() {
 #[tokio::test]
 async fn per_client_limit_falls_back_to_peer_address() {
     // 不配请求头:按 TCP 对端地址计数(测试里都是 127.0.0.1)
-    let addr = spawn_relay_with_peer_addr(limits(10, 1, None)).await;
+    for addr in [
+        spawn_relay_with_peer_addr(limits(10, 1, None)).await,
+        spawn_gated_relay(limits(10, 1, None)).await,
+    ] {
+        let _first = connect(addr, "/ws/desktop").await;
+        assert_eq!(try_connect(addr, "/ws/mobile", None).await.err(), Some(429));
+    }
+}
 
-    let _first = connect(addr, "/ws/desktop").await;
-    assert_eq!(try_connect(addr, "/ws/mobile", None).await.err(), Some(429));
+/// 没过鉴权的连接灌一条大消息:读到额度就断,不必等它收完。
+///
+/// 只发出帧的开头(声明长度远大于实际发的):没有读闸的话,中转会一直等剩下的部分、直到 5s
+/// 握手超时,而不是立刻断开。
+#[tokio::test]
+async fn unauthenticated_flood_is_cut_off_at_the_read_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = spawn_gated_relay(RelayLimits::default()).await;
+    for (path, declared) in [
+        ("/ws/desktop", DESKTOP_MAX_MESSAGE_BYTES as u64),
+        ("/ws/mobile", MOBILE_MAX_MESSAGE_BYTES as u64),
+    ] {
+        let mut ws = connect(addr, path).await;
+        let MaybeTlsStream::Plain(tcp) = ws.get_mut() else {
+            panic!("expected a plain tcp stream");
+        };
+        // 文本帧、带掩码(全 0)、64 位长度
+        let mut frame = vec![0x81, 0x80 | 127];
+        frame.extend_from_slice(&declared.to_be_bytes());
+        frame.extend_from_slice(&[0; 4]);
+        frame.resize(frame.len() + HANDSHAKE_READ_BUDGET as usize * 8, b'[');
+        let started = std::time::Instant::now();
+        // 对端提前断开时写会失败,属预期
+        let _ = tcp.write_all(&frame).await;
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(3), tcp.read_to_end(&mut rest)).await;
+        assert!(closed.is_ok(), "{path}: relay kept reading");
+        assert!(started.elapsed() < Duration::from_secs(3), "{path}");
+    }
+}
+
+/// 过了鉴权就不再受握手额度限制,大镜像照常转发。
+#[tokio::test]
+async fn read_budget_is_lifted_after_authentication() {
+    let addr = spawn_gated_relay(RelayLimits::default()).await;
+    let (mut desktop, mut mobile) = paired_pair(addr).await;
+    subscribe(&mut desktop, &mut mobile, "pane-1").await;
+
+    let content = "x".repeat(HANDSHAKE_READ_BUDGET as usize * 20);
+    send_json(
+        &mut desktop,
+        &DesktopToRelay::MirrorAppend {
+            pane_id: "pane-1".into(),
+            messages: vec![msg(0, content.clone())],
+        },
+    )
+    .await;
+    match recv_json::<RelayToMobile>(&mut mobile).await {
+        Some(RelayToMobile::MirrorAppend { messages, .. }) => {
+            assert_eq!(messages[0].content.len(), content.len());
+        }
+        other => panic!("expected mirrorAppend, got {other:?}"),
+    }
+    // 移动端方向同样放开了
+    let text = "y".repeat(HANDSHAKE_READ_BUDGET as usize * 2);
+    send_json(
+        &mut mobile,
+        &MobileToRelay::MobileCommand {
+            pane_id: "pane-1".into(),
+            command_id: "cmd-1".into(),
+            text: text.clone(),
+            attachments: vec![],
+        },
+    )
+    .await;
+    match recv_json::<RelayToDesktop>(&mut desktop).await {
+        Some(RelayToDesktop::MobileCommand { text: got, .. }) => assert_eq!(got.len(), text.len()),
+        other => panic!("expected mobileCommand, got {other:?}"),
+    }
+}
+
+/// 超大的 hello 即便形状与密钥都对也不解析(没有读闸的起服务方式同样挡得住)。
+#[tokio::test]
+async fn oversized_hello_is_rejected_without_parsing() {
+    let addr = spawn_relay(RelayLimits::default()).await;
+    let mut desktop = connect(addr, "/ws/desktop").await;
+    send_json_lossy(
+        &mut desktop,
+        &DesktopToRelay::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            desktop_key: DESKTOP_KEY.into(),
+            desktop_id: None,
+            desktop_name: Some("n".repeat(HANDSHAKE_READ_BUDGET as usize)),
+        },
+    )
+    .await;
+    assert_eq!(recv_json::<RelayToDesktop>(&mut desktop).await, None);
 }
 
 #[tokio::test]

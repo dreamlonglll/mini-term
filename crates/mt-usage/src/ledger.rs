@@ -36,7 +36,9 @@ use mt_ai::{AgentKind, ScanScope};
 /// v5：turns 新增 `duration_ms`（日志时间戳估算耗时，供「请求日志」速度列使用）。
 /// v4 → v5 走就地加列 + 清空 `sync_state`（见 `migrate_v4_to_v5`）：不 DROP `turns`，
 /// 从而保住 agy 已被上下文压缩重写的旧调用记录，同时后台自动重扫为存量文件补填 `duration_ms`。
-const SCHEMA_VERSION: i64 = 5;
+/// v6：表结构不变，Codex 重发的读数不再重复计费；只清 Codex 会话的同步指纹让它们重新入账
+/// （见 `migrate_v5_to_v6`）。
+const SCHEMA_VERSION: i64 = 6;
 
 /// 账本 schema（设计 §1）。成本不落库：定价会更新，查询时按前端传入的定价表现算。
 /// turns 主键为 (session_id, request_id)：每会话各存自己的份，fork/subagent 复制的
@@ -314,7 +316,8 @@ impl Ledger {
     }
 
     /// 版本不匹配（新库 / 旧库 / 别的版本写过的库）时持写锁迁移：
-    /// - v3：先就地跑 `migrate_v3_to_v4`，再跑 `migrate_v4_to_v5`；
+    /// - v3 / v4 / v5：从自己那一版起依次就地跑 `migrate_v3_to_v4`、`migrate_v4_to_v5`、
+    ///   `migrate_v5_to_v6`；
     /// - v4：就地加 `duration_ms` 列并清 `sync_state` 触发增量补算（不 DROP `turns`，
     ///   从而保住 agy 已被上下文压缩重写的历史调用记录）；
     /// - 万一就地迁移失败（表结构不是预期形态）退回删表重建；
@@ -329,7 +332,7 @@ impl Ledger {
         if version == SCHEMA_VERSION {
             return Ok(());
         }
-        let migrated_in_place = matches!(version, 3 | 4)
+        let migrated_in_place = matches!(version, 3..=5)
             && {
                 // 放在 savepoint 里：失败只回滚这一段，外层事务照常走删表重建
                 let sp = tx.savepoint()?;
@@ -337,7 +340,10 @@ impl Ledger {
                     if version == 3 {
                         migrate_v3_to_v4(&sp)?;
                     }
-                    migrate_v4_to_v5(&sp)?;
+                    if version <= 4 {
+                        migrate_v4_to_v5(&sp)?;
+                    }
+                    migrate_v5_to_v6(&sp)?;
                     Ok(())
                 })();
                 match step {
@@ -669,6 +675,18 @@ fn migrate_v4_to_v5(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "ALTER TABLE turns ADD COLUMN duration_ms INTEGER;
          DELETE FROM sync_state;",
+    )
+}
+
+/// v5 → v6 就地迁移：v5 的 Codex 解析把重发的 token_count 也各计一次（合计偏高约三成），
+/// 存量行要按新口径重算。只删 Codex 会话的同步指纹：下一轮同步对它们整会话删旧插新，
+/// 别家的行与指纹都不动（agy 被压缩掉的旧行无从再生，所以不能删表重建）。
+///
+/// rollout 已经不在磁盘上的 Codex 会话没有东西可重算，旧行原样留着。
+fn migrate_v5_to_v6(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM sync_state WHERE file_path IN
+           (SELECT file_path FROM sessions WHERE agent = 'codex');",
     )
 }
 
@@ -1952,6 +1970,89 @@ mod tests {
         assert_eq!(sessions.len(), 1, "已入账的 agy 旧行必须完整保留");
         assert_eq!(sessions[0].turns.len(), 1);
         assert_eq!(sessions[0].turns[0].duration_ms, None);
+        drop(ledger);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// v5 → v6：Codex 会话按新口径重新入账，别家的行与同步指纹原样不动。
+    #[test]
+    fn v5_ledger_recounts_codex_sessions_only() {
+        let root = temp_root("v5tov6");
+        let db = root.join("usage.db");
+        let rollout = root.join("rollout-dup.jsonl");
+        let reading = |ts: &str| {
+            format!(
+                r#"{{"type":"event_msg","timestamp":"{ts}","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100}},"last_token_usage":{{"input_tokens":100}}}}}}}}"#
+            )
+        };
+        fs::write(
+            &rollout,
+            [
+                r#"{"type":"session_meta","timestamp":"2026-08-01T09:00:00.000Z","payload":{"id":"cx","cwd":"/p"}}"#.to_string(),
+                reading("2026-08-01T10:00:00.000Z"),
+                reading("2026-08-01T10:00:05.000Z"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let job = SessionJob::Codex { path: rollout };
+        let (key, mtime, size) = job_fingerprint(&job);
+        {
+            // v5 写出来的样子：重发的那条也占一行，指纹与磁盘上的文件一致
+            let ledger = Ledger::open(&db).unwrap();
+            ledger
+                .conn
+                .execute(
+                    "INSERT INTO sessions VALUES('cx', 'codex', '/p', NULL, NULL, ?1, 1)",
+                    [key.to_string_lossy()],
+                )
+                .unwrap();
+            ledger
+                .conn
+                .execute(
+                    "INSERT INTO sync_state VALUES(?1, ?2, ?3)",
+                    params![key.to_string_lossy(), mtime, size],
+                )
+                .unwrap();
+            ledger
+                .conn
+                .execute_batch(
+                    "INSERT INTO turns(session_id, request_id, input, eff_ts_ms) VALUES
+                       ('cx', 'codex:0', 100, 1), ('cx', 'codex:1', 100, 1),
+                       ('ag', 'agy:1@t', 7, 1);
+                     INSERT INTO sessions VALUES('ag', 'agy', '/p', NULL, NULL, 'agy-file', 1);
+                     INSERT INTO sync_state VALUES('agy-file', 1, 1);
+                     PRAGMA user_version = 5;",
+                )
+                .unwrap();
+        }
+        let mut ledger = Ledger::open(&db).expect("v5 账本就地迁移必须成功");
+        assert_eq!(turn_count(&ledger), 3, "迁移本身不删行，等重扫时整会话替换");
+        assert!(
+            ledger.sync_job(&job, &HashMap::new()).unwrap(),
+            "文件没变过也要重新入账"
+        );
+        let input_of = |sid: &str| -> i64 {
+            ledger
+                .conn
+                .query_row(
+                    "SELECT SUM(input) FROM turns WHERE session_id = ?1",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(input_of("cx"), 100);
+        assert_eq!(input_of("ag"), 7, "agy 的旧行无从再生，必须留着");
+        let agy_fingerprints: i64 = ledger
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE file_path = 'agy-file'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(agy_fingerprints, 1, "别家的指纹不动，不必跟着重扫");
         drop(ledger);
         fs::remove_dir_all(&root).ok();
     }

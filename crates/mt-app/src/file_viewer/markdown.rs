@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gpui::http_client::Url;
 use markdown::{ParseOptions, mdast::Node as MarkdownNode};
 
+use super::md_parse::parse_markdown;
+
 // ─── markdown 分段(表格与图片自绘,见 render_markdown) ─────────────
 //
 // gpui-component 0.5.1 的 TextView 表格是**写死的单行截断**:列宽按字符数
@@ -203,7 +205,7 @@ fn frontmatter_range(node: &MarkdownNode, source: &str) -> Option<(usize, usize)
 /// 文首的 frontmatter 先切成第 0 块([`MdSegment::Frontmatter`]),不进大纲;整篇
 /// 只能交回 TextView 的几种退路也保留这一刀(见 [`MdDocument::text_only`])。
 pub(super) fn split_md_document(source: &str) -> MdDocument {
-    let Ok(ast) = markdown::to_mdast(source, &split_parse_options()) else {
+    let Some(ast) = parse_markdown(source, &split_parse_options()) else {
         return MdDocument::text_only(source, None);
     };
     let Some(children) = ast.children() else {
@@ -406,7 +408,7 @@ pub(super) struct MdDefinitions(HashMap<String, (String, Option<String>)>);
 
 impl MdDefinitions {
     pub(super) fn from_source(source: &str) -> Self {
-        markdown::to_mdast(source, &ParseOptions::gfm())
+        parse_markdown(source, &ParseOptions::gfm())
             .map(|ast| Self::from_ast(&ast))
             .unwrap_or_default()
     }
@@ -567,13 +569,16 @@ pub(super) enum MdImageSrc {
     /// 远程图片:字节由 [`super::PreviewHttpClient`] 拉回来(见
     /// [`super::FileViewer::render_md_remote_image`])
     Remote(String),
-    /// `data:` / 认不出的 scheme
+    /// `data:` / 认不出的 scheme / 别的主机上的网络共享
     Unsupported,
 }
 
 /// 图片 URL → 落点。相对路径按**当前 md 文件所在目录**解析,与原版
 /// `resolveImgSrc`(`FileViewerModal.tsx:145-150` 的
 /// `convertFileSrc(fileDir + '/' + src)`)同一口径。
+///
+/// 图片是**自动加载**的,所以别的主机上的网络共享(`\\host\share\a.png`、`file://host/…`)一律
+/// 不认:Windows 上一碰就去连那台主机、交出 NTLM 凭据。与文档在同一个共享上的照常。
 pub(super) fn resolve_image_src(url: &str, base_dir: &Path) -> MdImageSrc {
     let raw = url.trim();
     if raw.is_empty() {
@@ -583,27 +588,28 @@ pub(super) fn resolve_image_src(url: &str, base_dir: &Path) -> MdImageSrc {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return MdImageSrc::Remote(raw.to_string());
     }
-    if lower.starts_with("file://") {
+    let path = if lower.starts_with("file://") {
         let rest = percent_decode(&raw["file://".len()..]);
-        // `file:///D:/a.png` → `D:/a.png`;UNC(`file://host/share`)原样留着
-        let rest = match rest.strip_prefix('/') {
-            Some(tail) if looks_like_drive(tail) => tail.to_string(),
-            _ => rest,
-        };
-        return MdImageSrc::Local(PathBuf::from(rest));
-    }
-    // 其它 scheme(`data:` / `blob:` / `mailto:` …)一律不认。**两个字母起**才算
-    // scheme —— 单字母加冒号是 Windows 盘符(`D:\shots\a.png`)
-    if scheme_len(raw).is_some_and(|len| len >= 2) {
+        match rest.strip_prefix('/') {
+            // `file:///D:/a.png` → `D:/a.png`
+            Some(tail) if looks_like_drive(tail) => PathBuf::from(tail),
+            // `file://host/share/a.png` → `//host/share/a.png`
+            None if !looks_like_drive(&rest) => PathBuf::from(format!("//{rest}")),
+            _ => PathBuf::from(rest),
+        }
+    } else {
+        // 其它 scheme(`data:` / `blob:` / `mailto:` …)一律不认。**两个字母起**才算
+        // scheme —— 单字母加冒号是 Windows 盘符(`D:\shots\a.png`)
+        if scheme_len(raw).is_some_and(|len| len >= 2) {
+            return MdImageSrc::Unsupported;
+        }
+        // 绝对路径会整个顶掉 `base_dir`
+        base_dir.join(percent_decode(raw))
+    };
+    if mt_core::path_key::is_foreign_share(&path.to_string_lossy(), &base_dir.to_string_lossy()) {
         return MdImageSrc::Unsupported;
     }
-    let decoded = percent_decode(raw);
-    let path = Path::new(&decoded);
-    if path.is_absolute() {
-        MdImageSrc::Local(path.to_path_buf())
-    } else {
-        MdImageSrc::Local(base_dir.join(path))
-    }
+    MdImageSrc::Local(path)
 }
 
 /// `D:/…` / `d:\…` 这种盘符开头。
@@ -626,8 +632,13 @@ fn scheme_len(s: &str) -> Option<usize> {
 
 /// 本地路径 → `file:///…` URL(百分号编码交给 url crate)。相对路径转不了,
 /// 那时返回 `None`、调用方保留原文。
+///
+/// 只收 [`resolve_image_src`] 放行过的路径:网络共享上的会顺带登记给
+/// [`super::PreviewHttpClient`],它据此决定这个共享读不读。
 pub(super) fn to_file_url(path: &Path) -> Option<String> {
-    Url::from_file_path(path).ok().map(|url| url.to_string())
+    let url = Url::from_file_path(path).ok()?;
+    super::http::trust_share_of(path);
+    Some(url.to_string())
 }
 
 /// 把 md 源里图片的**本地**目标改写成 `file:///…` 绝对 URL。
@@ -697,7 +708,7 @@ fn markdown_image_markup(alt: &str, url: &str, title: Option<&str>) -> String {
 }
 
 pub(super) fn rewrite_md_image_urls(source: &str, base_dir: &Path) -> String {
-    let Ok(ast) = markdown::to_mdast(source, &ParseOptions::gfm()) else {
+    let Some(ast) = parse_markdown(source, &ParseOptions::gfm()) else {
         return source.to_string();
     };
     let mut replacements = Vec::new();
@@ -1149,7 +1160,7 @@ pub(super) fn parse_single_html_img(html: &str) -> Option<MdImage> {
 /// 从 `MdBlock::Text` / `MdBlock::Table` 的本地源码里收集所有会经 `TextView` 图片插件交给
 /// `ViewerImage` 的图片 URL,供资源持有账本对账([`super::images::md_image_resources`])。
 pub(super) fn collect_markdown_image_urls(source: &str, out: &mut Vec<String>) {
-    let Ok(ast) = markdown::to_mdast(source, &ParseOptions::gfm()) else {
+    let Some(ast) = parse_markdown(source, &ParseOptions::gfm()) else {
         return;
     };
     let defs = MdDefinitions::from_ast(&ast);

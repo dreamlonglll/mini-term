@@ -442,6 +442,25 @@ pub struct CodexServerPool {
     /// 各线程建立时服务端回报的 sandbox 策略（已合入用户 `config.toml` 的可写目录 / 网络等设置），
     /// 离开 Plan 恢复写权限时原样下发，不用默认值覆盖用户配置。
     thread_sandbox: Mutex<HashMap<String, Value>>,
+    /// 各线程此刻在服务端生效的权限，见 [`Self::sync_thread_permissions`]。
+    thread_permissions: Mutex<HashMap<String, CodexPermissions>>,
+}
+
+/// 一条线程在服务端生效的权限：审批策略 + 沙箱类型（`SandboxPolicy.type` 的线缆取值）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodexPermissions {
+    approval: String,
+    sandbox: String,
+}
+
+impl CodexPermissions {
+    /// 缺一项就当不知道（`None`），让后面的同步照发一次。
+    fn from_wire(approval: Option<&str>, sandbox_policy: Option<&Value>) -> Option<Self> {
+        Some(Self {
+            approval: approval?.to_string(),
+            sandbox: sandbox_policy?.get("type")?.as_str()?.to_string(),
+        })
+    }
 }
 
 impl CodexServerPool {
@@ -450,6 +469,7 @@ impl CodexServerPool {
             binary_override: Mutex::new(binary_override),
             proc: AsyncMutex::new(None),
             thread_sandbox: Mutex::new(HashMap::new()),
+            thread_permissions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -506,6 +526,7 @@ impl CodexServerPool {
             resolved_mode,
             history_turns,
             thread_sandbox,
+            permissions,
         ) = if let Some(existing_id) = resume_thread_id {
             let res = if fork {
                 let mut params = json!({
@@ -549,7 +570,19 @@ impl CodexServerPool {
                 .and_then(Value::as_array)
                 .map(|arr| parse_codex_history_turns(arr))
                 .unwrap_or_default();
-            (tid, m, ef, pm, turns, res.get("sandbox").cloned())
+            let permissions = CodexPermissions::from_wire(
+                res.get("approvalPolicy").and_then(Value::as_str),
+                res.get("sandbox"),
+            );
+            (
+                tid,
+                m,
+                ef,
+                pm,
+                turns,
+                res.get("sandbox").cloned(),
+                permissions,
+            )
         } else {
             let mut params = json!({
                 "cwd": cwd.to_string_lossy(),
@@ -576,12 +609,25 @@ impl CodexServerPool {
                     .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()));
                 PermissionMode::from_codex_wire(ap, sb)
             });
-            (tid, m, ef, pm, Vec::new(), res.get("sandbox").cloned())
+            let permissions = CodexPermissions::from_wire(
+                res.get("approvalPolicy").and_then(Value::as_str),
+                res.get("sandbox"),
+            );
+            (
+                tid,
+                m,
+                ef,
+                pm,
+                Vec::new(),
+                res.get("sandbox").cloned(),
+                permissions,
+            )
         };
 
         if let Some(policy) = thread_sandbox.filter(Value::is_object) {
             self.thread_sandbox.lock().insert(thread_id.clone(), policy);
         }
+        self.record_thread_permissions(&thread_id, permissions);
         proc_arc.subscribe(&thread_id, tx);
 
         // 顺带拉取当前工作目录的 skills（优先走 Codex 原生 `skills/list`，空或失败时回落本地磁盘扫描）
@@ -627,6 +673,46 @@ impl CodexServerPool {
         })
     }
 
+    fn record_thread_permissions(&self, thread_id: &str, permissions: Option<CodexPermissions>) {
+        let mut map = self.thread_permissions.lock();
+        match permissions {
+            Some(p) => map.insert(thread_id.to_string(), p),
+            None => map.remove(thread_id),
+        };
+    }
+
+    /// 让线程此后的回合按 `mode` 跑（`thread/settings/update`，实验接口，codex 0.177 实测）。
+    ///
+    /// 我们发起的回合用不着它：`turn/start` 每次都带审批与沙箱。要它的是 **Codex 自己开的回合**
+    /// （会话目标）—— 那些回合沿用线程上一次的设置，用户已经降了权限也不知道。线程上本来就是
+    /// 这一档时不发请求，旧版 Codex 没有这个方法时也就只在真的不一致时才报错。
+    pub async fn sync_thread_permissions(
+        &self,
+        cwd: &Path,
+        thread_id: &str,
+        mode: PermissionMode,
+    ) -> Result<()> {
+        let approval = mode.as_codex_approval_policy();
+        let policy = codex_turn_sandbox_policy(mode, self.thread_sandbox.lock().get(thread_id));
+        let wanted = CodexPermissions::from_wire(Some(approval), Some(&policy));
+        if self.thread_permissions.lock().get(thread_id) == wanted.as_ref() {
+            return Ok(());
+        }
+        let proc_arc = self.ensure_process(cwd).await?;
+        proc_arc
+            .request(
+                "thread/settings/update",
+                json!({
+                    "threadId": thread_id,
+                    "approvalPolicy": approval,
+                    "sandboxPolicy": policy,
+                }),
+            )
+            .await?;
+        self.record_thread_permissions(thread_id, wanted);
+        Ok(())
+    }
+
     pub async fn start_turn(
         &self,
         cwd: &Path,
@@ -640,6 +726,10 @@ impl CodexServerPool {
         let input = encode_codex_user_inputs(submission);
         let sandbox_policy =
             codex_turn_sandbox_policy(mode, self.thread_sandbox.lock().get(thread_id));
+        let permissions = CodexPermissions::from_wire(
+            Some(mode.as_codex_approval_policy()),
+            Some(&sandbox_policy),
+        );
         // sandbox 与审批策略都逐回合下发：sandbox 只在建线程时定一次的话，会话中途切到 Plan
         // 仍是 workspace-write（Plan 与 AcceptEdits 的审批策略同为 on-request），AI 照样能写文件。
         let mut params = json!({
@@ -656,6 +746,7 @@ impl CodexServerPool {
             params["effort"] = Value::String(ef.to_string());
         }
         let res = proc_arc.request("turn/start", params).await?;
+        self.record_thread_permissions(thread_id, permissions);
         let turn_id = res
             .get("turn")
             .and_then(|t| t.get("id"))
@@ -751,6 +842,7 @@ impl CodexServerPool {
     /// 关页签：先停掉这条线程还在跑的后台终端，再退订。
     pub async fn detach_thread(&self, thread_id: &str) {
         self.thread_sandbox.lock().remove(thread_id);
+        self.thread_permissions.lock().remove(thread_id);
         let proc_opt = self.proc.lock().await.clone();
         if let Some(proc_arc) = proc_opt {
             proc_arc.unsubscribe(thread_id);
@@ -877,7 +969,11 @@ async fn list_background_terminals(
 }
 
 /// `turn/start.sandboxPolicy`：Plan 一律只读；其余模式用该线程建立时服务端回报的写入策略
-/// （带着用户配置的可写目录 / 网络开关），线程是以只读建的、或没拿到策略时才用默认的 workspaceWrite。
+/// （带着用户配置的可写目录 / 网络开关）。
+///
+/// ⚠️ 只有 `workspaceWrite` 才能沿用：线程是以完全访问建的，回报的就是 `dangerFullAccess`，照抄
+/// 会让用户降到「代我审批」之后仍然不受沙箱限制（那一档的审批策略同样是 `never`，等于没降）。
+/// 只读、没拿到策略、以及不认识的类型一律退回默认的 workspaceWrite。
 fn codex_turn_sandbox_policy(mode: PermissionMode, thread_sandbox: Option<&Value>) -> Value {
     if mode == PermissionMode::Plan {
         return json!({ "type": "readOnly" });
@@ -887,12 +983,7 @@ fn codex_turn_sandbox_policy(mode: PermissionMode, thread_sandbox: Option<&Value
         return json!({ "type": "dangerFullAccess" });
     }
     match thread_sandbox {
-        Some(policy)
-            if policy
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t != "readOnly") =>
-        {
+        Some(policy) if policy.get("type").and_then(Value::as_str) == Some("workspaceWrite") => {
             policy.clone()
         }
         _ => json!({ "type": "workspaceWrite" }),
@@ -1639,6 +1730,7 @@ fn parse_notification_with_compactions(
                 return None;
             }
             vec![DriverEvent::TurnDiffUpdated {
+                turn_seq: None,
                 diff: TurnDiffRef::UnifiedPatch { patch },
             }]
         }
@@ -2595,6 +2687,30 @@ mod sandbox_policy_tests {
         ] {
             assert_eq!(codex_turn_sandbox_policy(mode, Some(&write)), write);
         }
+    }
+
+    /// 以完全访问建立的线程降档之后必须真的进沙箱：服务端回报的 `dangerFullAccess`（以及别的
+    /// 不认识的类型）不许沿用。
+    #[test]
+    fn leaving_full_access_restores_the_sandbox() {
+        for stored in ["dangerFullAccess", "externalSandbox", "somethingNew"] {
+            let stored = json!({ "type": stored });
+            for mode in [
+                PermissionMode::Manual,
+                PermissionMode::AcceptEdits,
+                PermissionMode::Auto,
+            ] {
+                assert_eq!(
+                    codex_turn_sandbox_policy(mode, Some(&stored)),
+                    json!({ "type": "workspaceWrite" }),
+                    "{mode:?} / {stored}"
+                );
+            }
+        }
+        assert_eq!(
+            codex_turn_sandbox_policy(PermissionMode::FullAccess, None),
+            json!({ "type": "dangerFullAccess" })
+        );
     }
 
     /// 线程是以只读（Plan）建立的、或没拿到策略：恢复写权限时用默认 workspaceWrite。

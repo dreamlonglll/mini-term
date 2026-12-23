@@ -18,7 +18,7 @@ use super::markdown::{MdBlock, MdImageSrc, collect_markdown_image_urls, resolve_
 /// 文件查看器自己的图片资源类型:看图页签与 md 预览里的本地 / 网络图片都走它。
 ///
 /// 加载原样转交 [`ImageAssetLoader`](读盘 / 经 [`super::PreviewHttpClient`] 拉网、解码、
-/// svg 栅格化全在里面),**只换资源类型**:gpui 的资源缓存按「资源类型 + key」
+/// svg 栅格化全在里面;本地 svg 先由 [`crate::svg_guard`] 摘掉外部引用),**只换资源类型**:gpui 的资源缓存按「资源类型 + key」
 /// 进程级共享,而窗口级背景图(`mt_ui::background`)用的正是 `ImageAssetLoader` +
 /// `Resource::Path` —— 在文件树里点开当前皮肤的背景图时两边会共用一份缓存,
 /// 这边关页签一放,窗口背景就被连带放掉、重解一遍、闪一下。换成自己的类型,
@@ -33,7 +33,7 @@ impl gpui::Asset for ViewerImage {
         source: Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        <ImageAssetLoader as gpui::Asset>::load(source, cx)
+        crate::svg_guard::load_image(source, cx)
     }
 }
 

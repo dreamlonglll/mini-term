@@ -1496,9 +1496,8 @@ impl AgentSessionView {
                 } else {
                     cwd.join(p)
                 };
-                // 工作目录之外的网络共享路径不去 stat（Windows 上会发起 SMB 连接、交出 NTLM 凭据）
-                let unc = cand.starts_with("//") || cand.starts_with("\\\\");
-                if unc && !abs.starts_with(&cwd) {
+                // 别的主机上的网络共享不去 stat（Windows 上会发起 SMB 连接、交出 NTLM 凭据）
+                if mt_app_core::agent_session::foreign_network_path(&abs, &cwd) {
                     continue;
                 }
                 if abs.is_file() || abs.is_dir() {

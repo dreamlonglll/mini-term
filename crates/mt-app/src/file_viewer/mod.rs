@@ -102,7 +102,7 @@ use gpui::{
 };
 use gpui_component::input::{EditorState, Escape, InputEvent, Search, TabSize};
 use mt_project::encoding::{EncodeError, TextEncoding};
-use mt_project::fs::FileContentResult;
+use mt_project::fs::{ExternalChange, FileContentResult};
 use mt_project::watch::{FsWatcher, WATCH_READY_BUDGET, WatchReady};
 use mt_ui::icons::FileIcon;
 use mt_ui::motion::ValueTween;
@@ -126,6 +126,7 @@ mod image_view;
 mod images;
 mod indent_guides;
 mod markdown;
+mod md_parse;
 mod mermaid;
 mod preview;
 mod reveal;
@@ -145,13 +146,14 @@ pub use git_gutter::git_change_key_bindings;
 pub use http::PreviewHttpClient;
 pub(crate) use image_pixels::{FrameGeom, PIXELATE_FROM, PixelTiles, paint_with_tile, visible_src};
 pub(crate) use image_view::{format_dimensions, format_zoom, step_zoom};
+pub(crate) use md_parse::{is_caught_markdown_panic, report_caught_markdown_panic};
 pub(crate) use mermaid::{MermaidAsset, MermaidKey};
 pub use reveal::LineTarget;
 pub use sanitize::sanitize_session_markdown;
 
 use document::{
-    DocumentSession, FsChange, LoadStart, Orphan, RefreshLoaded, RemoteRefreshFailurePresentation,
-    RemoteSave, SaveStart,
+    DocumentSession, ExtChange, FsChange, LoadStart, LocalSave, Orphan, RefreshLoaded,
+    RemoteRefreshFailurePresentation, RemoteSave, SaveStart,
 };
 use file_kind::{
     file_name_of, is_html_file, is_image_file, is_markdown_file, is_office_file, is_pdf_file,
@@ -1425,6 +1427,7 @@ impl FileViewer {
             generation,
             on_disk,
             encoding,
+            expected,
         }) = self.doc.begin_save(&text)
         else {
             return;
@@ -1440,7 +1443,8 @@ impl FileViewer {
                 let max_bytes = self.size_limit;
                 cx.spawn(async move |this, cx| {
                     let probe = (project_root, path.clone(), on_disk);
-                    // 按读进来时的编码写回;表示不了的字符在碰盘之前就被拒绝(原文件不动)
+                    // 按读进来时的编码写回;表示不了的字符在碰盘之前就被拒绝(原文件不动)。
+                    // 磁盘上已经不是读进来的那一版(agent 刚改过)同样不写,挂提示条让人决定
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
@@ -1449,8 +1453,8 @@ impl FileViewer {
                                     &probe.0, &probe.1, &probe.2, encoding, max_bytes,
                                 )
                             } else {
-                                mt_project::fs::write_file_content_within(
-                                    &probe.0, &probe.1, &probe.2, encoding, max_bytes,
+                                mt_project::fs::save_file_content_within(
+                                    &probe.0, &probe.1, &probe.2, encoding, max_bytes, expected,
                                 )
                             }
                         })
@@ -1465,11 +1469,16 @@ impl FileViewer {
                             cx.notify();
                             return;
                         }
-                        let saved = outcome.is_ok();
+                        let outcome = match outcome {
+                            Ok(stamp) => Ok(LocalSave::Saved(stamp)),
+                            Err(err) if err.is::<ExternalChange>() => Ok(LocalSave::ExternalChange),
+                            Err(err) => Err(save_error_text(&err)),
+                        };
+                        let saved = matches!(outcome, Ok(LocalSave::Saved(_)));
                         let editor = view.editor.as_ref();
                         view.doc.on_local_save_result(
                             text.clone(),
-                            outcome.map_err(|err| save_error_text(&err)),
+                            outcome,
                             Instant::now(),
                             || editor_text(editor, cx),
                         );
@@ -2252,7 +2261,7 @@ impl FileViewer {
                         .child(format!("{}: {}", t("fileViewer", "compareFailed"), err)),
                 )
             })
-            .when(self.doc.ext_changed(), |el| {
+            .when_some(self.doc.ext_changed(), |el, change| {
                 el.child(
                     div()
                         .flex()
@@ -2265,7 +2274,10 @@ impl FileViewer {
                         .bg(ui::accent_subtle())
                         .text_size(ui::font_px(12.0))
                         .text_color(ui::color_warning())
-                        .child(t("fileViewer", "externallyChanged"))
+                        .child(match change {
+                            ExtChange::Noticed => t("fileViewer", "externallyChanged"),
+                            ExtChange::SaveBlocked => t("fileViewer", "saveBlockedByChange"),
+                        })
                         .child(
                             div()
                                 .id("file-viewer-reload")

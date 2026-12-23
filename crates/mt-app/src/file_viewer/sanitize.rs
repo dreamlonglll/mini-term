@@ -5,6 +5,7 @@
 use markdown::{ParseOptions, mdast::Node as MarkdownNode};
 
 use super::markdown::{MarkdownReplacement, markdown_replacement};
+use super::md_parse::parse_markdown;
 
 fn remote_markdown_url_allowed(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
@@ -231,7 +232,7 @@ fn sanitize_untrusted_markdown_with_pass_limit(
 ) -> String {
     let mut sanitized = source.to_string();
     for _ in 0..pass_limit {
-        let Ok(ast) = markdown::to_mdast(&sanitized, &ParseOptions::gfm()) else {
+        let Some(ast) = parse_markdown(&sanitized, &ParseOptions::gfm()) else {
             return markdown_as_indented_code(source);
         };
         let mut replacements = Vec::new();

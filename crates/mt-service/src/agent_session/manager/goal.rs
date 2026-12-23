@@ -9,8 +9,8 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
 use mt_app_core::agent_session::{
-    AgentSessionId, ComposerSubmission, DriverEvent, GoalChange, ThreadGoalStatus,
-    agent_owned_goal_command, goal_host_changes,
+    AgentSessionId, ComposerSubmission, DriverEvent, GoalChange, GoalStatusChange,
+    ThreadGoalStatus, agent_owned_goal_command, goal_host_changes,
 };
 
 use super::{ActiveDriverHandle, AgentSessionManager, SubmissionRoute};
@@ -79,10 +79,30 @@ impl AgentSessionManager {
                 matches!(change, GoalChange::Set(_)) && st.thread_goal.is_some(),
             )
         };
-        let thread_id = match &*slot.driver_handle.lock().await {
-            ActiveDriverHandle::Codex { thread_id } => thread_id.clone(),
-            _ => return Err(anyhow!("会话未连接")),
+        let guard = slot.driver_handle.lock().await;
+        let ActiveDriverHandle::Codex { thread_id } = &*guard else {
+            return Err(anyhow!("会话未连接"));
         };
+        // 目标一开跑，回合就由 Codex 自己开、沿用线程上的权限：先把用户此刻选的档装上去，
+        // 装不上就不开（否则可能按早先的「完全访问」跑）。持着句柄锁做，与切档同序
+        if matches!(
+            change,
+            GoalChange::Set(_) | GoalChange::Status(GoalStatusChange::Resume)
+        ) {
+            let mode = slot.state.read().permission_mode;
+            self.codex_pool
+                .sync_thread_permissions(&cwd, thread_id, mode)
+                .await
+                .map_err(|err| {
+                    anyhow!(mt_i18n::tr!(
+                        "agentSession",
+                        "noticeSetPermissionFailed",
+                        err = format!("{err:#}")
+                    ))
+                })?;
+        }
+        let thread_id = thread_id.clone();
+        drop(guard);
         let snapshot = self
             .codex_pool
             .change_thread_goal(&cwd, &thread_id, &change, replaces_goal)
