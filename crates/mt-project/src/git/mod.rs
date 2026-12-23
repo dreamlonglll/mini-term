@@ -152,6 +152,7 @@ pub struct BranchInfo {
 mod cli;
 mod diff_engine;
 mod discover;
+mod index_lock;
 mod index_ops;
 mod log_walk;
 mod status;
@@ -165,6 +166,7 @@ pub use diff_engine::{
 };
 use discover::*;
 pub use discover::{discover_git_repos, enclosing_repo, invalidate_repo_cache};
+use index_lock::*;
 use index_ops::*;
 pub use index_ops::{
     git_commit, git_discard_file, git_stage, git_stage_all, git_unstage, git_unstage_all,

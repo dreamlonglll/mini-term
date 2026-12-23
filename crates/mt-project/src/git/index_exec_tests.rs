@@ -243,6 +243,9 @@ fn 暂存按字面路径并带上删除() {
 /// 超时要连孙进程一起杀:Git for Windows 的 `git.exe` 只是个启动器,真正干活的 git、
 /// hook 的 sh 与 sleep 都是它的后代。只杀启动器的话它们照跑,`commit -a` 在跑
 /// pre-commit 期间攥着的 index.lock 也留着,之后的每条 git 命令都撞锁。
+///
+/// 锁只在确认没有别的 git 拿着时才删:Windows 上测试机恰好另有一个更早启动的 git 时会留着,
+/// 那就得把路径告诉用户(判据本身的单测在 `index_lock`)。
 #[test]
 fn 超时终止整棵进程树并清理_index_lock() {
     let root = init_repo_with_file("timeout-tree", "a.txt", "a\n");
@@ -267,10 +270,14 @@ fn 超时终止整棵进程树并清理_index_lock() {
         Err(err) => format!("{err:#}"),
     };
     assert!(err.contains("超时"), "{err}");
-    assert!(
-        !root.join(".git").join("index.lock").exists(),
-        "本次留下的 index.lock 要清掉: {err}"
-    );
+    let lock = root.join(".git").join("index.lock");
+    if lock.exists() {
+        assert!(
+            cfg!(windows) && err.contains("没有动锁文件"),
+            "本次留下的 index.lock 要清掉: {err}"
+        );
+        std::fs::remove_file(&lock).unwrap();
+    }
     // hook 若没被一起终止,4s 后会写出标记文件
     std::thread::sleep(Duration::from_secs(5));
     assert!(!marker.exists(), "hook 里的 sleep 应随进程树一起被终止");
