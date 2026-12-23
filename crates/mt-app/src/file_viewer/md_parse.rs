@@ -14,39 +14,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use markdown::{ParseOptions, mdast::Node as MarkdownNode};
 
 thread_local! {
-    /// 本线程正在受保护的解析里,见 [`in_guarded_markdown_parse`]。
+    /// 本线程正在受保护的解析里,见 [`is_caught_markdown_panic`]。
     static PARSING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 本线程此刻的 panic 是不是会被 [`parse_markdown`] 接住。全局 panic 钩子据此跳过抓栈与打印:
-/// 流式输出时同一段文本每 33ms 重解析一次,每次都符号化一份 backtrace 会把界面拖死、把日志刷爆。
-pub(crate) fn in_guarded_markdown_parse() -> bool {
-    PARSING.get()
+/// 这次 panic(出处文件是 `file`)是不是 Markdown 解析器的、会被接住的那种。全局 panic 钩子据此
+/// 跳过抓栈与打印:流式输出时同一段文本每 33ms 重解析一次,每次都符号化一份 backtrace 会把界面
+/// 拖死、把日志刷爆。
+///
+/// 接住它的有两处:[`parse_markdown`] 认线程标记;gpui-base 渲染时自己那一遍没有标记可看,认出处
+/// 是不是 `markdown` crate 的源码 —— 本仓的解析全走 [`parse_markdown`],不会有漏网的。
+pub(crate) fn is_caught_markdown_panic(file: Option<&str>) -> bool {
+    PARSING.get() || file.is_some_and(is_markdown_crate_source)
+}
+
+/// `…/registry/src/<源>/markdown-1.0.0/src/…`,Windows 上分隔符是反斜杠。
+fn is_markdown_crate_source(file: &str) -> bool {
+    file.split(['/', '\\']).any(|part| {
+        part.strip_prefix("markdown-")
+            .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// 每次运行只记一行。不带 panic 的说明文字:字符串切片越界的那种会把正文抄进去。
+pub(crate) fn report_caught_markdown_panic(location: &str) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        eprintln!("[markdown] 解析器在 {location} panic,已接住,这段文本改按源文本显示");
+    }
 }
 
 /// 解析成 AST;语法错误与解析器 panic 都返回 `None`,调用方按「解析不了」各自兜底。
 pub(super) fn parse_markdown(source: &str, options: &ParseOptions) -> Option<MarkdownNode> {
-    static REPORTED: AtomicBool = AtomicBool::new(false);
-
     let outer = PARSING.replace(true);
     // 解析器只借走 source 与 options、不留任何共享状态,展开后没有半成品要担心
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         markdown::to_mdast(source, options)
     }));
     PARSING.set(outer);
-    match result {
-        Ok(parsed) => parsed.ok(),
-        Err(_) => {
-            // 每次运行记一行就够;正文可能含隐私,只写长度
-            if !REPORTED.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "[markdown] 解析器 panic,这段文本({} 字节)改按源文本显示",
-                    source.len()
-                );
-            }
-            None
-        }
-    }
+    result.ok()?.ok()
 }
 
 #[cfg(test)]
@@ -70,7 +76,7 @@ mod tests {
     fn 解析器_panic_时各入口退回源文本() {
         for source in PANICKING {
             let _ = parse_markdown(source, &ParseOptions::gfm());
-            assert!(!in_guarded_markdown_parse(), "接住之后要复位");
+            assert!(!is_caught_markdown_panic(None), "接住之后要复位");
 
             for cleaned in [
                 sanitize_session_markdown(source),
@@ -93,7 +99,26 @@ mod tests {
     fn 正常文本照常解析() {
         let ast = parse_markdown("# a\n\nb", &ParseOptions::gfm()).expect("应当解析成功");
         assert_eq!(ast.children().map(Vec::len), Some(2));
-        assert!(!in_guarded_markdown_parse());
+        assert!(!is_caught_markdown_panic(None));
+    }
+
+    /// gpui-base 渲染时自己接住的那一遍只能从出处认;别的 panic 一条都不能跟着被吞掉。
+    #[test]
+    fn 只有_markdown_解析器的_panic_不抓栈() {
+        for file in [
+            r"C:\Users\a\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\markdown-1.0.0\src\to_mdast.rs",
+            "/home/a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/markdown-1.0.0/src/event.rs",
+        ] {
+            assert!(is_caught_markdown_panic(Some(file)), "{file}");
+        }
+        for file in [
+            r"crates\mt-app\src\file_viewer\markdown.rs",
+            "/r/src/i/markdown-it-1.0.0/src/lib.rs",
+            "/r/src/i/pulldown-markdown-1.0.0/src/lib.rs",
+            "/rustc/abc/library/core/src/str/mod.rs",
+        ] {
+            assert!(!is_caught_markdown_panic(Some(file)), "{file}");
+        }
     }
 
     /// 直接调 `markdown::to_mdast` 的地方遇到上面的输入就是整个应用退出。

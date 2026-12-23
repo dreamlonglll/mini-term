@@ -276,16 +276,17 @@ pub fn app_data_dir() -> PathBuf {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Markdown 解析器的 panic 会被就地接住、按源文本显示,由那边记一行日志
-        if file_viewer::in_guarded_markdown_parse() {
-            return;
-        }
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("<unnamed>");
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "<unknown>".to_string());
+        // Markdown 解析器的 panic 会被就地接住、按源文本显示,记一行就够
+        if file_viewer::is_caught_markdown_panic(info.location().map(|l| l.file())) {
+            file_viewer::report_caught_markdown_panic(&location);
+            return;
+        }
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
         eprintln!(
             "[panic] thread={} at {}: {}",
             name,
