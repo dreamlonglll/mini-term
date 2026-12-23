@@ -84,12 +84,10 @@ pub fn classify_chat_image_src(src: &str, cwd: &Path) -> ChatImageSrc {
 }
 
 /// 网络共享路径（`\\host\share\…`、`//host/share/…`）自动读盘会在 Windows 上发起 SMB 连接
-/// （连带交出 NTLM 凭据），正文里写一张图就能触发。只放行在会话工作目录之下的（WSL 项目的
-/// cwd 本身就是 `\\wsl.localhost\…`）。
-fn foreign_network_path(path: &Path, cwd: &Path) -> bool {
-    let s = path.to_string_lossy();
-    let unc = s.starts_with("\\\\") || s.starts_with("//");
-    unc && !path.starts_with(cwd)
+/// （连带交出 NTLM 凭据），正文里写一张图就能触发。只放行与会话工作目录同一个共享的（WSL 项目的
+/// cwd 本身就是 `\\wsl.localhost\…`）。正文图片、文件链接与路径候选核对共用这一条。
+pub fn foreign_network_path(path: &Path, cwd: &Path) -> bool {
+    mt_core::path_key::is_foreign_share(&path.to_string_lossy(), &cwd.to_string_lossy())
 }
 
 /// 从 `s` 开头解析一张 `![alt](src "title")`，返回图片与吃掉的字节数。
@@ -414,6 +412,11 @@ mod tests {
         assert_eq!(
             classify_chat_image_src("//evil.host/share/x.png", Path::new("D:\\proj")),
             ChatImageSrc::Unsupported
+        );
+        assert_eq!(
+            classify_chat_image_src("/\\evil\\share\\x.png", Path::new("D:\\proj")),
+            ChatImageSrc::Unsupported,
+            "斜杠混写 Windows 照样当网络路径"
         );
     }
 }

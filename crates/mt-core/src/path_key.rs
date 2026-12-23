@@ -15,6 +15,7 @@
 //! | [`trim_trailing_separators`] | 原样 | 原样 | 去 `/` 与 `\` | 原样 | 只差尾巴的比较 |
 //! | [`posix_trim_trailing`] | 原样(`\` 不算分隔符) | 原样 | 去 `/`(根留 `/`) | 原样 | 远程 POSIX 目录比较 |
 //! | [`strip_verbatim_prefix`] | — | — | — | — | 剥 `canonicalize` 的 `\\?\` / `\\?\UNC\` |
+//! | [`network_share`] | 两种都认 | 折叠 | — | 折叠 | 网络路径在哪个共享上([`is_foreign_share`] 据此决定碰不碰) |
 //!
 //! 两个比较键**都不剥** `\\?\` 前缀 —— 需要时先 [`strip_verbatim_prefix`] 再取键。
 //! 键只拿来比,不许落盘、不许展示(形态是实现细节,例如 [`windows_eq_key`] 产出
@@ -111,6 +112,52 @@ pub fn strip_verbatim_prefix(path: &str) -> Cow<'_, str> {
         return Cow::Borrowed(rest);
     }
     Cow::Borrowed(path)
+}
+
+/// 网络路径所在的共享 `server\share`(小写);不是网络路径返回 `None`。
+///
+/// - 两种斜杠混着写也算(`/\host\share`、`\/host/share`):Windows 打开文件时照样当 UNC;
+/// - `\\?\C:\…`、`\\?\Volume{…}\…` 是本机盘的扩展写法,不算;`\\?\UNC\…` 与 `\\.\UNC\…` 算;
+/// - 设备命名空间里的其它写法(`\\?\GLOBALROOT\Device\Mup\host\…` 之类)能绕回网络,给一个
+///   不会与任何正常路径相等的共享名,让 [`is_foreign_share`] 把它挡下;
+/// - `wsl$` 与 `wsl.localhost` 是同一个地方的两种写法,统一成后者。
+pub fn network_share(path: &str) -> Option<String> {
+    let unified = path.replace('/', "\\");
+    let device = [r"\\?\", r"\\.\", r"\??\"]
+        .iter()
+        .find_map(|prefix| unified.strip_prefix(prefix));
+    let rest = match device {
+        Some(rest) => {
+            let head = rest.split('\\').next().unwrap_or("").to_lowercase();
+            let is_drive = head.len() == 2 && head.ends_with(':');
+            if is_drive || head.starts_with("volume{") {
+                return None;
+            }
+            if head != "unc" {
+                return Some(format!(r"?\{head}"));
+            }
+            &rest[head.len()..]
+        }
+        None => unified.strip_prefix(r"\\")?,
+    };
+    let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+    let mut server = parts.next()?.to_lowercase();
+    if server == "wsl$" {
+        server = "wsl.localhost".to_string();
+    }
+    let share = parts.next().unwrap_or("").to_lowercase();
+    Some(format!(r"{server}\{share}"))
+}
+
+/// `path` 是网络路径,而且不在 `base`(项目根 / 会话工作目录 / 文档所在目录)那个共享上。
+///
+/// 路径来自不可信内容(终端输出、AI 回复、Markdown 正文、SVG)时,**碰盘之前**先问这一句:
+/// Windows 上光是 stat 一下 `\\host\share\x`,系统就会去连那台主机并自动交出当前账户的
+/// NTLM 凭据。`base` 自己就在那个共享上(NAS 上的项目、WSL 项目)则不拦 —— 本来就连着。
+/// 非 Windows 平台没有这回事(`//x` 就是 `/x`),恒为 `false`。
+pub fn is_foreign_share(path: &str, base: &str) -> bool {
+    cfg!(windows)
+        && network_share(path).is_some_and(|share| network_share(base).as_ref() != Some(&share))
 }
 
 #[cfg(test)]
@@ -341,5 +388,75 @@ mod tests {
         for plain in [r"C:\foo", r"\\wsl$\Ubuntu\home", "/home/user", "", r"\\?\"] {
             assert_eq!(strip_verbatim_prefix(plain), plain, "{plain:?}");
         }
+    }
+
+    // ---- network_share / is_foreign_share ----
+
+    #[test]
+    fn network_share_accepts_every_spelling_windows_opens_as_unc() {
+        for path in [
+            r"\\Server\Share\a\b.md",
+            "//Server/Share/a/b.md",
+            r"\/Server/Share/a",
+            r"/\Server\Share",
+            r"\\\Server\\Share\a",
+            r"\\?\UNC\server\share\x",
+            r"\\?\unc\server\share\x",
+            r"\\.\UNC\server\share\x",
+            r"//?/UNC/server/share/x",
+            r"\??\UNC\server\share\x",
+        ] {
+            assert_eq!(
+                network_share(path).as_deref(),
+                Some(r"server\share"),
+                "{path}"
+            );
+        }
+        assert_eq!(network_share(r"\\server").as_deref(), Some(r"server\"));
+        assert_eq!(
+            network_share(r"\\wsl$\Ubuntu\home"),
+            network_share(r"\\wsl.localhost\ubuntu\etc"),
+            "WSL 的两种主机名是同一个地方"
+        );
+        // 绕回网络的设备写法:算网络路径,且不与正常的共享相等
+        let mup = network_share(r"\\?\GLOBALROOT\Device\Mup\server\share\x");
+        assert!(mup.is_some() && mup != network_share(r"\\server\share"));
+    }
+
+    #[test]
+    fn network_share_ignores_local_paths() {
+        for path in [
+            r"C:\x\y.md",
+            "D:/x/y.md",
+            r"\\?\C:\x\y.md",
+            r"\\.\C:\x",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789012}\foo",
+            "/home/u/x.md",
+            r"\rooted\x",
+            r"src\a.rs",
+            "a",
+            "",
+            r"\\",
+        ] {
+            assert_eq!(network_share(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn foreign_share_is_judged_against_the_base() {
+        let foreign = is_foreign_share;
+        assert_eq!(foreign(r"\\evil\share\x", r"D:\proj"), cfg!(windows));
+        assert_eq!(
+            foreign(r"\\nas\other\x", r"\\nas\work\proj"),
+            cfg!(windows),
+            "同一台主机的另一个共享也不算自己人"
+        );
+        assert!(!foreign(r"\\NAS\Work\x", r"\\nas\work\proj"));
+        assert!(!foreign(
+            r"\\wsl$\Ubuntu\etc",
+            r"\\wsl.localhost\Ubuntu\home\u"
+        ));
+        assert!(!foreign(r"C:\x", r"\\nas\work\proj"));
+        assert!(!foreign("src/a.rs", r"D:\proj"));
     }
 }

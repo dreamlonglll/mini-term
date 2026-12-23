@@ -629,6 +629,32 @@ fn 图片目标_相对路径按当前文件目录解析() {
             resolve_image_src("file:///D:/shots/a.png", base),
             MdImageSrc::Local(PathBuf::from("D:/shots/a.png"))
         );
+        // 别的主机上的网络共享不认(图片自动加载,一碰就连过去);与文档同一个共享的照常
+        for foreign in [
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            r"/\host\share\a.png",
+            "%5C%5Chost%5Cshare%5Ca.png",
+            "file://host/share/a.png",
+            "file:////host/share/a.png",
+        ] {
+            assert_eq!(
+                resolve_image_src(foreign, base),
+                MdImageSrc::Unsupported,
+                "{foreign}"
+            );
+        }
+        let nas = Path::new(r"\\nas\work\docs");
+        for same in [
+            "a.png",
+            r"\\NAS\work\docs\a.png",
+            "file://nas/work/docs/a.png",
+        ] {
+            assert!(
+                matches!(resolve_image_src(same, nas), MdImageSrc::Local(_)),
+                "{same}"
+            );
+        }
     }
     // 远程与不认识的 scheme
     assert_eq!(

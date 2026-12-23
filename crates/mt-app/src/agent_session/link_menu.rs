@@ -21,7 +21,8 @@ use gpui::{
 };
 use mt_app_core::agent_session::{
     LinkAction, LinkActionPlan, LinkClickGesture, LinkKind, MessageLinkTarget,
-    classify_message_link, file_link_kind, link_action_plan, link_click_gesture,
+    classify_message_link, file_link_kind, foreign_network_path, link_action_plan,
+    link_click_gesture,
 };
 use mt_ui::tooltip::TooltipExt as _;
 
@@ -105,10 +106,8 @@ pub(super) fn resolve_message_link(
         MessageLinkTarget::Web(url) => Some(ResolvedLink::Web(url)),
         MessageLinkTarget::Ignore => None,
         MessageLinkTarget::File { path, line, column } => {
-            // 工作目录外的网络共享不 stat：Windows 上一 stat 就连 SMB、交出 NTLM 凭据（同正文图片）
-            let raw = path.to_string_lossy();
-            let network = raw.starts_with("\\\\") || raw.starts_with("//");
-            if path.as_os_str().is_empty() || (network && !path.starts_with(&ctx.cwd)) {
+            // 别的主机上的网络共享不 stat：Windows 上一 stat 就连 SMB、交出 NTLM 凭据（同正文图片）
+            if path.as_os_str().is_empty() || foreign_network_path(&path, &ctx.cwd) {
                 toast(
                     ctx,
                     tr!("agentSession", "linkUnresolved", path = href.to_string()),
@@ -588,6 +587,7 @@ mod tests {
         for href in [
             "//mt-no-such-host/share/x.rs",
             "file:////mt-no-such-host/share/x.rs",
+            "/%5Cmt-no-such-host/share/x.rs",
         ] {
             let link = vcx.update(|_, cx| resolve_message_link(href, &link_ctx, cx));
             assert!(link.is_none(), "{href} 不该 stat / 打开：{link:?}");

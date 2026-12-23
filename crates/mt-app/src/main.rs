@@ -113,6 +113,7 @@ mod ssh_assoc;
 mod ssh_panel;
 mod ssh_quick_connect;
 mod store;
+mod svg_guard;
 mod syntax_languages;
 mod syntax_pack;
 mod tab_expansion;

@@ -9,7 +9,9 @@
 //!   在盘上的胜出 —— agent 报的路径相对它自己的 cwd,worktree pane 的 cwd 也不是项目根;
 //! - **WSL**:WSL 项目把 `/home/u/proj/...` 换回项目根那条 UNC 路径;本地项目里
 //!   `/mnt/d/...`(跑 wsl.exe 的 pane)与 Git Bash 的 `/d/...` 换回 `D:\...`;
-//! - **文件页只认项目根内的文件**:文件页读盘就是这把尺子(`mt_project::fs::read_file_content`);
+//! - **文件页只认项目根内的文件**:文件页读盘就是这把尺子(`mt_project::fs::read_file_content`)。
+//!   别的主机上的网络共享(`\\host\share\...`)在这把尺子里**不碰盘就拒绝** —— 终端里打印什么
+//!   由跑着的程序说了算,悬停时 stat 一下就会去连那台主机、交出 NTLM 凭据;
 //! - **SSH 远程项目**没法每次悬停都去 SFTP stat,只按形状判:项目根下的绝对路径,
 //!   或带 `/` 的相对路径(对着项目根),末段还得像个文件。不存在由文件页自己报错。
 //!
@@ -381,9 +383,11 @@ fn location_candidate(raw: &str, host: &Host) -> Option<PathBuf> {
     }
 }
 
-/// `\\` 或 `//` 起头:网络共享、WSL UNC、`\\?\` 这类。
+/// 两个分隔符起头(`\\`、`//` 或混写):网络共享、WSL UNC、`\\?\` 这类。
 fn is_unc_like(raw: &str) -> bool {
-    raw.starts_with("\\\\") || raw.starts_with("//")
+    let mut chars = raw.chars();
+    let mut next_is_sep = || matches!(chars.next(), Some('\\' | '/'));
+    next_is_sep() && next_is_sep()
 }
 
 /// WSL UNC 路径(`\\wsl.localhost\Ubuntu\home\u`)里发行版的根 `\\wsl.localhost\Ubuntu\`。
@@ -634,6 +638,7 @@ mod tests {
             "网络共享"
         );
         assert_eq!(location_candidate("//nas/share/a.txt", &local), None);
+        assert_eq!(location_candidate(r"/\nas\share\a.txt", &local), None);
         assert_eq!(
             location_candidate(r"\\wsl.localhost\Ubuntu\etc", &local),
             None,

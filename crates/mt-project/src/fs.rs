@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use ignore::gitignore::Gitignore;
+use mt_core::path_key::is_foreign_share;
 use serde::Serialize;
 
 use crate::encoding::{Decoded, TextEncoding};
@@ -231,6 +232,10 @@ pub fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
 /// 返回校验后的绝对路径(Windows 上已剥 `\\?\` 前缀),后续 IO 直接用它,
 /// 避免重复访问磁盘。
 ///
+/// target 是别的主机上的网络共享时**不碰盘直接拒绝**([`mt_core::path_key::is_foreign_share`]):
+/// 终端里 Ctrl+悬停、预览里点链接都拿不可信的路径来问,stat 一下就等于去连那台主机。
+/// 项目在映射盘上时 canonical root 是 UNC,两种写法的根都算自己人。
+///
 /// `pub(crate)`:目录监听([`crate::watch::FsWatcher::watch`])要用同一把尺子
 /// 校验待监听目录,不再单独造一份口径不同的实现。
 pub(crate) fn verify_under_project_root(
@@ -240,6 +245,17 @@ pub(crate) fn verify_under_project_root(
 ) -> Result<PathBuf> {
     let root = mt_core::path::canonicalize(project_root)
         .map_err(|e| anyhow!("项目根目录无效: {}: {}", project_root.display(), e))?;
+
+    let raw = target.to_string_lossy();
+    if is_foreign_share(&raw, &project_root.to_string_lossy())
+        && is_foreign_share(&raw, &root.to_string_lossy())
+    {
+        bail!(
+            "路径不在项目根目录内: {} (root={})",
+            target.display(),
+            root.display()
+        );
+    }
 
     // project_root 自己可能是 symlink。调用方把根本身(包括 `root/.`)作为
     // target 时必须返回 canonical root;普通叶子只 canonicalize 父目录。
@@ -318,10 +334,7 @@ pub fn external_viewable_file(project_root: &Path, path: &Path) -> Option<PathBu
     if !path.is_absolute() {
         return None;
     }
-    if cfg!(windows)
-        && let Some(share) = unc_share(&path.to_string_lossy())
-        && unc_share(&project_root.to_string_lossy()).as_deref() != Some(share.as_str())
-    {
+    if is_foreign_share(&path.to_string_lossy(), &project_root.to_string_lossy()) {
         return None;
     }
     if is_viewable_file(project_root, path) {
@@ -329,25 +342,6 @@ pub fn external_viewable_file(project_root: &Path, path: &Path) -> Option<PathBu
     }
     let real = mt_core::path::canonicalize(path).ok()?;
     real.is_file().then_some(real)
-}
-
-/// Windows 网络路径的 `server\share`(小写),不是网络路径返回 `None`。`\\?\C:\` 这类本机的
-/// 扩展长度写法不算,`\\?\UNC\server\share` 算。
-fn unc_share(path: &str) -> Option<String> {
-    let rest = if let Some(rest) = path
-        .strip_prefix(r"\\?\")
-        .or_else(|| path.strip_prefix("//?/"))
-    {
-        rest.strip_prefix(r"UNC\")
-            .or_else(|| rest.strip_prefix("UNC/"))?
-    } else {
-        path.strip_prefix(r"\\")
-            .or_else(|| path.strip_prefix("//"))?
-    };
-    let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
-    let server = parts.next()?;
-    let share = parts.next().unwrap_or("");
-    Some(format!("{server}\\{share}").to_lowercase())
 }
 
 /// 过滤出有效的目录路径（用于拖拽添加项目时验证）
@@ -1693,36 +1687,27 @@ mod tests {
     }
 
     /// 网络共享:只认与项目根同一个共享下的(WSL 项目即同一发行版),别的主机不 stat。
+    /// 斜杠混写、设备命名空间写法都不能绕过去。
+    #[cfg(windows)]
     #[test]
-    fn 网络共享路径只认项目根同一个共享() {
-        assert_eq!(
-            unc_share(r"\\wsl.localhost\Ubuntu\home\u\proj").as_deref(),
-            Some(r"wsl.localhost\ubuntu")
-        );
-        assert_eq!(
-            unc_share("//Server/Share/a/b.md").as_deref(),
-            Some(r"server\share")
-        );
-        assert_eq!(
-            unc_share(r"\\?\UNC\server\share\x").as_deref(),
-            Some(r"server\share")
-        );
-        assert_eq!(unc_share(r"\\?\C:\x\y.md"), None, "本机扩展长度写法不算");
-        assert_eq!(unc_share(r"C:\x\y.md"), None);
-        assert_eq!(unc_share("/home/u/x.md"), None);
-
-        #[cfg(windows)]
-        {
-            let (root, _) = make_test_project();
-            // 别的主机:不 stat、直接不认(这台主机不存在,真去连会卡上好几秒)
-            let started = std::time::Instant::now();
-            assert_eq!(
-                external_viewable_file(&root, Path::new(r"\\mt-no-such-host\share\x.md")),
-                None
-            );
-            assert!(started.elapsed() < std::time::Duration::from_secs(1));
-            fs::remove_dir_all(&root).ok();
+    fn 别的主机上的网络共享不碰盘直接拒绝() {
+        let (root, _) = make_test_project();
+        // 这台主机不存在,真去连会卡上好几秒
+        let started = std::time::Instant::now();
+        for raw in [
+            r"\\mt-no-such-host\share\x.md",
+            "//mt-no-such-host/share/x.md",
+            r"/\mt-no-such-host\share\x.md",
+            r"\\.\UNC\mt-no-such-host\share\x.md",
+        ] {
+            let path = Path::new(raw);
+            assert_eq!(external_viewable_file(&root, path), None, "{raw}");
+            assert!(!is_viewable_file(&root, path), "{raw}");
+            let err = verify_under_project_root(&root, path, true).unwrap_err();
+            assert!(err.to_string().contains("不在项目根目录内"), "{raw}: {err}");
         }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

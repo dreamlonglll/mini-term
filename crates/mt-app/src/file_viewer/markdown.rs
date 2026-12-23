@@ -569,13 +569,16 @@ pub(super) enum MdImageSrc {
     /// 远程图片:字节由 [`super::PreviewHttpClient`] 拉回来(见
     /// [`super::FileViewer::render_md_remote_image`])
     Remote(String),
-    /// `data:` / 认不出的 scheme
+    /// `data:` / 认不出的 scheme / 别的主机上的网络共享
     Unsupported,
 }
 
 /// 图片 URL → 落点。相对路径按**当前 md 文件所在目录**解析,与原版
 /// `resolveImgSrc`(`FileViewerModal.tsx:145-150` 的
 /// `convertFileSrc(fileDir + '/' + src)`)同一口径。
+///
+/// 图片是**自动加载**的,所以别的主机上的网络共享(`\\host\share\a.png`、`file://host/…`)一律
+/// 不认:Windows 上一碰就去连那台主机、交出 NTLM 凭据。与文档在同一个共享上的照常。
 pub(super) fn resolve_image_src(url: &str, base_dir: &Path) -> MdImageSrc {
     let raw = url.trim();
     if raw.is_empty() {
@@ -585,27 +588,28 @@ pub(super) fn resolve_image_src(url: &str, base_dir: &Path) -> MdImageSrc {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return MdImageSrc::Remote(raw.to_string());
     }
-    if lower.starts_with("file://") {
+    let path = if lower.starts_with("file://") {
         let rest = percent_decode(&raw["file://".len()..]);
-        // `file:///D:/a.png` → `D:/a.png`;UNC(`file://host/share`)原样留着
-        let rest = match rest.strip_prefix('/') {
-            Some(tail) if looks_like_drive(tail) => tail.to_string(),
-            _ => rest,
-        };
-        return MdImageSrc::Local(PathBuf::from(rest));
-    }
-    // 其它 scheme(`data:` / `blob:` / `mailto:` …)一律不认。**两个字母起**才算
-    // scheme —— 单字母加冒号是 Windows 盘符(`D:\shots\a.png`)
-    if scheme_len(raw).is_some_and(|len| len >= 2) {
+        match rest.strip_prefix('/') {
+            // `file:///D:/a.png` → `D:/a.png`
+            Some(tail) if looks_like_drive(tail) => PathBuf::from(tail),
+            // `file://host/share/a.png` → `//host/share/a.png`
+            None if !looks_like_drive(&rest) => PathBuf::from(format!("//{rest}")),
+            _ => PathBuf::from(rest),
+        }
+    } else {
+        // 其它 scheme(`data:` / `blob:` / `mailto:` …)一律不认。**两个字母起**才算
+        // scheme —— 单字母加冒号是 Windows 盘符(`D:\shots\a.png`)
+        if scheme_len(raw).is_some_and(|len| len >= 2) {
+            return MdImageSrc::Unsupported;
+        }
+        // 绝对路径会整个顶掉 `base_dir`
+        base_dir.join(percent_decode(raw))
+    };
+    if mt_core::path_key::is_foreign_share(&path.to_string_lossy(), &base_dir.to_string_lossy()) {
         return MdImageSrc::Unsupported;
     }
-    let decoded = percent_decode(raw);
-    let path = Path::new(&decoded);
-    if path.is_absolute() {
-        MdImageSrc::Local(path.to_path_buf())
-    } else {
-        MdImageSrc::Local(base_dir.join(path))
-    }
+    MdImageSrc::Local(path)
 }
 
 /// `D:/…` / `d:\…` 这种盘符开头。
@@ -628,8 +632,13 @@ fn scheme_len(s: &str) -> Option<usize> {
 
 /// 本地路径 → `file:///…` URL(百分号编码交给 url crate)。相对路径转不了,
 /// 那时返回 `None`、调用方保留原文。
+///
+/// 只收 [`resolve_image_src`] 放行过的路径:网络共享上的会顺带登记给
+/// [`super::PreviewHttpClient`],它据此决定这个共享读不读。
 pub(super) fn to_file_url(path: &Path) -> Option<String> {
-    Url::from_file_path(path).ok().map(|url| url.to_string())
+    let url = Url::from_file_path(path).ok()?;
+    super::http::trust_share_of(path);
+    Some(url.to_string())
 }
 
 /// 把 md 源里图片的**本地**目标改写成 `file:///…` 绝对 URL。

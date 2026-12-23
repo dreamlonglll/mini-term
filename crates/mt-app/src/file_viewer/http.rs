@@ -2,7 +2,9 @@
 //! `http(s)://`)都经它取字节。[`PreviewHttpClient`] 经 `file_viewer` 再导出给
 //! `main` 装配。
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -25,13 +27,35 @@ use gpui::http_client::{
 ///
 /// 其余 scheme 一律拒绝。本地资源只读普通文件并限制 32MB；出网资源另有 10s
 /// 超时(`reqwest::Client` 默认无限等)，同样限制 32MB。详见
-/// [`fetch_local_preview_bytes`] / [`fetch_remote_bytes`]。
+/// [`fetch_local_preview_bytes`] / [`fetch_remote_bytes`]。网络共享上的 `file://` 只读
+/// [`trust_share_of`] 登记过的,拿到的 SVG 一律先摘掉外部引用([`crate::svg_guard`])。
 ///
 /// 这是进程级客户端，不只服务文件页；其它富文本入口必须先走对应安全策略。
 /// AI 会话正文统一经 [`super::sanitize_session_markdown`] 禁掉全部自动资源请求。
 pub struct PreviewHttpClient;
 
 const PREVIEW_IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 允许经 `file://` 读的网络共享,见 [`trust_share_of`]。
+static TRUSTED_SHARES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// 登记 `path` 所在的网络共享(不是网络路径什么也不做)。
+///
+/// 只有渲染前由我们改写出来的 file URL 才登记 —— 它们已经过「与文档在同一个共享上」那道校验
+/// (`resolve_image_src`)。正文里原样写着的 `file://host/share/x.png` 没人登记,到
+/// [`PreviewHttpClient`] 就被拒,不会去连那台主机。
+pub(super) fn trust_share_of(path: &Path) {
+    if let Some(share) = mt_core::path_key::network_share(&path.to_string_lossy()) {
+        TRUSTED_SHARES.lock().unwrap().insert(share);
+    }
+}
+
+/// 本机路径,或登记过的网络共享。非 Windows 平台没有 UNC,一律放行。
+fn is_trusted_location(path: &Path) -> bool {
+    !cfg!(windows)
+        || mt_core::path_key::network_share(&path.to_string_lossy())
+            .is_none_or(|share| TRUSTED_SHARES.lock().unwrap().contains(&share))
+}
 
 impl HttpClient for PreviewHttpClient {
     fn user_agent(&self) -> Option<&HeaderValue> {
@@ -58,11 +82,13 @@ impl HttpClient for PreviewHttpClient {
                     let path = url
                         .to_file_path()
                         .map_err(|_| anyhow::anyhow!("不是本地文件路径: {uri}"))?;
+                    anyhow::ensure!(is_trusted_location(&path), "不读别的主机上的图片: {uri}");
                     fetch_local_preview_bytes(&path)?
                 }
                 "http" | "https" => fetch_remote_bytes(uri).await?,
                 other => anyhow::bail!("预览不支持的协议 {other}: {uri}"),
             };
+            let bytes = crate::svg_guard::guard_image_bytes(bytes)?;
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .body(AsyncBody::from(bytes))?)

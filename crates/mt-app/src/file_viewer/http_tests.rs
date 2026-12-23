@@ -28,6 +28,26 @@ fn 本地预览读取只接受限额内普通文件() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 正文里原样写着的 `file://host/…` 没人登记过,不许去连那台主机(不存在的主机真去连会卡
+/// 好几秒);渲染前由我们改写出来、登记过的共享照读。
+#[cfg(windows)]
+#[test]
+fn 没登记过的网络共享不读() {
+    let started = std::time::Instant::now();
+    let req = Request::builder()
+        .uri("file://mt-no-such-host/share/x.png")
+        .body(AsyncBody::from(Vec::new()))
+        .unwrap();
+    assert!(futures::executor::block_on(PreviewHttpClient.send(req)).is_err());
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    assert!(is_trusted_location(Path::new(r"D:\docs\x.png")));
+    assert!(!is_trusted_location(Path::new(r"\\mt-nas\work\x.png")));
+    trust_share_of(Path::new(r"\\mt-nas\work\docs\a.png"));
+    assert!(is_trusted_location(Path::new(r"\\MT-NAS\work\x.png")));
+    assert!(!is_trusted_location(Path::new(r"\\mt-nas\other\x.png")));
+}
+
 #[test]
 fn 远程预览异步拉取验证成功_非2xx拒绝与超限拒绝() {
     use std::io::{Read as _, Write as _};
