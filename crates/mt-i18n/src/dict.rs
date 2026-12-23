@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 40;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2746;
+pub const ZH_ENTRY_COUNT: usize = 2747;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2746;
+pub const EN_ENTRY_COUNT: usize = 2747;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -1226,6 +1226,7 @@ static APP_ZH: &[(&str, &str)] = &[
     ("firstRun.title", "还没有项目"),
     ("hookHint.message", "检测到 {agent} 会话。注册 Hook 可以让状态与完成提醒更准确，点击前往设置"),
     ("hookHint.title", "AI 状态精确感知"),
+    ("instanceUnreachable", "Mini-Term 已经在运行，但没能切换到它的窗口。\n\n请先关闭那个实例，再重新打开。"),
     ("layoutLoadFailed", "界面布局库不可用，本次调整的分屏、栏宽与窗口位置不会保存。\n\n错误：{detail}"),
     ("menu.settings", "设置"),
     ("mobileResumeSession", "移动端恢复了会话（{agent}）"),
@@ -1321,6 +1322,7 @@ static APP_EN: &[(&str, &str)] = &[
     ("firstRun.title", "No projects yet"),
     ("hookHint.message", "{agent} session detected. Register hooks for more accurate status and completion alerts. Click to open settings"),
     ("hookHint.title", "Precise AI status"),
+    ("instanceUnreachable", "Mini-Term is already running, but its window could not be brought to the front.\n\nClose that instance first, then open Mini-Term again."),
     ("layoutLoadFailed", "The layout database is unavailable. Split panes, column widths and window position changed this session won't be saved.\n\nError: {detail}"),
     ("menu.settings", "Settings"),
     ("mobileResumeSession", "Mobile resumed a session ({agent})"),

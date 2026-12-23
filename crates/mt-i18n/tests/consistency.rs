@@ -467,7 +467,8 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 新增 `projectList.header.{hideNonWorkingTip,showAllProjectsTip}`、`projectList.pin.{pinTip,unpinTip}`
 /// 与 `projectList.workingEmpty.{title,hint,showAll}`（+7）→ 2745。
 /// 文件页保存前核对磁盘，被外部改过就不写：提示条的 `fileViewer.saveBlockedByChange`（+1）→ 2746。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2746;
+/// 同一个数据目录只许一个实例：叫不出已开窗口时的系统提示框 `app.instanceUnreachable`（+1）→ 2747。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2747;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[
