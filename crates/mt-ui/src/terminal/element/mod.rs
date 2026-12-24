@@ -72,8 +72,8 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::grid::{Dimensions as _, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as AlacPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Corners, CursorStyle, DispatchPhase, Element,
@@ -82,7 +82,7 @@ use gpui::{
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine, SharedString, Size,
     StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, point, px, size,
 };
-use mt_terminal::{SettledCursor, TermSize, TerminalEmulator};
+use mt_terminal::{EventQueue, SettledCursor, TermSize, TerminalEmulator};
 
 use super::colors;
 use super::damage::{CellSignature, DamageStats, FrameKey, RowCache, row_signature_with_zerowidth};
@@ -500,7 +500,7 @@ struct TerminalElementState {
     /// `fade_delay` 保持期的单发定时唤醒句柄(记录对应的 `touched` 时刻,防止同一次
     /// 停留重复建任务;再次滚动或进入淡出/静息时覆写/清空自动取消旧定时器)。
     scrollbar_fade_task: ScrollbarFadeTask,
-    /// 上一帧的 display_offset。变了就说明滚过,滚动条要重新亮起。
+    /// 上一帧从底部往回翻了多少行。变了就说明滚过,滚动条要重新亮起。
     last_offset: Rc<StdCell<usize>>,
     /// 拖选停留复制的状态机。
     dwell: Rc<RefCell<DwellTracker>>,
@@ -873,6 +873,8 @@ impl Element for TerminalElement {
         // 滚动条要用:整条内容有多长、视口顶在哪
         let total_lines;
         let frame_display_offset;
+        // 「底部」对应的回看偏移,平时是 0(见 `mt_terminal` 的 `bottom` 模块)
+        let bottom_offset;
         let images;
         let full_key: FullFrameKey;
         let mut fast_hit: Option<CachedFullFrame> = None;
@@ -885,6 +887,7 @@ impl Element for TerminalElement {
                 .kitty()
                 .map_or_else(Vec::new, |kitty| kitty.visible_images(&term_lock));
             total_lines = term_lock.grid().total_lines();
+            bottom_offset = self.emulator.bottom_offset(&term_lock);
             let generation = self.emulator.generation();
             let content = term_lock.renderable_content();
             let display_offset = content.display_offset;
@@ -1233,7 +1236,9 @@ impl Element for TerminalElement {
         //
         //  alt screen(vim / less / htop)没有回看缓冲,画一条永远满格的条子纯属误导。
         //  offset 变了就把淡出计时重新起表 —— 包括程序化滚动,不只是鼠标滚。
-        if state.last_offset.replace(frame_display_offset) != frame_display_offset {
+        //  一律从「底部」数起:SSH 断开后底部有几行空行没露出来,那几行不算能滚的内容。
+        let scrolled = frame_display_offset.saturating_sub(bottom_offset);
+        if state.last_offset.replace(scrolled) != scrolled {
             state.scrollbar_touched.set(Some(Instant::now()));
         }
         let scrollbar = if mode.contains(TermMode::ALT_SCREEN) {
@@ -1242,9 +1247,9 @@ impl Element for TerminalElement {
             scrollbar::layout(
                 bounds,
                 &self.scrollbar,
-                total_lines,
+                total_lines - bottom_offset,
                 screen_lines,
-                frame_display_offset,
+                scrolled,
             )
         };
 

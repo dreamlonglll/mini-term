@@ -102,6 +102,7 @@ impl TerminalEmulator {
     /// 镜像流换代:不经字节改了 grid,手机端只能重拿快照。
     pub fn clear_scrollback(&self) {
         let mut term = self.term.lock();
+        let pinned = self.pinned_to_bottom(&term);
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.parser.lock().mirror.new_epoch();
         if term.mode().contains(TermMode::ALT_SCREEN) {
@@ -111,6 +112,7 @@ impl TerminalEmulator {
         } else {
             term.clear_screen(ClearMode::Saved);
         }
+        self.settle_bottom(&mut term, pinned, &mut false);
     }
 
     /// 清掉回看与当前屏,光标回左上角 —— `ESC[H ESC[2J ESC[3J` 的本地等价物。
@@ -120,11 +122,13 @@ impl TerminalEmulator {
     /// 先清屏再清回看:主屏的 `ED2` 会把屏上内容推进回看(xterm 同款),顺序反了就白清。
     pub fn clear_all(&self) {
         let mut term = self.term.lock();
+        let pinned = self.pinned_to_bottom(&term);
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.parser.lock().mirror.new_epoch();
         term.goto(0, 0);
         term.clear_screen(ClearMode::All);
         term.clear_screen(ClearMode::Saved);
+        self.settle_bottom(&mut term, pinned, &mut true);
     }
 }
 

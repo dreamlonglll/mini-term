@@ -20,6 +20,7 @@ use mt_remote::{
     PromptReply, ShellEnd, ShellExit, ShellOpenError, ShellOpenErrorKind, ShellSession,
     TerminalPrompt,
 };
+use mt_terminal::alacritty_terminal::term::TermMode;
 use mt_terminal::alacritty_terminal::vte::ansi::Handler as _;
 use mt_terminal::{TakeoverSnapshot, TerminalEmulator};
 use parking_lot::Mutex;
@@ -713,7 +714,8 @@ impl TerminalSession {
         Some(launch)
     }
 
-    /// 接管收场:关叠加层的闸 → 收掉远端留下的应答 / 标题 → 收场那一行进远端屏 → 还原屏幕与标题
+    /// 接管收场:关叠加层的闸 → 收掉远端留下的应答 / 标题 → 收场那一行进远端屏 → 本地提示符
+    /// 接在远端内容后面(不清屏,见 `TerminalEmulator::end_takeover`)、还原模式位与标题
     /// → 基底开闸 → 「SSH 已连接」归还 → 补报挂起的基底退出 → 提示。`id` 是要收的那条接管的
     /// 链路代数。
     ///
@@ -763,7 +765,11 @@ impl TerminalSession {
             if let TakeoverStage::Active { snapshot } = &mut takeover.stage
                 && let Some(snapshot) = snapshot.take()
             {
-                // 收场那一行留在远端内容末尾,随它一起进回看
+                // 远端断在全屏程序里(vim / tmux):先退出备用屏,收场那一行才留得下来
+                if self.emulator.mode().contains(TermMode::ALT_SCREEN) {
+                    self.show(b"\x1b[?1049l");
+                }
+                // 收场那一行接在远端内容末尾,断开后留在屏上、本地提示符紧跟其后
                 self.show_line(&line);
                 self.emulator.end_takeover(*snapshot);
                 // 标题还原成接管前的:经 Term 设,之后 `set_options` 重发的也是它
@@ -971,7 +977,6 @@ mod tests {
     use super::*;
     use crate::terminal_session::{SessionConfig, SessionStart};
     use mt_terminal::TerminalPalette;
-    use mt_terminal::alacritty_terminal::term::TermMode;
 
     /// 基底停在「起 PTY 中」的会话。准入对它放行、等首屏对它一直是 Wait,所以接管会稳稳停在
     /// 等首屏 —— 不起进程、不联网,接管切换的两段之间想插什么就插什么。启动预案阻塞到
@@ -1127,13 +1132,45 @@ mod tests {
         assert!(!s.in_ssh_takeover());
         assert_eq!(s.base_gate.state(), GateState::Pass);
         assert!(local_modes_intact(s), "收场还原本地模式位");
+        // 断开不清屏:远端会话的内容留在屏上,本地提示符紧跟在收场那一行下面
         let visible = s.emulator.visible_lines();
+        let closed = visible
+            .iter()
+            .position(|line| line == "Connection to h closed.")
+            .unwrap_or_else(|| panic!("收场那一行应当留在屏上: {visible:?}"));
         assert!(
-            visible
-                .first()
-                .is_some_and(|line| line.starts_with("local $")),
-            "本地屏幕写回可见区: {visible:?}"
+            visible[closed - 1].starts_with("Connecting to"),
+            "{visible:?}"
         );
+        assert!(visible[closed + 1].starts_with("local $"), "{visible:?}");
+        // 视口让过之后,读光标行(认 AI 命令的行快照)仍读到提示符那一行
+        assert!(
+            s.current_line()
+                .is_some_and(|line| line.starts_with("local $")),
+            "{:?}",
+            s.current_line()
+        );
+    }
+
+    /// 远端断在全屏程序里(vim / tmux 开着就掉线):备用屏退掉,断开原因照样留在屏上,
+    /// 本地提示符接在它下面。
+    #[test]
+    fn 断在全屏程序里时收场那一行也留在屏上() {
+        let h = starting_session(9104);
+        let s = &h.session;
+        s.request_takeover(conn()).expect("准入");
+        let id = takeover_id(s);
+        assert!(s.quiesce_base_for_takeover(id));
+        drop(s.switch_to_takeover(id).expect("还在等首屏"));
+        s.show(b"root@h:~# vim\r\n\x1b[?1049h\x1b[2J\x1b[H~ VIM");
+
+        s.finish_takeover(id, TakeoverEnd::Disconnected("Connection reset".into()));
+        let visible = s.emulator.visible_lines();
+        let at = |text: &str| visible.iter().position(|line| line.starts_with(text));
+        let lost = at("Connection reset").unwrap_or_else(|| panic!("{visible:?}"));
+        assert_eq!(visible[lost - 1], "root@h:~# vim", "{visible:?}");
+        assert!(visible[lost + 1].starts_with("local $"), "{visible:?}");
+        assert_eq!(at("~ VIM"), None, "{visible:?}");
     }
 
     #[test]

@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions as _, GridCell as _};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
@@ -183,6 +183,9 @@ pub(crate) struct Scratch {
     /// 进来的情形 —— 再进备用屏时光标是从主屏抄过来的,而手机端的主屏是空的。
     /// 由 `Parser` 每批取走清零。
     pub(crate) left_alt_screen: bool,
+    /// 主屏被整屏清过(`ED 2`、光标在左上角的 `ED 0`、RIS)。只有藏着底部空行时才有人
+    /// 取走清零(见 [`crate::bottom`]),平时一直挂着没关系:接管收场时先归零再用。
+    pub(crate) cleared_screen: bool,
 }
 
 impl Scratch {
@@ -230,6 +233,8 @@ pub(crate) struct WidthOverride<'a, T> {
     last_input: &'a mut Option<char>,
     /// 见 [`Scratch::left_alt_screen`]。
     left_alt_screen: &'a mut bool,
+    /// 见 [`Scratch::cleared_screen`]。
+    cleared_screen: &'a mut bool,
 }
 
 impl<'a, T: EventListener> WidthOverride<'a, T> {
@@ -247,6 +252,7 @@ impl<'a, T: EventListener> WidthOverride<'a, T> {
             active_charset: &mut scratch.active_charset,
             last_input: &mut scratch.last_input,
             left_alt_screen: &mut scratch.left_alt_screen,
+            cleared_screen: &mut scratch.cleared_screen,
         }
     }
 
@@ -462,6 +468,13 @@ impl<T: EventListener> Handler for WidthOverride<'_, T> {
         {
             kitty.on_clear_screen(self.term);
         }
+        if !self.in_alt_screen() {
+            *self.cleared_screen |= match mode {
+                ClearMode::All => true,
+                ClearMode::Below => self.term.grid().cursor.point == Point::default(),
+                ClearMode::Above | ClearMode::Saved => false,
+            };
+        }
         match mode {
             ClearMode::Above | ClearMode::Below => {
                 let selection = self.term.selection.take();
@@ -498,6 +511,7 @@ impl<T: EventListener> Handler for WidthOverride<'_, T> {
         }
         *self.scroll_region = None;
         *self.active_charset = CharsetIndex::G0;
+        *self.cleared_screen = true;
         let alt = self.in_alt_screen();
         self.term.reset_state();
         *self.left_alt_screen |= alt && !self.in_alt_screen();
@@ -621,7 +635,6 @@ impl<T: EventListener> Handler for WidthOverride<'_, T> {
 mod tests {
     use super::*;
     use crate::{TermSize, TerminalEmulator};
-    use alacritty_terminal::index::{Line, Point};
 
     /// 某一行的 `(列号, 字符)`,行尾空格裁掉——`visible_columns` 本身不裁。
     fn cols(e: &TerminalEmulator, row: usize) -> Vec<(usize, char)> {

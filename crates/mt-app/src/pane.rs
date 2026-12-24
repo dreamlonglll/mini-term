@@ -274,10 +274,7 @@ impl TerminalPane {
         };
 
         let view_sub = cx.observe(&view, |this: &mut Self, _, cx| {
-            let scrolled = this
-                .session
-                .emulator()
-                .with_term(|term| term.grid().display_offset() > 0);
+            let scrolled = this.session.emulator().scrolled_lines() > 0;
             if scrolled != this.scrolled_back {
                 cx.notify();
             }
@@ -384,11 +381,7 @@ impl TerminalPane {
     }
 
     fn sync_scrollback_state(&mut self) -> (bool, bool) {
-        let offset = self
-            .session
-            .emulator()
-            .with_term(|term| term.grid().display_offset());
-        self.scrolled_back = offset > 0;
+        self.scrolled_back = self.session.emulator().scrolled_lines() > 0;
         if !self.scrolled_back {
             self.unseen_output = false;
         }
@@ -398,10 +391,7 @@ impl TerminalPane {
     pub(crate) fn notify_redraw(&mut self, cx: &mut Context<Self>) {
         self.dirty_while_hidden = false;
         self.notify_view(cx);
-        let scrolled = self
-            .session
-            .emulator()
-            .with_term(|term| term.grid().display_offset() > 0);
+        let scrolled = self.session.emulator().scrolled_lines() > 0;
         if scrolled != self.scrolled_back || (scrolled && self.unseen_output) {
             cx.notify();
         }
@@ -423,9 +413,7 @@ impl TerminalPane {
     }
 
     fn scroll_to_bottom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.session
-            .emulator()
-            .with_term_mut(|term| term.scroll_display(Scroll::Bottom));
+        self.session.emulator().scroll(Scroll::Bottom);
         self.unseen_output = false;
         window.focus(&self.focus, cx);
         self.notify_view(cx);
@@ -507,10 +495,7 @@ impl TerminalPane {
             &bar,
             |this: &mut Self, _, _event: &SearchBarEvent, cx| {
                 this.view.update(cx, |_, cx| cx.notify());
-                let scrolled = this
-                    .session
-                    .emulator()
-                    .with_term(|term| term.grid().display_offset() > 0);
+                let scrolled = this.session.emulator().scrolled_lines() > 0;
                 if scrolled != this.scrolled_back {
                     cx.notify();
                 }
@@ -549,7 +534,7 @@ impl TerminalPane {
             let offset = term.grid().display_offset() as i32;
             let delta = scroll_delta_to_top(line, offset, history);
             if delta != 0 {
-                term.scroll_display(Scroll::Delta(delta));
+                emulator.scroll_in(term, Scroll::Delta(delta));
             }
             line
         });

@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod bottom;
 pub mod buffer;
 pub mod kitty;
 pub mod links;
@@ -150,6 +151,9 @@ pub struct TerminalEmulator {
     /// 本次运行是否允许跟踪 WSI。`MT_DISABLE_WIN32_INPUT_MODE=1` 时整条路径
     /// 关闭,行为与加入该协议前逐字节一致。
     win32_input_allowed: bool,
+    /// 屏幕底部有几行空行暂时不露出来(视口往上让),平时恒 0。只在 term 锁里改。
+    /// 见 [`bottom`] 模块注释。
+    hidden_rows: AtomicUsize,
 }
 
 /// 光标要在一格上停多久才算「停稳」。
@@ -380,6 +384,7 @@ impl TerminalEmulator {
                     std::env::var("MT_DISABLE_WIN32_INPUT_MODE").as_deref(),
                     Ok("1")
                 ),
+            hidden_rows: AtomicUsize::new(0),
         }
     }
 
@@ -467,7 +472,12 @@ impl TerminalEmulator {
         let mut term = self.term.lock();
         // 持着 term 锁记账:读的人持锁看到的代数与内容必然同步
         self.generation.fetch_add(1, Ordering::Relaxed);
+        let pinned = self.pinned_to_bottom(&term);
         self.feed(&mut term, bytes);
+        if pinned.is_some() {
+            let cleared = &mut self.parser.lock().cluster.cleared_screen;
+            self.settle_bottom(&mut term, pinned, cleared);
+        }
         self.cursor_settle
             .lock()
             .observe(cursor_cell(&term), Instant::now());
@@ -537,9 +547,11 @@ impl TerminalEmulator {
         }
         // 持着 term 锁记账,口径同 `advance`
         self.generation.fetch_add(1, Ordering::Relaxed);
+        let pinned = self.pinned_to_bottom(&term);
         parser.stop_sync(&mut term, win32_input);
         parser.mirror.forced_release();
         parser.mirror_after_batch(&term);
+        self.settle_bottom(&mut term, pinned, &mut parser.cluster.cleared_screen);
         // 块里的中间态已经看不到了(结束标记那条路也一样),水位只能记下放完之后的光标
         if let Some(floor) = self.cursor_floor.lock().as_mut().filter(|f| f.budget > 0) {
             floor.min = floor.min.min(cursor_row(&term));
@@ -596,7 +608,9 @@ impl TerminalEmulator {
             parser.cluster.scroll_region = None;
             parser.mirror.new_epoch();
         }
+        let pinned = self.pinned_to_bottom(&term);
         term.resize(size);
+        self.settle_bottom(&mut term, pinned, &mut false);
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.cursor_settle
             .lock()
@@ -645,7 +659,8 @@ impl TerminalEmulator {
         f(&self.term.lock())
     }
 
-    /// 借出 grid 做一次可变操作(滚动回看、选择区、清屏……)。
+    /// 借出 grid 做一次可变操作(选择区、清屏……)。滚动回看走 [`Self::scroll`] /
+    /// [`Self::scroll_in`],别直接调 `term.scroll_display`。
     pub fn with_term_mut<R>(&self, f: impl FnOnce(&mut Term<EventQueue>) -> R) -> R {
         f(&mut self.term.lock())
     }
@@ -662,6 +677,8 @@ impl TerminalEmulator {
     /// 整条链路不需要起 GPUI 窗口就能验。宽字符只在它自己的列上出现一次,
     /// WIDE_CHAR_SPACER 那一列直接跳过 —— 所以返回的字符串里
     /// 「字符数」不等于「列数」,列位置要用 [`Self::visible_columns`] 取。
+    ///
+    /// 行号是**视口行**,随回看位置走,不是 grid 行;要读光标那一行用 [`Self::cursor_line_text`]。
     pub fn visible_lines(&self) -> Vec<String> {
         self.visible_columns()
             .into_iter()
@@ -718,6 +735,12 @@ impl TerminalEmulator {
             s.pop();
         }
         Some(s)
+    }
+
+    /// 光标所在那一行的文本(行尾空格已裁),与视口滚到哪儿无关。
+    pub fn cursor_line_text(&self) -> Option<String> {
+        let row = cursor_row(&self.term.lock());
+        self.line_text(row)
     }
 
     /// 可视区逐行的 `(列号, 字符)`。宽字符只出现一次,列号是它**起始**的那一列;

@@ -26,8 +26,8 @@
 //!
 //! 右键「SSH 连接」（连接没勾系统 OpenSSH）= **接管**（子模块 `ssh` 的 `Takeover`）：在基底上叠
 //! 一条内置 SSH 会话。基底不杀、它的输出关闸丢弃（不进 emulator / AI 感知 / git 观察），终端交给
-//! 叠加会话；叠加会话收场后屏幕还原成接管前的样子（`TerminalEmulator::begin_takeover` /
-//! `end_takeover`，远端内容留在回看里），再开闸。不给基底发任何字节。三种基底都能被接管。写入 /
+//! 叠加会话；叠加会话收场后本地提示符回到原来的行、接在远端内容下面（不清屏，见
+//! `TerminalEmulator::begin_takeover` / `end_takeover`），再开闸。不给基底发任何字节。三种基底都能被接管。写入 /
 //! 应答 / resize / 基底退出按接管阶段路由，路由表在 [`mt_app_core::ssh_takeover`]。
 //!
 //! ```text
@@ -1167,13 +1167,7 @@ impl TerminalSession {
     }
 
     fn current_line(&self) -> Option<String> {
-        let row = self
-            .emulator
-            .with_term(|term| term.grid().cursor.point.line.0);
-        if row < 0 {
-            return None;
-        }
-        self.emulator.visible_lines().get(row as usize).cloned()
+        self.emulator.cursor_line_text()
     }
 
     fn note_osc_title(self: &Arc<Self>, title: Option<String>) {

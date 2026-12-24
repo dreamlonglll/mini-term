@@ -208,11 +208,7 @@ impl TerminalElement {
                     return;
                 }
 
-                let changed = emulator.with_term_mut(|term| {
-                    let before = term.grid().display_offset();
-                    term.scroll_display(Scroll::Delta(whole as i32));
-                    term.grid().display_offset() != before
-                });
+                let changed = emulator.scroll(Scroll::Delta(whole as i32));
                 if changed {
                     // 确实滚了才把滚动条亮起来(淡出重新计时)并通知视图重绘
                     touched.set(Some(Instant::now()));
@@ -301,8 +297,7 @@ impl TerminalElement {
                             let target = layout.offset_for_track_click(event.position);
                             let delta = target as i32 - layout.display_offset as i32;
                             if delta != 0 {
-                                this_emulator
-                                    .with_term_mut(|t| t.scroll_display(Scroll::Delta(delta)));
+                                this_emulator.scroll(Scroll::Delta(delta));
                             }
                             bar_drag.set(ScrollbarDrag {
                                 grab_offset: None,
@@ -378,8 +373,8 @@ impl TerminalElement {
                 if event.button != MouseButton::Left {
                     return;
                 }
-                let (display_offset, history, alt_screen, has_selection) =
-                    emulator.with_term(|t| {
+                let (display_offset, scrolled, history, alt_screen, has_selection) = emulator
+                    .with_term(|t| {
                         // 「手上有没有看得见的选区」只有按着 Shift 时用得上
                         let has_selection = event.modifiers.shift
                             && t.selection
@@ -387,6 +382,7 @@ impl TerminalElement {
                                 .is_some_and(|sel| sel.to_range(t).is_some());
                         (
                             t.grid().display_offset(),
+                            emulator.scrolled_lines_in(t),
                             t.grid().history_size(),
                             t.mode().contains(TermMode::ALT_SCREEN),
                             has_selection,
@@ -394,7 +390,7 @@ impl TerminalElement {
                     });
                 // ⌥+单击定位光标只在**没滚动回看**时生效:滚上去之后视口行号与光标所在的
                 // grid 行不是一回事,差值算出来会把光标带到莫名其妙的地方
-                let cursor_move = display_offset == 0 && on_input.is_some();
+                let cursor_move = scrolled == 0 && on_input.is_some();
                 let point = Self::grid_point(col, row, display_offset);
                 match classify_left_press(
                     event.click_count,
@@ -604,7 +600,7 @@ impl TerminalElement {
                             layout.offset_for_thumb_top(px(f32::from(event.position.y) - grab));
                         let delta = target as i32 - layout.display_offset as i32;
                         if delta != 0 {
-                            this_emulator.with_term_mut(|t| t.scroll_display(Scroll::Delta(delta)));
+                            this_emulator.scroll(Scroll::Delta(delta));
                         }
                         touched.set(Some(Instant::now()));
                         // 拖滑块是最热的一条路(每个 mouse-move 一发),
@@ -756,16 +752,15 @@ impl TerminalElement {
                 let (col, row, side) =
                     Self::hit_cell(event.position, origin, cell_size, columns, screen_lines);
                 let anchor = drag_anchor.get();
-                let (display_offset, history) = emulator.with_term_mut(|term| {
+                let (scrolled, max_scroll) = emulator.with_term_mut(|term| {
                     let display_offset = term.grid().display_offset();
-                    let history = term.grid().history_size();
                     update_or_restore_selection(
                         term,
                         anchor,
                         Self::grid_point(col, row, display_offset),
                         side,
                     );
-                    (display_offset, history)
+                    scroll_range(&emulator, term)
                 });
                 // ── 拖到可视区上 / 下边外:起自动滚屏;回到区内、滚到头:停。指针停在区外
                 //    不动时没有 mouse-move 可等,节拍任务自己读这里记下的指针
@@ -774,7 +769,7 @@ impl TerminalElement {
                 autoscroll.set(shared);
                 // alt screen 没有回看(`history` 恒 0 已经挡住,这里再按模式明说一次)
                 let wants = !alt_screen
-                    && autoscroll_lines(f(event.position.y), shared.zone, display_offset, history)
+                    && autoscroll_lines(f(event.position.y), shared.zone, scrolled, max_scroll)
                         != 0;
                 if wants {
                     start_autoscroll(&scroll_ctx, &autoscroll_task, window, cx);
@@ -873,17 +868,21 @@ impl TerminalElement {
                 // 做完,这里只是把合成推迟到「确定不是拖」之后;按住期间滚过回看的话行号已经
                 // 对不上光标所在行,作罢
                 if let Some(press) = alt_press.take() {
-                    let (display_offset, (cur_line, cur_col)) = emulator.with_term(|t| {
+                    let (scrolled, display_offset, (cur_line, cur_col)) = emulator.with_term(|t| {
                         let p = t.grid().cursor.point;
-                        (t.grid().display_offset(), (p.line.0, p.column.0 as i32))
+                        (
+                            emulator.scrolled_lines_in(t),
+                            t.grid().display_offset() as i32,
+                            (p.line.0, p.column.0 as i32),
+                        )
                     });
-                    if display_offset == 0
+                    if scrolled == 0
                         && let Some(on_input) = on_input.as_ref()
                     {
                         let payload = cursor_move_bytes(
                             cur_line,
                             cur_col,
-                            press.row as i32,
+                            press.row as i32 - display_offset,
                             press.col as i32,
                             mode,
                         );
@@ -1116,6 +1115,15 @@ pub(super) fn arm_autoscroll(
     })
 }
 
+/// 回看位置与能翻到的最远处,都从「底部」数起(底部不一定是 `display_offset == 0`,
+/// 见 `mt_terminal` 的 `bottom` 模块)。
+fn scroll_range(emulator: &TerminalEmulator, term: &Term<EventQueue>) -> (usize, usize) {
+    (
+        emulator.scrolled_lines_in(term),
+        term.grid().history_size() - emulator.bottom_offset(term),
+    )
+}
+
 /// 自动滚屏的一拍:朝指针那边滚 [`autoscroll_lines`] 行,把选区活动端落到新露出的边行上,
 /// 停留复制重新计时。返回 `false` = 该停了:松了手 / 选区没了 / alt screen / 窗口不在前台
 /// (焦点被别的窗口抢走时 MouseUp 可能永远不来,不停就一路滚到头)/ 指针回到区内 / 滚到头。
@@ -1131,19 +1139,12 @@ pub(super) fn autoscroll_tick(ctx: &AutoScrollCtx, window: &mut Window, cx: &mut
         {
             return false;
         }
-        let lines = {
-            let grid = term.grid();
-            autoscroll_lines(
-                f(shared.pointer.y),
-                shared.zone,
-                grid.display_offset(),
-                grid.history_size(),
-            )
-        };
+        let (scrolled, max_scroll) = scroll_range(&ctx.emulator, term);
+        let lines = autoscroll_lines(f(shared.pointer.y), shared.zone, scrolled, max_scroll);
         if lines == 0 {
             return false;
         }
-        term.scroll_display(Scroll::Delta(lines));
+        ctx.emulator.scroll_in(term, Scroll::Delta(lines));
         let display_offset = term.grid().display_offset();
         // 指针在区外:行号钳到边行,列照指针横坐标走(块选的右边沿跟着手)
         let (col, row, side) = TerminalElement::hit_cell(

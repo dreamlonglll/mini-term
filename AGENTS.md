@@ -152,8 +152,14 @@ pane 的后端分两层（`mt-service::terminal_session` 模块注释「后端�
   `cd '<path>' 2>/dev/null; exec $SHELL -l`，与回退那条同一句）；
 - **接管层**：右键「SSH 连接」= 在基底上叠一条内置 SSH 会话。基底**不杀**、不给它发任何字节，它的输出
   关闸丢弃（不进 emulator / AI 感知 / git 观察，`mt-app-core::output_gate`）；先关闸再
-  `TerminalEmulator::begin_takeover` 拍本地屏幕快照，会话收场后 `end_takeover` 写回、远端内容留在回看里，
-  再开闸。新开的终端要等本地 PTY 回填、首屏提示符画完（光标停在字后面、静默 300ms，最多 5s）才接。
+  `TerminalEmulator::begin_takeover` 拍本地屏幕快照，会话收场后 `end_takeover` 收尾，再开闸。**断开不清屏**
+  （用户要求）：本地停在提示符 / 行式输出时只把光标那一逻辑行写回原来的 grid 行（conhost 按绝对行号画，
+  行号不能变），上面接远端会话的最后几行，下面的空行由 `mt-terminal::bottom` 先不露出来，看着与真的敲
+  `ssh` 退出后一样；本地有程序在管屏幕（备用屏 / 鼠标上报 / 藏光标 / 滚动区域 / 光标下面还有内容）才整屏
+  原样写回、远端内容推进回看。⚠️ 所以「在底部」不等于 `display_offset == 0`：滚动视口一律走
+  `TerminalEmulator::scroll` / `scroll_in`，判往回翻了没有用 `scrolled_lines`，读光标行用
+  `cursor_line_text`（`visible_lines` 是视口行）。
+  新开的终端要等本地 PTY 回填、首屏提示符画完（光标停在字后面、静默 300ms，最多 5s）才接。
   写入 / 终端应答 / resize / 基底退出按接管阶段路由，路由表在 `mt-app-core::ssh_takeover`；
   接管中右键菜单多一项「断开 SSH」，已在接管中的终端再点连接只提示、不嵌套。
 
@@ -164,7 +170,7 @@ pane 的后端分两层（`mt-service::terminal_session` 模块注释「后端�
 shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-input-mode（键盘编码回到传统字节，
 行编辑器认的就是这个），`end_takeover` 按快照还原；内置 SSH 的远程 pane 没有 ConPTY，本来就不开
 （远端程序自己发 `CSI ? 9001h` 时照常跟踪）。失败 / 取消：醒目的一行进终端 —— 远程 pane 落成「退出」
-（重连遮罩照常），接管则还原屏幕后再补一条 toast；收场留一行 `Connection to <host> closed.`
+（重连遮罩照常），接管则收场后再补一条 toast；收场留一行 `Connection to <host> closed.`
 （断线是原因）。「SSH 已连接」灯：接管按会话生命周期报，`quick_ssh` 进程树轮询只留给回退那条。
 
 ### 持久化布局：数据目录里有什么

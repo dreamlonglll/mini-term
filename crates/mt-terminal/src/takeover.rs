@@ -5,8 +5,23 @@
 //! 接管期间本地 ConPTY 不杀、它的输出被宿主丢弃,SSH 会话的输出画进**同一个**
 //! emulator。回到本地时 conhost 不会重画整屏 —— 它只按自己记着的屏幕模型发增量,
 //! emulator 的可见屏幕与光标要是对不上,之后每一笔局部重绘都落在错的位置上(花屏)。
-//! 所以接管要像全屏程序进出备用屏那样:开始时拍下本地屏幕,结束时原样写回;
-//! 远端会话的内容推进回看,往上翻还看得到。
+//! 所以接管开始时拍下本地屏幕,结束时把光标、提示符写回原来的行。
+//!
+//! # 收场时屏幕长什么样
+//!
+//! **断开不清屏**(用户要求)。照着快照整屏写回的话,远端内容会整个被推进回看,新终端的
+//! 提示符又在最上面几行,看上去就是断开时被清了屏。所以分两种(见 [`prompt_start`]):
+//!
+//! - **本地是行式的**(停在 shell 提示符 / 往下滚的命令输出,光标下面什么都没有):只写回光标
+//!   所在的那一逻辑行。它上面的行 conhost 此后不会再单独去画,拿来放远端会话的最后几行 ——
+//!   接管前的本地内容本来就在远端内容前面(接管是接着本地屏幕往下写的),不再抄一遍;它下面的
+//!   空行交给 [`crate::bottom`] 先不露出来。画面于是与真的在 shell 里敲 `ssh`、退出之后一样:
+//!   远端内容原地不动,提示符紧跟在收场那一行下面。
+//! - **本地有程序在管屏幕**(备用屏、鼠标上报、藏着光标、设了滚动区域、光标下面还有内容):
+//!   那个程序会回头去改任意一行,整屏必须原样写回,远端内容推进回看,像退出全屏程序那样。
+//!
+//! 行式那种的已知取舍:多行提示符只写回最后一行(上面几行在远端内容前面还有一份);系统
+//! conhost(没有便携 ConPTY 时的回退)改尺寸会整屏重画,把提示符上面那几行画回本地的旧内容。
 //!
 //! # 拍得到什么、怎么还原
 //!
@@ -40,13 +55,13 @@
 //! 光标与 DECSC 一并按它的规则挪,与 `Term::resize` 对两块屏的处理一致。主屏因变窄 /
 //! 变矮挤出可见区的本地行(开头的空行不要)接在远端内容后面推进回看,与不接管时 resize
 //! 把它们顶进回看是同一个结果。尺寸变过时滚动区域按 alacritty resize 的规矩复位成整屏,
-//! 不再还原。
+//! 不再还原。行式那种不推挤出来的行:它们在远端内容前面已经有一份了。
 //!
 //! # 解析器
 //!
 //! 两头各换一个全新的 vte 解析器:本地在接管那一刻可能停在半截序列 / 半个 UTF-8 上,
 //! 不能让远端的第一个字节接着它解析;远端断开时同理。还没结束的同步块(DEC 2026)
-//! 先放出来再换:开始时放出来的是本地的字节(进快照),结束时是远端的(进回看)。
+//! 先放出来再换:开始时放出来的是本地的字节(进快照),结束时是远端的(留在远端内容末尾)。
 //!
 //! # 本地停在备用屏
 //!
@@ -60,7 +75,7 @@
 //!
 //! - kitty 图形不做特殊处理:快照里的格子带着锚,接管期间摆放被当成看不见清掉的话,
 //!   回来就是图没了;不会出错。
-//! - 选区作废;回看滚回底部;⚑ 的光标水位作废(两边的行号对不上)。
+//! - 选区作废;回看滚回底部(口径见 [`crate::bottom`]);⚑ 的光标水位作废(两边的行号对不上)。
 //! - 镜像流两头都换代:grid 被直接改写、没有对应的字节,手机端只能重拿快照。
 
 use std::fmt;
@@ -68,8 +83,8 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use alacritty_terminal::grid::{Cursor, Dimensions, Grid, Row, Scroll};
-use alacritty_terminal::index::Line;
-use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::index::{Line, Point};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{COUNT, Colors};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
@@ -77,6 +92,7 @@ use alacritty_terminal::vte::ansi::{
     Processor, TabulationClearMode,
 };
 
+use crate::bottom::row_is_blank;
 use crate::{EventQueue, Parser, TermSize, TerminalEmulator, cursor_cell};
 
 /// alacritty 新建 `Term` 时的制表位间隔(`term::INITIAL_TABSTOPS`,私有常量)。
@@ -131,10 +147,11 @@ impl Screen {
         }
     }
 
-    /// 原样写回 `grid` 的可见区。行数、列数必须已经与 `grid` 一致(见 [`fit`])。
-    fn restore(self, grid: &mut Grid<Cell>) {
+    /// 从第 `start` 行起原样写回 `grid` 的可见区,连同两个光标。行数、列数必须已经与 `grid`
+    /// 一致(见 [`fit`])。
+    fn restore_from(self, start: usize, grid: &mut Grid<Cell>) {
         debug_assert_eq!(self.rows.len(), grid.screen_lines());
-        for (line, row) in self.rows.into_iter().enumerate() {
+        for (line, row) in self.rows.into_iter().enumerate().skip(start) {
             grid[Line(line as i32)] = row;
         }
         grid.cursor = self.cursor;
@@ -165,7 +182,7 @@ fn fit(screen: Screen, from: TermSize, to: TermSize, reflow: bool) -> Fitted {
         0
     };
     let mut grid: Grid<Cell> = Grid::new(from.screen_lines, from.columns, history);
-    screen.restore(&mut grid);
+    screen.restore_from(0, &mut grid);
     grid.resize(reflow, to.screen_lines, to.columns);
 
     let mut overflow: Vec<Row<Cell>> = (1..=grid.history_size())
@@ -193,6 +210,61 @@ fn push_into_history(term: &mut Term<EventQueue>, mut rows: Vec<Row<Cell>>) {
         }
         grid.scroll_up(&region, count);
     }
+}
+
+/// 本地停在行式程序里(shell 提示符、往下滚的命令输出)时,光标所在逻辑行从第几行开始;
+/// `None` = 有程序在管屏幕,得整屏原样写回。为什么要分,见模块注释「收场时屏幕长什么样」。
+fn prompt_start(snapshot: &TakeoverSnapshot) -> Option<usize> {
+    if snapshot.alt.is_some()
+        || snapshot.scroll_region.is_some()
+        || snapshot.mode.intersects(TermMode::MOUSE_MODE)
+        || !snapshot.mode.contains(TermMode::SHOW_CURSOR)
+    {
+        return None;
+    }
+    logical_line_start(&snapshot.primary)
+}
+
+/// 光标所在逻辑行(连同它前面被折行的部分)的第一行。光标下面还有内容时是 `None`。
+fn logical_line_start(screen: &Screen) -> Option<usize> {
+    let cursor = screen.cursor.point.line.0 as usize;
+    if !screen.rows[cursor + 1..].iter().all(row_is_blank) {
+        return None;
+    }
+    let wraps = |row: &Row<Cell>| {
+        row.last()
+            .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
+    };
+    let above = screen.rows[..cursor].iter().rev();
+    Some(cursor - above.take_while(|row| wraps(row)).count())
+}
+
+/// 把主屏已有的内容(远端会话)挪到正好占满第 `0..start` 行:多出来的从顶上推进回看,不够的
+/// 从回看拉回来垫在上面。返回内容往上挪了几行(拉回来垫的记负数)。
+///
+/// 会动光标,调用方随后要写自己的。
+fn settle_content_above(term: &mut Term<EventQueue>, start: usize) -> i32 {
+    let lines = term.screen_lines();
+    let columns = term.columns();
+    let grid = term.grid_mut();
+    let used = (0..lines)
+        .rev()
+        .find(|&line| !row_is_blank(&grid[Line(line as i32)]))
+        .map_or(0, |line| line + 1);
+    if used >= start {
+        grid.scroll_up(&(Line(0)..Line(lines as i32)), used - start);
+        return (used - start) as i32;
+    }
+    // 从回看拉行只有 `Grid::resize` 这一个公开入口:加高时它从回看补行,再减回来时从底下
+    // 去掉空行(光标停在补进来的那几行上,不会触发上滚)
+    let short = start - used;
+    let pulled = short.min(grid.history_size());
+    grid.cursor.point = Point::default();
+    grid.resize(false, lines + pulled, columns);
+    grid.resize(false, lines, columns);
+    // 回看也不够(远端清过回看):空行留在最上面,内容仍紧挨着提示符
+    grid.scroll_down(&(Line(0)..Line(start as i32)), short - pulled);
+    -(short as i32)
 }
 
 /// 由 [`apply_modes`] 逐位管的 DEC 私有模式(开关各自独立的那些)。
@@ -365,6 +437,7 @@ impl TerminalEmulator {
     pub fn begin_takeover(&self) -> TakeoverSnapshot {
         let win32_input = self.win32_input_allowed.then_some(&self.win32_input);
         let mut term = self.term.lock();
+        let pinned = self.pinned_to_bottom(&term);
         let scroll_region = {
             let mut parser = self.parser.lock();
             // 本地还没结束的同步块先放出来:那是本地屏幕的一部分,要进快照
@@ -413,15 +486,18 @@ impl TerminalEmulator {
         };
         grid.saved_cursor = Cursor::default();
         term.selection = None;
-        term.scroll_display(Scroll::Bottom);
+        // 上一次接管收场后还藏着空行的话接着藏:远端就从提示符下面往下写
+        let cleared = &mut self.parser.lock().cluster.cleared_screen;
+        self.settle_bottom(&mut term, pinned, cleared);
+        self.scroll_in(&mut term, Scroll::Bottom);
         self.finish_takeover_transition(&term);
         snapshot
     }
 
-    /// 接管结束:远端停在备用屏就先退出,把主屏整屏推进回看(远端会话的内容留在历史里),
-    /// 再把快照写回可见区 —— 尺寸变过就按 alacritty 的 resize 规则把快照调到当前尺寸
-    /// (见模块注释);光标、DECSC、模式位、滚动区域、kitty 键盘标志、调色板、光标样式、
-    /// win32-input-mode 一并还原。
+    /// 接管结束:远端停在备用屏就先退出,再把本地提示符写回原来的行、远端内容留在它上面;
+    /// 本地有程序在管屏幕时改为整屏原样写回、远端内容推进回看(两种怎么分见模块注释)。
+    /// 尺寸变过就按 alacritty 的 resize 规则把快照调到当前尺寸(见模块注释);光标、DECSC、
+    /// 模式位、滚动区域、kitty 键盘标志、调色板、光标样式、win32-input-mode 一并还原。
     ///
     /// 代数 +1;选区作废、回看滚回底部、⚑ 的光标水位作废。
     pub fn end_takeover(&self, snapshot: TakeoverSnapshot) {
@@ -431,7 +507,7 @@ impl TerminalEmulator {
         let same_size = size == snapshot.size;
         {
             let mut parser = self.parser.lock();
-            // 远端最后一个同步块放出来再收场:那是远端会话的尾巴,要进回看
+            // 远端最后一个同步块放出来再收场:那是远端会话的尾巴,要留住
             if parser.sync_deadline().is_some() {
                 parser.stop_sync(&mut term, win32_input);
             }
@@ -440,12 +516,13 @@ impl TerminalEmulator {
             parser.cluster.scroll_region = snapshot.scroll_region.filter(|_| same_size);
         }
 
-        // ── 远端收场:停在备用屏先退出,主屏整屏推进回看(清出来的空行是默认底色)
+        // ── 远端收场:停在备用屏先退出(清出来的空行是默认底色)
         if term.mode().contains(TermMode::ALT_SCREEN) {
             term.swap_alt();
         }
         term.grid_mut().cursor.template = Cell::default();
-        term.clear_screen(ClearMode::All);
+        // 回到 grid 底部再动内容:往回翻着的话 alacritty 每次上滚都会跟着改 display_offset
+        term.scroll_display(Scroll::Bottom);
 
         // ── 终端状态还原(这几步会挪光标,光标随屏幕最后写)
         term.set_scrolling_region(1, None);
@@ -458,15 +535,34 @@ impl TerminalEmulator {
         term.set_cursor_style(Some(snapshot.cursor_style));
         term.set_active_charset(CharsetIndex::G0);
 
-        // ── 屏幕写回:主屏挤出来的本地行先推进回看;本地原先在备用屏的,再进备用屏写一份
+        // ── 屏幕写回
+        let line_oriented = prompt_start(&snapshot).is_some();
         let primary = fit(snapshot.primary, snapshot.size, size, true);
-        push_into_history(&mut term, primary.overflow);
-        primary.screen.restore(term.grid_mut());
-        if let Some(alt) = snapshot.alt {
-            term.swap_alt();
-            fit(alt, snapshot.size, size, false)
-                .screen
-                .restore(term.grid_mut());
+        // 尺寸变过的话折行也变了,起始行按调整后的屏幕重算
+        let start = line_oriented
+            .then(|| logical_line_start(&primary.screen))
+            .flatten();
+        if let Some(start) = start {
+            // 远端会话期间底部可能还藏着空行(上一次接管留下的)
+            let hidden = self.hidden_rows.load(Ordering::Relaxed);
+            let moved = settle_content_above(&mut term, start);
+            primary.screen.restore_from(start, term.grid_mut());
+            // 内容往上挪了几行,视口就往回让几行:画面停在断开前的位置
+            let hide = (hidden as i32 + moved).max(0) as usize;
+            self.hide_blank_rows(&mut term, hide);
+        } else {
+            self.hidden_rows.store(0, Ordering::Relaxed);
+            // 主屏整屏推进回看;主屏挤出来的本地行接在后面;本地原先在备用屏的,再进备用屏写一份
+            term.clear_screen(ClearMode::All);
+            push_into_history(&mut term, primary.overflow);
+            primary.screen.restore_from(0, term.grid_mut());
+            if let Some(alt) = snapshot.alt {
+                term.swap_alt();
+                fit(alt, snapshot.size, size, false)
+                    .screen
+                    .restore_from(0, term.grid_mut());
+            }
+            term.scroll_display(Scroll::Bottom);
         }
         // kitty 键盘协议有栈,只还原当前生效那一层;放在 swap_alt 之后(它会换栈)
         term.pop_keyboard_modes(u16::MAX);
@@ -477,7 +573,6 @@ impl TerminalEmulator {
         self.win32_input
             .store(snapshot.win32_input, Ordering::Relaxed);
         term.selection = None;
-        term.scroll_display(Scroll::Bottom);
         self.finish_takeover_transition(&term);
     }
 
@@ -605,6 +700,203 @@ mod tests {
         assert!(e.visible_columns()[5].contains(&(8, '*')));
     }
 
+    // ── 断开不清屏 ──────────────────────────────────────────────────────────
+
+    /// 新终端(提示符在最上面几行)里连上又退出:远端内容原地不动,提示符紧跟在收场那一行
+    /// 下面;光标仍在 conhost 记着的那一行,它按绝对行号重画提示符行也对得上。
+    #[test]
+    fn 断开后远端内容留在屏上且提示符紧跟其后() {
+        let e = emulator(40, 10);
+        e.advance(b"banner\r\nPS> ");
+        let snapshot = e.begin_takeover();
+        e.advance(b"\r\nConnecting...\r\nroot@h:~# ls\r\na  b\r\nroot@h:~# exit\r\n");
+        e.advance(b"Connection to h closed.\r\n");
+        e.end_takeover(snapshot);
+
+        let expected = [
+            "banner",
+            "PS>",
+            "Connecting...",
+            "root@h:~# ls",
+            "a  b",
+            "root@h:~# exit",
+            "Connection to h closed.",
+            "PS>",
+            "",
+            "",
+        ];
+        assert_eq!(e.visible_lines(), expected);
+        assert_eq!(e.scrolled_lines(), 0, "这就是底部,不该出「回到底部」");
+        assert_eq!(cursor_point(&e), Point::new(Line(1), Column(4)));
+
+        // conhost 口径:绝对定位到第 2 行敲命令、回车、出结果
+        e.advance(b"\x1b[2;5Hdir\r\nfile\r\nPS> ");
+        let lines = e.visible_lines();
+        assert_eq!(
+            lines[6..],
+            ["Connection to h closed.", "PS> dir", "file", "PS>"]
+        );
+        // 之后把空行用完,输出照常往上滚,一行不丢、一行不重
+        for i in 0..12 {
+            e.advance(format!("\r\nn{i}").as_bytes());
+        }
+        assert_eq!(e.with_term(|t| t.grid().display_offset()), 0);
+        let text = e.buffer_text();
+        let all: Vec<&str> = text.lines().collect();
+        assert_eq!(all[..7], expected[..7]);
+        assert_eq!(all[7..10], ["PS> dir", "file", "PS>"]);
+        assert_eq!(
+            all[10..],
+            (0..12).map(|i| format!("n{i}")).collect::<Vec<_>>()
+        );
+    }
+
+    /// 远端刷过很多屏:断开前看到的画面往上让出一行给提示符,别的都不动。
+    #[test]
+    fn 远端刷过屏后断开画面只上移到露出提示符() {
+        let e = emulator(20, 6);
+        e.advance(b"$ ");
+        let snapshot = e.begin_takeover();
+        for i in 0..20 {
+            e.advance(format!("\r\nr{i}").as_bytes());
+        }
+        e.advance(b"\r\nclosed\r\n");
+        e.end_takeover(snapshot);
+        assert_eq!(
+            e.visible_lines(),
+            ["r16", "r17", "r18", "r19", "closed", "$"]
+        );
+        assert_eq!(cursor_point(&e), Point::new(Line(0), Column(2)));
+    }
+
+    /// 提示符本来就在屏幕底部:上面几行直接换成远端会话的最后几行,不用藏空行。
+    #[test]
+    fn 提示符在屏幕底部时上面换成远端内容() {
+        let e = emulator(20, 5);
+        for i in 0..9 {
+            e.advance(format!("l{i}\r\n").as_bytes());
+        }
+        e.advance(b"$ ");
+        let snapshot = e.begin_takeover();
+        e.advance(b"\r\nr0\r\nr1\r\nclosed\r\n");
+        e.end_takeover(snapshot);
+        assert_eq!(e.visible_lines(), ["$", "r0", "r1", "closed", "$"]);
+        assert_eq!(e.with_term(|t| t.grid().display_offset()), 0);
+        assert_eq!(cursor_point(&e), Point::new(Line(4), Column(2)));
+        assert_eq!(history_text(&e).last().map(String::as_str), Some("l8"));
+    }
+
+    /// 远端自己清过屏,屏上没几行:不够的从回看拉回来垫在上面,内容仍紧挨着提示符;
+    /// 连回看也清了就只能上面留空。两种都不丢、不重。
+    #[test]
+    fn 远端清过屏时内容仍紧挨提示符() {
+        let local = |e: &TerminalEmulator| {
+            for i in 0..5 {
+                e.advance(format!("l{i}\r\n").as_bytes());
+            }
+            e.advance(b"$ ");
+        };
+        let e = emulator(20, 8);
+        local(&e);
+        let snapshot = e.begin_takeover();
+        e.advance(b"\r\nr0\r\n\x1b[H\x1b[2Jclosed\r\n");
+        e.end_takeover(snapshot);
+        assert_eq!(cursor_point(&e), Point::new(Line(5), Column(2)));
+        assert_eq!(
+            e.visible_lines(),
+            ["l3", "l4", "$", "r0", "closed", "$", "", ""]
+        );
+        assert_eq!(history_text(&e), ["l0", "l1", "l2"]);
+
+        let e = emulator(20, 8);
+        local(&e);
+        let snapshot = e.begin_takeover();
+        e.advance(b"\r\nr0\r\n\x1b[H\x1b[2J\x1b[3Jclosed\r\n");
+        e.end_takeover(snapshot);
+        assert_eq!(cursor_point(&e), Point::new(Line(5), Column(2)));
+        assert_eq!(e.visible_lines(), ["", "", "", "", "closed", "$", "", ""]);
+        assert_eq!(e.history_lines(), 0);
+    }
+
+    /// 折成两行的提示符整条写回;它上面的本地内容不重复。
+    #[test]
+    fn 折行的提示符整条写回() {
+        let e = emulator(10, 6);
+        e.advance(b"top\r\n0123456789abc> ");
+        assert_eq!(cursor_point(&e).line, Line(2));
+        let snapshot = e.begin_takeover();
+        e.advance(b"\r\nclosed\r\n");
+        e.end_takeover(snapshot);
+        assert_eq!(
+            e.visible_lines(),
+            ["top", "0123456789", "abc>", "closed", "0123456789", "abc>"]
+        );
+        assert_eq!(cursor_point(&e), Point::new(Line(2), Column(5)));
+    }
+
+    /// 同一个终端里连着接管两次:第二次的远端内容接在第一次后面的提示符下面往下写。
+    #[test]
+    fn 断开后再接管画面连续() {
+        let e = emulator(20, 8);
+        e.advance(b"$ ");
+        for round in 0..2 {
+            let snapshot = e.begin_takeover();
+            assert_eq!(e.scrolled_lines(), 0);
+            e.advance(format!("\r\nr{round}\r\nclosed\r\n").as_bytes());
+            e.end_takeover(snapshot);
+        }
+        assert_eq!(
+            e.visible_lines(),
+            ["$", "r0", "closed", "$", "r1", "closed", "$", ""]
+        );
+        assert_eq!(cursor_point(&e), Point::new(Line(0), Column(2)));
+    }
+
+    /// 远端断在全屏程序里(vim 开着就掉线):备用屏退掉,主屏上的远端内容照样留着。
+    #[test]
+    fn 远端断在备用屏里也留住主屏内容() {
+        let e = emulator(20, 6);
+        e.advance(b"$ ");
+        let snapshot = e.begin_takeover();
+        e.advance(b"\r\nr0\r\n\x1b[?1049h\x1b[2J\x1b[Hvim\x1b[?1000h");
+        e.end_takeover(snapshot);
+        assert_eq!(e.visible_lines(), ["$", "r0", "$", "", "", ""]);
+        assert!(
+            !e.mode()
+                .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+        );
+    }
+
+    /// 断开那一刻正往回翻着:一律回到底部,看得到提示符。
+    #[test]
+    fn 往回翻着时断开回到底部() {
+        let e = emulator(20, 5);
+        e.advance(b"$ ");
+        let snapshot = e.begin_takeover();
+        for i in 0..20 {
+            e.advance(format!("\r\nr{i}").as_bytes());
+        }
+        e.scroll(Scroll::Top);
+        e.advance(b"\r\nclosed\r\n");
+        e.end_takeover(snapshot);
+        assert_eq!(e.scrolled_lines(), 0);
+        assert_eq!(e.visible_lines(), ["r17", "r18", "r19", "closed", "$"]);
+    }
+
+    /// 本地有程序在管屏幕(光标下面还有内容):整屏原样写回,远端内容进回看。
+    #[test]
+    fn 光标下面还有内容时整屏写回() {
+        let e = emulator(20, 5);
+        e.advance(b"top\r\n> input\r\nstatus\x1b[2;8H");
+        let before = picture(&e);
+        let snapshot = e.begin_takeover();
+        e.advance(b"\r\nremote\r\n");
+        e.end_takeover(snapshot);
+        assert_eq!(picture(&e), before);
+        assert_eq!(e.visible_lines()[..3], ["top", "> input", "status"]);
+        assert!(history_text(&e).iter().any(|line| line == "remote"));
+    }
+
     /// win32-input-mode 往返:本地开着的,远端期间关掉、回来恢复;本地关着的,远端里
     /// 就算有人发了 `CSI ? 9001 h` 也不带回来。
     #[test]
@@ -627,9 +919,9 @@ mod tests {
         assert!(!e.win32_input_mode());
     }
 
-    /// 接管期间被拖大:尺寸是当前的,本地内容在原位,光标原地。
+    /// 接管期间被拖大:尺寸是当前的,提示符与光标在原来的 grid 行,画面上紧跟远端内容。
     #[test]
-    fn 接管期间变大之后尺寸正确且本地内容在原位() {
+    fn 接管期间变大之后尺寸正确且提示符在原位() {
         let e = emulator(20, 5);
         e.advance(b"prompt-1\r\nprompt-2 $ ");
         let snapshot = e.begin_takeover();
@@ -639,19 +931,26 @@ mod tests {
         e.end_takeover(snapshot);
 
         assert_eq!(e.term_size(), TermSize::new(30, 8));
-        let lines = e.visible_lines();
-        assert_eq!(lines.len(), 8);
-        assert_eq!(lines[..3], ["prompt-1", "prompt-2 $", ""]);
+        assert_eq!(
+            e.visible_lines(),
+            [
+                "prompt-1",
+                "prompt-2 $",
+                "remote",
+                "after resize",
+                "prompt-2 $",
+                "",
+                "",
+                ""
+            ]
+        );
         assert_eq!(cursor_point(&e), Point::new(Line(1), Column(11)));
-        let history = history_text(&e);
-        assert!(history.iter().any(|line| line == "remote"));
-        assert!(history.iter().any(|line| line == "after resize"));
     }
 
-    /// 接管期间被拖小:按 alacritty 的 reflow 规则折行,挤出可见区的本地行接在远端内容
-    /// 后面进回看,光标跟着内容走、落在新尺寸里。
+    /// 接管期间被拖小:快照按 alacritty 的 reflow 规则折行,提示符与光标落在折行之后的
+    /// 那一行;本地内容在远端内容前面只有一份,不重复推进回看。
     #[test]
-    fn 接管期间变小之后按_reflow_还原且挤出的本地行进回看() {
+    fn 接管期间变小之后提示符按_reflow_落位且本地内容不重复() {
         let e = emulator(20, 4);
         e.advance(b"l0\r\nl1\r\nabcdefghijklmnop\r\n$ ");
         let snapshot = e.begin_takeover();
@@ -660,6 +959,21 @@ mod tests {
         e.end_takeover(snapshot);
 
         assert_eq!(e.term_size(), TermSize::new(8, 3));
+        assert_eq!(e.visible_lines(), ["$", "remote", "$"]);
+        assert_eq!(cursor_point(&e), Point::new(Line(2), Column(2)));
+        assert_eq!(history_text(&e), ["l0", "l1", "abcdefgh", "ijklmnop"]);
+    }
+
+    /// 本地有程序在管屏幕时整屏写回:变小挤出可见区的本地行接在远端内容后面进回看。
+    #[test]
+    fn 整屏写回时变小挤出的本地行进回看() {
+        let e = emulator(20, 4);
+        e.advance(b"\x1b[?25ll0\r\nl1\r\nabcdefghijklmnop\r\n$ ");
+        let snapshot = e.begin_takeover();
+        e.resize(TermSize::new(8, 3));
+        e.advance(b"\r\nremote\r\n");
+        e.end_takeover(snapshot);
+
         assert_eq!(e.visible_lines(), ["abcdefgh", "ijklmnop", "$"]);
         assert_eq!(cursor_point(&e), Point::new(Line(2), Column(2)));
         let history = history_text(&e);
@@ -742,7 +1056,7 @@ mod tests {
         assert_eq!(e.history_lines(), h + 1);
     }
 
-    /// 两头没结束的同步块都先放出来:本地的进快照,远端的进回看;之后用的是全新的解析器。
+    /// 两头没结束的同步块都先放出来:本地的进快照,远端的留在屏上;之后用的是全新的解析器。
     #[test]
     fn 两头没结束的同步块都先放出来() {
         let e = emulator(20, 4);
@@ -754,8 +1068,10 @@ mod tests {
         e.advance(b"\r\n\x1b[?2026hremote-tail");
         e.end_takeover(snapshot);
         assert_eq!(e.sync_deadline(), None);
-        assert_eq!(e.visible_lines()[0], "local-frame");
-        assert!(history_text(&e).iter().any(|line| line == "remote-tail"));
+        assert_eq!(
+            e.visible_lines(),
+            ["local-frame", "remote-tail", "local-frame", ""]
+        );
     }
 
     /// 本地停在半截序列上:远端的第一个字节不接着它解析。
@@ -772,7 +1088,7 @@ mod tests {
             "没被当成 SGR 31"
         );
         e.end_takeover(snapshot);
-        assert_eq!(e.visible_lines()[0], "$");
+        assert_eq!(e.visible_lines()[..2], ["$ 1mX", "$"]);
     }
 
     /// 两头都推进代数(查找引擎靠它判「有没有新输出」),⚑ 的光标水位作废。
@@ -803,7 +1119,7 @@ mod tests {
         e.resize(TermSize::new(10, 3));
         e.end_takeover(snapshot);
         assert_eq!(e.term_size(), TermSize::new(10, 3));
-        assert_eq!(e.visible_lines()[0], "local");
+        assert_eq!(e.visible_lines(), ["local", "remote", ""]);
         let images = e.with_term(|t| e.kitty().expect("开着").visible_images(t).len());
         assert_eq!(images, 0);
     }

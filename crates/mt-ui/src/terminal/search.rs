@@ -841,7 +841,7 @@ impl TerminalSearch {
             let target = (screen_lines / 2 - m.start.line.0).clamp(0, history);
             let delta = target - offset;
             if delta != 0 {
-                term.scroll_display(Scroll::Delta(delta));
+                emulator.scroll_in(term, Scroll::Delta(delta));
             }
         });
     }

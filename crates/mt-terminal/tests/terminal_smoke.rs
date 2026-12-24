@@ -581,3 +581,62 @@ fn osc7501_穿过真_pty_完整解析() {
 
     let _ = pty.kill();
 }
+
+/// SSH 接管收场后本地 shell 接着用。
+///
+/// 收场时提示符写回 grid 里原来那一行、远端内容留在它上面(「断开不清屏」),此后 shell 的
+/// 输出由 ConPTY 按它自己记着的屏幕模型定位 —— 对不上的话敲的命令会画到别的行上。这里对着
+/// 真 PTY 验:命令行与输出都紧跟在收场那一行下面,清屏之后提示符回到最上面。
+#[test]
+fn 接管收场后本地_shell_接着画在提示符那一行() {
+    announce_conpty_backend();
+    let (mut pty, emulator) = spawn_shell(TermSize::new(100, 30));
+    let at_prompt = |e: &TerminalEmulator| e.with_term(|t| t.grid().cursor.point.column.0 > 0);
+    assert!(
+        pump_until(&emulator, &pty, Duration::from_secs(20), at_prompt),
+        "shell 20s 内没画出提示符"
+    );
+    pump_until(&emulator, &pty, Duration::from_millis(500), |_| false);
+    let prompt = emulator.cursor_line_text().expect("光标在提示符那一行");
+
+    let snapshot = emulator.begin_takeover();
+    emulator.advance(b"\r\nConnecting...\r\n");
+    for i in 0..5 {
+        emulator.advance(format!("remote-{i}\r\n").as_bytes());
+    }
+    emulator.advance(b"Connection to h closed.\r\n");
+    emulator.end_takeover(snapshot);
+    let position = |lines: &[String], text: &str| lines.iter().position(|l| l == text);
+    let lines = emulator.visible_lines();
+    let closed = position(&lines, "Connection to h closed.").expect("收场那一行留在屏上");
+    assert_eq!(lines[closed - 1], "remote-4");
+    assert_eq!(lines[closed + 1], prompt);
+
+    pty.write(b"echo MT_AFTER_TAKEOVER\r").expect("写 PTY 失败");
+    let echoed = pump_until(&emulator, &pty, Duration::from_secs(20), |e| {
+        position(&e.visible_lines(), "MT_AFTER_TAKEOVER").is_some() && at_prompt(e)
+    });
+    let lines = emulator.visible_lines();
+    assert!(echoed, "没等到命令输出:\n{}", lines.join("\n"));
+    let closed = position(&lines, "Connection to h closed.").expect("收场那一行还在");
+    assert_eq!(
+        lines[closed + 1],
+        format!("{prompt} echo MT_AFTER_TAKEOVER"),
+        "命令行接在提示符后面:\n{}",
+        lines.join("\n")
+    );
+    assert_eq!(lines[closed + 2], "MT_AFTER_TAKEOVER");
+
+    pty.write(b"clear\r").expect("写 PTY 失败");
+    let cleared = pump_until(&emulator, &pty, Duration::from_secs(20), |e| {
+        e.visible_lines()[0] == prompt
+    });
+    assert!(
+        cleared,
+        "清屏后提示符应当在最上面:\n{}",
+        emulator.visible_lines().join("\n")
+    );
+    assert_eq!(emulator.scrolled_lines(), 0);
+
+    let _ = pty.kill();
+}

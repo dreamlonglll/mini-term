@@ -5,8 +5,8 @@
 //! pane 有一个**基底**后端:本地 PTY(本地 shell,或系统 OpenSSH 回退的远程项目 pane —— PTY 里跑
 //! ssh.exe),或内置 russh 的远程项目 pane。右键「SSH 连接」(连接没勾「终端使用系统 OpenSSH」)时
 //! 在基底上叠一条内置 SSH 会话:基底**不杀**、它的输出关闸丢弃(见 [`crate::output_gate`]),终端交给
-//! 叠加会话;叠加会话收场后,终端还原成接管前的样子(`TerminalEmulator::begin_takeover` /
-//! `end_takeover`,远端内容留在回看里),再开闸。整个过程**不给基底发任何字节**。
+//! 叠加会话;叠加会话收场后,本地提示符回到原来的行、接在远端内容下面(不清屏,见
+//! `TerminalEmulator::begin_takeover` / `end_takeover`),再开闸。整个过程**不给基底发任何字节**。
 //!
 //! # 路由表([`route`])
 //!

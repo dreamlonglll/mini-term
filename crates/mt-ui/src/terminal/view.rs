@@ -735,8 +735,7 @@ impl TerminalView {
 
     /// 有输入就回到底部 —— 和所有终端一样。
     fn scroll_to_bottom(&self) {
-        self.emulator
-            .with_term_mut(|term| term.scroll_display(Scroll::Bottom));
+        self.emulator.scroll(Scroll::Bottom);
     }
 
     /// 键盘回看(Shift+PgUp/PgDn、Ctrl+Shift+Home/End)。只动回看位置,一个字节都不进 PTY。
@@ -747,8 +746,7 @@ impl TerminalView {
             ScrollbackKey::Top => Scroll::Top,
             ScrollbackKey::Bottom => Scroll::Bottom,
         };
-        self.emulator
-            .with_term_mut(|term| term.scroll_display(scroll));
+        self.emulator.scroll(scroll);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
