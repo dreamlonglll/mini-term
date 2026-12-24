@@ -671,7 +671,7 @@ fn main() {
         store.read(cx).heal_ssh_tools_on_startup(cx);
 
         // 悬停移动时给整窗出帧封顶(Windows;高刷屏上划过列表不至于把 GPU 打满)
-        let _ = window.update(cx, |_, window, _| hover_pace::install(window));
+        let _ = window.update(cx, |_, window, cx| hover_pace::install(window, cx));
 
         // 帧剖析叠层(度量工具)。挂在窗口建好之后:叠层状态住在 `Window` 上,
         // 不是 App 级的。`MT_FRAME_OVERLAY` 没设时这一行什么都不做。

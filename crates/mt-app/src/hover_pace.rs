@@ -20,13 +20,19 @@
 //!   水波([`mt_ui::wave`])都照样起。
 //! - **只管悬停**:按键、滚轮、拖拽(按着键移动)、触摸、改窗口大小之后
 //!   [`ACTIVE_GRACE`] 内一律不限,滚动、拖选与点击引出的过渡仍按屏幕刷新率走。
+//! - **空的 `WM_PAINT` 不占名额**:引擎每画完一帧都会再要一帧,那次什么都不画。算它一帧的话,
+//!   波纹节拍([`mt_ui::wave`])要的下一帧就得再等一拍,慢慢移过一行时间隔变成
+//!   16 / 16 / 16 / 33ms 循环(2026-12-24)。
 //! - 一拍的长短跟随设置页「前台帧率」,但不低于 [`MIN_HOVER_FPS`]:那一项默认 30,悬停
-//!   高亮按 30 帧走看得出跟手发涩。
+//!   高亮按 30 帧走看得出跟手发涩。再对齐到屏幕刷新率的整分频(144Hz 屏上是 48),与水波纹
+//!   同一把尺子([`mt_ui::motion::align_to_refresh`]):两边拍长不同,波纹的帧会时早时晚。
 //!
 //! macOS / Linux 不装:它们的帧由各自的显示链路驱动,没有这条 `WM_PAINT` 通路。
 //!
 //! `MT_DISABLE_HOVER_PACING=1` 关掉,用于开 / 关对比与排障。
 
+#[cfg(windows)]
+use std::sync::atomic::AtomicU64;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(any(windows, test))]
@@ -48,12 +54,21 @@ const HOVER_LINGER: Duration = Duration::from_millis(1200);
 #[cfg(any(windows, test))]
 const ACTIVE_GRACE: Duration = Duration::from_millis(600);
 
+/// `WM_PAINT` 处理得比这还快就是没东西可画(实测空的 0.02 ~ 0.06ms,真画一帧 2ms 起)。
+/// 判错了也只是多放或多压一帧。
+#[cfg(any(windows, test))]
+const EMPTY_PAINT: Duration = Duration::from_micros(300);
+
 /// 到点的容差:补画线程睡醒与 `WM_PAINT` 派发都有零点几毫秒的抖动。
 #[cfg(any(windows, test))]
 const DUE_TOLERANCE: Duration = Duration::from_millis(1);
 
 #[cfg(any(windows, test))]
 static HOVER_FPS: AtomicU32 = AtomicU32::new(MIN_HOVER_FPS);
+
+/// 主窗口所在屏幕的刷新间隔(纳秒),0 = 取不到。
+#[cfg(windows)]
+static REFRESH_NANOS: AtomicU64 = AtomicU64::new(0);
 
 /// 设置页「前台帧率」下发到这里(`redraw::set_frame_rates`),当场生效。
 pub(crate) fn set_foreground_fps(fps: u32) {
@@ -72,7 +87,18 @@ fn hover_fps_of(foreground_fps: u32) -> u32 {
 /// 写成 `any(windows, test)` 会让 Linux / macOS 的测试构建报 dead_code。
 #[cfg(windows)]
 fn hover_tick() -> Duration {
-    Duration::from_micros(1_000_000 / u64::from(HOVER_FPS.load(Ordering::Relaxed).max(1)))
+    let cap =
+        Duration::from_micros(1_000_000 / u64::from(HOVER_FPS.load(Ordering::Relaxed).max(1)));
+    let refresh = Duration::from_nanos(REFRESH_NANOS.load(Ordering::Relaxed));
+    mt_ui::motion::align_to_refresh(cap, Some(refresh))
+}
+
+#[cfg(windows)]
+fn note_refresh(window: &gpui::Window, cx: &gpui::App) {
+    let nanos = window
+        .refresh_interval(cx)
+        .map_or(0, |refresh| refresh.as_nanos() as u64);
+    REFRESH_NANOS.store(nanos, Ordering::Relaxed);
 }
 
 /// 一条窗口消息对出帧限速意味着什么。
@@ -136,6 +162,8 @@ struct Pacer {
     last_hover: Option<Instant>,
     last_active: Option<Instant>,
     last_paint: Option<Instant>,
+    /// 放行这一次之前的 `last_paint`,这一次要是空的就还回去。
+    paint_before: Option<Instant>,
     /// 上一次悬停的坐标。窗口内容一变 Windows 就补发同一坐标的 `WM_MOUSEMOVE`,
     /// 那不是用户在动鼠标。
     last_position: Option<isize>,
@@ -178,6 +206,7 @@ impl Pacer {
             return Paint::Later(book.then_some(due));
         }
         self.deferred = false;
+        self.paint_before = self.last_paint;
         // 只晚了一点点就按原定时刻记账,否则每拍都把抖动加进去,实际帧率越走越低
         self.last_paint = Some(match due {
             Some(due) if now >= due && now - due <= tick / 4 => due,
@@ -185,15 +214,27 @@ impl Pacer {
         });
         Paint::Now
     }
+
+    /// 放行的那次 `WM_PAINT` 处理完了,用了 `cost`。
+    fn painted(&mut self, cost: Duration) {
+        if cost < EMPTY_PAINT {
+            self.last_paint = self.paint_before;
+        }
+    }
 }
 
 /// 给主窗口装上。窗口销毁时自己摘掉。
 #[cfg(windows)]
-pub(crate) fn install(window: &gpui::Window) {
+pub(crate) fn install(window: &gpui::Window, cx: &gpui::App) {
     if std::env::var_os(DISABLE_ENV).is_some_and(|v| v == "1") {
         tracing::info!("[hover-pace] {DISABLE_ENV}=1,悬停移动不限帧");
         return;
     }
+    note_refresh(window, cx);
+    // 拖到另一块屏幕、改了刷新率
+    window
+        .observe_window_display(|window, cx| note_refresh(window, cx))
+        .detach();
     match crate::tray::main_window_handle(window) {
         Some(hwnd) => platform::install(hwnd),
         None => tracing::warn!("[hover-pace] 取不到主窗口句柄,悬停移动不限帧"),
@@ -201,7 +242,7 @@ pub(crate) fn install(window: &gpui::Window) {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn install(_window: &gpui::Window) {}
+pub(crate) fn install(_window: &gpui::Window, _cx: &gpui::App) {}
 
 #[cfg(windows)]
 mod platform {
@@ -213,7 +254,7 @@ mod platform {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow, ValidateRect};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_PAINT};
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_NCDESTROY, WM_PAINT};
 
     use super::{Pacer, Paint, classify, hover_tick};
 
@@ -298,6 +339,13 @@ mod platform {
                         return LRESULT(0);
                     }
                 }
+                let start = Instant::now();
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                // 窗口要是在这次处理里销毁了,ctx 已经收回,不能再碰
+                if IsWindow(Some(hwnd)).as_bool() {
+                    ctx.pacer.borrow_mut().painted(start.elapsed());
+                }
+                return result;
             } else if let Some(input) = classify(msg, wparam.0) {
                 let flush = ctx.pacer.borrow_mut().note(input, lparam.0, Instant::now());
                 if flush {
@@ -379,6 +427,24 @@ mod tests {
             pacer.on_paint(t0 + TICK + MS, TICK),
             Paint::Later(Some(t0 + TICK * 2))
         );
+    }
+
+    /// 引擎每画完一帧都会再发一次空的 `WM_PAINT`。48fps 的波纹节拍夹着它们,仍要一拍一帧。
+    #[test]
+    fn 空的绘制不占名额_波纹节拍不被推迟() {
+        let t0 = Instant::now();
+        let mut pacer = Pacer::default();
+        pacer.note(Input::Hover, 1, t0);
+        let beat = Duration::from_micros(20_833);
+        for i in 0..20 {
+            let at = t0 + beat * i;
+            assert_eq!(pacer.on_paint(at, TICK), Paint::Now, "第 {i} 拍");
+            pacer.painted(MS * 2);
+            // 紧跟着的空请求先被压下,到点补画时发现没东西可画
+            assert!(matches!(pacer.on_paint(at + MS * 5, TICK), Paint::Later(_)));
+            assert_eq!(pacer.on_paint(at + TICK, TICK), Paint::Now);
+            pacer.painted(Duration::from_micros(60));
+        }
     }
 
     #[test]

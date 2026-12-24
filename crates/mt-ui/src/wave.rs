@@ -15,7 +15,8 @@
 //!   `HitboxBehavior::Normal` 且监听不 `stop_propagation`；状态挂在 `window.with_element_state`
 //!   随元素生命周期自动回收；只在动画进行中要下一帧，静止悬停或播完后立刻回到 0 帧开销；
 //!   服从 [`crate::motion::animations_enabled`] 总开关。
-//! - **限帧**：重绘跟随设置页的「前台帧率」、封顶 60fps，不跟屏幕刷新率走（见下文「限帧重绘」）。
+//! - **限帧**：重绘以设置页的「前台帧率」为上限、封顶 60fps，再对齐到屏幕刷新率的整分频
+//!   （144Hz 屏上是 48fps），帧间隔均匀且不多出帧（见下文「限帧重绘」）。
 //! - **嵌套防双波纹**：父行与行内小按钮都挂了波纹时，点击事件在 Bubble 阶段由最内层认领并按
 //!   坐标去重，点击小按钮时绝不连带把整行震出一圈波纹。
 
@@ -33,7 +34,7 @@ use gpui::{
 
 use crate::motion::{
     Easing, WAVE_CLICK_DURATION, WAVE_HOVER_DURATION, WAVE_HOVER_IN_DURATION,
-    WAVE_HOVER_OUT_DURATION, animations_enabled, ease, smooth_tick,
+    WAVE_HOVER_OUT_DURATION, align_to_refresh, animations_enabled, ease, smooth_tick,
 };
 use crate::terminal::rgb8;
 
@@ -45,6 +46,9 @@ const CLICK_CLAIM_WINDOW: Duration = Duration::from_millis(8);
 const ECHO_LAG_MS: f32 = 85.0;
 /// 按下松手后的触感回弹时长（毫秒）。
 const PRESS_RELEASE_MS: f32 = 160.0;
+/// 波纹播到全长的这个比例就停帧：剩下那截各层透明度都不足 1/255，画了也看不出来，
+/// 而每一帧都是一次整窗重画。
+const VISIBLE_SPAN: f32 = 0.935;
 /// 全圆角哨兵值（绘制时自动钳到 `min(w, h) / 2`）。
 const FULL_RADIUS_SENTINEL: f32 = 9999.0;
 
@@ -519,7 +523,7 @@ impl WaveState {
 
     fn push_click(&mut self, pos: Point<Pixels>, bounds: Bounds<Pixels>, now: Instant) {
         self.ripples
-            .retain(|r| now.saturating_duration_since(r.started_at) < WAVE_CLICK_DURATION);
+            .retain(|r| still_visible(r.started_at, WAVE_CLICK_DURATION, now));
         if self.ripples.len() >= MAX_RIPPLES {
             self.ripples.remove(0);
         }
@@ -569,10 +573,10 @@ impl WaveState {
 
     fn prune_and_is_animating(&mut self, now: Instant) -> bool {
         self.ripples
-            .retain(|r| now.saturating_duration_since(r.started_at) < WAVE_CLICK_DURATION);
+            .retain(|r| still_visible(r.started_at, WAVE_CLICK_DURATION, now));
         if self
             .hover_wave
-            .is_some_and(|w| now.saturating_duration_since(w.started_at) >= WAVE_HOVER_DURATION)
+            .is_some_and(|w| !still_visible(w.started_at, WAVE_HOVER_DURATION, now))
         {
             self.hover_wave = None;
         }
@@ -588,6 +592,11 @@ impl WaveState {
     }
 }
 
+/// 一条波纹还看不看得见（见 [`VISIBLE_SPAN`]）。
+fn still_visible(started_at: Instant, total: Duration, now: Instant) -> bool {
+    now.saturating_duration_since(started_at) < total.mul_f32(VISIBLE_SPAN)
+}
+
 type SharedWaveState = Rc<RefCell<WaveState>>;
 
 // ─── 限帧重绘 ────────────────────────────────────────────────
@@ -598,26 +607,51 @@ type SharedWaveState = Rc<RefCell<WaveState>>;
 //
 // 换成一条全局共用的节拍:还在播的波纹重绘时把自己所在的视图登记进来,到拍一起 notify
 // (同一拍合成一帧),没播完的在那次重绘里重新登记;一拍下来没人登记就收摊,不留常驻定时器。
-// 拍长 = [`smooth_tick`],跟随设置页的「前台帧率」、封顶 60fps,改设置下一拍就生效。
+// 拍长以 [`smooth_tick`] 为下限(设置页的「前台帧率」、封顶 60fps,改设置下一拍就生效),再对齐到
+// 屏幕刷新间隔的整数倍([`align_to_refresh`]):60 除不尽 144,硬按 60 出帧上屏是 14 / 21ms 交替,
+// 对齐成 48 每帧都停 3 次刷新,更匀、还少画两成。
+//
+// ⚠️ 节拍叫醒的那一帧**按拍点记账,不按画完的时刻**:拍点之后还要等下一次合成(240Hz 约 4ms)、
+// 再走整窗布局绘制,加起来过半拍是常态。按画完算会把它当成「别的原因刚画过」扣掉下一拍,
+// 60fps 掉到 30、间隔在 16 / 33ms 间来回跳(2026-12-24)。
 //
 // 波形按墙钟采样([`click_ripple_frame`] 等只吃已播毫秒数),帧率高低只影响细腻程度,不影响
 // 播多久。移入 / 移出 / 按下那一刻的重绘不经这里、当场画,手感不受限帧影响。
 
-/// 等着下一拍重绘的视图,与它上一次画波纹的时刻。
 #[derive(Default)]
 struct WaveFrames {
     running: bool,
+    /// 等着下一拍重绘的视图,与它上一次画波纹的时刻(节拍叫醒的那一帧记的是拍点)。
     views: Vec<(EntityId, Instant)>,
+    /// 上一拍叫醒、还没画完的视图,与那一拍的时刻。
+    ticked: Vec<(EntityId, Instant)>,
+    /// 最近一次登记的窗口所在屏幕的刷新间隔。
+    refresh: Option<Duration>,
 }
 
 impl WaveFrames {
     /// 登记一个还在播波纹的视图;返回要不要起一条新节拍。
+    ///
+    /// 同一次绘制里有几条波在播就会登记几次,所以这里不摘 `ticked`,由 [`Self::painted`] 收尾。
     fn request(&mut self, view: EntityId, now: Instant) -> bool {
+        let at = self.ticked_at(view).unwrap_or(now);
         match self.views.iter_mut().find(|(v, _)| *v == view) {
-            Some((_, painted)) => *painted = now,
-            None => self.views.push((view, now)),
+            Some((_, painted)) => *painted = at,
+            None => self.views.push((view, at)),
         }
         !std::mem::replace(&mut self.running, true)
+    }
+
+    /// 这个视图正在画的是不是节拍叫醒的那一帧;是则给出拍点。
+    fn ticked_at(&self, view: EntityId) -> Option<Instant> {
+        self.ticked
+            .iter()
+            .find_map(|(v, at)| (*v == view).then_some(*at))
+    }
+
+    /// 节拍叫醒的那一帧画完了,之后再画就是别的原因。
+    fn painted(&mut self, view: EntityId) {
+        self.ticked.retain(|(v, _)| *v != view);
     }
 
     /// 到拍:取走该重绘的视图。`None` = 没人登记了,节拍收摊。
@@ -625,6 +659,7 @@ impl WaveFrames {
     /// 半拍之内刚画过的(鼠标换行、终端出字之类别的原因带着重绘了)留到下一拍,
     /// 免得两帧挤在一起、总帧数超出上限。
     fn take_due(&mut self, now: Instant, tick: Duration) -> Option<Vec<EntityId>> {
+        self.ticked.clear();
         if self.views.is_empty() {
             self.running = false;
             return None;
@@ -637,6 +672,7 @@ impl WaveFrames {
             }
             hold
         });
+        self.ticked.extend(due.iter().map(|view| (*view, now)));
         Some(due)
     }
 }
@@ -657,27 +693,46 @@ fn until_next_tick(since_epoch: Duration, tick: Duration) -> Duration {
 /// 要这个视图在下一拍重绘。必须在它的 paint 里调(取的是 `current_view`)。
 fn request_wave_frame(window: &Window, cx: &mut App) {
     let now = cx.background_executor().now();
-    let start = WAVE_FRAMES.with(|frames| frames.borrow_mut().request(window.current_view(), now));
+    let view = window.current_view();
+    let refresh = window.refresh_interval(cx);
+    let (ticked, start) = WAVE_FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        frames.refresh = refresh;
+        (frames.ticked_at(view).is_some(), frames.request(view, now))
+    });
+    if ticked {
+        // defer 在这次绘制所在的 update 收尾时才跑 = 「这一帧画完了」
+        cx.defer(move |_| WAVE_FRAMES.with(|frames| frames.borrow_mut().painted(view)));
+    }
     if !start {
         return;
     }
     cx.spawn(async move |cx| {
-        let epoch = now;
+        let tick = align_to_refresh(smooth_tick(), refresh);
+        // 起拍的这一帧是当场画的,后面每一帧从拍点到画出都要再等一次合成:起点往前挪一点,
+        // 第一个间隔才不会比后面的长
+        let epoch = now.checked_sub(tick / 4).unwrap_or(now);
+        let mut beat = epoch + tick;
         loop {
-            let now = cx.background_executor().now();
-            let wait = until_next_tick(now.saturating_duration_since(epoch), smooth_tick());
+            let wait = beat.saturating_duration_since(cx.background_executor().now());
             sleep_for_tick(wait, cx).await;
-            let more = cx.update(|cx| {
+            let next = cx.update(|cx| {
                 let now = cx.background_executor().now();
-                let due = WAVE_FRAMES.with(|f| f.borrow_mut().take_due(now, smooth_tick()));
+                let (tick, due) = WAVE_FRAMES.with(|frames| {
+                    let mut frames = frames.borrow_mut();
+                    let tick = align_to_refresh(smooth_tick(), frames.refresh);
+                    (tick, frames.take_due(now, tick))
+                });
                 // notify 已释放的 view 是无害 no-op
                 for view in due.iter().flatten() {
                     cx.notify(*view);
                 }
-                due.is_some()
+                // 下一拍在放行这一刻就定下,不把这一帧的绘制耗时算进去
+                due.map(|_| now + until_next_tick(now.saturating_duration_since(epoch), tick))
             });
-            if !more {
-                return;
+            match next {
+                Some(at) => beat = at,
+                None => return,
             }
         }
     })
@@ -1771,6 +1826,33 @@ mod tests {
         assert_eq!(frames.take_due(t0 + tick * 2, tick), Some(vec![b]));
     }
 
+    /// 拍点 → 等合成 → 整窗布局绘制,加起来超过半拍是常态。那一帧就是节拍自己要的,
+    /// 按画完的时刻扣留会隔一拍丢一拍,60fps 变成 16 / 33ms 来回跳。
+    #[test]
+    fn 限帧_节拍自己引出的那一帧画得慢_下一拍照样放行() {
+        let tick = Duration::from_micros(16_667);
+        let a = EntityId::from(1);
+        let t0 = Instant::now();
+        let mut frames = WaveFrames::default();
+        frames.request(a, t0);
+        for i in 1..=10 {
+            let beat = t0 + tick * i;
+            assert_eq!(frames.take_due(beat, tick), Some(vec![a]), "第 {i} 拍");
+            // 12ms 后才画到;同一次绘制里有两条波在播,各登记一次
+            frames.request(a, beat + Duration::from_millis(12));
+            frames.request(a, beat + Duration::from_millis(13));
+            frames.painted(a);
+        }
+        // 节拍那一帧画完之后,别的原因又带着重绘了一次:仍按实际时刻扣留
+        let beat = t0 + tick * 11;
+        assert_eq!(frames.take_due(beat, tick), Some(vec![a]));
+        frames.request(a, beat + Duration::from_millis(3));
+        frames.painted(a);
+        frames.request(a, beat + Duration::from_millis(12));
+        assert_eq!(frames.take_due(t0 + tick * 12, tick), Some(vec![]));
+        assert_eq!(frames.take_due(t0 + tick * 13, tick), Some(vec![a]));
+    }
+
     #[test]
     fn 限帧_拍点落在固定网格上_醒晚了不累积() {
         let tick = Duration::from_millis(16);
@@ -1793,6 +1875,23 @@ mod tests {
             ticks += 1;
         }
         assert!((61..=63).contains(&ticks), "一秒 {ticks} 拍");
+    }
+
+    #[test]
+    fn 停帧时波纹各层都淡到看不出来() {
+        const LEVEL: f32 = 1.0 / 255.0;
+        for is_light in [false, true] {
+            let at = WAVE_CLICK_DURATION.as_secs_f32() * 1000.0 * VISIBLE_SPAN;
+            let f = click_ripple_frame(at, 120.0, is_light).unwrap();
+            assert!(f.fill_alpha < LEVEL && f.ring_alpha < LEVEL, "{f:?}");
+            assert!(f.echo.is_none_or(|(_, alpha)| alpha < LEVEL), "{f:?}");
+            let at = WAVE_HOVER_DURATION.as_secs_f32() * 1000.0 * VISIBLE_SPAN;
+            let f = hover_wave_frame(at, 220.0, 28.0, (20.0, 14.0), is_light).unwrap();
+            assert!(
+                f.fill_alpha < LEVEL && f.ring_alpha < LEVEL && f.border_pulse_alpha < LEVEL,
+                "{f:?}"
+            );
+        }
     }
 
     #[test]

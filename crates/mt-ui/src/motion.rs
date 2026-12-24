@@ -212,7 +212,7 @@ pub const SMOOTH_PULSE_FPS: RangeInclusive<u32> = 10..=60;
 static SMOOTH_FPS: AtomicU32 = AtomicU32::new(DEFAULT_SMOOTH_PULSE_FPS);
 
 /// 设顺滑档帧率(宿主跟着设置页的「前台帧率」下发,越界钳进 [`SMOOTH_PULSE_FPS`])。
-/// 下一拍起生效,不必重启泵。水波纹(`crate::wave`)的重绘帧率同一个值。
+/// 下一拍起生效,不必重启泵。水波纹(`crate::wave`)的重绘帧率以同一个值为上限。
 pub fn set_smooth_pulse_fps(fps: u32) {
     SMOOTH_FPS.store(clamp_smooth_fps(fps), Ordering::Relaxed);
 }
@@ -224,6 +224,28 @@ fn clamp_smooth_fps(fps: u32) -> u32 {
 /// 顺滑档一拍的时长。点击 / 移入水波纹的限帧也按它走(见 `crate::wave` 的「限帧重绘」)。
 pub(crate) fn smooth_tick() -> Duration {
     smooth_tick_of(SMOOTH_FPS.load(Ordering::Relaxed))
+}
+
+/// 把一拍的下限 `cap` 对齐成屏幕刷新间隔的整数倍(不短于 `cap` 的最小那个)。
+///
+/// 60 除不尽 144:硬按 60 出帧,上屏是 14 / 21ms 交替;对齐成 48 每帧都停 3 次刷新。水波纹的节拍
+/// 与悬停出帧限速(`mt-app::hover_pace`)必须用同一个结果,两把尺子长短不一会互相错位。
+///
+/// 取不到刷新率就用 `cap`;对齐要掉两成半以上帧率的(60fps 上限配 75Hz 屏,对齐是 37.5)也不对齐。
+pub fn align_to_refresh(cap: Duration, refresh: Option<Duration>) -> Duration {
+    let Some(refresh) = refresh.filter(|r| !r.is_zero()) else {
+        return cap;
+    };
+    // 59.94 / 60 这类标称误差不该多算一次刷新
+    let vsyncs = (cap.as_secs_f64() / refresh.as_secs_f64() - 0.1)
+        .ceil()
+        .max(1.0);
+    let aligned = refresh.mul_f64(vsyncs);
+    if aligned.as_secs_f64() * 0.75 > cap.as_secs_f64() {
+        cap
+    } else {
+        aligned
+    }
 }
 
 fn smooth_tick_of(fps: u32) -> Duration {
@@ -1267,6 +1289,30 @@ pub(crate) fn with_reduce<R>(on: bool, f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 一拍对齐屏幕刷新率的整分频_不超过上限() {
+        let fps = |cap: f64, hz: f64| {
+            let tick = align_to_refresh(
+                Duration::from_secs_f64(1.0 / cap),
+                Some(Duration::from_secs_f64(1.0 / hz)),
+            );
+            (1.0 / tick.as_secs_f64() * 10.0).round() / 10.0
+        };
+        assert_eq!(fps(60.0, 60.0), 60.0);
+        assert_eq!(fps(60.0, 59.94), 59.9, "标称误差不多算一次刷新");
+        assert_eq!(fps(60.0, 61.0), 61.0);
+        assert_eq!(fps(60.0, 120.0), 60.0);
+        assert_eq!(fps(60.0, 144.0), 48.0);
+        assert_eq!(fps(60.0, 165.0), 55.0);
+        assert_eq!(fps(60.0, 240.0), 60.0);
+        assert_eq!(fps(60.0, 320.0), 53.3);
+        assert_eq!(fps(30.0, 144.0), 28.8);
+        assert_eq!(fps(60.0, 75.0), 60.0, "对齐要掉到 37.5,不对齐");
+        let cap = Duration::from_micros(16_666);
+        assert_eq!(align_to_refresh(cap, None), cap);
+        assert_eq!(align_to_refresh(cap, Some(Duration::ZERO)), cap);
+    }
 
     #[test]
     fn 闸的读写与变化判定() {

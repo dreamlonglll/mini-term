@@ -7880,6 +7880,65 @@ mod tests {
         assert!((3..=7).contains(&ticks), "100ms 内重绘了 {ticks} 次");
     }
 
+    /// 单帧要画 9ms（过了半拍）时水波纹仍要一拍一帧：节拍自己引出的那一帧不能被当成
+    /// 「刚画过」扣掉下一拍。同一视图里放两条波（移出那条的淡出 + 移入那条），各登记一次。
+    #[gpui::test]
+    fn 视图e2e_单帧画得慢时水波纹不隔拍丢帧(cx: &mut gpui::TestAppContext) {
+        use mt_ui::wave::WaveExt as _;
+
+        const DRAW_COST: std::time::Duration = std::time::Duration::from_millis(9);
+
+        struct SlowView {
+            draws: Rc<std::cell::Cell<usize>>,
+            /// 绘制途中只拨时钟、不跑任务（`advance_clock` 会重入调度器）。
+            spend: Rc<dyn Fn()>,
+        }
+        impl Render for SlowView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (draws, spend) = (self.draws.clone(), self.spend.clone());
+                div()
+                    .size_full()
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |_, _, _, _| {
+                                draws.set(draws.get() + 1);
+                                spend();
+                            },
+                        )
+                        .size(px(1.0)),
+                    )
+                    .child(div().id("wave-a").w(px(200.0)).h(px(30.0)).wave())
+                    .child(div().id("wave-b").w(px(200.0)).h(px(30.0)).wave())
+            }
+        }
+
+        mt_ui::motion::set_smooth_pulse_fps(60);
+        let draws = Rc::new(std::cell::Cell::new(0usize));
+        let counter = draws.clone();
+        let clock = cx.dispatcher.scheduler().clock();
+        let (_view, vcx) = cx.add_window_view(move |_, _| SlowView {
+            draws: counter,
+            spend: Rc::new(move || clock.advance(DRAW_COST)),
+        });
+        vcx.run_until_parked();
+        for y in [16.0, 46.0] {
+            vcx.simulate_mouse_move(gpui::point(px(50.0), px(y)), None, gpui::Modifiers::none());
+            vcx.run_until_parked();
+        }
+
+        draws.set(0);
+        let start = vcx.executor().now();
+        while vcx.executor().now().duration_since(start) < std::time::Duration::from_millis(200) {
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(1));
+            vcx.run_until_parked();
+        }
+        // 200ms 在 60fps 下是 12 拍；隔拍丢帧时只有 6 帧上下
+        let drawn = draws.get();
+        assert!((10..=13).contains(&drawn), "200ms 内画了 {drawn} 帧");
+    }
+
     /// 悬停未固定项目行（含常规项目与 worktree 子项）显现 Pin 按钮；
     /// 点击 Pin 固定后按钮常驻，且点击事件不冒泡、不误切当前活动项目。
     #[gpui::test]
