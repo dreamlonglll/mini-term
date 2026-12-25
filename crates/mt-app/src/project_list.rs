@@ -728,14 +728,22 @@ fn is_ai_active_project(light: StatusLight, needs_attention: bool, is_active: bo
         )
 }
 
-/// 开启「隐藏非工作的项目」时，某个项目本身是否命中展示条件：
-/// 要么被用户固定（`pinned`），要么处于与顶部下拉选项目同源的「工作中项目」集合。
-fn project_visible_when_hiding_non_working(
-    id: &str,
-    pinned: bool,
-    working_ids: &HashSet<String>,
-) -> bool {
-    pinned || working_ids.contains(id)
+/// 开启「隐藏非工作的项目」时，本身命中展示条件的项目：与顶部下拉选项目同源的「工作中项目」
+/// 集合，加上用户固定的项目**连同名下全部 worktree**（含多层嵌套）。
+///
+/// worktree 各是一个独立项目、有自己的固定状态，新建时默认没固定；只留下被固定的父项目那一行，
+/// 看起来就像 worktree 全丢了。反过来不牵连：只固定某个 worktree 不带上它的兄弟，
+/// 没固定、只是在工作中的父项目也不带上空闲的 worktree。
+fn projects_kept_when_hiding_non_working(
+    projects: &[ProjectConfig],
+    working_ids: HashSet<String>,
+) -> HashSet<String> {
+    let mut kept = working_ids;
+    for p in projects.iter().filter(|p| p.pinned) {
+        kept.insert(p.id.clone());
+        kept.extend(project_tree::worktree_descendants(projects, &p.id));
+    }
+    kept
 }
 
 /// 带关键词高亮与省略号截断的单行文本：空查询直接返回纯文本，有查询走 `StyledText`。
@@ -2728,18 +2736,16 @@ impl ProjectList {
     fn pruned_rows(&self, store: &AppStore, folds: FilterFolds<'_>, cx: &App) -> Vec<OrderedItem> {
         let query_lower = self.filter_query_lower(cx);
         let text_active = !query_lower.is_empty();
-        let working_ids = store
-            .hide_non_working_projects()
-            .then(|| store.working_project_ids());
+        let kept_ids = store.hide_non_working_projects().then(|| {
+            projects_kept_when_hiding_non_working(store.projects(), store.working_project_ids())
+        });
         let active_id = store.active_project_id.as_deref();
         let mode = self.filter_mode;
         let status_ok = |pid: &str| -> bool {
             let Some(p) = store.project(pid) else {
                 return false;
             };
-            if let Some(working) = working_ids.as_ref()
-                && !project_visible_when_hiding_non_working(pid, p.pinned, working)
-            {
+            if kept_ids.as_ref().is_some_and(|kept| !kept.contains(pid)) {
                 return false;
             }
             match mode {
@@ -5419,15 +5425,14 @@ impl ProjectList {
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let (ai_active_count, remote_count) = {
             let store = self.store.read(cx);
-            let hide_non_working = store.hide_non_working_projects();
-            let working_ids = hide_non_working.then(|| store.working_project_ids());
+            let kept_ids = store.hide_non_working_projects().then(|| {
+                projects_kept_when_hiding_non_working(store.projects(), store.working_project_ids())
+            });
             let active_id = store.active_project_id.as_deref();
             let mut ai_cnt = 0usize;
             let mut rem_cnt = 0usize;
             for p in store.projects() {
-                if let Some(working) = working_ids.as_ref()
-                    && !project_visible_when_hiding_non_working(&p.id, p.pinned, working)
-                {
+                if kept_ids.as_ref().is_some_and(|kept| !kept.contains(&p.id)) {
                     continue;
                 }
                 if crate::ssh_conn::is_remote_project(p) {
@@ -7070,13 +7075,8 @@ mod tests {
         };
 
         let working: HashSet<String> = ["p_work".to_string()].into_iter().collect();
-        let status_ok = |pid: &str| {
-            config
-                .projects
-                .iter()
-                .find(|p| p.id == pid)
-                .is_some_and(|p| project_visible_when_hiding_non_working(pid, p.pinned, &working))
-        };
+        let kept = projects_kept_when_hiding_non_working(&config.projects, working);
+        let status_ok = |pid: &str| kept.contains(pid);
         let ordered = project_tree::filter_ordered_tree(
             &config,
             FilterFolds::ExpandAll,
@@ -7120,6 +7120,31 @@ mod tests {
                 ..
             } if id == "g_root"
         ));
+    }
+
+    /// 固定父项目带上名下全部 worktree（含嵌套）；固定单个 worktree 不带上兄弟与父项目；
+    /// 没固定、只是在工作中的父项目不带上空闲的 worktree。
+    #[test]
+    fn 隐藏非工作时固定父项目带上名下全部worktree() {
+        let mut projects = vec![
+            project("p_pin", r"D:\repo", None),
+            project("wt_a", r"D:\repo-a", Some("p_pin")),
+            project("wt_a_sub", r"D:\repo-a-sub", Some("wt_a")),
+            project("p_plain", r"D:\plain", None),
+            project("wt_only", r"D:\plain-only", Some("p_plain")),
+            project("wt_sibling", r"D:\plain-sibling", Some("p_plain")),
+            project("p_work", r"D:\work", None),
+            project("wt_work_idle", r"D:\work-idle", Some("p_work")),
+        ];
+        for p in &mut projects {
+            p.pinned = matches!(p.id.as_str(), "p_pin" | "wt_only");
+        }
+        let working: HashSet<String> = ["p_work".to_string()].into_iter().collect();
+        let mut kept: Vec<String> = projects_kept_when_hiding_non_working(&projects, working)
+            .into_iter()
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["p_pin", "p_work", "wt_a", "wt_a_sub", "wt_only"]);
     }
 
     #[test]
@@ -8172,9 +8197,23 @@ mod tests {
     ) {
         let mut config = project_list_e2e_config();
         config.projects.iter_mut().for_each(|p| {
-            p.pinned = matches!(p.id.as_str(), "p_pin" | "p_parent" | "wt_pin");
+            p.pinned = matches!(p.id.as_str(), "p_pin" | "wt_pin");
         });
         let (store, _view, vcx) = open_project_list_e2e(cx, config);
+        // 父项目靠 AI 会话留下，不靠固定：固定会把整簇 worktree 都留下，就没有被藏起来的了
+        vcx.update(|_, cx| {
+            store.update(cx, |s, cx| {
+                s.set_test_layout(
+                    "p_parent",
+                    crate::tree::SplitNode::leaf(make_test_pane(
+                        crate::tree::PaneStatus::AiIdle,
+                        Some("claude"),
+                    )),
+                    cx,
+                );
+            });
+        });
+        draw_project_list_frames(vcx, 2);
         let hidden = ["project-p_idle", "project-wt_idle", "project-p_other"];
 
         click_project_list(vcx, "project-header-hide-non-working");
@@ -8209,5 +8248,50 @@ mod tests {
         assert!(vcx.debug_bounds("project-p_parent").is_some());
         assert!(vcx.debug_bounds("project-wt_pin").is_none());
         assert!(vcx.debug_bounds("wt-toggle-p_parent").is_none());
+    }
+
+    /// 固定了父项目再开「隐藏非工作的项目」：名下空闲的 worktree 跟着留下（含隐藏期间新建的），
+    /// 胶囊也还在；取消固定则整簇一起消失。
+    #[gpui::test]
+    fn 视图e2e_隐藏非工作时固定的父项目带着全部worktree(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut config = project_list_e2e_config();
+        config
+            .projects
+            .iter_mut()
+            .for_each(|p| p.pinned = p.id == "p_parent");
+        let (store, view, vcx) = open_project_list_e2e(cx, config);
+        let cluster = ["project-p_parent", "project-wt_pin", "project-wt_idle"];
+
+        click_project_list(vcx, "project-header-hide-non-working");
+        draw_project_list_frames(vcx, 3);
+        for row in cluster {
+            assert!(vcx.debug_bounds(row).is_some(), "{row} 应随父项目留下");
+        }
+        assert!(vcx.debug_bounds("wt-toggle-p_parent").is_some());
+        assert!(vcx.debug_bounds("project-p_idle").is_none());
+
+        // 隐藏期间给它新建的 worktree 立即可见
+        let added = vcx.update(|_, cx| {
+            store.update(cx, |s, cx| {
+                s.add_project_at(Path::new(r"D:\e2e\repo-wt-new"), Some("p_parent"), cx)
+            })
+        });
+        draw_project_list_frames(vcx, 3);
+        let listed = view.read_with(vcx, |v, cx| {
+            v.visible_ordered(v.store.read(cx), cx)
+                .iter()
+                .any(|item| ordered_item_id(item) == added)
+        });
+        assert!(listed, "新建的 worktree 应立即出现在列表里");
+
+        vcx.update(|_, cx| {
+            store.update(cx, |s, cx| s.toggle_project_pinned("p_parent", cx));
+        });
+        draw_project_list_frames(vcx, 3);
+        for row in cluster {
+            assert!(vcx.debug_bounds(row).is_none(), "取消固定后 {row} 应消失");
+        }
     }
 }
